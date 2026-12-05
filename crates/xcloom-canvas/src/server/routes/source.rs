@@ -312,6 +312,12 @@ pub struct NodePatchResponse {
     pub rebound_symbols: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_check: Option<StoredLayoutCheck>,
+    /// The edit was rebuilt, not patched: relaunch the host (the new app is at
+    /// `rebuilt_app_path`) to see it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relaunch_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt_app_path: Option<PathBuf>,
 }
 
 pub(crate) async fn handle_post_patch(
@@ -371,7 +377,11 @@ pub(crate) async fn handle_post_patch(
             (res, node, port)
         };
 
+        // Only a reloaded patch changed the running host; a rebuild awaiting relaunch did not, and
+        // its screen would show the old code.
+        let relaunch_required = compile_res.relaunch_required();
         if compile_res.succeeded
+            && compile_res.reloaded
             && let Some(port) = control_port.filter(|&p| p > 0)
         {
             let live_png = fetch_agent_png(&state.http_client, port).await;
@@ -404,14 +414,19 @@ pub(crate) async fn handle_post_patch(
             compile_ms: Some(compile_res.compile_ms),
             compile_engine: compile_res.compile_engine,
             reloaded: compile_res.reloaded,
-            dylib_path: if compile_res.succeeded {
-                Some(compile_res.dylib_path)
-            } else {
-                None
-            },
+            rebuilt_app_path: compile_res
+                .remote_status
+                .as_ref()
+                .filter(|_| relaunch_required)
+                .and_then(|s| s.get("app_path"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from),
+            dylib_path: (compile_res.succeeded && !compile_res.dylib_path.as_os_str().is_empty())
+                .then_some(compile_res.dylib_path),
             diagnostics: compile_res.diagnostics,
             rebound_symbols: compile_res.rebound_symbols,
             layout_check: compile_res.layout_check,
+            relaunch_required,
         }));
     }
 
@@ -459,6 +474,8 @@ pub(crate) async fn handle_post_patch(
         diagnostics: Vec::new(),
         rebound_symbols: 0,
         layout_check: Some(layout_check),
+        relaunch_required: false,
+        rebuilt_app_path: None,
     }))
 }
 

@@ -269,6 +269,7 @@ non-benchmark design/test target to its exact source.
 | `5.6 s` | `docs/worktree-cache.md:212` | Measured `xcloom-base` Scenario D in `scripts/bench/worktree-cache.sh` (§4.1). |
 | `5.8 s` | `docs/worktree-cache.md:665` | Measured `xcloom` Scenario D round 3 in `scripts/bench/worktree-cache.sh` (§8.1). |
 | `512 MB` | `docs/worktree-cache.md:468` | Implementation constant: `product_reuse` untracked/ignored loose-file byte cap (`crates/xcloom-worker/src/product_reuse.rs`). |
+| `150 MiB` (public summary) | `docs/agent-setup.md`, `skills/xcloom/references/ota-and-cloudflare-tunnel.md` | Service limit of the hosted XCLoom relay for accounts waiting in the Hosted Beta waitlist (set in the hosted service, outside this Fair Source repository): up to `10` relay previews per calendar month and up to `150 MiB` per OTA upload; hosted builds and `--persist` require an active beta account. Not a benchmark claim. |
 | `6.7 MB` | `docs/worktree-cache.md:352` | Measured `BenchApp.app` bundle size in `scripts/bench/worktree-cache.sh diff` (§5). |
 | `600 KiB` | `skills/xcloom/references/ota-and-cloudflare-tunnel.md` | Implementation constant: `MAX_CHUNK_CIPHERTEXT_BYTES = 600 KiB` (`crates/xcloom-core/src/edge_tunnel.rs`). |
 | `64 MiB` | `docs/architecture.md`, `docs/testing.md`, `skills/xcloom/references/build-and-cluster.md`, `skills/xcloom/references/ota-and-cloudflare-tunnel.md` | Implementation constant: `MAX_WAVE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024` (`crates/xcloom-pack/src/zip_parallel.rs:13`). |

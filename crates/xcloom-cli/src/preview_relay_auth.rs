@@ -116,7 +116,7 @@ pub(crate) fn resolve_relay_upload_token(
     let env_cloud_url = std::env::var("XCLOOM_CLOUD_URL").ok();
     let env_xcloom_url = env_var_compat("XCLOOM_URL", "VELOX_URL");
     let env_trusted_relay = std::env::var("XCLOOM_TRUSTED_RELAY_URL").ok();
-    let cloud = CloudCredentials::load();
+    let cloud = saved_cloud_credentials();
     resolve_relay_upload_token_with(
         relay_url,
         explicit,
@@ -131,10 +131,52 @@ pub(crate) fn resolve_relay_upload_token(
     )
 }
 
+/// The saved `xcloom login` credentials. Inside `cargo test` the file is read only when
+/// `XCLOOM_CLOUD_CONFIG` names one, so a developer's own login never sends a test preview to the
+/// hosted relay; the environment tokens count as usual.
+fn saved_cloud_credentials() -> CloudCredentials {
+    if xcloom_core::config::is_cargo_test_process()
+        && std::env::var_os("XCLOOM_CLOUD_CONFIG").is_none()
+    {
+        return CloudCredentials::default();
+    }
+    CloudCredentials::load()
+}
+
+/// The first non-empty of `XCLOOM_TOKEN` / `VELOX_TOKEN` and the saved `xcloom login` token.
+/// Pure.
+pub(crate) fn login_token_from(
+    env_token: Option<&str>,
+    saved_token: Option<&str>,
+) -> Option<String> {
+    [env_token, saved_token]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The `xcloom login` credential: the only one `--tunnel auto` counts as signed in and sends to
+/// the XCLoom relay. OTA upload tokens (`--relay-token`, `XCLOOM_OTA_UPLOAD_TOKEN`,
+/// `OTA_UPLOAD_TOKEN`) are for the user's own relay and do not count.
+pub(crate) fn xcloom_login_token() -> Option<String> {
+    let cloud = saved_cloud_credentials();
+    login_token_from(
+        env_var_compat("XCLOOM_TOKEN", "VELOX_TOKEN").as_deref(),
+        Some(cloud.token.as_str()),
+    )
+}
+
+/// Whether this Mac is signed in with `xcloom login`, so `--tunnel auto` can use the XCLoom relay.
+pub(crate) fn hosted_relay_signed_in() -> bool {
+    xcloom_login_token().is_some()
+}
+
 /// Whether `relay_url` gets the `xcloom login` credentials: [`is_trusted_xcloom_relay_origin`]
 /// with the saved Cloud URL and the environment [`resolve_relay_upload_token`] reads.
 pub(crate) fn relay_takes_login_credentials(relay_url: &str) -> bool {
-    let cloud = CloudCredentials::load();
+    let cloud = saved_cloud_credentials();
     is_trusted_xcloom_relay_origin(
         relay_url,
         (!cloud.url.trim().is_empty()).then_some(cloud.url.as_str()),
@@ -189,7 +231,7 @@ pub(crate) fn resolve_relay_edge_create_token(
     let env_cloud_url = std::env::var("XCLOOM_CLOUD_URL").ok();
     let env_xcloom_url = env_var_compat("XCLOOM_URL", "VELOX_URL");
     let env_trusted_relay = std::env::var("XCLOOM_TRUSTED_RELAY_URL").ok();
-    let cloud = CloudCredentials::load();
+    let cloud = saved_cloud_credentials();
     resolve_relay_edge_create_token_with(
         relay_url,
         explicit,

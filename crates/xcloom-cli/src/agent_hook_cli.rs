@@ -1,4 +1,10 @@
-//! `xcloom __agent-hook`: the Claude Code `PostToolUse` hook that `xcloom init` installs.
+//! `xcloom __agent-hook`: the Claude Code `PostToolUse` and `UserPromptSubmit` hook that
+//! `xcloom init` installs.
+//!
+//! Both events also pass on unread feedback from the `.dev` app (Circle & Pin, traces): the
+//! `events.jsonl` lines of the project's `xcloom preview --live` artifacts newer than its
+//! `.agent-seen-seq` cursor ([`crate::preview_live::feedback_inbox`]), read from local files in
+//! well under a millisecond, as `additionalContext`. `UserPromptSubmit` does nothing else.
 //!
 //! Claude Code runs it after every Edit, Write, or MultiEdit and writes the tool call as JSON to
 //! stdin (`tool_input.file_path`, `cwd`). When the edited file is a Swift file inside a project
@@ -54,18 +60,80 @@ const MAX_MESSAGE_CHARS: usize = 240;
 pub(crate) fn run() -> i32 {
     let stdin = read_hook_stdin_bounded();
     let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
-    if let Some(out) = run_with(
-        stdin.as_deref(),
-        project_dir.as_deref(),
-        &TunnelStatePaths::home(),
-        HOOK_CEILING,
-        reload,
-    ) {
+    let event = stdin
+        .as_deref()
+        .and_then(hook_event_name)
+        .unwrap_or_else(|| "PostToolUse".to_string());
+    let reload_out = if event == "PostToolUse" {
+        run_with(
+            stdin.as_deref(),
+            project_dir.as_deref(),
+            &TunnelStatePaths::home(),
+            HOOK_CEILING,
+            reload,
+        )
+    } else {
+        None
+    };
+    let unread: Vec<_> = feedback_roots(stdin.as_deref(), project_dir.as_deref())
+        .iter()
+        .flat_map(|root| crate::preview_live::feedback_inbox::take_unread_in(root))
+        .collect();
+    let feedback = crate::preview_live::feedback_inbox::render_context(&unread);
+    if let Some(out) = merge_feedback(reload_out, &event, feedback) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{out}");
         let _ = stdout.flush();
     }
     0
+}
+
+/// `hook_event_name` from Claude Code's JSON (`PostToolUse`, `UserPromptSubmit`).
+pub(crate) fn hook_event_name(raw: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    Some(v.get("hook_event_name")?.as_str()?.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The project roots whose preview feedback the hook reads: Claude Code's project directory and
+/// the hook's `cwd`, canonical and without repeats.
+pub(crate) fn feedback_roots(stdin: Option<&[u8]>, project_dir: Option<&Path>) -> Vec<PathBuf> {
+    let cwd = stdin.and_then(hook_cwd);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for r in [project_dir, cwd.as_deref()].into_iter().flatten() {
+        if let Ok(c) = std::fs::canonicalize(r)
+            && !roots.contains(&c)
+        {
+            roots.push(c);
+        }
+    }
+    roots
+}
+
+/// The hook's stdout: the reload report (if any) with the unread feedback added to its
+/// `additionalContext` (a blocking report keeps its `reason` and gains the context), or the
+/// feedback alone for `event`. `None` prints nothing. Pure.
+pub(crate) fn merge_feedback(
+    reload_out: Option<String>,
+    event: &str,
+    feedback: Option<String>,
+) -> Option<String> {
+    let Some(feedback) = feedback else {
+        return reload_out;
+    };
+    let mut v: Value = reload_out
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let hso = &mut v["hookSpecificOutput"];
+    if !hso.is_object() {
+        *hso = json!({ "hookEventName": event });
+    }
+    let text = match hso["additionalContext"].as_str() {
+        Some(prev) if !prev.is_empty() => format!("{prev}\n\n{feedback}"),
+        _ => feedback,
+    };
+    hso["additionalContext"] = json!(text);
+    Some(ascii_json(&v))
 }
 
 /// The edit the hook acts on: a Swift file inside a project with a live hot-reload session.

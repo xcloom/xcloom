@@ -8,8 +8,9 @@
 // Boxes are in image pixels with the origin at the top-left corner. On failure it prints
 // {"ok":false,"error":"..."} and exits 1.
 //
-// One `VNRecognizeTextRequest` per image: accurate recognition, language correction off (so a
-// trailing "..." or a cut word is reported as drawn, not corrected into a dictionary word).
+// One `VNRecognizeTextRequest` per image: accurate recognition, no minimum text height,
+// language correction off (so a trailing "..." or a cut word is reported as drawn, not
+// corrected into a dictionary word).
 
 import CoreGraphics
 import Foundation
@@ -54,6 +55,9 @@ let height = Double(image.height)
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
 request.usesLanguageCorrection = false
+// Vision skips text shorter than 1/32 of the image height by default; small captions and
+// footnotes on a phone screenshot are below that, and unread text cannot be checked.
+request.minimumTextHeight = 0.0
 if languages.isEmpty {
     request.automaticallyDetectsLanguage = true
 } else {

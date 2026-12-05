@@ -20,8 +20,8 @@ use xcloom_core::plist_ext::read_plist_preserving_format;
 use xcloom_sim::lease::is_pid_alive;
 use xcloom_sim::telemetry::diagnostic_reports_dir;
 use xcloom_sim::{
-    analyze_app_slim_requirements, parse_simctl_launched_pid, sim_install_app, sim_recent_logs,
-    SimLeaseGuard, SimLeaseTarget, SlimPlanSummary, SlimPolicy, LAUNCH_SCREENSHOT_SETTLE_MS,
+    parse_simctl_launched_pid, sim_install_app, sim_recent_logs, SimLeaseGuard, SimLeaseTarget,
+    SlimPlanSummary, LAUNCH_SCREENSHOT_SETTLE_MS,
 };
 use xcloom_sym::DsymIndex;
 use xcloom_worker::{resolve_local_build_engine, run_local_pipeline, LocalBuildOptions};
@@ -33,6 +33,9 @@ pub struct SmokeSimulatorInfo {
     pub boot_backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slim_plan: Option<SlimPlanSummary>,
+    /// Where the slim plan the simulator was leased with came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_source: Option<xcloom_sim::SlimPlanSource>,
 }
 
 /// One demangled/symbolicated crash frame from `xcloom_sym`.
@@ -642,17 +645,17 @@ pub async fn run_smoke_cmd(args: &RunArgs) -> Result<()> {
     let dsym_path = discover_matching_dsym(&app_path, &exec_name);
 
     let sim_target = resolve_smoke_sim_lease_target(args, vcfg.as_ref())?;
-    let slim_plan = if sim_target.stock {
-        None
-    } else {
-        Some(
-            analyze_app_slim_requirements(&app_path, &SlimPolicy::default()).with_context(
-                || format!("analyzing app slim requirements for {}", app_path.display()),
-            )?,
-        )
-    };
+    // The one slim-plan resolver; an app it cannot analyze leases with the default profile.
+    let resolved_slim = xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs::for_app(
+        &app_path,
+        sim_target.stock,
+    ));
+    for w in &resolved_slim.warnings {
+        eprintln!("xcloom: {w}");
+    }
+    let slim_source = resolved_slim.source;
 
-    let sim_guard = SimLeaseGuard::acquire_for_target(&sim_target, slim_plan)
+    let sim_guard = SimLeaseGuard::acquire_for_target(&sim_target, resolved_slim.plan)
         .context("acquiring Shutdown iOS Simulator for xcloom run --smoke")?;
     let udid = sim_guard.udid().to_string();
     let boot_backend = sim_guard.boot_backend().to_string();
@@ -843,6 +846,7 @@ pub async fn run_smoke_cmd(args: &RunArgs) -> Result<()> {
             udid,
             boot_backend,
             slim_plan: slim_plan_summary,
+            slim_source: Some(slim_source),
         },
         bundle_id: bundle_id.clone(),
         app_path,
@@ -1061,6 +1065,7 @@ PID\tStatus\tLabel\n\
                 udid: "550E8400-E29B-41D4-A716-446655440000".into(),
                 boot_backend: "xcrun_simctl_boot".into(),
                 slim_plan: None,
+                slim_source: None,
             },
             bundle_id: "dev.xcloom.app".into(),
             app_path: PathBuf::from("/tmp/App.app"),
@@ -1084,9 +1089,34 @@ PID\tStatus\tLabel\n\
             udid: "550E8400-E29B-41D4-A716-446655440000".into(),
             boot_backend: "sim-boot".into(),
             slim_plan: None,
+            slim_source: None,
         };
         let json = serde_json::to_string(&sim_boot_info).unwrap();
         assert!(!json.contains("slim_plan"));
+        assert!(!json.contains("slim_source"));
+    }
+
+    /// The smoke simulator reports where its slim plan came from; an app the analyzer cannot
+    /// read leases with the default profile (reported as `default`) instead of failing the run.
+    #[test]
+    fn smoke_reports_the_slim_source_and_survives_an_unreadable_app() {
+        let td = tempfile::tempdir().unwrap();
+        let gone = td.path().join("Gone.app");
+        let resolved =
+            xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs::for_app(&gone, false));
+        assert_eq!(resolved.source, xcloom_sim::SlimPlanSource::Default);
+        assert!(resolved.plan.is_none() && resolved.warnings.len() == 1);
+        let info = SmokeSimulatorInfo {
+            udid: "550E8400-E29B-41D4-A716-446655440000".into(),
+            boot_backend: "sim-boot".into(),
+            slim_plan: None,
+            slim_source: Some(resolved.source),
+        };
+        let doc = serde_json::to_value(&info).unwrap();
+        assert_eq!(doc["slim_source"]["source"], "default");
+        let stock = xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs::for_app(&gone, true));
+        assert_eq!(stock.source, xcloom_sim::SlimPlanSource::Flags);
+        assert!(stock.warnings.is_empty(), "--stock reads nothing");
     }
 
     #[test]

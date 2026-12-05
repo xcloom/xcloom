@@ -262,6 +262,9 @@ pub struct E2eAssertStep {
     pub text_contains: Vec<String>,
     #[serde(default)]
     pub no_truncation: bool,
+    /// With `no_truncation`: text OCR could not match to its label makes the step not checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_coverage: bool,
     #[serde(default)]
     pub no_crashes: bool,
     #[serde(default)]
@@ -290,6 +293,7 @@ impl E2eAssertStep {
         }
         self.text_contains.extend(other.text_contains);
         self.no_truncation |= other.no_truncation;
+        self.strict_coverage |= other.strict_coverage;
         self.no_crashes |= other.no_crashes;
         self.no_error_logs |= other.no_error_logs;
         self.include_private_views |= other.include_private_views;

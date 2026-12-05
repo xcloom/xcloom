@@ -1438,14 +1438,9 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
         xcloom_core::config::XCLoomRepoConfig::load_optional(&repo_real)?.as_ref(),
         "hot",
     )?;
-    let repo_id = xcloom_core::config::repo_id_for_dir(&repo_real);
-    let cache_base = xcloom_core::cache_root::cache_root();
-    let dd_dir = std::env::var("XCLOOM_LOCAL_DERIVED_DATA_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cache_base.join("derived-data").join(&repo_id));
-    let work_dir = dd_dir.join("direct-build");
+    // The same source as `xcloom hot --reload`: the AnyView mirror when the app was built from it.
+    let patch_source = crate::hot_reload_cli::hot_opaque_stage::PatchSource::for_repo(&repo_real);
+    let work_dir = patch_source.work_dir();
 
     let file_path = match args.file {
         Some(ref f) if f.is_absolute() => f.clone(),
@@ -1513,10 +1508,10 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
     } else {
         signing_material.certificate_team_id().unwrap_or_default()
     };
-    let res = build_direct_hot_dylib(&DirectHotPatchOptions {
+    let res = patch_source.to_repo_result(build_direct_hot_dylib(&DirectHotPatchOptions {
         run: Default::default(),
         work_dir,
-        file_path,
+        file_path: patch_source.file(&file_path),
         scheme_or_target: (!args.target.scheme.trim().is_empty())
             .then(|| args.target.scheme.trim().to_string()),
         platform: req_plat,
@@ -1524,7 +1519,7 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
         developer_dir: args.developer_dir.clone(),
         team_id: eff_team,
         signing_material,
-    })?;
+    }))?;
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res)?);

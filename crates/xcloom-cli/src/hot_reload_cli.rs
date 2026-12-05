@@ -23,8 +23,7 @@ use xcloom_core::diagnostics::{parse_xcode_diagnostics, CompilerDiagnostic};
 use xcloom_core::plist_ext::read_plist_preserving_format;
 use xcloom_direct::{build_direct_hot_dylib, DirectHotPatchOptions, DirectHotPatchResult};
 use xcloom_sign::SigningMaterial;
-use xcloom_sim::sim_install_app;
-use xcloom_worker::{resolve_local_build_engine, run_local_pipeline, LocalBuildOptions};
+use xcloom_worker::{resolve_local_build_engine, LocalBuildOptions};
 
 pub(crate) const DEFAULT_HOT_AGENT_PORT: u16 = 8790;
 const HOT_SCREENSHOT_REL_PATH: &str = ".xcloom/hot-reload-latest.png";
@@ -33,14 +32,17 @@ const HOT_SCREENSHOT_REL_PATH: &str = ".xcloom/hot-reload-latest.png";
 mod hot_session;
 pub(crate) use hot_session::*;
 
+#[path = "hot_opaque_stage.rs"]
+pub(crate) mod hot_opaque_stage;
+
 /// Extra build settings that make Direct Engine (`extra_settings_enable_hot_ready`) and
 /// `xcodebuild` emit `_TX` dynamic replacement slots and `-Wl,-interposable` for both the host
 /// target and local SwiftPM packages.
 pub(crate) fn hot_ready_extra_xcode_args() -> Vec<String> {
-    vec![
-        "OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -enable-implicit-dynamic -Xfrontend -enable-private-imports".to_string(),
-        "OTHER_LDFLAGS=$(inherited) -Wl,-interposable".to_string(),
-    ]
+    xcloom_canvas::hot_reload::hot_ready_build_settings()
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect()
 }
 
 /// `simctl launch` environment that inserts `libXCLoomHotAgent.dylib` (compiled and cached for
@@ -183,6 +185,11 @@ pub(crate) fn resolve_loopback_token(
     repo_real: Option<&Path>,
     udid: Option<&str>,
 ) -> Option<String> {
+    // An agent this process started has the token it registered: that one is current even when
+    // the session file still names the previous launch's.
+    if let Some(tok) = xcloom_canvas::lookup_hot_agent_token(port) {
+        return Some(tok);
+    }
     if let Some(tok) = repo_real.and_then(load_hot_session_token) {
         return Some(tok);
     }
@@ -400,20 +407,19 @@ fn resolve_single_booted_sim_udid() -> Option<String> {
     (booted.len() == 1).then(|| booted[0].clone())
 }
 
+/// `simulator`: the app runs on a simulator. Otherwise (a local macOS app) only its agent is
+/// asked, and no simulator is looked up or captured.
 fn capture_screenshot_and_visible_text(
     repo_real: &Path,
     udid: Option<&str>,
+    simulator: bool,
     hot_port: u16,
     want_screenshot: bool,
 ) -> (Option<PathBuf>, Vec<String>) {
     let tok = resolve_loopback_token(hot_port, Some(repo_real), udid);
     let mut visible_text =
         fetch_hot_agent_visible_text_with_token(hot_port, tok.as_deref()).unwrap_or_default();
-    let effective_udid = udid
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(resolve_single_booted_sim_udid);
+    let effective_udid = capture_simulator_udid(simulator, udid, resolve_single_booted_sim_udid);
 
     let mut screenshot_path = None;
     if want_screenshot {
@@ -464,21 +470,23 @@ pub(crate) fn try_compile_via_direct_hot_index(
     team_id: &str,
     signing_material: SigningMaterial,
 ) -> Option<Result<DirectHotPatchResult>> {
-    let work_dir = resolve_direct_hot_work_dir(repo_real);
+    let source = hot_opaque_stage::PatchSource::for_repo(repo_real);
+    let work_dir = source.work_dir();
     if !work_dir.join("hot-index.json").is_file() {
         return None;
     }
-    Some(build_direct_hot_dylib(&DirectHotPatchOptions {
+    let res = build_direct_hot_dylib(&DirectHotPatchOptions {
         run: Default::default(),
         work_dir,
-        file_path: swift_file.to_path_buf(),
+        file_path: source.file(swift_file),
         scheme_or_target: (!scheme.trim().is_empty()).then(|| scheme.trim().to_string()),
         platform: (!platform.trim().is_empty()).then(|| platform.trim().to_string()),
         out_dylib: None,
         developer_dir: None,
         team_id: team_id.to_string(),
         signing_material,
-    }))
+    });
+    Some(source.to_repo_result(res))
 }
 
 /// Result of one `xcloom dev` single-file hot-patch via Direct Engine `hot-index.json`.
@@ -492,28 +500,18 @@ pub(crate) struct DevDirectHotPatchOutcome {
     pub(crate) diagnostics: Vec<CompilerDiagnostic>,
 }
 
-/// Compile a changed Swift file via Direct Engine's `hot-index.json` and deliver it to
-/// `libXCLoomHotAgent.dylib` on `hot_port`. Returns `None` if `hot-index.json` does not exist.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_dev_direct_hot_patch(
+/// Deliver a patch compiled by [`try_compile_via_direct_hot_index`] to `libXCLoomHotAgent.dylib`
+/// on `hot_port`. `xcloom dev` routes a `requires_full_rebuild` result to its rebuild before
+/// calling this; one that still arrives is reported as not applied.
+pub(crate) fn deliver_dev_direct_hot_patch(
     repo_real: &Path,
     swift_file: &Path,
     new_src: &str,
-    scheme: &str,
-    platform: &str,
-    team_id: &str,
     hot_port: u16,
-) -> Option<DevDirectHotPatchOutcome> {
-    let t0 = Instant::now();
-    let direct_res = try_compile_via_direct_hot_index(
-        repo_real,
-        swift_file,
-        scheme,
-        platform,
-        team_id,
-        SigningMaterial::AdHoc,
-    )?;
-    let out = match direct_res {
+    direct_res: Result<DirectHotPatchResult>,
+    t0: Instant,
+) -> DevDirectHotPatchOutcome {
+    match direct_res {
         Ok(dr) if !dr.requires_full_rebuild => {
             let mut diags = Vec::new();
             let tok = resolve_loopback_token(hot_port, Some(repo_real), None);
@@ -609,8 +607,7 @@ pub(crate) fn run_dev_direct_hot_patch(
                 diagnostics: diags,
             }
         }
-    };
-    Some(out)
+    }
 }
 
 /// A patch that compiled but whose reload the agent never confirmed is a failure: the running
@@ -659,10 +656,64 @@ pub(crate) fn fallback_rebuild_outcome(
         "rebuilt for macos, but no `.app` bundle was relaunched; the running app still has the old code".to_string()
     } else {
         format!(
-            "XCLOOM-HOT-NOT-INSTALLED: rebuilt for {build_plat}, but xcloom hot only installs and relaunches on a simulator or local macOS app; install and relaunch the app (for a device: `xcloom dev --device tunnel --cloudflare`)"
+            "XCLOOM-HOT-NOT-INSTALLED: rebuilt for {build_plat}, but the app could not be installed and relaunched on the device; connect it over USB (devicectl) or run `xcloom dev --device tunnel --cloudflare`"
         )
     };
     (false, Some(reason))
+}
+
+fn is_device_platform(plat: &str) -> bool {
+    plat.eq_ignore_ascii_case("ios") || plat.eq_ignore_ascii_case("iphoneos")
+}
+
+/// The simulator a capture reads: the given one, else the only booted one, and none at all when
+/// the app does not run on a simulator.
+pub(crate) fn capture_simulator_udid(
+    simulator: bool,
+    udid: Option<&str>,
+    single_booted: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !simulator {
+        return None;
+    }
+    udid.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(single_booted)
+}
+
+/// The simulator a fallback rebuild installs on and captures: the requested one, else the only
+/// booted one, and only when the build is for the simulator.
+pub(crate) fn fallback_simulator_udid(
+    build_plat: &str,
+    requested: Option<&str>,
+    single_booted: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !build_plat.eq_ignore_ascii_case("ios-simulator") {
+        return None;
+    }
+    requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(single_booted)
+}
+
+/// Install `app_p` on the physical device (`udid`, else the one connected device) with
+/// `devicectl` and launch it; returns the device's identifier.
+fn install_and_relaunch_on_device(
+    udid: Option<&str>,
+    app_p: &Path,
+    bundle_id: &str,
+) -> Result<String> {
+    let selector = udid
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or("auto");
+    let device = xcloom_sim::resolve_physical_device_id(selector)?;
+    xcloom_sim::device_install_app(&device, app_p)?;
+    xcloom_sim::device_launch_app_with_env(&device, bundle_id, &[], &[])?;
+    Ok(device)
 }
 
 /// Terminate any running instance of the macOS `.app` bundle at `app_p` (strictly scoped to its
@@ -822,6 +873,9 @@ pub(crate) struct HotReloadResponse {
     pub(crate) module_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) compiled_files: Vec<PathBuf>,
+    /// How a fallback rebuild reached a simulator: `"delta"` (changed files only) or `"full"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) install_mode: Option<String>,
 }
 
 fn round_ms(d: Duration) -> f64 {
@@ -982,6 +1036,7 @@ async fn run_fallback_incremental_rebuild(
                     dylib_path: None,
                     module_name: None,
                     compiled_files: Vec::new(),
+                    install_mode: None,
                 });
             }
         }
@@ -990,7 +1045,7 @@ async fn run_fallback_incremental_rebuild(
     };
     let build_opts =
         build_fallback_local_build_options(req, repo_real, scheme, build_plat, team_id)?;
-    let res = run_local_pipeline(build_opts).await?;
+    let (res, _built_from) = hot_opaque_stage::run_hot_ready_build(build_opts).await?;
 
     let succeeded = res["status"].as_str() == Some("succeeded");
     if let Ok(build_diags) =
@@ -1030,17 +1085,18 @@ async fn run_fallback_incremental_rebuild(
             dylib_path: None,
             module_name: None,
             compiled_files: Vec::new(),
+            install_mode: None,
         });
     }
 
     let app_path = res["app_path"].as_str().map(PathBuf::from);
     let mut bundle_id = String::new();
     let mut relaunched = false;
-    let effective_udid = udid
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(resolve_single_booted_sim_udid);
+    let mut install_mode: Option<String> = None;
+    let mut install_error: Option<String> = None;
+    // A booted simulator is the target only of a simulator build: never a phone's or the Mac's.
+    let effective_udid = fallback_simulator_udid(build_plat, udid, resolve_single_booted_sim_udid);
+    let mut device_id: Option<String> = None;
 
     if let Some(ref app_p) = app_path {
         let info_p = if app_p.join("Info.plist").is_file() {
@@ -1059,7 +1115,9 @@ async fn run_fallback_incremental_rebuild(
 
         if build_plat.eq_ignore_ascii_case("ios-simulator") {
             if let (Some(sim_udid), false) = (&effective_udid, bundle_id.is_empty()) {
-                sim_install_app(sim_udid, app_p)?;
+                let report =
+                    devux::sim_delta_install::install_on_simulator(sim_udid, &bundle_id, app_p)?;
+                install_mode = Some(report.install_mode.as_str().to_string());
                 let agent_env = simulator_hot_agent_env(hot_port)?;
                 let st = xcloom_core::simctl_runner::SimctlCommand::launch_terminating(
                     sim_udid, &bundle_id,
@@ -1075,6 +1133,16 @@ async fn run_fallback_incremental_rebuild(
         } else if build_plat.eq_ignore_ascii_case("macos") {
             relaunch_macos_hot_app(app_p, hot_port)?;
             relaunched = true;
+        } else if is_device_platform(build_plat) && !bundle_id.is_empty() {
+            // A structural edit for a phone: install the rebuilt app over USB (devicectl) and
+            // relaunch it; a tunnel app re-pairs with its saved device key.
+            match install_and_relaunch_on_device(udid, app_p, &bundle_id) {
+                Ok(device) => {
+                    device_id = Some(device);
+                    relaunched = true;
+                }
+                Err(err) => install_error = Some(format!("{err:#}")),
+            }
         }
     }
 
@@ -1084,19 +1152,29 @@ async fn run_fallback_incremental_rebuild(
         build_plat,
         bundle_id,
         app_path,
-        effective_udid.clone(),
+        effective_udid.clone().or(device_id),
         hot_port,
     );
     save_hot_session_state(repo_real, &next_state);
 
-    let (screenshot_path, visible_text) = capture_screenshot_and_visible_text(
-        repo_real,
-        effective_udid.as_deref(),
-        hot_port,
-        req.screenshot,
-    );
+    // A phone's screen is not reachable from here, and nothing relaunched has nothing to show.
+    let simulator = build_plat.eq_ignore_ascii_case("ios-simulator");
+    let (screenshot_path, visible_text) = if relaunched && !is_device_platform(build_plat) {
+        capture_screenshot_and_visible_text(
+            repo_real,
+            effective_udid.as_deref(),
+            simulator,
+            hot_port,
+            req.screenshot,
+        )
+    } else {
+        (None, Vec::new())
+    };
 
-    let (ok, reason) = fallback_rebuild_outcome(build_plat, relaunched);
+    let (ok, mut reason) = fallback_rebuild_outcome(build_plat, relaunched);
+    if let (Some(r), Some(err)) = (reason.as_mut(), install_error) {
+        r.push_str(&format!(" ({err})"));
+    }
     Ok(HotReloadResponse {
         requires_full_rebuild: false,
         ok,
@@ -1114,6 +1192,7 @@ async fn run_fallback_incremental_rebuild(
         dylib_path: None,
         module_name: None,
         compiled_files: Vec::new(),
+        install_mode,
     })
 }
 
@@ -1165,6 +1244,7 @@ pub(crate) async fn deliver_ios_device_patch_at(
         dylib_path: Some(res.dylib_path.clone()),
         module_name: Some(res.module_name.clone()),
         compiled_files: res.compiled_files.clone(),
+        install_mode: None,
     };
     let outcome: Result<Value> = async {
         let Some(room) = room.map(str::trim).filter(|r| !r.is_empty()) else {
@@ -1409,6 +1489,7 @@ fn skipped_hot_response(started: Instant, reason: impl Into<String>) -> HotReloa
         dylib_path: None,
         module_name: None,
         compiled_files: Vec::new(),
+        install_mode: None,
     }
 }
 
@@ -1466,7 +1547,9 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
         renew_kept_run_simulator(s);
     }
 
-    let work_dir = resolve_direct_hot_work_dir(&repo_real);
+    // From the AnyView mirror when the running app was built from it (`hot_opaque_stage`).
+    let patch_source = hot_opaque_stage::PatchSource::for_repo(&repo_real);
+    let work_dir = patch_source.work_dir();
     let hot_index_path = work_dir.join("hot-index.json");
     let allow_fallback = req.fallback_rebuild && !req.hook;
 
@@ -1555,6 +1638,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
             dylib_path: None,
             module_name: None,
             compiled_files: Vec::new(),
+            install_mode: None,
         });
     }
 
@@ -1571,7 +1655,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
     let hot_opts = DirectHotPatchOptions {
         run: Default::default(),
         work_dir,
-        file_path: file_path.clone(),
+        file_path: patch_source.file(&file_path),
         scheme_or_target: (!effective_scheme.is_empty()).then(|| effective_scheme.clone()),
         platform: Some(effective_platform.clone()),
         out_dylib: req.out_dylib.clone(),
@@ -1583,6 +1667,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
     let patch_res = tokio::task::spawn_blocking(move || build_direct_hot_dylib(&hot_opts))
         .await
         .context("joining direct hot-patch compile task")?;
+    let patch_res = patch_source.to_repo_result(patch_res);
 
     match patch_res {
         Ok(res) if !res.requires_full_rebuild => {
@@ -1631,6 +1716,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
                     dylib_path: Some(res.dylib_path),
                     module_name: Some(res.module_name),
                     compiled_files: res.compiled_files,
+                    install_mode: None,
                 });
             }
 
@@ -1760,6 +1846,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
                 capture_screenshot_and_visible_text(
                     &repo_real,
                     effective_udid.as_deref(),
+                    effective_platform.eq_ignore_ascii_case("ios-simulator"),
                     effective_hot_port,
                     req.screenshot,
                 )
@@ -1784,6 +1871,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
                 dylib_path: Some(res.dylib_path),
                 module_name: Some(res.module_name),
                 compiled_files: res.compiled_files,
+                install_mode: None,
             })
         }
         Ok(res) => {
@@ -1833,6 +1921,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
                 dylib_path: None,
                 module_name: Some(res.module_name),
                 compiled_files: res.compiled_files,
+                install_mode: None,
             })
         }
         Err(err) => {
@@ -1889,6 +1978,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
                 dylib_path: None,
                 module_name: None,
                 compiled_files: Vec::new(),
+                install_mode: None,
             })
         }
     }

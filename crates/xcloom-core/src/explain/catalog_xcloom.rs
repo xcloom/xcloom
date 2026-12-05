@@ -146,6 +146,20 @@ pub(super) static XCLOOM_CATALOG: &[CatalogRule] = &[
         example: "XCLOOM-DIRECT-SIGNING: physical ios build for target 'App' lacks cached signing credentials; run `xcloom sign import-keychain --team-id ABCDE12345`",
     },
     CatalogRule {
+        id: "XCLOOM-DIRECT-ARCHIVE",
+        codes: &["XCLOOM-DIRECT-ARCHIVE"],
+        severity: Error,
+        priority: 80,
+        title: "Direct Engine Archive Is Incomplete",
+        root_cause: "The `.xcarchive` assembled from Direct Engine products is missing a part an xcodebuild archive has: the root `Info.plist` with `ApplicationProperties.ApplicationPath`, the application under `Products/`, a signature that verifies, or, for device platforms, `embedded.mobileprovision`. XCLoom stops instead of handing on an archive that would fail at export or upload.",
+        commands: &[
+            "xcloom archive --local --engine xcodebuild",
+            "xcloom sign import-keychain --team-id <TEAM_ID> --include-distribution",
+        ],
+        any_of: &[&["xcloom-direct-archive"]],
+        example: "XCLOOM-DIRECT-ARCHIVE: /tmp/App.xcarchive/Products/Applications/App.app has no embedded.mobileprovision",
+    },
+    CatalogRule {
         id: "XCLOOM-SIGNING-LOCAL-ONLY",
         codes: &["XCLOOM-SIGNING-LOCAL-ONLY"],
         severity: Error,

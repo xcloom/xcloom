@@ -1479,3 +1479,40 @@ fn ux_session_start_rejects_ios27_and_localized_springboard_as_root_n0() {
         );
     }
 }
+
+#[test]
+fn explore_and_session_leases_keep_what_the_app_uses() {
+    use super::super::live_backend::explore_slim_plan;
+    let td = tempfile::tempdir().unwrap();
+    let app = td.path().join("Widgets.app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.widgets</string>
+  <key>NSSupportsLiveActivities</key><true/>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let resolved = explore_slim_plan(Some(&app), false);
+    assert_eq!(
+        resolved.source,
+        crate::boot::SlimPlanSource::AppBundle {
+            paths: vec![app.clone()]
+        }
+    );
+    let plan = resolved.plan.expect("an app is analyzed");
+    assert_eq!(plan.mode, "app_bundle");
+    assert!(plan.kept_categories.iter().any(|k| k.id == "widgets"));
+    assert!(!plan.requested);
+    let stock = explore_slim_plan(Some(&app), true);
+    assert_eq!(stock.source, crate::boot::SlimPlanSource::Flags, "--stock");
+    assert!(stock.plan.is_none());
+    for none in [None, Some(td.path().join("Gone.app"))] {
+        let r = explore_slim_plan(none.as_deref(), false);
+        assert_eq!(r.source, crate::boot::SlimPlanSource::Default, "{none:?}");
+        assert!(r.plan.is_none());
+    }
+}

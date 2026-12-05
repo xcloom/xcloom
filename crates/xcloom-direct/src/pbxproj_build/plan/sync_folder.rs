@@ -4,20 +4,11 @@
 use super::build_phases::TargetPhaseInputs;
 use super::target::{ProjectIndex, TargetRef};
 use super::*;
-use crate::unsupported::{unsupported_input_category, UnsupportedInput};
+use crate::unsupported::UnsupportedInput;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-pub struct SyncFolderIssues<'a> {
-    pub unsupported: &'a mut Vec<UnsupportedInput>,
-    pub core_data_models: &'a mut Vec<PathBuf>,
-    pub core_data_mapping_models: &'a mut Vec<PathBuf>,
-    pub interface_builder_files: &'a mut Vec<PathBuf>,
-    pub target_name: &'a str,
-    pub source_root: &'a Path,
-}
 
 fn parse_sync_exception_set_metadata(
     eobj: &PbxValueRef<'_>,
@@ -149,18 +140,20 @@ impl<'a> SyncSkipFiles<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One synchronized folder: its root, the relative paths excluded from the target, per-file
+/// compiler flags, and files the target's settings already name.
+pub struct SyncFolder<'a> {
+    pub root: &'a Path,
+    pub excluded_rels: &'a BTreeSet<String>,
+    pub compiler_flags: &'a BTreeMap<String, Vec<String>>,
+    pub skip_files: SyncSkipFiles<'a>,
+}
+
 fn collect_synchronized_entry(
     p: &Path,
-    parent_dir: &Path,
-    sync_root: &Path,
-    excluded_rels: &BTreeSet<String>,
-    extra_compiler_flags: &BTreeMap<String, Vec<String>>,
-    skip_files: SyncSkipFiles<'_>,
-    sources: &mut Vec<PbxSourceFile>,
-    resources: &mut Vec<PbxResourceItem>,
-    header_dirs: &mut BTreeSet<PathBuf>,
-    issues: &mut SyncFolderIssues<'_>,
+    folder: &SyncFolder<'_>,
+    files: &mut TargetFiles,
+    issues: &mut FileIssues<'_>,
 ) -> Result<()> {
     let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
         return Ok(());
@@ -170,179 +163,63 @@ fn collect_synchronized_entry(
     {
         return Ok(());
     }
-    let rel_opt = sync_rel_from_root(p, sync_root);
+    let rel_opt = sync_rel_from_root(p, folder.root);
     if let Some(ref rel) = rel_opt
-        && is_sync_rel_excluded(rel, excluded_rels)
+        && is_sync_rel_excluded(rel, folder.excluded_rels)
     {
         return Ok(());
     }
-    if skip_files.contains(p) {
+    if folder.skip_files.contains(p) {
         return Ok(());
     }
-    if let Some(cat) = unsupported_input_category(p) {
-        if cat == "core-data-model"
-            && is_momc_model_path(p)
-            && !issues.core_data_models.iter().any(|x| x == p)
-        {
-            issues.core_data_models.push(p.to_path_buf());
-        } else if cat == "core-data-model"
-            && is_mapc_model_path(p)
-            && !issues.core_data_mapping_models.iter().any(|x| x == p)
-        {
-            issues.core_data_mapping_models.push(p.to_path_buf());
-        } else if cat == "interface-builder"
-            && !issues.interface_builder_files.iter().any(|x| x == p)
-        {
-            issues.interface_builder_files.push(p.to_path_buf());
-        } else if cat == "compiled-resource"
-            && is_xcstickers_path(p)
-            && !resources
-                .iter()
-                .any(|r| matches!(r, PbxResourceItem::XcAssets(x) if x == p))
-        {
-            resources.push(PbxResourceItem::XcAssets(p.to_path_buf()));
-        }
-        issues.unsupported.push(UnsupportedInput::new(
-            cat,
-            Some(issues.target_name),
-            display_rel(p, issues.source_root),
-        ));
-        return Ok(());
-    }
-    if p.is_dir() {
-        if fname.ends_with(".lproj") {
-            let lang = fname.trim_end_matches(".lproj");
+    let kind = classify_build_file(p, None);
+    if p.is_dir() && kind == BuildFileKind::Other {
+        if let Some(lang) = fname.strip_suffix(".lproj") {
             let mut subs: Vec<PathBuf> = fs::read_dir(p)?.flatten().map(|e| e.path()).collect();
             subs.sort();
             for sub in subs {
-                if let Some(sub_rel) = sync_rel_from_root(&sub, sync_root)
-                    && is_sync_rel_excluded(&sub_rel, excluded_rels)
+                if let Some(sub_rel) = sync_rel_from_root(&sub, folder.root)
+                    && is_sync_rel_excluded(&sub_rel, folder.excluded_rels)
                 {
                     continue;
                 }
-                if let Some(cat) = unsupported_input_category(&sub) {
-                    if cat == "interface-builder" && !issues.interface_builder_files.contains(&sub)
-                    {
-                        issues.interface_builder_files.push(sub.clone());
-                    }
-                    issues.unsupported.push(UnsupportedInput::new(
-                        cat,
-                        Some(issues.target_name),
-                        display_rel(&sub, issues.source_root),
-                    ));
-                    continue;
-                }
-                if sub.is_file() {
-                    let item = PbxResourceItem::LocalizedFile {
-                        lang: lang.to_string(),
-                        path: sub,
-                    };
-                    if !resources.contains(&item) {
-                        resources.push(item);
-                    }
+                if sub.is_file() || classify_build_file(&sub, None) != BuildFileKind::Other {
+                    files.add_localized(lang, &sub, issues);
                 }
             }
             return Ok(());
         }
-        if fname.ends_with(".xcassets") {
-            let item = PbxResourceItem::XcAssets(p.to_path_buf());
-            if !resources.contains(&item) {
-                resources.push(item);
+        if !fname.ends_with(".bundle") {
+            let mut entries: Vec<PathBuf> = fs::read_dir(p)?.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for e in entries {
+                collect_synchronized_entry(&e, folder, files, issues)?;
             }
             return Ok(());
         }
-        if fname.ends_with(".bundle") {
-            let item = PbxResourceItem::BundleFile(p.to_path_buf());
-            if !resources.contains(&item) {
-                resources.push(item);
-            }
-            return Ok(());
-        }
-        collect_synchronized_folder_with_exceptions(
-            p,
-            sync_root,
-            excluded_rels,
-            extra_compiler_flags,
-            skip_files,
-            sources,
-            resources,
-            header_dirs,
-            issues,
-        )?;
-        return Ok(());
     }
-    if let Some(lang) = SourceLanguage::from_path(p) {
-        if !sources.iter().any(|s| s.path == p) {
-            let compiler_flags = rel_opt
-                .as_deref()
-                .and_then(|r| extra_compiler_flags.get(r))
-                .cloned()
-                .unwrap_or_default();
-            sources.push(PbxSourceFile {
-                path: p.to_path_buf(),
-                language: lang,
-                compiler_flags,
-            });
-        }
-        return Ok(());
-    }
-    let ext = p
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(ext.as_str(), "h" | "hh" | "hpp" | "hxx" | "inc" | "def") {
-        header_dirs.insert(parent_dir.to_path_buf());
-        return Ok(());
-    }
-    if matches!(ext.as_str(), "entitlements" | "pch" | "modulemap") {
-        return Ok(());
-    }
-    let before = resources.len();
-    classify_resource_path(
-        p,
-        resources,
-        issues.unsupported,
-        issues.target_name,
-        issues.source_root,
-    );
-    if resources.len() == before + 1 {
-        let added = resources.last().unwrap();
-        if resources[..before].contains(added) {
-            resources.pop();
-        }
-    }
+    let compiler_flags = rel_opt
+        .as_deref()
+        .and_then(|r| folder.compiler_flags.get(r))
+        .cloned()
+        .unwrap_or_default();
+    files.add(p, kind, FilePhase::Folder, compiler_flags, issues);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn collect_synchronized_folder_with_exceptions(
-    dir: &Path,
-    sync_root: &Path,
-    excluded_rels: &BTreeSet<String>,
-    extra_compiler_flags: &BTreeMap<String, Vec<String>>,
-    skip_files: SyncSkipFiles<'_>,
-    sources: &mut Vec<PbxSourceFile>,
-    resources: &mut Vec<PbxResourceItem>,
-    header_dirs: &mut BTreeSet<PathBuf>,
-    issues: &mut SyncFolderIssues<'_>,
+/// Every member of `folder` (minus its exclusions) into `files`.
+pub fn collect_synchronized_folder(
+    folder: &SyncFolder<'_>,
+    files: &mut TargetFiles,
+    issues: &mut FileIssues<'_>,
 ) -> Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let p = entry.path();
-        collect_synchronized_entry(
-            &p,
-            dir,
-            sync_root,
-            excluded_rels,
-            extra_compiler_flags,
-            skip_files,
-            sources,
-            resources,
-            header_dirs,
-            issues,
-        )?;
+    let mut entries: Vec<PathBuf> = fs::read_dir(folder.root)?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for e in entries {
+        collect_synchronized_entry(&e, folder, files, issues)?;
     }
     Ok(())
 }
@@ -356,7 +233,6 @@ impl ProjectIndex<'_> {
         target: &TargetRef<'_>,
         sync_skip_files: SyncSkipFiles<'_>,
         inputs: &mut TargetPhaseInputs,
-        target_header_dirs: &mut BTreeSet<PathBuf>,
         unsupported_inputs: &mut Vec<UnsupportedInput>,
     ) -> Result<()> {
         let Self {
@@ -427,20 +303,16 @@ impl ProjectIndex<'_> {
                         }
                     }
                     if dir.is_dir() {
-                        collect_synchronized_folder_with_exceptions(
-                            &dir,
-                            &dir,
-                            &excluded_rels,
-                            &extra_compiler_flags,
-                            sync_skip_files,
-                            &mut inputs.sources,
-                            &mut inputs.resources,
-                            target_header_dirs,
-                            &mut SyncFolderIssues {
+                        collect_synchronized_folder(
+                            &SyncFolder {
+                                root: &dir,
+                                excluded_rels: &excluded_rels,
+                                compiler_flags: &extra_compiler_flags,
+                                skip_files: sync_skip_files,
+                            },
+                            &mut inputs.files,
+                            &mut FileIssues {
                                 unsupported: unsupported_inputs,
-                                core_data_models: &mut inputs.core_data_models,
-                                core_data_mapping_models: &mut inputs.core_data_mapping_models,
-                                interface_builder_files: &mut inputs.interface_builder_files,
                                 target_name: name,
                                 source_root,
                             },
@@ -474,11 +346,14 @@ impl ProjectIndex<'_> {
                     &mut inputs.public_headers,
                     &mut inputs.private_headers,
                 )?;
-                let mut sync_issues = SyncFolderIssues {
+                let folder = SyncFolder {
+                    root: dir,
+                    excluded_rels: &empty_excluded,
+                    compiler_flags: &extra_compiler_flags,
+                    skip_files: sync_skip_files,
+                };
+                let mut sync_issues = FileIssues {
                     unsupported: unsupported_inputs,
-                    core_data_models: &mut inputs.core_data_models,
-                    core_data_mapping_models: &mut inputs.core_data_mapping_models,
-                    interface_builder_files: &mut inputs.interface_builder_files,
                     target_name: name,
                     source_root,
                 };
@@ -492,17 +367,10 @@ impl ProjectIndex<'_> {
                     if !entry_path.exists() {
                         continue;
                     }
-                    let parent_dir = entry_path.parent().unwrap_or(dir);
                     collect_synchronized_entry(
                         &entry_path,
-                        parent_dir,
-                        dir,
-                        &empty_excluded,
-                        &extra_compiler_flags,
-                        sync_skip_files,
-                        &mut inputs.sources,
-                        &mut inputs.resources,
-                        target_header_dirs,
+                        &folder,
+                        &mut inputs.files,
                         &mut sync_issues,
                     )?;
                 }

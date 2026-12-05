@@ -167,3 +167,220 @@ fn tool_output_parses_and_reports_failures() {
     assert!(parse_ocr_tool_output(b"not json").is_err());
     assert!(read_png_text(b"", 0.0).is_err());
 }
+
+/// Vision reads the two sides of one `LabeledContent` / `Form` row as one wide line. Each side
+/// is matched by the part of that line that reads as its own label, and only that part decides
+/// whether it is cut.
+#[test]
+fn merged_row_line_matches_each_side_by_its_own_span() {
+    let page = OcrPage {
+        lines: vec![
+            line("Name John Appleseed", 20.0, 100.0, 353.0, 20.0),
+            line("Email john.appleseed@exam…", 20.0, 150.0, 353.0, 20.0),
+        ],
+    };
+    let left = read_drawn_text(&page, &text("Name", 20.0, 98.0, 48.0, 24.0));
+    assert!(
+        matches!(&left, DrawnText::Fits { read } if read == "Name"),
+        "{left:?}"
+    );
+    let right = read_drawn_text(&page, &text("John Appleseed", 250.0, 98.0, 123.0, 24.0));
+    assert!(
+        matches!(&right, DrawnText::Fits { read } if read == "John Appleseed"),
+        "{right:?}"
+    );
+    // The value is cut; the label next to it on the same line is not.
+    let label = read_drawn_text(&page, &text("Email", 20.0, 148.0, 48.0, 24.0));
+    assert!(matches!(label, DrawnText::Fits { .. }), "{label:?}");
+    let value = read_drawn_text(
+        &page,
+        &text("john.appleseed@example.com", 200.0, 148.0, 173.0, 24.0),
+    );
+    assert!(matches!(value, DrawnText::Truncated { .. }), "{value:?}");
+}
+
+#[test]
+fn row_line_that_only_grazes_a_frame_is_not_matched() {
+    // Vertical overlap under half the shorter height: a neighbouring row, not this one.
+    let page = OcrPage {
+        lines: vec![line("Name John Appleseed", 20.0, 100.0, 353.0, 20.0)],
+    };
+    let below = read_drawn_text(&page, &text("Name", 20.0, 115.0, 48.0, 24.0));
+    assert!(below.is_unread(), "{below:?}");
+}
+
+#[test]
+fn screenshot_scale_requires_matching_axes() {
+    let cases: [(u32, u32, f64, f64, Option<f64>); 5] = [
+        (1179, 2556, 393.0, 852.0, Some(3.0)),
+        (750, 1334, 375.0, 667.0, Some(2.0)),
+        // Landscape PNG for a portrait viewport: x says 6.5, y says 1.38.
+        (2556, 1179, 393.0, 852.0, None),
+        (1179, 2556, 0.0, 852.0, None),
+        (1179, 2556, 393.0, 0.0, None),
+    ];
+    for (pw, ph, vw, vh, want) in cases {
+        let got = screenshot_scale(pw, ph, vw, vh);
+        match want {
+            Some(s) => assert!(
+                matches!(got, Ok(v) if (v - s).abs() < 1e-9),
+                "{pw}x{ph} on {vw}x{vh}: {got:?}"
+            ),
+            None => assert!(got.is_err(), "{pw}x{ph} on {vw}x{vh}: {got:?}"),
+        }
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend_from_slice(&2556u32.to_be_bytes());
+    png.extend_from_slice(&1179u32.to_be_bytes());
+    let ocr = ScreenOcr::read_screenshot(&png, 393.0, 852.0);
+    assert!(
+        matches!(&ocr, ScreenOcr::Unavailable(why) if why.contains("orientation")),
+        "{ocr:?}"
+    );
+}
+
+/// A 400 pt wide row line at y 100..120; the frames below sit away from its center and share
+/// little of its area, so only the same-row rule can match them.
+fn row_line_page() -> OcrPage {
+    OcrPage {
+        lines: vec![line("Name John Appleseed", 0.0, 100.0, 400.0, 20.0)],
+    }
+}
+
+#[test]
+fn same_row_needs_vertical_overlap_of_half_the_shorter_height_below() {
+    // Shorter height is the line's 20 pt; 9.9 pt of overlap is under half of it.
+    assert!(lines_in_frame(&row_line_page(), 300.0, 110.1, 40.0, 24.0).is_empty());
+}
+
+#[test]
+fn same_row_matches_at_exactly_half_the_shorter_height() {
+    assert_eq!(
+        lines_in_frame(&row_line_page(), 300.0, 110.0, 40.0, 24.0).len(),
+        1
+    );
+}
+
+#[test]
+fn same_row_needs_horizontal_overlap_of_half_the_frame_width_below() {
+    // A 40 pt frame starting at x 380.1 shares 19.9 pt with the line (half is 20).
+    assert!(lines_in_frame(&row_line_page(), 380.1, 100.0, 40.0, 20.0).is_empty());
+}
+
+#[test]
+fn same_row_matches_at_exactly_half_the_frame_width() {
+    assert_eq!(
+        lines_in_frame(&row_line_page(), 380.0, 100.0, 40.0, 20.0).len(),
+        1
+    );
+}
+
+/// One wide line holding both sides of a row, and the frame of the side `label` names.
+fn side_of_row(line_text: &str, label: &str, x: f64, w: f64) -> DrawnText {
+    let page = OcrPage {
+        lines: vec![line(line_text, 0.0, 100.0, 400.0, 20.0)],
+    };
+    read_drawn_text(&page, &text(label, x, 98.0, w, 24.0))
+}
+
+#[test]
+fn row_span_of_cjk_text_without_spaces_is_split_on_char_boundaries() {
+    let drawn = side_of_row("你好世界", "你好", 0.0, 60.0);
+    assert!(
+        matches!(&drawn, DrawnText::Fits { read } if read == "你好"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn row_span_of_cjk_words_is_split_on_char_boundaries() {
+    let drawn = side_of_row("地址 北京市", "北京市", 300.0, 100.0);
+    assert!(
+        matches!(&drawn, DrawnText::Fits { read } if read == "北京市"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn row_span_of_arabic_text_is_split_on_char_boundaries() {
+    let drawn = side_of_row("الاسم محمد علي", "الاسم", 300.0, 100.0);
+    assert!(
+        matches!(&drawn, DrawnText::Fits { read } if read == "الاسم"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn row_span_next_to_an_emoji_is_split_on_char_boundaries() {
+    let drawn = side_of_row("Status 🚀 Launch ready", "Launch ready", 250.0, 150.0);
+    assert!(
+        matches!(&drawn, DrawnText::Fits { read } if read == "Launch ready"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn row_span_ending_in_the_ellipsis_character_is_cut() {
+    let drawn = side_of_row("Contact Email a…", "Email address", 200.0, 200.0);
+    assert!(
+        matches!(&drawn, DrawnText::Truncated { read } if read == "Email a…"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn row_span_keeps_trailing_ascii_dots_after_cjk_text() {
+    let drawn = side_of_row(
+        "地址北京市朝阳区...",
+        "北京市朝阳区建国路八十八号",
+        100.0,
+        300.0,
+    );
+    assert!(
+        matches!(&drawn, DrawnText::Truncated { read } if read.ends_with("...")),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn a_zero_height_line_or_frame_never_shares_a_row() {
+    // A line with no height 500 pt below the frame, and a frame with no height.
+    let flat = OcrPage {
+        lines: vec![line("Footer", 0.0, 600.0, 400.0, 0.0)],
+    };
+    assert!(lines_in_frame(&flat, 0.0, 100.0, 400.0, 20.0).is_empty());
+    let page = OcrPage {
+        lines: vec![line("Footer", 0.0, 600.0, 400.0, 20.0)],
+    };
+    assert!(lines_in_frame(&page, 0.0, 100.0, 400.0, 0.0).is_empty());
+}
+
+#[test]
+fn reading_order_is_a_total_order_on_a_staircase_of_rows() {
+    // Each line is on the same row as its neighbours (9 pt apart, 20 pt tall) but not as the
+    // next one down: pairwise "same row" is not transitive.
+    let lines: Vec<OcrLine> = (0..48)
+        .map(|i| {
+            line(
+                &format!("w{i}"),
+                1000.0 - 10.0 * i as f64,
+                9.0 * i as f64,
+                8.0,
+                20.0,
+            )
+        })
+        .collect();
+    let page = OcrPage {
+        lines: lines.clone(),
+    };
+    let got: Vec<&str> = lines_in_frame(&page, 0.0, 0.0, 2000.0, 2000.0)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    // Rows start at the top line and take the next line while it is within half a height of
+    // the row's first line: pairs (0,1), (2,3), ... each read left to right.
+    let want: Vec<String> = (0..24)
+        .flat_map(|r| [format!("w{}", 2 * r + 1), format!("w{}", 2 * r)])
+        .collect();
+    assert_eq!(got, want);
+}

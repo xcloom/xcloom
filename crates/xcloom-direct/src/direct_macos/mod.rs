@@ -11,13 +11,16 @@ mod bundle;
 #[cfg(test)]
 mod cas_relocation_tests;
 mod clang_compile;
+mod clang_settings;
 mod cocoapods;
 #[cfg(test)]
 mod cocoapods_tests;
+mod copy_files_embed;
 mod core_budget;
 #[cfg(test)]
 mod deployment_target_tests;
 mod eligibility;
+mod entitlement_settings;
 mod explicit_modules;
 mod explicit_scan_cache;
 mod extra_compilers;
@@ -26,8 +29,11 @@ mod hot;
 #[cfg(test)]
 mod hotpath_tests;
 mod hybrid_delegate;
+mod infoplist_preprocess;
 mod keys;
 mod link;
+mod link_settings;
+mod metal_settings;
 mod non_app;
 mod objc_fw;
 mod pbx_cache;
@@ -36,6 +42,7 @@ mod perfile_cas;
 mod preflight;
 mod receipt;
 mod resources;
+mod setting_registry;
 mod signing;
 mod spm_build;
 mod spm_pkg_build;
@@ -48,6 +55,7 @@ mod swift_batch;
 mod swift_compile;
 #[cfg(test)]
 mod swift_compile_tests;
+mod swift_settings;
 mod swift_testing_runner;
 #[cfg(test)]
 mod tests;
@@ -96,6 +104,7 @@ pub use tests_build::{
     build_macos_direct_tests, direct_no_cache_env_enabled, BuiltDirectTestBundle,
     MacosDirectTestBuildOptions, MacosDirectTestBuildResult, XCLOOM_DIRECT_NO_CACHE_ENV,
 };
+pub(crate) use toolchain::apply_extra_build_settings_to_targets;
 pub use toolchain::SDK_DEFAULT_DEPLOYMENT_TARGET_WARNING;
 pub use toolchain::{
     developer_dir_has_mapc, macos_direct_target_triple, macos_direct_target_triple_for_arch,
@@ -150,21 +159,20 @@ use swift_abi::*;
 use swift_batch::*;
 use swift_compile::*;
 use toolchain::{
-    actool_platform_name, append_dedup_plugin_args, apply_extra_build_settings_to_targets,
-    cached_diag_sidecar_path, catalog_contains_named_set, clang_unhashed_debug_prefix_flags,
-    dedup_compiler_diagnostics, diagnostic_matches_source_rel,
-    discover_macos_direct_frontend_plugin_args, effective_jobs, frontend_sdk_canon_args,
-    macos_direct_target_arch, parse_direct_compiler_warnings, perf_core_jobs, platform_sdk_relpath,
-    read_cached_sidecar_diagnostics, resolve_direct_macos_sandbox_and_policy,
-    resolve_effective_developer_dir, resolve_effective_link_lto_mode, resolve_linker_opt_flag,
-    resolve_llvm_lto_mode, resolve_local_index_store_path, resolve_swift_lto_mode,
-    resolve_target_devices, resolve_target_min_os, run_direct_tool_ctx,
-    run_direct_tool_ctx_capture, run_direct_tool_with_sandbox,
-    run_direct_tool_with_sandbox_capture, sdk_default_deployment_target_note, set_path_mtime,
-    spawn_cold_sdk_pcm_prewarm, swiftc_args_to_frontend_args,
-    target_application_extension_api_only, target_supports_platform, test_framework_search_dirs,
-    testing_swift_flags, validate_direct_flags_with_policy, wait_pcm_ready,
-    write_cached_sidecar_diagnostics, LlvmLtoMode, SpmBuildTuning, NEXT_STAGE_SEQ,
+    actool_platform_name, append_dedup_plugin_args, cached_diag_sidecar_path,
+    catalog_contains_named_set, clang_unhashed_debug_prefix_flags, dedup_compiler_diagnostics,
+    diagnostic_matches_source_rel, discover_macos_direct_frontend_plugin_args, effective_jobs,
+    frontend_sdk_canon_args, macos_direct_target_arch, parse_direct_compiler_warnings,
+    perf_core_jobs, platform_sdk_relpath, read_cached_sidecar_diagnostics,
+    resolve_direct_macos_sandbox_and_policy, resolve_effective_developer_dir,
+    resolve_effective_link_lto_mode, resolve_linker_opt_flag, resolve_llvm_lto_mode,
+    resolve_local_index_store_path, resolve_swift_lto_mode, resolve_target_devices,
+    resolve_target_min_os, run_direct_tool_ctx, run_direct_tool_ctx_capture,
+    run_direct_tool_with_sandbox, run_direct_tool_with_sandbox_capture,
+    sdk_default_deployment_target_note, set_path_mtime, spawn_cold_sdk_pcm_prewarm,
+    swiftc_args_to_frontend_args, target_application_extension_api_only, target_supports_platform,
+    test_framework_search_dirs, testing_swift_flags, validate_direct_flags_with_policy,
+    wait_pcm_ready, write_cached_sidecar_diagnostics, LlvmLtoMode, SpmBuildTuning, NEXT_STAGE_SEQ,
 };
 use watch::*;
 use xcloom_core::cas_entry::PublishMeta;

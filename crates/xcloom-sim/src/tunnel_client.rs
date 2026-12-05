@@ -778,10 +778,12 @@ impl EdgeTunnelHostClient {
         let status = resp.status();
         if !status.is_success() {
             let err_body = read_error_text(resp).await;
-            bail!(
-                "creating edge relay room at {base} failed (HTTP {status}): {}",
-                err_body.trim()
-            );
+            return Err(xcloom_core::edge_tunnel::RelayHttpStatus {
+                action: format!("creating edge relay room at {base}"),
+                status: status.as_u16(),
+                body: err_body.trim().to_string(),
+            }
+            .into());
         }
 
         let created_json: serde_json::Value =

@@ -103,7 +103,7 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
     stat_cache: Option<&StatHashCache>,
 ) -> Result<String> {
     let mut h = Sha256::new();
-    h.update(b"xcloom-direct-res-bundle-v3\0");
+    h.update(b"xcloom-direct-res-bundle-v4\0");
     h.update(tc.platform.as_str().as_bytes());
     h.update(b"\0");
     h.update(min_os.as_bytes());
@@ -144,6 +144,22 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
                 .as_bytes(),
         );
         h.update(b"\0");
+    }
+
+    // The Metal library also depends on the target's MTL_* settings and on every header its
+    // sources can include (`metal_settings`), which are not resources themselves.
+    if !target.metal_sources.is_empty() {
+        let args = crate::direct_macos::metal_settings::setting_args(
+            &target.build_settings,
+            tc.platform,
+            source_root,
+        )
+        .unwrap_or_default();
+        for a in args {
+            h.update(b"mtl:");
+            h.update(crate::pbxproj_build::normalize_cache_key_arg(&a, source_root).as_bytes());
+            h.update(b"\0");
+        }
     }
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
@@ -196,6 +212,13 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
         if m.is_file() {
             entries.push((format!("METAL:{}", display_rel(m, source_root)), m.clone()));
         }
+    }
+    for hdr in crate::direct_macos::metal_settings::header_inputs(
+        &target.build_settings,
+        &target.metal_sources,
+        source_root,
+    ) {
+        entries.push((format!("METALHDR:{}", display_rel(&hdr, source_root)), hdr));
     }
     for cdm in &target.core_data_models {
         let rel = display_rel(cdm, source_root);
@@ -437,7 +460,15 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
         });
 
         let metal_h = (!target.metal_sources.is_empty()).then(|| {
-            s.spawn(move || compile_metal_to_cas(&target.metal_sources, source_root, min_os, ctx))
+            s.spawn(move || {
+                compile_metal_to_cas(
+                    &target.metal_sources,
+                    &target.build_settings,
+                    source_root,
+                    min_os,
+                    ctx,
+                )
+            })
         });
 
         let momc_h = (!target.core_data_models.is_empty()).then(|| {

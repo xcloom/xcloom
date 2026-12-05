@@ -994,3 +994,164 @@ fn apple_system_keychain_group_keeps_its_name_and_needs_the_profile_grant() {
         ["ABCDE12345.com.example.FoodTruck"]
     );
 }
+
+/// Each bundle plan notes what intersecting its entitlements with its profile removed: the
+/// nested `.appex` from its own compiled entitlements, the app from the override.
+#[test]
+fn bundle_plans_note_the_entitlements_their_profiles_do_not_grant() {
+    let td = tempfile::tempdir().unwrap();
+    let app_dir = td.path().join("Host.app");
+    let appex_dir = app_dir.join("PlugIns/Widget.appex");
+    fs::create_dir_all(&appex_dir).unwrap();
+    let macho = crate::tests::synth_macho_64(0x0100_000c, 2);
+    for (dir, bid, exec) in [
+        (&app_dir, "com.example.Host", "Host"),
+        (&appex_dir, "com.example.Host.Widget", "Widget"),
+    ] {
+        let mut pl = Dictionary::new();
+        pl.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(bid.into()),
+        );
+        pl.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String(exec.into()),
+        );
+        plist::Value::Dictionary(pl)
+            .to_file_xml(dir.join("Info.plist"))
+            .unwrap();
+        fs::write(dir.join(exec), &macho).unwrap();
+    }
+    let weatherkit = || {
+        let mut d = Dictionary::new();
+        d.insert(
+            "com.apple.developer.weatherkit".into(),
+            plist::Value::Boolean(true),
+        );
+        d
+    };
+    let mut compiled = BTreeMap::new();
+    compiled.insert(appex_dir.clone(), weatherkit());
+    crate::sign_app_tree_pure(
+        &app_dir,
+        "TEAM123456",
+        &compiled,
+        &crate::SigningMaterial::AdHoc,
+    )
+    .unwrap();
+    assert!(read_bundle_embedded_entitlements(&appex_dir)
+        .contains_key("com.apple.developer.weatherkit"));
+
+    let prof = |app_id: &str| {
+        ProvisioningProfileMeta::from_bytes(make_test_profile(
+            "TEAM123456",
+            app_id,
+            &["UDID-1"],
+            &[],
+        ))
+        .unwrap()
+    };
+    let plans = prepare_macos_codesign_bundle_plans(
+        &app_dir,
+        &prof("TEAM123456.com.example.Host"),
+        &[prof("TEAM123456.com.example.Host.Widget")],
+        "TEAM123456",
+        "com.example.Host",
+        Some(&weatherkit()),
+        None,
+        None,
+    )
+    .unwrap();
+    for plan in &plans {
+        assert_eq!(
+            plan.entitlement_changes,
+            ["removed `com.apple.developer.weatherkit` (profile 'Dev Profile' does not grant it)"],
+            "{}",
+            plan.bundle_path.display()
+        );
+        assert!(!plan
+            .entitlements
+            .contains_key("com.apple.developer.weatherkit"));
+    }
+    assert_eq!(plans.len(), 2);
+}
+
+/// A profile that lists no keychain groups grants none: the key is dropped (the app's own group
+/// needs no entry), so the result passes the installability check.
+#[test]
+fn keychain_groups_without_a_profile_grant_are_dropped() {
+    let mut prof_ent = Dictionary::new();
+    prof_ent.insert(
+        "application-identifier".into(),
+        plist::Value::String("ABCDE12345.com.example.App.dev".into()),
+    );
+    prof_ent.insert(
+        "com.apple.developer.team-identifier".into(),
+        plist::Value::String("ABCDE12345".into()),
+    );
+    let prof = profile_with_entitlements("ABCDE12345", prof_ent);
+    let mut compiled = Dictionary::new();
+    compiled.insert(
+        "keychain-access-groups".into(),
+        string_array(&[
+            "$(AppIdentifierPrefix)com.example.App.dev",
+            "$(AppIdentifierPrefix)com.example.shared",
+            "com.apple.token",
+        ]),
+    );
+    let out = resolve_entitlements_intersected_with_profile(
+        &compiled,
+        &prof,
+        "ABCDE12345",
+        "com.example.App.dev",
+        false,
+    );
+    assert!(!out.contains_key("keychain-access-groups"), "{out:?}");
+    assert!(
+        crate::entitlement_violations(&out, &prof.entitlements).is_empty(),
+        "{:?}",
+        crate::entitlement_violations(&out, &prof.entitlements)
+    );
+    let notes = crate::entitlement_narrowing_notes(&compiled, &out, "Groups Dev");
+    assert_eq!(
+        notes,
+        ["removed `keychain-access-groups` (profile 'Groups Dev' does not grant it)"]
+    );
+}
+
+/// Notes say what changed against what the bundle was built with, and nothing for a bundle
+/// built without entitlements.
+#[test]
+fn entitlement_notes_report_removals_changes_and_additions_truthfully() {
+    let mut before = Dictionary::new();
+    before.insert("aps-environment".into(), "production".into());
+    before.insert("com.apple.developer.weatherkit".into(), true.into());
+    before.insert(
+        "com.apple.security.application-groups".into(),
+        string_array(&["group.a", "group.b"]),
+    );
+    before.insert("application-identifier".into(), "T.old".into());
+    let mut after = Dictionary::new();
+    after.insert("aps-environment".into(), "development".into());
+    after.insert(
+        "com.apple.security.application-groups".into(),
+        string_array(&["group.a"]),
+    );
+    after.insert("beta-reports-active".into(), true.into());
+    after.insert("application-identifier".into(), "T.new".into());
+    after.insert("get-task-allow".into(), true.into());
+    let notes = crate::entitlement_narrowing_notes(&before, &after, "P");
+    assert_eq!(
+        notes,
+        [
+            "changed `aps-environment` from `production` to `development` (profile 'P' grants only that)",
+            "removed `com.apple.developer.weatherkit` (profile 'P' does not grant it)",
+            "narrowed `com.apple.security.application-groups` to what profile 'P' grants",
+            "added `beta-reports-active` (profile 'P' sets it)",
+        ]
+    );
+    assert!(
+        crate::entitlement_narrowing_notes(&Dictionary::new(), &after, "P").is_empty(),
+        "an unsigned build asked for nothing, so nothing was removed"
+    );
+}

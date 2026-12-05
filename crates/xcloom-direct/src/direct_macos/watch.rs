@@ -1394,6 +1394,7 @@ pub(super) fn build_embedded_watchos_companion_direct(
         opts.code_sign,
         effective_team,
         signing_material,
+        &xcloom_sign::SignSettings::default(),
         BundleSignMode::CasTree {
             cas_root: watch_cas_root,
             cas_subdir: "signed-watch-app",

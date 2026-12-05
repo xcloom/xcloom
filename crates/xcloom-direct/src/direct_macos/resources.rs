@@ -1250,8 +1250,11 @@ pub(super) fn write_bundle_info_plist_file(
     }
 }
 
+/// `settings`: the target's build settings (empty for SwiftPM targets, which have none of the
+/// `MTL_*` settings).
 pub(super) fn compile_metal_to_cas(
     metal_files: &[PathBuf],
+    settings: &BTreeMap<String, String>,
     source_root: &Path,
     min_os: &str,
     ctx: &DirectBuildCtx<'_>,
@@ -1263,8 +1266,30 @@ pub(super) fn compile_metal_to_cas(
         return Ok(None);
     }
     let metal = resolve_metal_compiler_bin(tc)?;
+    let setting_args = super::metal_settings::setting_args(settings, tc.platform, source_root)
+        .map_err(|(k, v)| {
+            anyhow::anyhow!("{k} = {v} is not a Metal setting value the engine knows")
+        })?;
+    validate_direct_flags_with_policy(
+        &setting_args,
+        crate::flag_policy::FlagDialect::Clang,
+        source_root,
+        ctx.flag_policy,
+        "MTL_HEADER_SEARCH_PATHS / MTL_COMPILER_FLAGS",
+    )?;
     let mut h = Sha256::new();
-    h.update(b"xcloom-direct-metal-v3\0");
+    h.update(b"xcloom-direct-metal-v4\0");
+    if super::metal_settings::records_source_paths(&setting_args) {
+        // Debug info records the sources' paths: no sharing across checkouts.
+        h.update(b"root:");
+        h.update(source_root.as_os_str().as_encoded_bytes());
+        h.update(b"\0");
+    }
+    for a in &setting_args {
+        h.update(b"arg:");
+        h.update(crate::pbxproj_build::normalize_cache_key_arg(a, source_root).as_bytes());
+        h.update(b"\0");
+    }
     h.update(tc.platform.as_str().as_bytes());
     h.update(b"\0");
     h.update(min_os.as_bytes());
@@ -1290,32 +1315,19 @@ pub(super) fn compile_metal_to_cas(
             include_dirs.insert(parent.to_path_buf());
         }
     }
-    // Hash any sibling `.h` shader headers via `stat_cache` so `#include "ShaderTypes.h"` edits
-    // invalidate both Metal CAS and top-level build receipts.
-    let mut header_paths: Vec<PathBuf> = Vec::new();
-    for dir in &include_dirs {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("h"))
-                {
-                    header_paths.push(p);
-                }
-            }
-        }
-    }
-    header_paths.sort();
-    for hp in &header_paths {
+    // Every file the compile can include (next to the sources and under
+    // MTL_HEADER_SEARCH_PATHS), so a header edit misses the cache; the build receipt lists the
+    // same files (`metal_settings::header_inputs`).
+    for hp in super::metal_settings::header_inputs(settings, metal_files, source_root) {
         h.update(b"hdr:");
-        h.update(display_rel(hp, source_root).as_bytes());
+        h.update(display_rel(&hp, source_root).as_bytes());
         h.update(b"\0");
-        if let Ok((len, dig)) = ctx.stat_cache.hash_file(hp) {
-            h.update(len.to_le_bytes());
-            h.update(dig);
-        }
+        let (len, dig) = ctx
+            .stat_cache
+            .hash_file(&hp)
+            .with_context(|| format!("reading {}", hp.display()))?;
+        h.update(len.to_le_bytes());
+        h.update(dig);
     }
     let key = hex::encode(h.finalize());
     let cas_lib = cache_dir.join("metal").join(&key).join("default.metallib");
@@ -1336,6 +1348,7 @@ pub(super) fn compile_metal_to_cas(
         if let Some(min_flag) = metal_min_os_flag(tc.platform, min_os) {
             args.push(min_flag);
         }
+        args.extend(setting_args.iter().cloned());
         for inc in &include_dirs {
             args.push("-I".into());
             args.push(inc.display().to_string());
@@ -1377,7 +1390,10 @@ pub(super) fn compile_metal_cached(
     min_os: &str,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<Option<String>> {
-    let Some((key, cas_lib)) = compile_metal_to_cas(metal_files, source_root, min_os, ctx)? else {
+    let no_settings = BTreeMap::new();
+    let Some((key, cas_lib)) =
+        compile_metal_to_cas(metal_files, &no_settings, source_root, min_os, ctx)?
+    else {
         return Ok(None);
     };
     materialize_metal_cas(&cas_lib, dest_bundle_dir)?;
@@ -1387,6 +1403,7 @@ pub(super) fn compile_metal_cached(
 #[cfg(test)]
 mod resource_parity_tests {
     use super::*;
+
     use xcloom_core::toolchain::SdkManifest;
 
     fn test_manifest(platform: ApplePlatform) -> SdkManifest {
@@ -2576,6 +2593,7 @@ mod alternate_app_icon_resource_tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
@@ -2583,6 +2601,7 @@ mod alternate_app_icon_resource_tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),

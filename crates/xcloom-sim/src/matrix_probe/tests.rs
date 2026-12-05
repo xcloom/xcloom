@@ -463,3 +463,32 @@ fn matrix_probe_objc_compiles_cleanly_for_iphonesimulator() {
         crate::runtime_launch::MachOBuildPlatform::IosSimulator
     );
 }
+
+#[test]
+fn compact_info_comes_from_one_device_listing() {
+    let doc = serde_json::json!({"devices": {
+        "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+            {"udid": "AAAA0000-0000-4000-8000-000000000001", "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17"}
+        ],
+        "com.apple.CoreSimulator.SimRuntime.iOS-27-3": [
+            {"udid": "1B798A1C-DABC-4E77-ADA2-682139C70732", "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation"}
+        ]
+    }});
+    let info = super::compact_device::compact_info_from_listing(
+        &doc,
+        "1B798A1C-DABC-4E77-ADA2-682139C70732",
+    );
+    assert_eq!(
+        info.device_type,
+        "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation"
+    );
+    assert_eq!(
+        info.runtime.as_deref(),
+        Some("com.apple.CoreSimulator.SimRuntime.iOS-27-3")
+    );
+    assert!(!info.created);
+    let gone = super::compact_device::compact_info_from_listing(&doc, "missing");
+    assert_eq!((gone.device_type.as_str(), gone.runtime), ("", None));
+    let empty = super::compact_device::compact_info_from_listing(&serde_json::Value::Null, "x");
+    assert_eq!(empty.udid, "x");
+}

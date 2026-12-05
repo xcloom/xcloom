@@ -697,6 +697,11 @@ where
                     *dep = new_dep.clone();
                 }
             }
+            for dep in &mut t.dep_keep_headers {
+                if let Some(new_dep) = id_remap.get(dep) {
+                    *dep = new_dep.clone();
+                }
+            }
             if !t.dep_embed_subdirs.is_empty() {
                 t.dep_embed_subdirs = std::mem::take(&mut t.dep_embed_subdirs)
                     .into_iter()
@@ -1055,6 +1060,11 @@ where
                 t.id = new_id.clone();
             }
             for dep in &mut t.dependency_target_ids {
+                if let Some(new_dep) = id_remap.get(dep) {
+                    *dep = new_dep.clone();
+                }
+            }
+            for dep in &mut t.dep_keep_headers {
                 if let Some(new_dep) = id_remap.get(dep) {
                     *dep = new_dep.clone();
                 }

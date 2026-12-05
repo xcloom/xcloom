@@ -917,7 +917,9 @@ fn normalize_keychain_groups_for_bundle(
     bundle_id: &str,
     profile: &ProvisioningProfileMeta,
 ) -> Option<Value> {
-    let prof_groups = profile.entitlements.get("keychain-access-groups");
+    // A profile without the key grants no group to list: the app's own group needs no entry,
+    // and one written anyway fails `entitlement_violations` and `installd`.
+    let prof_groups = profile.entitlements.get("keychain-access-groups")?;
     let concrete_default = (!eff_prefix.is_empty() && !bundle_id.is_empty())
         .then(|| format!("{eff_prefix}.{bundle_id}"));
     let group_prefix = (!eff_prefix.is_empty()).then(|| format!("{eff_prefix}."));
@@ -963,9 +965,7 @@ fn normalize_keychain_groups_for_bundle(
             continue;
         }
         let candidate_val = Value::String(candidate);
-        if let Some(pg) = prof_groups
-            && !entitlement_value_allowed(&candidate_val, pg)
-        {
+        if !entitlement_value_allowed(&candidate_val, prof_groups) {
             continue;
         }
         if !out.contains(&candidate_val) {
@@ -973,6 +973,70 @@ fn normalize_keychain_groups_for_bundle(
         }
     }
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// Keys the profile always sets for the signed bundle; changes to them are not reported.
+fn is_identity_entitlement(key: &str) -> bool {
+    matches!(
+        key,
+        "application-identifier"
+            | "com.apple.application-identifier"
+            | "com.apple.developer.team-identifier"
+            | "get-task-allow"
+            | "com.apple.security.get-task-allow"
+    )
+}
+
+fn scalar_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Boolean(b) => Some(b.to_string()),
+        Value::Integer(i) => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+/// A note for every difference between `before`, the entitlements the bundle was built with, and
+/// `after`, what it is signed with under profile `profile_name`: a key removed, a list narrowed,
+/// a value changed (`aps-environment` from `production` to `development`), or a key the profile
+/// added (`beta-reports-active`). The identity keys the profile sets, and values that only had a
+/// build-setting placeholder (`$(...)`) expanded, are not reported. A bundle built without
+/// entitlements (an unsigned build) gets no notes: everything it is signed with comes from the
+/// profile, and nothing it asked for was taken away.
+pub fn entitlement_narrowing_notes(
+    before: &Dictionary,
+    after: &Dictionary,
+    profile_name: &str,
+) -> Vec<String> {
+    if before.is_empty() {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    for (key, was) in before {
+        if is_identity_entitlement(key) {
+            continue;
+        }
+        match after.get(key) {
+            None => notes.push(format!(
+                "removed `{key}` (profile '{profile_name}' does not grant it)"
+            )),
+            Some(now) if now != was && !was.as_string().is_some_and(|s| s.contains("$(")) => {
+                notes.push(match (scalar_text(was), scalar_text(now)) {
+                    (Some(a), Some(b)) => format!(
+                        "changed `{key}` from `{a}` to `{b}` (profile '{profile_name}' grants only that)"
+                    ),
+                    _ => format!("narrowed `{key}` to what profile '{profile_name}' grants"),
+                })
+            }
+            Some(_) => {}
+        }
+    }
+    for key in after.keys() {
+        if !before.contains_key(key) && !is_identity_entitlement(key) {
+            notes.push(format!("added `{key}` (profile '{profile_name}' sets it)"));
+        }
+    }
+    notes
 }
 
 /// Resolve the final entitlements dictionary for signing a bundle against `profile`:

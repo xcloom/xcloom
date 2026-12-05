@@ -70,7 +70,7 @@ fn segment_nsects_beyond_cmdsize_is_rejected_not_clamped() {
 /// Synthesize a valid 64-bit little-endian Mach-O (`arm64` or `x86_64`) binary in pure Rust
 /// with 16 KiB-aligned `__TEXT` (`__text` section with `ret`) and `__LINKEDIT` segments,
 /// so every signing & tamper-detection test runs identically on Linux and macOS!
-fn synth_macho_64(cputype: u32, filetype: u32) -> Vec<u8> {
+pub(crate) fn synth_macho_64(cputype: u32, filetype: u32) -> Vec<u8> {
     let mut bin = vec![0u8; 0x8000]; // 32 KiB (two 16 KiB pages)
                                      // mach_header_64 (32 bytes)
     bin[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64 LE -> 0xcffaedfe BE

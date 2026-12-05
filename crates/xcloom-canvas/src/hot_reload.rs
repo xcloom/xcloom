@@ -13,6 +13,7 @@ use xcloom_core::config::home_dir;
 use xcloom_core::diagnostics::{
     format_diagnostics_human, parse_xcode_diagnostics, CompilerDiagnostic,
 };
+use xcloom_direct::DirectHotIndex;
 
 pub use agent_swift::{
     lookup_hot_agent_token, register_hot_agent_token, resolve_hot_agent_token,
@@ -29,6 +30,20 @@ pub fn hot_reload_host_flags() -> Vec<String> {
         "-Xfrontend".to_string(),
         "-enable-private-imports".to_string(),
         "-Onone".to_string(),
+    ]
+}
+
+/// Build settings that make a Debug build hot-patchable: `_TX` dynamic replacement slots
+/// (`-enable-implicit-dynamic`, `-enable-private-imports`) on app, framework and local SwiftPM
+/// targets, linked `-Wl,-interposable`. The one list `xcloom dev`, `xcloom hot`, `xcloom run`
+/// (as `KEY=VALUE` arguments) and Canvas direct builds use.
+pub fn hot_ready_build_settings() -> [(&'static str, &'static str); 2] {
+    [
+        (
+            "OTHER_SWIFT_FLAGS",
+            "$(inherited) -Xfrontend -enable-implicit-dynamic -Xfrontend -enable-private-imports",
+        ),
+        ("OTHER_LDFLAGS", "$(inherited) -Wl,-interposable"),
     ]
 }
 
@@ -50,25 +65,6 @@ pub struct StoredLayoutCheck {
     pub removed_fields: Vec<String>,
     #[serde(default)]
     pub modified_fields: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedStoredProp {
-    mutability: String,             // "let" or "var"
-    storage_modifiers: Vec<String>, // e.g. ["lazy"], ["weak"], ["unowned"]
-    name: String,
-    type_sig: String,
-    wrappers: Vec<String>,
-}
-
-impl ParsedStoredProp {
-    fn decl_prefix(&self) -> String {
-        if self.storage_modifiers.is_empty() {
-            self.mutability.clone()
-        } else {
-            format!("{} {}", self.storage_modifiers.join(" "), self.mutability)
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +115,18 @@ pub struct HotPatchCompileResult {
     /// Compilation engine that produced this patch (`"direct_hot"`, `"direct_build"`, or `"standalone_swiftc"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_engine: Option<String>,
+}
+
+impl HotPatchCompileResult {
+    /// The change was rebuilt instead of patched (a layout change): nothing was loaded into the
+    /// running host, which must be relaunched from `remote_status.app_path` to show it.
+    pub fn relaunch_required(&self) -> bool {
+        self.remote_status
+            .as_ref()
+            .and_then(|s| s.get("relaunch_required"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 /// Canonical v0.9 outcome alias carrying `rebound_symbols: usize` and `layout_check`.
@@ -1102,112 +1110,116 @@ fn swift_source_has_rebindable_declarations(source: &str) -> bool {
     })
 }
 
-/// Lexer-aware Swift stored-property layout diff (`detect_stored_property_layout_change`).
-///
-/// Strips `//` line comments, nested `/* ... */` block comments, and `"..."` / `"""..."""` /
-/// `#"..."#` string literals, then extracts instance stored `let`/`var` properties at nominal
-/// `struct` / `class` / `actor` member scope while ignoring computed properties (`{ get ... }`,
-/// SwiftUI `var body: some View { ... }`), `static`/`class` type properties, `extension`s,
-/// `protocol`s, and local variables inside function/closure bodies.
+/// Layout diff between two versions of a Swift file, on the same rule `xcloom hot` and
+/// `xcloom dev` use (`DirectHotIndex::swift_layout_signatures` and `changed_layout_types` in
+/// `xcloom-direct`): stored properties (comma lists, wrappers, `lazy`/`weak`/`unowned`, inferred
+/// initializer types), enum cases, non-final class vtable entries and protocol requirements.
+/// Only types in both versions are compared, so a new type added to the file still hot-reloads.
+/// Comments, string literals, computed properties, `static` members, extensions and types local
+/// to a function body are ignored.
 pub fn detect_stored_property_layout_change(old_swift: &str, new_swift: &str) -> StoredLayoutCheck {
-    let old_map = extract_nominal_stored_properties(old_swift);
-    let new_map = extract_nominal_stored_properties(new_swift);
-
-    let mut changed_types = Vec::new();
+    let old_map = DirectHotIndex::swift_layout_signatures(old_swift);
+    let new_map = DirectHotIndex::swift_layout_signatures(new_swift);
+    let changed_types = DirectHotIndex::changed_layout_types(&old_map, &new_map);
+    if changed_types.is_empty() {
+        return StoredLayoutCheck::default();
+    }
     let mut added_fields = Vec::new();
     let mut removed_fields = Vec::new();
     let mut modified_fields = Vec::new();
     let mut reasons = Vec::new();
-
-    for (type_name, new_props) in &new_map {
-        let Some(old_props) = old_map.get(type_name) else {
-            // Brand-new nominal type added in patch: existing live host instances are unaffected!
-            continue;
-        };
-        if old_props == new_props {
-            continue;
-        }
-
-        changed_types.push(type_name.clone());
-        let old_by_name: BTreeMap<&str, &ParsedStoredProp> =
-            old_props.iter().map(|p| (p.name.as_str(), p)).collect();
-        let new_by_name: BTreeMap<&str, &ParsedStoredProp> =
-            new_props.iter().map(|p| (p.name.as_str(), p)).collect();
-
-        for np in new_props {
-            match old_by_name.get(np.name.as_str()) {
+    for type_name in &changed_types {
+        let (old_sigs, new_sigs) = (&old_map[type_name], &new_map[type_name]);
+        let old_by_key: BTreeMap<String, &String> =
+            old_sigs.iter().map(|s| (layout_member_key(s), s)).collect();
+        let new_by_key: BTreeMap<String, &String> =
+            new_sigs.iter().map(|s| (layout_member_key(s), s)).collect();
+        let before = reasons.len();
+        for sig in new_sigs {
+            let key = layout_member_key(sig);
+            match old_by_key.get(&key) {
                 None => {
-                    let desc = format!("{type_name}.{}", np.name);
-                    added_fields.push(desc);
-                    reasons.push(format!(
-                        "added stored '{} {}' on {type_name}",
-                        np.decl_prefix(),
-                        if np.type_sig.is_empty() {
-                            np.name.clone()
-                        } else {
-                            format!("{}: {}", np.name, np.type_sig)
-                        }
-                    ));
+                    added_fields.push(format!("{type_name}.{key}"));
+                    reasons.push(format!("added '{sig}' on {type_name}"));
                 }
-                Some(op) if *op != np => {
-                    let desc = format!("{type_name}.{}", np.name);
-                    modified_fields.push(desc);
-                    let mod_tag = if op.storage_modifiers != np.storage_modifiers {
+                Some(old) if *old != sig => {
+                    modified_fields.push(format!("{type_name}.{key}"));
+                    let tag = if storage_modifiers(old) != storage_modifiers(sig) {
                         " [modifier_changed]"
                     } else {
                         ""
                     };
                     reasons.push(format!(
-                        "modified stored property '{type_name}.{}' ({} {} -> {} {}){mod_tag}",
-                        np.name,
-                        op.decl_prefix(),
-                        op.type_sig,
-                        np.decl_prefix(),
-                        np.type_sig
+                        "modified stored property '{type_name}.{key}' ({old} -> {sig}){tag}"
                     ));
                 }
-                _ => {}
+                Some(_) => {}
             }
         }
-
-        for op in old_props {
-            if !new_by_name.contains_key(op.name.as_str()) {
-                let desc = format!("{type_name}.{}", op.name);
-                removed_fields.push(desc);
-                reasons.push(format!(
-                    "removed stored '{} {}' from {type_name}",
-                    op.decl_prefix(),
-                    op.name
-                ));
+        for sig in old_sigs {
+            let key = layout_member_key(sig);
+            if !new_by_key.contains_key(&key) {
+                removed_fields.push(format!("{type_name}.{key}"));
+                reasons.push(format!("removed '{sig}' from {type_name}"));
             }
         }
-
-        // Same set of fields & types, but reordered in memory layout!
-        if reasons.is_empty() {
-            let old_order: Vec<&str> = old_props.iter().map(|p| p.name.as_str()).collect();
-            let new_order: Vec<&str> = new_props.iter().map(|p| p.name.as_str()).collect();
+        // Same members, other order: the memory layout (or table order) still moved.
+        if reasons.len() == before {
+            let order = |sigs: &[String]| {
+                sigs.iter()
+                    .map(|s| layout_member_key(s))
+                    .collect::<Vec<_>>()
+            };
             modified_fields.push(format!("{type_name}.<field-order>"));
             reasons.push(format!(
-                "reordered stored properties on {type_name} ({old_order:?} -> {new_order:?})"
+                "reordered members of {type_name} ({:?} -> {:?})",
+                order(old_sigs),
+                order(new_sigs)
             ));
         }
     }
-
-    if changed_types.is_empty() {
-        StoredLayoutCheck::default()
-    } else {
-        StoredLayoutCheck {
-            requires_full_rebuild: true,
-            reason: Some(format!(
-                "stored property memory layout changed (full rebuild required): {}",
-                reasons.join("; ")
-            )),
-            changed_types,
-            added_fields,
-            removed_fields,
-            modified_fields,
-        }
+    StoredLayoutCheck {
+        requires_full_rebuild: true,
+        reason: Some(format!(
+            "stored property memory layout changed (full rebuild required): {}",
+            reasons.join("; ")
+        )),
+        changed_types,
+        added_fields,
+        removed_fields,
+        modified_fields,
     }
+}
+
+/// The member a layout signature describes: the property name for `let`/`var`, `case <name>`
+/// for an enum case, the whole signature otherwise (vtable entries, protocol requirements, type
+/// attributes), so a changed one reads as removed and added.
+fn layout_member_key(sig: &str) -> String {
+    let words: Vec<&str> = sig.split_whitespace().collect();
+    if let Some(pos) = words.iter().position(|w| *w == "let" || *w == "var")
+        && !matches!(words.first(), Some(&"vtable" | &"witness"))
+        && let Some(name) = words.get(pos + 1)
+    {
+        return name.trim_end_matches(':').to_string();
+    }
+    if let Some(pos) = words.iter().position(|w| *w == "case")
+        && let Some(name) = words.get(pos + 1)
+    {
+        let name: String = name
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        return format!("case {name}");
+    }
+    sig.to_string()
+}
+
+/// `lazy`, `weak`, `unowned(...)` before `let`/`var`: changing them changes the backing storage.
+fn storage_modifiers(sig: &str) -> Vec<&str> {
+    sig.split_whitespace()
+        .take_while(|w| *w != "let" && *w != "var")
+        .filter(|w| !w.starts_with('@'))
+        .collect()
 }
 
 fn lex_swift_tokens(source: &str) -> Vec<String> {
@@ -1309,565 +1321,6 @@ fn lex_swift_tokens(source: &str) -> Vec<String> {
     }
 
     tokens
-}
-
-#[derive(Debug, Clone)]
-struct TypeScope {
-    qual_name: String,
-    is_nominal_layout: bool, // true for struct/class/actor; false for extension/protocol/enum
-    brace_depth: usize,
-}
-
-fn extract_nominal_stored_properties(source: &str) -> BTreeMap<String, Vec<ParsedStoredProp>> {
-    let tokens = lex_swift_tokens(source);
-    let mut result: BTreeMap<String, Vec<ParsedStoredProp>> = BTreeMap::new();
-    let mut scope_stack: Vec<TypeScope> = Vec::new();
-    let mut brace_depth = 0usize;
-    let mut pending_wrappers: Vec<String> = Vec::new();
-    let mut pending_storage_modifiers: Vec<String> = Vec::new();
-    let mut pending_is_static = false;
-    let mut i = 0usize;
-
-    let clear_pending =
-        |wrappers: &mut Vec<String>, storage_mods: &mut Vec<String>, is_static: &mut bool| {
-            wrappers.clear();
-            storage_mods.clear();
-            *is_static = false;
-        };
-
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-
-        if tok == "\n" {
-            i += 1;
-            continue;
-        }
-        if tok == ";" {
-            clear_pending(
-                &mut pending_wrappers,
-                &mut pending_storage_modifiers,
-                &mut pending_is_static,
-            );
-            i += 1;
-            continue;
-        }
-
-        if tok == "{" {
-            brace_depth += 1;
-            clear_pending(
-                &mut pending_wrappers,
-                &mut pending_storage_modifiers,
-                &mut pending_is_static,
-            );
-            i += 1;
-            continue;
-        }
-
-        if tok == "}" {
-            if scope_stack
-                .last()
-                .is_some_and(|s| s.brace_depth == brace_depth)
-            {
-                scope_stack.pop();
-            }
-            brace_depth = brace_depth.saturating_sub(1);
-            clear_pending(
-                &mut pending_wrappers,
-                &mut pending_storage_modifiers,
-                &mut pending_is_static,
-            );
-            i += 1;
-            continue;
-        }
-
-        // Collect `@State`, `@Binding`, `@Published`, etc. (+ skip attribute argument list `(...)`)
-        if tok.starts_with('@') {
-            pending_wrappers.push(tok.to_string());
-            i += 1;
-            if tokens.get(i).map(String::as_str) == Some("(") {
-                i = skip_balanced_delim(&tokens, i, "(", ")");
-            }
-            continue;
-        }
-
-        if matches!(tok, "static") {
-            pending_is_static = true;
-            i += 1;
-            continue;
-        }
-
-        if matches!(tok, "lazy" | "weak" | "unowned") {
-            let mut mod_label = tok.to_string();
-            i += 1;
-            if tokens.get(i).map(String::as_str) == Some("(") {
-                let close_after = skip_balanced_delim(&tokens, i, "(", ")");
-                let inner = tokens[i + 1..close_after.saturating_sub(1)].join("");
-                if inner == "unsafe" {
-                    mod_label = format!("{tok}(unsafe)");
-                }
-                i = close_after;
-            }
-            if !pending_storage_modifiers.contains(&mod_label) {
-                pending_storage_modifiers.push(mod_label);
-            }
-            continue;
-        }
-
-        if matches!(
-            tok,
-            "public"
-                | "private"
-                | "internal"
-                | "fileprivate"
-                | "open"
-                | "final"
-                | "nonisolated"
-                | "mutating"
-                | "override"
-                | "dynamic"
-        ) {
-            i += 1;
-            if tokens.get(i).map(String::as_str) == Some("(") {
-                i = skip_balanced_delim(&tokens, i, "(", ")");
-            }
-            continue;
-        }
-
-        // Check `class var` / `class let` / `class func` vs `class Foo {`
-        let mut next_non_nl = i + 1;
-        while next_non_nl < tokens.len() && tokens[next_non_nl] == "\n" {
-            next_non_nl += 1;
-        }
-        if tok == "class"
-            && matches!(
-                tokens.get(next_non_nl).map(String::as_str),
-                Some("var" | "let" | "func" | "subscript" | "override")
-            )
-        {
-            pending_is_static = true;
-            i += 1;
-            continue;
-        }
-
-        // True ONLY at file scope (`brace_depth == 0`) or directly at an enclosing type/extension
-        // brace level — NEVER inside `func` / `init` / `subscript` / closure / accessor bodies!
-        let at_type_or_module_level = if let Some(top) = scope_stack.last() {
-            top.brace_depth == brace_depth
-        } else {
-            brace_depth == 0
-        };
-
-        // Nominal or non-nominal type scope (`struct`, `class`, `actor`, `extension`, `protocol`, `enum`)
-        if at_type_or_module_level
-            && matches!(
-                tok,
-                "struct" | "class" | "actor" | "extension" | "protocol" | "enum"
-            )
-        {
-            let is_nominal = matches!(tok, "struct" | "class" | "actor");
-            let mut j = i + 1;
-            while j < tokens.len() && tokens[j] == "\n" {
-                j += 1;
-            }
-            if let Some(first_ident) = tokens.get(j).cloned() {
-                let mut type_ident = first_ident;
-                let mut k = j + 1;
-                while tokens.get(k).map(String::as_str) == Some(".") {
-                    if let Some(seg) = tokens.get(k + 1) {
-                        type_ident.push('.');
-                        type_ident.push_str(seg);
-                        k += 2;
-                    } else {
-                        break;
-                    }
-                }
-                // Scan forward to opening `{` of this type declaration
-                let mut paren_d = 0i32;
-                let mut found_open = None;
-                while k < tokens.len() {
-                    match tokens[k].as_str() {
-                        "(" | "[" => paren_d += 1,
-                        ")" | "]" => paren_d = (paren_d - 1).max(0),
-                        "{" if paren_d == 0 => {
-                            found_open = Some(k);
-                            break;
-                        }
-                        ";" if paren_d == 0 => break,
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if let Some(open_idx) = found_open {
-                    brace_depth += 1;
-                    let qual = if let Some(parent) = scope_stack.last() {
-                        format!("{}.{}", parent.qual_name, type_ident)
-                    } else {
-                        type_ident
-                    };
-                    if is_nominal {
-                        result.entry(qual.clone()).or_default();
-                    }
-                    scope_stack.push(TypeScope {
-                        qual_name: qual,
-                        is_nominal_layout: is_nominal,
-                        brace_depth,
-                    });
-                    clear_pending(
-                        &mut pending_wrappers,
-                        &mut pending_storage_modifiers,
-                        &mut pending_is_static,
-                    );
-                    i = open_idx + 1;
-                    continue;
-                }
-            }
-        }
-
-        // Clear pending modifiers on executable/typealias declarations
-        if matches!(
-            tok,
-            "func"
-                | "init"
-                | "deinit"
-                | "subscript"
-                | "typealias"
-                | "associatedtype"
-                | "case"
-                | "import"
-        ) {
-            clear_pending(
-                &mut pending_wrappers,
-                &mut pending_storage_modifiers,
-                &mut pending_is_static,
-            );
-            i += 1;
-            continue;
-        }
-
-        // Member `let` / `var` directly at the current nominal type's brace depth!
-        let at_nominal_member_level = scope_stack
-            .last()
-            .is_some_and(|s| s.is_nominal_layout && s.brace_depth == brace_depth);
-
-        if at_nominal_member_level && (tok == "let" || tok == "var") {
-            let current_type = scope_stack.last().unwrap().qual_name.clone();
-            let mutability = tok.to_string();
-            let is_static_prop = pending_is_static;
-            let wrappers = std::mem::take(&mut pending_wrappers);
-            let storage_mods = std::mem::take(&mut pending_storage_modifiers);
-            pending_is_static = false;
-
-            let (parsed_props, next_idx) =
-                parse_member_property_decl(&tokens, i + 1, &mutability, &storage_mods, &wrappers);
-            if !is_static_prop {
-                result.entry(current_type).or_default().extend(parsed_props);
-            }
-            i = next_idx;
-            continue;
-        }
-
-        if !tok.starts_with('@') {
-            clear_pending(
-                &mut pending_wrappers,
-                &mut pending_storage_modifiers,
-                &mut pending_is_static,
-            );
-        }
-        i += 1;
-    }
-
-    result
-}
-
-struct RawMemberBinding {
-    name: String,
-    explicit_type: String,
-    inferred_type: String,
-    has_initializer: bool,
-    is_computed_only: bool,
-}
-
-fn find_generic_angle_close(tokens: &[String], open_lt_idx: usize) -> Option<usize> {
-    if tokens.get(open_lt_idx).map(String::as_str) != Some("<") {
-        return None;
-    }
-    let mut depth = 0i32;
-    let mut j = open_lt_idx;
-    while j < tokens.len() && j < open_lt_idx + 48 {
-        let tok = tokens[j].as_str();
-        match tok {
-            "<" => depth += 1,
-            ">" => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            "\n" | ";" | "{" | "}" | "=" => return None,
-            _ => {
-                let valid_in_generic = tok == ","
-                    || tok == "."
-                    || tok == "?"
-                    || tok == "!"
-                    || tok == ":"
-                    || tok == "["
-                    || tok == "]"
-                    || tok == "("
-                    || tok == ")"
-                    || tok == "->"
-                    || tok
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-                if !valid_in_generic {
-                    return None;
-                }
-            }
-        }
-        j += 1;
-    }
-    None
-}
-
-fn parse_member_property_decl(
-    tokens: &[String],
-    start: usize,
-    mutability: &str,
-    storage_modifiers: &[String],
-    wrappers: &[String],
-) -> (Vec<ParsedStoredProp>, usize) {
-    let mut i = start;
-    let mut bindings: Vec<RawMemberBinding> = Vec::new();
-
-    loop {
-        while i < tokens.len() && tokens[i] == "\n" {
-            i += 1;
-        }
-        let Some(raw_name) = tokens.get(i) else {
-            break;
-        };
-        let prop_name = raw_name.trim_matches('`').to_string();
-        if prop_name.is_empty()
-            || !prop_name
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        {
-            if bindings.is_empty() {
-                i += 1;
-            }
-            break;
-        }
-        i += 1;
-
-        // Optional `: TypeAnnotation`
-        let mut type_tokens = Vec::new();
-        if tokens.get(i).map(String::as_str) == Some(":") {
-            i += 1;
-            let mut angle_d = 0i32;
-            let mut paren_d = 0i32;
-            let mut bracket_d = 0i32;
-            while i < tokens.len() {
-                let t = tokens[i].as_str();
-                if angle_d == 0
-                    && paren_d == 0
-                    && bracket_d == 0
-                    && matches!(t, "=" | "{" | "," | "\n" | ";" | "}")
-                {
-                    break;
-                }
-                match t {
-                    "<" => angle_d += 1,
-                    ">" => angle_d = (angle_d - 1).max(0),
-                    "(" => paren_d += 1,
-                    ")" => paren_d = (paren_d - 1).max(0),
-                    "[" => bracket_d += 1,
-                    "]" => bracket_d = (bracket_d - 1).max(0),
-                    "\n" => {
-                        i += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-                type_tokens.push(t);
-                i += 1;
-            }
-        }
-
-        // Skip optional newlines before `=` or `{`
-        let mut peek = i;
-        while peek < tokens.len() && tokens[peek] == "\n" {
-            peek += 1;
-        }
-
-        let mut has_initializer = false;
-        let mut inferred_init_kind = String::new();
-        let mut is_computed_only = false;
-
-        if tokens.get(peek).map(String::as_str) == Some("=") {
-            has_initializer = true;
-            i = peek + 1;
-            let init_start = i;
-            let mut paren_d = 0i32;
-            let mut bracket_d = 0i32;
-            let mut brace_d = 0i32;
-            while i < tokens.len() {
-                let t = tokens[i].as_str();
-                if paren_d == 0
-                    && bracket_d == 0
-                    && brace_d == 0
-                    && matches!(t, "," | "\n" | ";" | "}")
-                {
-                    break;
-                }
-                // Note: a `{` right after `= 0` (`var x = 0 { didSet { ... } }`) is an observer block!
-                if paren_d == 0
-                    && bracket_d == 0
-                    && brace_d == 0
-                    && t == "{"
-                    && i > init_start
-                    && is_observer_block(tokens, i)
-                {
-                    i = skip_balanced_delim(tokens, i, "{", "}");
-                    break;
-                }
-                if paren_d == 0
-                    && bracket_d == 0
-                    && brace_d == 0
-                    && t == "<"
-                    && let Some(close_gt) = find_generic_angle_close(tokens, i)
-                {
-                    if inferred_init_kind.is_empty() {
-                        inferred_init_kind = classify_literal_type(t);
-                    }
-                    i = close_gt + 1;
-                    continue;
-                }
-                match t {
-                    "(" => paren_d += 1,
-                    ")" => paren_d = (paren_d - 1).max(0),
-                    "[" => bracket_d += 1,
-                    "]" => bracket_d = (bracket_d - 1).max(0),
-                    "{" => brace_d += 1,
-                    "}" => brace_d = (brace_d - 1).max(0),
-                    _ => {}
-                }
-                if inferred_init_kind.is_empty() && t != "\n" {
-                    inferred_init_kind = classify_literal_type(t);
-                }
-                i += 1;
-            }
-        } else if tokens.get(peek).map(String::as_str) == Some("{") {
-            let only_observers = is_observer_block(tokens, peek);
-            let after_block = skip_balanced_delim(tokens, peek, "{", "}");
-            if mutability == "var" && !only_observers {
-                is_computed_only = true;
-            }
-            i = after_block;
-        }
-
-        bindings.push(RawMemberBinding {
-            name: prop_name,
-            explicit_type: type_tokens.join(""),
-            inferred_type: inferred_init_kind,
-            has_initializer,
-            is_computed_only,
-        });
-
-        let mut comma_peek = i;
-        while comma_peek < tokens.len() && tokens[comma_peek] == "\n" {
-            comma_peek += 1;
-        }
-        if tokens.get(comma_peek).map(String::as_str) == Some(",") {
-            i = comma_peek + 1;
-            continue;
-        }
-        break;
-    }
-
-    // Back-propagate shared Swift type annotations across comma groups (`let width, height: Double`).
-    let mut shared_type = String::new();
-    for b in bindings.iter_mut().rev() {
-        if !b.explicit_type.is_empty() {
-            shared_type = b.explicit_type.clone();
-        } else if !b.has_initializer && !shared_type.is_empty() {
-            b.explicit_type = shared_type.clone();
-        } else if b.has_initializer {
-            shared_type.clear();
-        }
-    }
-
-    let mut out = Vec::with_capacity(bindings.len());
-    for b in bindings {
-        if b.is_computed_only {
-            continue;
-        }
-        let mut type_sig = if !b.explicit_type.is_empty() {
-            b.explicit_type
-        } else if b.has_initializer {
-            b.inferred_type
-        } else {
-            String::new()
-        };
-        if !wrappers.is_empty() {
-            type_sig = format!("{} {type_sig}", wrappers.join(" "))
-                .trim()
-                .to_string();
-        }
-        out.push(ParsedStoredProp {
-            mutability: mutability.to_string(),
-            storage_modifiers: storage_modifiers.to_vec(),
-            name: b.name,
-            type_sig,
-            wrappers: wrappers.to_vec(),
-        });
-    }
-
-    (out, i)
-}
-
-fn is_observer_block(tokens: &[String], open_brace_idx: usize) -> bool {
-    let mut j = open_brace_idx + 1;
-    while j < tokens.len() && tokens[j] == "\n" {
-        j += 1;
-    }
-    matches!(
-        tokens.get(j).map(String::as_str),
-        Some("willSet" | "didSet")
-    )
-}
-
-fn classify_literal_type(first_tok: &str) -> String {
-    if first_tok == "\"STR\"" {
-        "String".to_string()
-    } else if matches!(first_tok, "true" | "false") {
-        "Bool".to_string()
-    } else if first_tok.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-        if first_tok.contains('.') {
-            "Double".to_string()
-        } else {
-            "Int".to_string()
-        }
-    } else {
-        first_tok.to_string()
-    }
-}
-
-fn skip_balanced_delim(tokens: &[String], open_idx: usize, open: &str, close: &str) -> usize {
-    let mut depth = 0i32;
-    let mut i = open_idx;
-    while i < tokens.len() {
-        if tokens[i] == open {
-            depth += 1;
-        } else if tokens[i] == close {
-            depth -= 1;
-            if depth <= 0 {
-                return i + 1;
-            }
-        }
-        i += 1;
-    }
-    tokens.len()
 }
 
 /// Non-destructive hot-patch compiler: returns `Ok(HotPatchCompileResult { succeeded: false, diagnostics, .. })`

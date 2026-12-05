@@ -24,8 +24,8 @@ pub use agent_link::{agent_launch_env, PhysicalAgentLink, DEFAULT_HOT_AGENT_PORT
 pub use devicectl::{
     build_devicectl_launch_command, device_install_app, device_launch_app,
     device_launch_app_with_env, device_pull_crashes, device_terminate_app,
-    find_matching_device_pids, list_physical_devices, parse_devicectl_devices_json,
-    resolve_physical_device_id, select_physical_device_id_from_list,
+    find_matching_device_pids, list_physical_devices, list_physical_devices_within,
+    parse_devicectl_devices_json, resolve_physical_device_id, select_physical_device_id_from_list,
 };
 pub use runner_client::{swipe_coords_in_viewport, DeviceRunnerClient};
 pub use wireframe::render_wireframe_png;

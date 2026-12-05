@@ -1190,7 +1190,6 @@ fn side_by_side_embeds_and_validates_profile_syncs_entitlements_and_strips_stale
 
 // --- Side-by-side install correctness (URL schemes, entitlements, profiles, device gate) ---
 
-#[cfg(feature = "oracle-tests")]
 fn test_signing_material() -> &'static SigningMaterial {
     use xcloom_sign::der_cms::{build_self_signed_x509_cert_der, CodeSignPrivateKey};
     static MAT: std::sync::OnceLock<SigningMaterial> = std::sync::OnceLock::new();
@@ -1203,7 +1202,6 @@ fn test_signing_material() -> &'static SigningMaterial {
 }
 
 /// Synthetic Development / Ad Hoc / App Store profile (CMS-wrapped XML plist).
-#[cfg(feature = "oracle-tests")]
 fn build_device_profile(
     team_id: &str,
     app_id_pattern: &str,
@@ -1889,6 +1887,139 @@ fn multiplatform_sandbox_entitlements_do_not_block_an_ios_device_install() {
     }
 }
 
+/// `--entitlements auto`: the `.dev` profile grants one of two App Groups and no WeatherKit; the
+/// build keeps the granted group, drops the rest with a note each, and installs. `verify` keeps
+/// them all and the device-install gate refuses the build.
+#[test]
+fn auto_entitlements_keep_what_the_profile_grants_and_report_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let team = "TEAM778899";
+    let src_app = build_fixture_ios_app_with_extensions_and_watch(
+        &tmp.path().join("src"),
+        "com.acme.sky",
+        "Sky",
+        &["sky"],
+        &[],
+        "com.acme.sky.watch",
+        "com.acme.sky.watch.ext",
+    );
+    let mut compiled = Dictionary::new();
+    compiled.insert(
+        "application-identifier".into(),
+        Value::String(format!("{team}.com.acme.sky")),
+    );
+    compiled.insert(
+        "com.apple.security.application-groups".into(),
+        Value::Array(vec![
+            Value::String("group.com.acme.sky".into()),
+            Value::String("group.com.acme.shared".into()),
+        ]),
+    );
+    compiled.insert(
+        "com.apple.developer.weatherkit".into(),
+        Value::Boolean(true),
+    );
+    // The nested Watch app asks for WeatherKit too; its profile grants nothing extra.
+    let mut watch_compiled = Dictionary::new();
+    watch_compiled.insert(
+        "com.apple.developer.weatherkit".into(),
+        Value::Boolean(true),
+    );
+    let mut init = BTreeMap::new();
+    init.insert(src_app.clone(), compiled);
+    init.insert(src_app.join("Watch/CompanionWatch.app"), watch_compiled);
+    sign_app_tree_pure(&src_app, team, &init, &SigningMaterial::AdHoc).unwrap();
+
+    let mat = test_signing_material();
+    let leaf = signing_leaf_certificate(mat).unwrap().to_vec();
+    let devices = ["00008140-000A1B2C3D4E5F61"];
+    let prof = |name: &str, app_id: &str, extra: &[(&str, Value)]| {
+        let p = tmp.path().join(name);
+        fs::write(
+            &p,
+            build_device_profile(team, app_id, &devices, true, &[&leaf], extra),
+        )
+        .unwrap();
+        p
+    };
+    let root = prof(
+        "root.mobileprovision",
+        &format!("{team}.com.acme.sky.dev"),
+        &[(
+            "com.apple.security.application-groups",
+            Value::Array(vec![Value::String("group.com.acme.sky".into())]),
+        )],
+    );
+    let watch = prof(
+        "watch.mobileprovision",
+        &format!("{team}.com.acme.sky.dev.watch*"),
+        &[],
+    );
+    let sign = |policy: EntitlementsPolicy| {
+        let dst = tmp.path().join(format!("{policy:?}/Sky.app"));
+        let rep = prepare_side_by_side_app(
+            &src_app,
+            &dst,
+            &SideBySideOptions {
+                team_id: team.into(),
+                profile_path: Some(root.clone()),
+                extra_profile_paths: vec![watch.clone()],
+                entitlements_policy: policy,
+                ..SideBySideOptions::default()
+            },
+            Some(mat),
+        )
+        .unwrap();
+        (dst, rep)
+    };
+
+    let (dst, rep) = sign(EntitlementsPolicy::Auto);
+    let ent = read_archived_entitlements(&dst);
+    assert_eq!(
+        ent.get("com.apple.security.application-groups"),
+        Some(&Value::Array(vec![Value::String(
+            "group.com.acme.sky".into()
+        )])),
+        "{ent:?}"
+    );
+    assert!(
+        !ent.contains_key("com.apple.developer.weatherkit"),
+        "{ent:?}"
+    );
+    let notes = rep.entitlement_changes.join("\n");
+    assert!(
+        notes.contains("main app: removed `com.apple.developer.weatherkit`"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("main app: narrowed `com.apple.security.application-groups`"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("Watch/CompanionWatch.app: removed `com.apple.developer.weatherkit`"),
+        "nested bundles are narrowed and noted too: {notes}"
+    );
+    assert!(
+        !read_archived_entitlements(&dst.join("Watch/CompanionWatch.app"))
+            .contains_key("com.apple.developer.weatherkit")
+    );
+    let gate = check_device_installability(&dst, Some(&leaf)).unwrap();
+    assert!(gate.installable, "{}", gate.problem_lines().join("\n"));
+
+    let (dst, _) = sign(EntitlementsPolicy::Verify);
+    let gate = check_device_installability(&dst, Some(&leaf)).unwrap();
+    assert!(!gate.installable, "verify keeps the ungranted entitlements");
+    assert!(
+        gate.problem_lines().join("\n").contains("weatherkit"),
+        "{}",
+        gate.problem_lines().join("\n")
+    );
+    assert_eq!(
+        "auto".parse::<EntitlementsPolicy>().unwrap(),
+        EntitlementsPolicy::Auto
+    );
+}
+
 #[test]
 fn itms_services_requires_device_reachable_https() {
     assert!(itms_services_url_problem("https://ota.example.com/x").is_none());
@@ -2380,5 +2511,93 @@ fn side_by_side_registers_the_xcloom_pairing_scheme_once() {
     let dst3 = tmp.path().join("out3").join("Sample.app");
     assert!(
         prepare_side_by_side_app(&src_app, &dst3, &bad, Some(&SigningMaterial::AdHoc)).is_err()
+    );
+}
+
+/// `auto` notes compare what is signed with what the app was built with: a changed push
+/// environment is reported, a data group the profile does not grant is not called "kept", and
+/// an unsigned build (built with no entitlements) gets no notes.
+#[test]
+fn auto_notes_follow_the_built_entitlements() {
+    let tmp = tempfile::tempdir().unwrap();
+    let team = "TEAM778899";
+    let mat = test_signing_material();
+    let leaf = signing_leaf_certificate(mat).unwrap().to_vec();
+    let devices = ["00008140-000A1B2C3D4E5F61"];
+    let profile = tmp.path().join("root.mobileprovision");
+    fs::write(
+        &profile,
+        build_device_profile(
+            team,
+            &format!("{team}.com.acme.sky.dev"),
+            &devices,
+            true,
+            &[&leaf],
+            &[("aps-environment", Value::String("development".into()))],
+        ),
+    )
+    .unwrap();
+    let sign = |name: &str, compiled: Option<Dictionary>| {
+        let src_app = build_fixture_ios_app_with_extensions_and_watch(
+            &tmp.path().join(name).join("src"),
+            "com.acme.sky",
+            "Sky",
+            &["sky"],
+            &[],
+            "com.acme.sky.watch",
+            "com.acme.sky.watch.ext",
+        );
+        if let Some(c) = compiled {
+            let mut init = BTreeMap::new();
+            init.insert(src_app.clone(), c);
+            sign_app_tree_pure(&src_app, team, &init, &SigningMaterial::AdHoc).unwrap();
+        }
+        prepare_side_by_side_app(
+            &src_app,
+            &tmp.path().join(name).join("Sky.app"),
+            &SideBySideOptions {
+                team_id: team.into(),
+                profile_path: Some(profile.clone()),
+                entitlements_policy: EntitlementsPolicy::Auto,
+                ..SideBySideOptions::default()
+            },
+            Some(mat),
+        )
+        .unwrap()
+    };
+
+    let mut compiled = Dictionary::new();
+    compiled.insert(
+        "application-identifier".into(),
+        Value::String(format!("{team}.com.acme.sky")),
+    );
+    compiled.insert("aps-environment".into(), Value::String("production".into()));
+    compiled.insert(
+        "com.apple.security.application-groups".into(),
+        Value::Array(vec![Value::String("group.com.acme.sky".into())]),
+    );
+    let rep = sign("built", Some(compiled));
+    let notes = rep.entitlement_changes.join("\n");
+    assert!(
+        notes.contains("main app: changed `aps-environment` from `production` to `development`"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("main app: removed `com.apple.security.application-groups`"),
+        "{notes}"
+    );
+    assert!(
+        !rep.warnings
+            .iter()
+            .any(|w| w.contains("keeps the production data entitlements")),
+        "the group was removed, so nothing is kept: {:?}",
+        rep.warnings
+    );
+
+    let rep = sign("unsigned", None);
+    assert!(
+        rep.entitlement_changes.is_empty(),
+        "an unsigned build asked for nothing: {:?}",
+        rep.entitlement_changes
     );
 }

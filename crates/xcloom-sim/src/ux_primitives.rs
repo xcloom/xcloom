@@ -1266,7 +1266,12 @@ pub fn run_sim_capture(
         req.min_os = opts.min_os.clone().or_else(|| manifest.min_os.clone());
         req.slim = !(opts.stock || manifest.stock);
         if req.slim {
-            req.slim_plan = capture_slim_plan(eff_app.as_deref(), &mut warnings);
+            let resolved = crate::boot::resolve_slim_plan(crate::boot::SlimPlanInputs {
+                app_bundles: eff_app.as_deref().into_iter().collect(),
+                ..Default::default()
+            });
+            warnings.extend(resolved.warnings);
+            req.slim_plan = resolved.plan;
         }
         req.wait_secs = if opts.wait_secs > 0 {
             opts.wait_secs
@@ -1325,23 +1330,6 @@ pub fn run_sim_capture(
         shots: results,
         warnings,
     })
-}
-
-/// Slim plan for a simulator `sim capture` leases: the categories `app` needs stay enabled
-/// (so its widgets and Live Activities render). Without an app, or when the app cannot be
-/// analyzed (said in `warnings`), the default plan applies.
-fn capture_slim_plan(app: Option<&Path>, warnings: &mut Vec<String>) -> Option<crate::AppSlimPlan> {
-    let app = app?;
-    match crate::boot::analyze_app_slim_requirements(app, &crate::SlimPolicy::default()) {
-        Ok(plan) => Some(plan),
-        Err(err) => {
-            warnings.push(format!(
-                "could not read which simulator capabilities {} needs, so the default slim profile applies: {err:#}",
-                app.display()
-            ));
-            None
-        }
-    }
 }
 
 /// Filter options for `xcloom sim list`.

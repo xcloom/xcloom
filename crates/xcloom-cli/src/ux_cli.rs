@@ -1840,6 +1840,7 @@ mod tests {
             graph_path: PathBuf::from("./ux-explore/ux-graph.json"),
             leased_by_explore: false,
             released_and_shut_down: false,
+            slim_source: None,
             elapsed_ms: 420,
             budget: xcloom_sim::UxBudgetStatus {
                 strategy: "bfs".to_string(),

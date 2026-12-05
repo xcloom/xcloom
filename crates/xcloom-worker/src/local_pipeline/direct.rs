@@ -1187,6 +1187,13 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     .await
     .context("joining direct archive assembly task")??;
 
+    // Checked while still staged, so a failing archive never replaces the user's --archive-out.
+    // An --adhoc-inspect archive is ad-hoc signed and carries no provisioning profile.
+    super::archive_check::verify_direct_archive(
+        &staged_archive_path,
+        platform_early,
+        !opts.adhoc_inspect,
+    )?;
     if opts.archive_out.is_some() {
         xcloom_pack::commit_staged_archive_to_target(
             &staged_archive_path,

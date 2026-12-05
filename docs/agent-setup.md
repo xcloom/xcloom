@@ -42,7 +42,7 @@ xcloom doctor --json
 - **MCP**: registers the XCLoom MCP server for Claude Code in `.mcp.json`, and for any other client whose config folder the repository already has (Codex, Cursor, OpenCode, Zed, VS Code, Windsurf; Antigravity only reads its global file). Agents installed on the machine without a folder in the repository get a `xcloom mcp install --<client> --global` line under Next steps instead. `--mcp-clients <list|all>` picks the repository clients explicitly.
 - **Skills**: installs the bundled skills into the skills folder of each agent installed on the machine (`~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.gemini/config/skills/`, `~/.config/opencode/skills/`, or `~/.agents/skills/` when none is found). `--repo-skills` copies them into the repository instead.
 - **Merge drivers**: configures the `.pbxproj` and `.xcstrings` merge drivers in `.git/config` and `.git/info/attributes`, which git does not track. `--skip-merge-drivers` leaves them out.
-- **Claude Code hook**: when Claude Code is installed, adds a `PostToolUse` hook to `.claude/settings.local.json` (personal, added to `.gitignore`). After an Edit, Write, or MultiEdit of a Swift file it runs `xcloom __agent-hook`, which hot-reloads the file into a running `xcloom dev` session and otherwise exits at once without output. `--skip-claude-hook` leaves it out.
+- **Claude Code hook**: when Claude Code is installed, adds a `PostToolUse` and a `UserPromptSubmit` hook to `.claude/settings.local.json` (personal, added to `.gitignore`). After an Edit, Write, or MultiEdit of a Swift file, `xcloom __agent-hook` hot-reloads the file into a running `xcloom dev` session. On both events it also adds Circle & Pin feedback the user sent from the `.dev` app since the agent last saw it (`.agent-seen-seq` beside `events.jsonl`), and otherwise exits at once without output. `--skip-claude-hook` leaves it out.
 - **`.gitignore`**: adds `.xcloom/` (local build, matrix, and dev state), `.xcloom-gen-stamp` for XcodeGen and Tuist projects, and `.claude/settings.local.json` when the hook was added.
 - **Doctor**: ends with an `xcloom doctor` summary (`--skip-doctor` skips it).
 
@@ -285,7 +285,7 @@ xcloom bench --repo . --json
   xcloom sim assert --udid <UDID> --app <BUNDLE_ID> --no-crashes --no-truncation --json
   xcloom sim shutdown <UDID>
   ```
-  The accessibility tree holds each text's full string, not what is drawn, so `--no-truncation` reads the drawn text from a screenshot with OCR. Text it cannot read that way (OCR unavailable, or no match to the element's label) is reported as `not_checked`, the result has `ok: false`, and the command exits 1 with `sim_assert_failed`, the same as a failed check.
+  The accessibility tree holds each text's full string, not what is drawn, so `--no-truncation` renders a screenshot and checks drawn text with Apple Vision OCR. It fails if any visible text is cut off or overflows horizontally, passes when OCR checks the visible text cleanly, and reports `not_checked` (exiting 1 with `sim_assert_failed`) when OCR is unavailable or the accessibility tree is empty on a screen with text. Pass `--strict-coverage` to also treat partial OCR coverage (`unchecked_text_count > 0`) as `not_checked`.
 - **Physical device runs (`run --device physical`, `dev --device physical`)**: checks explicit `--p12`/`--cert`+`--key` and cached credentials in `~/.cache/xcloom/provisioning` first, and on local interactive macOS falls back automatically to read-only macOS Keychain development identity and local Xcode provisioning profile discovery signed via `/usr/bin/codesign` (never used in CI, Linux, or untrusted builds).
 - **Binary size X-Ray and Cloud upload**:
   ```sh
@@ -308,14 +308,14 @@ xcloom bench --repo . --json
 
 ### Physical iPhone live preview and agent feedback loop
 
-`xcloom preview --live` installs a signed `.dev` copy of the app on the iPhone and pushes each saved Swift file to it as a hot-reload patch. The device setup (Development identity, the phone's UDID in a Development profile) is in [ota-and-cloudflare-tunnel.md](https://github.com/xcloom/xcloom/blob/main/skills/xcloom/references/ota-and-cloudflare-tunnel.md). The default `--tunnel cloudflare` serves the install link from this Mac through a `cloudflared` quick tunnel, which lasts only while the command runs. Through the XCLoom relay the phone can be on cellular, away from the Mac:
+`xcloom preview --live` installs a signed `.dev` copy of the app on the iPhone and pushes each saved Swift file to it as a hot-reload patch. It discovers signing credentials and profiles automatically, narrows unsupported entitlements (`--entitlements auto`), injects SwiftUI source tags by default, and uses `--tunnel auto`: when signed in (`xcloom login`) it publishes through the XCLoom relay (`https://relay.xcloom.dev`) so the phone works over cellular 5G; otherwise (or if the relay declines with 401/402/403/413/429/503) it falls back to a local `cloudflared` quick tunnel automatically. Full device setup is in [ota-and-cloudflare-tunnel.md](https://github.com/xcloom/xcloom/blob/main/skills/xcloom/references/ota-and-cloudflare-tunnel.md):
 
 ```sh
-xcloom login                     # the hosted relay accepts the credential saved here
-xcloom preview --tunnel relay --relay-url https://relay.xcloom.dev --live --json
+xcloom login                     # optional once; enables 24h relay links and 6-digit pair codes
+xcloom preview --live --json
 ```
 
-- The hosted relay checks the `xcloom login` credential with XCLoom Cloud and accepts it only for an account admitted to the Cloud beta; an account still on the waitlist gets `403 beta_waitlist`. Without an admitted account, use the default `--tunnel cloudflare` (drop `--tunnel` and `--relay-url`): it needs `cloudflared` on the Mac and no XCLoom account, and the phone pairs through the QR code or pairing link the command prints instead of a 6-digit code.
+- Waitlisted XCLoom Cloud accounts can also use the hosted relay (up to `10` previews/month and `150 MiB` per OTA upload; hosted builds and `--persist` still require an active beta account). Without a login, `xcloom preview --live` serves through a local `cloudflared` quick tunnel with a QR code / pairing link (no XCLoom account needed). Pass `--tunnel relay` to require the relay without fallback, or `--tunnel cloudflare` to stay local.
 - The command does not return: it keeps watching and pushing until it is stopped (Ctrl-C, `SIGTERM` or `SIGHUP`). An agent starts it in the background or in another terminal and reads its stdout, one JSON object per line:
   - `"event": "ready"`, once, when the app is published: `install_url`, `qr_png_path`, `bundle_id`, `room_id`, and `wait_command` (the `xcloom tunnel wait` command for this room); through the relay also `pair_code` and `pair_code_expires_at_ms`.
   - A reload receipt for each batch of saved Swift files, without an `event` field: `seq`, `changed_files`, `ok`, `compile_ms`, `push_ms`, `total_ms`, `device_ack_ok`, and `error` when the patch failed.
@@ -332,7 +332,7 @@ xcloom preview --tunnel relay --relay-url https://relay.xcloom.dev --live --json
   xcloom tunnel wait --for feedback --json    # the next Circle & Pin note or 15 s trace
   ```
 
-  `--for` takes `paired`, `ack`, `pin`, `trace`, `feedback` (`pin` or `trace`), or `any`, comma-separated. A pin event carries `note`, `source_tag`, `hit_label`, `artifact_path`, and `screenshot_path`, a JPEG of the page with the circled elements marked; a batch of pins sent together carries `item_count` and `screenshot_paths`. `source_tag` (`File.swift:42`) is filled only when the `.dev` app was built with `xcloom preview --source-tags`, which tags SwiftUI views with their source location; without it the field is absent. Pass the last event's `seq` as `--since-seq` to wait for the next one without missing any. `--timeout` defaults to 300 seconds (`0` waits indefinitely).
+  `--for` takes `paired`, `ack`, `pin`, `trace`, `feedback` (`pin` or `trace`), or `any`, comma-separated. A pin event carries `note`, `source_tag`, `hit_label`, `artifact_path`, and `screenshot_path`, a JPEG of the page with the circled elements marked; a batch of pins sent together carries `item_count` and `screenshot_paths`. `source_tag` (`File.swift:42`) is filled when the `.dev` app was built with SwiftUI source tags, which `xcloom preview --live` adds by default when it builds from source (`--no-source-tags` turns them off, `--source-tags` adds them without `--live`); without them the field is absent. Pass the last event's `seq` as `--since-seq` to wait for the next one without missing any. `--timeout` defaults to 300 seconds (`0` waits indefinitely).
 
 ## 6. Anonymous Telemetry
 

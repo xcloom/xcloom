@@ -1,7 +1,7 @@
 {
   "name": "xcloom",
   "description": "Build, preview, hot-reload, merge, profile, sign, preflight, and ship Apple apps, plus run UI QA, binary size/startup, and App Store review audits via the Fair Source (FSL-1.1-ALv2, converts to Apache-2.0 after 2 years) xcloom CLI (65 public subcommands) and 37 xcloom_* MCP tools. Plugin metadata and skills are Apache-2.0.",
-  "version": "0.10.8",
+  "version": "0.11.0",
   "author": {
     "name": "Jin Li",
     "email": "maintainers@xcloom.dev"

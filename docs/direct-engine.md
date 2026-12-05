@@ -116,11 +116,12 @@ delegates project-level issues, main-target issues, or unresolved remote SwiftPM
 
 Whole-project fallback under `--engine auto` occurs only when an unresolved remote SwiftPM package
 has no pre-seeded checkout, when `--untrusted-pr` blocks script phases, legacy targets, custom build
-rules, or macros, on `Release` / `archive` / `testflight` unless `--engine direct` is requested, or
-on a physical `ios` build without signing credentials or `--adhoc-inspect`. The exact cause is
-recorded in `engine_fallback_reason` (JSON) and on `stderr`. When `--engine direct` is requested
-explicitly, unsupported inputs fail closed with an error and never fall back to whole-project
-`xcodebuild`.
+rules, or macros, on `testflight` (or `archive` when `--xcode-archive`, `--xcode-export`,
+`--allow-asc-writes`, `.xcloom.json` `archive_strategy`/`export.signing_style`, simulator archive, or
+Keychain-only signing applies) unless `--engine direct` is requested, or on a physical `ios` build
+without signing credentials or `--adhoc-inspect`. The exact cause is recorded in
+`engine_fallback_reason` (JSON) and on `stderr`. When `--engine direct` is requested explicitly,
+unsupported inputs fail closed with an error and never fall back to whole-project `xcodebuild`.
 
 ### Script Phases, App Intents, Release Archives, Tests, and Physical Device Signing
 

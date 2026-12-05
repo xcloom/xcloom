@@ -385,7 +385,7 @@ async fn live_preview_e2ee_relay_receives_persists_voice_pin_and_repro_blackbox(
     let summary = run_live_session_loop(
         session,
         false,
-        true,
+        crate::preview_live::LiveOutput::Ndjson,
         Duration::from_millis(20),
         cancel_tx,
         async move {
@@ -614,6 +614,7 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
         )]),
         signing_material: mat.clone(),
         keychain_plan: None,
+        device_udid: None,
         allowed_targets: BTreeMap::from([("default".into(), canonical_app.clone())]),
     });
 
@@ -673,8 +674,10 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
         cancel_rx,
     )
     .with_full_ota_upgrade(Some(upgrade::LiveFullOtaUpgradeConfig {
-        upgrade_url,
-        upgrade_token,
+        target: upgrade::FullOtaTarget::LocalHub {
+            upgrade_url,
+            upgrade_token,
+        },
         registered_app_path: canonical_app,
         target_id: "default".into(),
         branch_id: None,
@@ -701,7 +704,7 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
     let summary = run_live_session_loop(
         session,
         true,
-        true,
+        crate::preview_live::LiveOutput::Ndjson,
         Duration::from_millis(10),
         cancel_tx,
         std::future::pending(),
@@ -848,6 +851,7 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
         )]),
         signing_material: mat.clone(),
         keychain_plan: None,
+        device_udid: None,
         allowed_targets: BTreeMap::from([("default".into(), canonical_app.clone())]),
     });
 
@@ -1080,8 +1084,10 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
     )
     .with_artifacts_dir(artifacts_dir.clone())
     .with_full_ota_upgrade(Some(upgrade::LiveFullOtaUpgradeConfig {
-        upgrade_url,
-        upgrade_token,
+        target: upgrade::FullOtaTarget::LocalHub {
+            upgrade_url,
+            upgrade_token,
+        },
         registered_app_path: canonical_app,
         target_id: "default".into(),
         branch_id: None,

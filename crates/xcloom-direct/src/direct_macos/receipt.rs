@@ -1110,6 +1110,29 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
         for sf in &t.sources {
             explicit_files.push(sf.path.clone());
         }
+        explicit_files.extend(super::infoplist_preprocess::receipt_inputs(
+            &t.build_settings,
+            &inp.proj.source_root,
+        ));
+        // Symbol lists and the libraries `-l` finds in project search paths; a library added
+        // to an earlier search directory changes which one is linked.
+        let link_inputs = super::link_settings::link_setting_inputs(
+            &t.build_settings,
+            &super::link_settings::other_ldflags(&t.build_settings),
+            &t.system_libraries,
+            &inp.proj.source_root,
+        );
+        explicit_files.extend(link_inputs.files);
+        explicit_files.extend(super::metal_settings::header_inputs(
+            &t.build_settings,
+            &t.metal_sources,
+            &inp.proj.source_root,
+        ));
+        for d in link_inputs.search_dirs {
+            if d.is_dir() && !is_ephemeral_or_sdk(&d) {
+                watch_dirs.insert(d);
+            }
+        }
         for p in [
             t.infoplist_file.as_ref(),
             t.code_sign_entitlements.as_ref(),
@@ -1137,6 +1160,7 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
             .chain(t.scn_assets.iter())
             .chain(t.sprite_atlases.iter())
             .chain(t.extra_build_rule_inputs.iter())
+            .chain(t.copy_files.iter().map(|c| &c.src))
         {
             if p.is_file() {
                 explicit_files.push(p.clone());
@@ -1594,6 +1618,7 @@ mod tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: script_phases,
             xcframeworks: Vec::new(),
@@ -1601,6 +1626,7 @@ mod tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings: BTreeMap::new(),
             settings_diagnostics: Vec::new(),

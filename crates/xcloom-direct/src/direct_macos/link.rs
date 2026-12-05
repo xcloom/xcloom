@@ -693,6 +693,56 @@ pub(super) fn collect_other_ldflags_input_files(
     out
 }
 
+/// The linker arguments of `target`'s Ld.xcspec settings (see `link_settings`), in the form
+/// they are passed. Fails for a value the engine cannot reproduce (preflight already falls back
+/// for those) and for a symbol list that does not exist.
+fn link_setting_args(
+    target: &ResolvedPbxTarget,
+    tc: &MacosDirectToolchain,
+    source_root: &Path,
+) -> Result<Vec<String>> {
+    use super::link_settings as ls;
+    let unsupported = |(k, v): (String, String)| {
+        anyhow::anyhow!(
+            "{k} = {v} of target '{}' cannot be reproduced by the direct engine",
+            target.name
+        )
+    };
+    let ld_tc = ls::ToolchainVars::new(
+        &tc.sdk_path,
+        &tc.toolchain_usr_dir,
+        &tc.developer_dir,
+        &tc.platform_dev_dir,
+    );
+    let mut args: Vec<String> = Vec::new();
+    for d in ls::library_search_paths(&target.build_settings, source_root)
+        .map_err(|entry| unsupported(("LIBRARY_SEARCH_PATHS".into(), entry)))?
+    {
+        args.push("-L".into());
+        args.push(ld_tc.path(&d).display().to_string());
+    }
+    for (flag, file) in
+        ls::symbols_list_files(&target.build_settings, source_root).map_err(unsupported)?
+    {
+        let file = ld_tc.path(&file);
+        if !file.is_file() {
+            anyhow::bail!(
+                "{flag} file '{}' of target '{}' does not exist",
+                file.display(),
+                target.name
+            );
+        }
+        args.extend([
+            "-Xlinker".to_string(),
+            flag.to_string(),
+            "-Xlinker".to_string(),
+            file.display().to_string(),
+        ]);
+    }
+    args.extend(ls::reexport_args(&target.build_settings).map_err(unsupported)?);
+    Ok(args)
+}
+
 pub(super) fn target_link_needs_libcxx(
     target: &ResolvedPbxTarget,
     dep_needs_cxx: bool,
@@ -905,14 +955,7 @@ pub(super) fn link_target_cached_direct(
         link_flags.push("-export_dynamic".into());
     }
 
-    let other_ldflags: Vec<String> = target
-        .build_settings
-        .get("OTHER_LDFLAGS")
-        .map(|s| split_shell_words(s))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| !t.is_empty() && t != "$(inherited)")
-        .collect();
+    let other_ldflags = super::link_settings::other_ldflags(&target.build_settings);
     validate_direct_flags_with_policy(
         &other_ldflags,
         crate::flag_policy::FlagDialect::Linker,
@@ -920,6 +963,18 @@ pub(super) fn link_target_cached_direct(
         ctx.flag_policy,
         "OTHER_LDFLAGS",
     )?;
+
+    // LIBRARY_SEARCH_PATHS, the symbol lists and re-exports (Ld.xcspec). Every argument they
+    // add goes through the flag and path policy, exactly as it is passed.
+    let ld_setting_flags = link_setting_args(target, tc, source_root)?;
+    validate_direct_flags_with_policy(
+        &ld_setting_flags,
+        crate::flag_policy::FlagDialect::Linker,
+        source_root,
+        ctx.flag_policy,
+        "LIBRARY_SEARCH_PATHS / EXPORTED_SYMBOLS_FILE / UNEXPORTED_SYMBOLS_FILE / REEXPORTED_*_NAMES",
+    )?;
+    link_flags.extend(ld_setting_flags);
 
     let linked_dep_ids = collect_transitive_built_dep_ids_for_link(target, dep_graph, built_deps);
     let linked_dep_arts: Vec<&BuiltDirectTarget> = linked_dep_ids
@@ -967,6 +1022,16 @@ pub(super) fn link_target_cached_direct(
         .collect();
     for ldflag_input in collect_other_ldflags_input_files(&filtered_other_ldflags, source_root) {
         ordered_inputs.push(LinkKeyInput::File(ldflag_input));
+    }
+    for file in super::link_settings::link_setting_inputs(
+        &target.build_settings,
+        &other_ldflags,
+        &target.system_libraries,
+        source_root,
+    )
+    .files
+    {
+        ordered_inputs.push(LinkKeyInput::File(file));
     }
     if let Some(loader) = bundle_loader
         && loader.is_file()
@@ -2037,6 +2102,7 @@ mod tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             header_search_dirs: Vec::new(),
             system_frameworks: Vec::new(),
@@ -2044,6 +2110,7 @@ mod tests {
             xcframeworks: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             shell_script_phases: Vec::new(),
             settings_diagnostics: Vec::new(),
@@ -2661,6 +2728,7 @@ mod tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
@@ -2668,6 +2736,7 @@ mod tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings: settings,
             settings_diagnostics: Vec::new(),

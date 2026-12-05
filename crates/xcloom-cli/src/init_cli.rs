@@ -197,15 +197,13 @@ pub(crate) fn shared_claude_settings_have_xcloom_hook(repo_real: &Path) -> bool 
         .any(is_xcloom_hook_command)
 }
 
-/// Non-destructively merges a Claude Code `PostToolUse` hook (`matcher: "Edit|Write|MultiEdit"`)
-/// running `command` into `<repo>/.claude/settings.local.json`, keeping every existing key (in
-/// order), hook event, and hook entry. An XCLoom hook already there (an older command, or the
+/// Non-destructively merges the Claude Code hooks running `command` into
+/// `<repo>/.claude/settings.local.json`: `PostToolUse` (`matcher: "Edit|Write|MultiEdit"`, hot
+/// reload plus unread device feedback) and `UserPromptSubmit` (unread device feedback only, local
+/// files, no network), keeping every existing key (in order), hook event, and hook entry. An XCLoom hook already there (an older command, or the
 /// same one through another binary path) is replaced in place, so re-running adds nothing.
 /// A changed file is backed up and replaced atomically, like `xcloom mcp install` does.
-pub(crate) fn install_claude_post_tool_use_hook(
-    repo_real: &Path,
-    command: &str,
-) -> Result<ClaudeHookWrite> {
+pub(crate) fn install_claude_hooks(repo_real: &Path, command: &str) -> Result<ClaudeHookWrite> {
     let segs = CLAUDE_LOCAL_SETTINGS;
     let settings_path = repo_real.join(segs[0]).join(segs[1]);
     let invalid = |why: String| {
@@ -226,14 +224,37 @@ pub(crate) fn install_claude_post_tool_use_hook(
     else {
         return Err(invalid("has a non-object \"hooks\" field".into()));
     };
-    let McpNode::Array(entries) =
-        mcp_install::member_or_insert(hooks, "PostToolUse", McpNode::Array(Vec::new()))
-    else {
-        return Err(invalid(
-            "has a non-array \"hooks.PostToolUse\" field".into(),
-        ));
-    };
+    for (event, matcher) in [
+        ("PostToolUse", Some(CLAUDE_POST_TOOL_USE_MATCHER)),
+        ("UserPromptSubmit", None),
+    ] {
+        let McpNode::Array(entries) =
+            mcp_install::member_or_insert(hooks, event, McpNode::Array(Vec::new()))
+        else {
+            return Err(invalid(format!("has a non-array \"hooks.{event}\" field")));
+        };
+        merge_xcloom_hook_entry(entries, matcher, command);
+    }
 
+    let body = doc.render();
+    let changed = original.as_deref() != Some(body.as_str());
+    let backup = if changed {
+        mcp_install::write_file_atomically(repo_real, &segs, 0o644, original.as_deref(), &body)?
+    } else {
+        None
+    };
+    Ok(ClaudeHookWrite {
+        path: settings_path,
+        backup,
+        changed,
+        dropped_comments: doc.drops_comments && changed,
+    })
+}
+
+/// Put `command` in the XCLoom entry of one hook event: replace an XCLoom command already there
+/// (another binary path or an older command) in place, else append an entry (with `matcher`
+/// when the event takes one). Other entries are kept as they are.
+fn merge_xcloom_hook_entry(entries: &mut Vec<McpNode>, matcher: Option<&str>, command: &str) {
     let mut already_present = false;
     for entry in entries.iter_mut() {
         let mut v = mcp_install::node_to_value(entry);
@@ -261,33 +282,15 @@ pub(crate) fn install_claude_post_tool_use_hook(
         }
     }
     if !already_present {
-        entries.push(mcp_install::node_from_value(&json!({
-            "matcher": CLAUDE_POST_TOOL_USE_MATCHER,
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": command
-                }
-            ]
-        })));
+        let mut entry = json!({ "hooks": [{ "type": "command", "command": command }] });
+        if let Some(m) = matcher {
+            entry["matcher"] = json!(m);
+        }
+        entries.push(mcp_install::node_from_value(&entry));
     }
-
-    let body = doc.render();
-    let changed = original.as_deref() != Some(body.as_str());
-    let backup = if changed {
-        mcp_install::write_file_atomically(repo_real, &segs, 0o644, original.as_deref(), &body)?
-    } else {
-        None
-    };
-    Ok(ClaudeHookWrite {
-        path: settings_path,
-        backup,
-        changed,
-        dropped_comments: doc.drops_comments && changed,
-    })
 }
 
-/// Where `install_claude_post_tool_use_hook` wrote.
+/// Where `install_claude_hooks` wrote.
 #[derive(Debug)]
 pub(crate) struct ClaudeHookWrite {
     pub(crate) path: PathBuf,
@@ -1432,7 +1435,7 @@ pub(crate) fn build_init_report(
         json!({ "status": "planned", "path": hook_path })
     } else {
         let command = claude_hook_command(env.xcloom_exe.as_deref());
-        match install_claude_post_tool_use_hook(&repo_real, &command) {
+        match install_claude_hooks(&repo_real, &command) {
             Ok(saved) => {
                 if let (true, Some(backup)) = (saved.dropped_comments, &saved.backup) {
                     warnings.push(format!(
@@ -2415,6 +2418,17 @@ mod tests {
                 .len(),
             2
         );
+        // The same command also runs on UserPromptSubmit (unread device feedback), with no
+        // matcher, once.
+        let prompt = merged_again["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap();
+        assert_eq!(prompt.len(), 1, "{prompt:?}");
+        assert!(prompt[0].get("matcher").is_none());
+        assert_eq!(
+            prompt[0]["hooks"][0]["command"].as_str(),
+            Some(command.as_str())
+        );
 
         // Legacy `xcloom hot --reload --quiet` / `hot --hook` entries and the same hook through
         // another binary path are replaced in place.
@@ -2439,7 +2453,7 @@ mod tests {
         let moved = claude_hook_command(Some(Path::new("/opt/x y/xcloom")));
         assert_eq!(moved, "'/opt/x y/xcloom' __agent-hook");
         for cmd in [command.as_str(), moved.as_str()] {
-            install_claude_post_tool_use_hook(&repo, cmd).unwrap();
+            install_claude_hooks(&repo, cmd).unwrap();
             let upgraded: Value =
                 serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
             let up_post = upgraded["hooks"]["PostToolUse"].as_array().unwrap();
@@ -2449,11 +2463,14 @@ mod tests {
                 "an XCLoom entry must be replaced in place"
             );
             assert_eq!(up_post[0]["hooks"][0]["command"].as_str(), Some(cmd));
+            let up_prompt = upgraded["hooks"]["UserPromptSubmit"].as_array().unwrap();
+            assert_eq!(up_prompt.len(), 1, "{up_prompt:?}");
+            assert_eq!(up_prompt[0]["hooks"][0]["command"].as_str(), Some(cmd));
         }
 
         // Malformed `.claude/settings.json` fails cleanly without clobbering user content.
         fs::write(&settings_path, "{ not valid json").unwrap();
-        let err = install_claude_post_tool_use_hook(&repo, &command).unwrap_err();
+        let err = install_claude_hooks(&repo, &command).unwrap_err();
         assert_eq!(crate::output::error_code(&err), "invalid_claude_settings");
         assert_eq!(
             fs::read_to_string(&settings_path).unwrap(),

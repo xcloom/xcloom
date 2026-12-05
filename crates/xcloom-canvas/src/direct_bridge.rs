@@ -239,6 +239,15 @@ pub fn run_direct_macos_build(
         opts.allow_run_scripts = true;
         opts.code_sign = true;
         opts.signing_material = SigningMaterial::AdHoc;
+        // Canvas builds exist to be edited live: a Debug build carries the `_TX` slots hot
+        // patches bind to (the same settings `xcloom dev` and `xcloom hot` build with).
+        if opts.configuration.eq_ignore_ascii_case("debug") {
+            opts.hot_ready = true;
+            for (key, value) in crate::hot_reload::hot_ready_build_settings() {
+                opts.extra_build_settings
+                    .insert(key.to_string(), value.to_string());
+            }
+        }
 
         build_macos_direct(&opts)
     }
@@ -503,7 +512,10 @@ pub fn try_compile_canvas_hot_patch_via_direct(
     let t0 = Instant::now();
 
     let mut active_work_dir = existing_hot_dir;
-    let mut needs_full_build = layout_check.requires_full_rebuild || active_work_dir.is_none();
+    // A layout change cannot reach the running host as a patch: its instances and tables have
+    // the old layout. Rebuild hot-ready and ask for a relaunch instead of pushing a dylib.
+    let structural = layout_check.requires_full_rebuild;
+    let mut needs_full_build = structural || active_work_dir.is_none();
 
     if let Some(ref dir) = active_work_dir {
         if let Some(idx) = read_matching_hot_index(dir, worktree_dir) {
@@ -515,8 +527,8 @@ pub fn try_compile_canvas_hot_patch_via_direct(
         }
     }
 
-    if needs_full_build {
-        match run_direct_macos_build(
+    let rebuild = |reason: &str| -> HotPatchCompileResult {
+        let built = run_direct_macos_build(
             worktree_dir,
             node_direct_work_dir,
             direct_cas_dir,
@@ -525,30 +537,31 @@ pub fn try_compile_canvas_hot_patch_via_direct(
             "Debug",
             None,
             &[],
-        ) {
-            Ok(_) => {
-                active_work_dir = Some(node_direct_work_dir.to_path_buf());
-            }
-            Err(err) => {
-                let err_text = format!("{err:#}");
-                let diagnostics =
-                    parse_direct_compile_diagnostics(&err_text, &req.swift_file, worktree_dir);
-                return Ok(Some(HotPatchCompileResult {
-                    dylib_path: out_dylib,
-                    compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    reload_ms: None,
-                    reloaded: false,
-                    remote_status: None,
-                    succeeded: false,
-                    diagnostics,
-                    rebound_symbols: 0,
-                    rebound_swift: 0,
-                    rebound_objc: 0,
-                    layout_check: Some(layout_check.clone()),
-                    compile_engine: Some("direct_build".to_string()),
-                }));
-            }
+        );
+        rebuilt_result(
+            built,
+            reason,
+            req,
+            worktree_dir,
+            &out_dylib,
+            t0,
+            layout_check,
+        )
+    };
+
+    if structural {
+        let reason = layout_check
+            .reason
+            .as_deref()
+            .unwrap_or("stored property layout changed");
+        return Ok(Some(rebuild(reason)));
+    }
+    if needs_full_build {
+        let first = rebuild("no hot index for this file yet");
+        if !first.succeeded {
+            return Ok(Some(first));
         }
+        active_work_dir = Some(node_direct_work_dir.to_path_buf());
     }
 
     let work_dir = active_work_dir.context("missing direct-build work_dir after direct build")?;
@@ -564,7 +577,7 @@ pub fn try_compile_canvas_hot_patch_via_direct(
         run: Default::default(),
         work_dir,
         file_path: req.swift_file.clone(),
-        scheme_or_target: scheme,
+        scheme_or_target: scheme.clone(),
         platform: None,
         out_dylib: Some(out_dylib.clone()),
         developer_dir: None,
@@ -573,6 +586,13 @@ pub fn try_compile_canvas_hot_patch_via_direct(
     };
 
     match build_direct_hot_dylib(&hot_opts) {
+        // The index's layout guard (or an untestable target) says the edit cannot be patched.
+        Ok(hot_res) if hot_res.requires_full_rebuild => {
+            let reason = hot_res
+                .rebuild_reason
+                .unwrap_or_else(|| "structural Swift change requires full rebuild".to_string());
+            Ok(Some(rebuild(&reason)))
+        }
         Ok(hot_res) => {
             let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut diagnostics = Vec::new();
@@ -617,5 +637,120 @@ pub fn try_compile_canvas_hot_patch_via_direct(
                 compile_engine: Some("direct_hot".to_string()),
             }))
         }
+    }
+}
+
+/// The outcome of a hot-ready rebuild a patch could not replace. The new build is not pushed
+/// into the running host, which still has the old layout: `reloaded` stays false and
+/// `remote_status.relaunch_required` asks the caller to relaunch it from `app_path`.
+fn rebuilt_result(
+    built: Result<MacosDirectBuildResult>,
+    reason: &str,
+    req: &HotPatchCompileRequest,
+    worktree_dir: &Path,
+    out_dylib: &Path,
+    t0: Instant,
+    layout_check: &StoredLayoutCheck,
+) -> HotPatchCompileResult {
+    let (succeeded, diagnostics, remote_status) = match built {
+        Ok(res) => (
+            true,
+            vec![CompilerDiagnostic {
+                severity: "warning".into(),
+                file: Some(req.swift_file.display().to_string()),
+                line: None,
+                column: None,
+                message: format!(
+                    "rebuilt instead of hot-patching ({reason}); relaunch the preview host from {} to load it",
+                    res.app_path.display()
+                ),
+                snippet: None,
+            }],
+            Some(serde_json::json!({
+                "relaunch_required": true,
+                "app_path": res.app_path,
+                "reason": reason,
+            })),
+        ),
+        Err(err) => (
+            false,
+            parse_direct_compile_diagnostics(&format!("{err:#}"), &req.swift_file, worktree_dir),
+            None,
+        ),
+    };
+    // No patch was built: the dylib path stays empty rather than naming a file that does not exist.
+    let _ = out_dylib;
+    HotPatchCompileResult {
+        dylib_path: PathBuf::new(),
+        compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        reload_ms: None,
+        reloaded: false,
+        remote_status,
+        succeeded,
+        diagnostics,
+        rebound_symbols: 0,
+        rebound_swift: 0,
+        rebound_objc: 0,
+        layout_check: Some(layout_check.clone()),
+        compile_engine: Some("direct_build".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod rebuilt_result_tests {
+    use super::*;
+
+    fn request() -> HotPatchCompileRequest {
+        HotPatchCompileRequest {
+            swift_file: PathBuf::from("/wt/App/Card.swift"),
+            module_name: "App".into(),
+            output_dir: PathBuf::from("/wt/patches"),
+            patch_gen: 3,
+            sdk_path: None,
+            target_triple: None,
+            extra_swift_flags: Vec::new(),
+            control_port: Some(8790),
+        }
+    }
+
+    #[test]
+    fn a_failed_rebuild_reports_errors_and_names_no_dylib() {
+        let res = rebuilt_result(
+            Err(anyhow::anyhow!(
+                "/wt/App/Card.swift:3:5: error: cannot find 'Txt' in scope"
+            )),
+            "stored property layout changed",
+            &request(),
+            Path::new("/wt"),
+            Path::new("/wt/patches/xcloom_patch_v3.dylib"),
+            Instant::now(),
+            &StoredLayoutCheck::default(),
+        );
+        assert!(!res.succeeded && !res.reloaded && !res.relaunch_required());
+        assert!(
+            res.dylib_path.as_os_str().is_empty(),
+            "no patch file was built"
+        );
+        assert!(!res.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn relaunch_required_is_read_from_the_remote_status() {
+        let mut res = rebuilt_result(
+            Err(anyhow::anyhow!("x")),
+            "r",
+            &request(),
+            Path::new("/wt"),
+            Path::new("/wt/p.dylib"),
+            Instant::now(),
+            &StoredLayoutCheck::default(),
+        );
+        res.remote_status =
+            Some(serde_json::json!({"relaunch_required": true, "app_path": "/b/App.app"}));
+        assert!(res.relaunch_required());
+        res.remote_status = Some(serde_json::json!({"relaunch_required": false}));
+        assert!(!res.relaunch_required());
+        res.remote_status = None;
+        assert!(!res.relaunch_required());
     }
 }

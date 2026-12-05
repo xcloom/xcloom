@@ -94,6 +94,49 @@ pub fn fingerprints_match(expected: &str, given: &str) -> bool {
     !e.is_empty() && constant_time_eq_bytes(e.as_bytes(), g.as_bytes())
 }
 
+/// A relay answered a request with a non-success HTTP status. Callers that act on the status
+/// (an `auto` preview falling back to a local tunnel) find it with `downcast_ref` on the error
+/// chain instead of reading it back out of the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayHttpStatus {
+    /// What was asked, for the message (`creating edge relay room at https://...`).
+    pub action: String,
+    pub status: u16,
+    /// The relay's reply body, trimmed.
+    pub body: String,
+}
+
+impl std::fmt::Display for RelayHttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = http_reason(self.status);
+        write!(f, "{} failed (HTTP {}", self.action, self.status)?;
+        if !reason.is_empty() {
+            write!(f, " {reason}")?;
+        }
+        write!(f, "): {}", self.body)
+    }
+}
+
+impl std::error::Error for RelayHttpStatus {}
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wire DTOs shared by `xcloom-server::edge_routes` and Wave 2 clients
 // ---------------------------------------------------------------------------

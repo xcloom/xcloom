@@ -352,13 +352,13 @@ fn runtime_of(udid: &str) -> Option<String> {
 impl CompactSimulator {
     /// The simulator `udid` the caller chose; it is used as is and never deleted.
     pub fn existing(udid: &str) -> Self {
+        // One device listing gives both the device type and the runtime.
+        let listing = simctl(&["list", "devices", "-j"])
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .unwrap_or_default();
         Self {
-            info: CompactSimulatorInfo {
-                udid: udid.to_string(),
-                device_type: runtime_device_type(udid).unwrap_or_default(),
-                runtime: runtime_of(udid),
-                created: false,
-            },
+            info: compact_info_from_listing(&listing, udid),
             deleted: false,
         }
     }
@@ -452,6 +452,32 @@ impl Drop for CompactSimulator {
                 self.info.udid
             );
         }
+    }
+}
+
+/// `udid`'s device type and full runtime identifier from one `simctl list devices -j` document
+/// (pure). A simulator missing from it keeps its UDID with an empty type and no runtime.
+pub fn compact_info_from_listing(doc: &serde_json::Value, udid: &str) -> CompactSimulatorInfo {
+    let found = doc["devices"].as_object().and_then(|by_runtime| {
+        by_runtime.iter().find_map(|(rt, devs)| {
+            let dev = devs
+                .as_array()?
+                .iter()
+                .find(|d| d["udid"].as_str() == Some(udid))?;
+            Some((
+                rt.clone(),
+                dev["deviceTypeIdentifier"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        })
+    });
+    CompactSimulatorInfo {
+        udid: udid.to_string(),
+        device_type: found.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
+        runtime: found.map(|(rt, _)| rt),
+        created: false,
     }
 }
 

@@ -9,8 +9,8 @@ use crate::der_cms::extract_x509_cert_details;
 #[cfg(any(target_os = "macos", test))]
 use crate::der_cms::parse_certificates_pem_lenient;
 use crate::profile::{
-    resolve_entitlements_intersected_with_profile, select_best_profile, ProfileChannel,
-    ProfileSelectionCriteria, ProvisioningProfileMeta,
+    entitlement_narrowing_notes, resolve_entitlements_intersected_with_profile,
+    select_best_profile, ProfileChannel, ProfileSelectionCriteria, ProvisioningProfileMeta,
 };
 use anyhow::{bail, Context, Result};
 use plist::Dictionary;
@@ -291,6 +291,16 @@ fn extract_trailing_paren_id(cn: &str) -> Option<String> {
     let (_, inner) = stripped.rsplit_once('(')?;
     let cand = inner.trim();
     is_valid_team_id(cand).then(|| cand.to_string())
+}
+
+/// Whether a Keychain identity can sign an iOS app for a device: Apple Development (Development
+/// profiles) or Apple Distribution (Ad Hoc profiles), including the older iPhone names.
+pub fn is_ios_device_identity_common_name(cn: &str) -> bool {
+    is_dev_identity_common_name(cn)
+        || cn.starts_with("Apple Distribution:")
+        || cn == "Apple Distribution"
+        || cn.starts_with("iPhone Distribution:")
+        || cn == "iPhone Distribution"
 }
 
 fn is_dev_identity_common_name(cn: &str) -> bool {
@@ -1039,6 +1049,9 @@ pub struct CodesignBundlePlan {
     pub profile_dest: PathBuf,
     pub profile_bytes: Vec<u8>,
     pub entitlements: Dictionary,
+    /// What intersecting the bundle's entitlements with its profile removed or narrowed
+    /// ([`entitlement_narrowing_notes`]).
+    pub entitlement_changes: Vec<String>,
 }
 
 fn bundle_profile_rel_path(bundle_path: &Path) -> &'static str {
@@ -1155,6 +1168,11 @@ pub fn prepare_macos_codesign_bundle_plans(
             is_macos,
         );
         plans.push(CodesignBundlePlan {
+            entitlement_changes: entitlement_narrowing_notes(
+                &compiled_ent,
+                &resolved_ent,
+                &ext_profile.name,
+            ),
             profile_dest: target_path.join(bundle_profile_rel_path(&target_path)),
             bundle_path: target_path,
             bundle_id: ext_bid,
@@ -1170,26 +1188,27 @@ pub fn prepare_macos_codesign_bundle_plans(
     } else {
         read_bundle_id_from_dir(app_dir).unwrap_or_default()
     };
-    let root_ent = match root_entitlements_override {
-        Some(d) => resolve_entitlements_intersected_with_profile(
-            d,
-            root_profile,
-            eff_team,
-            &root_bid,
-            root_is_macos,
-        ),
+    let compiled_root;
+    let root_before = match root_entitlements_override {
+        Some(d) => d,
         None => {
-            let compiled = read_bundle_embedded_entitlements(app_dir);
-            resolve_entitlements_intersected_with_profile(
-                &compiled,
-                root_profile,
-                eff_team,
-                &root_bid,
-                root_is_macos,
-            )
+            compiled_root = read_bundle_embedded_entitlements(app_dir);
+            &compiled_root
         }
     };
+    let root_ent = resolve_entitlements_intersected_with_profile(
+        root_before,
+        root_profile,
+        eff_team,
+        &root_bid,
+        root_is_macos,
+    );
     plans.push(CodesignBundlePlan {
+        entitlement_changes: entitlement_narrowing_notes(
+            root_before,
+            &root_ent,
+            &root_profile.name,
+        ),
         profile_dest: app_dir.join(bundle_profile_rel_path(app_dir)),
         bundle_path: app_dir.to_path_buf(),
         bundle_id: root_bid,
@@ -1213,8 +1232,8 @@ impl Drop for TempFileGuard {
 /// Embed `profile` into `<App>.app/embedded.mobileprovision` and matching profiles into every
 /// nested `.appex`, intersect real compiled entitlements with each profile (never emitting raw
 /// `"*"`), and sign nested frameworks/dylibs/`.appex` plus the main `.app` using macOS
-/// `/usr/bin/codesign` with bounded timeouts.
-#[cfg(target_os = "macos")]
+/// `/usr/bin/codesign` with bounded timeouts: [`prepare_macos_codesign_bundle_plans`], then
+/// [`sign_codesign_bundle_plans`].
 #[allow(clippy::too_many_arguments)]
 pub fn sign_app_tree_with_macos_codesign_with_extensions(
     app_dir: &Path,
@@ -1226,6 +1245,31 @@ pub fn sign_app_tree_with_macos_codesign_with_extensions(
     entitlements_override: Option<&Dictionary>,
     required_device_udid: Option<&str>,
     cert_sha256: Option<&str>,
+) -> Result<usize> {
+    if !cfg!(target_os = "macos") {
+        bail!("macOS Keychain codesign fallback is only available on macOS");
+    }
+    let plans = prepare_macos_codesign_bundle_plans(
+        app_dir,
+        profile,
+        extension_profiles,
+        team_id,
+        bundle_id,
+        entitlements_override,
+        required_device_udid,
+        cert_sha256,
+    )?;
+    sign_codesign_bundle_plans(app_dir, identity_ref, &plans)
+}
+
+/// Embed each plan's profile and sign the tree at `app_dir` (nested code deepest first, then the
+/// app) with `/usr/bin/codesign` and the Keychain identity `identity_ref`, each bundle with its
+/// plan's entitlements. Returns how many items were signed.
+#[cfg(target_os = "macos")]
+pub fn sign_codesign_bundle_plans(
+    app_dir: &Path,
+    identity_ref: &str,
+    plans: &[CodesignBundlePlan],
 ) -> Result<usize> {
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1242,20 +1286,9 @@ pub fn sign_app_tree_with_macos_codesign_with_extensions(
         );
     }
 
-    let plans = prepare_macos_codesign_bundle_plans(
-        app_dir,
-        profile,
-        extension_profiles,
-        team_id,
-        bundle_id,
-        entitlements_override,
-        required_device_udid,
-        cert_sha256,
-    )?;
-
     let mut ent_guards: Vec<TempFileGuard> = Vec::with_capacity(plans.len());
     let mut ent_paths: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    for plan in &plans {
+    for plan in plans {
         if let Ok(sm) = fs::symlink_metadata(&plan.profile_dest)
             && sm.file_type().is_symlink()
         {
@@ -1324,17 +1357,10 @@ pub fn sign_app_tree_with_macos_codesign_with_extensions(
 }
 
 #[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub fn sign_app_tree_with_macos_codesign_with_extensions(
+pub fn sign_codesign_bundle_plans(
     _app_dir: &Path,
     _identity_ref: &str,
-    _profile: &ProvisioningProfileMeta,
-    _extension_profiles: &[ProvisioningProfileMeta],
-    _team_id: &str,
-    _bundle_id: &str,
-    _entitlements_override: Option<&Dictionary>,
-    _required_device_udid: Option<&str>,
-    _cert_sha256: Option<&str>,
+    _plans: &[CodesignBundlePlan],
 ) -> Result<usize> {
     bail!("macOS Keychain codesign fallback is only available on macOS")
 }

@@ -72,6 +72,8 @@ mod tests {
         blank_screenshot: bool,
         /// When `false`, `snapshot` returns an empty AX tree (static launch screen).
         ax_app_ui: bool,
+        /// On the About screen: a status text with this label, drawn as the second string.
+        status_text: Option<(&'static str, &'static str)>,
     }
 
     impl MockE2eDriver {
@@ -82,6 +84,16 @@ mod tests {
                 png_rgb: (240, 240, 245),
                 blank_screenshot: false,
                 ax_app_ui: true,
+                status_text: None,
+            }
+        }
+
+        /// The About screen shows a status text labelled `label` that the screen draws as
+        /// `drawn`.
+        fn with_status_text(label: &'static str, drawn: &'static str) -> Self {
+            Self {
+                status_text: Some((label, drawn)),
+                ..Self::new()
             }
         }
 
@@ -172,7 +184,7 @@ mod tests {
                     },
                 ]
             } else {
-                vec![UiElementNode {
+                let mut about = vec![UiElementNode {
                     ref_id: "e1".into(),
                     role: "Button".into(),
                     identifier: "about_row".into(),
@@ -186,7 +198,25 @@ mod tests {
                     width: 361.0,
                     height: 44.0,
                     depth: 1,
-                }]
+                }];
+                if let Some((label, _)) = self.status_text {
+                    about.push(UiElementNode {
+                        ref_id: "e2".into(),
+                        role: "StaticText".into(),
+                        identifier: "status".into(),
+                        label: label.into(),
+                        value: String::new(),
+                        enabled: true,
+                        focused: false,
+                        selected: false,
+                        x: 16.0,
+                        y: 220.0,
+                        width: 200.0,
+                        height: 22.0,
+                        depth: 1,
+                    });
+                }
+                about
             };
             let snap = UiTreeSnapshot {
                 udid: udid.to_string(),
@@ -305,6 +335,75 @@ mod tests {
         fn recent_error_logs(&self, _udid: &str, _app: Option<&str>) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
+
+        fn assert_view(
+            &self,
+            udid: &str,
+            spec: &crate::assert::SimAssertSpec,
+        ) -> Result<crate::SimAssertView> {
+            self.log.lock().unwrap().push("assert_view".into());
+            let tree = self.snapshot(udid, spec.include_private_views)?.snapshot;
+            // Every label is drawn in its frame; the status text as the mock draws it.
+            let lines = tree
+                .elements
+                .iter()
+                .map(|el| crate::text_ocr::OcrLine {
+                    text: match self.status_text {
+                        Some((_, drawn)) if el.identifier == "status" => drawn.into(),
+                        _ => el.label.clone(),
+                    },
+                    confidence: 1.0,
+                    x: el.x + 2.0,
+                    y: el.y + 2.0,
+                    w: (el.width - 4.0).min(190.0),
+                    h: el.height - 4.0,
+                })
+                .collect();
+            Ok(crate::SimAssertView {
+                tree: Some(tree),
+                occlusion: Some(crate::occlusion::OcclusionScan {
+                    status: "single_layer".into(),
+                    hit_tests: 0,
+                    covered: Vec::new(),
+                    unchecked: Vec::new(),
+                    reason: None,
+                }),
+                ocr: Some(crate::text_ocr::ScreenOcr::Read(crate::text_ocr::OcrPage {
+                    lines,
+                })),
+            })
+        }
+    }
+
+    /// An E2E `assert` step judges drawn text the way `xcloom sim assert` does: OCR confirms
+    /// a fitting text and catches a cut one, instead of failing every screen with text as not
+    /// checked.
+    #[test]
+    fn e2e_assert_no_truncation_reads_the_screen_with_ocr() {
+        let td = tempfile::tempdir().unwrap();
+        let flow_path = td.path().join("about.yaml");
+        fs::write(
+            &flow_path,
+            r#"name: about-text
+app: com.apple.Preferences
+steps:
+  - launch: com.apple.Preferences
+  - tap: "label:General"
+  - assert:
+      no_truncation: true
+"#,
+        )
+        .unwrap();
+        let fits = MockE2eDriver::with_status_text("Storage almost full", "Storage almost full");
+        let report =
+            run_e2e_path_with_driver(&flow_path, &E2eRunOptions::default(), &fits).unwrap();
+        assert!(report.ok, "{}", render_e2e_report_human(&report));
+
+        let cut = MockE2eDriver::with_status_text("Storage almost full", "Storage alm…");
+        let report = run_e2e_path_with_driver(&flow_path, &E2eRunOptions::default(), &cut).unwrap();
+        assert!(!report.ok);
+        let human = render_e2e_report_human(&report);
+        assert!(human.contains("cut with an ellipsis"), "{human}");
     }
 
     #[test]

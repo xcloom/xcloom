@@ -267,6 +267,21 @@ pub fn require_target_bundle_id(
     Ok(id.to_string())
 }
 
+/// A file or directory a `PBXCopyFilesBuildPhase` copies into the product, other than dependency
+/// products (embedded by their product type's rule) and `.xcframework`s (embedded by the link).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PbxCopyFile {
+    pub src: PathBuf,
+    /// Directory relative to the product bundle root (`Frameworks`, `Contents/Frameworks`, `""`
+    /// for the wrapper), from `copy_files_bundle_dir`.
+    pub bundle_dir: String,
+    /// `ATTRIBUTES = (CodeSignOnCopy)`: Xcode signs the copy with the product's identity.
+    pub code_sign_on_copy: bool,
+    /// `ATTRIBUTES = (RemoveHeadersOnCopy)`: `Headers` and `PrivateHeaders` of a copied
+    /// framework are left out.
+    pub remove_headers_on_copy: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedPbxTarget {
     pub id: String,
@@ -317,6 +332,9 @@ pub struct ResolvedPbxTarget {
     pub build_rules: Vec<PbxBuildRule>,
     #[serde(default)]
     pub extra_build_rule_inputs: Vec<PathBuf>,
+    /// Plain files and directories of Copy Files phases (see [`PbxCopyFile`]).
+    #[serde(default)]
+    pub copy_files: Vec<PbxCopyFile>,
     #[serde(default)]
     pub legacy_target: Option<PbxLegacyTargetSpec>,
     pub shell_script_phases: Vec<PbxShellScriptPhase>,
@@ -329,6 +347,11 @@ pub struct ResolvedPbxTarget {
     /// [`AppexEmbedSubdir::Extensions`].
     #[serde(default)]
     pub dep_embed_subdirs: BTreeMap<String, AppexEmbedSubdir>,
+    /// Dependency targets this target embeds through a Copy Files phase item without
+    /// `RemoveHeadersOnCopy`: they keep `Headers`, `PrivateHeaders` and `Modules` in the app.
+    /// Every other embedded framework is stripped of them, as Xcode's default embed does.
+    #[serde(default)]
+    pub dep_keep_headers: Vec<String>,
     pub swift_package_products: Vec<PbxSwiftPackageProductDep>,
     pub build_settings: BTreeMap<String, String>,
     /// Problems found while evaluating the build settings (unknown `$(VAR:modifier)`,

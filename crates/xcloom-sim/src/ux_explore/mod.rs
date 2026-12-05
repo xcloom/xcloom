@@ -1529,6 +1529,7 @@ pub fn run_ux_explore_with_backend_and_cancel<B: UxExploreBackend>(
         graph_path: graph_path.clone(),
         leased_by_explore,
         released_and_shut_down: false,
+        slim_source: None,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         budget: UxBudgetStatus {
             strategy: opts.strategy.as_str().to_string(),

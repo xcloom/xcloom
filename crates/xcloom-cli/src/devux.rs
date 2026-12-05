@@ -191,6 +191,7 @@ mod run_app;
 mod run_bin;
 pub use run_app::{run_app_cmd, RunArgs};
 mod dev_loop;
+pub(crate) mod sim_delta_install;
 pub use dev_loop::{run_dev_cmd, DevArgs, DevOptions};
 mod test_cmd;
 pub use test_cmd::{
@@ -233,8 +234,7 @@ pub(crate) mod test_sim;
 #[cfg(test)]
 use test_sim::acquire_sim_for_direct_test_with;
 use test_sim::lease_sim_for_direct_test;
-use test_sim::lease_sim_for_run;
-use test_sim::lease_sim_for_run_filtered;
+use test_sim::lease_sim_for_run_with_plan;
 pub use test_sim::TestSimulatorReport;
 
 mod test_xcodebuild;

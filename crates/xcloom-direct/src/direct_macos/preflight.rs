@@ -566,6 +566,34 @@ pub(super) fn missing_resource_tool(
     None
 }
 
+/// Why `--engine auto` sends `mode` to xcodebuild before looking at the project, if it does.
+/// `build` and `archive` run on the Direct Engine. An archive is for a device and is signed for
+/// distribution: an `ios-simulator` archive, and an archive without a certificate and profile in
+/// the XCLoom store or on the command line (xcodebuild would sign it with the Keychain), go to
+/// xcodebuild. The archive's artifacts are checked after the build
+/// (`xcloom_worker` `verify_direct_archive`).
+pub(super) fn archive_or_build_mode_reason(
+    mode: &str,
+    platform: ApplePlatform,
+    has_direct_signing: bool,
+) -> Option<String> {
+    match mode {
+        "build" => None,
+        "archive" if platform == ApplePlatform::IosSimulator => Some(
+            "an ios-simulator archive goes to xcodebuild (archives are built for devices)"
+                .to_string(),
+        ),
+        "archive" if !has_direct_signing => Some(
+            "archive has no distribution certificate and profile in the XCLoom cache or on the command line, so xcodebuild signs it with the Keychain"
+                .to_string(),
+        ),
+        "archive" => None,
+        _ => Some(format!(
+            "mode '{mode}' requires xcodebuild (auto direct targets local build and archive)"
+        )),
+    }
+}
+
 /// Unified direct-engine unsupported-input filter shared by both `preflight_direct_macos_eligibility`
 /// and `build_macos_direct` so preflight and execution never drift on which build rules are eligible.
 pub(super) fn filter_direct_plan_unsupported_inputs(
@@ -591,6 +619,10 @@ pub(super) fn filter_direct_plan_unsupported_inputs(
             platform,
         ))
         .chain(super::eligibility::merge_inputs(app_target, &targets))
+        .chain(super::eligibility::copy_files_inputs(
+            &assembled_targets(app_target, &targets),
+            &targets,
+        ))
         .filter(|u| {
             if matches!(
                 u.category.as_str(),
@@ -788,10 +820,8 @@ pub fn preflight_direct_macos_eligibility_with_cache(
     cache_dir: Option<&Path>,
     extra_build_settings: &BTreeMap<String, String>,
 ) -> DirectAutoPreflight {
-    if mode != "build" {
-        return DirectAutoPreflight::Fallback {
-            reason: format!("mode '{mode}' requires xcodebuild (auto direct targets local build)"),
-        };
+    if let Some(reason) = archive_or_build_mode_reason(mode, platform, has_direct_device_signing) {
+        return DirectAutoPreflight::Fallback { reason };
     }
     if has_xcodebuild_override {
         return DirectAutoPreflight::Fallback {
@@ -1125,15 +1155,13 @@ pub fn preflight_direct_macos_eligibility_with_cache(
 
     // Layer 2 — Per-Target Hybrid Delegation: if every remaining unsupported input belongs
     // strictly to delegatable non-app dependency targets on a trusted build, stay Eligible!
-    let delegated_ids = find_delegatable_dep_targets(
-        app_target,
+    let delegation = plan_hybrid_delegation(
+        &[app_target],
         &build_order,
-        &plan_issues,
+        plan_issues,
         !untrusted_pr && resolved_kind != LinuxProjectKind::XcodeGen,
     );
-    if delegated_ids.is_none()
-        && let Some(first) = plan_issues.first()
-    {
+    if let Some(first) = delegation.remaining.first() {
         let extra = if untrusted_pr
             && matches!(
                 first.category.as_str(),
@@ -1265,7 +1293,10 @@ struct CachedPbxPlanEntry {
     project: PbxProject,
 }
 
-const CACHED_PBX_PLAN_SCHEMA_VERSION: u32 = 9;
+/// 10: plans filter EXCLUDED_SOURCE_FILE_NAMES and carry Copy Files phase files.
+/// 11: files are classified once (`target_files`); unsupported inputs carry their file.
+/// 12: targets record the frameworks they embed without RemoveHeadersOnCopy.
+const CACHED_PBX_PLAN_SCHEMA_VERSION: u32 = 12;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_or_parse_xcodeproj_cached_confined(
@@ -1299,7 +1330,7 @@ pub(super) fn load_or_parse_xcodeproj_cached_confined(
             .any(|v| v.contains(confine_str));
 
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-pbx-plan-v9\0");
+    hasher.update(b"xcloom-pbx-plan-v12\0");
     if relocatable {
         hasher.update(b"reloc:");
         hasher.update(display_rel(&pbxproj_path, effective_confine).as_bytes());
@@ -2572,39 +2603,14 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
     }
 
     for tt in &selected {
-        let mut tt_order: Vec<&ResolvedPbxTarget> = Vec::new();
-        let mut tt_seen: BTreeSet<&str> = BTreeSet::new();
-        if let Ok(order) = proj.topological_build_order(&tt.id) {
-            for t in order {
-                if (t.id == tt.id || target_supports_platform(t, platform))
-                    && tt_seen.insert(t.id.as_str())
-                {
-                    tt_order.push(t);
-                }
-            }
-        }
-        if let Some(host_app) = proj.resolve_host_app_target_for_test(tt)
-            && let Ok(order) = proj.topological_build_order(&host_app.id)
-        {
-            for t in order {
-                if (t.id == host_app.id || target_supports_platform(t, platform))
-                    && tt_seen.insert(t.id.as_str())
-                {
-                    tt_order.push(t);
-                }
-            }
-        }
-        let issues: Vec<UnsupportedInput> = filter_direct_plan_unsupported_inputs(
+        let plan = plan_test_bundle_graph(
             &proj,
             tt,
-            &tt_order,
-            allow_run_scripts,
             platform,
-        )
-        .into_iter()
-        .filter(|u| u.category != "main-target")
-        .collect();
-        if let Some(first) = issues.first() {
+            allow_run_scripts,
+            allow_run_scripts && resolved_kind != LinuxProjectKind::XcodeGen,
+        );
+        if let Some(first) = plan.remaining.first() {
             return DirectAutoPreflight::Fallback {
                 reason: format!(
                     "unsupported direct-engine test build rule [{}]: {}",
@@ -2643,6 +2649,65 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
         }
         SpmProductCheckOutcome::Fallback(reason) => DirectAutoPreflight::Fallback { reason },
     }
+}
+
+/// The targets of a build the engine assembles itself, which delegation never hands to
+/// xcodebuild and whose Copy Files items it places: the root (an app, or a test bundle) and,
+/// for a test bundle, every application in its graph (`build_macos_direct_tests` builds each
+/// through `build_macos_direct`: the `TEST_HOST` and any other app the tests depend on).
+pub(super) fn assembled_targets<'a>(
+    root: &'a ResolvedPbxTarget,
+    order: &[&'a ResolvedPbxTarget],
+) -> Vec<&'a ResolvedPbxTarget> {
+    let mut out = vec![root];
+    if root.is_unit_test() {
+        out.extend(
+            order.iter().copied().filter(|t| {
+                t.id != root.id && t.product_type == "com.apple.product-type.application"
+            }),
+        );
+    }
+    out
+}
+
+/// The unsupported inputs of one test bundle's build graph (the bundle and its dependencies, its
+/// `TEST_HOST` app and the app's dependencies) after Layer 2 delegation, the same plan an app
+/// build makes: dependency targets with issues go to `xcodebuild -target` when every issue is on
+/// such a target; the bundle and its host app (which the engine assembles) never do. The test
+/// preflight and `build_macos_direct_tests` both use it.
+pub(super) fn plan_test_bundle_graph(
+    proj: &PbxProject,
+    test_target: &ResolvedPbxTarget,
+    platform: ApplePlatform,
+    allow_run_scripts: bool,
+    allow_delegation: bool,
+) -> DelegationPlan {
+    let host_app = proj.resolve_host_app_target_for_test(test_target);
+    let mut order: Vec<&ResolvedPbxTarget> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for root in std::iter::once(test_target).chain(host_app) {
+        if let Ok(graph) = proj.topological_build_order(&root.id) {
+            for t in graph {
+                if (t.id == root.id || target_supports_platform(t, platform))
+                    && seen.insert(t.id.as_str())
+                {
+                    order.push(t);
+                }
+            }
+        }
+    }
+    let issues: Vec<UnsupportedInput> = filter_direct_plan_unsupported_inputs(
+        proj,
+        test_target,
+        &order,
+        allow_run_scripts,
+        platform,
+    )
+    .into_iter()
+    .filter(|u| u.category != "main-target")
+    .collect();
+    let assembled = assembled_targets(test_target, &order);
+    plan_hybrid_delegation(&assembled, &order, issues, allow_delegation)
 }
 
 #[cfg(test)]

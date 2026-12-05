@@ -1,7 +1,6 @@
 //! PBXGroup path resolution, resource classification, and enclosing-root discovery.
 
 use super::*;
-use crate::unsupported::{unsupported_input_category, UnsupportedInput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,51 +144,6 @@ pub fn display_rel(p: &Path, root: &Path) -> String {
     p.strip_prefix(root)
         .map(|r| r.display().to_string())
         .unwrap_or_else(|_| p.display().to_string())
-}
-
-/// Classify a resource path; inputs that need a macOS-only compiler are recorded in
-/// `unsupported` (and never copied raw into the bundle).
-pub fn classify_resource_path(
-    rpath: &Path,
-    resources: &mut Vec<PbxResourceItem>,
-    unsupported: &mut Vec<UnsupportedInput>,
-    target_name: &str,
-    source_root: &Path,
-) {
-    if let Some(cat) = unsupported_input_category(rpath) {
-        unsupported.push(UnsupportedInput::new(
-            cat,
-            Some(target_name),
-            display_rel(rpath, source_root),
-        ));
-        return;
-    }
-    let ext = rpath
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "xcstrings" {
-        resources.push(PbxResourceItem::XcStrings(rpath.to_path_buf()));
-        return;
-    }
-    if ext == "xcassets" {
-        resources.push(PbxResourceItem::XcAssets(rpath.to_path_buf()));
-        return;
-    }
-    if let Some(parent_name) = rpath
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        && let Some(lang) = parent_name.strip_suffix(".lproj")
-    {
-        resources.push(PbxResourceItem::LocalizedFile {
-            lang: lang.to_string(),
-            path: rpath.to_path_buf(),
-        });
-        return;
-    }
-    resources.push(PbxResourceItem::BundleFile(rpath.to_path_buf()));
 }
 
 pub fn is_momc_model_path(path: &Path) -> bool {

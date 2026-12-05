@@ -410,32 +410,8 @@ pub fn run_sim_assert(req: &assert::SimAssertRequest) -> Result<assert::SimAsser
             "specify at least one assertion (--exists, --not-exists, --text-contains, --no-truncation, --no-crashes, or --no-error-logs)"
         );
     }
-    let needs_tree = !req.spec.exists.is_empty()
-        || !req.spec.not_exists.is_empty()
-        || !req.spec.text_contains.is_empty()
-        || req.spec.no_truncation;
     let resolved_udid = resolve_target_udid(&req.udid, true)?;
-    let (tree, occlusion) = if needs_tree {
-        let (snap, scan) = capture_ui_tree_with_occlusion_probing(
-            &resolved_udid,
-            req.display,
-            req.spec.tree_filter_options(),
-            &req.spec.exists,
-        )?;
-        (Some(snap), Some(scan))
-    } else {
-        (None, None)
-    };
-    // One OCR pass over one screenshot serves both checks that compare drawn text with labels.
-    let ocr = match &tree {
-        Some(snap) if req.spec.no_truncation || !req.spec.text_contains.is_empty() => Some(
-            match capture_screenshot_png_bytes_for_display(&resolved_udid, req.display) {
-                Ok(png) => text_ocr::ScreenOcr::read_screenshot(&png, snap.viewport_width),
-                Err(err) => text_ocr::ScreenOcr::Unavailable(format!("screenshot failed: {err:#}")),
-            },
-        ),
-        _ => None,
-    };
+    let view = capture_sim_assert_view(&resolved_udid, req.display, &req.spec)?;
     let crashes = if req.spec.no_crashes {
         sim_recent_crashes(
             req.app.as_deref(),
@@ -458,13 +434,61 @@ pub fn run_sim_assert(req: &assert::SimAssertRequest) -> Result<assert::SimAsser
         &resolved_udid,
         &req.spec,
         &assert::SimAssertEvidence {
-            tree: tree.as_ref(),
-            occlusion: occlusion.as_ref(),
-            ocr: ocr.as_ref(),
+            tree: view.tree.as_ref(),
+            occlusion: view.occlusion.as_ref(),
+            ocr: view.ocr.as_ref(),
             crashes: &crashes,
             error_logs: &error_logs,
         },
     ))
+}
+
+/// What a [`assert::SimAssertSpec`] looks at on screen, captured once: the UI tree, which of
+/// its elements a later layer covers, and the text OCR reads on one screenshot. Each part is
+/// `None` when no check of the spec needs it.
+#[derive(Debug, Clone, Default)]
+pub struct SimAssertView {
+    pub tree: Option<UiTreeSnapshot>,
+    pub occlusion: Option<occlusion::OcclusionScan>,
+    pub ocr: Option<text_ocr::ScreenOcr>,
+}
+
+/// Capture the [`SimAssertView`] `spec` needs on `udid` (`xcloom sim assert` and E2E `assert`
+/// steps).
+pub fn capture_sim_assert_view(
+    udid: &str,
+    display: Option<SimDisplayTarget>,
+    spec: &assert::SimAssertSpec,
+) -> Result<SimAssertView> {
+    let needs_tree = !spec.exists.is_empty()
+        || !spec.not_exists.is_empty()
+        || !spec.text_contains.is_empty()
+        || spec.no_truncation;
+    if !needs_tree {
+        return Ok(SimAssertView::default());
+    }
+    let (snap, scan) = capture_ui_tree_with_occlusion_probing(
+        udid,
+        display,
+        spec.tree_filter_options(),
+        &spec.exists,
+    )?;
+    // One OCR pass over one screenshot serves both checks that compare drawn text with labels.
+    let ocr = (spec.no_truncation || !spec.text_contains.is_empty()).then(|| {
+        match capture_screenshot_png_bytes_for_display(udid, display) {
+            Ok(png) => text_ocr::ScreenOcr::read_screenshot(
+                &png,
+                snap.viewport_width,
+                snap.viewport_height,
+            ),
+            Err(err) => text_ocr::ScreenOcr::Unavailable(format!("screenshot failed: {err:#}")),
+        }
+    });
+    Ok(SimAssertView {
+        tree: Some(snap),
+        occlusion: Some(scan),
+        ocr,
+    })
 }
 
 /// Resolve the target of a tap or type: `@eN` refs from the cached tree (`load_cached`), other
@@ -1768,13 +1792,14 @@ pub use boot::{
     parse_sim_boot_instance_token_line, parse_sim_devicetypes_map, query_sim_boot_instance_info,
     query_sim_boot_instance_token, query_sim_device_state, resolve_boot_backend,
     resolve_boot_backend_from_inputs, resolve_default_slim_plan, resolve_requested_slim_plan,
-    restore_default_preboot_slim_plist, restore_preboot_slim_plist_at,
+    resolve_slim_plan, restore_default_preboot_slim_plist, restore_preboot_slim_plist_at,
     select_shutdown_native_iphone_candidates, shutdown_simulator_with, sim_disabled_plist_path,
-    split_csv_items, valid_slim_category_ids_display, AppSlimPlan, BootBackend, BootReport,
-    KeptCategory, SimBootInstanceInfo, SimDeviceTypeInfo, SimDisplayTarget, SimPlatformFamily,
-    SimulatorDevice, SlimCategory, SlimCategoryCatalogEntry, SlimPlanSummary, SlimPolicy,
-    SlimProfileFile, SlimProfilesCatalog, SlimReport, ALWAYS_PROTECTED_DAEMONS, SIM_BOOT_BIN_ENV,
-    SIM_BOOT_CMD_ENV, SIM_NO_SLIM_ENV, SLIM_CATEGORIES, SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
+    slim_plan_source, split_csv_items, valid_slim_category_ids_display, AppSlimPlan, BootBackend,
+    BootReport, KeptCategory, ResolvedSlimPlan, SimBootInstanceInfo, SimDeviceTypeInfo,
+    SimDisplayTarget, SimPlatformFamily, SimulatorDevice, SlimCategory, SlimCategoryCatalogEntry,
+    SlimPlanInputs, SlimPlanSource, SlimPlanSummary, SlimPolicy, SlimProfileFile,
+    SlimProfilesCatalog, SlimReport, ALWAYS_PROTECTED_DAEMONS, SIM_BOOT_BIN_ENV, SIM_BOOT_CMD_ENV,
+    SIM_NO_SLIM_ENV, SLIM_CATEGORIES, SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
 };
 pub use capture::{
     build_simctl_enumerate_args, build_simctl_screenshot_args, capture_duo_dual_screenshots,
@@ -1870,15 +1895,15 @@ pub use physical_device::{
     device_hot_reload_host_flags, device_install_app, device_launch_app,
     device_launch_app_with_env, device_pull_crashes, device_terminate_app, export_device_hot_agent,
     export_xctest_runner_project, hot_reload_device_patch, list_physical_devices,
-    module_context_secondaries, render_wireframe_png, resolve_physical_device_id,
-    select_physical_device_id_from_list, split_swift_compile_and_link_flags,
-    validate_device_hot_patch_swiftc_flags, write_device_app_hot_agent_swift,
-    CompiledDeviceHotAgentDylib, DeviceActRequest, DeviceActResponse, DeviceHotPatchOptions,
-    DeviceHotReloadReceipt, DeviceInstallReceipt, DeviceLaunchReceipt, DeviceReloadDylibResponse,
-    DeviceRunnerClient, DeviceScreenshot, ExportedHotAgent, ExportedRunnerProject, PhysicalDevice,
-    RunnerStatus, SignedDeviceHotPatch, SwiftPrimaryObjectCompile,
-    XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT, XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
-    XCLOOM_DEVICE_HOT_REBIND_C,
+    list_physical_devices_within, module_context_secondaries, render_wireframe_png,
+    resolve_physical_device_id, select_physical_device_id_from_list,
+    split_swift_compile_and_link_flags, validate_device_hot_patch_swiftc_flags,
+    write_device_app_hot_agent_swift, CompiledDeviceHotAgentDylib, DeviceActRequest,
+    DeviceActResponse, DeviceHotPatchOptions, DeviceHotReloadReceipt, DeviceInstallReceipt,
+    DeviceLaunchReceipt, DeviceReloadDylibResponse, DeviceRunnerClient, DeviceScreenshot,
+    ExportedHotAgent, ExportedRunnerProject, PhysicalDevice, RunnerStatus, SignedDeviceHotPatch,
+    SwiftPrimaryObjectCompile, XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT,
+    XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C, XCLOOM_DEVICE_HOT_REBIND_C,
 };
 pub use posture::{
     build_devicectl_orientation_args, capture_duo_dual_screenshots_with_unfold,

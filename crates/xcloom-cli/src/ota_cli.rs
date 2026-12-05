@@ -980,6 +980,48 @@ pub(crate) async fn stop_mcp_active_services(
     (stopped_ids.len(), stopped_ids)
 }
 
+/// How long an MCP server that reached the end of its input waits for its background services
+/// (OTA servers, tunnels, `preview --live` sessions) to stop. Longer than a live session's own
+/// shutdown (`LIVE_SHUTDOWN_TIMEOUT`, 10 s) plus stopping its local hub.
+pub(crate) const MCP_EXIT_STOP_BUDGET: Duration = Duration::from_secs(20);
+
+/// Stop every `ota` and `tunnel` service this MCP server started, all at once, waiting at most
+/// `budget`. Returns how many had not finished by then (still running in blocking code), so the
+/// caller can exit without waiting for them; none of them is left running unasked.
+pub(crate) async fn stop_all_mcp_services_on_exit(budget: Duration) -> usize {
+    stop_mcp_services_matching(budget, |s| matches!(s.kind, "ota" | "tunnel")).await
+}
+
+/// [`stop_all_mcp_services_on_exit`] for the services `pick` selects; the rest stay registered.
+async fn stop_mcp_services_matching(
+    budget: Duration,
+    pick: impl Fn(&McpActiveService) -> bool,
+) -> usize {
+    let services: Vec<McpActiveService> = match mcp_active_services().lock() {
+        Ok(mut guard) => {
+            let (picked, kept) = guard.drain(..).partition(|s| pick(s));
+            *guard = kept;
+            picked
+        }
+        Err(_) => return 0,
+    };
+    let mut tasks = Vec::with_capacity(services.len());
+    for mut svc in services {
+        if let Some(tx) = svc.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        tasks.push(svc.task);
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut unfinished = 0;
+    for task in tasks {
+        if tokio::time::timeout_at(deadline, task).await.is_err() {
+            unfinished += 1;
+        }
+    }
+    unfinished
+}
+
 pub async fn execute_ota_options(opts: &OtaOptions, print_stdout: bool) -> Result<Value> {
     execute_ota_internal(opts, print_stdout, false).await
 }

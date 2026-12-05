@@ -44,11 +44,14 @@ pub(crate) mod pair_code;
 pub(crate) mod relay_auth;
 mod repackage;
 use repackage::handle_needs_full_ota_repackage;
+pub(crate) use repackage::{republish_full_ota_to_relay, RelayFullOta};
 mod signing;
+mod signing_defaults;
 mod source_app;
-pub(crate) use signing::{
-    probe_has_matching_cached_signing_readonly, resolve_preview_signing_with_overrides,
-};
+mod tunnel_plan;
+pub(crate) use signing::probe_has_matching_cached_signing_readonly;
+#[cfg(test)]
+pub(crate) use signing::resolve_preview_signing_with_overrides;
 mod relay_pair;
 mod session;
 use relay_auth::resolve_relay_upload_token;
@@ -114,10 +117,10 @@ fn default_bundle_suffix() -> String {
     ".dev".to_string()
 }
 fn default_entitlements_mode() -> String {
-    "verify".to_string()
+    "auto".to_string()
 }
 fn default_tunnel_mode() -> String {
-    "cloudflare".to_string()
+    "auto".to_string()
 }
 
 /// Shared clap-free configuration for `xcloom preview` and MCP `xcloom_ota` (`action: "preview"`).
@@ -181,6 +184,13 @@ pub struct PreviewOptions {
     /// Stage SwiftUI views with `XCLoomSourceTag` (`#fileID:#line`) metadata before building from `--repo`.
     #[serde(default)]
     pub source_tags: bool,
+    /// Build without SwiftUI source tags even with `--live`.
+    #[serde(default)]
+    pub no_source_tags: bool,
+    /// With `--live`: run this shell command for each new device feedback event, the event's
+    /// `events.jsonl` line on stdin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_feedback: Option<String>,
     pub json: bool,
 }
 
@@ -219,6 +229,8 @@ impl Default for PreviewOptions {
             accept_device: None,
             ephemeral_host_key: false,
             source_tags: false,
+            no_source_tags: false,
+            on_feedback: None,
             json: false,
         }
     }
@@ -265,13 +277,13 @@ pub struct PreviewArgs {
     /// Bundle ID suffix applied to the side-by-side `.dev` clone
     #[arg(long = "bundle-id-suffix", default_value = ".dev")]
     pub bundle_id_suffix: String,
-    /// Shared-data entitlements policy (`verify`, `rewrite`, or `strip`)
-    #[arg(long, default_value = "verify")]
+    /// Entitlements of the `.dev` build: `auto` keeps what each bundle's profile grants and reports what it drops; `verify` keeps all and fails the install check on any the profile lacks; `rewrite` suffixes shared-data identifiers; `strip` removes them
+    #[arg(long, default_value = "auto", value_parser = ["auto", "verify", "rewrite", "strip"])]
     pub entitlements: String,
-    /// Public HTTPS transport (`cloudflare` free local quick tunnel, no cloud account needed; or `relay` with `--relay-url` for persistent links)
-    #[arg(long, default_value = "cloudflare")]
+    /// Public HTTPS transport: `auto` (the XCLoom relay when signed in with `xcloom login`, else a local Cloudflare quick tunnel; falls back to the tunnel if the relay refuses), `relay` (the XCLoom relay, or `--relay-url`; never falls back), or `cloudflare`
+    #[arg(long, default_value = "auto", value_parser = ["auto", "relay", "cloudflare"])]
     pub tunnel: String,
-    /// Device-reachable `https://` E2EE + OTA relay base URL (never `127.0.0.1` or `localhost`)
+    /// Device-reachable `https://` E2EE + OTA relay base URL (never `127.0.0.1` or `localhost`; default with `--tunnel relay`: https://relay.xcloom.dev)
     #[arg(long = "relay-url")]
     pub relay_url: Option<String>,
     /// Optional Bearer token when uploading to an external `--relay-url`
@@ -319,9 +331,15 @@ pub struct PreviewArgs {
     /// Generate a fresh one-off host keypair instead of reusing this Mac's persistent host identity
     #[arg(long = "ephemeral-host-key")]
     pub ephemeral_host_key: bool,
-    /// Stage SwiftUI `var body: some View` files in a shadow copy with `XCLoomSourceTag` (`#fileID:#line`) metadata when building from `--repo`
-    #[arg(long = "source-tags")]
+    /// Stage SwiftUI `var body: some View` files in a shadow copy with `XCLoomSourceTag` (`#fileID:#line`) metadata when building from `--repo` (on by default with `--live`; a failed tagged build then stops the run instead of building again without tags)
+    #[arg(long = "source-tags", conflicts_with = "no_source_tags")]
     pub source_tags: bool,
+    /// With `--live`, build without SwiftUI source tags (Circle & Pin then reports no file:line)
+    #[arg(long = "no-source-tags")]
+    pub no_source_tags: bool,
+    /// With `--live`, run CMD (through `sh -c`, in the artifacts folder) for each Circle & Pin or trace the app sends, with its events.jsonl line on stdin; the loop does not wait for it
+    #[arg(long = "on-feedback", value_name = "CMD", requires = "live")]
+    pub on_feedback: Option<String>,
     /// Compile on a remote Mac (`xcloom login`) instead of `--target`, then sign and publish here (`--persist` unless `--live`, `--relay-url` or `--prepare-only`)
     #[arg(long, conflicts_with = "target")]
     pub remote: bool,
@@ -365,6 +383,8 @@ impl From<&PreviewArgs> for PreviewOptions {
             accept_device: a.accept_device.clone(),
             ephemeral_host_key: a.ephemeral_host_key,
             source_tags: a.source_tags,
+            no_source_tags: a.no_source_tags,
+            on_feedback: a.on_feedback.clone(),
             json: a.json,
         }
     }
@@ -417,6 +437,8 @@ pub struct PreviewResignContext {
     pub tunnel_pairing_plist: BTreeMap<String, String>,
     pub signing_material: SigningMaterial,
     pub keychain_plan: Option<LocalKeychainSigningPlan>,
+    /// `--device-udid`, which every re-signed profile must include.
+    pub device_udid: Option<String>,
     /// Pre-registered allowlist mapping logical target keys (e.g. `"default"` or a branch ID)
     /// to canonicalized host `.app` bundle directories. Remote HTTP callers can NEVER pass
     /// arbitrary host filesystem paths.
@@ -509,6 +531,14 @@ fn build_relay_ota_urls(
     Ok((install_url, manifest_url, ipa_url, itms_url))
 }
 
+/// `text` with every occurrence of the capability token `cap` replaced by `<capability>`. Pure.
+pub(crate) fn redact_capability(text: &str, cap: &str) -> String {
+    if cap.is_empty() {
+        return text.to_string();
+    }
+    text.replace(cap, "<capability>")
+}
+
 async fn publish_preview_bundle_to_relay(
     relay_api_base: &str,
     cap_token: &str,
@@ -539,19 +569,27 @@ async fn publish_preview_bundle_to_relay(
                 percent_encode_url_param(claim_id)
             ));
         }
+        // The capability token is the install link's secret: errors name the URL without it.
+        let shown_url = redact_capability(&put_url, cap_token);
         let resp = crate::ota_cli::put_file_streaming(&put_url, file, content_type, Some(relay_token))
             .await
             .map_err(|e| {
                 anyhow!(
-                    "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: failed to upload preview {asset_name} to {put_url}: {e:#}"
+                    "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: failed to upload preview {asset_name} to {shown_url}: {}",
+                    // A transport error can quote the URL.
+                    redact_capability(&format!("{e:#}"), cap_token)
                 )
             })?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
-            bail!(
-                "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: relay OTA upload PUT {put_url} failed (HTTP {status}): {}",
-                err_txt.trim()
+            let status = resp.status().as_u16();
+            let body = redact_capability(resp.text().await.unwrap_or_default().trim(), cap_token);
+            return Err(
+                anyhow::Error::new(xcloom_core::edge_tunnel::RelayHttpStatus {
+                    action: format!("relay OTA upload PUT {shown_url}"),
+                    status,
+                    body,
+                })
+                .context("XCLOOM-PREVIEW-RELAY-UNAVAILABLE: the relay refused the preview upload"),
             );
         }
     }
@@ -641,6 +679,18 @@ pub fn build_preview_router_with_token(state: PreviewHubState) -> (Router, Strin
     (edge_router.merge(preview_routes), create_token)
 }
 
+/// Whether the install summary is printed when the run ends: for `--prepare-only`, `--persist`
+/// and a relay upload (explicit, or `--tunnel auto` on the XCLoom relay). A terminal run whose
+/// live loop ran (`live: true`) printed it when the loop started, so it is not printed again
+/// after Ctrl-C. Pure.
+pub(crate) fn summary_printed_after(opts: &PreviewOptions, rep: &serde_json::Value) -> bool {
+    let reports_upload = opts.prepare_only.is_some()
+        || opts.persist
+        || rep["relay_uploaded"].as_bool() == Some(true);
+    let shown_at_start = !opts.json && rep["live"].as_bool() == Some(true);
+    reports_upload && !shown_at_start
+}
+
 pub async fn run_preview_cmd(mut args: PreviewArgs, out: Output) -> Result<()> {
     if args.remote {
         let json_mode = out.json_with(args.json);
@@ -648,9 +698,8 @@ pub async fn run_preview_cmd(mut args: PreviewArgs, out: Output) -> Result<()> {
     }
     let mut opts = PreviewOptions::from(&args);
     opts.json = out.json_with(args.json);
-    let should_print_after =
-        opts.prepare_only.is_some() || opts.relay_url.is_some() || opts.persist;
     let rep = execute_preview(&opts, false).await?;
+    let should_print_after = summary_printed_after(&opts, &rep);
     if opts.json {
         if should_print_after || opts.live {
             crate::emit_json_line(serde_json::to_string_pretty(&rep)?);

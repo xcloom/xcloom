@@ -453,9 +453,13 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
         && !opts.security().untrusted_source()
         && ((platform_early == ApplePlatform::Ios && opts.mode == "build")
             || (opts.mode == "archive"
-                && !opts.xcode_archive
-                && !opts.xcode_export
-                && !opts.allow_asc_writes))
+                && super::engine_select::xcodebuild_only_reason(
+                    &super::engine_select::XcodebuildOnlySwitches::from_options(
+                        &opts,
+                        effective_vcfg_for_preflight.as_ref(),
+                    ),
+                )
+                .is_none()))
     {
         let prov_cache = cache_base.join("provisioning");
         let (store_hit, eff_team) = probe_local_direct_device_signing(

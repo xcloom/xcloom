@@ -649,6 +649,10 @@ impl UxSessionRecord {
 /// Structured result emitted by `ux session start`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UxSessionState {
+    /// Where the slim plan of the simulator this session leased came from; absent without a
+    /// lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_source: Option<crate::boot::SlimPlanSource>,
     pub schema_version: u32,
     pub ok: bool,
     pub session_id: String,
@@ -1512,6 +1516,7 @@ fn ux_session_start_locked<B: UxExploreBackend>(
         graph_path: graph_path.clone(),
         leased_by_explore: owned_lease,
         released_and_shut_down: false,
+        slim_source: None,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         budget: UxBudgetStatus {
             strategy: "interactive_session".to_string(),
@@ -1586,6 +1591,7 @@ fn ux_session_start_locked<B: UxExploreBackend>(
     persist_session_and_graph(canon_session_dir, &record, &graph)?;
 
     Ok(UxSessionState {
+        slim_source: None,
         schema_version: UX_SESSION_SCHEMA_VERSION,
         ok: true,
         session_id,
@@ -2936,6 +2942,7 @@ pub fn run_ux_session_start(opts: &UxSessionStartOptions) -> Result<UxSessionSta
     let _lock = SessionFileLock::acquire(&canon_dir)?;
     validate_session_dir_ready_for_start(&canon_dir)?;
 
+    let mut slim_source = None;
     let (udid, device_name, iphone_duo, owned_record, mut rollback_guard) = match opts
         .udid
         .as_deref()
@@ -2957,6 +2964,9 @@ pub fn run_ux_session_start(opts: &UxSessionStartOptions) -> Result<UxSessionSta
             req.runtime_filter = opts.runtime.clone();
             req.min_os = opts.min_os.clone();
             req.slim = !opts.stock;
+            let resolved = super::live_backend::explore_slim_plan(opts.app.as_deref(), opts.stock);
+            req.slim_plan = resolved.plan;
+            slim_source = Some(resolved.source);
             req.wait_secs = opts.wait_secs;
             let lease = lease_simulator_request(&req)?;
             let guard = StartLeaseRollbackGuard::new(
@@ -3052,7 +3062,7 @@ pub fn run_ux_session_start(opts: &UxSessionStartOptions) -> Result<UxSessionSta
         snapshot_root,
     );
     let owned_lease = rollback_guard.is_some();
-    let state = ux_session_start_locked(
+    let mut state = ux_session_start_locked(
         opts,
         &resolved_bundle,
         &mut backend,
@@ -3066,6 +3076,7 @@ pub fn run_ux_session_start(opts: &UxSessionStartOptions) -> Result<UxSessionSta
     if let Some(ref mut g) = rollback_guard {
         g.disarm();
     }
+    state.slim_source = slim_source;
     Ok(state)
 }
 

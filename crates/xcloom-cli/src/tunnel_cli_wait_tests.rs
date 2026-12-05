@@ -432,7 +432,7 @@ fn wait_hint_names_the_room() {
     );
     assert_eq!(
         render_live_room_lines("rm_abc"),
-        "room_id   : rm_abc\nwait      : xcloom tunnel wait --room-id rm_abc --for paired --json\n"
+        "room_id   : rm_abc\nwait      : xcloom tunnel wait --room-id rm_abc --for paired --json\nfeedback  : xcloom tunnel wait --room-id rm_abc --for feedback --json\n"
     );
     assert_eq!(render_live_room_lines(""), "");
 }

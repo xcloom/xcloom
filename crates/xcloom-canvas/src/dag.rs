@@ -2019,11 +2019,14 @@ impl CanvasWorkspace {
                 n_mut.diff_stat = diff_stat;
                 n_mut.patch_gen = n_mut.patch_gen.max(prepared.compile_req.patch_gen);
                 n_mut.last_diagnostics = res.diagnostics.clone();
-                n_mut.status = if prepared.layout_check.requires_full_rebuild {
-                    "full_rebuild_required".to_string()
-                } else {
-                    "patched".to_string()
-                };
+                // A rebuild the host has not loaded yet is not a patch: the node stays marked until
+                // it is relaunched (`finish_direct_build`).
+                n_mut.status =
+                    if prepared.layout_check.requires_full_rebuild || res.relaunch_required() {
+                        "full_rebuild_required".to_string()
+                    } else {
+                        "patched".to_string()
+                    };
                 n_mut.telemetry.last_patch_ms = Some(res.compile_ms);
                 n_mut.telemetry.recompute_health();
                 // Code changed on this node: clear any previous feel verdict until re-evaluated.

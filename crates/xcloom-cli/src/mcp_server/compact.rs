@@ -130,6 +130,7 @@ fn compact_build_failure_payload(args: &Value, text: &str) -> Option<String> {
                 | "phase_timings_ms"
                 | "error"
                 | "detail"
+                | "device_feedback"
         )
     });
     if enriched.is_empty() && top_explain.is_empty() && !has_verbose_fields {
@@ -172,6 +173,11 @@ fn compact_build_failure_payload(args: &Value, text: &str) -> Option<String> {
     }
     if let Some(err_str) = obj.get("error").or_else(|| obj.get("detail")) {
         compact_obj.insert("error".to_string(), err_str.clone());
+    }
+    // Feedback from the user's iPhone is never compacted away: its cursor moves only when the
+    // agent gets it.
+    if let Some(fb) = obj.get("device_feedback") {
+        compact_obj.insert("device_feedback".to_string(), fb.clone());
     }
 
     serde_json::to_string(&Value::Object(compact_obj)).ok()
@@ -325,6 +331,30 @@ pub(super) fn apply_mcp_context_budget(
 mod tests {
     use super::*;
 
+    /// A failed build is compacted, but the iPhone feedback attached to it stays whole: a
+    /// minimal failure (only status fields) with feedback is compacted rather than passed
+    /// through, and the feedback survives either way.
+    #[test]
+    fn compaction_keeps_device_feedback() {
+        let fb = json!([{
+            "artifacts_dir": "/p/.xcloom/preview-artifacts",
+            "seen_through": 7,
+            "events": [{"seq": 7, "kind": "pin", "summary": "pin at A.swift:3: bigger"}],
+            "not_shown": 1,
+        }]);
+        let payload = serde_json::to_string(&json!({
+            "build_id": "local-2",
+            "status": "failed",
+            "error": "Command failed",
+            "device_feedback": fb,
+        }))
+        .unwrap();
+        let out = apply_mcp_context_budget("xcloom_build", &json!({}), payload, 16_384);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["device_feedback"], fb, "{out}");
+        assert_eq!(v["status"], "failed");
+    }
+
     #[test]
     fn compact_build_failure_attaches_source_context_fix_its_and_explain_within_budget() {
         let td = tempfile::tempdir().unwrap();
@@ -365,6 +395,7 @@ mod tests {
             "platform": "ios-simulator",
             "xcodebuild_log": log_path.display().to_string(),
             "warnings": (0..30).map(|i| format!("deprecated API warning #{i}")).collect::<Vec<_>>(),
+            "device_feedback": [{"artifacts_dir": "/p/a", "seen_through": 3, "not_shown": 1}],
         }))
         .unwrap();
         let args = json!({ "repo_dir": td.path().display().to_string() });
@@ -376,6 +407,10 @@ mod tests {
         );
         let v: Value = serde_json::from_str(&compacted).unwrap();
         assert_eq!(v["compact"], true);
+        assert_eq!(
+            v["device_feedback"][0]["seen_through"], 3,
+            "feedback survives compaction"
+        );
         assert_eq!(
             v["warnings"].as_array().unwrap().len(),
             MAX_COMPACT_WARNINGS

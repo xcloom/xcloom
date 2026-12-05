@@ -1,10 +1,10 @@
 //! `xcloom run`: build the app once, install and launch it on a simulator, this Mac, or a
 //! physical device, then collect its logs and crash reports.
 
+use super::test_sim::lease_sim_for_run_with_plan;
 use super::{
     attach_run_log_capture_errors, check_run_logs_exit_status, collect_macos_recent_logs,
-    collect_run_logs_and_crashes, dev_replay, keychain_sign, lease_sim_for_run_filtered,
-    physical_logs, run_bin, run_helpers,
+    collect_run_logs_and_crashes, dev_replay, keychain_sign, physical_logs, run_bin, run_helpers,
 };
 
 use anyhow::{bail, Context, Result};
@@ -424,6 +424,8 @@ pub async fn run_app_cmd(args: &RunArgs) -> Result<()> {
     let mut crash_query_error: Option<String> = None;
     let mut seed_report = None;
     let mut lease_guard: Option<xcloom_sim::lease::HeldLease> = None;
+    // Where the simulator's slim plan came from (simulator runs only).
+    let mut slim_source: Option<xcloom_sim::SlimPlanSource> = None;
     // Why the app was launched without the hot-reload agent although `hot_ready` asked for it.
     let mut hot_agent_error: Option<String> = None;
     let target_desc = match platform {
@@ -511,11 +513,21 @@ pub async fn run_app_cmd(args: &RunArgs) -> Result<()> {
             let kept_token = crate::hot_reload_cli::load_hot_session_state(&build_opts_repo)
                 .and_then(|s| s.sim_lease_token)
                 .and_then(|t| xcloom_sim::lease::LeaseToken::parse(&t).ok());
-            let lease = lease_sim_for_run_filtered(
+            // Boot a new simulator with the daemons this app uses, not the default profile.
+            let resolved = xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs::for_app(
+                &app_path,
+                sim_defaults.stock,
+            ));
+            for w in &resolved.warnings {
+                eprintln!("xcloom: {w}");
+            }
+            slim_source = Some(resolved.source);
+            let lease = lease_sim_for_run_with_plan(
                 device_query,
                 sim_defaults.runtime.as_deref(),
                 sim_defaults.min_os.as_deref(),
                 !sim_defaults.stock,
+                resolved.plan,
                 900,
                 kept_token,
             )?;
@@ -615,6 +627,9 @@ pub async fn run_app_cmd(args: &RunArgs) -> Result<()> {
     });
     if let Some(ref note) = keep_sim_note {
         out["keep_sim_note"] = json!(note);
+    }
+    if let Some(ref source) = slim_source {
+        out["slim_source"] = serde_json::to_value(source)?;
     }
     // Only a kept simulator can be reloaded; say whether the first reload can patch in place.
     let hot_reload_note = hot_agent_error.as_ref().map(|e| {

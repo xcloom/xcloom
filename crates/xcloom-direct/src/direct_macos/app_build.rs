@@ -117,6 +117,8 @@ struct LoadedAppProject {
     proj: PbxProject,
     effective_target_hint: Option<String>,
     repo_cfg: Option<XCLoomRepoConfig>,
+    /// Root every project path must stay under (the trusted repository root, or the project).
+    confine_root: PathBuf,
 }
 
 fn load_app_project(
@@ -172,7 +174,7 @@ fn load_app_project(
         }
     }
 
-    let (proj, effective_target_hint) = match resolved_kind {
+    let (proj, effective_target_hint, confine_root) = match resolved_kind {
         LinuxProjectKind::XcWorkspace => {
             let confine_root = opts.workspace_confine_root.clone().or_else(|| {
                 let ws_root = super::preflight::resolve_workspace_confine_root(
@@ -215,7 +217,8 @@ fn load_app_project(
                 &opts.cache_dir,
                 stat_cache,
             )?;
-            (ws.merged_project, ws.effective_target_hint)
+            let confine = confine_root.unwrap_or_else(|| ws.merged_project.source_root.clone());
+            (ws.merged_project, ws.effective_target_hint, confine)
         }
         LinuxProjectKind::XcodeProj => {
             let xcodeproj_dir = if resolved_project_path.file_name().and_then(|s| s.to_str())
@@ -274,7 +277,8 @@ fn load_app_project(
                         .unwrap_or_else(|| s.to_string())
                 }
             });
-            (proj, scheme_hint)
+            let confine = confine_root.unwrap_or_else(|| proj.source_root.clone());
+            (proj, scheme_hint, confine)
         }
         LinuxProjectKind::XcodeGen => {
             let mut proj = parse_xcodegen_file(
@@ -283,7 +287,8 @@ fn load_app_project(
                 Some(&tc.sdk_version),
             )?;
             apply_extra_build_settings_to_targets(&mut proj, &effective_extra_settings)?;
-            (proj, opts.scheme_or_target.clone())
+            let confine = proj.source_root.clone();
+            (proj, opts.scheme_or_target.clone(), confine)
         }
         LinuxProjectKind::SwiftPackage => {
             bail!(
@@ -315,6 +320,7 @@ fn load_app_project(
         proj,
         effective_target_hint,
         repo_cfg,
+        confine_root,
     })
 }
 
@@ -418,30 +424,15 @@ fn plan_app_targets_and_validate<'a>(
 
     // Layer 2: Per-Target Hybrid Delegation isolates exotic dependency targets rather than
     // failing the entire build when `trusted_scripts` is enabled on `.xcodeproj`/`.xcworkspace`.
-    let delegated_target_ids = find_delegatable_dep_targets(
-        app_target,
+    let DelegationPlan {
+        delegated_ids: delegated_target_ids,
+        remaining: remaining_issues,
+    } = plan_hybrid_delegation(
+        &[app_target],
         &build_order,
-        &plan_issues,
+        plan_issues,
         trusted_scripts && resolved_kind != LinuxProjectKind::XcodeGen,
-    )
-    .unwrap_or_default();
-    let remaining_issues: Vec<_> = if delegated_target_ids.is_empty() {
-        plan_issues
-    } else {
-        let delegated_names: BTreeSet<&str> = build_order
-            .iter()
-            .filter(|t| delegated_target_ids.contains(&t.id))
-            .map(|t| t.name.as_str())
-            .collect();
-        plan_issues
-            .into_iter()
-            .filter(|u| {
-                !u.target
-                    .as_deref()
-                    .is_some_and(|n| delegated_names.contains(n))
-            })
-            .collect()
-    };
+    );
 
     if !opts.allow_untrusted_plugins {
         enforce_zero_trust_spm_tree(
@@ -963,13 +954,7 @@ fn build_non_app_dependency_waves(
     let non_app_targets: Vec<&ResolvedPbxTarget> = build_order
         .iter()
         .copied()
-        .filter(|t| {
-            t.id != app_target.id
-                && (is_direct_macos_supported_dep_product_type(&t.product_type)
-                    || t.product_type == PRODUCT_TYPE_AGGREGATE
-                    || t.product_type == crate::pbxproj_build::PRODUCT_TYPE_LEGACY
-                    || delegated_target_ids.contains(&t.id))
-        })
+        .filter(|t| t.id != app_target.id && builds_as_dependency(t, delegated_target_ids))
         .collect();
     if non_app_targets.is_empty() {
         return Ok((BTreeMap::new(), None, Vec::new()));
@@ -1090,48 +1075,25 @@ fn build_non_app_dependency_waves(
                 let dep_snapshot = built_deps_shared.lock().unwrap().clone();
                 let is_delegated = delegated_target_ids.contains(&target.id);
                 let t_start_ms = build_origin.elapsed().as_secs_f64() * 1000.0;
-                let (art, tms) = if is_delegated {
-                    dag_ctx.counters.set_active_target(Some(&target.name));
-                    let out = delegate_target_via_xcodebuild_cached(
+                let (art, tms) = build_dependency_target(
+                    &NonAppTargetBuildSpec {
                         target,
                         proj,
-                        &dep_snapshot,
+                        built_deps: &dep_snapshot,
+                        spm_compiled,
                         opts,
+                        signing_material: resolved_signing_material,
+                        effective_team_hint: effective_team,
+                        candidate_profiles,
                         repo_min_dt,
-                        &dag_ctx,
-                    )?;
-                    dag_ctx.counters.record_target_completed(Some(&target.name));
-                    out
-                } else if target.product_type == PRODUCT_TYPE_AGGREGATE {
-                    dag_ctx.counters.set_active_target(Some(&target.name));
-                    let out = build_aggregate_target_direct(target, proj, opts, &dag_ctx)?;
-                    dag_ctx.counters.record_target_completed(Some(&target.name));
-                    out
-                } else if target.product_type == crate::pbxproj_build::PRODUCT_TYPE_LEGACY {
-                    dag_ctx.counters.set_active_target(Some(&target.name));
-                    let out = build_legacy_target_direct(target, proj, opts, &dag_ctx)?;
-                    dag_ctx.counters.record_target_completed(Some(&target.name));
-                    out
-                } else {
-                    build_non_app_target_direct(
-                        &NonAppTargetBuildSpec {
-                            target,
-                            proj,
-                            built_deps: &dep_snapshot,
-                            spm_compiled,
-                            opts,
-                            signing_material: resolved_signing_material,
-                            effective_team_hint: effective_team,
-                            candidate_profiles,
-                            repo_min_dt,
-                            is_debug,
-                            state_root,
-                            host_plugin_flags,
-                            jobs_override: dynamic_max_jobs,
-                        },
-                        &dag_ctx,
-                    )?
-                };
+                        is_debug,
+                        state_root,
+                        host_plugin_flags,
+                        jobs_override: dynamic_max_jobs,
+                    },
+                    is_delegated,
+                    &dag_ctx,
+                )?;
                 let t_end_ms = build_origin.elapsed().as_secs_f64() * 1000.0;
                 built_deps_shared
                     .lock()
@@ -1764,7 +1726,51 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     let loaded = load_app_project(opts, &tc, &stat_cache)?;
     let resolved_kind = loaded.resolved_kind;
     let resolved_project_path = loaded.resolved_project_path;
-    let proj = loaded.proj;
+    let mut proj = loaded.proj;
+
+    // The command sandbox and flag policy depend only on the options and the project, so they
+    // are settled before planning; Info.plist preprocessing runs inside them.
+    let shared_module_cache = resolve_build_module_cache_dir(
+        &opts.cache_dir,
+        opts.global_cache_dir.as_deref(),
+        opts.allow_untrusted_plugins,
+        "module-cache",
+    );
+    fs::create_dir_all(&shared_module_cache)?;
+    let mut extra_read_dirs = opts.cloned_source_packages_dirs.clone();
+    for lpkg in &proj.local_spm_packages {
+        if !extra_read_dirs.contains(lpkg) {
+            extra_read_dirs.push(lpkg.clone());
+        }
+    }
+    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
+        opts.sandbox_mode,
+        opts.allow_untrusted_plugins,
+        &proj.source_root,
+        &opts.work_dir,
+        &opts.cache_dir,
+        opts.global_cache_dir.as_deref(),
+        &shared_module_cache,
+        &extra_read_dirs,
+        &tc,
+    )?;
+    // Only the targets this build touches (planning reports a bad target selection itself).
+    let graph_ids = proj
+        .select_application_target(loaded.effective_target_hint.as_deref())
+        .map(|app| proj.build_graph_ids(&[app]))
+        .unwrap_or_default();
+    super::infoplist_preprocess::preprocess_info_plists(
+        &mut proj,
+        &graph_ids,
+        &super::infoplist_preprocess::PreprocessEnv {
+            tc: &tc,
+            work_dir: &opts.work_dir,
+            confine_root: &loaded.confine_root,
+            sandbox: Some(&sandbox),
+            flag_policy: Some(&flag_policy),
+        },
+    )?;
+    let proj = proj;
     let repo_min_dt = loaded
         .repo_cfg
         .as_ref()
@@ -1786,34 +1792,9 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         trusted_scripts,
     )?;
 
-    let shared_module_cache = resolve_build_module_cache_dir(
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        opts.allow_untrusted_plugins,
-        "module-cache",
-    );
-    fs::create_dir_all(&shared_module_cache)?;
     let cache_is_cold = is_module_cache_cold(&shared_module_cache);
     let session_file = opts.work_dir.join("Session.modulevalidation");
     let _ = fs::write(&session_file, b"");
-
-    let mut extra_read_dirs = opts.cloned_source_packages_dirs.clone();
-    for lpkg in &proj.local_spm_packages {
-        if !extra_read_dirs.contains(lpkg) {
-            extra_read_dirs.push(lpkg.clone());
-        }
-    }
-    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
-        opts.sandbox_mode,
-        opts.allow_untrusted_plugins,
-        &proj.source_root,
-        &opts.work_dir,
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        &shared_module_cache,
-        &extra_read_dirs,
-        &tc,
-    )?;
 
     let default_min_os = resolve_target_min_os(app_target, &tc, repo_min_dt)?;
     if let Some(note) =

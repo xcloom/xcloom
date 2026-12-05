@@ -27,7 +27,6 @@ use xcloom_direct::{
     resolve_trusted_project_confine_root, substitute_build_variables, PbxProject,
     ResolvedPbxTarget, XCLOOM_DIRECT_NO_CACHE_ENV,
 };
-use xcloom_sim::{analyze_app_slim_requirements, SlimPolicy};
 use xcloom_worker::{
     apply_clean_build_env, apply_framework_env, build_scrubbed_untrusted_build_env,
     collect_framework_env_warnings, discover_xcode_target_with_env, select_developer_dir,
@@ -1060,12 +1059,19 @@ pub(crate) fn execute_xcodebuild_test_pass(
     }
     let effective_stock = sim_defaults.stock || auto_stock_note.is_some();
 
+    let mut slim_source: Option<xcloom_sim::SlimPlanSource> = None;
     let sim_session = if test_platform == ApplePlatform::IosSimulator {
-        let slim_plan = if effective_stock {
-            None
-        } else {
-            analyze_app_slim_requirements(repo_real, &SlimPolicy::default()).ok()
-        };
+        // Nothing is built yet when the simulator is leased: the repository is the source.
+        let resolved = xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs {
+            explicit: effective_stock.then_some(None),
+            project_dir: Some(repo_real),
+            ..Default::default()
+        });
+        for w in &resolved.warnings {
+            eprintln!("xcloom: {w}");
+        }
+        slim_source = Some(resolved.source);
+        let slim_plan = resolved.plan;
         Some(lease_sim_for_xcodebuild_test(
             &args.udid,
             sim_defaults.device_type.as_deref(),
@@ -1303,10 +1309,9 @@ pub(crate) fn execute_xcodebuild_test_pass(
     rep.engine_fallback_reason = fallback_reason;
     rep.slim_plan = sim_session.as_ref().and_then(|s| s.applied_slim_plan());
     if let Some(sess) = sim_session {
-        rep.record_simulator(
-            sess.finish_with_keep(args.shutdown_after, args.keep_sim)?,
-            args.shutdown_after,
-        );
+        let mut sim_rep = sess.finish_with_keep(args.shutdown_after, args.keep_sim)?;
+        sim_rep.slim_source = slim_source;
+        rep.record_simulator(sim_rep, args.shutdown_after);
     }
     if let Some(note) = auto_stock_note {
         rep.diagnostics.push(test_level_diagnostic("note", note));

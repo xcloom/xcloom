@@ -493,6 +493,9 @@ pub struct UxExploreGraph {
     pub graph_path: PathBuf,
     pub leased_by_explore: bool,
     pub released_and_shut_down: bool,
+    /// Where the slim plan of the simulator explore leased came from; absent without a lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_source: Option<crate::boot::SlimPlanSource>,
     pub elapsed_ms: u64,
     pub budget: UxBudgetStatus,
     pub cow_stats: UxCowStats,

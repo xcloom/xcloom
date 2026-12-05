@@ -41,6 +41,60 @@ pub struct LocalEnginePreflightOutcome {
     pub spm_resolve_ms: u64,
 }
 
+/// The options of a local run that only the xcodebuild path honors.
+#[derive(Debug, Clone, Default)]
+pub struct XcodebuildOnlySwitches {
+    pub mode: String,
+    pub xcode_archive: bool,
+    pub xcode_export: bool,
+    pub allow_asc_writes: bool,
+    pub prebuilt_ipa: bool,
+    pub archive_path: bool,
+    /// `.xcloom.json` `archive_strategy: xcode-archive`.
+    pub config_xcode_archive: bool,
+    /// `.xcloom.json` `export.signing_style: xcode-automatic`.
+    pub config_xcode_export: bool,
+}
+
+impl XcodebuildOnlySwitches {
+    pub fn from_options(opts: &LocalBuildOptions, vcfg: Option<&XCLoomRepoConfig>) -> Self {
+        Self {
+            mode: opts.mode.clone(),
+            xcode_archive: opts.xcode_archive,
+            xcode_export: opts.xcode_export,
+            allow_asc_writes: opts.allow_asc_writes,
+            prebuilt_ipa: opts.prebuilt_ipa.is_some(),
+            archive_path: opts.archive_path.is_some(),
+            config_xcode_archive: vcfg.is_some_and(|c| c.uses_xcode_archive()),
+            config_xcode_export: vcfg.is_some_and(|c| c.export.uses_xcode_automatic_export()),
+        }
+    }
+}
+
+/// Why `--engine auto` builds with xcodebuild whatever the project is: an option only the
+/// xcodebuild path honors was given, which the Direct Engine would otherwise ignore (or, for an
+/// existing `--archive` / `--prebuilt-ipa`, rebuild instead of using). The same rules as the
+/// engine `xcloom --dry-run` predicts (`xcloom-cli` `dry_run`), which can call this function.
+pub fn xcodebuild_only_reason(s: &XcodebuildOnlySwitches) -> Option<String> {
+    let signs = s.mode == "archive" || s.mode == "testflight";
+    let reason = if s.prebuilt_ipa {
+        "--prebuilt-ipa uses an existing .ipa"
+    } else if s.archive_path {
+        "--archive uses an existing .xcarchive"
+    } else if s.xcode_archive {
+        "--xcode-archive requested"
+    } else if signs && s.config_xcode_archive {
+        "archive_strategy: xcode-archive in .xcloom.json"
+    } else if signs && (s.xcode_export || s.config_xcode_export) {
+        "--xcode-export / export.strategy=xcode-automatic requested"
+    } else if signs && s.allow_asc_writes {
+        "--allow-asc-writes requires xcodebuild signing/export path"
+    } else {
+        return None;
+    };
+    Some(reason.to_string())
+}
+
 fn auto_fallback_outcome(
     reason: impl Into<String>,
     quiet: bool,
@@ -770,6 +824,24 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
             spm_published_early: false,
             spm_resolve_ms: 0,
         },
+        LocalBuildEngine::Auto
+            if let Some(reason) = xcodebuild_only_reason(
+                &XcodebuildOnlySwitches::from_options(inp.opts, inp.effective_vcfg),
+            ) =>
+        {
+            let (engine, fallback_reason) = auto_fallback_outcome(reason, inp.opts.quiet);
+            AutoEngineResolveState {
+                engine,
+                fallback_reason,
+                invalid_input_error: None,
+                direct_spm_resolve_error: None,
+                resolved_path,
+                usable_dd_source_packages: usable_dd_initial,
+                spm_verified_for_publish: spm_verified_initial,
+                spm_published_early: false,
+                spm_resolve_ms: 0,
+            }
+        }
         LocalBuildEngine::Auto => {
             resolve_auto_engine_for_macos(
                 inp,
@@ -826,3 +898,7 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
         spm_resolve_ms: state.spm_resolve_ms,
     }
 }
+
+#[cfg(test)]
+#[path = "engine_select_tests.rs"]
+mod tests;

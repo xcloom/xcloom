@@ -4,12 +4,15 @@
 use super::{
     collect_repo_xcassets, derived_products_subdir, dev_replay, dev_tunnel,
     discover_swift_search_flags, finalize_layout_rebuild_report, has_explicit_xcode_container,
-    infer_swift_module_name, keychain_sign, lease_sim_for_run, lease_sim_for_run_filtered,
-    physical_device_selector, prepare_dev_hot_agent_env, prepare_dev_tunnel,
-    push_dev_patch_over_tunnel, resolve_sdk_and_triple_for_target, run_helpers,
-    snapshot_source_digests, ChildKillGuard, DevTunnel,
+    infer_swift_module_name, keychain_sign, lease_sim_for_run_with_plan, physical_device_selector,
+    prepare_dev_hot_agent_env, prepare_dev_tunnel, push_dev_patch_over_tunnel,
+    resolve_sdk_and_triple_for_target, run_helpers, snapshot_source_digests, ChildKillGuard,
+    DevTunnel,
 };
 
+use super::sim_delta_install::{self, InstallReport};
+use crate::hot_reload_cli::hot_opaque_stage::run_hot_ready_build;
+use crate::hot_reload_cli::HotSessionState;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -28,7 +31,7 @@ use xcloom_canvas::{
 use xcloom_core::config::{ApplePlatform, XCLoomRepoConfig};
 use xcloom_core::diagnostics::{parse_xcode_diagnostics, CompilerDiagnostic};
 use xcloom_core::plist_ext::read_plist_preserving_format;
-#[cfg(test)]
+use xcloom_direct::DirectHotPatchResult;
 use xcloom_sign::SigningMaterial;
 use xcloom_sim::{
     compile_and_sign_device_hot_patch, device_install_app, device_launch_app_with_env,
@@ -280,6 +283,27 @@ pub fn classify_dev_swift_change(old_swift: Option<&str>, new_swift: &str) -> De
     DevSwiftChangeRoute::HotPatchDylib
 }
 
+/// The direct engine has the last word on an edit the source diff let through: when it reports
+/// `requires_full_rebuild` (a layout change against the indexed build, an untestable target), the
+/// edit goes to the rebuild-and-relaunch route instead of being reported as a failed patch.
+pub fn escalate_dev_route(
+    route: DevSwiftChangeRoute,
+    direct: Option<&Result<DirectHotPatchResult>>,
+) -> DevSwiftChangeRoute {
+    match (route, direct) {
+        (DevSwiftChangeRoute::HotPatchDylib, Some(Ok(dr))) if dr.requires_full_rebuild => {
+            DevSwiftChangeRoute::FullRebuildAndReplay(StoredLayoutCheck {
+                requires_full_rebuild: true,
+                reason: Some(dr.rebuild_reason.clone().unwrap_or_else(|| {
+                    "structural Swift change requires full rebuild".to_string()
+                })),
+                ..StoredLayoutCheck::default()
+            })
+        }
+        (route, _) => route,
+    }
+}
+
 /// Merge repository search flags (`-I`/`-F`) with mirrored compiler flags (`extract_mirrored_swift_flags`) without duplicates.
 pub fn merge_dev_swift_flags(base_flags: &[String], mirrored_flags: &[String]) -> Vec<String> {
     let mut out = base_flags.to_vec();
@@ -511,14 +535,9 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
 
     if !args.skip_initial_build && std::env::consts::OS == "macos" {
         if is_pure_spm {
-            let out = dev_replay::build_pure_spm_hot_command(&repo_real)
-                .output()
-                .context("running initial `swift build` for `xcloom dev`")?;
-            if !out.status.success() {
-                let message = format!(
-                    "initial `swift build` failed:\n{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+            let built = build_pure_spm(args, &repo_real, effective_configuration.clone()).await;
+            if let Err(stderr) = &built {
+                let message = format!("initial `swift build` failed:\n{}", stderr.trim());
                 let report = json!({
                     "status": "failed",
                     "mode": "build",
@@ -536,13 +555,19 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                     report, args.json, None,
                 ));
             }
-            if let Some(child) = dev_replay::spawn_pure_spm_dev_process(
-                &repo_real,
-                &args.scheme,
-                sdk_opt_ref,
-                args.hot_port,
-            )? {
-                _bg_child_guard = Some(ChildKillGuard { child });
+            if let Ok(built) = built {
+                if let PureSpmBuild::Direct(ref exe) = built {
+                    // Patches find the package's modules next to the linked executable.
+                    built_app_dir = Some(exe.clone());
+                }
+                if let Some(child) =
+                    spawn_pure_spm(&built, &repo_real, &args.scheme, sdk_opt_ref, args.hot_port)?
+                {
+                    _bg_child_guard = Some(ChildKillGuard { child });
+                    refresh_hot_session(&repo_real, built_app_dir.as_deref(), || {
+                        pure_spm_session(args)
+                    });
+                }
             }
         } else if has_xcode_proj {
             let build_plat = if is_physical_device {
@@ -561,7 +586,7 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                 && args.p12.is_none()
                 && args.cert.is_none()
                 && keychain_sign::is_local_keychain_ios_fallback_candidate(dev_team_hint);
-            let res = run_local_pipeline(build_dev_local_build_options(
+            let (res, _built_from) = run_hot_ready_build(build_dev_local_build_options(
                 args,
                 &repo_real,
                 build_plat,
@@ -639,24 +664,25 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                         false,
                         Some(&vcfg),
                     );
-                    let lease = if dev_is_generic
-                        && (sim_defaults.device_type.is_some()
-                            || sim_defaults.runtime.is_some()
-                            || sim_defaults.min_os.is_some()
-                            || sim_defaults.stock)
-                    {
-                        let q = sim_defaults.device_type.as_deref().unwrap_or(&args.device);
-                        lease_sim_for_run_filtered(
-                            q,
-                            sim_defaults.runtime.as_deref(),
-                            sim_defaults.min_os.as_deref(),
-                            !sim_defaults.stock,
-                            1800,
-                            None,
-                        )?
-                    } else {
-                        lease_sim_for_run(&args.device, 1800)?
-                    };
+                    let resolved_slim = xcloom_sim::resolve_slim_plan(
+                        xcloom_sim::SlimPlanInputs::for_app(&app_p, sim_defaults.stock),
+                    );
+                    if !args.json {
+                        for w in &resolved_slim.warnings {
+                            eprintln!("xcloom: {w}");
+                        }
+                    }
+                    let (device_query, runtime_filter, min_os, slim) =
+                        resolve_dev_sim_lease_params(&args.device, &sim_defaults);
+                    let lease = lease_sim_for_run_with_plan(
+                        device_query,
+                        runtime_filter,
+                        min_os,
+                        slim,
+                        resolved_slim.plan,
+                        1800,
+                        None,
+                    )?;
                     let udid = lease.udid.clone();
                     _sim_lease_guard = Some(xcloom_sim::lease::HeldLease::new(&lease));
                     active_sim_udid = Some(udid.clone());
@@ -811,6 +837,37 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
             let mirrored = extract_mirrored_swift_flags(&repo_real, &swift_file);
             let merged_flags = merge_dev_swift_flags(&extra_search_flags, &mirrored);
 
+            // Compile through the direct engine's hot index first: its verdict can still send
+            // the edit to the rebuild route (`escalate_dev_route`).
+            let t_direct = Instant::now();
+            let mut direct_res: Option<Result<DirectHotPatchResult>> = None;
+            if matches!(route, DevSwiftChangeRoute::HotPatchDylib) {
+                let (direct_plat, team, signing) = match physical_signing {
+                    Some(ref ps) => (
+                        "ios",
+                        ps.team_id().to_string(),
+                        ps.compile_signing_material(),
+                    ),
+                    None if is_macos_target => {
+                        ("macos", args.team_id.clone(), SigningMaterial::AdHoc)
+                    }
+                    None => (
+                        "ios-simulator",
+                        args.team_id.clone(),
+                        SigningMaterial::AdHoc,
+                    ),
+                };
+                direct_res = crate::hot_reload_cli::try_compile_via_direct_hot_index(
+                    &repo_real,
+                    &swift_file,
+                    &args.scheme,
+                    direct_plat,
+                    &team,
+                    signing,
+                );
+            }
+            let route = escalate_dev_route(route, direct_res.as_ref());
+
             if let DevSwiftChangeRoute::FullRebuildAndReplay(layout_check) = route {
                 let t_reb = Instant::now();
                 let mut rebuild_ok = false;
@@ -818,18 +875,24 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                 let rebuild_attempted = !args.skip_initial_build && std::env::consts::OS == "macos";
                 let mut install_res: Option<std::result::Result<(), String>> = None;
                 let mut relaunch_res: Option<std::result::Result<(), String>> = None;
+                let mut install_report: Option<InstallReport> = None;
 
                 if rebuild_attempted {
                     let replay_timeout = Duration::from_secs(args.ack_timeout_secs.clamp(1, 20));
                     if is_pure_spm {
-                        let st = dev_replay::build_pure_spm_hot_command(&repo_real).status();
-                        rebuild_ok = st.is_ok_and(|s| s.success());
-                        if rebuild_ok {
+                        let built =
+                            build_pure_spm(args, &repo_real, effective_configuration.clone()).await;
+                        rebuild_ok = built.is_ok();
+                        if let Ok(built) = built {
+                            if let PureSpmBuild::Direct(ref exe) = built {
+                                built_app_dir = Some(exe.clone());
+                            }
                             install_res = Some(Ok(()));
                             // Terminate previous SwiftPM host process before spawning rebuilt binary.
                             _bg_child_guard = None;
                             relaunch_res = Some(
-                                match dev_replay::spawn_pure_spm_dev_process(
+                                match spawn_pure_spm(
+                                    &built,
                                     &repo_real,
                                     &args.scheme,
                                     sdk_opt_ref,
@@ -847,6 +910,9 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                                 },
                             );
                             if matches!(relaunch_res, Some(Ok(()))) {
+                                refresh_hot_session(&repo_real, built_app_dir.as_deref(), || {
+                                    pure_spm_session(args)
+                                });
                                 replayed_actions =
                                     dev_replay::replay_canvas_actions_for_dev_target(
                                         &repo_real,
@@ -872,14 +938,15 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                             physical_signing,
                             Some(keychain_sign::DevPhysicalSigning::MacOsKeychain { .. })
                         );
-                        if let Ok(res) = run_local_pipeline(build_dev_local_build_options(
-                            args,
-                            &repo_real,
-                            build_plat,
-                            effective_configuration.clone(),
-                            rebuild_kc,
-                        ))
-                        .await
+                        if let Ok((res, _built_from)) =
+                            run_hot_ready_build(build_dev_local_build_options(
+                                args,
+                                &repo_real,
+                                build_plat,
+                                effective_configuration.clone(),
+                                rebuild_kc,
+                            ))
+                            .await
                         {
                             rebuild_ok = res["status"].as_str() == Some("succeeded");
                             if rebuild_ok && let Some(ap) = res["app_path"].as_str() {
@@ -901,7 +968,20 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                                     dev_tunnel: dev_tunnel.as_ref(),
                                 };
                                 let outcome =
-                                    dev_replay::reinstall_and_relaunch_dev_app(&ctx, &app_p).await;
+                                    match (active_sim_udid.as_deref(), active_bundle_id.is_empty())
+                                    {
+                                        (Some(udid), false) => {
+                                            let (outcome, report) =
+                                                delta_install_and_relaunch(&ctx, udid, &app_p)
+                                                    .await;
+                                            install_report = report;
+                                            outcome
+                                        }
+                                        _ => {
+                                            dev_replay::reinstall_and_relaunch_dev_app(&ctx, &app_p)
+                                                .await
+                                        }
+                                    };
                                 install_res = outcome.install_res;
                                 relaunch_res = outcome.relaunch_res;
                                 replayed_actions = outcome.replayed_actions;
@@ -921,6 +1001,11 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                 // A relaunched tunnel app re-pairs with its persisted device key, so the host session
                 // (and its nonce state) continues unchanged.
                 patch_succeeded = report.applied;
+                if report.applied {
+                    refresh_hot_session(&repo_real, built_app_dir.as_deref(), || {
+                        pure_spm_session(args)
+                    });
+                }
                 events_handled += 1;
                 if args.json {
                     crate::emit_json_line(serde_json::to_string_pretty(&json!({
@@ -936,10 +1021,23 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                         "rebuild_ms": rebuild_ms,
                         "replayed_actions": replayed_actions,
                         "layout_check": layout_check,
+                        "install_mode": install_report.as_ref().map(|r| r.install_mode),
+                        "install_ms": install_report.as_ref().map(|r| r.install_ms),
+                        "install_full_reason": install_report.as_ref().and_then(|r| r.full_reason.clone()),
                     }))?);
                 } else if report.applied {
+                    let install_note = install_report
+                        .as_ref()
+                        .map(|r| {
+                            format!(
+                                ", install {} {:.0} ms",
+                                r.install_mode.as_str(),
+                                r.install_ms
+                            )
+                        })
+                        .unwrap_or_default();
                     println!(
-                        "  [LAYOUT-REBUILD v{patch_gen}] {} ({}) -> rebuilt, reinstalled and relaunched in {:.1} ms (replayed {} action(s))",
+                        "  [LAYOUT-REBUILD v{patch_gen}] {} ({}) -> rebuilt, reinstalled and relaunched in {:.1} ms (replayed {} action(s){install_note})",
                         swift_file.display(),
                         layout_check.reason.as_deref().unwrap_or("stored property layout changed"),
                         rebuild_ms,
@@ -959,15 +1057,8 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
             } else if let Some(ref phys_signing) = physical_signing {
                 let team_id = phys_signing.team_id();
                 let signing_mat = phys_signing.compile_signing_material();
-                let t_tot = Instant::now();
-                let direct_device_res = crate::hot_reload_cli::try_compile_via_direct_hot_index(
-                    &repo_real,
-                    &swift_file,
-                    &args.scheme,
-                    "ios",
-                    team_id,
-                    signing_mat.clone(),
-                );
+                let t_tot = t_direct;
+                let direct_device_res = direct_res.take();
                 let compiled_patch: Result<(PathBuf, Vec<u8>, f64, f64)> = match direct_device_res {
                     Some(Ok(dr)) if !dr.requires_full_rebuild => fs::read(&dr.dylib_path)
                         .with_context(|| {
@@ -1176,20 +1267,15 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                     }
                 }
             } else {
-                let direct_plat = if is_macos_target {
-                    "macos"
-                } else {
-                    "ios-simulator"
-                };
-                if let Some(mut res) = crate::hot_reload_cli::run_dev_direct_hot_patch(
-                    &repo_real,
-                    &swift_file,
-                    &new_src,
-                    &args.scheme,
-                    direct_plat,
-                    &args.team_id,
-                    args.hot_port,
-                ) {
+                if let Some(compiled) = direct_res.take() {
+                    let mut res = crate::hot_reload_cli::deliver_dev_direct_hot_patch(
+                        &repo_real,
+                        &swift_file,
+                        &new_src,
+                        args.hot_port,
+                        compiled,
+                        t_direct,
+                    );
                     patch_succeeded = res.succeeded;
                     let rebound_symbols = res.rebound_swift + res.rebound_objc;
                     events_handled += 1;
@@ -1340,6 +1426,12 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
             )
             .await?
             {
+                // A reinstall relaunched the app with a new agent token.
+                refresh_hot_session(
+                    &repo_real,
+                    built_app_dir.as_deref(),
+                    HotSessionState::default,
+                );
                 events_handled += 1;
             }
         }
@@ -1351,6 +1443,162 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Rewrite `.xcloom/hot-session.json` after this process (re)started the app: the agent runs with
+/// a new token, which later patches, Canvas replays and `xcloom hot` read from there, together
+/// with the app's path. `fresh` is the session to start from when there is none yet.
+fn refresh_hot_session(
+    repo_real: &Path,
+    app_path: Option<&Path>,
+    fresh: impl FnOnce() -> HotSessionState,
+) {
+    let mut session =
+        crate::hot_reload_cli::load_hot_session_state(repo_real).unwrap_or_else(fresh);
+    if let Some(app) = app_path {
+        session.app_path = Some(app.to_path_buf());
+    }
+    crate::hot_reload_cli::save_hot_session_state(repo_real, &session);
+}
+
+/// The session of a pure SwiftPM executable `xcloom dev` started on this Mac.
+fn pure_spm_session(args: &DevOptions) -> HotSessionState {
+    HotSessionState {
+        scheme: args.scheme.clone(),
+        platform: "macos".to_string(),
+        hot_port: args.hot_port,
+        ..HotSessionState::default()
+    }
+}
+
+/// A pure SwiftPM package built for `xcloom dev`.
+enum PureSpmBuild {
+    /// Direct Engine (standalone `Package.swift`, hot-ready Debug) linked this executable.
+    Direct(PathBuf),
+    /// `swift build` with the hot-reload host flags.
+    SwiftBuild,
+}
+
+/// Build a pure SwiftPM package: the Direct Engine first; when it fails or links no single
+/// executable, `swift build` (one warning line says why). `Err` carries `swift build`'s stderr.
+async fn build_pure_spm(
+    args: &DevOptions,
+    repo_real: &Path,
+    configuration: Option<String>,
+) -> std::result::Result<PureSpmBuild, String> {
+    let direct = run_local_pipeline(build_dev_local_build_options(
+        args,
+        repo_real,
+        "macos",
+        configuration,
+        false,
+    ))
+    .await;
+    let why = match direct {
+        Ok(res) if res["status"].as_str() == Some("succeeded") => {
+            match res["app_path"].as_str().map(PathBuf::from) {
+                Some(exe) if exe.is_file() => return Ok(PureSpmBuild::Direct(exe)),
+                _ => "it linked no single executable".to_string(),
+            }
+        }
+        Ok(res) => res["error"]
+            .as_str()
+            .or_else(|| res["error"]["message"].as_str())
+            .unwrap_or("build failed")
+            .lines()
+            .next()
+            .unwrap_or("build failed")
+            .to_string(),
+        Err(err) => format!("{err:#}")
+            .lines()
+            .next()
+            .unwrap_or("error")
+            .to_string(),
+    };
+    eprintln!(
+        "warning: xcloom dev: Direct Engine SwiftPM build not used ({why}); running `swift build`"
+    );
+    let out = dev_replay::build_pure_spm_hot_command(repo_real)
+        .output()
+        .map_err(|e| format!("running `swift build`: {e}"))?;
+    if out.status.success() {
+        Ok(PureSpmBuild::SwiftBuild)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// Start the built SwiftPM executable with the hot agent injected (`Ok(None)`: nothing to run).
+fn spawn_pure_spm(
+    built: &PureSpmBuild,
+    repo_real: &Path,
+    scheme: &str,
+    sdk_opt_ref: Option<&Path>,
+    hot_port: u16,
+) -> Result<Option<std::process::Child>> {
+    match built {
+        PureSpmBuild::SwiftBuild => {
+            dev_replay::spawn_pure_spm_dev_process(repo_real, scheme, sdk_opt_ref, hot_port)
+        }
+        PureSpmBuild::Direct(exe) => {
+            let agent_env =
+                super::prepare_dev_hot_agent_env(ApplePlatform::MacOs, sdk_opt_ref, hot_port)?;
+            let child = Command::new(exe)
+                .current_dir(repo_real)
+                .envs(agent_env)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .with_context(|| format!("spawning SwiftPM executable {}", exe.display()))?;
+            Ok(Some(child))
+        }
+    }
+}
+
+/// Put a rebuilt app on the dev simulator (a delta over the installed bundle when only file
+/// contents changed, else `simctl install`), relaunch it and replay Canvas actions.
+async fn delta_install_and_relaunch(
+    ctx: &dev_replay::DevAppRelaunchContext<'_>,
+    udid: &str,
+    app_p: &Path,
+) -> (dev_replay::DevAppRelaunchOutcome, Option<InstallReport>) {
+    let report = sim_delta_install::install_on_simulator(udid, ctx.active_bundle_id, app_p);
+    let (install_res, report) = match report {
+        Ok(r) => (Ok(()), Some(r)),
+        Err(e) => (Err(format!("{e:#}")), None),
+    };
+    let relaunch_res = install_res.is_ok().then(|| {
+        dev_replay::relaunch_simulator_hot_app(
+            udid,
+            ctx.active_bundle_id,
+            ctx.sdk_opt_ref,
+            ctx.args.hot_port,
+        )
+    });
+    let replayed_actions = if matches!(relaunch_res, Some(Ok(()))) {
+        // Before the replay, which authenticates with the relaunched agent's new token.
+        refresh_hot_session(ctx.repo_real, Some(app_p), HotSessionState::default);
+        dev_replay::replay_canvas_actions_for_dev_target(
+            ctx.repo_real,
+            ctx.args.hot_port,
+            false,
+            Some(udid),
+            None,
+            None,
+            Duration::from_secs(ctx.args.ack_timeout_secs.clamp(1, 20)),
+        )
+        .await
+    } else {
+        0
+    };
+    (
+        dev_replay::DevAppRelaunchOutcome {
+            install_res: Some(install_res),
+            relaunch_res,
+            replayed_actions,
+        },
+        report,
+    )
 }
 
 #[cfg(test)]
@@ -1369,3 +1617,32 @@ pub(super) fn resolve_dev_device_signing_with_prov_dir(
 ) -> Result<(String, SigningMaterial)> {
     keychain_sign::resolve_dev_device_signing_with_prov_dir(args, vcfg, prov_dir_override)
 }
+
+fn is_generic_sim_device(device: &str) -> bool {
+    let trimmed = device.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("sim")
+        || trimmed.eq_ignore_ascii_case("simulator")
+}
+
+/// Resolve `(device_query, runtime_filter, min_os, slim)` for `xcloom dev` simulator leasing.
+/// Explicit `--device <UDID>` bypasses `.xcloom.json` `sim.runtime` and `sim.min_os` filters so a
+/// repo default never blocks a caller targeting a specific simulator on another runtime.
+fn resolve_dev_sim_lease_params<'a>(
+    device: &'a str,
+    sim_defaults: &'a run_helpers::ResolvedSimDefaults,
+) -> (&'a str, Option<&'a str>, Option<&'a str>, bool) {
+    let generic = is_generic_sim_device(device);
+    let device_query = if generic {
+        sim_defaults.device_type.as_deref().unwrap_or(device)
+    } else {
+        device
+    };
+    let runtime_filter = generic.then_some(sim_defaults.runtime.as_deref()).flatten();
+    let min_os = generic.then_some(sim_defaults.min_os.as_deref()).flatten();
+    (device_query, runtime_filter, min_os, !sim_defaults.stock)
+}
+
+#[cfg(test)]
+#[path = "dev_loop_route_tests.rs"]
+mod route_tests;

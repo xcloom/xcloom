@@ -13,6 +13,11 @@ use xcloom_core::config::ApplePlatform;
 use xcloom_core::process_guard::{CancelToken, WaitLimits};
 use xcloom_sign::{sign_macho_file_pure, PureSignOptions, SigningMaterial};
 
+#[path = "hot_layout.rs"]
+mod hot_layout;
+pub(crate) use hot_layout::extract_nominal_stored_properties;
+use hot_layout::{check_layouts, target_layouts};
+
 fn default_true_hot() -> bool {
     true
 }
@@ -64,6 +69,30 @@ pub struct DirectHotTargetEntry {
     pub file_hashes: BTreeMap<String, String>,
     #[serde(default)]
     pub stored_props_by_file: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Version of the layout extractor that wrote `stored_props_by_file`; an index from an older
+    /// one (no field) makes the next patch a rebuild that rewrites it.
+    #[serde(default = "LayoutVersion::legacy")]
+    pub layout_version: LayoutVersion,
+}
+
+/// [`DirectHotTargetEntry::layout_version`]. A new entry has the current version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LayoutVersion(pub u32);
+
+impl LayoutVersion {
+    /// Bumped with every change to the layout signatures (`hot_layout`).
+    pub const CURRENT: u32 = 4;
+
+    fn legacy() -> Self {
+        Self(3)
+    }
+}
+
+impl Default for LayoutVersion {
+    fn default() -> Self {
+        Self(Self::CURRENT)
+    }
 }
 
 /// Persisted index written to `<work_dir>/hot-index.json` by `build_macos_direct`.
@@ -130,6 +159,10 @@ pub struct HotIndexAddition {
     pub rel: String,
     pub hash: String,
     pub stored_props: BTreeMap<String, Vec<String>>,
+    /// The file was already indexed and only gained types: `stored_props` holds just those, they
+    /// join its baseline, and its hash stays (so it is still compiled into later patches).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub types_only: bool,
 }
 
 /// Record `additions` (from [`DirectHotPatchResult::pending_index_additions`]) in
@@ -158,6 +191,19 @@ fn apply_index_additions(index: &mut DirectHotIndex, additions: &[HotIndexAdditi
         }) else {
             continue;
         };
+        if add.types_only {
+            let baseline = target
+                .stored_props_by_file
+                .entry(add.rel.clone())
+                .or_default();
+            for (ty, sig) in &add.stored_props {
+                if !baseline.contains_key(ty) {
+                    baseline.insert(ty.clone(), sig.clone());
+                    changed = true;
+                }
+            }
+            continue;
+        }
         for list in [
             &mut target.swift_files_rel,
             &mut target.dir_swift_snapshot_rel,
@@ -325,1061 +371,6 @@ fn collect_swift_files_in_dirs(dirs: &[PathBuf], source_root: &Path) -> Vec<Stri
     set.into_iter().collect()
 }
 
-/// Skip a Swift string literal (normal, multiline `"""..."""`, or raw `#"..."#` / `#"""..."""#`)
-/// including arbitrarily nested string interpolations `\(dict["a"])` / `\#(...)`, preserving
-/// newlines and emitting `""` at top level so type classification still sees a String literal.
-fn skip_swift_string_literal_for_layout(
-    bytes: &[u8],
-    start: usize,
-    out: &mut Vec<u8>,
-    emit_quotes: bool,
-) -> usize {
-    let mut i = start;
-    let mut hashes = 0usize;
-    while i < bytes.len() && bytes[i] == b'#' {
-        hashes += 1;
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'"' {
-        if emit_quotes {
-            out.extend_from_slice(&bytes[start..i]);
-        }
-        return i;
-    }
-    let is_multiline = bytes.get(i..i + 3) == Some(b"\"\"\"");
-    i += if is_multiline { 3 } else { 1 };
-    if emit_quotes {
-        out.extend_from_slice(b"\"\"");
-    }
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let after_bs = i + 1;
-            let has_hash_match = after_bs + hashes <= bytes.len()
-                && bytes[after_bs..after_bs + hashes]
-                    .iter()
-                    .all(|&b| b == b'#');
-            if has_hash_match {
-                let after_hashes = after_bs + hashes;
-                if bytes.get(after_hashes) == Some(&b'(') {
-                    // Balanced string interpolation `\( ... )` or `\#( ... )` which may contain
-                    // nested quotes, raw strings, comments, or nested interpolations.
-                    i = after_hashes + 1;
-                    let mut p_depth = 1usize;
-                    let mut blk_depth = 0usize;
-                    while i < bytes.len() && p_depth > 0 {
-                        let b = bytes[i];
-                        let next = bytes.get(i + 1).copied();
-                        if blk_depth > 0 {
-                            if b == b'/' && next == Some(b'*') {
-                                blk_depth += 1;
-                                i += 2;
-                            } else if b == b'*' && next == Some(b'/') {
-                                blk_depth -= 1;
-                                i += 2;
-                            } else {
-                                if b == b'\n' {
-                                    out.push(b'\n');
-                                }
-                                i += 1;
-                            }
-                            continue;
-                        }
-                        if b == b'/' && next == Some(b'/') {
-                            i += 2;
-                            while i < bytes.len() && bytes[i] != b'\n' {
-                                i += 1;
-                            }
-                            continue;
-                        }
-                        if b == b'/' && next == Some(b'*') {
-                            blk_depth = 1;
-                            i += 2;
-                            continue;
-                        }
-                        if b == b'"' {
-                            i = skip_swift_string_literal_for_layout(bytes, i, out, false);
-                            continue;
-                        }
-                        if b == b'#' {
-                            let mut h = i;
-                            while h < bytes.len() && bytes[h] == b'#' {
-                                h += 1;
-                            }
-                            if bytes.get(h) == Some(&b'"') {
-                                i = skip_swift_string_literal_for_layout(bytes, i, out, false);
-                                continue;
-                            }
-                        }
-                        match b {
-                            b'(' => p_depth += 1,
-                            b')' => p_depth -= 1,
-                            b'\n' => out.push(b'\n'),
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                if after_hashes < bytes.len() {
-                    if bytes[after_hashes] == b'\n' {
-                        out.push(b'\n');
-                    }
-                    i = after_hashes + 1;
-                    continue;
-                }
-                i = after_hashes;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-
-        if is_multiline {
-            if bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                let after_q = i + 3;
-                if after_q + hashes <= bytes.len()
-                    && bytes[after_q..after_q + hashes].iter().all(|&b| b == b'#')
-                {
-                    return after_q + hashes;
-                }
-            }
-        } else if bytes[i] == b'"' {
-            let after_q = i + 1;
-            if after_q + hashes <= bytes.len()
-                && bytes[after_q..after_q + hashes].iter().all(|&b| b == b'#')
-            {
-                return after_q + hashes;
-            }
-        }
-
-        if bytes[i] == b'\n' {
-            out.push(b'\n');
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Scrub Swift comments and string literal contents while preserving braces `{}` and newlines so
-/// nominal `struct`/`class`/`actor` stored-property extraction is unaffected by comments/strings.
-/// Correctly handles raw strings (`#"..."#`, `##"..."##`), multiline strings (`"""..."""`), and
-/// nested quotes inside string interpolations (`"\(dict["a"])"`).
-fn scrub_swift_for_layout_scan(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if block_depth > 0 {
-            if b == b'/' && next == Some(b'*') {
-                block_depth += 1;
-                i += 2;
-            } else if b == b'*' && next == Some(b'/') {
-                block_depth -= 1;
-                out.push(b' ');
-                i += 2;
-            } else {
-                if b == b'\n' {
-                    out.push(b'\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && next == Some(b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && next == Some(b'*') {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            i = skip_swift_string_literal_for_layout(bytes, i, &mut out, true);
-            continue;
-        }
-        if b == b'#' {
-            let mut h = i;
-            while h < bytes.len() && bytes[h] == b'#' {
-                h += 1;
-            }
-            if bytes.get(h) == Some(&b'"') {
-                i = skip_swift_string_literal_for_layout(bytes, i, &mut out, true);
-                continue;
-            }
-        }
-        out.push(b);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn is_swift_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn next_swift_token(s: &str, mut pos: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    if pos >= bytes.len() {
-        return None;
-    }
-    if is_swift_ident_char(bytes[pos]) || bytes[pos] == b'@' {
-        let start = pos;
-        pos += 1;
-        while pos < bytes.len() && is_swift_ident_char(bytes[pos]) {
-            pos += 1;
-        }
-        Some((&s[start..pos], pos))
-    } else {
-        let ch_len = s[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
-        Some((&s[pos..pos + ch_len], pos + ch_len))
-    }
-}
-
-fn is_abi_relevant_type_attr(tok: &str) -> bool {
-    matches!(tok, "@Observable" | "@Model")
-}
-
-fn is_abi_relevant_prop_attr(tok: &str) -> bool {
-    matches!(
-        tok,
-        "@Observable"
-            | "@Model"
-            | "@State"
-            | "@Binding"
-            | "@StateObject"
-            | "@ObservedObject"
-            | "@Environment"
-            | "@EnvironmentObject"
-            | "@AppStorage"
-            | "@SceneStorage"
-            | "@Published"
-            | "@ObservationIgnored"
-            | "@FocusState"
-            | "@Query"
-            | "@Bindable"
-            | "@ScaledMetric"
-            | "@FetchRequest"
-            | "@SectionedFetchRequest"
-    )
-}
-
-fn find_matching_delim(s: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.get(open_idx) != Some(&open) {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(idx);
-            }
-        }
-    }
-    None
-}
-
-fn split_top_level_byte(s: &str, delim: u8) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut p_depth = 0usize;
-    let mut b_depth = 0usize;
-    let mut c_depth = 0usize;
-    let mut a_depth = 0usize;
-    for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' => p_depth += 1,
-            b')' => p_depth = p_depth.saturating_sub(1),
-            b'[' => b_depth += 1,
-            b']' => b_depth = b_depth.saturating_sub(1),
-            b'{' => c_depth += 1,
-            b'}' => c_depth = c_depth.saturating_sub(1),
-            b'<' if p_depth == 0 && b_depth == 0 && c_depth == 0 => a_depth += 1,
-            b'>' if p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth > 0 => a_depth -= 1,
-            x if x == delim && p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth == 0 => {
-                parts.push(&s[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    parts
-}
-
-fn is_swift_numeric_literal(raw: &str) -> Option<&'static str> {
-    let s = raw.trim().trim_start_matches(['+', '-']).trim();
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    if !bytes[0].is_ascii_digit() {
-        return None;
-    }
-    if s.contains("..") {
-        return None;
-    }
-    if let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex_body.is_empty() {
-            return None;
-        }
-        let valid = hex_body
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'_' | b'.' | b'p' | b'P' | b'+' | b'-'));
-        if !valid {
-            return None;
-        }
-        return if hex_body.contains(['.', 'p', 'P']) {
-            Some("Double")
-        } else {
-            Some("Int")
-        };
-    }
-    if let Some(bin_body) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        return (!bin_body.is_empty() && bin_body.bytes().all(|b| matches!(b, b'0' | b'1' | b'_')))
-            .then_some("Int");
-    }
-    if let Some(oct_body) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        return (!oct_body.is_empty() && oct_body.bytes().all(|b| matches!(b, b'0'..=b'7' | b'_')))
-            .then_some("Int");
-    }
-    let valid = s
-        .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'e' | b'E' | b'+' | b'-'));
-    if !valid {
-        return None;
-    }
-    if s.contains(['.', 'e', 'E']) {
-        Some("Double")
-    } else {
-        Some("Int")
-    }
-}
-
-/// Classify the static inferred type of an unannotated Swift stored-property initializer (already
-/// stripped of string contents and comments by [`scrub_swift_for_layout_scan`]) so literal default
-/// edits (`var title = "Hello"` -> `"World"`, `var n = 1` -> `2`, `Color(red: 0.1)` -> `0.9`) stay
-/// hot-patchable while type changes (`1` -> `"one"`, `1` -> `1.5`, `[Int]()` -> `[String]()`)
-/// trigger a full rebuild.
-fn classify_swift_initializer_type(raw_init: &str) -> String {
-    fn norm(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    let mut s = raw_init.trim();
-    if let Some(rest) = s.strip_prefix('=') {
-        s = rest.trim();
-    }
-    s = s.trim_end_matches(';').trim();
-    if s.is_empty() {
-        return "empty".to_string();
-    }
-
-    // Strip redundant outer parens `(expr)` when not a tuple.
-    while s.starts_with('(') {
-        if let Some(end) = find_matching_delim(s, 0, b'(', b')')
-            && end + 1 == s.len()
-        {
-            let inner = s[1..end].trim();
-            let parts = split_top_level_byte(inner, b',');
-            if parts.len() == 1 {
-                s = inner;
-                continue;
-            }
-        }
-        break;
-    }
-
-    // Check top-level explicit type cast `expr as Type` / `as? Type` / `as! Type`.
-    {
-        let bytes = s.as_bytes();
-        let mut p = 0usize;
-        let mut b = 0usize;
-        let mut c = 0usize;
-        let mut idx = 0usize;
-        while idx + 2 < bytes.len() {
-            match bytes[idx] {
-                b'(' => p += 1,
-                b')' => p = p.saturating_sub(1),
-                b'[' => b += 1,
-                b']' => b = b.saturating_sub(1),
-                b'{' => c += 1,
-                b'}' => c = c.saturating_sub(1),
-                _ => {}
-            }
-            if p == 0 && b == 0 && c == 0 && bytes[idx].is_ascii_whitespace() {
-                let rest = &s[idx..].trim_start();
-                for op in ["as? ", "as! ", "as "] {
-                    if let Some(target_ty) = rest.strip_prefix(op) {
-                        let ty = norm(target_ty);
-                        if !ty.is_empty() {
-                            let tag = op.trim();
-                            return format!("cast({tag} {ty})");
-                        }
-                    }
-                }
-            }
-            idx += 1;
-        }
-    }
-
-    if s == "true" || s == "false" {
-        return "Bool".to_string();
-    }
-    if s == "nil" {
-        return "nil".to_string();
-    }
-    if s == "\"\"" {
-        return "String".to_string();
-    }
-    if let Some(num_ty) = is_swift_numeric_literal(s) {
-        return num_ty.to_string();
-    }
-
-    // Bracketed type constructor `[Int]()` or `[String: Int](minimumCapacity: 4)` vs array/dict literal.
-    if s.starts_with('[')
-        && let Some(close) = find_matching_delim(s, 0, b'[', b']')
-    {
-        let tail = s[close + 1..].trim();
-        if tail.starts_with('(') {
-            return format!("call({})", norm(&s[..=close]));
-        }
-        if tail.is_empty() {
-            let inner = s[1..close].trim();
-            if inner.is_empty() {
-                return "Array<empty>".to_string();
-            }
-            if inner == ":" {
-                return "Dict<empty>".to_string();
-            }
-            let entries = split_top_level_byte(inner, b',');
-            if let Some(first) = entries.first().map(|e| e.trim()).filter(|e| !e.is_empty()) {
-                let kv = split_top_level_byte(first, b':');
-                if kv.len() >= 2 {
-                    let k_ty = classify_swift_initializer_type(kv[0]);
-                    let v_ty = classify_swift_initializer_type(kv[1]);
-                    return format!("Dict({k_ty}:{v_ty})");
-                }
-                let elem_ty = classify_swift_initializer_type(first);
-                return format!("Array({elem_ty})");
-            }
-        }
-    }
-
-    // Tuple literal `(1, "a")`.
-    if s.starts_with('(')
-        && let Some(close) = find_matching_delim(s, 0, b'(', b')')
-        && close + 1 == s.len()
-    {
-        let parts = split_top_level_byte(&s[1..close], b',');
-        if parts.len() > 1 {
-            let classified: Vec<String> = parts
-                .into_iter()
-                .map(|part| {
-                    let p = part.trim();
-                    let kv = split_top_level_byte(p, b':');
-                    if kv.len() == 2
-                        && kv[0]
-                            .trim()
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        format!(
-                            "{}:{}",
-                            kv[0].trim(),
-                            classify_swift_initializer_type(kv[1])
-                        )
-                    } else {
-                        classify_swift_initializer_type(p)
-                    }
-                })
-                .collect();
-            return format!("Tuple({})", classified.join(","));
-        }
-    }
-
-    if s.starts_with('{') {
-        return "Closure".to_string();
-    }
-
-    // Implicit enum/static member `.foo` or `.foo(arg)`
-    if s.starts_with('.') {
-        let head = s.split(['(', '{']).next().unwrap_or(s).trim();
-        return format!("dot({})", norm(head));
-    }
-
-    // Constructor or factory call `TypeName(...)`, `Module.TypeName<T>(...)`, or `TypeName.staticMember(...)`
-    if s.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
-        let bytes = s.as_bytes();
-        let mut idx = 0usize;
-        let mut angle = 0usize;
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            match b {
-                b'<' => angle += 1,
-                b'>' if angle > 0 => angle -= 1,
-                b'(' | b'{' if angle == 0 => {
-                    let callee = norm(&s[..idx]);
-                    if !callee.is_empty() {
-                        return format!("call({callee})");
-                    }
-                    break;
-                }
-                c if angle == 0
-                    && !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'?')) =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-            idx += 1;
-        }
-        if idx == bytes.len() {
-            return format!("member({})", norm(s));
-        }
-    }
-
-    format!("expr({})", norm(s))
-}
-
-/// Extract ordered ABI-sensitive layout signatures per nominal Swift type:
-/// - `struct` / `class` / `actor` instance stored properties (preserving ABI-relevant attributes
-///   like `@State`/`@Binding`/`@Observable`/`@Model`/`@Published`, storage modifiers like
-///   `weak`/`unowned`/`lazy`, explicit `: Type`, or classified inferred initializer type so literal
-///   default value edits don't false-positive while type changes trigger a rebuild)
-/// - `enum` case lists (and `indirect` modifier)
-/// - non-final `class` dynamically-dispatched vtable method / initializer / subscript / property
-///   headers (ignoring bodies so method body edits still hot-patch).
-pub(crate) fn extract_nominal_stored_properties(source: &str) -> BTreeMap<String, Vec<String>> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum NominalKind {
-        Struct,
-        Class { is_final: bool },
-        Actor,
-        Enum,
-    }
-
-    fn normalize_ws(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    fn split_top_level_commas(s: &str) -> Vec<&str> {
-        let bytes = s.as_bytes();
-        let mut parts = Vec::new();
-        let mut start = 0usize;
-        let mut p_depth = 0usize;
-        let mut angle_depth = 0usize;
-        for (idx, &b) in bytes.iter().enumerate() {
-            match b {
-                b'(' | b'[' => p_depth += 1,
-                b')' | b']' => p_depth = p_depth.saturating_sub(1),
-                b'<' if p_depth == 0 => angle_depth += 1,
-                b'>' if p_depth == 0 && angle_depth > 0 => angle_depth -= 1,
-                b',' if p_depth == 0 && angle_depth == 0 => {
-                    parts.push(&s[start..idx]);
-                    start = idx + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&s[start..]);
-        parts
-    }
-
-    let scrubbed = scrub_swift_for_layout_scan(source);
-    let bytes = scrubbed.as_bytes();
-    let mut result: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // Stack of `(brace_depth_of_body, type_qualified_name, nominal_kind)`
-    let mut nominal_stack: Vec<(usize, String, NominalKind)> = Vec::new();
-    let mut pending_nominal: Option<(String, NominalKind, bool, Vec<String>)> = None;
-    let mut brace_depth: usize = 0;
-    let mut paren_depth: usize = 0;
-    let mut at_stmt_start = true;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            if b == b'\n' && paren_depth == 0 {
-                at_stmt_start = true;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'{' => {
-                brace_depth += 1;
-                if let Some((name, kind, is_indirect_enum, type_attrs)) = pending_nominal.take() {
-                    let entry = result.entry(name.clone()).or_default();
-                    for attr in type_attrs {
-                        entry.push(format!("type_attr {attr}"));
-                    }
-                    if kind == NominalKind::Enum && is_indirect_enum {
-                        entry.push("indirect enum".to_string());
-                    }
-                    nominal_stack.push((brace_depth, name, kind));
-                }
-                at_stmt_start = true;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                if nominal_stack
-                    .last()
-                    .is_some_and(|(d, _, _)| *d == brace_depth)
-                {
-                    nominal_stack.pop();
-                }
-                brace_depth = brace_depth.saturating_sub(1);
-                pending_nominal = None;
-                at_stmt_start = true;
-                i += 1;
-                continue;
-            }
-            b';' if paren_depth == 0 => {
-                pending_nominal = None;
-                at_stmt_start = true;
-                i += 1;
-                continue;
-            }
-            b'(' | b'[' => {
-                paren_depth += 1;
-                at_stmt_start = false;
-                i += 1;
-                continue;
-            }
-            b')' | b']' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        if !at_stmt_start || paren_depth > 0 {
-            i += 1;
-            continue;
-        }
-        at_stmt_start = false;
-
-        // Parse leading attributes (`@State`, `@Observable`, `@Published(...)`) and declaration modifiers
-        let mut cursor = i;
-        let mut has_static_mod = false;
-        let mut has_class_mod = false;
-        let mut has_final_mod = false;
-        let mut has_override_mod = false;
-        let mut has_indirect_mod = false;
-        let mut abi_attrs: Vec<String> = Vec::new();
-        let mut storage_mods: Vec<String> = Vec::new();
-        let mut decl_kw: Option<&str> = None;
-        while let Some((tok, next_pos)) = next_swift_token(&scrubbed, cursor) {
-            if tok.starts_with('@') {
-                if is_abi_relevant_prop_attr(tok) {
-                    abi_attrs.push(tok.to_string());
-                }
-                cursor = next_pos;
-                // Skip optional attribute arguments `(...)`
-                let mut p = cursor;
-                while p < bytes.len() && bytes[p] == b' ' {
-                    p += 1;
-                }
-                if p < bytes.len() && bytes[p] == b'(' {
-                    let mut d = 1usize;
-                    p += 1;
-                    while p < bytes.len() && d > 0 {
-                        if bytes[p] == b'(' {
-                            d += 1;
-                        } else if bytes[p] == b')' {
-                            d -= 1;
-                        }
-                        p += 1;
-                    }
-                    cursor = p;
-                }
-                continue;
-            }
-            if tok == "unowned" {
-                let mut mod_str = String::from("unowned");
-                cursor = next_pos;
-                let mut p = cursor;
-                while p < bytes.len() && bytes[p] == b' ' {
-                    p += 1;
-                }
-                if p < bytes.len() && bytes[p] == b'(' {
-                    let arg_start = p;
-                    let mut d = 1usize;
-                    p += 1;
-                    while p < bytes.len() && d > 0 {
-                        if bytes[p] == b'(' {
-                            d += 1;
-                        } else if bytes[p] == b')' {
-                            d -= 1;
-                        }
-                        p += 1;
-                    }
-                    mod_str.push_str(&normalize_ws(&scrubbed[arg_start..p]));
-                    cursor = p;
-                }
-                storage_mods.push(mod_str);
-                continue;
-            }
-            if tok == "weak" || tok == "lazy" {
-                storage_mods.push(tok.to_string());
-                cursor = next_pos;
-                continue;
-            }
-            if tok == "private"
-                || tok == "fileprivate"
-                || tok == "internal"
-                || tok == "public"
-                || tok == "package"
-                || tok == "open"
-            {
-                cursor = next_pos;
-                let mut p = cursor;
-                while p < bytes.len() && bytes[p] == b' ' {
-                    p += 1;
-                }
-                if p < bytes.len() && bytes[p] == b'(' {
-                    let mut d = 1usize;
-                    p += 1;
-                    while p < bytes.len() && d > 0 {
-                        if bytes[p] == b'(' {
-                            d += 1;
-                        } else if bytes[p] == b')' {
-                            d -= 1;
-                        }
-                        p += 1;
-                    }
-                    cursor = p;
-                }
-                continue;
-            }
-            if tok == "final" {
-                has_final_mod = true;
-                cursor = next_pos;
-                continue;
-            }
-            if tok == "override" {
-                has_override_mod = true;
-                cursor = next_pos;
-                continue;
-            }
-            if tok == "indirect" {
-                has_indirect_mod = true;
-                cursor = next_pos;
-                continue;
-            }
-            if matches!(
-                tok,
-                "nonisolated"
-                    | "convenience"
-                    | "required"
-                    | "mutating"
-                    | "nonmutating"
-                    | "distributed"
-                    | "borrowing"
-                    | "consuming"
-            ) {
-                cursor = next_pos;
-                continue;
-            }
-            if tok == "static" {
-                has_static_mod = true;
-                cursor = next_pos;
-                continue;
-            }
-            if tok == "class" {
-                // Distinguish `class Foo` from `class var x` / `class func f` / `class subscript`
-                if let Some((after_cls, _)) = next_swift_token(&scrubbed, next_pos)
-                    && matches!(
-                        after_cls,
-                        "var" | "let" | "func" | "override" | "final" | "subscript"
-                    )
-                {
-                    has_class_mod = true;
-                    cursor = next_pos;
-                    continue;
-                }
-                decl_kw = Some("class");
-                cursor = next_pos;
-                break;
-            }
-            if matches!(
-                tok,
-                "struct"
-                    | "actor"
-                    | "extension"
-                    | "enum"
-                    | "protocol"
-                    | "let"
-                    | "var"
-                    | "func"
-                    | "init"
-                    | "subscript"
-                    | "case"
-            ) {
-                decl_kw = Some(tok);
-                cursor = next_pos;
-                break;
-            }
-            break;
-        }
-
-        match decl_kw {
-            Some(kw @ ("struct" | "class" | "actor" | "enum")) => {
-                if let Some((type_name, after_name)) = next_swift_token(&scrubbed, cursor)
-                    && is_swift_ident_char(type_name.as_bytes()[0])
-                {
-                    let qual = if let Some((_, parent_name, _)) = nominal_stack.last() {
-                        format!("{parent_name}.{type_name}")
-                    } else {
-                        type_name.to_string()
-                    };
-                    let kind = match kw {
-                        "struct" => NominalKind::Struct,
-                        "class" => NominalKind::Class {
-                            is_final: has_final_mod,
-                        },
-                        "actor" => NominalKind::Actor,
-                        "enum" => NominalKind::Enum,
-                        _ => unreachable!(),
-                    };
-                    let type_attrs: Vec<String> = abi_attrs
-                        .into_iter()
-                        .filter(|a| is_abi_relevant_type_attr(a))
-                        .collect();
-                    pending_nominal =
-                        Some((qual, kind, kw == "enum" && has_indirect_mod, type_attrs));
-                    i = after_name;
-                    continue;
-                }
-            }
-            Some("case") => {
-                if let Some((nom_depth, nom_name, NominalKind::Enum)) =
-                    nominal_stack.last().cloned()
-                    && brace_depth == nom_depth
-                {
-                    let mut scan = cursor;
-                    let mut p_depth = 0usize;
-                    let mut angle_depth = 0usize;
-                    while scan < bytes.len() {
-                        match bytes[scan] {
-                            b'(' | b'[' => p_depth += 1,
-                            b')' | b']' => p_depth = p_depth.saturating_sub(1),
-                            b'<' if p_depth == 0 => angle_depth += 1,
-                            b'>' if p_depth == 0 && angle_depth > 0 => angle_depth -= 1,
-                            b'\n' | b';' | b'}' if p_depth == 0 && angle_depth == 0 => break,
-                            _ => {}
-                        }
-                        scan += 1;
-                    }
-                    let raw_cases = scrubbed[cursor..scan].trim();
-                    let prefix = if has_indirect_mod {
-                        "indirect case"
-                    } else {
-                        "case"
-                    };
-                    for part in split_top_level_commas(raw_cases) {
-                        let norm = normalize_ws(part);
-                        if !norm.is_empty() {
-                            result
-                                .entry(nom_name.clone())
-                                .or_default()
-                                .push(format!("{prefix} {norm}"));
-                        }
-                    }
-                }
-            }
-            Some("let" | "var") => {
-                let kw = decl_kw.unwrap();
-                if let Some((nom_depth, nom_name, nom_kind)) = nominal_stack.last().cloned()
-                    && brace_depth == nom_depth
-                    && let Some((prop_name, mut scan)) = next_swift_token(&scrubbed, cursor)
-                    && is_swift_ident_char(prop_name.as_bytes()[0])
-                {
-                    // Scan until statement end (`\n` at depth 0, `;`, `{`, or `}`)
-                    let header_start = scan;
-                    let mut saw_eq = false;
-                    let mut p_depth = 0usize;
-                    let mut angle_depth = 0usize;
-                    let mut header_end = scan;
-                    let mut open_brace_pos: Option<usize> = None;
-                    while scan < bytes.len() {
-                        let c = bytes[scan];
-                        match c {
-                            b'(' | b'[' => p_depth += 1,
-                            b')' | b']' => p_depth = p_depth.saturating_sub(1),
-                            b'<' if p_depth == 0 => angle_depth += 1,
-                            b'>' if p_depth == 0 && angle_depth > 0 => angle_depth -= 1,
-                            b'=' if p_depth == 0 && angle_depth == 0 => {
-                                saw_eq = true;
-                            }
-                            b'{' if p_depth == 0 && angle_depth == 0 => {
-                                header_end = scan;
-                                open_brace_pos = Some(scan);
-                                break;
-                            }
-                            b'\n' | b';' | b'}' if p_depth == 0 && angle_depth == 0 => {
-                                header_end = scan;
-                                break;
-                            }
-                            _ => {}
-                        }
-                        scan += 1;
-                        header_end = scan;
-                    }
-                    let is_observer_brace = open_brace_pos.is_some_and(|bp| {
-                        matches!(
-                            next_swift_token(&scrubbed, bp + 1).map(|(t, _)| t),
-                            Some("willSet" | "didSet")
-                        )
-                    });
-                    let is_stored = match open_brace_pos {
-                        None => true,
-                        Some(_) if kw == "let" || saw_eq => true,
-                        Some(_) => is_observer_brace,
-                    };
-                    let raw_hdr = scrubbed[header_start..header_end].trim();
-                    let type_part = normalize_ws(raw_hdr.split('=').next().unwrap_or(""));
-
-                    if !has_static_mod
-                        && !has_class_mod
-                        && nom_kind != NominalKind::Enum
-                        && is_stored
-                    {
-                        let mut sig_prefix = String::new();
-                        for attr in &abi_attrs {
-                            sig_prefix.push_str(attr);
-                            sig_prefix.push(' ');
-                        }
-                        for sm in &storage_mods {
-                            sig_prefix.push_str(sm);
-                            sig_prefix.push(' ');
-                        }
-                        if type_part.starts_with(':') {
-                            result
-                                .entry(nom_name)
-                                .or_default()
-                                .push(format!("{sig_prefix}{kw} {prop_name}{type_part}"));
-                        } else {
-                            // No explicit `: Type` annotation — classify the inferred
-                            // initializer type so literal default changes don't
-                            // false-positive while type changes trigger a rebuild.
-                            let mut init_end = header_end;
-                            if let Some(bp) = open_brace_pos
-                                && saw_eq
-                                && !is_observer_brace
-                            {
-                                let mut b_scan = bp;
-                                let mut b_depth = 0usize;
-                                let mut p2 = 0usize;
-                                while b_scan < bytes.len() {
-                                    match bytes[b_scan] {
-                                        b'{' => b_depth += 1,
-                                        b'}' => {
-                                            b_depth = b_depth.saturating_sub(1);
-                                        }
-                                        b'(' | b'[' => p2 += 1,
-                                        b')' | b']' => {
-                                            p2 = p2.saturating_sub(1);
-                                        }
-                                        b'\n' | b';' if b_depth == 0 && p2 == 0 => {
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                    b_scan += 1;
-                                }
-                                init_end = b_scan;
-                            }
-                            let inferred_ty = classify_swift_initializer_type(
-                                scrubbed[header_start..init_end].trim(),
-                            );
-                            result.entry(nom_name).or_default().push(format!(
-                                "{sig_prefix}{kw} {prop_name} :inferred({inferred_ty})"
-                            ));
-                        }
-                    } else if matches!(nom_kind, NominalKind::Class { is_final: false })
-                        && !has_static_mod
-                        && !has_final_mod
-                        && (!is_stored || has_class_mod)
-                    {
-                        let mut prefix = String::new();
-                        if has_class_mod {
-                            prefix.push_str("class ");
-                        }
-                        if has_override_mod {
-                            prefix.push_str("override ");
-                        }
-                        result
-                            .entry(nom_name)
-                            .or_default()
-                            .push(format!("vtable {prefix}{kw} {prop_name}{type_part}"));
-                    }
-                }
-            }
-            Some(kw @ ("func" | "init" | "subscript")) => {
-                if let Some((nom_depth, nom_name, NominalKind::Class { is_final: false })) =
-                    nominal_stack.last().cloned()
-                    && brace_depth == nom_depth
-                    && !has_final_mod
-                    && !has_static_mod
-                {
-                    let mut scan = cursor;
-                    let mut p_depth = 0usize;
-                    let mut angle_depth = 0usize;
-                    while scan < bytes.len() {
-                        match bytes[scan] {
-                            b'(' | b'[' => p_depth += 1,
-                            b')' | b']' => p_depth = p_depth.saturating_sub(1),
-                            b'<' if p_depth == 0 => angle_depth += 1,
-                            b'>' if p_depth == 0 && angle_depth > 0 => angle_depth -= 1,
-                            b'{' | b'\n' | b';' | b'}' if p_depth == 0 && angle_depth == 0 => {
-                                break;
-                            }
-                            _ => {}
-                        }
-                        scan += 1;
-                    }
-                    let norm_sig = normalize_ws(&scrubbed[cursor..scan]);
-                    if !norm_sig.is_empty() {
-                        let mut prefix = String::new();
-                        if has_class_mod {
-                            prefix.push_str("class ");
-                        }
-                        if has_override_mod {
-                            prefix.push_str("override ");
-                        }
-                        result
-                            .entry(nom_name)
-                            .or_default()
-                            .push(format!("vtable {prefix}{kw} {norm_sig}"));
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    result
-}
-
 /// Generate a collision-free per-invocation run ID combining PID, atomic sequence counter, and
 /// timestamp entropy so concurrent `xcloom hot` processes never share intermediate object paths.
 pub(crate) fn hot_run_unique_id() -> String {
@@ -1425,7 +416,7 @@ fn global_hot_props_cache() -> &'static std::sync::Mutex<HotPropsMemCache> {
     })
 }
 
-const HOT_PROPS_EXTRACTOR_VERSION: u32 = 3;
+const HOT_PROPS_EXTRACTOR_VERSION: u32 = LayoutVersion::CURRENT;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HotPropsDiskCache {
@@ -1609,6 +600,7 @@ pub(super) fn build_hot_target_entry(spec: DirectHotTargetBuildSpec<'_>) -> Dire
         dir_swift_snapshot_rel,
         file_hashes,
         stored_props_by_file,
+        layout_version: LayoutVersion::default(),
     }
 }
 
@@ -1617,6 +609,25 @@ pub(super) fn save_hot_index_if_changed(path: &Path, idx: &DirectHotIndex) -> Re
     if fs::read_to_string(path).ok().as_deref() == Some(serialized.as_str()) {
         return Ok(());
     }
+    write_hot_index(path, serialized)
+}
+
+/// Record the index a build produced. An unchanged index is still stamped with the current time:
+/// when the same sources are built in two trees (the repo and `xcloom hot`'s AnyView mirror),
+/// the newer index marks the build the app runs.
+pub(super) fn save_hot_index_for_build(path: &Path, idx: &DirectHotIndex) -> Result<()> {
+    let serialized = serde_json::to_string(idx)?;
+    if fs::read_to_string(path).ok().as_deref() == Some(serialized.as_str()) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::SystemTime::now())?;
+        return Ok(());
+    }
+    write_hot_index(path, serialized)
+}
+
+fn write_hot_index(path: &Path, serialized: String) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1626,6 +637,13 @@ pub(super) fn save_hot_index_if_changed(path: &Path, idx: &DirectHotIndex) -> Re
         let _ = fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+fn layout_changed_reason(rel: &str, target: &str, types: &[String]) -> String {
+    format!(
+        "stored property layout changed in '{rel}' (target '{target}'): {}",
+        types.join(", ")
+    )
 }
 
 fn make_requires_full_rebuild_result(
@@ -2085,8 +1103,10 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         dirty_abs_files: Vec<(String, PathBuf, String)>,
     }
     type NewlyDiscoveredTarget = (String, String, Vec<(String, String, HotPropsMap)>);
+    type NewTypesTarget = (String, String, Vec<(String, HotPropsMap)>);
     let mut dirty_targets: Vec<DirtyTargetWork<'_>> = Vec::new();
     let mut newly_discovered_by_target: Vec<NewlyDiscoveredTarget> = Vec::new();
+    let mut new_types_by_target: Vec<NewTypesTarget> = Vec::new();
 
     for entry in &plat_targets {
         // If `scheme_or_target` names a specific non-app SPM module and `entry` is neither that
@@ -2099,6 +1119,21 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         });
         if !scheme_matches {
             continue;
+        }
+
+        // 0. Baselines from an older extractor cannot be compared with today's signatures.
+        if entry.layout_version.0 != LayoutVersion::CURRENT {
+            return Ok(make_requires_full_rebuild_result(
+                entry,
+                explicit_file_opt.clone().unwrap_or_default(),
+                format!(
+                    "hot-index.json for target '{}' holds layouts from layout extractor v{} (now v{}); one rebuild refreshes it",
+                    entry.target_name,
+                    entry.layout_version.0,
+                    LayoutVersion::CURRENT
+                ),
+                t_total.elapsed(),
+            ));
         }
 
         // 1. Deleted files
@@ -2119,6 +1154,8 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
 
         let mut target_dirty: Vec<(String, PathBuf, String)> = Vec::new();
         let mut seen_dirty_canon: BTreeSet<PathBuf> = BTreeSet::new();
+        let baseline_by_type = target_layouts(entry);
+        let mut target_new_types: Vec<(String, HotPropsMap)> = Vec::new();
 
         // 2. Newly added Swift files: borrow this target's module & compiler flags instead of
         //    forcing a full rebuild. ALWAYS scan `entry.target_source_dirs` even when `--file`
@@ -2134,6 +1171,15 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             let cur_hash = hex::encode(Sha256::digest(&bytes));
             if seen_dirty_canon.insert(edited_abs.clone()) {
                 let props = extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
+                let check = check_layouts(None, &baseline_by_type, &props);
+                if !check.changed.is_empty() {
+                    return Ok(make_requires_full_rebuild_result(
+                        entry,
+                        edited_abs.clone(),
+                        layout_changed_reason(new_rel, &entry.target_name, &check.changed),
+                        t_total.elapsed(),
+                    ));
+                }
                 target_newly_discovered.push((new_rel.clone(), cur_hash.clone(), props));
                 target_dirty.push((new_rel.clone(), edited_abs.clone(), cur_hash));
             }
@@ -2158,6 +1204,15 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                         let cur_hash = hex::encode(Sha256::digest(&bytes));
                         let props =
                             extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
+                        let check = check_layouts(None, &baseline_by_type, &props);
+                        if !check.changed.is_empty() {
+                            return Ok(make_requires_full_rebuild_result(
+                                entry,
+                                canon,
+                                layout_changed_reason(&nf, &entry.target_name, &check.changed),
+                                t_total.elapsed(),
+                            ));
+                        }
                         target_newly_discovered.push((nf.clone(), cur_hash.clone(), props));
                         target_dirty.push((nf, canon, cur_hash));
                     }
@@ -2178,20 +1233,24 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                 None => is_explicit,
             };
             if is_changed || is_explicit {
-                if let Some(baseline_props) = entry.stored_props_by_file.get(rel) {
-                    let cur_props =
-                        extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
-                    if &cur_props != baseline_props {
-                        return Ok(make_requires_full_rebuild_result(
-                            entry,
-                            canon,
-                            format!(
-                                "stored property layout changed in '{}' (target '{}')",
-                                rel, entry.target_name
-                            ),
-                            t_total.elapsed(),
-                        ));
-                    }
+                // Only types the running app already has are compared; types new to this
+                // file join its baseline once the patch is applied.
+                let cur_props = extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
+                let check = check_layouts(
+                    entry.stored_props_by_file.get(rel),
+                    &baseline_by_type,
+                    &cur_props,
+                );
+                if !check.changed.is_empty() {
+                    return Ok(make_requires_full_rebuild_result(
+                        entry,
+                        canon,
+                        layout_changed_reason(rel, &entry.target_name, &check.changed),
+                        t_total.elapsed(),
+                    ));
+                }
+                if !check.new_types.is_empty() {
+                    target_new_types.push((rel.clone(), check.new_types));
                 }
                 if seen_dirty_canon.insert(canon.clone()) {
                     target_dirty.push((rel.clone(), canon, cur_hash));
@@ -2199,6 +1258,13 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             }
         }
 
+        if !target_new_types.is_empty() {
+            new_types_by_target.push((
+                entry.target_name.clone(),
+                entry.platform.clone(),
+                target_new_types,
+            ));
+        }
         if !target_newly_discovered.is_empty() {
             newly_discovered_by_target.push((
                 entry.target_name.clone(),
@@ -2209,10 +1275,18 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
 
         if !target_dirty.is_empty() {
             if !entry.enable_testability {
-                bail!(
-                    "XCLOOM-HOT-TESTABILITY: target '{}' was compiled without `-enable-testing` (`ENABLE_TESTABILITY=NO`); rebuild Debug with `ENABLE_TESTABILITY=YES` before running `xcloom hot`",
-                    entry.target_name
-                );
+                // A patch cannot reach the target's internal symbols; a full rebuild still
+                // applies the edit, so callers rebuild instead of stopping.
+                let first = target_dirty[0].1.clone();
+                return Ok(make_requires_full_rebuild_result(
+                    entry,
+                    first,
+                    format!(
+                        "XCLOOM-HOT-TESTABILITY: target '{}' was compiled without `-enable-testing` (`ENABLE_TESTABILITY=NO`), so a patch cannot reach its internal symbols; rebuilding instead (set `ENABLE_TESTABILITY=YES` in Debug to hot-patch)",
+                        entry.target_name
+                    ),
+                    t_total.elapsed(),
+                ));
             }
             dirty_targets.push(DirtyTargetWork {
                 entry,
@@ -2653,8 +1727,25 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                     rel,
                     hash,
                     stored_props,
+                    types_only: false,
                 })
         })
+        .chain(
+            new_types_by_target
+                .into_iter()
+                .flat_map(|(target_name, platform, files)| {
+                    files
+                        .into_iter()
+                        .map(move |(rel, stored_props)| HotIndexAddition {
+                            target_name: target_name.clone(),
+                            platform: platform.clone(),
+                            rel,
+                            hash: String::new(),
+                            stored_props,
+                            types_only: true,
+                        })
+                }),
+        )
         .collect();
     let pending_index_additions = if opts.run.defer_index_additions {
         additions
@@ -2747,176 +1838,5 @@ pub(super) fn persist_app_hot_index(
         shared_module_cache: shared_module_cache.to_path_buf(),
         targets: hot_targets,
     };
-    let _ = save_hot_index_if_changed(&hot_index_path, &hot_index);
-}
-
-#[cfg(test)]
-mod hot_wave7_tests {
-    use super::*;
-
-    #[test]
-    fn scrub_handles_raw_multiline_and_nested_interpolation_quotes() {
-        let src = r###"
-struct Card {
-    var rawOne = #"hello " } var fake: Int"#
-    var rawTwo = ##"has "# inside and } var fake2: Int"##
-    var multi = """
-        line with "quotes" and } var fake3: Int
-        """
-    var interp = "val: \(dict["a"] ?? #"fallback }"#)"
-    var realProp: Int = 1
-}
-"###;
-        let props = extract_nominal_stored_properties(src);
-        let fields = props.get("Card").expect("Card fields");
-        assert!(
-            fields.iter().any(|f| f.contains("var realProp: Int")),
-            "realProp missing after raw/multiline/interp strings: {fields:?}"
-        );
-        assert!(
-            !fields.iter().any(|f| f.contains("fake")),
-            "string contents leaked into stored properties: {fields:?}"
-        );
-    }
-
-    #[test]
-    fn retains_abi_relevant_attributes_and_storage_modifiers() {
-        let base = "struct V { var count: Int = 0 }";
-        let with_state = "struct V { @State var count: Int = 0 }";
-        let with_binding = "struct V { @Binding var count: Int }";
-        let with_published = "final class M { @Published var x: Int = 0 }";
-        let without_published = "final class M { var x: Int = 0 }";
-        let obs_class = "@Observable final class Store { var name: String = \"\" }";
-        let plain_class = "final class Store { var name: String = \"\" }";
-        let obs_ignored =
-            "@Observable final class Store { @ObservationIgnored var name: String = \"\" }";
-        let model_class = "@Model final class Item { var name: String = \"\" }";
-        let strong_ref = "final class Owner { var child: Child? }";
-        let weak_ref = "final class Owner { weak var child: Child? }";
-        let unowned_ref = "final class Owner { unowned var child: Child }";
-        let lazy_prop = "final class Owner { lazy var child: Child? = nil }";
-
-        assert_ne!(
-            extract_nominal_stored_properties(base),
-            extract_nominal_stored_properties(with_state)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(with_state),
-            extract_nominal_stored_properties(with_binding)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(with_published),
-            extract_nominal_stored_properties(without_published)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(obs_class),
-            extract_nominal_stored_properties(plain_class)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(obs_class),
-            extract_nominal_stored_properties(obs_ignored)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(model_class),
-            extract_nominal_stored_properties(plain_class)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(strong_ref),
-            extract_nominal_stored_properties(weak_ref)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(strong_ref),
-            extract_nominal_stored_properties(unowned_ref)
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(strong_ref),
-            extract_nominal_stored_properties(lazy_prop)
-        );
-    }
-
-    #[test]
-    fn classifies_unannotated_initializer_types_without_literal_false_positives() {
-        let v1 = r#"
-struct Settings {
-    var title = "Hello"
-    var count = 1
-    var ratio = 1.5
-    var enabled = false
-    var accent = Color(red: 0.1, green: 0.2, blue: 0.3)
-    var tags = ["alpha"]
-    var scores = ["a": 1]
-}
-"#;
-        let v2_same_types = r#"
-struct Settings {
-    var title = "World"
-    var count = 42
-    var ratio = 9.25
-    var enabled = true
-    var accent = Color(red: 0.9, green: 0.8, blue: 0.7)
-    var tags = ["beta", "gamma"]
-    var scores = ["z": 99]
-}
-"#;
-        let v3_type_changed = r#"
-struct Settings {
-    var title = "World"
-    var count = "one"
-    var ratio = 9.25
-    var enabled = true
-    var accent = Color(red: 0.9, green: 0.8, blue: 0.7)
-    var tags = ["beta", "gamma"]
-    var scores = ["z": 99]
-}
-"#;
-        let v4_float_changed = r#"
-struct Settings {
-    var title = "World"
-    var count = 1.5
-    var ratio = 9.25
-    var enabled = true
-    var accent = Color(red: 0.9, green: 0.8, blue: 0.7)
-    var tags = ["beta", "gamma"]
-    var scores = ["z": 99]
-}
-"#;
-        assert_eq!(
-            extract_nominal_stored_properties(v1),
-            extract_nominal_stored_properties(v2_same_types),
-            "literal value edits with identical inferred types must not trigger layout break"
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(v1),
-            extract_nominal_stored_properties(v3_type_changed),
-            "changing var count = 1 -> \"one\" must trigger layout break"
-        );
-        assert_ne!(
-            extract_nominal_stored_properties(v1),
-            extract_nominal_stored_properties(v4_float_changed),
-            "changing var count = 1 -> 1.5 must trigger layout break"
-        );
-    }
-
-    #[test]
-    fn direct_hot_target_entry_hot_ready_defaults_false_for_legacy_json() {
-        let legacy_json = r#"{
-            "target_name": "App",
-            "module_name": "App",
-            "triple": "arm64-apple-ios18.0-simulator",
-            "platform": "ios-simulator",
-            "min_os": "18.0",
-            "is_appex": false,
-            "swift_files_rel": [],
-            "extra_generated_swift": [],
-            "base_flags": [],
-            "header_dirs": [],
-            "bridging_header": null,
-            "dep_swiftmodule_dirs": [],
-            "dep_modulemaps": [],
-            "app_bundle_path": "/tmp/App.app",
-            "executable_path": "/tmp/App.app/App"
-        }"#;
-        let parsed: DirectHotTargetEntry = serde_json::from_str(legacy_json).unwrap();
-        assert!(!parsed.hot_ready);
-    }
+    let _ = save_hot_index_for_build(&hot_index_path, &hot_index);
 }

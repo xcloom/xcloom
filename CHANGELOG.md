@@ -4,6 +4,30 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-06
+
+### Direct Engine
+
+- Consolidated build-setting handling into a single declarative registry (`setting_registry.rs`) and unified file classification (`classify_build_file`) across `Sources`, `Resources`, Xcode 16 synchronized folders, SwiftPM targets, and XcodeGen sources.
+- Modeled `LIBRARY_SEARCH_PATHS`, `EXPORTED_SYMBOLS_FILE`, `UNEXPORTED_SYMBOLS_FILE`, `REEXPORTED_FRAMEWORK_NAMES`, `REEXPORTED_LIBRARY_NAMES`, `LD_DYLIB_INSTALL_NAME`, `SWIFT_WHOLE_MODULE_OPTIMIZATION`, `SWIFT_ENABLE_TESTABILITY`, `SWIFT_ENFORCE_EXCLUSIVE_ACCESS`, `BUILD_LIBRARY_FOR_DISTRIBUTION` / `SWIFT_EMIT_MODULE_INTERFACE` (`.swiftinterface` emission), `GCC_SYMBOLS_PRIVATE_EXTERN`, `GCC_FAST_MATH`, `COREML_CODEGEN_LANGUAGE=Objective-C`, `INTENTS_CODEGEN_LANGUAGE`, Metal `MTL_*` compiler flags and header CAS inputs, `INFOPLIST_PREPROCESS`, `EXCLUDED_ARCHS` glob matching, `EXCLUDED_SOURCE_FILE_NAMES`, macOS `ENABLE_HARDENED_RUNTIME` / `ENABLE_APP_SANDBOX`, and generic `PBXCopyFilesBuildPhase` (`CodeSignOnCopy` and `RemoveHeadersOnCopy` stripping `Headers` and `Modules`).
+- Wired Layer 2 dependency delegation into `xcloom test` and enabled `--engine auto` for signed local `archive` builds (with offline `.xcarchive` verification under `XCLOOM-DIRECT-ARCHIVE`; `--xcode-archive`, `--xcode-export`, `--allow-asc-writes`, simulator archives, and Keychain-only signing continue to fall back explicitly).
+
+### Hot reload and `xcloom dev`
+
+- Unified Swift stored-property layout checking across `xcloom hot`, `xcloom dev`, and Canvas (`DirectHotIndex`), replacing the duplicate Canvas parser.
+- `xcloom hot` now builds with `AnyView` body erasure so SwiftUI view-structure changes stay hot-patchable, falls back automatically to an incremental rebuild and relaunch when structural layout changes require it, and installs simulator rebuilds using APFS `clonefile(2)` delta copies.
+
+### Live preview on a phone (`xcloom preview --live`)
+
+- Zero-flag defaults: `--tunnel auto` publishes through the hosted relay when signed in (`xcloom login`; waitlisted beta accounts can run up to 10 previews per month up to `150 MiB` per upload) and falls back automatically to a local `cloudflared` quick tunnel when signed out or refused with HTTP 401/402/403/413/429/503.
+- Automatic discovery of cached/Keychain signing identities and local `.appex` extension profiles, `--entitlements auto` narrowing with per-bundle change reporting, SwiftUI `--source-tags` enabled by default on source live builds, full-OTA republishing in relay mode when a live edit requires a full rebuild, `--on-feedback <CMD>` sequential hook execution, and automatic delivery of unread Circle & Pin feedback into MCP replies and Claude Code hooks.
+
+### Simulators, UI matrix, and assertions
+
+- Unified simulator slimming into one resolver (`resolve_slim_plan`: `explicit > app_bundle > hot_session_app > project_dir > default`) across `sim boot`/`lease`, `run`, `dev`, `test`, `matrix`, `smoke`, `diff-ui`, and `ux` with `slim_source` reporting; `widgets` is now disabled by default unless the analyzed app uses WidgetKit or ActivityKit.
+- `xcloom matrix` reuses existing Shutdown iPhone SE simulators and caller-owned warm simulators, and adds `--keep-sim`, `--lease-token`, `--engine`, and `--remote-cas` (with matching MCP `xcloom_matrix` properties).
+- `xcloom sim assert --no-truncation` checks rendered text on screenshots via Apple Vision OCR instead of returning `not_checked` on every text screen, and adds `--strict-coverage` (and MCP `strict_coverage`).
+
 ## [0.10.8] - 2026-12-05
 
 ### Live preview on a phone

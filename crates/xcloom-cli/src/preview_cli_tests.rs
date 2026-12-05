@@ -38,6 +38,17 @@ pub(super) fn make_dev_profile(
     udids: &[&str],
     certs: &[&[u8]],
 ) -> Vec<u8> {
+    make_device_profile(team_id, app_id, udids, certs, true)
+}
+
+/// A Development (`get_task_allow`) or Ad Hoc device profile.
+pub(super) fn make_device_profile(
+    team_id: &str,
+    app_id: &str,
+    udids: &[&str],
+    certs: &[&[u8]],
+    get_task_allow: bool,
+) -> Vec<u8> {
     let mut ent = Dictionary::new();
     ent.insert(
         "application-identifier".into(),
@@ -47,10 +58,29 @@ pub(super) fn make_dev_profile(
         "com.apple.developer.team-identifier".into(),
         PlistValue::String(team_id.to_string()),
     );
-    ent.insert("get-task-allow".into(), PlistValue::Boolean(true));
+    ent.insert("get-task-allow".into(), PlistValue::Boolean(get_task_allow));
 
     let mut root = Dictionary::new();
     root.insert("Name".into(), PlistValue::String("Preview Dev".into()));
+    // Real profiles always carry a UUID; one per distinct fixture keeps them apart.
+    let mut h = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut h, app_id.as_bytes());
+    sha2::Digest::update(&mut h, [u8::from(get_task_allow)]);
+    for c in certs {
+        sha2::Digest::update(&mut h, c);
+    }
+    let d = hex::encode(sha2::Digest::finalize(h));
+    root.insert(
+        "UUID".into(),
+        PlistValue::String(format!(
+            "{}-{}-{}-{}-{}",
+            &d[..8],
+            &d[8..12],
+            &d[12..16],
+            &d[16..20],
+            &d[20..32]
+        )),
+    );
     root.insert(
         "TeamIdentifier".into(),
         PlistValue::Array(vec![PlistValue::String(team_id.to_string())]),
@@ -466,6 +496,7 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
         )]),
         signing_material: mat,
         keychain_plan: None,
+        device_udid: None,
         allowed_targets: BTreeMap::from([("default".into(), canonical_app)]),
     });
     let ipa_file = out_stage.join("app-dev.ipa");
@@ -763,6 +794,137 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
         .as_str()
         .unwrap()
         .contains("https%3A%2F%2Fpreview.xcloom.example.com%2Fota%2Fclaim%2F"));
+
+    // 5. Relay mode has no local hub: the same re-sign is uploaded to the relay under a new
+    //    capability token, and the receipt points at the relay.
+    let uploads: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let manifests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (rec, rec_manifest) = (uploads.clone(), manifests.clone());
+    let relay_app = axum::Router::new().route(
+        "/v1/ota/bundles/{cap}/{asset}",
+        axum::routing::put(
+            move |axum::extract::Path((cap, asset)): axum::extract::Path<(String, String)>,
+                  body: axum::body::Bytes| {
+                let (rec, rec_manifest) = (rec.clone(), rec_manifest.clone());
+                async move {
+                    if asset == "manifest.plist" {
+                        rec_manifest
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&body).into_owned());
+                    }
+                    rec.lock().unwrap().push((cap, asset, body.len()));
+                    StatusCode::OK
+                }
+            },
+        ),
+    );
+    // The rebuilt app says 4.2.0; the first preview's 3.1.0 must not be advertised.
+    let mut info = plist::Value::from_file(app_dir.join("Info.plist"))
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+    info.insert(
+        "CFBundleShortVersionString".into(),
+        plist::Value::String("4.2.0".into()),
+    );
+    plist::Value::Dictionary(info)
+        .to_file_xml(app_dir.join("Info.plist"))
+        .unwrap();
+    let repack_dirs = |stage: &Path| {
+        fs::read_dir(stage)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("repack-"))
+            .count()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_origin = format!("http://{}", listener.local_addr().unwrap());
+    let relay_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, relay_app).await;
+    });
+    let ctx = hub.resign_ctx.get().unwrap();
+    let relay_cfg = Arc::new(super::RelayFullOta {
+        resign: PreviewResignContext {
+            stage_dir: ctx.stage_dir.clone(),
+            team_id: ctx.team_id.clone(),
+            bundle_id_suffix: ctx.bundle_id_suffix.clone(),
+            entitlements_policy: ctx.entitlements_policy,
+            profile_path: ctx.profile_path.clone(),
+            extra_profile_paths: Vec::new(),
+            runtime_dylib_path: ctx.runtime_dylib_path.clone(),
+            tunnel_pairing_plist: ctx.tunnel_pairing_plist.clone(),
+            signing_material: ctx.signing_material.clone(),
+            keychain_plan: None,
+            device_udid: None,
+            allowed_targets: ctx.allowed_targets.clone(),
+        },
+        relay_api_base: relay_origin.clone(),
+        public_base_url: "https://relay.example.com".into(),
+        relay_token: "relay-tok".into(),
+        version: "3.1.0".into(),
+        ttl_secs: 86_400,
+        pair_claim_id: None,
+    });
+    let repacks_before = repack_dirs(&ctx.stage_dir);
+    let receipt = super::republish_full_ota_to_relay(
+        relay_cfg.clone(),
+        Some("default".into()),
+        None,
+        "structural edit",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repack_dirs(&ctx.stage_dir),
+        repacks_before,
+        "the uploaded copy is not kept"
+    );
+    let manifest = manifests.lock().unwrap()[0].clone();
+    assert!(
+        manifest.contains("<string>4.2.0</string>") && !manifest.contains("3.1.0"),
+        "{manifest}"
+    );
+    let ups = uploads.lock().unwrap().clone();
+    let assets: Vec<&str> = ups.iter().map(|(_, a, _)| a.as_str()).collect();
+    assert!(
+        assets.contains(&"app.ipa") && assets.contains(&"manifest.plist"),
+        "{ups:?}"
+    );
+    let cap = &ups[0].0;
+    assert!(
+        cap.starts_with("prv_") && ups.iter().all(|(c, _, _)| c == cap),
+        "{ups:?}"
+    );
+    assert!(ups.iter().all(|(_, _, n)| *n > 0), "{ups:?}");
+    assert_eq!(
+        receipt.install_url,
+        format!("https://relay.example.com/ota/{cap}/install")
+    );
+    assert_eq!(
+        receipt.manifest_url,
+        format!("https://relay.example.com/ota/{cap}/manifest.plist")
+    );
+    assert!(receipt
+        .itms_services_url
+        .contains("https%3A%2F%2Frelay.example.com%2Fota%2F"));
+    assert_eq!(receipt.trigger_reason, "structural edit");
+    assert!(receipt.qr_png_path.as_ref().is_some_and(|p| p.is_file()));
+    // A second upgrade gets its own link; an unregistered target is refused, nothing uploaded.
+    let again = super::republish_full_ota_to_relay(relay_cfg.clone(), None, None, "again")
+        .await
+        .unwrap();
+    assert_ne!(again.install_url, receipt.install_url);
+    let before = uploads.lock().unwrap().len();
+    let err = super::republish_full_ota_to_relay(relay_cfg, Some("evil".into()), None, "x")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not in the preview re-sign allowlist"),
+        "{err:#}"
+    );
+    assert_eq!(uploads.lock().unwrap().len(), before);
+    relay_srv.abort();
 }
 
 #[tokio::test]
@@ -1058,15 +1220,14 @@ async fn preview_relay_url_publishes_real_bundle_and_every_emitted_url_returns_h
     srv.abort();
 }
 
-#[test]
-fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_errors() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cache = tmp.path().join("provisioning");
-
-    // Populate two teams in the partitioned cache.
-    for (tid, bid) in [
-        ("TEAMAMB001", "com.acme.one.dev"),
-        ("TEAMAMB002", "com.acme.two.dev"),
+/// Two teams in the partitioned signing cache: both can sign `com.acme.one.dev`, only
+/// `TEAMAMB002` can sign `com.acme.two.dev`.
+fn write_two_team_cache(cache: &Path) {
+    // Populate two teams in the partitioned cache: both can sign `com.acme.one.dev`, only the
+    // second `com.acme.two.dev`.
+    for (tid, bids) in [
+        ("TEAMAMB001", &["com.acme.one.dev"][..]),
+        ("TEAMAMB002", &["com.acme.two.dev", "com.acme.one.dev"][..]),
     ] {
         let key = CodeSignPrivateKey::generate_p256();
         let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
@@ -1079,7 +1240,6 @@ fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_error
             86_400 * 100,
         )
         .unwrap();
-        let prof = make_dev_profile(tid, &format!("{tid}.{bid}"), &["UDID-1"], &[&cert]);
         let tdir = cache.join(tid);
         fs::create_dir_all(&tdir).unwrap();
         fs::write(tdir.join("c1.cer"), &cert).unwrap();
@@ -1092,7 +1252,6 @@ fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_error
         )
         .unwrap();
         fs::write(tdir.join("c1.p12"), &p12).unwrap();
-        fs::write(tdir.join("p1.mobileprovision"), &prof).unwrap();
 
         let details = xcloom_sign::der_cms::extract_x509_cert_details(&cert).unwrap();
         let mut manifest = xcloom_asc::TeamProvisionManifest::new(tid, None);
@@ -1113,24 +1272,37 @@ fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_error
             p12_file: "c1.p12".into(),
             p12_password_file: None,
         });
-        let pm = ProvisioningProfileMeta::from_bytes(prof).unwrap();
-        manifest.profiles.insert(
-            format!("development:{bid}"),
-            xcloom_asc::CachedProfileEntry {
-                id: pm.uuid.clone(),
-                uuid: pm.uuid.clone(),
-                team_id: pm.team_id.clone(),
-                app_id_prefix: pm.app_id_prefix.clone(),
-                bundle_id_pattern: pm.bundle_id_pattern.clone(),
-                profile_channel: pm.profile_channel,
-                expiration_unix: pm.expiration_unix,
-                cert_sha256s: pm.cert_sha256s.clone(),
-                devices_hash: pm.devices_hash_sha256(),
-                profile_file: "p1.mobileprovision".into(),
-            },
-        );
-        xcloom_asc::save_team_manifest_locked(&cache, &manifest).unwrap();
+        for (n, bid) in bids.iter().enumerate() {
+            let prof = make_dev_profile(tid, &format!("{tid}.{bid}"), &["UDID-1"], &[&cert]);
+            let file = format!("p{n}.mobileprovision");
+            fs::write(tdir.join(&file), &prof).unwrap();
+            let pm = ProvisioningProfileMeta::from_bytes(prof).unwrap();
+            manifest.profiles.insert(
+                format!("development:{bid}"),
+                xcloom_asc::CachedProfileEntry {
+                    id: pm.uuid.clone(),
+                    uuid: pm.uuid.clone(),
+                    team_id: pm.team_id.clone(),
+                    app_id_prefix: pm.app_id_prefix.clone(),
+                    bundle_id_pattern: pm.bundle_id_pattern.clone(),
+                    profile_channel: pm.profile_channel,
+                    expiration_unix: pm.expiration_unix,
+                    cert_sha256s: pm.cert_sha256s.clone(),
+                    devices_hash: pm.devices_hash_sha256(),
+                    profile_file: file.clone(),
+                },
+            );
+        }
+        xcloom_asc::save_team_manifest_locked(cache, &manifest).unwrap();
     }
+}
+
+#[test]
+fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+
+    write_two_team_cache(&cache);
 
     // 1. Omitting team_id when 2 teams exist MUST propagate AmbiguousTeamError (never swallowed!).
     let mut team = String::new();
@@ -1151,6 +1323,37 @@ fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_error
             .downcast_ref::<xcloom_asc::AmbiguousTeamError>()
             .is_some(),
         "expected AmbiguousTeamError, got: {amb_err:#}"
+    );
+
+    // 1b. Only one team can sign `com.acme.two.dev`: that team is used, no `--team-id` needed.
+    let (mut team, mut prof, mut warns) = (String::new(), None, Vec::new());
+    resolve_preview_signing_from_store(
+        Some(&cache),
+        "com.acme.two.dev",
+        None,
+        &mut team,
+        &mut prof,
+        &mut warns,
+    )
+    .expect("the one team that covers the bundle is picked");
+    assert_eq!(team, "TEAMAMB002");
+    assert!(prof.unwrap().starts_with(cache.join("TEAMAMB002")));
+    // 1c. No cached team covers the bundle: a plain miss, not an ambiguity.
+    let (mut team, mut prof, mut warns) = (String::new(), None, Vec::new());
+    let none = resolve_preview_signing_from_store(
+        Some(&cache),
+        "com.acme.three.dev",
+        None,
+        &mut team,
+        &mut prof,
+        &mut warns,
+    )
+    .err()
+    .expect("no team covers com.acme.three.dev");
+    assert!(
+        none.downcast_ref::<xcloom_asc::AmbiguousTeamError>()
+            .is_none(),
+        "{none:#}"
     );
 
     // 2. Selecting TEAMAMB001 with an uncovered bundle ID MUST surface real cert/profile mismatch
@@ -2025,6 +2228,96 @@ fn write_cached_team_cert_store(
     );
     xcloom_asc::save_team_manifest_locked(cache_root, &manifest).unwrap();
     (cert, key)
+}
+
+/// With no `--profile`, the Keychain match tries Development and then Ad Hoc: a Mac with only a
+/// distribution identity and an Ad Hoc profile can preview, and a Development match still wins.
+#[test]
+fn keychain_signing_tries_ad_hoc_after_development() {
+    let td = tempfile::tempdir().unwrap();
+    let team_id = "ADHOC12345";
+    let identity = |cn: &str, serial: i64| {
+        let key = CodeSignPrivateKey::generate_p256();
+        let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+            &key,
+            serial,
+            cn,
+            team_id,
+            "US",
+            -3600,
+            86_400 * 100,
+        )
+        .unwrap();
+        let d = xcloom_sign::der_cms::extract_x509_cert_details(&cert).unwrap();
+        (
+            cert,
+            LocalKeychainIdentity {
+                sha1_hex: d.sha1_hex.to_ascii_uppercase(),
+                common_name: d.common_name,
+                team_id: Some(team_id.into()),
+                cert_sha256_hex: Some(d.sha256_hex),
+                cert_der: None,
+            },
+        )
+    };
+    let (dist_cert, dist_id) = identity("Apple Distribution: Team (ADHOC12345)", 7);
+    let dir = td.path().join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    let adhoc = dir.join("adhoc.mobileprovision");
+    fs::write(
+        &adhoc,
+        make_device_profile(team_id, "ADHOC12345.*", &["UDID-AH"], &[&dist_cert], false),
+    )
+    .unwrap();
+    let resolve = |ids: &[LocalKeychainIdentity]| {
+        let (mut team, mut prof, mut warns) = (String::new(), None, Vec::new());
+        let backend = resolve_preview_signing_with_overrides(
+            None,
+            "com.acme.adhoc.dev",
+            "com.acme.adhoc",
+            None,
+            &mut team,
+            &mut prof,
+            &mut warns,
+            true,
+            Some(ids),
+            Some(std::slice::from_ref(&dir)),
+        );
+        (backend, team, prof)
+    };
+    let (backend, team, prof) = resolve(std::slice::from_ref(&dist_id));
+    match backend.expect("an Ad Hoc profile and distribution identity are enough") {
+        PreviewSigningBackend::MacOsKeychain(plan) => {
+            assert_eq!(
+                plan.profile.profile_channel,
+                xcloom_sign::profile::ProfileChannel::AdHoc
+            );
+            assert_eq!(plan.identity.sha1_hex, dist_id.sha1_hex);
+        }
+        PreviewSigningBackend::Pure(_) => panic!("expected the Keychain"),
+    }
+    assert_eq!((team.as_str(), prof), (team_id, Some(adhoc.clone())));
+
+    // A Development identity and profile next to them win.
+    let (dev_cert, dev_id) = identity("Apple Development: Dev (ADHOC12345)", 8);
+    let dev = dir.join("dev.mobileprovision");
+    fs::write(
+        &dev,
+        make_dev_profile(team_id, "ADHOC12345.*", &["UDID-AH"], &[&dev_cert]),
+    )
+    .unwrap();
+    let (backend, _, prof) = resolve(&[dist_id, dev_id.clone()]);
+    match backend.unwrap() {
+        PreviewSigningBackend::MacOsKeychain(plan) => {
+            assert_eq!(
+                plan.profile.profile_channel,
+                xcloom_sign::profile::ProfileChannel::Development
+            );
+            assert_eq!(plan.identity.sha1_hex, dev_id.sha1_hex);
+        }
+        PreviewSigningBackend::Pure(_) => panic!("expected the Keychain"),
+    }
+    assert_eq!(prof, Some(dev));
 }
 
 #[test]
@@ -3109,10 +3402,11 @@ fn json_error(err: &anyhow::Error) -> Value {
     serde_json::from_str::<Value>(&text).unwrap()["error"].clone()
 }
 
-/// `--tunnel relay` without `--relay-url` is a usage error (exit 2) whose next step is the
-/// XCLoom relay, with the Cloudflare tunnel as the alternative; it never suggests `xcloom ota`.
+/// `--tunnel relay` without `--relay-url` uses the XCLoom relay; without `xcloom login` it stops
+/// with the login-required error for that relay (no fallback: the relay was asked for by name),
+/// and it never suggests `xcloom ota`.
 #[tokio::test]
-async fn relay_tunnel_without_relay_url_is_a_usage_error_naming_the_xcloom_relay() {
+async fn relay_tunnel_without_relay_url_uses_the_xcloom_relay_and_needs_login() {
     let err = execute_preview(
         &PreviewOptions {
             tunnel: "relay".into(),
@@ -3123,46 +3417,55 @@ async fn relay_tunnel_without_relay_url_is_a_usage_error_naming_the_xcloom_relay
     .await
     .unwrap_err();
     let msg = crate::output::render_error_message(&err);
-    assert!(
-        msg.starts_with("XCLOOM-PREVIEW-RELAY-URL-REQUIRED: "),
-        "{msg}"
-    );
+    assert!(msg.contains("https://relay.xcloom.dev"), "{msg}");
+    assert!(!msg.contains("RELAY-URL-REQUIRED"), "{msg}");
     let e = json_error(&err);
-    assert_eq!(e["code"], "usage_error");
-    assert_eq!(e["exit_code"], 2);
-    assert_eq!(
-        e["next_command"],
-        "xcloom preview --tunnel relay --relay-url https://relay.xcloom.dev --live"
-    );
-    assert!(
-        msg.contains("`xcloom preview --tunnel cloudflare`"),
-        "{msg}"
-    );
-    let footer = crate::explain_cli::format_cli_error_footer(&msg, "usage_error");
-    for shown in [
-        msg.as_str(),
-        &e.to_string(),
-        footer.as_deref().unwrap_or(""),
-    ] {
+    assert_eq!(e["code"], "XCLOOM-CLOUD-LOGIN-REQUIRED", "{e}");
+    assert_eq!(e["next_command"], "xcloom login", "{e}");
+    for shown in [msg.as_str(), &e.to_string()] {
         assert!(!shown.contains("xcloom ota"), "{shown}");
     }
-    // The suggested command is one the CLI accepts.
-    let next: Vec<String> = e["next_command"]
-        .as_str()
-        .unwrap()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-    std::thread::Builder::new()
+}
+
+/// An unknown `--tunnel` value names the three accepted ones.
+#[tokio::test]
+async fn unknown_tunnel_value_names_auto_relay_and_cloudflare() {
+    let err = execute_preview(
+        &PreviewOptions {
+            tunnel: "ngrok".into(),
+            ..PreviewOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    let msg = crate::output::render_error_message(&err);
+    assert!(
+        msg.contains("XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED")
+            && msg.contains("auto, relay or cloudflare"),
+        "{msg}"
+    );
+}
+
+/// `--tunnel` defaults to `auto` on the command line and in MCP options.
+#[test]
+fn tunnel_defaults_to_auto() {
+    assert_eq!(PreviewOptions::default().tunnel, "auto");
+    let args = std::thread::Builder::new()
         .stack_size(16 << 20)
-        .spawn(move || {
-            if let Err(e) = <crate::Cli as clap::Parser>::try_parse_from(&next) {
-                panic!("{next:?} does not parse: {e}");
+        .spawn(|| {
+            match <crate::Cli as clap::Parser>::try_parse_from(["xcloom", "preview"])
+                .unwrap()
+                .cmd
+            {
+                crate::Commands::Preview(a) => a.tunnel.clone(),
+                _ => unreachable!(),
             }
         })
         .unwrap()
         .join()
         .unwrap();
+    assert_eq!(args, "auto");
 }
 
 /// A third-party `--relay-url` with `user:password@` never shows the password in the missing
@@ -3319,4 +3622,538 @@ async fn preview_in_an_empty_folder_names_the_repo_flag_before_building() {
     let e = json_error(&err);
     assert_eq!(e["code"], "project_not_found");
     assert_eq!(e["next_command"], "xcloom preview --repo <path/to/App>");
+}
+
+/// Source tags: on by default for `--live` builds from source, off for prebuilt targets and
+/// without `--live`; `--source-tags` forces them, `--no-source-tags` turns them off.
+#[test]
+fn source_tags_default_on_for_live_source_builds() {
+    use super::source_app::{source_tags_mode, SourceTagsMode::*};
+    let opts = |live: bool, target: bool, on: bool, off: bool| PreviewOptions {
+        live,
+        target: target.then(|| PathBuf::from("App.app")),
+        source_tags: on,
+        no_source_tags: off,
+        ..PreviewOptions::default()
+    };
+    for (live, target, on, off, want) in [
+        (true, false, false, false, Default),
+        (true, true, false, false, Off),
+        (false, false, false, false, Off),
+        (true, false, true, false, Forced),
+        (false, false, true, false, Forced),
+        (true, false, false, true, Off),
+    ] {
+        assert_eq!(
+            source_tags_mode(&opts(live, target, on, off)),
+            want,
+            "{live} {target} {on} {off}"
+        );
+    }
+    let parse = |argv: &'static [&'static str]| {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || <crate::Cli as clap::Parser>::try_parse_from(argv).map(|_| ()))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    assert!(parse(&["xcloom", "preview", "--live", "--no-source-tags"]).is_ok());
+    assert!(parse(&["xcloom", "preview", "--source-tags", "--no-source-tags"]).is_err());
+}
+
+/// A corrupt team manifest is moved aside on its first read, so every path that reads it must
+/// stop there: the per-team retry after an ambiguity, and the connected-device preference, which
+/// would otherwise see the second read as an empty cache.
+#[test]
+fn a_corrupt_team_manifest_stops_every_signing_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+    write_two_team_cache(&cache);
+    fs::write(cache.join("TEAMAMB002/manifest.json"), b"{not json").unwrap();
+    let (mut team, mut prof, mut warns) = (String::new(), None, Vec::new());
+    let err = resolve_preview_signing_from_store(
+        Some(&cache),
+        "com.acme.one.dev",
+        None,
+        &mut team,
+        &mut prof,
+        &mut warns,
+    )
+    .err()
+    .expect("a corrupt manifest must stop the ambiguity retry");
+    assert!(
+        format!("{err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT"),
+        "{err:#}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+    write_two_team_cache(&cache);
+    fs::write(cache.join("TEAMAMB001/manifest.json"), b"{not json").unwrap();
+    let (mut team, mut prof, mut warns) = ("TEAMAMB001".to_string(), None, Vec::new());
+    let err = super::signing::resolve_preview_signing_preferring_devices(
+        Some(&cache),
+        "com.acme.one.dev",
+        "com.acme.one",
+        None,
+        &["UDID-1".to_string()],
+        &mut team,
+        &mut prof,
+        &mut warns,
+        true,
+    )
+    .err()
+    .expect("a corrupt manifest must stop the device preference");
+    assert!(
+        format!("{err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT"),
+        "{err:#}"
+    );
+}
+
+/// The connected-device preference picks a profile when it can and says so; it does nothing
+/// (and says nothing) for an explicit `--profile`.
+#[test]
+fn device_preference_reports_only_what_it_chose() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+    write_two_team_cache(&cache);
+    let run = |profile: Option<PathBuf>| {
+        let (mut team, mut prof, mut warns) = ("TEAMAMB002".to_string(), profile, Vec::new());
+        let res = super::signing::resolve_preview_signing_preferring_devices(
+            Some(&cache),
+            "com.acme.two.dev",
+            "com.acme.two",
+            None,
+            &["UDID-1".to_string()],
+            &mut team,
+            &mut prof,
+            &mut warns,
+            true,
+        );
+        (res.is_ok(), warns)
+    };
+    let (ok, warns) = run(None);
+    assert!(ok);
+    assert!(
+        warns.iter().any(|w| w.contains("connected iPhone UDID-1")),
+        "{warns:?}"
+    );
+    let explicit = std::fs::read_dir(cache.join("TEAMAMB002"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "mobileprovision"))
+        .unwrap();
+    let (_, warns) = run(Some(explicit));
+    assert!(
+        !warns.iter().any(|w| w.contains("connected iPhone")),
+        "{warns:?}"
+    );
+}
+
+/// With several teams cached and no `--team`, an iPhone missing from the one team's profile
+/// still gets the specific UDID diagnostic, not a generic "no team" error.
+#[test]
+fn an_unprovisioned_iphone_is_named_with_several_teams_cached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+    write_two_team_cache(&cache);
+    let (mut team, mut prof, mut warns) = (String::new(), None, Vec::new());
+    let err = resolve_preview_signing_from_store(
+        Some(&cache),
+        "com.acme.two.dev",
+        Some("UDID-NOT-IN-PROFILE"),
+        &mut team,
+        &mut prof,
+        &mut warns,
+    )
+    .err()
+    .expect("the iPhone is in no profile");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("XCLOOM-PREVIEW-UDID-UNPROVISIONED"), "{msg}");
+    assert!(msg.contains("UDID-NOT-IN-PROFILE"), "{msg}");
+}
+
+#[test]
+fn a_specific_ad_hoc_keychain_diagnostic_replaces_a_generic_development_miss() {
+    use super::signing::prefer_keychain_match;
+    use xcloom_sign::LocalKeychainMatch;
+    let unavailable = || LocalKeychainMatch::Unavailable {
+        reason: "no Apple Development identity".into(),
+    };
+    let base_only = |bid: &str| LocalKeychainMatch::BaseBundleIdOnly {
+        requested_bundle_id: format!("{bid}.dev"),
+        base_bundle_id: bid.into(),
+        base_profile_name: bid.into(),
+        base_profile_path: PathBuf::from(format!("/p/{bid}.mobileprovision")),
+    };
+    let base_of = |m: LocalKeychainMatch| match m {
+        LocalKeychainMatch::BaseBundleIdOnly { base_bundle_id, .. } => Some(base_bundle_id),
+        _ => None,
+    };
+    // Development has nothing, Ad Hoc names the problem: the Ad Hoc diagnostic is shown.
+    assert_eq!(
+        base_of(prefer_keychain_match(unavailable(), || base_only(
+            "com.adhoc"
+        ))),
+        Some("com.adhoc".into())
+    );
+    // Development already names a problem: it is kept.
+    assert_eq!(
+        base_of(prefer_keychain_match(base_only("com.dev"), || base_only(
+            "com.adhoc"
+        ))),
+        Some("com.dev".into())
+    );
+    // Both generic: the Development reason is kept.
+    assert!(matches!(
+        prefer_keychain_match(unavailable(), || LocalKeychainMatch::Unavailable { reason: "adhoc".into() }),
+        LocalKeychainMatch::Unavailable { reason } if reason.contains("Development")
+    ));
+}
+
+#[test]
+fn nested_entitlement_changes_name_the_bundle_and_skip_the_app() {
+    let app = Path::new("/p/Payload/Sky.app");
+    let plan = |path: PathBuf, changes: &[&str]| xcloom_sign::CodesignBundlePlan {
+        profile_dest: path.join("embedded.mobileprovision"),
+        bundle_path: path,
+        bundle_id: String::new(),
+        profile_bytes: Vec::new(),
+        entitlements: plist::Dictionary::new(),
+        entitlement_changes: changes.iter().map(|c| c.to_string()).collect(),
+    };
+    let plans = [
+        plan(app.join("PlugIns/W.appex"), &["removed `a`"]),
+        plan(app.join("Watch/S.app"), &["narrowed `b`", "removed `c`"]),
+        plan(app.to_path_buf(), &["removed `noted elsewhere`"]),
+    ];
+    assert_eq!(
+        super::signing::nested_entitlement_changes(app, &plans),
+        [
+            "PlugIns/W.appex: removed `a`",
+            "Watch/S.app: narrowed `b`",
+            "Watch/S.app: removed `c`",
+        ]
+    );
+}
+
+#[test]
+fn only_the_xcloom_login_counts_as_signed_in() {
+    use crate::preview_cli::relay_auth::login_token_from;
+    assert_eq!(
+        login_token_from(Some(" env "), Some("saved")),
+        Some("env".into())
+    );
+    assert_eq!(
+        login_token_from(Some("  "), Some("saved")),
+        Some("saved".into())
+    );
+    assert_eq!(login_token_from(None, Some("")), None);
+    assert_eq!(login_token_from(None, None), None);
+}
+
+/// `--prepare-only` bakes the relay into the app, so it never takes one it was not given, even
+/// the XCLoom relay that `--tunnel relay` or a signed-in `auto` would pick.
+#[tokio::test]
+async fn prepare_only_needs_a_relay_url_of_its_own() {
+    let td = tempfile::tempdir().unwrap();
+    for tunnel in ["auto", "relay", "cloudflare"] {
+        let opts = PreviewOptions {
+            repo: td.path().to_path_buf(),
+            target: Some(td.path().join("Missing.app")),
+            prepare_only: Some(td.path().join("staged")),
+            tunnel: tunnel.into(),
+            ..PreviewOptions::default()
+        };
+        let err = execute_preview(&opts, false).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED") && msg.contains("--relay-url"),
+            "{tunnel}: {msg}"
+        );
+    }
+}
+
+/// A relay room a run created is forgotten when the run fails before its upload, and kept once
+/// the upload succeeded.
+#[test]
+fn a_fresh_relay_room_is_forgotten_unless_kept() {
+    use super::session::LocalPreviewRoomCleanupGuard;
+    let td = tempfile::tempdir().unwrap();
+    let paths = crate::tunnel_cli::TunnelStatePaths {
+        active_file: td.path().join("active.json"),
+        rooms_dir: td.path().to_path_buf(),
+    };
+    for (keep, survives) in [(false, false), (true, true)] {
+        let room = td.path().join("room_1.json");
+        fs::write(&room, b"{}").unwrap();
+        let (mut guard, _) =
+            LocalPreviewRoomCleanupGuard::new(vec![paths.clone()], "room_1".to_string());
+        if keep {
+            guard.keep();
+        }
+        drop(guard);
+        assert_eq!(room.exists(), survives, "keep={keep}");
+    }
+}
+
+#[test]
+fn an_extension_profile_without_the_iphone_is_refused() {
+    let td = tempfile::tempdir().unwrap();
+    let key = CodeSignPrivateKey::generate_p256();
+    let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &key,
+        1,
+        "Apple Development: T (TEAMEXT001)",
+        "TEAMEXT001",
+        "US",
+        -3600,
+        86_400,
+    )
+    .unwrap();
+    let write = |name: &str, udids: &[&str]| {
+        let p = td.path().join(name);
+        fs::write(
+            &p,
+            make_dev_profile(
+                "TEAMEXT001",
+                "TEAMEXT001.com.acme.sky.dev.widget",
+                udids,
+                &[&cert],
+            ),
+        )
+        .unwrap();
+        p
+    };
+    let covers = write("covers.mobileprovision", &["UDID-1"]);
+    let misses = write("misses.mobileprovision", &["UDID-2"]);
+    use super::signing::check_extension_profiles_cover_udid as check;
+    assert!(check(std::slice::from_ref(&covers), Some("UDID-1"), "TEAMEXT001").is_ok());
+    assert!(
+        check(std::slice::from_ref(&misses), None, "TEAMEXT001").is_ok(),
+        "no --device-udid"
+    );
+    let err = check(&[covers, misses], Some("UDID-1"), "TEAMEXT001").unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("XCLOOM-PREVIEW-UDID-UNPROVISIONED") && msg.contains("misses.mobileprovision"),
+        "{msg}"
+    );
+}
+
+/// With no `--profile`, an Apple Distribution identity counts for the local-build fallback: Ad
+/// Hoc profiles sign with it.
+#[test]
+fn a_distribution_identity_can_sign_a_preview() {
+    use crate::devux::keychain_sign::preview_identity_matches;
+    let id = |cn: &str, team: &str| LocalKeychainIdentity {
+        sha1_hex: "A".repeat(40),
+        common_name: cn.into(),
+        team_id: Some(team.into()),
+        cert_sha256_hex: Some("b".repeat(64)),
+        cert_der: None,
+    };
+    for cn in [
+        "Apple Development: Dev (TEAM000001)",
+        "Apple Distribution: Shop (TEAM000001)",
+        "iPhone Distribution: Shop (TEAM000001)",
+    ] {
+        assert!(
+            preview_identity_matches(&id(cn, "TEAM000001"), Some("TEAM000001")),
+            "{cn}"
+        );
+    }
+    for cn in [
+        "Developer ID Application: Shop (TEAM000001)",
+        "3rd Party Mac Developer Application: Shop (TEAM000001)",
+    ] {
+        assert!(
+            !preview_identity_matches(&id(cn, "TEAM000001"), None),
+            "{cn}"
+        );
+    }
+    assert!(!preview_identity_matches(
+        &id("Apple Distribution: Shop (TEAM000002)", "TEAM000002"),
+        Some("TEAM000001")
+    ));
+}
+
+/// A cached certificate signs with a profile found in the local profile folders (Xcode's,
+/// MobileDevice's) when the store has none for the `.dev` app, as the Keychain path does.
+#[test]
+fn cached_certificates_use_profiles_from_the_local_profile_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+    write_two_team_cache(&cache);
+    let cert = fs::read(cache.join("TEAMAMB001/c1.cer")).unwrap();
+    let xcode_dir = tmp.path().join("Xcode/UserData/Provisioning Profiles");
+    fs::create_dir_all(&xcode_dir).unwrap();
+    let local = xcode_dir.join("three.mobileprovision");
+    fs::write(
+        &local,
+        make_dev_profile(
+            "TEAMAMB001",
+            "TEAMAMB001.com.acme.three.dev",
+            &["UDID-1"],
+            &[&cert],
+        ),
+    )
+    .unwrap();
+    let run = |dirs: &[PathBuf], udid: Option<&str>| {
+        let (mut team, mut prof, mut warns) = ("TEAMAMB001".to_string(), None, Vec::new());
+        let res = super::signing::resolve_preview_signing_with_overrides(
+            Some(&cache),
+            "com.acme.three.dev",
+            "com.acme.three",
+            udid,
+            &mut team,
+            &mut prof,
+            &mut warns,
+            true,
+            Some(&[]),
+            Some(dirs),
+        );
+        (
+            res.map(|b| matches!(b, PreviewSigningBackend::Pure(_))),
+            prof,
+        )
+    };
+    let (res, prof) = run(std::slice::from_ref(&xcode_dir), Some("UDID-1"));
+    assert!(res.as_ref().is_ok_and(|pure| *pure), "{res:?}");
+    assert_eq!(prof.as_deref(), Some(local.as_path()));
+    // Not for another iPhone, and not without the folder.
+    assert!(run(std::slice::from_ref(&xcode_dir), Some("UDID-9"))
+        .0
+        .is_err());
+    assert!(run(&[], Some("UDID-1")).0.is_err());
+}
+
+/// A failed tagged step stops a `--source-tags` run and lets a default run go on untagged, at
+/// staging and at build alike.
+#[test]
+fn source_tags_failures_stop_forced_runs_and_fall_back_by_default() {
+    use super::source_app::{untagged_or_stop, SourceTagsMode, SourceTagsStep};
+    let err = || anyhow::anyhow!("swift-frontend crashed\nsecond line");
+    for step in [SourceTagsStep::Staging, SourceTagsStep::Build] {
+        let stop = untagged_or_stop(SourceTagsMode::Forced, step, err()).unwrap_err();
+        assert_eq!(format!("{stop:#}"), "swift-frontend crashed\nsecond line");
+        let note = untagged_or_stop(SourceTagsMode::Default, step, err()).unwrap();
+        assert!(
+            note.contains("swift-frontend crashed") && !note.contains("second line"),
+            "the first line only: {note}"
+        );
+        assert!(
+            note.contains(match step {
+                SourceTagsStep::Staging => "staging failed",
+                SourceTagsStep::Build => "built again without them",
+            }),
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn a_live_terminal_run_prints_its_summary_once() {
+    let opts = |json: bool| PreviewOptions {
+        live: true,
+        json,
+        ..PreviewOptions::default()
+    };
+    let uploaded = json!({"relay_uploaded": true});
+    let after_loop = json!({"relay_uploaded": true, "live": true});
+    assert!(
+        super::summary_printed_after(&opts(false), &uploaded),
+        "no loop ran"
+    );
+    assert!(
+        !super::summary_printed_after(&opts(false), &after_loop),
+        "printed when the loop started"
+    );
+    assert!(
+        super::summary_printed_after(&opts(true), &after_loop),
+        "JSON reports the end"
+    );
+    assert!(!super::summary_printed_after(&opts(false), &json!({})));
+}
+
+/// Local profiles are tried in the Keychain path's order: Development before a later-expiring
+/// Ad Hoc one, exact App IDs before wildcards, the longer wildcard prefix first.
+#[test]
+fn local_profiles_put_development_and_specific_app_ids_first() {
+    use xcloom_sign::DiscoveredProfile;
+    let p = |name: &str, app_id: &str, dev: bool, expires: i64| {
+        let mut meta = ProvisioningProfileMeta::from_bytes(make_device_profile(
+            "TEAMORD001",
+            app_id,
+            &["UDID-1"],
+            &[],
+            dev,
+        ))
+        .unwrap();
+        meta.expiration_unix = expires;
+        DiscoveredProfile {
+            path: PathBuf::from(name),
+            meta,
+        }
+    };
+    let now = 1_000;
+    let profiles = [
+        p(
+            "adhoc-exact-late",
+            "TEAMORD001.com.acme.sky.dev",
+            false,
+            9_000,
+        ),
+        p("dev-star", "TEAMORD001.*", true, 9_000),
+        p("dev-acme-wild", "TEAMORD001.com.acme.*", true, 5_000),
+        p(
+            "dev-exact-early",
+            "TEAMORD001.com.acme.sky.dev",
+            true,
+            2_000,
+        ),
+        p(
+            "dev-exact-expired",
+            "TEAMORD001.com.acme.sky.dev",
+            true,
+            500,
+        ),
+    ];
+    let order: Vec<String> = super::signing::local_profiles_for_preview(
+        &profiles,
+        "com.acme.sky.dev",
+        Some("UDID-1"),
+        Some("TEAMORD001"),
+        now,
+    )
+    .iter()
+    .map(|d| d.path.display().to_string())
+    .collect();
+    assert_eq!(
+        order,
+        [
+            "dev-exact-early",
+            "dev-acme-wild",
+            "dev-star",
+            "adhoc-exact-late"
+        ]
+    );
+}
+
+#[test]
+fn relay_upload_errors_never_show_the_capability_token() {
+    let cap = "prv_0123456789abcdef0123456789abcdef";
+    let url = format!("https://relay.example.com/v1/ota/bundles/{cap}/app.ipa?ttl=86400");
+    let shown = super::redact_capability(&format!("PUT {url} failed: {cap} rejected"), cap);
+    assert!(!shown.contains(cap), "{shown}");
+    assert_eq!(
+        shown,
+        "PUT https://relay.example.com/v1/ota/bundles/<capability>/app.ipa?ttl=86400 failed: <capability> rejected"
+    );
+    assert_eq!(
+        super::redact_capability("no token here", ""),
+        "no token here"
+    );
 }

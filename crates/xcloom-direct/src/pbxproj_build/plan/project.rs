@@ -453,6 +453,23 @@ impl PbxProject {
         None
     }
 
+    /// Ids of `roots`, the `TEST_HOST` app of each root that is a test bundle, and every target
+    /// they depend on: the targets one build touches.
+    pub fn build_graph_ids(&self, roots: &[&ResolvedPbxTarget]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let hosts: Vec<&ResolvedPbxTarget> = roots
+            .iter()
+            .filter_map(|r| self.resolve_host_app_target_for_test(r))
+            .collect();
+        for root in roots.iter().chain(hosts.iter()) {
+            out.insert(root.id.clone());
+            if let Ok(order) = self.topological_build_order(&root.id) {
+                out.extend(order.iter().map(|t| t.id.clone()));
+            }
+        }
+        out
+    }
+
     /// Return topological dependency build order ending with `root_target_id`.
     pub fn topological_build_order<'a>(
         &'a self,

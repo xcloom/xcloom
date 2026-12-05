@@ -28,9 +28,7 @@ use xcloom_direct::{
     preflight_direct_macos_test_eligibility_with_specs, DirectAutoPreflight, DirectTestFilterSpec,
     MacosDirectTestBuildOptions,
 };
-use xcloom_sim::{
-    analyze_app_slim_requirements_for_paths, SlimPlanSummary, SlimPolicy, SymbolicatedCrashSummary,
-};
+use xcloom_sim::{SlimPlanSummary, SymbolicatedCrashSummary};
 use xcloom_worker::{
     resolve_direct_remote_cas, resolve_local_build_engine, LocalBuildEngine, RemoteCasResolution,
 };
@@ -621,26 +619,32 @@ async fn execute_direct_test_suite(
         args.stock,
         vcfg,
     );
+    let mut test_slim_source: Option<xcloom_sim::SlimPlanSource> = None;
     let sim_session = if platform == ApplePlatform::IosSimulator {
-        let mut inspect_targets: Vec<&Path> = Vec::new();
+        let mut built_bundles: Vec<&Path> = Vec::new();
         for b in &built.bundles {
             if let Some(ref host_app) = b.test_host_app_path
                 && host_app.exists()
             {
-                inspect_targets.push(host_app.as_path());
+                built_bundles.push(host_app.as_path());
             }
             if b.xctest_bundle_path.exists() {
-                inspect_targets.push(b.xctest_bundle_path.as_path());
+                built_bundles.push(b.xctest_bundle_path.as_path());
             }
         }
-        if repo_real.exists() {
-            inspect_targets.push(repo_real);
+        // The built bundles list every framework they link; the repository is read only when
+        // nothing was built (see `xcloom_sim::slim_plan_source`).
+        let resolved = xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs {
+            explicit: sim_defaults.stock.then_some(None),
+            app_bundles: built_bundles,
+            project_dir: repo_real.exists().then_some(repo_real),
+            ..Default::default()
+        });
+        for w in &resolved.warnings {
+            eprintln!("xcloom: {w}");
         }
-        let derived_plan = if sim_defaults.stock || inspect_targets.is_empty() {
-            None
-        } else {
-            analyze_app_slim_requirements_for_paths(&inspect_targets, &SlimPolicy::default()).ok()
-        };
+        test_slim_source = Some(resolved.source);
+        let derived_plan = resolved.plan;
         Some(lease_sim_for_direct_test(
             &args.udid,
             sim_defaults.device_type.as_deref(),
@@ -723,10 +727,9 @@ async fn execute_direct_test_suite(
     rep.cas_misses = Some(built.cas_misses);
     rep.slim_plan = sim_session.as_ref().and_then(|s| s.applied_slim_plan());
     if let Some(sess) = sim_session {
-        rep.record_simulator(
-            sess.finish_with_keep(args.shutdown_after, args.keep_sim)?,
-            args.shutdown_after,
-        );
+        let mut sim_rep = sess.finish_with_keep(args.shutdown_after, args.keep_sim)?;
+        sim_rep.slim_source = test_slim_source;
+        rep.record_simulator(sim_rep, args.shutdown_after);
     }
     if let Some((base_url, handle)) = remote_push_handle.take() {
         match handle.flush_bounded(remote_cas_flush_timeout).await {

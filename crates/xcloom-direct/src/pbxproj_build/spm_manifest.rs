@@ -591,36 +591,28 @@ pub(super) fn populate_local_spm_target_files(
     };
     ensure_path_confined_to_source_root(&target_dir, source_root, "SwiftPM target path")?;
 
-    let mut sources = Vec::new();
-    let mut resources = Vec::new();
-    let mut core_data_models = Vec::new();
-    let mut core_data_mapping_models = Vec::new();
-    let mut interface_builder_files = Vec::new();
-    let mut header_set = BTreeSet::new();
+    let mut files = TargetFiles::new(None);
     let mut unsupported_inputs = Vec::new();
     let issue_target = format!("{package_name}/{name}");
     if target_dir.is_dir() {
         let empty_excluded = BTreeSet::new();
         let empty_flags = BTreeMap::new();
-        collect_synchronized_folder_with_exceptions(
-            &target_dir,
-            &target_dir,
-            &empty_excluded,
-            &empty_flags,
-            SyncSkipFiles::default(),
-            &mut sources,
-            &mut resources,
-            &mut header_set,
-            &mut SyncFolderIssues {
+        collect_synchronized_folder(
+            &SyncFolder {
+                root: &target_dir,
+                excluded_rels: &empty_excluded,
+                compiler_flags: &empty_flags,
+                skip_files: SyncSkipFiles::default(),
+            },
+            &mut files,
+            &mut FileIssues {
                 unsupported: &mut unsupported_inputs,
-                core_data_models: &mut core_data_models,
-                core_data_mapping_models: &mut core_data_mapping_models,
-                interface_builder_files: &mut interface_builder_files,
                 target_name: &issue_target,
                 source_root,
             },
         )?;
     }
+    let mut header_set = std::mem::take(&mut files.header_dirs);
 
     let cand_pub_hdr = match public_headers_rel.filter(|s| !s.trim().is_empty()) {
         Some(rel) => target_dir.join(rel),
@@ -644,9 +636,9 @@ pub(super) fn populate_local_spm_target_files(
         module_name: c99_ext_identifier(name),
         target_dir,
         public_headers_dir,
-        sources,
+        sources: files.sources,
         header_search_dirs: header_set.into_iter().collect(),
-        resources,
+        resources: files.resources,
         dependencies,
         unsupported_inputs,
     })

@@ -7,14 +7,12 @@
 //! [`PbxBuildPlan`] (`PbxProject`).
 
 use crate::pbxproj_build::{
-    c99_ext_identifier, classify_resource_path, display_rel, ensure_path_confined_to_source_root,
-    ensure_safe_bundle_leaf_name, rfc1034_identifier, split_shell_words,
-    substitute_build_variables, validate_compiler_flags, PbxProject, PbxRemoteSwiftPackageRef,
-    PbxResourceItem, PbxSourceFile, PbxSwiftPackageProductDep, ResolvedPbxTarget, SourceLanguage,
-    SyncFolderIssues,
+    c99_ext_identifier, ensure_path_confined_to_source_root, ensure_safe_bundle_leaf_name,
+    rfc1034_identifier, split_shell_words, substitute_build_variables, validate_compiler_flags,
+    PbxProject, PbxRemoteSwiftPackageRef, PbxSwiftPackageProductDep, ResolvedPbxTarget,
 };
 use crate::spm_macros::spm_package_identity_from_url;
-use crate::unsupported::{unsupported_input_category, UnsupportedInput};
+use crate::unsupported::UnsupportedInput;
 use crate::xcconfig::{wildcard_match, xcode_builtin_settings, SettingsStack, XcconfigContext};
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value as PlistValue};
@@ -25,6 +23,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::toolchain::SemanticVersion;
+
+mod sources;
 
 /// Hard 2 MiB upper bound on `project.yml` size enforced before parsing.
 pub const MAX_PROJECT_YML_BYTES: usize = 2 * 1024 * 1024;
@@ -127,6 +127,9 @@ struct RawDependencySpec {
     framework: Option<String>,
     #[serde(default)]
     sdk: Option<String>,
+    /// `removeHeaders` (default true): whether the embed copy drops `Headers` and `Modules`.
+    #[serde(default)]
+    remove_headers: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -963,12 +966,11 @@ pub fn parse_xcodegen_str(
         };
 
         // Collect scripts, sources, headers, and resources
-        let mut sources = Vec::new();
-        let mut resources = Vec::new();
-        let mut core_data_models = Vec::new();
-        let mut core_data_mapping_models = Vec::new();
-        let mut interface_builder_files = Vec::new();
-        let mut header_dirs_set = BTreeSet::new();
+        let mut files = crate::pbxproj_build::TargetFiles::new(
+            crate::pbxproj_build::SourceFileFilter::from_settings(&settings)
+                .ok()
+                .flatten(),
+        );
         let mut shell_script_phases = Vec::new();
 
         for (yaml_key, node, stage) in [
@@ -1036,44 +1038,45 @@ pub fn parse_xcodegen_str(
             }
         }
 
-        let mut issues = SyncFolderIssues {
+        let entries = sources::SourceEntries {
+            source_root,
+            infoplist_file: infoplist_file.as_deref(),
+            entitlements_file: code_sign_entitlements.as_deref(),
+            pre_script_outputs: &pre_script_source_outputs,
+        };
+        let mut issues = crate::pbxproj_build::FileIssues {
             unsupported: &mut unsupported_inputs,
-            core_data_models: &mut core_data_models,
-            core_data_mapping_models: &mut core_data_mapping_models,
-            interface_builder_files: &mut interface_builder_files,
             target_name: tname,
             source_root,
         };
-        if let Some(ref src_node) = tspec.sources {
-            collect_xcodegen_source_entries(
-                src_node,
-                source_root,
-                infoplist_file.as_deref(),
-                code_sign_entitlements.as_deref(),
-                false,
-                &pre_script_source_outputs,
-                &mut sources,
-                &mut resources,
-                &mut header_dirs_set,
-                &mut issues,
-            )?;
-        }
-        if let Some(ref res_node) = tspec.resources {
-            collect_xcodegen_source_entries(
-                res_node,
-                source_root,
-                infoplist_file.as_deref(),
-                code_sign_entitlements.as_deref(),
-                true,
-                &pre_script_source_outputs,
-                &mut sources,
-                &mut resources,
-                &mut header_dirs_set,
-                &mut issues,
-            )?;
+        for (node, force_resources) in [(&tspec.sources, false), (&tspec.resources, true)] {
+            if let Some(node) = node {
+                sources::collect_source_entries(
+                    node,
+                    &entries,
+                    force_resources,
+                    &mut files,
+                    &mut issues,
+                )?;
+            }
         }
 
-        let mut header_search_dirs: Vec<PathBuf> = header_dirs_set.into_iter().collect();
+        let mut copy_files = Vec::new();
+        for node in [&tspec.sources, &tspec.resources] {
+            let platform = target_platform_hint
+                .parse::<ApplePlatform>()
+                .unwrap_or(ApplePlatform::Ios);
+            copy_files.extend(sources::collect_xcodegen_copy_files(
+                node.as_ref(),
+                source_root,
+                platform,
+                tname,
+                &mut unsupported_inputs,
+            )?);
+        }
+
+        let mut header_search_dirs: Vec<PathBuf> =
+            std::mem::take(&mut files.header_dirs).into_iter().collect();
         if let Some(raw_hdr_paths) = settings.get("HEADER_SEARCH_PATHS") {
             for tok in split_shell_words(&substitute_build_variables(raw_hdr_paths, &settings)) {
                 if tok != "$(inherited)" && !tok.is_empty() {
@@ -1109,6 +1112,7 @@ pub fn parse_xcodegen_str(
 
         // Resolve `dependencies:` (`target`, `package`, `framework`, `sdk`)
         let mut dependency_target_ids = Vec::new();
+        let mut dep_keep_headers = Vec::new();
         let mut swift_package_products = Vec::new();
         let mut xcframeworks = Vec::new();
         let mut system_frameworks = Vec::new();
@@ -1123,6 +1127,9 @@ pub fn parse_xcodegen_str(
                         dep_tname
                     )
                 })?;
+                if dep.remove_headers == Some(false) && !dep_keep_headers.contains(dep_tid) {
+                    dep_keep_headers.push(dep_tid.clone());
+                }
                 if !dependency_target_ids.contains(dep_tid) {
                     dependency_target_ids.push(dep_tid.clone());
                 }
@@ -1230,57 +1237,7 @@ pub fn parse_xcodegen_str(
             }
         }
 
-        let mut intent_definitions = Vec::new();
-        let mut ml_models = Vec::new();
-        let mut scn_assets = Vec::new();
-        let mut sprite_atlases = Vec::new();
-        let mut icon_bundles = Vec::new();
-        let mut metal_sources = Vec::new();
-        for u in &unsupported_inputs {
-            if u.target.as_deref() != Some(tname.as_str()) {
-                continue;
-            }
-            let cand = resolve_rel_path(source_root, &u.item);
-            if u.category == "intents"
-                && crate::pbxproj_build::is_intent_definition_path(&cand)
-                && !intent_definitions.contains(&cand)
-            {
-                intent_definitions.push(cand);
-            } else if u.category == "ml-model"
-                && crate::pbxproj_build::is_ml_model_path(&cand)
-                && !ml_models.contains(&cand)
-            {
-                ml_models.push(cand);
-            } else if u.category == "compiled-resource"
-                && crate::pbxproj_build::is_scnassets_path(&cand)
-                && !scn_assets.contains(&cand)
-            {
-                scn_assets.push(cand);
-            } else if u.category == "compiled-resource"
-                && crate::pbxproj_build::is_spriteatlas_path(&cand)
-                && !sprite_atlases.contains(&cand)
-            {
-                sprite_atlases.push(cand);
-            } else if u.category == "compiled-resource"
-                && cand
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("icon"))
-                && !icon_bundles.contains(&cand)
-            {
-                icon_bundles.push(cand);
-            } else if u.category == "metal"
-                && cand
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("metal"))
-                && !metal_sources.contains(&cand)
-            {
-                metal_sources.push(cand);
-            }
-        }
-
-        lowered_targets.push(ResolvedPbxTarget {
+        let mut lowered = ResolvedPbxTarget {
             id: tid,
             name: tname.clone(),
             product_name,
@@ -1302,20 +1259,21 @@ pub fn parse_xcodegen_str(
             project_headers: Vec::new(),
             prefix_header,
             modulemap_file,
-            sources,
+            sources: files.sources,
             header_search_dirs,
-            resources,
-            interface_builder_files,
-            metal_sources,
-            icon_bundles,
-            core_data_models,
-            core_data_mapping_models,
-            intent_definitions,
-            ml_models,
-            scn_assets,
-            sprite_atlases,
+            resources: files.resources,
+            interface_builder_files: files.interface_builder_files,
+            metal_sources: files.metal_sources,
+            icon_bundles: files.icon_bundles,
+            core_data_models: files.core_data_models,
+            core_data_mapping_models: files.core_data_mapping_models,
+            intent_definitions: files.intent_definitions,
+            ml_models: files.ml_models,
+            scn_assets: files.scn_assets,
+            sprite_atlases: files.sprite_atlases,
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files,
             legacy_target: None,
             shell_script_phases,
             xcframeworks,
@@ -1323,10 +1281,13 @@ pub fn parse_xcodegen_str(
             system_libraries,
             dependency_target_ids,
             dep_embed_subdirs: BTreeMap::new(),
+            dep_keep_headers,
             swift_package_products,
             build_settings: settings,
             settings_diagnostics,
-        });
+        };
+        lowered.apply_source_file_name_filters(&mut unsupported_inputs);
+        lowered_targets.push(lowered);
     }
 
     let available_configurations: Vec<String> = if !spec.configs.is_empty() {
@@ -1764,347 +1725,6 @@ fn parse_xcodegen_script_phases(
         ),
     ));
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_xcodegen_source_entries(
-    node: &YamlValue,
-    source_root: &Path,
-    infoplist_file: Option<&Path>,
-    entitlements_file: Option<&Path>,
-    force_resource_phase: bool,
-    pre_script_outputs: &BTreeSet<PathBuf>,
-    sources: &mut Vec<PbxSourceFile>,
-    resources: &mut Vec<PbxResourceItem>,
-    header_dirs: &mut BTreeSet<PathBuf>,
-    issues: &mut SyncFolderIssues<'_>,
-) -> Result<()> {
-    match node {
-        YamlValue::String(_) | YamlValue::Object(_) => collect_single_xcodegen_source_spec(
-            node,
-            source_root,
-            infoplist_file,
-            entitlements_file,
-            force_resource_phase,
-            pre_script_outputs,
-            sources,
-            resources,
-            header_dirs,
-            issues,
-        ),
-        YamlValue::Array(seq) => {
-            for item in seq {
-                collect_single_xcodegen_source_spec(
-                    item,
-                    source_root,
-                    infoplist_file,
-                    entitlements_file,
-                    force_resource_phase,
-                    pre_script_outputs,
-                    sources,
-                    resources,
-                    header_dirs,
-                    issues,
-                )?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_single_xcodegen_source_spec(
-    item: &YamlValue,
-    source_root: &Path,
-    infoplist_file: Option<&Path>,
-    entitlements_file: Option<&Path>,
-    force_resource_phase: bool,
-    pre_script_outputs: &BTreeSet<PathBuf>,
-    sources: &mut Vec<PbxSourceFile>,
-    resources: &mut Vec<PbxResourceItem>,
-    header_dirs: &mut BTreeSet<PathBuf>,
-    issues: &mut SyncFolderIssues<'_>,
-) -> Result<()> {
-    let (raw_path, excludes, compiler_flags, is_res_override, optional) = match item {
-        YamlValue::String(s) => (s.trim().to_string(), Vec::new(), Vec::new(), false, false),
-        YamlValue::Object(m) => {
-            let p = m
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let excl: Vec<String> = m
-                .get("excludes")
-                .and_then(|v| v.as_array())
-                .map(|seq| {
-                    seq.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let cflags: Vec<String> = match m.get("compilerFlags") {
-                Some(YamlValue::String(s)) => split_shell_words(s),
-                Some(YamlValue::Array(seq)) => seq
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .flat_map(split_shell_words)
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let phase = m
-                .get("buildPhase")
-                .or_else(|| m.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let is_opt = m.get("optional").and_then(|v| v.as_bool()).unwrap_or(false);
-            (
-                p,
-                excl,
-                cflags,
-                phase.eq_ignore_ascii_case("resources") || phase.eq_ignore_ascii_case("resource"),
-                is_opt,
-            )
-        }
-        _ => return Ok(()),
-    };
-
-    if raw_path.is_empty() {
-        return Ok(());
-    }
-    validate_compiler_flags(&compiler_flags)?;
-
-    let resolved = resolve_rel_path(source_root, &raw_path);
-    ensure_path_confined_to_source_root(&resolved, source_root, "project.yml source path")?;
-
-    if !resolved.exists() {
-        if optional {
-            return Ok(());
-        }
-        let treat_as_res = force_resource_phase || is_res_override;
-        if !treat_as_res
-            && pre_script_outputs.contains(&resolved)
-            && let Some(lang) = SourceLanguage::from_path(&resolved)
-        {
-            if !sources.iter().any(|s| s.path == resolved) {
-                sources.push(PbxSourceFile {
-                    path: resolved,
-                    language: lang,
-                    compiler_flags,
-                });
-            }
-            return Ok(());
-        }
-        bail!(
-            "source path '{}' declared in project.yml does not exist",
-            resolved.display()
-        );
-    }
-
-    let treat_as_res = force_resource_phase || is_res_override;
-    walk_xcodegen_path(
-        &resolved,
-        &resolved,
-        source_root,
-        &excludes,
-        &compiler_flags,
-        infoplist_file,
-        entitlements_file,
-        treat_as_res,
-        sources,
-        resources,
-        header_dirs,
-        issues,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_xcodegen_path(
-    cur: &Path,
-    spec_root: &Path,
-    source_root: &Path,
-    excludes: &[String],
-    compiler_flags: &[String],
-    infoplist_file: Option<&Path>,
-    entitlements_file: Option<&Path>,
-    treat_as_res: bool,
-    sources: &mut Vec<PbxSourceFile>,
-    resources: &mut Vec<PbxResourceItem>,
-    header_dirs: &mut BTreeSet<PathBuf>,
-    issues: &mut SyncFolderIssues<'_>,
-) -> Result<()> {
-    ensure_path_confined_to_source_root(cur, source_root, "project.yml walked file")?;
-    if infoplist_file == Some(cur) || entitlements_file == Some(cur) {
-        return Ok(());
-    }
-    if let Some(cat) = unsupported_input_category(cur) {
-        if cat == "core-data-model"
-            && crate::pbxproj_build::is_momc_model_path(cur)
-            && !issues.core_data_models.contains(&cur.to_path_buf())
-        {
-            issues.core_data_models.push(cur.to_path_buf());
-        } else if cat == "core-data-model"
-            && crate::pbxproj_build::is_mapc_model_path(cur)
-            && !issues.core_data_mapping_models.contains(&cur.to_path_buf())
-        {
-            issues.core_data_mapping_models.push(cur.to_path_buf());
-        } else if cat == "interface-builder"
-            && !issues.interface_builder_files.contains(&cur.to_path_buf())
-        {
-            issues.interface_builder_files.push(cur.to_path_buf());
-        } else if cat == "compiled-resource"
-            && crate::pbxproj_build::is_xcstickers_path(cur)
-            && !resources
-                .iter()
-                .any(|r| matches!(r, PbxResourceItem::XcAssets(p) if p == cur))
-        {
-            resources.push(PbxResourceItem::XcAssets(cur.to_path_buf()));
-        }
-        issues.unsupported.push(UnsupportedInput::new(
-            cat,
-            Some(issues.target_name),
-            display_rel(cur, source_root),
-        ));
-        return Ok(());
-    }
-
-    if cur != spec_root && !excludes.is_empty() {
-        let rel_str = cur
-            .strip_prefix(spec_root)
-            .unwrap_or(cur)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let fname = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if excludes
-            .iter()
-            .any(|pat| matches_xcodegen_exclude(pat, &rel_str, fname))
-        {
-            return Ok(());
-        }
-    }
-
-    if cur.is_file() {
-        if !treat_as_res {
-            if let Some(lang) = SourceLanguage::from_path(cur) {
-                if !sources.iter().any(|s| s.path == cur) {
-                    sources.push(PbxSourceFile {
-                        path: cur.to_path_buf(),
-                        language: lang,
-                        compiler_flags: compiler_flags.to_vec(),
-                    });
-                }
-                return Ok(());
-            }
-            let ext = cur
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "h" | "hh" | "hpp" | "hxx" | "inc" | "def") {
-                if let Some(p) = cur.parent() {
-                    header_dirs.insert(p.to_path_buf());
-                }
-                return Ok(());
-            }
-            if matches!(ext.as_str(), "entitlements" | "pch" | "modulemap")
-                || cur.file_name().and_then(|s| s.to_str()) == Some("Info.plist")
-            {
-                return Ok(());
-            }
-        }
-        classify_resource_path(
-            cur,
-            resources,
-            issues.unsupported,
-            issues.target_name,
-            source_root,
-        );
-        return Ok(());
-    }
-
-    let fname = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if fname.ends_with(".xcassets") {
-        resources.push(PbxResourceItem::XcAssets(cur.to_path_buf()));
-        return Ok(());
-    }
-    if fname.ends_with(".bundle") {
-        resources.push(PbxResourceItem::BundleFile(cur.to_path_buf()));
-        return Ok(());
-    }
-    if fname.ends_with(".lproj") {
-        let lang = fname.trim_end_matches(".lproj");
-        ensure_safe_bundle_leaf_name(lang, "project.yml .lproj language")?;
-        let mut sub_entries: Vec<_> = fs::read_dir(cur)?.flatten().collect();
-        sub_entries.sort_by_key(|e| e.file_name());
-        for sub in sub_entries {
-            let sp = sub.path();
-            ensure_path_confined_to_source_root(&sp, source_root, "project.yml .lproj file")?;
-            if let Some(cat) = unsupported_input_category(&sp) {
-                if cat == "interface-builder" && !issues.interface_builder_files.contains(&sp) {
-                    issues.interface_builder_files.push(sp.clone());
-                }
-                issues.unsupported.push(UnsupportedInput::new(
-                    cat,
-                    Some(issues.target_name),
-                    display_rel(&sp, source_root),
-                ));
-                continue;
-            }
-            if sp.is_file() {
-                resources.push(PbxResourceItem::LocalizedFile {
-                    lang: lang.to_string(),
-                    path: sp,
-                });
-            }
-        }
-        return Ok(());
-    }
-
-    let mut entries: Vec<_> = fs::read_dir(cur)?.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let p = entry.path();
-        let Some(sub_name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if sub_name.starts_with('.')
-            || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(sub_name)
-        {
-            continue;
-        }
-        walk_xcodegen_path(
-            &p,
-            spec_root,
-            source_root,
-            excludes,
-            compiler_flags,
-            infoplist_file,
-            entitlements_file,
-            treat_as_res,
-            sources,
-            resources,
-            header_dirs,
-            issues,
-        )?;
-    }
-    Ok(())
-}
-
-fn matches_xcodegen_exclude(pattern: &str, rel_path: &str, file_name: &str) -> bool {
-    let clean_pat = pattern.trim_start_matches("./");
-    if let Some(suffix_pat) = clean_pat.strip_prefix("**/")
-        && (wildcard_match(suffix_pat, file_name, false)
-            || wildcard_match(suffix_pat, rel_path, false))
-    {
-        return true;
-    }
-    if let Some(dir_prefix) = clean_pat.strip_suffix("/**")
-        && (rel_path == dir_prefix || rel_path.starts_with(&format!("{dir_prefix}/")))
-    {
-        return true;
-    }
-    wildcard_match(clean_pat, rel_path, false) || wildcard_match(clean_pat, file_name, false)
 }
 
 #[cfg(test)]
@@ -2958,6 +2578,162 @@ targets:
             vec!["-fno-objc-arc".to_string(), "-Wno-deprecated".to_string()]
         );
         assert_eq!(app.resources.len(), 1);
+    }
+
+    #[test]
+    fn excluded_files_never_make_the_target_fall_back() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        for f in [
+            "Sources/main.swift",
+            "Sources/Legacy.rcproject/scene.json",
+            "Sources/Shaders/Kernel.metal",
+            "Sources/Models/Brain.mlmodel",
+        ] {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), "x\n").unwrap();
+        }
+        let yml = |excluded: &str| {
+            format!(
+                "name: Ex
+targets:
+  App:
+    type: application
+    platform: macOS
+    sources: [Sources]
+    settings:
+      base:
+        EXCLUDED_SOURCE_FILE_NAMES: \"{excluded}\"
+"
+            )
+        };
+        let plan = parse_xcodegen_str(
+            &yml("Legacy.rcproject *.mlmodel"),
+            root,
+            &root.join("project.yml"),
+            "Debug",
+            None,
+        )
+        .unwrap();
+        let app = plan.select_application_target(None).unwrap();
+        assert_eq!(
+            app.metal_sources,
+            [root.join("Sources/Shaders/Kernel.metal")]
+        );
+        assert!(app.ml_models.is_empty());
+        let items: Vec<&str> = plan
+            .unsupported_inputs
+            .iter()
+            .map(|u| u.item.as_str())
+            .collect();
+        assert_eq!(items, ["Sources/Shaders/Kernel.metal"], "{items:?}");
+
+        // The same exclusion given on the command line, after planning.
+        let mut plan =
+            parse_xcodegen_str(&yml(""), root, &root.join("project.yml"), "Debug", None).unwrap();
+        assert!(plan
+            .unsupported_inputs
+            .iter()
+            .any(|u| u.item.contains("Legacy.rcproject")));
+        let extra: BTreeMap<String, String> = [(
+            "EXCLUDED_SOURCE_FILE_NAMES".to_string(),
+            "Legacy.rcproject".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        crate::direct_macos::apply_extra_build_settings_to_targets(&mut plan, &extra).unwrap();
+        assert!(!plan
+            .unsupported_inputs
+            .iter()
+            .any(|u| u.item.contains("Legacy.rcproject")));
+    }
+
+    #[test]
+    fn copy_files_sources_are_lowered_as_xcodegen_writes_them() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        for f in [
+            "main.swift",
+            "Vendor/libA.dylib",
+            "Grp/x.txt",
+            "Grp/y.txt",
+            "Grp/.DS_Store",
+            "Tpl/Mail/w.txt",
+            "Nested/Sub/z.txt",
+            "Skip.swift",
+        ] {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), "x\n").unwrap();
+        }
+        let yml = r#"
+name: Copy
+targets:
+  App:
+    type: application
+    platform: macOS
+    sources:
+      - main.swift
+      - path: Skip.swift
+        buildPhase: none
+      - path: Vendor/libA.dylib
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: Grp
+        buildPhase:
+          copyFiles:
+            destination: plugins
+            subpath: G
+      - path: Tpl
+        type: folder
+        buildPhase:
+          copyFiles:
+            destination: resources
+      - path: Nested
+        buildPhase:
+          copyFiles:
+            destination: resources
+      - path: Vendor/libA.dylib
+        buildPhase:
+          copyFiles:
+            destination: productsDirectory
+"#;
+        let plan = parse_xcodegen_str(yml, root, &root.join("project.yml"), "Debug", None).unwrap();
+        let app = plan.select_application_target(None).unwrap();
+        let names: Vec<_> = app.sources.iter().map(|s| s.path.clone()).collect();
+        assert_eq!(
+            names,
+            [root.join("main.swift")],
+            "buildPhase none and copies stay out"
+        );
+        assert!(app.resources.is_empty());
+        let got: Vec<(PathBuf, &str, bool)> = app
+            .copy_files
+            .iter()
+            .map(|c| (c.src.clone(), c.bundle_dir.as_str(), c.code_sign_on_copy))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (root.join("Vendor/libA.dylib"), "Contents/Frameworks", true),
+                (root.join("Grp/x.txt"), "Contents/PlugIns/G", false),
+                (root.join("Grp/y.txt"), "Contents/PlugIns/G", false),
+                (root.join("Tpl"), "Contents/Resources", false),
+            ]
+        );
+        let reasons: Vec<&str> = plan
+            .unsupported_inputs
+            .iter()
+            .filter(|u| u.category == "copy-files")
+            .map(|u| u.item.as_str())
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons[0].contains("nested group"), "{reasons:?}");
+        assert!(
+            reasons[1].contains("outside the product bundle"),
+            "{reasons:?}"
+        );
     }
 
     #[test]

@@ -45,20 +45,22 @@ fn target_codegen_language(target: &ResolvedPbxTarget) -> &'static str {
     }
 }
 
-/// Resolved Core ML codegen mode derived from a target's `COREML_CODEGEN_LANGUAGE` build setting.
+/// Language of the sources `coremlc generate` / `intentbuilderc generate` write, from a target's
+/// `COREML_CODEGEN_LANGUAGE` / `INTENTS_CODEGEN_LANGUAGE` build setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CoremlCodegenMode {
-    /// Generate Swift model wrapper sources (`coremlc generate --language Swift`).
+pub(super) enum CodegenMode {
+    /// Generate Swift wrapper sources (`--language Swift`).
     Swift,
-    /// Generate Objective-C model wrapper sources (`coremlc generate --language Objective-C`).
+    /// Generate Objective-C wrapper sources (`--language Objective-C`), compiled with the
+    /// target's other Objective-C sources.
     ObjectiveC,
-    /// Skip `coremlc generate` (`COREML_CODEGEN_LANGUAGE = None`) while still compiling models
-    /// with `coremlc compile` into `.mlmodelc` bundle resources.
+    /// Skip `generate` (`... = None`) while still compiling the models or intent definitions
+    /// into bundle resources.
     None,
 }
 
-impl CoremlCodegenMode {
-    /// Stable label hashed into the `coremlc` CAS key and passed to `coremlc generate --language`.
+impl CodegenMode {
+    /// Stable label hashed into the CAS key and passed to `generate --language`.
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Swift => "Swift",
@@ -68,16 +70,27 @@ impl CoremlCodegenMode {
     }
 }
 
-pub(super) fn coreml_codegen_mode(target: &ResolvedPbxTarget) -> CoremlCodegenMode {
-    match super::eligibility::own_value(target, "COREML_CODEGEN_LANGUAGE") {
-        Some(v) if v.eq_ignore_ascii_case("none") => CoremlCodegenMode::None,
-        Some(v) if v.eq_ignore_ascii_case("swift") => CoremlCodegenMode::Swift,
-        Some(v) if v.eq_ignore_ascii_case("objective-c") => CoremlCodegenMode::ObjectiveC,
-        // "Automatic", unset, or any fallback defers to the target's source-language heuristic.
-        _ => match target_codegen_language(target) {
-            "Objective-C" => CoremlCodegenMode::ObjectiveC,
-            _ => CoremlCodegenMode::Swift,
-        },
+/// The codegen language `setting` (`COREML_CODEGEN_LANGUAGE` or `INTENTS_CODEGEN_LANGUAGE`)
+/// asks for. `Automatic` or unset follows the target's sources: Objective-C when it has
+/// Objective-C and no Swift, else Swift. Any other value is `Err` (preflight falls back).
+pub(super) fn codegen_mode(
+    target: &ResolvedPbxTarget,
+    setting: &str,
+) -> Result<CodegenMode, String> {
+    match super::eligibility::own_value(target, setting) {
+        Some(v) if v.eq_ignore_ascii_case("none") => Ok(CodegenMode::None),
+        Some(v) if v.eq_ignore_ascii_case("swift") => Ok(CodegenMode::Swift),
+        Some(v) if v.eq_ignore_ascii_case("objective-c") => Ok(CodegenMode::ObjectiveC),
+        None => Ok(automatic_codegen_mode(target)),
+        Some(v) if v.eq_ignore_ascii_case("automatic") => Ok(automatic_codegen_mode(target)),
+        Some(v) => Err(v.to_string()),
+    }
+}
+
+fn automatic_codegen_mode(target: &ResolvedPbxTarget) -> CodegenMode {
+    match target_codegen_language(target) {
+        "Objective-C" => CodegenMode::ObjectiveC,
+        _ => CodegenMode::Swift,
     }
 }
 
@@ -139,7 +152,10 @@ pub(super) fn compile_intentdefinitions_to_cas(
         );
     };
 
-    let lang = target_codegen_language(target);
+    let mode = codegen_mode(target, "INTENTS_CODEGEN_LANGUAGE").map_err(|v| {
+        anyhow::anyhow!("target '{}': INTENTS_CODEGEN_LANGUAGE = {v} is not Swift, Objective-C, None or Automatic", target.name)
+    })?;
+    let lang = mode.as_str();
     let sw_ver = target_effective_swift_version_for_codegen(target);
     let class_prefix = target
         .build_settings
@@ -221,6 +237,9 @@ pub(super) fn compile_intentdefinitions_to_cas(
             run_direct_tool_ctx(bin, &comp_args, None, ctx, "intentbuilderc compile")?;
         }
 
+        if mode == CodegenMode::None {
+            continue;
+        }
         let mut gen_args = vec![
             "generate".to_string(),
             "-input".to_string(),
@@ -297,9 +316,11 @@ pub(super) fn compile_coreml_models_to_cas(
         );
     };
 
-    let codegen_mode = coreml_codegen_mode(target);
+    let codegen_mode = codegen_mode(target, "COREML_CODEGEN_LANGUAGE").map_err(|v| {
+        anyhow::anyhow!("target '{}': COREML_CODEGEN_LANGUAGE = {v} is not Swift, Objective-C, None or Automatic", target.name)
+    })?;
     let lang = codegen_mode.as_str();
-    let sw_ver = (codegen_mode == CoremlCodegenMode::Swift)
+    let sw_ver = (codegen_mode == CodegenMode::Swift)
         .then(|| target_effective_swift_version_for_codegen(target))
         .flatten();
     let plat_str = coremlc_platform_name(ctx.tc.platform);
@@ -346,7 +367,7 @@ pub(super) fn compile_coreml_models_to_cas(
     let done_marker = cas_entry.join(".done");
     if done_marker.is_file() {
         ctx.counters.hit();
-        let generated = if codegen_mode == CoremlCodegenMode::None {
+        let generated = if codegen_mode == CodegenMode::None {
             GeneratedModelSources::default()
         } else {
             load_generated_sources_dir(&cas_entry.join("gen"))?
@@ -378,7 +399,7 @@ pub(super) fn compile_coreml_models_to_cas(
             run_direct_tool_ctx(bin, &comp_args, None, ctx, "coremlc compile")?;
         }
 
-        if codegen_mode != CoremlCodegenMode::None {
+        if codegen_mode != CodegenMode::None {
             let mut gen_args = vec![
                 "generate".to_string(),
                 m.display().to_string(),
@@ -386,7 +407,7 @@ pub(super) fn compile_coreml_models_to_cas(
                 "--language".to_string(),
                 lang.to_string(),
             ];
-            if codegen_mode == CoremlCodegenMode::Swift
+            if codegen_mode == CodegenMode::Swift
                 && let Some(ref sv) = sw_ver
             {
                 gen_args.push("--swift-version".to_string());
@@ -401,7 +422,7 @@ pub(super) fn compile_coreml_models_to_cas(
 
     fs::write(stage.path().join(".done"), b"ok\n")?;
     atomic_commit_dir_to_cas(stage.path(), &cas_entry, PublishMeta::default())?;
-    let generated = if codegen_mode == CoremlCodegenMode::None {
+    let generated = if codegen_mode == CodegenMode::None {
         GeneratedModelSources::default()
     } else {
         load_generated_sources_dir(&cas_entry.join("gen"))?
@@ -1079,6 +1100,7 @@ mod extra_compilers_tmp_tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
@@ -1086,6 +1108,7 @@ mod extra_compilers_tmp_tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),
@@ -1124,8 +1147,8 @@ mod extra_compilers_tmp_tests {
                 Some(none_val),
             );
             assert_eq!(
-                coreml_codegen_mode(&t),
-                CoremlCodegenMode::None,
+                codegen_mode(&t, "COREML_CODEGEN_LANGUAGE").unwrap(),
+                CodegenMode::None,
                 "expected None for {none_val:?}"
             );
         }
@@ -1136,18 +1159,21 @@ mod extra_compilers_tmp_tests {
             Some("Swift"),
         );
         assert_eq!(
-            coreml_codegen_mode(&explicit_swift_on_objc),
-            CoremlCodegenMode::Swift
+            codegen_mode(&explicit_swift_on_objc, "COREML_CODEGEN_LANGUAGE").unwrap(),
+            CodegenMode::Swift
         );
 
         let auto_swift =
             stub_coreml_target(PathBuf::from("Model.mlmodel"), swift_src, Some("Automatic"));
-        assert_eq!(coreml_codegen_mode(&auto_swift), CoremlCodegenMode::Swift);
+        assert_eq!(
+            codegen_mode(&auto_swift, "COREML_CODEGEN_LANGUAGE").unwrap(),
+            CodegenMode::Swift
+        );
 
         let auto_objc = stub_coreml_target(PathBuf::from("Model.mlmodel"), objc_src, None);
         assert_eq!(
-            coreml_codegen_mode(&auto_objc),
-            CoremlCodegenMode::ObjectiveC
+            codegen_mode(&auto_objc, "COREML_CODEGEN_LANGUAGE").unwrap(),
+            CodegenMode::ObjectiveC
         );
     }
 

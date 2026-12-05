@@ -275,7 +275,7 @@ pub(crate) fn render_live_room_lines(room_id: &str) -> String {
         return String::new();
     }
     format!(
-        "room_id   : {room_id}\nwait      : {}\n",
+        "room_id   : {room_id}\nwait      : {}\nfeedback  : xcloom tunnel wait --room-id {room_id} --for feedback --json\n",
         wait_hint_command(room_id)
     )
 }

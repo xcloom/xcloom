@@ -2159,3 +2159,29 @@ fn cas_gc_fails_when_a_build_holds_a_direct_cas_root() {
     assert_eq!(doc["error"]["code"], crate::cluster_cli::CAS_GC_ROOTS_BUSY);
     assert_eq!(doc["direct_cas"]["roots_busy"], 1);
 }
+
+/// MCP `xcloom_hot` / `xcloom_build` / `xcloom_tunnel` replies carry unread `preview --live`
+/// feedback as `device_feedback`; other replies and non-object replies are left as they are.
+#[test]
+fn unread_device_feedback_is_attached_to_object_replies() {
+    use crate::preview_live::feedback_inbox::UnreadFeedback;
+    let td = tempfile::tempdir().unwrap();
+    let unread = vec![UnreadFeedback {
+        artifacts_dir: td.path().to_path_buf(),
+        events: Vec::new(),
+        not_shown: 2,
+        seen_through: 4,
+    }];
+    let out = super::attach_device_feedback(r#"{"ok":true}"#.into(), &unread);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["device_feedback"][0]["not_shown"], 2);
+    assert_eq!(
+        super::attach_device_feedback("plain text".into(), &unread),
+        "plain text"
+    );
+    assert_eq!(
+        super::attach_device_feedback(r#"{"ok":true}"#.into(), &[]),
+        r#"{"ok":true}"#
+    );
+}

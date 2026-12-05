@@ -193,7 +193,7 @@ fn category_for_extension_point(point_id: &str) -> Option<&'static str> {
 
 fn category_for_framework_name(name: &str) -> Option<&'static str> {
     match name {
-        "WidgetKit" | "ActivityKit" => Some("widgets"),
+        "WidgetKit" | "ActivityKit" | "PosterKit" => Some("widgets"),
         "StoreKit"
         | "StoreKitTest"
         | "PushKit"
@@ -253,6 +253,7 @@ fn categories_for_framework_token(name: &str) -> Vec<&'static str> {
 const KNOWN_SYSTEM_FRAMEWORKS: &[&str] = &[
     "WidgetKit",
     "ActivityKit",
+    "PosterKit",
     "StoreKit",
     "StoreKitTest",
     "PushKit",
@@ -1350,6 +1351,26 @@ fn preserve_default_kept_categories(state: &mut ScanState, reason: &str) {
     }
 }
 
+/// Keep the default-kept categories when the scan cannot vouch for what the app links: nothing
+/// was recognized, or only a project directory was read (a dependency it pulls in may need them,
+/// and a walk that hit its cap read only part of it). A built `.app` or `.xctest` lists every
+/// framework it links, so once one was read, a source-tree walk that stopped at its cap does not
+/// undo the bundle's evidence.
+fn keep_defaults_when_unsure(state: &mut ScanState) {
+    let reason = if state.inspected_artifacts == 0 {
+        "no app bundle or iOS project metadata found (conservative default)"
+    } else if state.saw_app_bundle {
+        return;
+    } else if state.truncated {
+        "project walk/file cap reached (preserving default-kept category defensively)"
+    } else if state.saw_project_dir {
+        "project_dir analysis preserves default-kept category (external SPM/CocoaPods dependencies require .app inspection to disable safely)"
+    } else {
+        return;
+    };
+    preserve_default_kept_categories(state, reason);
+}
+
 fn inspect_single_target(target: &Path, state: &mut ScanState) -> Result<&'static str> {
     if !target.exists() {
         bail!(
@@ -1358,9 +1379,16 @@ fn inspect_single_target(target: &Path, state: &mut ScanState) -> Result<&'stati
         );
     }
 
+    // A bundle counts as app evidence only when something in it was read.
+    let read_before = state.inspected_artifacts;
+    let mark_if_read = |state: &mut ScanState| {
+        if state.inspected_artifacts > read_before {
+            state.saw_app_bundle = true;
+        }
+    };
     if is_bundle_dir(target) {
-        state.saw_app_bundle = true;
         inspect_bundle(target, None, state);
+        mark_if_read(state);
         return Ok("app_bundle");
     }
 
@@ -1409,13 +1437,13 @@ fn inspect_single_target(target: &Path, state: &mut ScanState) -> Result<&'stati
         return Ok("app_bundle");
     }
     if fname.ends_with(".mobileprovision") {
-        state.saw_app_bundle = true;
         inspect_mobileprovision(target, fname, state);
+        mark_if_read(state);
         return Ok("app_bundle");
     }
     if is_macho_or_fat_file(target) {
-        state.saw_app_bundle = true;
         inspect_macho_binary(target, None, state);
+        mark_if_read(state);
         return Ok("app_bundle");
     }
 
@@ -1450,12 +1478,12 @@ pub fn resolve_requested_slim_plan(
 /// - Fails closed when `target` does not exist.
 /// - Runs purely in Rust with zero external tools (`< 10 ms` typical latency).
 /// - When the target is a built `.app`/`.xctest` bundle with inspected artifacts, categories
-///   without detected evidence (including `widgets`, `store`, and `photos`) are safely disabled;
+///   without detected evidence (including `store` and `photos`) are safely disabled;
 ///   detected capabilities are kept with exact evidence strings.
-/// - When scanning a `project_dir`, when a monorepo walk reaches the entry/source cap, or when
-///   zero recognizable artifacts are found, preserves `default_disabled == false` categories
-///   (`widgets`, `store`, `photos`) defensively so unlinked SPM/CocoaPods SDKs never lose
-///   required daemons.
+/// - When only a `project_dir` was scanned (including a monorepo walk that reached its
+///   entry/source cap), or when zero recognizable artifacts are found, preserves
+///   `default_disabled == false` categories (`store`, `photos`) defensively so unlinked
+///   SPM/CocoaPods SDKs never lose required daemons (see [`keep_defaults_when_unsure`]).
 pub fn analyze_app_slim_requirements(target: &Path, policy: &SlimPolicy) -> Result<AppSlimPlan> {
     analyze_app_slim_requirements_inner(target, policy, ScanState::default())
 }
@@ -1483,23 +1511,7 @@ fn analyze_app_slim_requirements_inner(
 ) -> Result<AppSlimPlan> {
     let t0 = Instant::now();
     let mode = inspect_single_target(target, &mut state)?;
-
-    if state.inspected_artifacts == 0 {
-        preserve_default_kept_categories(
-            &mut state,
-            "no app bundle or iOS project metadata found in target path (conservative default)",
-        );
-    } else if state.truncated {
-        preserve_default_kept_categories(
-            &mut state,
-            "project walk/file cap reached (preserving default-kept category defensively)",
-        );
-    } else if state.saw_project_dir && !state.saw_app_bundle {
-        preserve_default_kept_categories(
-            &mut state,
-            "project_dir analysis preserves default-kept category (external SPM/CocoaPods dependencies require .app inspection to disable safely)",
-        );
-    }
+    keep_defaults_when_unsure(&mut state);
 
     let analysis_ms = t0.elapsed().as_millis() as u64;
     resolve_plan_from_kept_reasons(
@@ -1524,36 +1536,46 @@ pub fn analyze_app_slim_requirements_for_paths(
     if targets.len() == 1 {
         return analyze_app_slim_requirements(targets[0], policy);
     }
+    analyze_paths_inner(targets, policy, ScanState::default()).map(|(plan, _)| plan)
+}
+
+/// [`analyze_app_slim_requirements_for_paths`] with a small source-file cap; also says whether
+/// the walk hit it.
+#[cfg(test)]
+pub(crate) fn analyze_paths_with_max_source_files(
+    targets: &[&Path],
+    policy: &SlimPolicy,
+    max_source_files: usize,
+) -> Result<(AppSlimPlan, bool)> {
+    analyze_paths_inner(
+        targets,
+        policy,
+        ScanState {
+            max_source_files_override: Some(max_source_files),
+            ..ScanState::default()
+        },
+    )
+}
+
+fn analyze_paths_inner(
+    targets: &[&Path],
+    policy: &SlimPolicy,
+    mut state: ScanState,
+) -> Result<(AppSlimPlan, bool)> {
     let t0 = Instant::now();
-    let mut state = ScanState::default();
     for &target in targets {
         let _ = inspect_single_target(target, &mut state)?;
     }
-
-    if state.inspected_artifacts == 0 {
-        preserve_default_kept_categories(
-            &mut state,
-            "no app bundle or iOS project metadata found in target paths (conservative default)",
-        );
-    } else if state.truncated {
-        preserve_default_kept_categories(
-            &mut state,
-            "project walk/file cap reached (preserving default-kept category defensively)",
-        );
-    } else if state.saw_project_dir && !state.saw_app_bundle {
-        preserve_default_kept_categories(
-            &mut state,
-            "project_dir analysis preserves default-kept category (external SPM/CocoaPods dependencies require .app inspection to disable safely)",
-        );
-    }
+    keep_defaults_when_unsure(&mut state);
 
     let analysis_ms = t0.elapsed().as_millis() as u64;
-    resolve_plan_from_kept_reasons(
+    let plan = resolve_plan_from_kept_reasons(
         Some(targets[0].to_path_buf()),
         "multi_target",
         state.kept,
         policy,
         state.inspected_artifacts,
         analysis_ms,
-    )
+    )?;
+    Ok((plan, state.truncated))
 }

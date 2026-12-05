@@ -10,7 +10,7 @@ require "open3"
 class Xcloom < Formula
   desc "Build, preview, hot-reload, sign, verify, and ship Apple-platform apps"
   homepage "https://xcloom.dev"
-  version "0.10.8"
+  version "0.11.0"
   # Core local engine is FSL-1.1-ALv2 (converts to Apache-2.0 after two years);
   # skills/ is Apache-2.0. See docs/licensing.md.
   license :cannot_represent

@@ -34,7 +34,7 @@ XCLoom replaces `xcodebuild -exportArchive`, `fastlane`, Keychain `codesign`, `a
 
 Local mode (1) in detail:
 
-- **Engine**: local Debug `build`/`run`/`test` default to `--engine auto`, which picks the direct engine for supported `.xcodeproj`/`project.yml` apps and unit tests (including Core Data `.xcdatamodeld` via `momc`) and for `--platform ios` with `--p12`/`--cert`+`--key` and `--profile`. `archive --local --engine direct` produces a Release `.xcarchive`, parallel `dSYM`, and `.ipa`. Anything else falls back to `xcodebuild`, and the result names the reason in `engine_fallback_reason`.
+- **Engine**: local Debug `build`/`run`/`test` and signed `archive` default to `--engine auto`, which picks the direct engine for supported `.xcodeproj`/`project.yml` apps, unit tests (including Core Data `.xcdatamodeld` via `momc`, Metal, CoreML, Intents, Copy Files, and Xcode 16 synchronized folders), `--platform ios` with signing credentials or `--adhoc-inspect`, and `archive` when signing does not require Keychain IPC or `--xcode-archive`/`--xcode-export`. Anything else falls back to `xcodebuild` and names why in `engine_fallback_reason`.
 - **Cache**: an embedded Unix-socket LLVM/Swift CAS (`~/.cache/xcloom/cas-l1`) shared by all worktrees with worktree-independent keys (`/^wt`, `/^dd` prefix maps), shared SDK modules, `Package.resolved`-keyed SwiftPM checkouts (`--locked-packages`), bounded auto-GC, and `--explain-cache` miss attribution.
 - **Stable inputs**: a stable `xcodebuild` environment, automatic Swift `.priors` incremental-state repair on verified versions (`XCLOOM_CACHE_FIX_PRIORS=off` to disable), `.xcloom-gen-stamp` preserving `project.pbxproj` `mtime`, a constant compile-time `CURRENT_PROJECT_VERSION=1`, and Release-over-Beta `.xcode-version` selection.
 
@@ -95,7 +95,7 @@ xcloom verify pr --cloud --no-test --matrix --diff-ui --upload --fail-fast --jso
 
 ```sh
 xcloom doctor --repo . --json
-xcloom init --lsp                  # writes buildServer.json (`"argv": ["xcloom", "bsp"]`); with Claude Code installed, a PostToolUse hook (`xcloom __agent-hook`) in .claude/settings.local.json
+xcloom init --lsp                  # writes buildServer.json (`"argv": ["xcloom", "bsp"]`); with Claude Code installed, PostToolUse and UserPromptSubmit hooks (`xcloom __agent-hook`: hot reload, unread device feedback) in .claude/settings.local.json
 xcloom canvas init --json && xcloom canvas populate --json
 xcloom canvas duo-pair --node root --json
 xcloom canvas variants --node root --count 2 --prompt "Increase CTA contrast and 44pt hit targets" --json
@@ -117,25 +117,22 @@ xcloom test --filter CheckoutTests --json
 ### 2. Side-by-Side `.dev` OTA and HTTPS Relay Live Patch
 
 ```sh
-# Source-unchanged .dev preview: builds (or takes --target), injects LC_LOAD_DYLIB XCLoomHotAgent runtime,
-# signs with Multi-Team store, and prints a single-claim HTTPS OTA QR plus a pairing link (no secrets in the IPA)
-xcloom preview --repo . --team-id TEAM123456 [--device-udid <UDID>] [--tunnel cloudflare | --relay-url https://...] \
-  [--live [--accept-device '<FINGERPRINT>'] | --no-live] [--no-runtime] [--persist [--passcode <secret>]] [--json]
+# Zero-flag live `.dev` preview on a real iPhone: builds, signs, adds SwiftUI source tags,
+# picks XCLoom relay (`xcloom login`) or local `cloudflared`, and prints QR + 6-digit pair code
+xcloom preview --live [--json]
+# Optional overrides when needed: --team-id <ID>, --device-udid <UDID>, --tunnel relay|cloudflare, --entitlements auto|verify|rewrite|strip, --on-feedback CMD, --persist
 
-# Rewrite side-by-side .dev app ("DEV" icon badge + dev- URL schemes), sign with a Development
-# certificate + profile listing the device UDID, and serve HTTPS 206 OTA over a user-space tunnel
-xcloom ota ./build/App.ipa --side-by-side --p12 ./AppleDevelopment.p12 --profile ./AppDev.mobileprovision \
-  [--extension-profile ./WidgetDev.mobileprovision] [--entitlements verify|rewrite|strip] --badge DEV --tunnel --once --json
+# Rewrite side-by-side .dev app ("DEV" icon badge + dev- URL schemes), sign, and serve HTTPS 206 OTA
+xcloom ota ./build/App.ipa --side-by-side --p12 ./AppleDevelopment.p12 --profile ./AppDev.mobileprovision --badge DEV --tunnel --once --json
 
-# Single-file or newly added .swift hot patch on a simulator or paired device; SwiftUI redraws
-# the patched views and keeps @State, with no changes to app source
+# Single-file or newly added .swift hot patch on a simulator or paired device (@State preserved; rebuilds automatically when layout changes)
 xcloom hot --local --reload [--file App/HomeView.swift] [--json]   # also MCP `xcloom_hot` or `xcloom hot --hook`
-xcloom dev --device tunnel --cloudflare --watch --team-id TEAM123456 --json   # a phone cannot reach a 127.0.0.1 relay
+xcloom dev [--watch] [--json]
 xcloom tunnel status --json
 
-# Agent loop with `preview --live` running in another terminal: foreground commands that exit on the event
-xcloom tunnel wait --room-id <room_id> --for paired --json     # room_id and this line are printed by preview --live
-xcloom tunnel wait --room-id <room_id> --for feedback --json   # after an edit: next Circle & Pin or 15 s trace
+# Agent loop with `preview --live` running: blocks on active room (no room flags needed)
+xcloom tunnel wait --for paired --json
+xcloom tunnel wait --for feedback --json   # next Circle & Pin note or 15 s trace
 ```
 - **Expected output**: Exit `0`; `ota --json` emits `bundle_id` ending in `.dev` (idempotent, never `.dev.dev`), `install_url`, and `manifest_url`; `tunnel status --json` shows `"paired": true` and the device's `device_fingerprint` (code goes only to an approved fingerprint: prompt, `--accept-device`, or `tunnel approve`; room tokens and pair secrets never appear in JSON); each `device_hot_patch` event reports `"receipt": "confirmed"` with the device's `rebound_swift`/`rebound_objc` (a missing receipt is a failed event with the device's delivery state), with `0` host `utun` or DNS changes. `xcloom preview` and simulator `xcloom hot --reload` inject the runtime automatically with `@State`-preserving SwiftUI redraws (no `XCLoomHotAgent.shared.start()` edits in user app code). `tunnel wait --json` prints one object (`event`: `paired`, `ack`, `pin`, or `trace`; pin/trace carry `seq`, `artifact_kind`, `source_tag`, `note`, `artifact_path`, `voice_path`; a pin adds `hit_label` and `screenshot_path` (a JPEG of the page with the circle drawn on it) when the device sent them, a `voice_pin_batch` pin adds `item_count` and `screenshot_paths`) and exits `0`; `XCLOOM-TUNNEL-WAIT-TIMEOUT` after `--timeout` (default 300 s). Full device setup and manual embedding details: `references/ota-and-cloudflare-tunnel.md`.
 

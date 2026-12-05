@@ -235,7 +235,11 @@ const PARITY: &[Parity] = &[
         tool: "xcloom_matrix",
         cli_paths: &[&["matrix"]],
         renamed: &[REPO, ("launch_arg", "launch_args")],
-        cli_only: &[("json", OUTPUT), ("open", OPEN_GUI)],
+        cli_only: &[
+            ("json", OUTPUT),
+            ("open", OPEN_GUI),
+            ("remote_cas_token", SECRET),
+        ],
         mcp_only: &[
             ("taps", "MCP array form of repeatable CLI `--tap`"),
             ("full_output", COMPACT),
@@ -548,6 +552,32 @@ fn mcp_arguments_reach_the_same_options_structs_as_the_cli() {
         };
         assert!(flag, "CLI `{sub} --no-warm-slots` must set no_warm_slots");
     }
+
+    let tmp_repo = tempfile::tempdir().unwrap();
+    let m = crate::matrix_cli::parse_mcp_matrix_options(&json!({
+        "repo_dir": tmp_repo.path(),
+        "keep_sim": true,
+        "lease_token": "tok-123",
+        "engine": "direct",
+        "remote_cas": "auto",
+        "remote_cas_read_only": true,
+    }))
+    .unwrap();
+    assert!(m.keep_sim && m.remote_cas_read_only);
+    assert_eq!(m.lease_token.as_deref(), Some("tok-123"));
+    assert_eq!(m.engine.as_deref(), Some("direct"));
+    assert_eq!(m.remote_cas.as_deref(), Some("auto"));
+    assert!(m.remote_cas_token.is_none());
+    assert!(crate::matrix_cli::parse_mcp_matrix_options(&json!({
+        "repo_dir": tmp_repo.path(),
+        "keep_sim": "yes",
+    }))
+    .is_err());
+    assert!(crate::matrix_cli::parse_mcp_matrix_options(&json!({
+        "repo_dir": tmp_repo.path(),
+        "engine": "bogus",
+    }))
+    .is_err());
 }
 
 #[test]

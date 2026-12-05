@@ -76,7 +76,9 @@ pub const SLIM_CATEGORIES: &[SlimCategory] = &[
         id: "widgets",
         description: "WidgetKit, ActivityKit Live Activities, and Lock Screen poster rendering",
         impact: "Disables Home/Lock Screen widgets, Dynamic Island Live Activities, and poster board timelines",
-        default_disabled: false,
+        // Off unless analysis finds WidgetKit, ActivityKit, PosterKit, a widget or poster
+        // extension, or `NSSupportsLiveActivities`.
+        default_disabled: true,
         daemons: &[
             "com.apple.chronod",
             "com.apple.liveactivitiesd",
@@ -424,7 +426,7 @@ const DEFAULT_DISABLED_DAEMONS_ARRAY: [&str; DEFAULT_DISABLED_DAEMON_COUNT] =
 /// Derived at compile time from [`SLIM_CATEGORIES`] (`default_disabled == true`) so there is a
 /// single source of truth. Strictly excludes [`ALWAYS_PROTECTED_DAEMONS`] (including
 /// `com.apple.assistantd` and `com.apple.gamed`) as well as conservative default-kept categories
-/// (`widgets`, `store`, `photos`).
+/// (`store`, `photos`).
 pub const SLIM_DISABLED_DAEMONS: &[&str] = &DEFAULT_DISABLED_DAEMONS_ARRAY;
 
 /// Single source of truth for representative background daemon executable names disabled by
@@ -707,7 +709,7 @@ pub fn build_slim_profiles_catalog(category_filter: Option<&str>) -> Result<Slim
 
 /// Resolve the safe default slim plan (no app inspected) plus any user [`SlimPolicy`] overrides.
 ///
-/// Without overrides, keeps conservative default categories (`widgets`, `store`, `photos`) and
+/// Without overrides, keeps conservative default categories (`store`, `photos`) and
 /// [`ALWAYS_PROTECTED_DAEMONS`], disabling all `default_disabled == true` categories.
 pub fn resolve_default_slim_plan(policy: &SlimPolicy) -> Result<AppSlimPlan> {
     let mut base_kept: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();

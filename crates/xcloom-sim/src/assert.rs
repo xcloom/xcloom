@@ -40,6 +40,10 @@ pub struct SimAssertSpec {
     /// instead of failing with `ambiguous_selector`.
     #[serde(default)]
     pub first: bool,
+    /// For `no_truncation`: any on-screen text OCR could not match to its label makes the check
+    /// `not_checked` instead of a pass that lists the unchecked texts.
+    #[serde(default)]
+    pub strict_coverage: bool,
 }
 
 impl SimAssertSpec {
@@ -82,6 +86,20 @@ pub struct SimAssertCheck {
     /// passed nor failed (`passed` is `false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_checked: bool,
+    /// For `no_truncation` once OCR read the screen: how many texts were compared with their
+    /// labels and which could not be.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<TextCoverage>,
+}
+
+/// How much of the on-screen text `--no-truncation` compared with its label.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextCoverage {
+    pub checked_text_count: usize,
+    pub unchecked_text_count: usize,
+    /// `tag: reason` for each text OCR could not match to its label.
+    #[serde(default)]
+    pub unchecked_elements: Vec<String>,
 }
 
 /// Structured report returned by `xcloom sim assert` and MCP `xcloom_sim(action="assert")`.
@@ -104,7 +122,36 @@ pub struct SimAssertReport {
 }
 
 /// Roles whose label is text drawn on screen.
-const TEXT_ROLES: [&str; 3] = ["StaticText", "Heading", "Link"];
+const TEXT_ROLES: [&str; 2] = ["StaticText", "Heading"];
+/// Roles whose label may be drawn text or may name an icon: read when drawn, never counted as
+/// unchecked text when nothing matching is read.
+const CONTROL_ROLES: [&str; 2] = ["Button", "Link"];
+
+fn is_control_role(role: &str) -> bool {
+    CONTROL_ROLES.contains(&role)
+}
+
+/// Least visible height, in points, of a text cut by the top or bottom screen edge that is
+/// still read; below it only a sliver of the glyphs shows.
+const EDGE_SLIVER_MIN_HEIGHT: f64 = 8.0;
+/// Least visible share of a text's frame cut by a screen edge that is still read.
+const EDGE_SLIVER_MIN_SHARE: f64 = 0.35;
+
+/// A text cut by the top or bottom screen edge with too little of it showing for OCR to read
+/// (a row scrolled under the edge).
+fn is_edge_sliver(node: &UiElementNode, vw: f64, vh: f64) -> bool {
+    if vw <= 1.0 || vh <= 1.0 || node.width <= 0.0 || node.height <= 0.0 {
+        return false;
+    }
+    let (top, bottom) = (node.y.max(0.0), (node.y + node.height).min(vh));
+    if node.y >= 0.0 && node.y + node.height <= vh {
+        return false;
+    }
+    let visible_h = (bottom - top).max(0.0);
+    let visible_w = ((node.x + node.width).min(vw) - node.x.max(0.0)).max(0.0);
+    let share = visible_h * visible_w / (node.width * node.height);
+    visible_h < EDGE_SLIVER_MIN_HEIGHT || share < EDGE_SLIVER_MIN_SHARE
+}
 
 fn element_has_truncation_ellipsis(node: &UiElementNode) -> bool {
     let check_str = |s: &str| {
@@ -182,35 +229,140 @@ fn screen_text(node: &UiElementNode, vw: f64, vh: f64) -> ScreenText {
         y: y0,
         w: (x1 - x0).max(0.0),
         h: (y1 - y0).max(0.0),
-        is_control: !TEXT_ROLES.contains(&node.role.as_str()),
+        is_control: is_control_role(&node.role),
+    }
+}
+
+/// Whether OCR read the screenshot `--no-truncation` compares labels with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrReading {
+    /// No screenshot was read.
+    NotTaken,
+    Unavailable(String),
+    Read,
+}
+
+/// What `--no-truncation` gathered before its verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncationTally {
+    pub tree_captured: bool,
+    /// Labels ending in an ellipsis, frames past the screen edge, and texts OCR read cut.
+    pub offenders: Vec<String>,
+    /// On-screen, uncovered texts (not buttons or links) compared with what is drawn.
+    pub text_count: usize,
+    /// Texts OCR read in full.
+    pub read_count: usize,
+    /// `tag: reason` for each text OCR could not match to its label.
+    pub unread: Vec<String>,
+    pub ocr: OcrReading,
+    /// The accessibility tree held no element at all.
+    pub tree_empty: bool,
+    /// Lines OCR read below the status bar (see [`STATUS_BAR_BAND_PT`]).
+    pub ocr_text_lines: usize,
+}
+
+/// Height of the band at the top of the screen whose text (the status bar clock and carrier) is
+/// never part of the app's accessibility tree.
+pub const STATUS_BAR_BAND_PT: f64 = 60.0;
+
+/// The `--no-truncation` verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruncationVerdict {
+    /// No UI tree: nothing was looked at.
+    NoTree,
+    /// A text is cut or a frame runs past the screen edge.
+    Truncated,
+    /// No text on screen and nothing past the edge.
+    NoText,
+    /// Text is on screen but none of it could be compared with what is drawn (OCR missing,
+    /// failed, or matched nothing), or the accessibility tree is empty while OCR reads text on
+    /// the screen (or cannot look).
+    Blind,
+    /// OCR compared some texts and found none cut; the rest are listed as unchecked.
+    Partial,
+    /// As [`Self::Partial`] under `strict_coverage`, where every text must be compared.
+    PartialStrict,
+    /// Every text was compared and none is cut.
+    Full,
+}
+
+impl TruncationVerdict {
+    /// `(passed, not_checked)` of the check.
+    pub fn outcome(self) -> (bool, bool) {
+        match self {
+            Self::Truncated => (false, false),
+            Self::NoTree | Self::Blind | Self::PartialStrict => (false, true),
+            Self::NoText | Self::Partial | Self::Full => (true, false),
+        }
+    }
+}
+
+/// Judge a [`TruncationTally`]. A real cut always fails; a check that saw no drawn text fails
+/// closed as not checked; partial OCR coverage passes unless `strict_coverage` asks for every
+/// text.
+pub fn truncation_verdict(t: &TruncationTally, strict_coverage: bool) -> TruncationVerdict {
+    use TruncationVerdict as V;
+    if !t.tree_captured {
+        return V::NoTree;
+    }
+    if !t.offenders.is_empty() {
+        return V::Truncated;
+    }
+    if t.text_count == 0 {
+        // An empty tree shows nothing about the screen; only OCR reading no text vouches for it.
+        let tree_blind = t.tree_empty && (t.ocr != OcrReading::Read || t.ocr_text_lines > 0);
+        return if tree_blind { V::Blind } else { V::NoText };
+    }
+    if t.ocr != OcrReading::Read || t.read_count == 0 {
+        return V::Blind;
+    }
+    match (t.unread.is_empty(), strict_coverage) {
+        (true, _) => V::Full,
+        (false, false) => V::Partial,
+        (false, true) => V::PartialStrict,
     }
 }
 
 /// `--no-truncation`. The accessibility tree holds the full string of every text, never what is
 /// drawn, so the tree alone shows only a label that itself ends in an ellipsis or a frame past the
 /// screen edge. The drawn text comes from one OCR pass over a screenshot (`ocr`): a text whose
-/// drawn text ends in "…" and is shorter than its label is truncated. Text that OCR could not
-/// match to its label, or every text when OCR is unavailable, makes the check `not_checked`.
+/// drawn text ends in "…" and is shorter than its label is truncated. Elements a later layer
+/// covers (`occlusion`) and texts cut by the top or bottom edge down to a sliver are skipped;
+/// see [`truncation_verdict`] for how the rest decides the check.
 fn no_truncation_check(
     spec: &SimAssertSpec,
     tree: Option<&UiTreeSnapshot>,
+    occlusion: Option<&OcclusionScan>,
     ocr: Option<&ScreenOcr>,
 ) -> SimAssertCheck {
-    let check = |passed: bool, not_checked: bool, detail: String| SimAssertCheck {
-        kind: "no_truncation".into(),
-        target: "viewport".into(),
-        passed,
-        detail,
-        not_checked,
-    };
     let Some(snap) = tree else {
-        return check(false, true, "not checked: no UI tree was captured".into());
+        let tally = TruncationTally {
+            tree_captured: false,
+            offenders: Vec::new(),
+            text_count: 0,
+            read_count: 0,
+            unread: Vec::new(),
+            ocr: OcrReading::NotTaken,
+            tree_empty: true,
+            ocr_text_lines: 0,
+        };
+        return truncation_check(
+            &tally,
+            spec.strict_coverage,
+            "not checked: no UI tree was captured".into(),
+            None,
+        );
     };
     let (vw, vh) = (snap.viewport_width, snap.viewport_height);
     let mut offenders = Vec::new();
     let mut texts = Vec::new();
+    let (mut covered, mut slivers) = (0usize, 0usize);
     for el in &snap.elements {
         if !spec.include_private_views && is_private_uikit_chrome_name(&el.role) {
+            continue;
+        }
+        if occlusion.is_some_and(|scan| scan.covered_by(&el.ref_id).is_some()) {
+            covered += 1;
             continue;
         }
         if element_has_truncation_ellipsis(el) {
@@ -223,99 +375,168 @@ fn no_truncation_check(
                 el.x + el.width,
                 vw
             ));
-        } else if (TEXT_ROLES.contains(&el.role.as_str()) || el.role == "Button")
+        } else if (TEXT_ROLES.contains(&el.role.as_str()) || is_control_role(&el.role))
             && !normalize_for_match(&el.label).is_empty()
             && crate::selector::frame_on_screen(el, vw, vh)
         {
-            texts.push(el);
+            if is_edge_sliver(el, vw, vh) {
+                slivers += 1;
+            } else {
+                texts.push(el);
+            }
         }
     }
     let nodes = snap.element_count;
-    let text_count = texts.iter().filter(|e| e.role != "Button").count();
+    let text_count = texts.iter().filter(|e| !is_control_role(&e.role)).count();
     let page = match ocr {
         Some(ScreenOcr::Read(page)) => Some(page),
         _ => None,
     };
     let mut unread = Vec::new();
     let mut read_count = 0usize;
+    // Texts (not controls) OCR read and found cut: compared with their labels, so checked.
+    let mut cut_texts = 0usize;
     if let Some(page) = page {
         for el in &texts {
             match read_drawn_text(page, &screen_text(el, vw, vh)) {
-                DrawnText::Truncated { read } => offenders.push(format!(
-                    "{} is drawn as \"{read}\" (cut with an ellipsis)",
-                    el.concise_tag()
-                )),
-                DrawnText::Fits { .. } => read_count += 1,
-                // A button's label can name an icon; only text that reads as nothing is unchecked.
-                DrawnText::Unread { reason } if el.role != "Button" => {
+                DrawnText::Truncated { read } => {
+                    if !is_control_role(&el.role) {
+                        cut_texts += 1;
+                    }
+                    offenders.push(format!(
+                        "{} is drawn as \"{read}\" (cut with an ellipsis)",
+                        el.concise_tag()
+                    ))
+                }
+                DrawnText::Fits { .. } if !is_control_role(&el.role) => read_count += 1,
+                DrawnText::Fits { .. } => {}
+                // A control's label can name an icon; only text that reads as nothing is unchecked.
+                DrawnText::Unread { reason } if !is_control_role(&el.role) => {
                     unread.push(format!("{}: {reason}", el.concise_tag()))
                 }
                 DrawnText::Unread { .. } => {}
             }
         }
     }
-    if !offenders.is_empty() {
-        let preview: Vec<&str> = offenders.iter().take(5).map(String::as_str).collect();
-        return check(
-            false,
-            false,
+    let tally = TruncationTally {
+        tree_captured: true,
+        offenders,
+        text_count,
+        read_count,
+        unread,
+        ocr: match ocr {
+            Some(ScreenOcr::Read(_)) => OcrReading::Read,
+            Some(ScreenOcr::Unavailable(err)) => OcrReading::Unavailable(err.clone()),
+            None => OcrReading::NotTaken,
+        },
+        tree_empty: snap.elements.is_empty(),
+        ocr_text_lines: page.map_or(0, |p| {
+            p.lines
+                .iter()
+                .filter(|l| l.y + l.h / 2.0 > STATUS_BAR_BAND_PT)
+                .filter(|l| !normalize_for_match(&l.text).is_empty())
+                .count()
+        }),
+    };
+    let mut skipped = String::new();
+    if covered > 0 {
+        skipped.push_str(&format!("; skipped {covered} covered by a later layer"));
+    }
+    if slivers > 0 {
+        skipped.push_str(&format!("; skipped {slivers} edge sliver(s)"));
+    }
+    let coverage = page.map(|_| TextCoverage {
+        checked_text_count: tally.read_count + cut_texts,
+        unchecked_text_count: tally.unread.len(),
+        unchecked_elements: tally.unread.clone(),
+    });
+    let verdict = truncation_verdict(&tally, spec.strict_coverage);
+    let detail = match verdict {
+        TruncationVerdict::NoTree => "not checked: no UI tree was captured".into(),
+        TruncationVerdict::Truncated => {
+            let preview: Vec<&str> = tally.offenders.iter().take(5).map(String::as_str).collect();
             format!(
-                "{} layout/truncation issue(s): {}",
-                offenders.len(),
+                "{} layout/truncation issue(s): {}{skipped}",
+                tally.offenders.len(),
                 preview.join("; ")
-            ),
-        );
-    }
-    if text_count == 0 {
-        return check(
-            true,
-            false,
-            format!("no text on screen; 0 horizontally overflowing elements across {nodes} nodes"),
-        );
-    }
-    let Some(_) = page else {
-        let why = match ocr {
-            Some(ScreenOcr::Unavailable(err)) => format!("OCR unavailable: {err}"),
-            _ => "no screenshot was read".to_string(),
-        };
-        let tags: Vec<String> = texts
-            .iter()
-            .filter(|e| e.role != "Button")
-            .map(|e| e.concise_tag())
-            .collect();
-        return check(
-            false,
-            true,
+            )
+        }
+        TruncationVerdict::NoText => format!(
+            "no text on screen; 0 horizontally overflowing elements across {nodes} nodes{skipped}"
+        ),
+        TruncationVerdict::Blind if tally.tree_empty => {
+            let seen = match &tally.ocr {
+                OcrReading::Read => format!(
+                    "OCR reads {} line(s) of text on the screen",
+                    tally.ocr_text_lines
+                ),
+                OcrReading::Unavailable(err) => format!("OCR unavailable: {err}"),
+                OcrReading::NotTaken => "no screenshot was read".to_string(),
+            };
+            format!(
+                "not checked: the accessibility tree is empty ({nodes} nodes) and {seen}; \
+                 no text could be compared with its label{skipped}"
+            )
+        }
+        TruncationVerdict::Blind => {
+            let why = match (&tally.ocr, page) {
+                (OcrReading::Unavailable(err), _) => format!("OCR unavailable: {err}"),
+                (OcrReading::NotTaken, _) => "no screenshot was read".to_string(),
+                (OcrReading::Read, _) => {
+                    format!("OCR matched none of them ({})", tag_list(&tally.unread))
+                }
+            };
+            let tags: Vec<String> = texts
+                .iter()
+                .filter(|e| !is_control_role(&e.role))
+                .map(|e| e.concise_tag())
+                .collect();
             format!(
                 "not checked: {} on-screen text element(s) ({}); the accessibility tree holds \
                  each text's full string, not the drawn text, and the drawn text could not be \
                  read ({why}). Checked: 0 labels ending in an ellipsis and 0 horizontally \
-                 overflowing elements across {nodes} nodes",
+                 overflowing elements across {nodes} nodes{skipped}",
                 tags.len(),
                 tag_list(&tags),
-            ),
-        );
-    };
-    if !unread.is_empty() {
-        return check(
-            false,
-            true,
-            format!(
-                "not checked: OCR could not match {} of {text_count} text element(s) to what is \
-                 drawn ({}); {read_count} element(s) read in full and none cut with an ellipsis",
-                unread.len(),
-                tag_list(&unread),
-            ),
-        );
-    }
-    check(
-        true,
-        false,
-        format!(
-            "{read_count} text element(s) read on screen by OCR, none cut with an ellipsis; 0 \
-             horizontally overflowing elements across {nodes} nodes"
+            )
+        }
+        TruncationVerdict::Partial => format!(
+            "{read_count} of {text_count} text element(s) read on screen by OCR, none cut with an \
+             ellipsis; OCR could not match {} of {text_count} to what is drawn ({}); 0 \
+             horizontally overflowing elements across {nodes} nodes{skipped}",
+            tally.unread.len(),
+            tag_list(&tally.unread),
         ),
-    )
+        TruncationVerdict::PartialStrict => format!(
+            "not checked (--strict-coverage): OCR could not match {} of {text_count} text \
+             element(s) to what is drawn ({}); {read_count} element(s) read in full and none cut \
+             with an ellipsis{skipped}",
+            tally.unread.len(),
+            tag_list(&tally.unread),
+        ),
+        TruncationVerdict::Full => format!(
+            "{read_count} text element(s) read on screen by OCR, none cut with an ellipsis; 0 \
+             horizontally overflowing elements across {nodes} nodes{skipped}"
+        ),
+    };
+    truncation_check(&tally, spec.strict_coverage, detail, coverage)
+}
+
+fn truncation_check(
+    tally: &TruncationTally,
+    strict_coverage: bool,
+    detail: String,
+    coverage: Option<TextCoverage>,
+) -> SimAssertCheck {
+    let (passed, not_checked) = truncation_verdict(tally, strict_coverage).outcome();
+    SimAssertCheck {
+        kind: "no_truncation".into(),
+        target: "viewport".into(),
+        passed,
+        detail,
+        not_checked,
+        coverage,
+    }
 }
 
 /// Outcome of `--text-contains` for an element the tree places on screen and uncovered: OCR
@@ -430,6 +651,7 @@ pub fn evaluate_sim_assertions_with(
                     passed: false,
                     detail: format!("{} {why}", node.concise_tag()),
                     not_checked: false,
+                    coverage: None,
                 }),
                 (None, Some(why)) => checks.push(SimAssertCheck {
                     kind: "exists".into(),
@@ -440,6 +662,7 @@ pub fn evaluate_sim_assertions_with(
                         node.concise_tag()
                     ),
                     not_checked: true,
+                    coverage: None,
                 }),
                 (None, None) => {
                     let (x, y) = node.center_point();
@@ -449,6 +672,7 @@ pub fn evaluate_sim_assertions_with(
                         passed: true,
                         detail: format!("found {} at ({x:.0},{y:.0})", node.concise_tag()),
                         not_checked: false,
+                        coverage: None,
                     })
                 }
             },
@@ -462,6 +686,7 @@ pub fn evaluate_sim_assertions_with(
                 passed: true,
                 detail: format!("matched point ({x:.0},{y:.0})"),
                 not_checked: false,
+                coverage: None,
             }),
             Err(err) => checks.push(SimAssertCheck {
                 kind: "exists".into(),
@@ -469,6 +694,7 @@ pub fn evaluate_sim_assertions_with(
                 passed: false,
                 detail: err.to_string(),
                 not_checked: false,
+                coverage: None,
             }),
         }
     }
@@ -483,6 +709,7 @@ pub fn evaluate_sim_assertions_with(
                 passed: false,
                 detail: format!("unexpectedly found {}", node.concise_tag()),
                 not_checked: false,
+                coverage: None,
             }),
             (None, Some((x, y))) => checks.push(SimAssertCheck {
                 kind: "not_exists".into(),
@@ -490,6 +717,7 @@ pub fn evaluate_sim_assertions_with(
                 passed: false,
                 detail: format!("unexpectedly matched point ({x:.0},{y:.0})"),
                 not_checked: false,
+                coverage: None,
             }),
             (None, None) => checks.push(SimAssertCheck {
                 kind: "not_exists".into(),
@@ -497,6 +725,7 @@ pub fn evaluate_sim_assertions_with(
                 passed: true,
                 detail: "element absent".into(),
                 not_checked: false,
+                coverage: None,
             }),
         }
     }
@@ -539,11 +768,12 @@ pub fn evaluate_sim_assertions_with(
             passed,
             detail,
             not_checked: false,
+            coverage: None,
         });
     }
 
     if spec.no_truncation {
-        checks.push(no_truncation_check(spec, tree, ocr));
+        checks.push(no_truncation_check(spec, tree, occlusion, ocr));
     }
 
     if spec.no_crashes {
@@ -565,6 +795,7 @@ pub fn evaluate_sim_assertions_with(
             passed,
             detail,
             not_checked: false,
+            coverage: None,
         });
     }
 
@@ -588,6 +819,7 @@ pub fn evaluate_sim_assertions_with(
             passed,
             detail,
             not_checked: false,
+            coverage: None,
         });
     }
 
@@ -633,6 +865,18 @@ pub fn render_sim_assert_human(report: &SimAssertReport) -> String {
             "  [{mark}] {} ({}): {}\n",
             c.kind, c.target, c.detail
         ));
+        if let Some(cov) = &c.coverage
+            && cov.unchecked_text_count > 0
+        {
+            out.push_str(&format!(
+                "    checked {} of {} text element(s); unchecked:\n",
+                cov.checked_text_count,
+                cov.checked_text_count + cov.unchecked_text_count
+            ));
+            for el in &cov.unchecked_elements {
+                out.push_str(&format!("      - {el}\n"));
+            }
+        }
     }
     out
 }

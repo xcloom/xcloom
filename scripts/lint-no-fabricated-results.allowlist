@@ -16,7 +16,6 @@ FAB001|crates/xcloom-cli/src/repro_cli/*|http_mock_server # reason: JSON summary
 FAB001|crates/*|XCLOOM_REPRO_MOCK_URL # reason: child env var passing the bound 127.0.0.1 ReplayServer URL into the simulator app process
 FAB001|crates/xcloom-canvas/src/hot_reload/agent_swift.rs|tf.placeholder # reason: UIKit UITextField.placeholder property read from live view hierarchy, not fabricated output
 FAB001|crates/xcloom-core/src/job_branch.rs|is_commit_or_synthetic_ref # reason: rejects commit SHAs and the content refs the CLI scanner derives for uncommitted trees so they never become cache branch names; no data is invented
-FAB001|crates/xcloom-cli/src/preview_cli_pair_code.rs|placeholder=\"000 000\" # reason: HTML input hint showing the pair-code format in the pairing page (same as the TS `placeholder=` exemption); never submitted as a code
 
 # --- FAB006: discarded results that are best-effort cleanup or already propagate errors ---
 FAB006|crates/xcloom-cli/src/ci_cli.rs|"unload" # reason: unload of a previous LaunchAgent before re-installing it; absence of an old job is the normal case

@@ -631,6 +631,10 @@ pub enum EntitlementsPolicy {
     Rewrite,
     /// Remove these entitlements so the `.dev` build has no shared containers at all.
     Strip,
+    /// Keep what the bundle's profile grants and drop the rest ([`narrow_entitlements_to_profile`]),
+    /// reporting each entitlement removed or narrowed, so an App Group, iCloud container or
+    /// WeatherKit entitlement the `.dev` profile lacks never stops the install.
+    Auto,
 }
 
 impl std::str::FromStr for EntitlementsPolicy {
@@ -641,8 +645,11 @@ impl std::str::FromStr for EntitlementsPolicy {
             "" | "verify" => Ok(Self::Verify),
             "rewrite" | "suffix" => Ok(Self::Rewrite),
             "strip" | "remove" => Ok(Self::Strip),
+            "auto" => Ok(Self::Auto),
             other => {
-                bail!("unknown entitlements policy '{other}' (expected verify | rewrite | strip)")
+                bail!(
+                    "unknown entitlements policy '{other}' (expected auto | verify | rewrite | strip)"
+                )
             }
         }
     }
@@ -677,7 +684,7 @@ pub fn apply_shared_data_entitlements_policy(
 ) -> Vec<String> {
     let mut changes = Vec::new();
     match policy {
-        EntitlementsPolicy::Verify => {}
+        EntitlementsPolicy::Verify | EntitlementsPolicy::Auto => {}
         EntitlementsPolicy::Strip => {
             for key in SHARED_DATA_ENTITLEMENT_KEYS {
                 if ent.remove(key).is_some() {
@@ -743,6 +750,28 @@ pub fn drop_macos_only_entitlements(ent: &mut Dictionary, is_macos_bundle: bool)
     // `retain` keeps the order of the remaining keys; `remove` would swap them.
     ent.retain(|k, _| !xcloom_sign::is_macos_local_entitlement_key(k));
     changes
+}
+
+/// [`EntitlementsPolicy::Auto`]: `ent` intersected with what `profile` grants
+/// (`resolve_entitlements_intersected_with_profile`, which also sets the profile's application
+/// identifier and team), and a note for every entitlement of `ent` that was removed or narrowed.
+/// The identifier keys the profile sets are not reported.
+pub fn narrow_entitlements_to_profile(
+    ent: &Dictionary,
+    profile: &ProvisioningProfileMeta,
+    team_id: &str,
+    bundle_id: &str,
+    is_macos_bundle: bool,
+) -> (Dictionary, Vec<String>) {
+    let narrowed = xcloom_sign::resolve_entitlements_intersected_with_profile(
+        ent,
+        profile,
+        team_id,
+        bundle_id,
+        is_macos_bundle,
+    );
+    let changes = xcloom_sign::entitlement_narrowing_notes(ent, &narrowed, &profile.name);
+    (narrowed, changes)
 }
 
 fn shared_data_entitlement_summary(ent: &Dictionary) -> Vec<String> {
@@ -1458,7 +1487,10 @@ pub fn prepare_side_by_side_app(
         // bytes changed on disk!
         let all_already_valid = material.is_adhoc()
             && all_profiles.is_empty()
-            && opts.entitlements_policy == EntitlementsPolicy::Verify
+            && matches!(
+                opts.entitlements_policy,
+                EntitlementsPolicy::Verify | EntitlementsPolicy::Auto
+            )
             && !any_mutated
             && all_signables.iter().all(|p| {
                 verify_signature_pure(p).is_ok_and(|rep| {
@@ -1509,18 +1541,22 @@ pub fn prepare_side_by_side_app(
                     ) {
                         entitlement_changes.push(format!("{rel_label}: {c}"));
                     }
-                    if opts.entitlements_policy == EntitlementsPolicy::Verify
-                        && !opts.bundle_id_suffix.is_empty()
-                    {
-                        let shared = shared_data_entitlement_summary(&ent);
-                        if !shared.is_empty() {
-                            warnings.push(format!(
-                                "{rel_label} keeps the production data entitlements {}; if the profile grants them the .dev build shares that Keychain / App Group / iCloud data with the production app (use `--entitlements rewrite` or `--entitlements strip` to separate it)",
-                                shared.join(", ")
-                            ));
-                        }
-                    }
                     ent
+                };
+                // Said about what is signed, after `auto` has narrowed it.
+                let shared_data_warning = |signed: &Dictionary| -> Option<String> {
+                    if !matches!(
+                        opts.entitlements_policy,
+                        EntitlementsPolicy::Verify | EntitlementsPolicy::Auto
+                    ) || opts.bundle_id_suffix.is_empty()
+                    {
+                        return None;
+                    }
+                    let shared = shared_data_entitlement_summary(signed);
+                    (!shared.is_empty()).then(|| format!(
+                        "{rel_label} keeps the production data entitlements {}; if the profile grants them the .dev build shares that Keychain / App Group / iCloud data with the production app (use `--entitlements rewrite` or `--entitlements strip` to separate it)",
+                        shared.join(", ")
+                    ))
                 };
                 let item_profile = bundle_profile_idx.get(item_path).map(|&i| &all_profiles[i]);
                 if !all_profiles.is_empty() && is_app_or_ext {
@@ -1537,17 +1573,42 @@ pub fn prepare_side_by_side_app(
                         )
                     };
                     if let Some(pm) = item_profile {
-                        let synced = apply_policy(sync_entitlements_with_profile(
+                        // What the bundle asked for, after the side-by-side rewrite; macOS-only
+                        // keys have their own note.
+                        let mut asked = rewritten.clone();
+                        drop_macos_only_entitlements(&mut asked, root_is_macos);
+                        let mut synced = apply_policy(sync_entitlements_with_profile(
                             rewritten,
                             pm,
                             &effective_team,
                             bid,
                         ));
+                        if opts.entitlements_policy == EntitlementsPolicy::Auto {
+                            synced = narrow_entitlements_to_profile(
+                                &synced,
+                                pm,
+                                &effective_team,
+                                bid,
+                                root_is_macos,
+                            )
+                            .0;
+                            // Compared with what the bundle asked for, so the profile's own
+                            // changes (`aps-environment`, `beta-reports-active`) are reported and
+                            // an unsigned build, which asked for nothing, gets no notes.
+                            all_entitlement_changes.extend(
+                                xcloom_sign::entitlement_narrowing_notes(&asked, &synced, &pm.name)
+                                    .into_iter()
+                                    .map(|c| format!("{rel_label}: {c}")),
+                            );
+                        }
+                        warnings.extend(shared_data_warning(&synced));
                         if !synced.is_empty() {
                             ent_map.insert(item_path.clone(), synced);
                         }
                     } else if !rewritten.is_empty() {
-                        ent_map.insert(item_path.clone(), apply_policy(rewritten));
+                        let ent = apply_policy(rewritten);
+                        warnings.extend(shared_data_warning(&ent));
+                        ent_map.insert(item_path.clone(), ent);
                     }
                 } else if !existing_ent.is_empty() {
                     let bid = item_bid.as_deref().unwrap_or(new_root_id.as_str());
@@ -1558,7 +1619,9 @@ pub fn prepare_side_by_side_app(
                         bid,
                         &effective_team,
                     );
-                    ent_map.insert(item_path.clone(), apply_policy(updated_ent));
+                    let ent = apply_policy(updated_ent);
+                    warnings.extend(shared_data_warning(&ent));
+                    ent_map.insert(item_path.clone(), ent);
                 }
             }
             all_entitlement_changes.extend(entitlement_changes_local);

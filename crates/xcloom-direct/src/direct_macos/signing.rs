@@ -24,8 +24,8 @@ use xcloom_sign::profile::{
     ProfileChannel, ProfileSelectionCriteria,
 };
 use xcloom_sign::{
-    sign_app_tree_pure, sign_single_item_pure, sign_single_item_reusing_code_resources_pure,
-    ProvisioningProfileMeta, SigningMaterial,
+    sign_app_tree_with_settings, sign_single_item_reusing_code_resources_pure,
+    sign_single_item_with_settings, ProvisioningProfileMeta, SignSettings, SigningMaterial,
 };
 
 /// Resolved iOS Simulator entitlements payloads embedded into the Mach-O binary via
@@ -858,6 +858,19 @@ pub(super) fn stage_bundle_profile_and_entitlements(
             PlistValue::Boolean(true),
         );
     }
+    if spec.platform == ApplePlatform::MacOs {
+        // App Sandbox, resource access and hardened-runtime exception settings
+        // (`entitlement_settings`), as Xcode adds them to the signed entitlements.
+        let from_settings =
+            super::entitlement_settings::entitlements_from_settings(&spec.target.build_settings)
+                .map_err(|(k, v)| anyhow::anyhow!("{k} = {v} is not readonly or readwrite"))?;
+        if !from_settings.is_empty() {
+            let dst = entitlements.get_or_insert_with(Dictionary::new);
+            for (k, v) in from_settings {
+                dst.insert(k, v);
+            }
+        }
+    }
 
     Ok(StagedBundleSigning {
         effective_team,
@@ -911,6 +924,9 @@ pub(super) enum BundleSignMode<'a> {
         staged_dynamic_xcf: bool,
         presigned_appex_touched: bool,
         unsigned_nested_items: Vec<PathBuf>,
+        /// Copy Files items without `CodeSignOnCopy` and where they are in the bundle: a
+        /// full-tree signature must leave them as copied, as Xcode does.
+        unsigned_copies: Vec<(&'a crate::pbxproj_build::PbxCopyFile, PathBuf)>,
         app_entitlements: Option<Dictionary>,
         entitlements_map: &'a BTreeMap<PathBuf, Dictionary>,
         cas_root: Option<&'a Path>,
@@ -1096,11 +1112,57 @@ fn remove_corrupt_cas_bundle_dir(cas_dir: &Path) {
 }
 
 /// Unified pure-Rust bundle signer shared across app, watchOS companion, and appex targets.
+/// How a target's code is signed beyond identity and entitlements: the macOS hardened runtime
+/// (`ENABLE_HARDENED_RUNTIME = YES`). Xcode adds `-o runtime` only with a real identity; an
+/// ad-hoc "Sign to Run Locally" build gets no runtime flag (verified with xcodebuild 27.2).
+/// `ENABLE_HARDENED_RUNTIME = YES`.
+pub(super) fn hardened_runtime_requested(build_settings: &BTreeMap<String, String>) -> bool {
+    crate::pbxproj_build::setting_values::boolean_opt(build_settings, "ENABLE_HARDENED_RUNTIME")
+        == Some(true)
+}
+
+pub(super) fn target_sign_settings(
+    build_settings: &BTreeMap<String, String>,
+    platform: ApplePlatform,
+    material: &SigningMaterial,
+) -> SignSettings {
+    SignSettings {
+        hardened_runtime: platform == ApplePlatform::MacOs
+            && hardened_runtime_requested(build_settings)
+            && !material.is_adhoc(),
+        runtime_version_packed: None,
+    }
+}
+
+/// Signing settings the engine cannot reproduce: an `ENABLE_HARDENED_RUNTIME` value that is
+/// not a boolean, and, for device builds, `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO` (device
+/// signing takes entitlements from the profile; turning off Xcode's base entitlement injection,
+/// get-task-allow and the rest, is not reproduced).
+pub(super) fn sign_setting_issues(
+    build_settings: &BTreeMap<String, String>,
+    platform: ApplePlatform,
+) -> Vec<(String, String)> {
+    use crate::pbxproj_build::setting_values::boolean;
+    let mut out = Vec::new();
+    if let Err(v) = boolean(build_settings, "ENABLE_HARDENED_RUNTIME") {
+        out.push(("ENABLE_HARDENED_RUNTIME".to_string(), v));
+    }
+    if platform == ApplePlatform::Ios {
+        match boolean(build_settings, "CODE_SIGN_INJECT_BASE_ENTITLEMENTS") {
+            Ok(Some(false)) => out.push(("CODE_SIGN_INJECT_BASE_ENTITLEMENTS".into(), "NO".into())),
+            Err(v) => out.push(("CODE_SIGN_INJECT_BASE_ENTITLEMENTS".into(), v)),
+            Ok(_) => {}
+        }
+    }
+    out
+}
+
 pub(super) fn sign_bundle(
     bundle_dir: &Path,
     code_sign: bool,
     effective_team: &str,
     signing_material: &SigningMaterial,
+    settings: &SignSettings,
     mode: BundleSignMode<'_>,
 ) -> Result<SignBundleOutcome> {
     if !code_sign {
@@ -1122,11 +1184,12 @@ pub(super) fn sign_bundle(
             force_in_place,
         } => {
             if force_in_place {
-                sign_app_tree_pure(
+                sign_app_tree_with_settings(
                     bundle_dir,
                     effective_team,
                     entitlements_map,
                     signing_material,
+                    settings,
                 )?;
                 return Ok(SignBundleOutcome {
                     signed: true,
@@ -1157,11 +1220,12 @@ pub(super) fn sign_bundle(
             // Remove any incomplete/corrupt CAS entry so `atomic_commit_dir_to_cas` (which skips
             // when `cas_target.is_dir()`) replaces it with the freshly signed bundle.
             remove_corrupt_cas_bundle_dir(&signed_cas_dir);
-            sign_app_tree_pure(
+            sign_app_tree_with_settings(
                 bundle_dir,
                 effective_team,
                 entitlements_map,
                 signing_material,
+                settings,
             )?;
             let _ = atomic_commit_dir_to_cas(bundle_dir, &signed_cas_dir, PublishMeta::default());
             counters.miss_sign(format!("sign '{bundle_leaf}'"));
@@ -1182,6 +1246,7 @@ pub(super) fn sign_bundle(
             staged_dynamic_xcf,
             presigned_appex_touched,
             unsigned_nested_items,
+            unsigned_copies,
             app_entitlements,
             entitlements_map,
             cas_root,
@@ -1228,7 +1293,10 @@ pub(super) fn sign_bundle(
                 && !nested_changed
                 && !prev_signed_digest.is_empty()
                 && bundle_dir.join("_CodeSignature/CodeResources").is_file();
+            // The CodeResources-reusing fast path signs without settings; a hardened-runtime
+            // build re-signs the app item in full.
             let can_reuse_code_resources = nested_already_signed
+                && !settings.hardened_runtime
                 && binary_changed
                 && !resources_changed
                 && !info_changed
@@ -1244,11 +1312,12 @@ pub(super) fn sign_bundle(
             } else if nested_already_signed
                 && (binary_changed || resources_changed || info_changed || scripts_mutated_non_exec)
             {
-                sign_single_item_pure(
+                sign_single_item_with_settings(
                     bundle_dir,
                     effective_team,
                     app_entitlements,
                     signing_material,
+                    settings,
                 )?;
                 ("single-app", false)
             } else if !force_full_resign
@@ -1265,26 +1334,54 @@ pub(super) fn sign_bundle(
                         if let Some(e) = entitlements_map.get(item) {
                             sub_ent.insert(item.clone(), e.clone());
                         }
-                        sign_app_tree_pure(item, effective_team, &sub_ent, signing_material)?;
+                        sign_app_tree_with_settings(
+                            item,
+                            effective_team,
+                            &sub_ent,
+                            signing_material,
+                            settings,
+                        )?;
                     } else if item.is_file() {
-                        sign_single_item_pure(item, effective_team, None, signing_material)?;
+                        sign_single_item_with_settings(
+                            item,
+                            effective_team,
+                            None,
+                            signing_material,
+                            settings,
+                        )?;
                     }
                     Ok(())
                 })?;
-                sign_single_item_pure(
+                sign_single_item_with_settings(
                     bundle_dir,
                     effective_team,
                     app_entitlements,
                     signing_material,
+                    settings,
                 )?;
                 ("presigned-appex+single-app", true)
             } else {
-                sign_app_tree_pure(
+                sign_app_tree_with_settings(
                     bundle_dir,
                     effective_team,
                     entitlements_map,
                     signing_material,
+                    settings,
                 )?;
+                if !unsigned_copies.is_empty() {
+                    // The tree signer signs every nested code item; put the Copy Files items
+                    // without CodeSignOnCopy back as copied and seal the app over them again.
+                    for (item, dst) in &unsigned_copies {
+                        super::copy_files_embed::recopy(item, dst)?;
+                    }
+                    sign_single_item_with_settings(
+                        bundle_dir,
+                        effective_team,
+                        app_entitlements,
+                        signing_material,
+                        settings,
+                    )?;
+                }
                 ("full-tree", true)
             };
             if should_commit_cas && let Some(ref cas_dir) = signed_app_cas_dir {
@@ -1317,6 +1414,31 @@ pub(super) fn direct_keychain_hint_target(
 #[cfg(test)]
 mod tests {
     use super::direct_keychain_hint_target;
+
+    #[test]
+    fn hardened_runtime_is_signed_only_on_macos_with_a_real_identity() {
+        use super::target_sign_settings;
+        use xcloom_sign::SigningMaterial;
+        let on: std::collections::BTreeMap<String, String> =
+            [("ENABLE_HARDENED_RUNTIME".to_string(), "YES".to_string())].into();
+        // Ad-hoc "Sign to Run Locally": xcodebuild 27.2 passes no `-o runtime`.
+        assert!(
+            !target_sign_settings(&on, ApplePlatform::MacOs, &SigningMaterial::AdHoc)
+                .hardened_runtime
+        );
+        assert!(
+            !target_sign_settings(
+                &Default::default(),
+                ApplePlatform::MacOs,
+                &SigningMaterial::AdHoc
+            )
+            .hardened_runtime
+        );
+        assert!(
+            !target_sign_settings(&on, ApplePlatform::Ios, &SigningMaterial::AdHoc)
+                .hardened_runtime
+        );
+    }
     use xcloom_asc::IdentityScope;
     use xcloom_core::config::ApplePlatform;
 
@@ -1466,6 +1588,7 @@ mod tests {
             true,
             "",
             &SigningMaterial::AdHoc,
+            &xcloom_sign::SignSettings::default(),
             BundleSignMode::HostAppIncremental {
                 already_signed: false,
                 nested_changed: true,
@@ -1478,6 +1601,7 @@ mod tests {
                 staged_dynamic_xcf: false,
                 presigned_appex_touched: false,
                 unsigned_nested_items: vec![extkit_dir.clone(), plugin_dir.clone()],
+                unsigned_copies: Vec::new(),
                 app_entitlements: Some(app_ent.clone()),
                 entitlements_map: &ent_map,
                 cas_root: None,

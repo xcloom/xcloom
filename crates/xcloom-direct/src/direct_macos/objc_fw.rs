@@ -789,12 +789,13 @@ pub(super) fn build_c_source_compile_args(
         && !modules_disabled_by_flag
         && (is_objc_family || (src.language == SourceLanguage::Cpp && cxx_modules_setting));
 
+    let opt_flag = resolve_clang_opt_flag(&target.build_settings, spec.is_debug);
     let mut flags = vec![
         "-target".to_string(),
         spec.triple.to_string(),
         "-isysroot".to_string(),
         spec.sdk_path.display().to_string(),
-        resolve_clang_opt_flag(&target.build_settings, spec.is_debug),
+        opt_flag.clone(),
     ];
     if src.language != SourceLanguage::Assembly
         && let Some(lto_flag) = resolve_llvm_lto_mode(&target.build_settings).clang_flag()
@@ -826,6 +827,13 @@ pub(super) fn build_c_source_compile_args(
         && target_bool_setting(target, "GCC_NO_COMMON_BLOCKS").unwrap_or(false)
     {
         flags.push("-fno-common".into());
+    }
+    if src.language != SourceLanguage::Assembly {
+        flags.extend(super::clang_settings::clang_codegen_setting_flags(
+            &target.build_settings,
+            &src.language,
+            &opt_flag,
+        ));
     }
     if enable_modules {
         flags.push("-fmodules".into());
@@ -1073,6 +1081,7 @@ mod c_flags_tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
@@ -1080,6 +1089,7 @@ mod c_flags_tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),

@@ -350,6 +350,7 @@ fn failed_hot_reload_is_reported_once_with_one_next_step() {
         dylib_path: None,
         module_name: None,
         compiled_files: Vec::new(),
+        install_mode: None,
     };
     let (line, result) = hot_reload_outcome(&resp);
     assert_eq!(line, None, "a failure must not also print a summary line");
@@ -585,5 +586,67 @@ fn hot_without_reload_shows_a_tilde_path_and_the_next_step() {
     assert_eq!(
         format_hot_patch_text(&rebuild, Some(home)),
         "xcloom hot (direct): requires_full_rebuild=true (stored property added)\nnext: xcloom run"
+    );
+}
+
+#[test]
+fn a_device_or_mac_fallback_never_takes_a_booted_simulator() {
+    for plat in ["ios", "iphoneos", "macos"] {
+        assert_eq!(
+            fallback_simulator_udid(plat, None, || panic!("must not look for a simulator")),
+            None,
+            "{plat}"
+        );
+        assert_eq!(
+            fallback_simulator_udid(plat, Some("SIM-1"), || None),
+            None,
+            "{plat}"
+        );
+    }
+    assert_eq!(
+        fallback_simulator_udid("ios-simulator", Some(" SIM-1 "), || panic!(
+            "requested wins"
+        )),
+        Some("SIM-1".to_string())
+    );
+    assert_eq!(
+        fallback_simulator_udid("ios-simulator", None, || Some("BOOTED".into())),
+        Some("BOOTED".to_string())
+    );
+}
+
+#[test]
+fn the_token_of_an_agent_this_process_started_beats_a_stale_session_file() {
+    let td = tempfile::tempdir().unwrap();
+    fs::create_dir_all(td.path().join(".xcloom")).unwrap();
+    fs::write(
+        td.path().join(".xcloom/hot-session.json"),
+        r#"{"hot_port": 47123, "runner_token": "token-from-first-launch"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_loopback_token(47123, Some(td.path()), None).as_deref(),
+        Some("token-from-first-launch")
+    );
+    xcloom_canvas::register_hot_agent_token(47123, "token-after-relaunch");
+    let got = resolve_loopback_token(47123, Some(td.path()), None);
+    xcloom_canvas::unregister_hot_agent_token(47123);
+    assert_eq!(got.as_deref(), Some("token-after-relaunch"));
+}
+
+#[test]
+fn captures_for_a_device_or_mac_app_never_look_up_a_simulator() {
+    assert_eq!(
+        capture_simulator_udid(false, None, || panic!("must not look for a simulator")),
+        None
+    );
+    assert_eq!(capture_simulator_udid(false, Some("SIM-1"), || None), None);
+    assert_eq!(
+        capture_simulator_udid(true, None, || Some("BOOTED".into())),
+        Some("BOOTED".to_string())
+    );
+    assert_eq!(
+        capture_simulator_udid(true, Some("SIM-1"), || panic!("given wins")),
+        Some("SIM-1".to_string())
     );
 }

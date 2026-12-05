@@ -706,6 +706,21 @@ impl UxExploreBackend for LiveSimExploreBackend {
     }
 }
 
+/// Slim plan for the simulator `ux explore` / `ux session start` lease, through the one
+/// resolver ([`crate::boot::resolve_slim_plan`]): `--stock` decides, else the `--app` bundle,
+/// else the default profile. Analysis problems are printed and leave the default profile.
+pub(crate) fn explore_slim_plan(app: Option<&Path>, stock: bool) -> crate::boot::ResolvedSlimPlan {
+    let resolved = crate::boot::resolve_slim_plan(crate::boot::SlimPlanInputs {
+        explicit: stock.then_some(None),
+        app_bundles: app.filter(|a| a.is_dir()).into_iter().collect(),
+        ..Default::default()
+    });
+    for w in &resolved.warnings {
+        eprintln!("xcloom: warning: {w}");
+    }
+    resolved
+}
+
 /// Top-level live `xcloom ux explore` entrypoint: auto-leases (unless `--udid` is given),
 /// optionally installs `--app`, runs deterministic APFS CoW exploration, cleans up temporary
 /// snapshots unless `--keep-snapshots`, and ALWAYS releases/shuts down any leased simulator.
@@ -729,6 +744,7 @@ pub fn run_ux_explore_with_cancel(
         _ => bail!("xcloom ux explore requires --bundle-id <BUNDLE_ID> or --app <PATH.app>"),
     };
 
+    let mut slim_source = None;
     let (udid, device_name, iphone_duo, mut lease_guard) = match opts
         .udid
         .as_deref()
@@ -756,6 +772,9 @@ pub fn run_ux_explore_with_cancel(
             req.runtime_filter = opts.runtime.clone();
             req.min_os = opts.min_os.clone();
             req.slim = !opts.stock;
+            let resolved = explore_slim_plan(opts.app.as_deref(), opts.stock);
+            req.slim_plan = resolved.plan;
+            slim_source = Some(resolved.source);
             req.wait_secs = opts.wait_secs;
             let lease = lease_simulator_request(&req)?;
             let guard = HeldLease::new(&lease);
@@ -880,6 +899,7 @@ pub fn run_ux_explore_with_cancel(
         graph.cow_stats.warnings.push(note);
     }
     graph.released_and_shut_down = released_and_shut_down;
+    graph.slim_source = slim_source;
     write_bytes_atomic(&graph.graph_path, &serde_json::to_vec_pretty(&graph)?)?;
     Ok(graph)
 }

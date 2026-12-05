@@ -322,6 +322,34 @@ fn open_event_log(path: &Path) -> Result<fs::File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
+/// An exclusive `flock` on a lock file, held until dropped. Threads of one process that each
+/// call [`lock_exclusive`] wait for each other too (each opens its own descriptor).
+pub(crate) struct ExclusiveLock {
+    // Dropped first: unlock, then close.
+    _guard: LogLock,
+    _file: fs::File,
+}
+
+/// Lock `path` (created `0600` when missing, never through a symlink), waiting for the holder.
+pub(crate) fn lock_exclusive(path: &Path) -> Result<ExclusiveLock> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("opening lock file {}", path.display()))?;
+    let guard = LogLock::acquire(&file, path)?;
+    Ok(ExclusiveLock {
+        _guard: guard,
+        _file: file,
+    })
+}
+
 /// Exclusive `flock` on the log, released on drop (the descriptor outlives the guard).
 struct LogLock {
     #[cfg(unix)]
@@ -329,7 +357,8 @@ struct LogLock {
 }
 
 impl LogLock {
-    fn acquire(file: &fs::File) -> Result<Self> {
+    /// Lock `file`, the open lock file at `path` (named in the error).
+    fn acquire(file: &fs::File, path: &Path) -> Result<Self> {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -337,13 +366,14 @@ impl LogLock {
             // SAFETY: `fd` is an open descriptor owned by `file`, which the caller keeps open
             // for the life of the guard.
             if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-                return Err(std::io::Error::last_os_error()).context("locking events.jsonl");
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("locking {}", path.display()));
             }
             Ok(Self { fd })
         }
         #[cfg(not(unix))]
         {
-            let _ = file;
+            let _ = (file, path);
             Ok(Self {})
         }
     }
@@ -368,7 +398,7 @@ pub(crate) fn append_artifact_event(
 ) -> Result<u64> {
     let path = artifacts_dir.join(ARTIFACT_EVENTS_FILE);
     let mut file = open_event_log(&path)?;
-    let _lock = LogLock::acquire(&file)?;
+    let _lock = LogLock::acquire(&file, &path)?;
     let mut raw = Vec::new();
     file.seek(SeekFrom::Start(0))?;
     file.read_to_end(&mut raw)

@@ -1600,12 +1600,22 @@ fn slim_daemon_list_has_no_duplicates_preserves_critical_services_and_matches_si
         "com.apple.storekitd",
         "com.apple.usernotificationsd",
         "com.apple.coredatad",
-        "com.apple.chronod",
         "com.apple.assetsd",
     ] {
         assert!(
             !seen.contains(preserved),
             "critical or bootstatus-required daemon must NOT be in SLIM_DISABLED_DAEMONS: {preserved}"
+        );
+    }
+    // Widgets are off by default; app analysis keeps them for apps that use them.
+    for widget_daemon in [
+        "com.apple.chronod",
+        "com.apple.liveactivitiesd",
+        "com.apple.PosterBoard",
+    ] {
+        assert!(
+            seen.contains(widget_daemon),
+            "{widget_daemon} must be in SLIM_DISABLED_DAEMONS"
         );
     }
 
@@ -2280,7 +2290,8 @@ fn app_analyzer_handles_project_dirs_and_fails_closed_on_missing_path() {
     }
     assert!(plan.disabled_categories.contains(&"icloud".to_string()));
 
-    // Empty directory with zero recognizable artifacts falls back conservatively (keeps widgets/store/photos).
+    // Empty directory with zero recognizable artifacts falls back conservatively (keeps
+    // store/photos; widgets stay off without evidence).
     let empty_dir = td.path().join("EmptyDir");
     fs::create_dir_all(&empty_dir).unwrap();
     let empty_plan = analyze_app_slim_requirements(&empty_dir, &SlimPolicy::default()).unwrap();
@@ -2290,7 +2301,7 @@ fn app_analyzer_handles_project_dirs_and_fails_closed_on_missing_path() {
         .iter()
         .map(|k| k.id.as_str())
         .collect();
-    assert!(empty_kept.contains(&"widgets"));
+    assert!(!empty_kept.contains(&"widgets"));
     assert!(empty_kept.contains(&"store"));
     assert!(empty_kept.contains(&"photos"));
 }
@@ -2638,12 +2649,54 @@ fn app_analyzer_maps_swiftui_overlays_new_frameworks_image_picker_and_guards_sym
         .iter()
         .map(|k| k.id.as_str())
         .collect();
-    for expected in ["store", "widgets", "photos"] {
+    for expected in ["store", "photos"] {
         assert!(
             big_kept.contains(&expected),
             "truncated project scan must preserve '{expected}', got {big_kept:?}"
         );
     }
+    assert!(
+        !big_kept.contains(&"widgets"),
+        "a truncated scan does not keep widgets without evidence: {big_kept:?}"
+    );
+
+    // The same truncated walk next to a built app: the app's linked frameworks decide, and the
+    // walk's cap does not bring back the categories the app does not use.
+    let built = td.path().join("Built.app");
+    fs::create_dir_all(&built).unwrap();
+    fs::write(
+        built.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.built</string>
+  <key>CFBundleExecutable</key><string>Built</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    fs::write(
+        built.join("Built"),
+        build_test_macho64_with_dylibs_and_entitlements(
+            &[(
+                LC_LOAD_DYLIB,
+                "/System/Library/Frameworks/UIKit.framework/UIKit",
+            )],
+            None,
+        ),
+    )
+    .unwrap();
+    let (both, truncated) = app_analyzer::analyze_paths_with_max_source_files(
+        &[&built, &big_repo],
+        &SlimPolicy::default(),
+        16,
+    )
+    .unwrap();
+    assert!(truncated, "the repo walk must hit its cap in this test");
+    let both_kept: Vec<&str> = both.kept_categories.iter().map(|k| k.id.as_str()).collect();
+    assert!(
+        both_kept.is_empty(),
+        "a truncated walk must not undo the app's evidence: {both_kept:?}"
+    );
 }
 
 #[test]
@@ -2964,4 +3017,38 @@ fn a_bounded_runner_stops_a_command_that_does_not_return() {
     let ok = runner.run("/bin/echo", &["listed".to_string()]).unwrap();
     assert!(ok.success);
     assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "listed");
+}
+
+#[test]
+fn an_unreadable_app_dir_does_not_count_as_app_evidence() {
+    // A `.app` directory with nothing readable in it next to a repository walk that hits its
+    // cap: nothing vouches for what the app links, so the default-kept categories stay on.
+    let td = tempfile::tempdir().unwrap();
+    let empty_app = td.path().join("Broken.app");
+    fs::create_dir_all(&empty_app).unwrap();
+    let repo = td.path().join("Repo");
+    fs::create_dir_all(repo.join("Sources")).unwrap();
+    fs::write(
+        repo.join("Package.swift"),
+        "// swift-tools-version: 6.0\nlet package = Package(name: \"Repo\")\n",
+    )
+    .unwrap();
+    for i in 0..5 {
+        fs::write(
+            repo.join(format!("Sources/F{i}.swift")),
+            "import Foundation\n",
+        )
+        .unwrap();
+    }
+    let (plan, truncated) = app_analyzer::analyze_paths_with_max_source_files(
+        &[&empty_app, &repo],
+        &SlimPolicy::default(),
+        2,
+    )
+    .unwrap();
+    assert!(truncated);
+    let kept: Vec<&str> = plan.kept_categories.iter().map(|k| k.id.as_str()).collect();
+    for want in ["store", "photos"] {
+        assert!(kept.contains(&want), "{want} missing from {kept:?}");
+    }
 }

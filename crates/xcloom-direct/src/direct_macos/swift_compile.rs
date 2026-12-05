@@ -174,7 +174,9 @@ where
         .record_miss_example(format!("Swift target '{}'", spec.target.name));
 
     let mut workdir = prepare::prepare_swift_workdir(&cctx, &inputs)?;
+    // The two-pass frontend path does not write module interfaces; swiftc does.
     let try_frontend_2pass = cctx.is_debug_onone
+        && !inputs.emit_interface
         && ctx.tc.swift_frontend_bin.is_some()
         && (inputs.use_incremental || spec.emit_module)
         && !workdir.rel_swift_inputs.is_empty();
@@ -269,6 +271,13 @@ fn run_swiftc_fallback(
         cmd_args.push("-emit-module".into());
         cmd_args.push("-emit-module-path".into());
         cmd_args.push(format!("../{sm_rel}"));
+        if inputs.emit_interface {
+            let stem = sm_rel.trim_end_matches(".swiftmodule");
+            cmd_args.push("-emit-module-interface-path".into());
+            cmd_args.push(format!("../{stem}.swiftinterface"));
+            cmd_args.push("-emit-private-module-interface-path".into());
+            cmd_args.push(format!("../{stem}.private.swiftinterface"));
+        }
     }
     if let Some(ref hdr_rel) = workdir.objc_header_rel {
         cmd_args.push("-emit-objc-header".into());

@@ -280,7 +280,7 @@ pub(crate) fn server_instructions(profile: McpProfile) -> String {
         McpProfile::Full => "This server lists every tool and argument (profile `full`); `xcloom mcp --profile core` lists a smaller set, and every tool stays callable under either profile.".to_string(),
     };
     format!(
-        "Start with xcloom_build, xcloom_test, xcloom_sim and xcloom_hot; when something fails, pass the error text or build to xcloom_explain and read xcloom_logs or xcloom_crash. {listing} Simulators are shared with other agents on this machine, so shut down or release the ones you booted or leased when you finish. Results leave out null and empty fields and are capped to XCLOOM_MCP_MAX_OUTPUT_BYTES (16384 bytes by default); pass `full_output: true` for the whole, unmodified result."
+        "Start with xcloom_build, xcloom_test, xcloom_sim and xcloom_hot; when something fails, pass the error text or build to xcloom_explain and read xcloom_logs or xcloom_crash. {listing} When xcloom_hot, xcloom_build or xcloom_tunnel returns `device_feedback`, the user circled something in the .dev app on their iPhone: read each screenshot and act on the note. Simulators are shared with other agents on this machine, so shut down or release the ones you booted or leased when you finish. Results leave out null and empty fields and are capped to XCLOOM_MCP_MAX_OUTPUT_BYTES (16384 bytes by default); pass `full_output: true` for the whole, unmodified result."
     )
 }
 
@@ -527,6 +527,16 @@ pub fn tool_payload_failure(name: &str, args: &Value, text: &str) -> Option<Stri
 
 /// A tool result, plus a last text item telling the user to restart the server when the
 /// `xcloom` executable on disk changed since it started (see [`exe_stamp`]).
+/// [`tool_call_result`], then move the feedback cursors for the `device_feedback` the rendered
+/// reply carries (compaction or the output cap may have dropped it; then nothing moves).
+pub(crate) fn finish_tool_result(name: &str, args: &Value, res: Result<String>) -> Value {
+    let result = tool_call_result(name, args, res);
+    if let Some(text) = result["content"][0]["text"].as_str() {
+        crate::preview_live::feedback_inbox::mark_delivered(text);
+    }
+    result
+}
+
 pub(crate) fn tool_call_result(name: &str, args: &Value, res: Result<String>) -> Value {
     let mut result = tool_call_result_inner(name, args, res);
     if let (Some(warning), Some(content)) = (
@@ -636,7 +646,57 @@ async fn dispatch_tool_with_cancel(
     if name == TEST_HANG_TOOL && test_hooks_enabled() {
         std::future::pending::<()>().await;
     }
-    Box::pin(dispatch_mcp_tool_call_with_cancel(name, args, cancel_ctx)).await
+    let roots = matches!(name, "xcloom_hot" | "xcloom_build" | "xcloom_tunnel")
+        .then(|| feedback_roots(&args))
+        .unwrap_or_default();
+    let out = Box::pin(dispatch_mcp_tool_call_with_cancel(name, args, cancel_ctx)).await?;
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    // Peek only: the cursors move once the reply the agent gets carries the feedback
+    // ([`finish_tool_result`]).
+    let unread: Vec<_> = roots
+        .iter()
+        .flat_map(|r| crate::preview_live::feedback_inbox::peek_unread_in(r))
+        .collect();
+    Ok(attach_device_feedback(out, &unread))
+}
+
+/// Project roots whose `preview --live` feedback an MCP reply reports: the call's `repo_dir` /
+/// `repo` and the server's working directory, canonical and without repeats.
+fn feedback_roots(args: &Value) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let named = ["repo_dir", "repo"]
+        .iter()
+        .filter_map(|k| args[*k].as_str())
+        .map(PathBuf::from);
+    for r in named.chain(std::env::current_dir().ok()) {
+        if let Ok(c) = std::fs::canonicalize(&r)
+            && !roots.contains(&c)
+        {
+            roots.push(c);
+        }
+    }
+    roots
+}
+
+/// The tool's JSON reply with `device_feedback` (unread Circle & Pin feedback from the `.dev`
+/// app) added when there is any. A reply that is not a JSON object is returned as it is. Pure.
+pub(crate) fn attach_device_feedback(
+    out: String,
+    unread: &[crate::preview_live::feedback_inbox::UnreadFeedback],
+) -> String {
+    if unread.is_empty() {
+        return out;
+    }
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&out) else {
+        return out;
+    };
+    obj.insert(
+        "device_feedback".to_string(),
+        crate::preview_live::feedback_inbox::summary_json(unread),
+    );
+    serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or(out)
 }
 
 /// Handles one parsed message inline (tool calls are awaited before returning).
@@ -648,7 +708,7 @@ pub async fn handle_mcp_request(req: &Value, tools: &Value) -> Option<Value> {
         Incoming::Ignore | Incoming::Cancel(_) => None,
         Incoming::Call { id, name, args, .. } => {
             let res = dispatch_tool(&name, args.clone()).await;
-            Some(rpc_result(id, tool_call_result(&name, &args, res)))
+            Some(rpc_result(id, finish_tool_result(&name, &args, res)))
         }
     }
 }
@@ -1448,30 +1508,28 @@ async fn dispatch_mcp_tool_call_with_cancel(
                 Some(_) => bail!("argument `{field}` must be an array of strings"),
             }
         };
-        let resolve_mcp_slim_plan = |stock: bool| -> Result<Option<AppSlimPlan>> {
-            let profile_path = args_obj
-                .get("profile_path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            let keep_cats = parse_string_list_arg("keep_categories")?;
-            let disable_cats = parse_string_list_arg("disable_categories")?;
-            let keep_daemons = parse_string_list_arg("keep_daemons")?;
-            let policy = SlimPolicy::from_profile_and_overrides(
-                profile_path.as_deref(),
-                &keep_cats,
-                &disable_cats,
-                &keep_daemons,
-            )?;
-            let for_path = args_obj
-                .get("for_path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            xcloom_sim::resolve_requested_slim_plan(&policy, for_path.as_deref(), stock)
-        };
+        let resolve_mcp_slim_plan =
+            |stock: bool| -> Result<(Option<AppSlimPlan>, xcloom_sim::SlimPlanSource)> {
+                let flags = crate::args::SimSlimFlags {
+                    for_path: args_obj
+                        .get("for_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from),
+                    profile: args_obj
+                        .get("profile_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from),
+                    keep_category: parse_string_list_arg("keep_categories")?,
+                    disable_category: parse_string_list_arg("disable_categories")?,
+                    keep: parse_string_list_arg("keep_daemons")?,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                crate::sim_launch_cli::resolve_boot_slim_plan(&flags, stock, &cwd)
+            };
         match act {
             "status" => Ok(serde_json::to_string_pretty(
                 &crate::sim_status_cli::collect_sim_status_report()?,
@@ -1533,9 +1591,13 @@ async fn dispatch_mcp_tool_call_with_cancel(
             }
             "boot" => {
                 let stock = args_obj["stock"].as_bool().unwrap_or(false);
-                let plan = resolve_mcp_slim_plan(stock)?;
+                let (plan, slim_source) = resolve_mcp_slim_plan(stock)?;
                 let rep = boot_simulator_report_with_plan(udid, !stock, true, plan)?;
-                Ok(serde_json::to_string_pretty(&rep)?)
+                let doc = crate::sim_launch_cli::with_slim_source(
+                    serde_json::to_value(&rep)?,
+                    &slim_source,
+                )?;
+                Ok(serde_json::to_string_pretty(&doc)?)
             }
             "shutdown" => {
                 let caller = xcloom_sim::lease::Caller::resolve(args_obj["lease_token"].as_str())?;
@@ -1575,7 +1637,7 @@ async fn dispatch_mcp_tool_call_with_cancel(
                 } else {
                     Some(owner_pid.unwrap_or_else(std::process::id))
                 };
-                let plan = resolve_mcp_slim_plan(stock)?;
+                let (plan, slim_source) = resolve_mcp_slim_plan(stock)?;
                 let mut req = LeaseRequest::new(dt, owner, ttl_secs);
                 req.runtime_filter = args_obj["runtime"].as_str().map(String::from);
                 req.min_os = args_obj["min_os"].as_str().map(String::from);
@@ -1587,7 +1649,11 @@ async fn dispatch_mcp_tool_call_with_cancel(
                     .token()
                     .cloned();
                 let handover = xcloom_sim::lease::lease_simulator_for_handover(&req)?;
-                Ok(serde_json::to_string_pretty(&handover)?)
+                let doc = crate::sim_launch_cli::with_slim_source(
+                    serde_json::to_value(&handover)?,
+                    &slim_source,
+                )?;
+                Ok(serde_json::to_string_pretty(&doc)?)
             }
             "lease_list" => {
                 let views = xcloom_sim::list_lease_views()?;
@@ -2092,6 +2158,7 @@ async fn dispatch_mcp_tool_call_with_cancel(
                             .as_bool()
                             .unwrap_or(false),
                         first: act_opts.first,
+                        strict_coverage: args_obj["strict_coverage"].as_bool().unwrap_or(false),
                     },
                 };
                 let rep = run_sim_assert(&req)?;
@@ -2768,7 +2835,7 @@ async fn run_tool_call(
             Err(e) => Some(crate::output::error_code(e).to_string()),
             Ok(_) => None,
         };
-        let result_val = tool_call_result(&name, &args, res);
+        let result_val = finish_tool_result(&name, &args, res);
         let is_error = result_val["isError"].as_bool().unwrap_or(false);
         let final_err_code = if is_error {
             err_code.or_else(|| Some(TOOL_FAILED_CODE.to_string()))
@@ -2918,7 +2985,7 @@ async fn run_canvas_record_clip_tool_call_with_runner<F>(
             }
             let send_resp = ctx
                 .tx
-                .send(rpc_result(id, tool_call_result(&name, &args, res)));
+                .send(rpc_result(id, finish_tool_result(&name, &args, res)));
             drop(send_resp);
         }
         RecordCallEvent::Cancelled => {
@@ -3138,7 +3205,12 @@ pub async fn run_mcp_stdio(profile: McpProfile) -> Result<()> {
     }
 
     while calls.join_next().await.is_some() {}
-    let abandoned = ctx.busy_workers.load(Ordering::SeqCst);
+    // End of input: stop the OTA servers, tunnels and live preview sessions this server started,
+    // so no cloudflared, room or `active-tunnel.json` outlives it and the runtime has nothing
+    // left to wait for. Services that do not stop in time count as abandoned.
+    let unstopped =
+        crate::ota_cli::stop_all_mcp_services_on_exit(crate::ota_cli::MCP_EXIT_STOP_BUDGET).await;
+    let abandoned = ctx.busy_workers.load(Ordering::SeqCst) + unstopped;
     drop(ctx);
     drop(tx);
     let _ = writer.await;

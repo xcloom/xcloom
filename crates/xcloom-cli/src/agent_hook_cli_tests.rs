@@ -72,6 +72,7 @@ fn resp() -> HotReloadResponse {
         dylib_path: None,
         module_name: None,
         compiled_files: Vec::new(),
+        install_mode: None,
     }
 }
 
@@ -656,4 +657,62 @@ fn device_room_reply_table() {
     ] {
         assert_eq!(device_room_from_reply(reply), want, "{reply:?}");
     }
+}
+
+/// Unread device feedback rides on the hook's output: added to a reload report's context (a
+/// blocking report keeps its reason), or alone under the event that ran.
+#[test]
+fn feedback_is_merged_into_the_hook_output() {
+    assert_eq!(merge_feedback(None, "UserPromptSubmit", None), None);
+    let alone = merge_feedback(None, "UserPromptSubmit", Some("new pin".into())).unwrap();
+    let v: Value = serde_json::from_str(&alone).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "new pin");
+
+    let patched = r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"xcloom hot: patched A.swift in 0.4s"}}"#;
+    let merged =
+        merge_feedback(Some(patched.into()), "PostToolUse", Some("new pin".into())).unwrap();
+    let v: Value = serde_json::from_str(&merged).unwrap();
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        "xcloom hot: patched A.swift in 0.4s\n\nnew pin"
+    );
+    assert_eq!(
+        merge_feedback(Some(patched.into()), "PostToolUse", None).as_deref(),
+        Some(patched)
+    );
+
+    let block = r#"{"decision":"block","reason":"xcloom hot: A.swift:3: error: x"}"#;
+    let v: Value = serde_json::from_str(
+        &merge_feedback(Some(block.into()), "PostToolUse", Some("pin".into())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["decision"], "block");
+    assert_eq!(v["reason"], "xcloom hot: A.swift:3: error: x");
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "pin");
+}
+
+#[test]
+fn the_event_and_the_project_roots_come_from_the_hook_input() {
+    let td = tempfile::tempdir().unwrap();
+    let cwd = td.path().join("app");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let raw =
+        serde_json::to_vec(&json!({"hook_event_name": "UserPromptSubmit", "cwd": cwd})).unwrap();
+    assert_eq!(hook_event_name(&raw).as_deref(), Some("UserPromptSubmit"));
+    assert_eq!(hook_event_name(b"{}"), None);
+    assert_eq!(hook_event_name(b"not json"), None);
+    let canon = std::fs::canonicalize(&cwd).unwrap();
+    assert_eq!(
+        feedback_roots(Some(&raw), Some(&cwd)),
+        vec![canon.clone()],
+        "no repeats"
+    );
+    let other = std::fs::canonicalize(td.path()).unwrap();
+    assert_eq!(
+        feedback_roots(Some(&raw), Some(td.path())),
+        vec![other, canon]
+    );
+    assert!(feedback_roots(None, None).is_empty());
 }

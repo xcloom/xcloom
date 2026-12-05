@@ -1,5 +1,6 @@
 //! Local build pipeline orchestration (`xcloom build/archive/testflight --local`).
 
+mod archive_check;
 pub mod cas_push_overlap;
 pub mod direct;
 mod engine;
@@ -33,7 +34,10 @@ pub(crate) use engine_select::may_resolve_into_shared_spm_store;
 pub(crate) use engine_select::{
     may_publish_shared_source_packages, select_local_engine_with_spm_preflight,
 };
-pub use engine_select::{LocalEnginePreflightInput, LocalEnginePreflightOutcome};
+pub use engine_select::{
+    xcodebuild_only_reason, LocalEnginePreflightInput, LocalEnginePreflightOutcome,
+    XcodebuildOnlySwitches,
+};
 #[cfg(test)]
 pub use framework_env::check_local_framework_prerequisites;
 #[cfg(test)]

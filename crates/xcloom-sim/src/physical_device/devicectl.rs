@@ -91,7 +91,11 @@ impl Devicectl {
     }
 
     fn list_devices(&self) -> Result<Vec<PhysicalDevice>> {
-        let v = self.json(&["list", "devices"], QUERY_TIMEOUT)?;
+        self.list_devices_within(QUERY_TIMEOUT)
+    }
+
+    fn list_devices_within(&self, limit: Duration) -> Result<Vec<PhysicalDevice>> {
+        let v = self.json(&["list", "devices"], limit)?;
         parse_devicectl_devices_json(&v.to_string())
     }
 
@@ -304,6 +308,11 @@ pub fn select_physical_device_id_from_list(
 
 pub fn list_physical_devices() -> Result<Vec<PhysicalDevice>> {
     Devicectl::system()?.list_devices()
+}
+
+/// [`list_physical_devices`], with `devicectl` killed after `limit`.
+pub fn list_physical_devices_within(limit: Duration) -> Result<Vec<PhysicalDevice>> {
+    Devicectl::system()?.list_devices_within(limit)
 }
 
 pub fn resolve_physical_device_id(device_query: &str) -> Result<String> {

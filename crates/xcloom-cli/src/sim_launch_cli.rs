@@ -22,17 +22,17 @@ use xcloom_sim::{
     hydrate_simulator_app_container, list_lease_views, list_sim_devices_filtered,
     parse_capture_manifest_file, parse_lat_lon, parse_simctl_launched_pid,
     reap_expired_leases_once, render_sim_assert_human, resolve_requested_slim_plan,
-    run_reap_daemon, run_sim_assert, run_sim_capture, run_sim_flow, run_sim_flow_with_options,
-    serve_sim_daemon, sim_act_with_telemetry, sim_fold, sim_install_app, sim_launch_app,
-    sim_location_clear, sim_location_route, sim_location_set, sim_open_url_report,
+    resolve_slim_plan, run_reap_daemon, run_sim_assert, run_sim_capture, run_sim_flow,
+    run_sim_flow_with_options, serve_sim_daemon, sim_act_with_telemetry, sim_fold, sim_install_app,
+    sim_launch_app, sim_location_clear, sim_location_route, sim_location_set, sim_open_url_report,
     sim_press_button, sim_press_key, sim_privacy, sim_push_apns, sim_recent_logs,
     sim_rotate_orientation, sim_set_hinge_angle, sim_set_locale, sim_unfold,
     sim_wait_for_selector_on_display, validate_explicit_sim_udid, verify_ios_simulator_dylib_file,
     verify_sim_app_installed, ActionOutcome, AppSlimPlan, BootReport, DaemonRequest, LeaseRequest,
     SimActOptions, SimActionKind, SimAssertRequest, SimAssertSpec, SimCaptureOptions,
     SimDaemonClient, SimFlowOptions, SimFlowStep, SimInstrumentedLaunchSpec, SimListFilter,
-    SimOrientation, SimScreenshotReport, SimVideoRecordOptions, SlimPolicy, SlimProfilesCatalog,
-    UiTreeFilterOptions,
+    SimOrientation, SimScreenshotReport, SimVideoRecordOptions, SlimPlanInputs, SlimPlanSource,
+    SlimPolicy, SlimProfilesCatalog, UiTreeFilterOptions,
 };
 
 /// The `sim assert --json` / MCP document: the report with the shared `error` object when an
@@ -189,6 +189,55 @@ fn resolve_slim_plan_from_flags(flags: &SimSlimFlags, stock: bool) -> Result<Opt
         &flags.keep,
     )?;
     resolve_requested_slim_plan(&policy, flags.for_path.as_deref(), stock)
+}
+
+/// The slim plan of `sim boot` / `sim lease` and where it came from, through the one resolver
+/// ([`xcloom_sim::resolve_slim_plan`]): the flags when `--stock` or any slim flag is given, else
+/// the app of `.xcloom/hot-session.json` in `cwd`, else the iOS project in `cwd`. Analysis
+/// problems are printed to stderr and leave the default profile.
+pub(crate) fn resolve_boot_slim_plan(
+    flags: &SimSlimFlags,
+    stock: bool,
+    cwd: &Path,
+) -> Result<(Option<AppSlimPlan>, SlimPlanSource)> {
+    let flagged = stock
+        || flags.for_path.is_some()
+        || flags.profile.is_some()
+        || !flags.keep_category.is_empty()
+        || !flags.disable_category.is_empty()
+        || !flags.keep.is_empty();
+    let explicit = if flagged {
+        Some(resolve_slim_plan_from_flags(flags, stock)?)
+    } else {
+        None
+    };
+    let hot_app = if flagged {
+        None
+    } else {
+        crate::hot_reload_cli::load_hot_session_state(cwd)
+            .and_then(|state| state.app_path)
+            .map(|p| if p.is_relative() { cwd.join(p) } else { p })
+    };
+    let project = (!flagged && xcloom_frameworks::detect_project(cwd).is_ok()).then_some(cwd);
+    let resolved = resolve_slim_plan(SlimPlanInputs {
+        explicit,
+        app_bundles: Vec::new(),
+        hot_session_app: hot_app.as_deref(),
+        hot_session_app_exists: hot_app.as_deref().is_some_and(Path::is_dir),
+        project_dir: project,
+    });
+    for w in &resolved.warnings {
+        eprintln!("xcloom: {w}");
+    }
+    Ok((resolved.plan, resolved.source))
+}
+
+/// `value` (a JSON object) with `slim_source` added.
+pub(crate) fn with_slim_source(mut value: Value, source: &SlimPlanSource) -> Result<Value> {
+    if let Value::Object(map) = &mut value {
+        map.insert("slim_source".into(), serde_json::to_value(source)?);
+    }
+    Ok(value)
 }
 
 fn print_slim_profiles_catalog(cat: &SlimProfilesCatalog) {
@@ -360,13 +409,15 @@ pub(crate) async fn run_sim_sub(sub: SimSub, cli_out: Output) -> Result<()> {
             let (effective_udid, effective_stock) =
                 resolve_sim_boot_with_repo_defaults(&udid, stock, &cwd);
             crate::telemetry::record_sim_slim_mode(effective_stock, slim_flags.for_path.is_some());
-            let plan = resolve_slim_plan_from_flags(&slim_flags, effective_stock)?;
+            let (plan, slim_source) = resolve_boot_slim_plan(&slim_flags, effective_stock, &cwd)?;
             let rep =
                 boot_simulator_report_with_plan(&effective_udid, !effective_stock, true, plan)?;
             if cli_out.json_with(sub_json) {
-                crate::emit_json_line(serde_json::to_string_pretty(&rep)?);
+                let doc = with_slim_source(serde_json::to_value(&rep)?, &slim_source)?;
+                crate::emit_json_line(serde_json::to_string_pretty(&doc)?);
             } else {
                 print_boot_report(&rep);
+                println!("  slim plan from: {}", slim_source.describe());
             }
         }
         SimSub::Shutdown { udid, lease_token } => {
@@ -469,7 +520,8 @@ pub(crate) async fn run_sim_sub(sub: SimSub, cli_out: Output) -> Result<()> {
                 } else {
                     owner_pid.or_else(default_lease_owner_pid)
                 };
-                let plan = resolve_slim_plan_from_flags(&slim_flags, effective_stock)?;
+                let (plan, slim_source) =
+                    resolve_boot_slim_plan(&slim_flags, effective_stock, &cwd)?;
                 let mut req = LeaseRequest::new(
                     &effective_device_type,
                     owner,
@@ -492,7 +544,8 @@ pub(crate) async fn run_sim_sub(sub: SimSub, cli_out: Output) -> Result<()> {
                     );
                 }
                 if as_json {
-                    crate::emit_json_line(serde_json::to_string_pretty(&handover)?);
+                    let doc = with_slim_source(serde_json::to_value(&handover)?, &slim_source)?;
+                    crate::emit_json_line(serde_json::to_string_pretty(&doc)?);
                 } else {
                     let owner_desc = if lease.owner_pid == 0 {
                         "no owner process (TTL only)".to_string()
@@ -520,6 +573,7 @@ pub(crate) async fn run_sim_sub(sub: SimSub, cli_out: Output) -> Result<()> {
                     if let Some(ref sp) = lease.slim_plan {
                         println!("  slim_plan: {}", sp.format_inline());
                     }
+                    println!("  slim plan from: {}", slim_source.describe());
                     if !handover.disabled_categories.is_empty() {
                         println!(
                             "  disabled categories: {}",
@@ -577,6 +631,7 @@ pub(crate) async fn run_sim_sub(sub: SimSub, cli_out: Output) -> Result<()> {
                 not_exists,
                 text_contains,
                 no_truncation,
+                strict_coverage,
                 no_crashes,
                 no_error_logs,
                 app,
@@ -603,6 +658,7 @@ pub(crate) async fn run_sim_sub(sub: SimSub, cli_out: Output) -> Result<()> {
                     no_error_logs,
                     include_private_views,
                     first,
+                    strict_coverage,
                 },
             };
             let report = run_sim_assert(&req)?;

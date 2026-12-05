@@ -1612,6 +1612,7 @@ fn failed_simulator_shutdown_only_fails_the_run_with_shutdown_after() {
         shut_down: false,
         kept_running_reason: None,
         shutdown_error: Some("simctl shutdown failed".into()),
+        slim_source: None,
     };
 
     let mut lenient = parse_test_output("direct", true, "", 0.1, Vec::new(), None);

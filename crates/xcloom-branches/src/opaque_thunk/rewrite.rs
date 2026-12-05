@@ -123,15 +123,47 @@ pub fn rewrite_swiftui_opaque_bodies(source: &str) -> Result<OpaqueBodyRewrite> 
     })
 }
 
+/// Whether the file imports SwiftUI at the top level (`import SwiftUI`, also after attributes
+/// such as `@_exported` or `@preconcurrency`).
+fn imports_swiftui_at_top_level(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        match &t.kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => depth = depth.saturating_sub(1),
+            TokenKind::Ident(s) if depth == 0 && s == "import" => {
+                if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(m)) if m == "SwiftUI")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Opt-in `.dev` SwiftUI body rewriter that wraps `var body: some View` in fixed-size `AnyView`
 /// AND attaches `XCLoomSourceTag` (`#fileID:#line` + enclosing view type) via passive UIKit
 /// frame anchor + `.accessibilityIdentifier` so Circle & Voice Pin maps screen rects to `(file, line, view_type)`.
+///
+/// Left as they are: a file that does not `import SwiftUI` at the top level, and a body with a
+/// `return` anywhere inside it (wrapping it in a result-builder `Group` would change what it
+/// returns or stop it compiling).
 pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
     source: &str,
     file_id_hint: Option<&str>,
 ) -> Result<SourceTaggedBodyRewrite> {
     let tokens = lex_swift(source)?;
     validate_balanced_braces(&tokens)?;
+    if !imports_swiftui_at_top_level(&tokens) {
+        return Ok(SourceTaggedBodyRewrite {
+            rewritten_source: source.to_string(),
+            rewritten_count: 0,
+            rewritten_ranges: Vec::new(),
+            tagged_sites: Vec::new(),
+        });
+    }
     let line_starts = compute_line_starts(source);
     let scopes = collect_enclosing_type_scopes(&tokens);
 
@@ -148,6 +180,10 @@ pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
             i += 1;
             continue;
         };
+        if has_return_statement(&tokens[matched.brace_idx + 1..matched.close_idx]) {
+            i = matched.close_idx + 1;
+            continue;
+        }
 
         let var_byte = tokens[i].start;
         let line = byte_offset_to_line(&line_starts, var_byte);
@@ -270,7 +306,20 @@ pub fn stage_swift_with_dev_source_tags(
     Ok(rewritten)
 }
 
+/// Whether `body` holds a `return` statement. A member named `return` (`.submitLabel(.return)`)
+/// or an argument label `return:` is not one.
+fn has_return_statement(body: &[Token]) -> bool {
+    body.iter().enumerate().any(|(k, t)| {
+        matches!(&t.kind, TokenKind::Ident(s) if s == "return")
+            && !(k > 0 && matches!(body[k - 1].kind, TokenKind::Dot))
+            && !matches!(body.get(k + 1).map(|n| &n.kind), Some(TokenKind::Colon))
+    })
+}
+
 const XCLOOM_SOURCE_TAG_SWIFT_FOOTER: &str = r#"
+#if canImport(SwiftUI)
+// A file whose views come from another module can lack this import; the helper needs `View`.
+import SwiftUI
 #if canImport(UIKit) && !os(watchOS)
 import UIKit
 fileprivate final class _XCLoomSourceTagAnchorView: UIView {
@@ -320,6 +369,7 @@ fileprivate enum XCLoomSourceTag {
         #endif
     }
 }
+#endif
 "#;
 
 fn ensure_distinct_staging_path(src_path: &Path, staging_path: &Path) -> Result<()> {

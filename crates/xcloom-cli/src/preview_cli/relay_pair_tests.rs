@@ -708,6 +708,8 @@ type UploadedAssets = BTreeMap<String, (String, Vec<u8>)>;
 struct MockRelay {
     puts: Arc<Mutex<UploadedAssets>>,
     pair_code_posts: Arc<Mutex<usize>>,
+    /// Accept pair code registrations (201) instead of refusing them (409).
+    pair_code_ok: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[tokio::test]
@@ -767,13 +769,26 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         )
         .route(
             "/v1/edge/pair-codes",
-            post(|State(m): State<MockRelay>| async move {
-                *m.pair_code_posts.lock().unwrap() += 1;
-                (
-                    StatusCode::CONFLICT,
-                    Json(json!({"ok": false, "error": "pair_code_exists"})),
-                )
-            }),
+            post(
+                |State(m): State<MockRelay>, Json(body): Json<Value>| async move {
+                    *m.pair_code_posts.lock().unwrap() += 1;
+                    if m.pair_code_ok.load(std::sync::atomic::Ordering::SeqCst) {
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({
+                                "ok": true,
+                                "claim_id": body["claim_id"],
+                                "expires_at_ms": 1_765_000_600_000u64,
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({"ok": false, "error": "pair_code_exists"})),
+                        )
+                    }
+                },
+            ),
         )
         .route(
             "/v1/ota/bundles/{cap}/{asset}",
@@ -797,7 +812,10 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         let _ = axum::serve(listener, app).await;
     });
 
+    let repo = td.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
     let opts = PreviewOptions {
+        repo: repo.clone(),
         target: Some(app_dir),
         cert: Some(cert_path),
         key: Some(key_path),
@@ -826,9 +844,11 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         "nothing is uploaded when the code could not be registered"
     );
     *mock.pair_code_posts.lock().unwrap() = 0;
+    mock.pair_code_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    // MCP-style call: no live loop runs, so no code is registered, but the bundle is the same
-    // one a terminal run uploads.
+    // MCP call: the code is registered (the run's claim and this Mac's host slot) and handed to
+    // the agent, and the live session keeps running in the background until `stop`.
     let rep = crate::preview_cli::session::execute_preview_internal(&opts, true, Some(&origin))
         .await
         .expect("relay --live preview publishes");
@@ -836,10 +856,49 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
     let again = crate::preview_cli::session::execute_preview_internal(&opts, true, Some(&origin))
         .await
         .expect("second run publishes");
-    srv.abort();
     assert_ne!(
         again["pair_claim_id"], rep["pair_claim_id"],
         "every run builds a new app with a new claim id"
+    );
+    assert_eq!(
+        *mock.pair_code_posts.lock().unwrap(),
+        4,
+        "claim and host slot, twice"
+    );
+    let code = rep["pair_code"].as_str().expect("the code for the agent");
+    assert_eq!(code.replace('-', "").len(), 6, "{code}");
+    assert_eq!(rep["pair_code_expires_at_ms"], json!(1_765_000_600_000u64));
+    assert_eq!(rep["live_running"], json!(true));
+    assert_eq!(rep["room_id"], json!("rm_pairdemo01"));
+    let artifacts = PathBuf::from(rep["artifacts_dir"].as_str().unwrap());
+    assert_eq!(
+        artifacts,
+        fs::canonicalize(&repo)
+            .unwrap()
+            .join(".xcloom/preview-artifacts")
+    );
+    assert_eq!(
+        PathBuf::from(rep["events_file"].as_str().unwrap()),
+        artifacts.join("events.jsonl")
+    );
+    assert!(rep["feedback_wait_command"]
+        .as_str()
+        .unwrap()
+        .contains("--for feedback --since-seq 0 --json"));
+    for r in [&rep, &again] {
+        let token = r["stop"]["token"].as_str().unwrap().to_string();
+        let (n, ids) = crate::ota_cli::stop_mcp_active_services("ota", Some(&token), None).await;
+        assert_eq!((n, ids), (1, vec![token]), "stop ends the session");
+    }
+    srv.abort();
+    let log = fs::read_to_string(artifacts.join("live.ndjson")).expect("the session's log");
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert!(
+        matches!(
+            last["event"].as_str(),
+            Some("live_session_ended" | "live_session_failed")
+        ),
+        "{log}"
     );
 
     let claim_id = rep["pair_claim_id"]
@@ -847,17 +906,12 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         .expect("pair_claim_id")
         .to_string();
     assert_eq!(pair_claim_id_problem(&claim_id), None);
-    assert_eq!(
-        *mock.pair_code_posts.lock().unwrap(),
-        0,
-        "no code without a terminal to show it on"
-    );
 
     let puts = first_puts;
     let (manifest_uri, manifest) = puts.get("manifest.plist").expect("manifest uploaded");
     assert!(
-        !manifest_uri.contains("pair_claim"),
-        "the claim hint goes only with a registered code: {manifest_uri}"
+        manifest_uri.contains(&format!("pair_claim={claim_id}")),
+        "a registered code gives the manifest its claim hint: {manifest_uri}"
     );
     let (ipa_uri, ipa) = puts.get("app.ipa").expect("ipa uploaded");
     assert!(!ipa_uri.contains("pair_claim"), "{ipa_uri}");

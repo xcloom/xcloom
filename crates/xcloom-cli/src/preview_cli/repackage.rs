@@ -4,7 +4,8 @@
 use super::{
     build_single_claim_urls, create_private_dir_0700, generate_capability_token_hex, hub,
     preview_url_schemes, restrict_private_file_0600, NeedsFullOtaRequest, PreviewClaimSlot,
-    PreviewHubState, DEFAULT_CAMERA_USAGE_DESC, DEFAULT_MIC_USAGE_DESC, PREVIEW_CLAIM_TTL,
+    PreviewHubState, PreviewResignContext, DEFAULT_CAMERA_USAGE_DESC, DEFAULT_MIC_USAGE_DESC,
+    PREVIEW_CLAIM_TTL,
 };
 
 use crate::branches_cli::execute_build_runtime;
@@ -21,11 +22,10 @@ use std::time::Instant;
 use xcloom_branches::XCLOOM_BRANCH_RUNTIME_C;
 use xcloom_core::edge_tunnel::constant_time_eq_bytes;
 use xcloom_pack::ota::{
-    apply_shared_data_entitlements_policy, check_device_installability, prepare_side_by_side_app,
-    signing_leaf_certificate, OtaArtifact, SideBySideOptions,
+    check_device_installability, prepare_side_by_side_app, signing_leaf_certificate, OtaArtifact,
+    SideBySideOptions,
 };
 use xcloom_pack::zip_parallel::pack_directory_to_ipa_zip;
-use xcloom_sign::sign_app_tree_with_macos_codesign;
 
 #[derive(Debug)]
 enum RepackageError {
@@ -121,16 +121,27 @@ pub(super) fn ensure_cached_ios_runtime_dylib(explicit: Option<&Path>) -> Result
     Ok(dylib_path)
 }
 
-fn repackage_preview_inner(
-    state: &PreviewHubState,
-    new_src_app: &Path,
-    branch_id: Option<&str>,
-) -> std::result::Result<Value, RepackageError> {
-    let clean_branch = validate_branch_id(branch_id)?;
-    let ctx = state.resign_ctx.get().ok_or_else(|| {
-        RepackageError::Internal(anyhow!("preview hub has no re-sign context configured"))
-    })?;
+/// A `.dev` IPA re-signed from a registered target.
+struct RepackagedIpa {
+    /// `<stage_dir>/repack-<12 hex>/`, which holds the rebuilt app and `ipa_path`.
+    repack_dir: PathBuf,
+    /// `CFBundleShortVersionString` of the rebuilt app.
+    version: Option<String>,
+    ipa_path: PathBuf,
+    ipa_size: u64,
+    bundle_id: String,
+    display_name: String,
+    injected_runtime_dylib: bool,
+    target_host_uuid: Option<String>,
+}
 
+/// Re-clone and re-sign `new_src_app` (which must be a registered target) into a new `.dev` IPA
+/// under `ctx.stage_dir`, the way the first preview was made.
+fn repackage_dev_ipa(
+    ctx: &PreviewResignContext,
+    new_src_app: &Path,
+    clean_branch: Option<&str>,
+) -> std::result::Result<RepackagedIpa, RepackageError> {
     let canonical_src = fs::canonicalize(new_src_app).map_err(|_| {
         RepackageError::UnregisteredTarget(
             new_src_app
@@ -161,8 +172,8 @@ fn repackage_preview_inner(
     create_private_dir_0700(dst_app.parent().unwrap()).map_err(RepackageError::Internal)?;
 
     let mut pairing = ctx.tunnel_pairing_plist.clone();
-    if let Some(ref bid) = clean_branch {
-        pairing.insert("XCLoomBranchId".to_string(), bid.clone());
+    if let Some(bid) = clean_branch {
+        pairing.insert("XCLoomBranchId".to_string(), bid.to_string());
     }
     let sbs_opts = SideBySideOptions {
         bundle_id_suffix: ctx.bundle_id_suffix.clone(),
@@ -186,22 +197,15 @@ fn repackage_preview_inner(
     let (rep, leaf_der) = if let Some(ref plan) = ctx.keychain_plan {
         let mut sbs_rep = prepare_side_by_side_app(&canonical_src, &dst_app, &sbs_opts, None)
             .map_err(RepackageError::Internal)?;
-        let mut ent = plan
-            .profile
-            .synthesized_entitlements(&ctx.team_id, &sbs_rep.bundle_id);
-        let changes = apply_shared_data_entitlements_policy(
-            &mut ent,
+        super::signing::keychain_sign_dev_tree(
+            &dst_app,
+            &mut sbs_rep,
+            plan,
+            &ctx.extra_profile_paths,
             ctx.entitlements_policy,
             &ctx.bundle_id_suffix,
-        );
-        sbs_rep.entitlement_changes.extend(changes);
-        sbs_rep.signed_items = sign_app_tree_with_macos_codesign(
-            &dst_app,
-            &plan.identity.sha1_hex,
-            &plan.profile,
             &ctx.team_id,
-            &sbs_rep.bundle_id,
-            Some(&ent),
+            ctx.device_udid.as_deref(),
         )
         .map_err(RepackageError::Internal)?;
         (sbs_rep, plan.identity.cert_der.as_deref())
@@ -231,6 +235,49 @@ fn repackage_preview_inner(
     let ipa_size = fs::metadata(&ipa_path)
         .map_err(|e| RepackageError::Internal(e.into()))?
         .len();
+    Ok(RepackagedIpa {
+        version: bundle_short_version(&dst_app),
+        repack_dir,
+        ipa_path,
+        ipa_size,
+        bundle_id: rep.bundle_id,
+        display_name: rep.display_name,
+        injected_runtime_dylib: rep.injected_runtime_dylib,
+        target_host_uuid: crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&dst_app),
+    })
+}
+
+/// Removes a directory tree when dropped.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `CFBundleShortVersionString` of the app at `app`, if it has one.
+fn bundle_short_version(app: &Path) -> Option<String> {
+    let (info, _) =
+        xcloom_core::plist_ext::read_plist_preserving_format(&app.join("Info.plist")).ok()?;
+    info.get("CFBundleShortVersionString")
+        .and_then(|v| v.as_string())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn repackage_preview_inner(
+    state: &PreviewHubState,
+    new_src_app: &Path,
+    branch_id: Option<&str>,
+) -> std::result::Result<Value, RepackageError> {
+    let clean_branch = validate_branch_id(branch_id)?;
+    let ctx = state.resign_ctx.get().ok_or_else(|| {
+        RepackageError::Internal(anyhow!("preview hub has no re-sign context configured"))
+    })?;
+    let rep = repackage_dev_ipa(ctx, new_src_app, clean_branch.as_deref())?;
+    let (ipa_path, ipa_size) = (rep.ipa_path.clone(), rep.ipa_size);
 
     let new_claim_token = generate_capability_token_hex();
     let new_ipa_token = generate_capability_token_hex();
@@ -265,7 +312,7 @@ fn repackage_preview_inner(
     let (install_url, manifest_url, itms_url) =
         build_single_claim_urls(&public_base, &new_claim_token)
             .map_err(RepackageError::Internal)?;
-    let target_host_uuid = crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&dst_app);
+    let target_host_uuid = rep.target_host_uuid;
     let qr_artifacts = hub::write_preview_qr_artifacts(&ctx.stage_dir, &install_url)
         .map_err(RepackageError::Internal)?;
     Ok(json!({
@@ -286,6 +333,28 @@ fn repackage_preview_inner(
     }))
 }
 
+/// The registered `.app` for `target_id`, else for the branch, else `"default"`.
+fn registered_target<'a>(
+    ctx: &'a PreviewResignContext,
+    target_id: Option<&str>,
+    clean_branch: Option<&String>,
+) -> std::result::Result<&'a PathBuf, RepackageError> {
+    if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx.allowed_targets
+            .get(tid)
+            .ok_or_else(|| RepackageError::UnregisteredTarget(tid.to_string()))
+    } else if let Some(bid) = clean_branch {
+        ctx.allowed_targets
+            .get(bid)
+            .or_else(|| ctx.allowed_targets.get("default"))
+            .ok_or_else(|| RepackageError::UnregisteredTarget(bid.clone()))
+    } else {
+        ctx.allowed_targets
+            .get("default")
+            .ok_or_else(|| RepackageError::UnregisteredTarget("default".to_string()))
+    }
+}
+
 fn repackage_preview_for_registered_target(
     state: &PreviewHubState,
     target_id: Option<&str>,
@@ -295,23 +364,93 @@ fn repackage_preview_for_registered_target(
     let ctx = state.resign_ctx.get().ok_or_else(|| {
         RepackageError::Internal(anyhow!("preview hub has no re-sign context configured"))
     })?;
-
-    let target_path = if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
-        ctx.allowed_targets
-            .get(tid)
-            .ok_or_else(|| RepackageError::UnregisteredTarget(tid.to_string()))?
-    } else if let Some(ref bid) = clean_branch {
-        ctx.allowed_targets
-            .get(bid)
-            .or_else(|| ctx.allowed_targets.get("default"))
-            .ok_or_else(|| RepackageError::UnregisteredTarget(bid.clone()))?
-    } else {
-        ctx.allowed_targets
-            .get("default")
-            .ok_or_else(|| RepackageError::UnregisteredTarget("default".to_string()))?
-    };
-
+    let target_path = registered_target(ctx, target_id, clean_branch.as_ref())?;
     repackage_preview_inner(state, target_path, clean_branch.as_deref())
+}
+
+/// What a relay-mode live preview needs to publish a full `.dev` OTA upgrade itself: there is no
+/// local hub, so the rebuilt app is re-signed here and uploaded under a new OTA link.
+pub(crate) struct RelayFullOta {
+    pub(crate) resign: PreviewResignContext,
+    pub(crate) relay_api_base: String,
+    pub(crate) public_base_url: String,
+    pub(crate) relay_token: String,
+    pub(crate) version: String,
+    pub(crate) ttl_secs: u64,
+    pub(crate) pair_claim_id: Option<String>,
+}
+
+impl std::fmt::Debug for RelayFullOta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayFullOta")
+            .field("public_base_url", &self.public_base_url)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Re-sign the registered target and publish it to the relay under a new capability token.
+pub(crate) async fn republish_full_ota_to_relay(
+    cfg: std::sync::Arc<RelayFullOta>,
+    target_id: Option<String>,
+    branch_id: Option<String>,
+    trigger_reason: &str,
+) -> Result<crate::preview_live::upgrade::FullOtaUpgradeReceipt> {
+    let job = cfg.clone();
+    let rep = tokio::task::spawn_blocking(move || {
+        let clean_branch = validate_branch_id(branch_id.as_deref())?;
+        let target = registered_target(&job.resign, target_id.as_deref(), clean_branch.as_ref())?;
+        repackage_dev_ipa(&job.resign, target, clean_branch.as_deref())
+    })
+    .await
+    .context("joining the relay full OTA repackage task")?
+    .map_err(|e| anyhow!("re-signing the full .dev OTA upgrade: {e}"))?;
+    // The relay serves the upload; the local copy is removed whether or not it got there, also
+    // when this future is dropped mid-upload.
+    let _remove_copy = RemoveDirOnDrop(rep.repack_dir.clone());
+    let uploaded = async {
+        let cap_token = format!("prv_{}", crate::ota_cli::random_hex(24));
+        let urls = super::build_relay_ota_urls(&cfg.public_base_url, &cap_token)?;
+        let manifest = xcloom_pack::ota::generate_ota_manifest_plist(
+            &urls.2,
+            &rep.bundle_id,
+            // The rebuilt app's version, which an edit may have changed since the first preview.
+            rep.version.as_deref().unwrap_or(&cfg.version),
+            &rep.display_name,
+        )?;
+        super::publish_preview_bundle_to_relay(
+            &cfg.relay_api_base,
+            &cap_token,
+            &cfg.relay_token,
+            &rep.ipa_path,
+            &manifest,
+            cfg.ttl_secs,
+            cfg.pair_claim_id.as_deref(),
+        )
+        .await
+        .context("uploading the full .dev OTA upgrade to the relay")?;
+        anyhow::Ok((cap_token, urls))
+    }
+    .await;
+    let (cap_token, (install_url, manifest_url, _, itms_services_url)) = uploaded?;
+    let qr_dir = xcloom_core::cache_root::cache_root()
+        .join("preview-qr")
+        .join(&cap_token);
+    create_private_dir_0700(&qr_dir)?;
+    let qr = hub::write_preview_qr_artifacts(&qr_dir, &install_url)?;
+    Ok(crate::preview_live::upgrade::FullOtaUpgradeReceipt {
+        trigger_reason: trigger_reason.to_string(),
+        bundle_id: rep.bundle_id,
+        install_url,
+        manifest_url,
+        itms_services_url,
+        qr_utf8: qr.utf8,
+        qr_svg_path: Some(qr.svg_path),
+        qr_png_path: Some(qr.png_path),
+        target_host_uuid: rep.target_host_uuid,
+        device_notified: false,
+        device_notify_error: None,
+    })
 }
 
 /// Re-clone and re-sign a fresh `.dev` `.ipa` + single-claim `itms-services://` manifest URL + QR

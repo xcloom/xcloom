@@ -1,3 +1,4 @@
+use super::swift_settings::{swift_enable_testability, swift_wholemodule_setting};
 use crate::pbxproj_build::{
     ensure_path_confined_to_source_root, finish_checked_output, load_or_synthesize_sdk_manifest,
     query_first_line, resolve_effective_ios_deployment_target, split_shell_words,
@@ -897,19 +898,8 @@ impl SpmBuildTuning {
     ) -> Self {
         let swift_opt_flag = resolve_swift_opt_flag(extra_settings, is_debug);
         let clang_opt_flag = resolve_clang_opt_flag(extra_settings, is_debug);
-        let enable_testing_local = extra_settings
-            .get("ENABLE_TESTABILITY")
-            .map(|v| v.eq_ignore_ascii_case("YES"))
-            .unwrap_or(is_debug);
-        let use_wholemodule = match extra_settings
-            .get("SWIFT_COMPILATION_MODE")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("singlefile") | Some("incremental") => false,
-            Some("wholemodule") => true,
-            _ => !is_debug,
-        };
+        let enable_testing_local = swift_enable_testability(extra_settings, is_debug);
+        let use_wholemodule = swift_wholemodule_setting(extra_settings).unwrap_or(!is_debug);
         let llvm_lto = resolve_llvm_lto_mode(extra_settings);
         let swift_lto = resolve_swift_lto_mode(extra_settings);
         let hot_ready = extra_settings_enable_hot_ready(extra_settings);
@@ -933,7 +923,7 @@ impl SpmBuildTuning {
     }
 }
 
-pub(super) fn apply_extra_build_settings_to_targets(
+pub(crate) fn apply_extra_build_settings_to_targets(
     proj: &mut PbxProject,
     extra: &BTreeMap<String, String>,
 ) -> Result<()> {
@@ -998,6 +988,13 @@ pub(super) fn apply_extra_build_settings_to_targets(
             }
         }
     }
+    // A command-line EXCLUDED_SOURCE_FILE_NAMES drops files planning already took in, with the
+    // unsupported inputs they recorded.
+    let mut unsupported = std::mem::take(&mut proj.unsupported_inputs);
+    for t in &mut proj.targets {
+        t.apply_source_file_name_filters(&mut unsupported);
+    }
+    proj.unsupported_inputs = unsupported;
     Ok(())
 }
 

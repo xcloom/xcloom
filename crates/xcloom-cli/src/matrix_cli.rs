@@ -29,18 +29,17 @@ use xcloom_canvas::matrix_act::{
 use xcloom_core::config::home_dir;
 use xcloom_sim::boot::{list_simulators, BootOptions};
 use xcloom_sim::{
-    analyze_app_slim_requirements, default_duo_four_cell_matrix, ensure_matrix_probe_dylib_in_dir,
+    default_duo_four_cell_matrix, ensure_matrix_probe_dylib_in_dir,
     execute_parallel_matrix_shards_with_cancel, format_device_type_short_name,
     get_simulator_app_data_container, is_compact_device_type, list_active_leases,
     plan_cell_captures, plan_parallel_matrix, run_matrix_sweep, runtime_device_type,
-    sim_install_app, CompactSimulator, CompactSimulatorInfo, MatrixCapturePolicy,
-    MatrixCellCapture, MatrixCellSpec, MatrixProbeClient, MatrixProbeDiscovery,
-    MatrixRawCellCapture, MatrixShardRunner, MatrixStateShard, MatrixSweepOptions,
-    MatrixWindowGeometry, ParallelMatrixPlan, ParallelMatrixPlanInput, ParallelMatrixTelemetry,
-    SettleMode, SimLeaseGuard, SimLeaseTarget, SlimPlanSummary, SlimPolicy, COMPACT_DEVICE_CLASS,
-    DEFAULT_MATRIX_SETTLE_MS, DEFAULT_MAX_EFFECTIVE_WEIGHT, DEFAULT_MAX_HOST_LOAD,
-    DEFAULT_MAX_PARALLEL_WORKERS, MATRIX_PROBE_DISCOVERY_FILENAME, MATRIX_SETTLE_QUIET_MS,
-    SLIM_EFFECTIVE_WEIGHT, STOCK_EFFECTIVE_WEIGHT,
+    sim_install_app, CompactSimulatorInfo, MatrixCapturePolicy, MatrixCellCapture, MatrixCellSpec,
+    MatrixProbeClient, MatrixProbeDiscovery, MatrixRawCellCapture, MatrixShardRunner,
+    MatrixStateShard, MatrixSweepOptions, MatrixWindowGeometry, ParallelMatrixPlan,
+    ParallelMatrixPlanInput, ParallelMatrixTelemetry, SettleMode, SimLeaseGuard, SimLeaseTarget,
+    SlimPlanSummary, COMPACT_DEVICE_CLASS, DEFAULT_MATRIX_SETTLE_MS, DEFAULT_MAX_EFFECTIVE_WEIGHT,
+    DEFAULT_MAX_HOST_LOAD, DEFAULT_MAX_PARALLEL_WORKERS, MATRIX_PROBE_DISCOVERY_FILENAME,
+    MATRIX_SETTLE_QUIET_MS, SLIM_EFFECTIVE_WEIGHT, STOCK_EFFECTIVE_WEIGHT,
 };
 use xcloom_worker::{run_local_pipeline, LocalBuildEngine, LocalBuildOptions};
 
@@ -115,9 +114,32 @@ pub struct MatrixArgs {
     /// Boot simulators in full stock mode (all Apple daemons enabled) instead of slimming
     #[arg(long)]
     pub stock: bool,
-    /// Explicit Shutdown iPhone SE-class (375x667pt) simulator UUID for `compact` cells (otherwise a temporary SE simulator is created and deleted after the sweep)
+    /// Explicit Shutdown iPhone SE-class (375x667pt) simulator UUID for `compact` cells (otherwise a Shutdown SE simulator on this Mac is used, and a temporary one is created and deleted after the sweep only when none is free)
     #[arg(long = "compact-udid")]
     pub compact_udid: Option<String>,
+    /// Keep the simulator booted after the sweep, leased to the parent process, so later `xcloom matrix`, `test` and `run` calls reuse it without a cold boot (single-shard sweeps)
+    #[arg(long = "keep-sim")]
+    pub keep_sim: bool,
+    /// Token of a simulator lease you hold (`token` from `xcloom sim lease --json`; default: XCLOOM_SIM_LEASE_TOKEN, else the lease `xcloom run` kept in .xcloom/hot-session.json); a booted simulator you hold whose slim plan fits the app is reused and left running
+    #[arg(long = "lease-token", value_name = "TOKEN")]
+    pub lease_token: Option<String>,
+    /// Local macOS build engine when `--app` is omitted: auto (default: direct when eligible, else explicit fallback to xcodebuild), direct, or xcodebuild
+    #[arg(
+        long = "engine",
+        value_name = "auto|direct|xcodebuild",
+        value_parser = clap::builder::PossibleValuesParser::new(LocalBuildEngine::NAMES),
+        ignore_case = true
+    )]
+    pub engine: Option<String>,
+    /// Direct-engine L2 remote CAS when `--app` is omitted: auto (the XCLoom Cloud login from `xcloom login`), s3://bucket[/prefix], r2://bucket[/prefix], file:///path, or http(s):// URL (also XCLOOM_REMOTE_CAS_URL or .xcloom.json `remote_cas`)
+    #[arg(long = "remote-cas", value_name = "auto|URL")]
+    pub remote_cas: Option<String>,
+    /// Pull-only mode for `--remote-cas` (never push blobs or manifests)
+    #[arg(long = "remote-cas-read-only")]
+    pub remote_cas_read_only: bool,
+    /// Bearer token for an http(s) `--remote-cas` (also XCLOOM_REMOTE_CAS_TOKEN)
+    #[arg(long = "remote-cas-token", value_name = "TOKEN")]
+    pub remote_cas_token: Option<String>,
     /// Optional saved simulator app snapshot (`xcloom sim snapshot save`) to restore before launch
     #[arg(long = "seed", value_name = "SNAPSHOT")]
     pub seed: Option<String>,
@@ -195,6 +217,18 @@ pub struct MatrixOptions {
     pub stock: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_udid: Option<String>,
+    #[serde(default)]
+    pub keep_sim: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_cas: Option<String>,
+    #[serde(default)]
+    pub remote_cas_read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_cas_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
     #[serde(default = "default_parallel")]
@@ -235,6 +269,12 @@ impl Default for MatrixOptions {
             min_os: None,
             stock: false,
             compact_udid: None,
+            keep_sim: false,
+            lease_token: None,
+            engine: None,
+            remote_cas: None,
+            remote_cas_read_only: false,
+            remote_cas_token: None,
             seed: None,
             parallel: 1,
             open: false,
@@ -395,6 +435,12 @@ impl From<&MatrixArgs> for MatrixOptions {
             min_os: a.min_os.clone(),
             stock: a.stock,
             compact_udid: a.compact_udid.clone(),
+            keep_sim: a.keep_sim,
+            lease_token: a.lease_token.clone(),
+            engine: a.engine.clone(),
+            remote_cas: a.remote_cas.clone(),
+            remote_cas_read_only: a.remote_cas_read_only,
+            remote_cas_token: a.remote_cas_token.clone(),
             seed: a.seed.clone(),
             parallel: a.parallel,
             open: a.open,
@@ -407,16 +453,27 @@ impl From<&MatrixArgs> for MatrixOptions {
 }
 
 /// Metadata for the leased simulator that ran the matrix sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatrixSimulatorInfo {
     pub udid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
     pub boot_backend: String,
+    /// The slim plan in effect on the simulator after it was acquired (applied by XCLoom, or
+    /// observed after a boot by a host queue); `None` for a stock simulator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slim_plan: Option<SlimPlanSummary>,
+    /// Where the slim plan the simulators were leased with came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_source: Option<xcloom_sim::SlimPlanSource>,
     #[serde(default)]
     pub created_temporary: bool,
+    /// The sweep ran on a booted simulator the caller already held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused_warm: bool,
+    /// Why the simulator was left running after the sweep (`--keep-sim`, or a caller's lease).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_running_reason: Option<String>,
 }
 
 /// Per-device facet summary emitted when `--devices` runs across 2–4 devices with multiple states.
@@ -1363,7 +1420,13 @@ pub(crate) async fn run_matrix_capture_on_sim(
     })
 }
 
-type LeasedShardSimInfo = (String, Option<String>, String, bool);
+type LeasedShardSimInfo = (
+    String,
+    Option<String>,
+    String,
+    bool,
+    Option<SlimPlanSummary>,
+);
 
 struct ParallelSimMatrixRunner {
     handle: tokio::runtime::Handle,
@@ -1377,7 +1440,7 @@ struct ParallelSimMatrixRunner {
     sim_target: SimLeaseTarget,
     cells_by_id: BTreeMap<String, MatrixCellSpec>,
     settings: MatrixCaptureSettings,
-    slim_plan: xcloom_sim::AppSlimPlan,
+    slim_plan: Option<xcloom_sim::AppSlimPlan>,
     leased_info: std::sync::Mutex<Option<LeasedShardSimInfo>>,
     action_info: std::sync::Mutex<(bool, Option<String>)>,
     /// Longest settle time spent by any shard.
@@ -1409,11 +1472,10 @@ impl MatrixShardRunner for ParallelSimMatrixRunner {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let sim_guard =
-            SimLeaseGuard::acquire_for_target(&self.sim_target, Some(self.slim_plan.clone()))
-                .with_context(|| {
-                    format!("acquiring simulator for matrix shard {}", shard.shard_index)
-                })?;
+        let sim_guard = SimLeaseGuard::acquire_for_target(&self.sim_target, self.slim_plan.clone())
+            .with_context(|| {
+                format!("acquiring simulator for matrix shard {}", shard.shard_index)
+            })?;
         if cancel.load(Ordering::Acquire) {
             let _ = sim_guard.release();
             bail!(
@@ -1428,7 +1490,13 @@ impl MatrixShardRunner for ParallelSimMatrixRunner {
         if let Ok(mut slot) = self.leased_info.lock()
             && slot.is_none()
         {
-            *slot = Some((udid.clone(), device_name, boot_backend, created_temp));
+            *slot = Some((
+                udid.clone(),
+                device_name,
+                boot_backend,
+                created_temp,
+                sim_guard.slim_plan().cloned(),
+            ));
         }
 
         let res = self.handle.block_on(run_matrix_capture_on_sim(
@@ -1580,6 +1648,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
     let opts = &effective_opts;
     let taps = opts.effective_taps();
     validate_parallel_workers(opts.parallel)?;
+    matrix_sim::validate_keep_sim(opts)?;
 
     let (app_path, engine, engine_fallback_reason) = if let Some(ref explicit_app) = opts.app {
         if !explicit_app.is_dir() {
@@ -1620,7 +1689,21 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             scheme: opts.scheme.clone().unwrap_or_default(),
             configuration: effective_configuration,
             platform: "ios-simulator".to_string(),
-            engine: LocalBuildEngine::Auto,
+            engine: xcloom_worker::resolve_local_build_engine(opts.engine.as_deref())?,
+            remote_cas_disabled: crate::build_flow::note_auto_remote_cas_without_login(
+                xcloom_worker::resolve_direct_remote_cas(
+                    opts.remote_cas.as_deref(),
+                    opts.remote_cas_token.as_deref(),
+                    opts.remote_cas_read_only,
+                    false,
+                    &repo_real,
+                    None,
+                ),
+                opts.json,
+            ),
+            remote_cas_url: opts.remote_cas.clone(),
+            remote_cas_token: opts.remote_cas_token.clone(),
+            remote_cas_read_only: opts.remote_cas_read_only,
             quiet: opts.json,
             ..Default::default()
         })
@@ -1659,9 +1742,14 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
     let probe_dylib = ensure_matrix_probe_dylib_in_dir(&probe_cache_dir)
         .context("ensuring libxcloom_matrix_probe.dylib for iphonesimulator")?;
 
-    let slim_plan = analyze_app_slim_requirements(&app_path, &SlimPolicy::default())
-        .with_context(|| format!("analyzing app slim requirements for {}", app_path.display()))?;
-    let slim_plan_summary = (!opts.stock).then(|| slim_plan.summary());
+    // The one slim-plan resolver: `--stock` decides, else the built (or given) `.app`.
+    let resolved_slim =
+        xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs::for_app(&app_path, opts.stock));
+    for w in &resolved_slim.warnings {
+        eprintln!("xcloom: {w}");
+    }
+    let slim_source = resolved_slim.source;
+    let slim_plan: Option<xcloom_sim::AppSlimPlan> = resolved_slim.plan;
     let settings = MatrixCaptureSettings::from_options(opts);
     let settle_mode = settings.settle_mode();
 
@@ -1705,7 +1793,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
                 min_os: opts.min_os.clone(),
                 stock: opts.stock,
             };
-            let sim_guard = SimLeaseGuard::acquire_for_target(&dev_target, Some(slim_plan.clone()))
+            let sim_guard = SimLeaseGuard::acquire_for_target(&dev_target, slim_plan.clone())
                 .with_context(|| {
                     format!(
                         "acquiring simulator for --devices entry '{dev_query}' in xcloom matrix"
@@ -1715,6 +1803,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             let dev_name = sim_guard.device_name().to_string();
             let dev_backend = sim_guard.boot_backend().to_string();
             let dev_temp = sim_guard.created_temporary();
+            let dev_slim_plan = sim_guard.slim_plan().cloned();
 
             // Inside an explicit multi-device sweep, every requested state runs directly on that
             // device's real screen geometry rather than spawning a separate SE compact simulator.
@@ -1758,8 +1847,10 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
                     udid: dev_udid.clone(),
                     device_name: Some(dev_name.clone()),
                     boot_backend: dev_backend,
-                    slim_plan: slim_plan_summary.clone(),
+                    slim_plan: dev_slim_plan,
+                    slim_source: Some(slim_source.clone()),
                     created_temporary: dev_temp,
+                    ..Default::default()
                 });
             }
 
@@ -1876,10 +1967,8 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             engine_fallback_reason,
             simulator: first_sim_info.unwrap_or(MatrixSimulatorInfo {
                 udid: "multi-device".to_string(),
-                device_name: None,
                 boot_backend: "slim".to_string(),
-                slim_plan: slim_plan_summary,
-                created_temporary: false,
+                ..Default::default()
             }),
             compact_simulator: None,
             parallel_plan: None,
@@ -1924,6 +2013,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
     let (main_indexed, compact_indexed) =
         partition_matrix_cells(&cells, use_separate_compact, offscreen_mode);
     let main_specs: Vec<MatrixCellSpec> = main_indexed.iter().map(|(_, c)| c.clone()).collect();
+    matrix_sim::validate_keep_sim_cells(opts.keep_sim, main_specs.len())?;
     let main_state_ids: Vec<String> = main_specs.iter().map(|c| c.id.clone()).collect();
 
     // Snapshot effective slim mode (honoring XCLOOM_SIM_NO_SLIM=1 / --stock) and current post-build
@@ -1940,6 +2030,11 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
         slim_enabled,
     )?;
 
+    // What the single-shard path reports about its simulator (the parallel path records the
+    // plan of its first shard in `leased_info`).
+    let mut main_slim_plan: Option<SlimPlanSummary> = None;
+    let mut main_reused_warm = false;
+    let mut main_kept_running_reason: Option<String> = None;
     let (
         mut udid,
         mut device_name,
@@ -1998,7 +2093,13 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
                     .ok()
                     .and_then(|g| g.clone())
                     .unwrap_or_else(|| {
-                        ("parallel-pool".to_string(), None, "slim".to_string(), false)
+                        (
+                            "parallel-pool".to_string(),
+                            None,
+                            "slim".to_string(),
+                            false,
+                            None,
+                        )
                     });
                 let (act_performed, act_summary) = runner
                     .action_info
@@ -2017,6 +2118,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             .map(|(i, _)| *i)
             .zip(outcome.items.into_iter().map(|it| it.output))
             .collect();
+        main_slim_plan = leased.4;
         (
             leased.0,
             leased.1,
@@ -2029,12 +2131,14 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             Some(outcome.telemetry),
         )
     } else {
-        let sim_guard = SimLeaseGuard::acquire_for_target(&sim_target, Some(slim_plan.clone()))
-            .context("acquiring iOS Simulator for xcloom matrix")?;
-        let main_udid = sim_guard.udid().to_string();
-        let main_dev_name = Some(sim_guard.device_name().to_string());
-        let main_backend = sim_guard.boot_backend().to_string();
-        let main_temp = sim_guard.created_temporary();
+        let main_sim =
+            matrix_sim::MainSim::acquire(opts, &sim_target, slim_plan.as_ref(), &repo_real)?;
+        let main_udid = main_sim.udid().to_string();
+        let main_dev_name = Some(main_sim.device_name().to_string());
+        let main_backend = main_sim.boot_backend().to_string();
+        let main_temp = main_sim.created_temporary();
+        main_slim_plan = main_sim.slim_plan().cloned();
+        main_reused_warm = main_sim.reused_warm();
         let cap_res = run_matrix_capture_on_sim(
             &main_udid,
             &app_path,
@@ -2049,9 +2153,11 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             &cancel_ctx.cancel,
         )
         .await;
-        let rel_res = sim_guard.release();
-        let capture = cap_res?;
-        rel_res.context("shutting down leased simulator after xcloom matrix")?;
+        // Keep the simulator only after a completed capture; a failed or canceled one shuts down
+        // what this run booted, and both errors are reported when both steps fail.
+        let rel_res = main_sim.release(matrix_sim::keep_after_capture(opts.keep_sim, &cap_res));
+        let (capture, kept) = matrix_sim::capture_with_release(cap_res, rel_res)?;
+        main_kept_running_reason = kept;
         let indexed: Vec<(usize, MatrixRawCellCapture)> = main_indexed
             .iter()
             .map(|(i, _)| *i)
@@ -2073,38 +2179,16 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
     let mut compact_simulator_info: Option<CompactSimulatorInfo> = None;
     let mut compact_out: Vec<(usize, MatrixRawCellCapture)> = Vec::new();
     if !compact_indexed.is_empty() {
-        let main_udid_hint = (!udid.is_empty() && udid != "parallel-pool").then_some(udid.as_str());
-        let compact_sim = match opts.compact_udid.as_deref() {
-            Some(cu) => CompactSimulator::existing(cu),
-            None => CompactSimulator::create_temporary_for_query(
-                "iphone-se",
-                opts.runtime.as_deref(),
-                opts.min_os.as_deref(),
-                main_udid_hint,
-            )
-            .context("creating temporary iPhone SE simulator for compact matrix cell")?,
-        };
-        let compact_info = compact_sim.info().clone();
+        // A Shutdown SE simulator on this Mac is reused; a temporary one is created (and deleted
+        // on release) only when none is free.
+        let (compact_guard, compact_info) =
+            matrix_sim::acquire_compact_sim(opts, slim_plan.as_ref())?;
         let compact_specs: Vec<MatrixCellSpec> =
             compact_indexed.iter().map(|(_, c)| c.clone()).collect();
-        let compact_target = SimLeaseTarget {
-            udid: Some(compact_sim.udid().to_string()),
-            device_type: None,
-            runtime: None,
-            min_os: None,
-            stock: opts.stock,
-        };
-        let compact_guard =
-            SimLeaseGuard::acquire_for_target(&compact_target, Some(slim_plan.clone()))
-                .with_context(|| {
-                    format!(
-                        "acquiring compact simulator {} for xcloom matrix",
-                        compact_sim.udid()
-                    )
-                })?;
         let compact_backend = compact_guard.boot_backend().to_string();
+        let compact_slim_plan = compact_guard.slim_plan().cloned();
         let compact_capture_res = run_matrix_capture_on_sim(
-            compact_sim.udid(),
+            &compact_info.udid,
             &app_path,
             &bundle_id,
             &probe_dylib.path,
@@ -2118,16 +2202,15 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
         )
         .await;
         let release_res = compact_guard.release();
-        let finish_res = compact_sim.finish();
         let compact_capture = compact_capture_res?;
-        release_res.context("shutting down compact simulator after xcloom matrix")?;
-        finish_res.context("deleting temporary compact simulator after xcloom matrix")?;
+        release_res.context("releasing the compact simulator after xcloom matrix")?;
 
         if udid.is_empty() {
             udid = compact_info.udid.clone();
             device_name = Some(format_device_type_short_name(&compact_info.device_type));
             boot_backend = compact_backend;
             created_temporary = compact_info.created;
+            main_slim_plan = compact_slim_plan;
         }
         action_performed |= compact_capture.action_performed;
         if action_summary.is_none() {
@@ -2185,8 +2268,11 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             udid,
             device_name,
             boot_backend,
-            slim_plan: slim_plan_summary,
+            slim_plan: main_slim_plan,
+            slim_source: Some(slim_source),
             created_temporary,
+            reused_warm: main_reused_warm,
+            kept_running_reason: main_kept_running_reason,
         },
         compact_simulator: compact_simulator_info,
         parallel_plan: Some(parallel_plan),
@@ -2237,6 +2323,15 @@ pub fn format_matrix_human_summary(rep: &MatrixCommandReport) -> String {
     }
     if let Some(ref sp) = rep.simulator.slim_plan {
         lines.push(format!("  slim_plan: {}", sp.format_inline()));
+    }
+    if rep.simulator.reused_warm {
+        lines.push(format!(
+            "  reused warm simulator {} held by the caller",
+            rep.simulator.udid
+        ));
+    }
+    if let Some(ref why) = rep.simulator.kept_running_reason {
+        lines.push(format!("  kept running: {why}"));
     }
     if let Some(ref cs) = rep.compact_simulator {
         let lifecycle = if cs.created { "temporary" } else { "existing" };
@@ -2494,6 +2589,20 @@ pub(crate) fn parse_mcp_matrix_options(args_obj: &Value) -> Result<MatrixOptions
             .collect::<Result<Vec<_>>>()?,
         Some(_) => bail!("xcloom_matrix: `taps` must be an array of strings"),
     };
+    use crate::mcp_args::{parse_flag, parse_opt_str};
+    const TOOL: &str = "xcloom_matrix";
+    let engine = match parse_opt_str(args_obj, TOOL, "engine")? {
+        Some(raw) => {
+            xcloom_worker::resolve_local_build_engine(Some(&raw))
+                .map_err(|e| anyhow::anyhow!("{TOOL}: invalid `engine`: {e}"))?;
+            Some(raw)
+        }
+        None => None,
+    };
+    let keep_sim = parse_flag(args_obj, TOOL, "keep_sim")?;
+    let lease_token = parse_opt_str(args_obj, TOOL, "lease_token")?;
+    let remote_cas = parse_opt_str(args_obj, TOOL, "remote_cas")?;
+    let remote_cas_read_only = parse_flag(args_obj, TOOL, "remote_cas_read_only")?;
     Ok(MatrixOptions {
         repo: canon_repo,
         scheme: args_obj["scheme"]
@@ -2592,6 +2701,12 @@ pub(crate) fn parse_mcp_matrix_options(args_obj: &Value) -> Result<MatrixOptions
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        keep_sim,
+        lease_token,
+        engine,
+        remote_cas,
+        remote_cas_read_only,
+        remote_cas_token: None,
         seed: args_obj["seed"]
             .as_str()
             .map(str::trim)
@@ -2625,6 +2740,9 @@ pub(crate) async fn run_mcp_matrix_with_cancel(
     let rep = execute_standalone_matrix_with_cancel(&opts, cancel_ctx).await?;
     Ok(serde_json::to_string_pretty(&rep)?)
 }
+
+#[path = "matrix_sim.rs"]
+mod matrix_sim;
 
 #[cfg(test)]
 #[path = "matrix_cli_exit_tests.rs"]
@@ -2913,6 +3031,7 @@ mod tests {
                 boot_backend: "xcrun_simctl_boot".into(),
                 slim_plan: None,
                 created_temporary: false,
+                ..Default::default()
             },
             compact_simulator: None,
             parallel_plan: None,

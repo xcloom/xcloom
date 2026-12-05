@@ -2251,6 +2251,7 @@ mod tests {
             graph_path: graph_dir.join("ux-graph.json"),
             leased_by_explore: true,
             released_and_shut_down: true,
+            slim_source: None,
             elapsed_ms: 4200,
             budget: UxBudgetStatus {
                 strategy: "bfs".to_string(),

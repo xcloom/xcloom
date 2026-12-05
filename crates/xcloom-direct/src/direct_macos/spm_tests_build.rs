@@ -348,6 +348,7 @@ fn build_spm_test_pbx_target(
         sprite_atlases: Vec::new(),
         build_rules: Vec::new(),
         extra_build_rule_inputs: Vec::new(),
+        copy_files: Vec::new(),
         legacy_target: None,
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
@@ -355,6 +356,7 @@ fn build_spm_test_pbx_target(
         system_libraries: spec.linker_libraries.clone(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
+        dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
@@ -1143,6 +1145,7 @@ pub(super) fn build_standalone_spm_direct_tests(
         warnings: Vec::new(),
         diagnostics: counters.take_diagnostics(),
         used_global_cas_entries: counters.take_used_global_entries(),
+        delegated_targets: Vec::new(),
     })
 }
 

@@ -535,6 +535,7 @@ pub(super) fn project_paths_confined_to(proj: &PbxProject, confine_root: &Path) 
             || !slice_ok(&t.scn_assets)
             || !slice_ok(&t.sprite_atlases)
             || !slice_ok(&t.extra_build_rule_inputs)
+            || !t.copy_files.iter().all(|c| ok(&c.src))
             || !slice_ok(&t.xcframeworks)
             || !t
                 .swift_package_products
@@ -601,6 +602,9 @@ fn rebase_target_paths(
         rebase_string_prefix(&mut rule.script, old_str, new_str);
     }
     rebase_path_vec(&mut target.extra_build_rule_inputs, old_root, new_root);
+    for c in &mut target.copy_files {
+        rebase_path(&mut c.src, old_root, new_root);
+    }
     if let Some(leg) = target.legacy_target.as_mut() {
         rebase_string_prefix(&mut leg.build_working_directory, old_str, new_str);
         rebase_string_prefix(&mut leg.build_arguments_string, old_str, new_str);
@@ -662,6 +666,7 @@ pub(super) fn rebase_pbx_project_paths(
     }
     for u in &mut proj.unsupported_inputs {
         rebase_string_prefix(&mut u.item, old_str, new_str);
+        rebase_opt_path(&mut u.path, old_root, new_root);
     }
     true
 }
@@ -732,6 +737,7 @@ mod tests {
                 sprite_atlases: Vec::new(),
                 build_rules: Vec::new(),
                 extra_build_rule_inputs: Vec::new(),
+                copy_files: Vec::new(),
                 legacy_target: None,
                 shell_script_phases: Vec::new(),
                 xcframeworks: Vec::new(),
@@ -739,6 +745,7 @@ mod tests {
                 system_libraries: Vec::new(),
                 dependency_target_ids: Vec::new(),
                 dep_embed_subdirs: Default::default(),
+                dep_keep_headers: Default::default(),
                 swift_package_products: Vec::new(),
                 build_settings,
                 settings_diagnostics: Vec::new(),
@@ -747,6 +754,7 @@ mod tests {
                 category: "note".into(),
                 target: Some("App".into()),
                 item: "/tmp/xcloom-wt1/Item and /tmp/xcloom-wt10/Keep".into(),
+                path: None,
             }],
             sync_group_roots: vec![old_root.join("App/Sync")],
             recursive_header_roots: vec![old_root.join("App/Headers")],

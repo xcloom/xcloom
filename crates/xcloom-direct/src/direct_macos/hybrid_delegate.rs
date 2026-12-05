@@ -105,14 +105,44 @@ fn hash_local_spm_package_tree(
     Ok(())
 }
 
+/// What Layer 2 delegation makes of a build graph's unsupported inputs: the dependency targets
+/// handed to `xcodebuild -target`, and the inputs nothing absorbs (the build falls back on the
+/// first of them). Build, archive and test planning all come through [`plan_hybrid_delegation`].
+#[derive(Debug, Default)]
+pub(super) struct DelegationPlan {
+    pub(super) delegated_ids: BTreeSet<String>,
+    pub(super) remaining: Vec<UnsupportedInput>,
+}
+
+/// Delegate every target that carries an issue when all of them are delegatable (see
+/// [`find_delegatable_dep_targets`]); otherwise delegate nothing and keep every issue.
+pub(super) fn plan_hybrid_delegation(
+    assembled: &[&ResolvedPbxTarget],
+    build_order: &[&ResolvedPbxTarget],
+    issues: Vec<UnsupportedInput>,
+    allow_delegation: bool,
+) -> DelegationPlan {
+    match find_delegatable_dep_targets(assembled, build_order, &issues, allow_delegation) {
+        Some(delegated_ids) => DelegationPlan {
+            delegated_ids,
+            remaining: Vec::new(),
+        },
+        None => DelegationPlan {
+            delegated_ids: BTreeSet::new(),
+            remaining: issues,
+        },
+    }
+}
+
 /// Determine whether every remaining unsupported input in `remaining_issues` belongs exclusively
-/// to delegatable non-app dependency targets.
+/// to delegatable dependency targets: targets of `build_order` that are not in `assembled` (the
+/// app being built, or a test bundle and its host app, which the engine itself assembles).
 ///
 /// Returns `Some(delegated_target_ids)` when Layer 2 hybrid delegation can isolate all remaining
-/// issues without whole-project fallback, or `None` when a project-level / main-target /
+/// issues without whole-project fallback, or `None` when a project-level / assembled-target /
 /// untrusted issue still requires whole-project fallback.
 pub(super) fn find_delegatable_dep_targets(
-    app_target: &ResolvedPbxTarget,
+    assembled: &[&ResolvedPbxTarget],
     build_order: &[&ResolvedPbxTarget],
     remaining_issues: &[UnsupportedInput],
     allow_run_scripts: bool,
@@ -135,11 +165,11 @@ pub(super) fn find_delegatable_dep_targets(
         }
         // Project-level issues (`target: None`) cannot be isolated to a single dependency target.
         let tname = issue.target.as_deref()?;
-        if tname == app_target.name {
+        if assembled.iter().any(|a| a.name == tname) {
             return None;
         }
         let target = targets_by_name.get(tname).copied()?;
-        if target.id == app_target.id {
+        if assembled.iter().any(|a| a.id == target.id) {
             return None;
         }
         // Only delegate dependency targets that live inside a real `.xcodeproj` (not XcodeGen-only).
@@ -948,6 +978,7 @@ mod tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
@@ -955,6 +986,7 @@ mod tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings: BTreeMap::new(),
             settings_diagnostics: Vec::new(),
@@ -974,14 +1006,14 @@ mod tests {
         )];
 
         // Trusted run isolates ExoticKit cleanly.
-        let delegated = find_delegatable_dep_targets(&app, &order, &dep_issue, true)
+        let delegated = find_delegatable_dep_targets(&[&app], &order, &dep_issue, true)
             .expect("exotic dependency must be delegatable on trusted build");
         assert!(delegated.contains("EX"));
         assert!(!delegated.contains("APP"));
 
         // Untrusted PR MUST refuse delegation (never spawn xcodebuild).
         assert!(
-            find_delegatable_dep_targets(&app, &order, &dep_issue, false).is_none(),
+            find_delegatable_dep_targets(&[&app], &order, &dep_issue, false).is_none(),
             "untrusted build must never delegate to xcodebuild"
         );
 
@@ -991,7 +1023,7 @@ mod tests {
             Some("DemoApp"),
             "Scene.rcproject",
         )];
-        assert!(find_delegatable_dep_targets(&app, &order, &app_issue, true).is_none());
+        assert!(find_delegatable_dep_targets(&[&app], &order, &app_issue, true).is_none());
 
         // Project-level issue (`target: None`) MUST NOT be delegated.
         let proj_issue = vec![UnsupportedInput::new(
@@ -999,7 +1031,7 @@ mod tests {
             None,
             "Podfile / Pods/Pods.xcodeproj",
         )];
-        assert!(find_delegatable_dep_targets(&app, &order, &proj_issue, true).is_none());
+        assert!(find_delegatable_dep_targets(&[&app], &order, &proj_issue, true).is_none());
 
         let _ = std::mem::size_of::<PbxProject>();
     }

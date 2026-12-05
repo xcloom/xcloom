@@ -410,6 +410,7 @@ impl ProjectIndex<'_> {
             &target,
             &build_rules,
             infoplist_file.as_deref(),
+            SourceFileFilter::from_settings(&settings).ok().flatten(),
             &mut dep_ids,
             unsupported_inputs,
         )?;
@@ -422,7 +423,7 @@ impl ProjectIndex<'_> {
             // sources, and explicit search paths instead of leaking every other Pod's
             // header directories into `-I`.
             let mut isolated = phase_header_dirs;
-            for s in &inputs.sources {
+            for s in &inputs.files.sources {
                 if let Some(parent) = s.path.parent() {
                     isolated.insert(parent.to_path_buf());
                 }
@@ -452,83 +453,23 @@ impl ProjectIndex<'_> {
             modulemap_file: modulemap_file.as_deref(),
             bridging_header: bridging_header.as_deref(),
         };
-        self.collect_sync_group_members(
-            &target,
-            sync_skip_files,
-            &mut inputs,
-            &mut target_header_dirs,
-            unsupported_inputs,
-        )?;
+        self.collect_sync_group_members(&target, sync_skip_files, &mut inputs, unsupported_inputs)?;
+        target_header_dirs.extend(std::mem::take(&mut inputs.files.header_dirs));
         let TargetPhaseInputs {
             swift_package_products,
+            files,
             public_headers,
             private_headers,
             project_headers,
-            sources,
-            resources,
-            interface_builder_files,
-            mut metal_sources,
-            mut icon_bundles,
-            core_data_models,
-            core_data_mapping_models,
-            mut intent_definitions,
-            mut ml_models,
-            mut scn_assets,
-            mut sprite_atlases,
             extra_build_rule_inputs,
+            copy_files,
             shell_script_phases,
             xcframeworks,
             system_frameworks,
             system_libraries,
             dep_embed_subdirs,
+            dep_keep_headers,
         } = inputs;
-
-        // Collect compiled resources discovered inside Xcode 16+ synchronized root groups
-        // (`.icon`, `.spriteatlas`, `.scnassets`, `.metal`, `.intentdefinition`, `.mlmodel`/`.mlpackage`)
-        // mirroring `PBXResourcesBuildPhase` and `xcodegen.rs`.
-        for u in unsupported_inputs.iter() {
-            if u.target.as_deref() != Some(name.as_str()) {
-                continue;
-            }
-            let cand = resolve_relative_to_root(source_root, &u.item);
-            if u.category == "compiled-resource"
-                && cand
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("icon"))
-                && !icon_bundles.contains(&cand)
-            {
-                icon_bundles.push(cand);
-            } else if u.category == "compiled-resource"
-                && is_spriteatlas_path(&cand)
-                && !sprite_atlases.contains(&cand)
-            {
-                sprite_atlases.push(cand);
-            } else if u.category == "compiled-resource"
-                && is_scnassets_path(&cand)
-                && !scn_assets.contains(&cand)
-            {
-                scn_assets.push(cand);
-            } else if u.category == "metal"
-                && cand
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("metal"))
-                && !metal_sources.contains(&cand)
-            {
-                metal_sources.push(cand);
-            } else if u.category == "intents"
-                && is_intent_definition_path(&cand)
-                && !intent_definitions.contains(&cand)
-            {
-                intent_definitions.push(cand);
-            } else if u.category == "ml-model"
-                && is_ml_model_path(&cand)
-                && !ml_models.contains(&cand)
-            {
-                ml_models.push(cand);
-            }
-        }
 
         let mut header_search_dirs: Vec<PathBuf> = target_header_dirs
             .iter()
@@ -575,35 +516,7 @@ impl ProjectIndex<'_> {
             }
         }
 
-        for u in unsupported_inputs.iter() {
-            if u.target.as_deref() != Some(name.as_str()) {
-                continue;
-            }
-            let cand = resolve_relative_to_root(source_root, &u.item);
-            if u.category == "intents"
-                && is_intent_definition_path(&cand)
-                && !intent_definitions.contains(&cand)
-            {
-                intent_definitions.push(cand);
-            } else if u.category == "ml-model"
-                && is_ml_model_path(&cand)
-                && !ml_models.contains(&cand)
-            {
-                ml_models.push(cand);
-            } else if u.category == "compiled-resource"
-                && is_scnassets_path(&cand)
-                && !scn_assets.contains(&cand)
-            {
-                scn_assets.push(cand);
-            } else if u.category == "compiled-resource"
-                && is_spriteatlas_path(&cand)
-                && !sprite_atlases.contains(&cand)
-            {
-                sprite_atlases.push(cand);
-            }
-        }
-
-        Ok(Some(ResolvedPbxTarget {
+        let mut resolved = ResolvedPbxTarget {
             id: tid.to_string(),
             name,
             product_name,
@@ -625,20 +538,21 @@ impl ProjectIndex<'_> {
             project_headers,
             prefix_header,
             modulemap_file,
-            sources,
+            sources: files.sources,
             header_search_dirs,
-            resources,
-            interface_builder_files,
-            metal_sources,
-            icon_bundles,
-            core_data_models,
-            core_data_mapping_models,
-            intent_definitions,
-            ml_models,
-            scn_assets,
-            sprite_atlases,
+            resources: files.resources,
+            interface_builder_files: files.interface_builder_files,
+            metal_sources: files.metal_sources,
+            icon_bundles: files.icon_bundles,
+            core_data_models: files.core_data_models,
+            core_data_mapping_models: files.core_data_mapping_models,
+            intent_definitions: files.intent_definitions,
+            ml_models: files.ml_models,
+            scn_assets: files.scn_assets,
+            sprite_atlases: files.sprite_atlases,
             build_rules,
             extra_build_rule_inputs,
+            copy_files,
             legacy_target,
             shell_script_phases,
             xcframeworks,
@@ -646,9 +560,12 @@ impl ProjectIndex<'_> {
             system_libraries,
             dependency_target_ids: dep_ids,
             dep_embed_subdirs,
+            dep_keep_headers,
             swift_package_products,
             build_settings: settings,
             settings_diagnostics,
-        }))
+        };
+        resolved.apply_source_file_name_filters(unsupported_inputs);
+        Ok(Some(resolved))
     }
 }

@@ -182,6 +182,10 @@ pub struct UnsupportedInput {
     pub target: Option<String>,
     /// The offending item (file path, build phase, dependency, ...).
     pub item: String,
+    /// The file, when the input is one: a target's file-name filter drops inputs for the files
+    /// it excludes (`ResolvedPbxTarget::apply_source_file_name_filters`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<std::path::PathBuf>,
 }
 
 impl UnsupportedInput {
@@ -194,7 +198,14 @@ impl UnsupportedInput {
             category: category.to_string(),
             target: target.map(str::to_string),
             item: item.into(),
+            path: None,
         }
+    }
+
+    /// The input with the file it is.
+    pub fn with_path(mut self, path: &Path) -> Self {
+        self.path = Some(path.to_path_buf());
+        self
     }
 
     pub fn render(&self) -> String {

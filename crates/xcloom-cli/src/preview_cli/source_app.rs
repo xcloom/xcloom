@@ -89,7 +89,8 @@ fn probe_preview_local_build_fallback_context(
                 pm,
                 effective_team_hint,
             ),
-            None => crate::devux::keychain_sign::has_local_keychain_ios_dev_identity(
+            // Development or Ad Hoc: an Apple Distribution identity counts too.
+            None => crate::devux::keychain_sign::has_local_keychain_preview_identity(
                 effective_team_hint,
             ),
         }
@@ -176,6 +177,70 @@ pub(super) struct ResolvedPreviewSourceApp {
     pub(super) app_path: PathBuf,
     pub(super) source_tags_stage: Option<crate::preview_live::upgrade::SourceTaggedRepoStage>,
     pub(super) adhoc_inspect_used: bool,
+    /// Why the build ran without source tags although they were on by default.
+    pub(super) warnings: Vec<String>,
+}
+
+/// Whether the build stages SwiftUI source tags (`file:line` for Circle & Pin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceTagsMode {
+    Off,
+    /// On because `--live` builds from source; a failure falls back to an untagged build.
+    Default,
+    /// `--source-tags`: a failure stops the run.
+    Forced,
+}
+
+pub(super) fn source_tags_mode(opts: &PreviewOptions) -> SourceTagsMode {
+    if opts.no_source_tags {
+        SourceTagsMode::Off
+    } else if opts.source_tags {
+        SourceTagsMode::Forced
+    } else if opts.live && opts.target.is_none() {
+        SourceTagsMode::Default
+    } else {
+        SourceTagsMode::Off
+    }
+}
+
+/// The tagged step that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceTagsStep {
+    Staging,
+    Build,
+}
+
+/// After a source-tags step failed with `err`: with `--source-tags` (`Forced`) the run stops with
+/// `err`; by default it goes on untagged and this is the note to show. Pure.
+pub(super) fn untagged_or_stop(
+    mode: SourceTagsMode,
+    step: SourceTagsStep,
+    err: anyhow::Error,
+) -> Result<String> {
+    if mode != SourceTagsMode::Default {
+        return Err(err);
+    }
+    Ok(match step {
+        SourceTagsStep::Staging => format!(
+            "SwiftUI source tags are off for this run (staging failed: {})",
+            first_line(&err)
+        ),
+        SourceTagsStep::Build => format!(
+            "the build with SwiftUI source tags failed, so this run was built again without them (Circle & Pin shows no file:line; --no-source-tags skips the tagged build): {}",
+            first_line(&err)
+        ),
+    })
+}
+
+/// The first line of an error, cut to 300 characters, for a one-line warning.
+fn first_line(err: &anyhow::Error) -> String {
+    format!("{err:#}")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect()
 }
 
 pub(super) async fn resolve_source_app(
@@ -196,6 +261,7 @@ pub(super) async fn resolve_source_app(
                 app_path: target.clone(),
                 source_tags_stage: None,
                 adhoc_inspect_used: false,
+                warnings: Vec::new(),
             });
         }
         if target.is_dir() && ext == "xcarchive" {
@@ -204,6 +270,7 @@ pub(super) async fn resolve_source_app(
                 app_path: locate_app_in_extracted_dir(&apps_dir)?,
                 source_tags_stage: None,
                 adhoc_inspect_used: false,
+                warnings: Vec::new(),
             });
         }
         if target.is_file() && ext == "ipa" {
@@ -213,6 +280,7 @@ pub(super) async fn resolve_source_app(
                 app_path: unpack_ipa_for_ota(target, &unpacked)?,
                 source_tags_stage: None,
                 adhoc_inspect_used: false,
+                warnings: Vec::new(),
             });
         }
         bail!(
@@ -234,41 +302,60 @@ pub(super) async fn resolve_source_app(
     );
     let mut lopts =
         build_preview_local_build_options_with_context(opts, effective_team_hint, fallback_ctx);
-    let source_tags_stage = if opts.source_tags {
-        let tagged_dir = stage_dir.join("source-tagged-repo");
-        let staged = crate::preview_live::upgrade::stage_repo_with_dev_source_tags(
-            &lopts.repo_dir,
-            &tagged_dir,
-        )
-        .context("staging repository with --source-tags before preview build")?;
-        lopts.repo_dir = staged.staged_repo_dir.clone();
-        Some(staged)
-    } else {
-        None
+    let mode = source_tags_mode(opts);
+    let mut warnings = Vec::new();
+    let untagged_repo = lopts.repo_dir.clone();
+    // The stable per-repo stage (`<cache>/source-tags/<id>`) is synced incrementally, so its
+    // build products are reused from run to run.
+    let staged = match mode {
+        SourceTagsMode::Off => None,
+        _ => {
+            let staged = crate::preview_live::upgrade::source_tags_stage_dir(&lopts.repo_dir)
+                .and_then(|dir| {
+                    crate::preview_live::upgrade::stage_repo_with_dev_source_tags(
+                        &lopts.repo_dir,
+                        &dir,
+                    )
+                })
+                .context("staging repository with --source-tags before preview build");
+            match staged {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    warnings.push(untagged_or_stop(mode, SourceTagsStep::Staging, err)?);
+                    None
+                }
+            }
+        }
     };
+    if let Some(ref s) = staged {
+        lopts.repo_dir = s.staged_repo_dir.clone();
+    }
     let retry_ctx = PreviewLocalBuildFallbackContext {
         has_matching_cached_signing: false,
         ..fallback_ctx
     };
-    let mut adhoc_inspect_used = lopts.adhoc_inspect;
-    let built = match run_local_pipeline(lopts.clone()).await {
-        Ok(b) => b,
-        Err(err)
-            if !lopts.adhoc_inspect
-                && crate::devux::keychain_sign::is_keychain_unimported_build_error(&err)
-                && preview_build_should_use_local_keychain_adhoc_inspect(opts, retry_ctx) =>
-        {
-            adhoc_inspect_used = true;
-            run_local_pipeline(LocalBuildOptions {
-                adhoc_inspect: true,
-                ..lopts
-            })
-            .await
-            .context(PREVIEW_BUILD_CONTEXT)?
+    let mut source_tags_stage = staged;
+    let (built, adhoc_inspect_used) = match build_preview_app(lopts.clone(), opts, retry_ctx).await
+    {
+        Ok(done) => done,
+        Err(err) if source_tags_stage.is_some() => {
+            let note = untagged_or_stop(mode, SourceTagsStep::Build, err)?;
+            if !opts.json {
+                eprintln!("xcloom preview: {note}");
+            }
+            warnings.push(note);
+            source_tags_stage = None;
+            build_preview_app(
+                LocalBuildOptions {
+                    repo_dir: untagged_repo,
+                    ..lopts
+                },
+                opts,
+                retry_ctx,
+            )
+            .await?
         }
-        Err(err) => {
-            return Err(err).context(PREVIEW_BUILD_CONTEXT);
-        }
+        Err(err) => return Err(err),
     };
     let app_path = built["app_path"]
         .as_str()
@@ -281,5 +368,32 @@ pub(super) async fn resolve_source_app(
         app_path,
         source_tags_stage,
         adhoc_inspect_used,
+        warnings,
     })
+}
+
+/// One preview build, retried once with `adhoc_inspect` when the Keychain identity is not
+/// imported yet. Returns the build JSON and whether `adhoc_inspect` was used.
+async fn build_preview_app(
+    lopts: LocalBuildOptions,
+    opts: &PreviewOptions,
+    retry_ctx: PreviewLocalBuildFallbackContext,
+) -> Result<(serde_json::Value, bool)> {
+    match run_local_pipeline(lopts.clone()).await {
+        Ok(b) => Ok((b, lopts.adhoc_inspect)),
+        Err(err)
+            if !lopts.adhoc_inspect
+                && crate::devux::keychain_sign::is_keychain_unimported_build_error(&err)
+                && preview_build_should_use_local_keychain_adhoc_inspect(opts, retry_ctx) =>
+        {
+            let built = run_local_pipeline(LocalBuildOptions {
+                adhoc_inspect: true,
+                ..lopts
+            })
+            .await
+            .context(PREVIEW_BUILD_CONTEXT)?;
+            Ok((built, true))
+        }
+        Err(err) => Err(err).context(PREVIEW_BUILD_CONTEXT),
+    }
 }

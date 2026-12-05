@@ -8,17 +8,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_pack::ota::{
-    apply_shared_data_entitlements_policy, prepare_side_by_side_app, signing_leaf_certificate,
-    SideBySideOptions, SideBySideReport,
+    apply_shared_data_entitlements_policy, drop_macos_only_entitlements,
+    narrow_entitlements_to_profile, prepare_side_by_side_app, signing_leaf_certificate,
+    EntitlementsPolicy, SideBySideOptions, SideBySideReport,
 };
 use xcloom_sign::keychain_local::discover_local_keychain_signing_plan_for_explicit_profile;
 use xcloom_sign::{
-    default_local_profile_dirs, discover_local_keychain_signing_plan,
-    find_base_bundle_profile_fallback_hint, format_dev_suffix_profile_mismatch_error,
-    format_keychain_fallback_notice, load_profiles_with_paths, match_local_keychain_signing,
-    match_local_keychain_signing_with_channel, sign_app_tree_with_macos_codesign,
-    DiscoveredProfile, LocalKeychainIdentity, LocalKeychainMatch, ProvisioningProfileMeta,
-    SigningMaterial,
+    default_local_profile_dirs, find_base_bundle_profile_fallback_hint,
+    format_dev_suffix_profile_mismatch_error, format_keychain_fallback_notice,
+    load_profiles_with_paths, match_local_keychain_signing_with_channel, DiscoveredProfile,
+    LocalKeychainIdentity, LocalKeychainMatch, ProvisioningProfileMeta, SigningMaterial,
 };
 
 pub(super) fn resolve_explicit_signing(opts: &PreviewOptions) -> Result<Option<SigningMaterial>> {
@@ -63,6 +62,31 @@ pub(super) fn format_udid_unprovisioned_error(
         prof.name,
         prof.provisioned_udids.len()
     )
+}
+
+/// Every explicit `--extension-profile` must include `--device-udid`, as the app's profile must:
+/// otherwise the device refuses the install. Profiles that provision all devices pass.
+pub(super) fn check_extension_profiles_cover_udid(
+    paths: &[PathBuf],
+    udid: Option<&str>,
+    team_id: &str,
+) -> Result<()> {
+    let Some(udid) = udid.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    for path in paths {
+        let meta = ProvisioningProfileMeta::from_file(path)?;
+        if !meta.contains_device_udid(udid) {
+            return Err(format_udid_unprovisioned_error(
+                udid,
+                &meta,
+                &meta.bundle_id_pattern,
+                team_id,
+            )
+            .context(format!("--extension-profile {}", path.display())));
+        }
+    }
+    Ok(())
 }
 
 pub(super) enum ExplicitProfileStoreLookup {
@@ -551,7 +575,26 @@ pub(crate) fn resolve_preview_signing_with_overrides(
                 certificate_type: None,
                 now_unix: None,
             };
-            match xcloom_asc::resolve_local_signing_bundle(&req) {
+            let resolved = match xcloom_asc::resolve_local_signing_bundle(&req) {
+                Err(err) if effective_team_id.is_empty() => {
+                    match err.downcast_ref::<xcloom_asc::AmbiguousTeamError>() {
+                        // Several teams are cached and none was asked for: the one team whose
+                        // certificate and profile cover this bundle (and device) is the answer.
+                        Some(amb) => match resolve_in_exactly_one_team(&req, &amb.cached_team_ids)? {
+                            TeamPick::One(res) => Ok(*res),
+                            TeamPick::None => Err(anyhow!(
+                                "none of the cached teams ({}) has a {} certificate and profile for '{dev_bid}'",
+                                amb.cached_team_ids.join(", "),
+                                ch.as_str()
+                            )),
+                            TeamPick::Several => return Err(err),
+                        },
+                        None => Err(err),
+                    }
+                }
+                other => other,
+            };
+            match resolved {
                 Ok(res) => {
                     let mat = res.load_signing_material(None)?;
                     if effective_team_id.is_empty() {
@@ -582,8 +625,7 @@ pub(crate) fn resolve_preview_signing_with_overrides(
                             required_device_udid: None,
                             ..req
                         };
-                        if let Ok(res_no_udid) =
-                            xcloom_asc::resolve_local_signing_bundle(&req_no_udid)
+                        if let Some(res_no_udid) = resolve_without_ambiguity(&req_no_udid)?
                             && let Ok(pm) = ProvisioningProfileMeta::from_file(
                                 &res_no_udid.primary_profile_path,
                             )
@@ -599,6 +641,39 @@ pub(crate) fn resolve_preview_signing_with_overrides(
                     }
                     store_errors.push((ch, err));
                 }
+            }
+        }
+        // The store's certificates with a profile Xcode or the device manager downloaded: the
+        // folders the Keychain path reads, matched the way an explicit `--profile` is.
+        let dirs = match local_profile_dirs_override {
+            Some(d) => d.to_vec(),
+            None if xcloom_core::config::is_cargo_test_process() => Vec::new(),
+            None => xcloom_sign::default_local_profile_dirs(prov_cache),
+        };
+        let team_hint = (!effective_team_id.trim().is_empty()).then(|| effective_team_id.clone());
+        for found in local_profiles_for_preview(
+            &load_profiles_with_paths(&dirs),
+            dev_bid,
+            device_udid,
+            team_hint.as_deref(),
+            unix_now(),
+        ) {
+            match try_match_cached_cert_for_explicit_profile(cr, team_hint.as_deref(), &found.meta)
+            {
+                Ok(ExplicitProfileStoreLookup::Matched { team_id, material }) => {
+                    if effective_team_id.is_empty() {
+                        *effective_team_id = team_id;
+                    }
+                    warnings.push(format!(
+                        "signed with a cached certificate and the local provisioning profile '{}' ({})",
+                        found.meta.name,
+                        found.path.display()
+                    ));
+                    *effective_profile = Some(found.path.clone());
+                    return Ok(PreviewSigningBackend::Pure(material));
+                }
+                Err(err) if is_fatal_store_error(&err) => return Err(err),
+                _ => {}
             }
         }
     }
@@ -629,12 +704,18 @@ pub(crate) fn resolve_preview_signing_with_overrides(
             ),
         }
     } else {
-        match (local_identities_override, local_profile_dirs_override) {
+        // Development first, then Ad Hoc (signed with a distribution identity); an Ad Hoc match
+        // wins over a Development diagnostic.
+        let for_channel = |ch: xcloom_sign::profile::ProfileChannel| match (
+            local_identities_override,
+            local_profile_dirs_override,
+        ) {
             (Some(ids), Some(dirs)) => {
                 let profiles = load_profiles_with_paths(dirs);
-                match_local_keychain_signing(
+                match_local_keychain_signing_with_channel(
                     ids,
                     &profiles,
+                    ch,
                     dev_bid,
                     base_opt,
                     team_opt,
@@ -642,14 +723,19 @@ pub(crate) fn resolve_preview_signing_with_overrides(
                     None,
                 )
             }
-            _ => discover_local_keychain_signing_plan(
+            _ => xcloom_sign::discover_local_keychain_signing_plan_for_channel(
                 prov_cache,
+                ch,
                 dev_bid,
                 base_opt,
                 team_opt,
                 device_udid,
             ),
-        }
+        };
+        prefer_keychain_match(
+            for_channel(xcloom_sign::profile::ProfileChannel::Development),
+            || for_channel(xcloom_sign::profile::ProfileChannel::AdHoc),
+        )
     };
     match kc_match {
         LocalKeychainMatch::Matched(plan) => {
@@ -750,12 +836,233 @@ pub(crate) fn resolve_preview_signing_with_overrides(
     );
 }
 
+enum TeamPick {
+    One(Box<xcloom_asc::ResolvedSigningBundle>),
+    None,
+    Several,
+}
+
+/// `"<bundle path in the app>: <change>"` for every entitlement a nested bundle's plan removed or
+/// narrowed. Pure.
+pub(crate) fn nested_entitlement_changes(
+    app: &Path,
+    plans: &[xcloom_sign::CodesignBundlePlan],
+) -> Vec<String> {
+    plans
+        .iter()
+        .filter(|p| p.bundle_path != app)
+        .flat_map(|p| {
+            let rel = p.bundle_path.strip_prefix(app).unwrap_or(&p.bundle_path);
+            p.entitlement_changes
+                .iter()
+                .map(move |c| format!("{}: {c}", rel.display()))
+        })
+        .collect()
+}
+
+/// Development and Ad Hoc profiles in `profiles` that can sign `dev_bid` on `device_udid` (when
+/// given) for `team` (when given) and have not expired, best first. Pure.
+pub(crate) fn local_profiles_for_preview<'a>(
+    profiles: &'a [DiscoveredProfile],
+    dev_bid: &str,
+    device_udid: Option<&str>,
+    team: Option<&str>,
+    now_unix: i64,
+) -> Vec<&'a DiscoveredProfile> {
+    use xcloom_sign::profile::ProfileChannel;
+    let mut out: Vec<&DiscoveredProfile> = profiles
+        .iter()
+        .filter(|p| {
+            let m = &p.meta;
+            matches!(
+                m.profile_channel,
+                ProfileChannel::Development | ProfileChannel::AdHoc
+            ) && m.matches_bundle_id(dev_bid)
+                && !m.is_expired_at(now_unix)
+                && team.is_none_or(|t| m.team_id == t)
+                && device_udid
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .is_none_or(|u| m.contains_device_udid(u))
+        })
+        .collect();
+    // As `select_best_profile` and the Keychain path order them: Development (debuggable)
+    // first, then exact App IDs, then the longest wildcard prefix, then the latest expiry.
+    out.sort_by_key(|p| {
+        let pattern = &p.meta.bundle_id_pattern;
+        (
+            p.meta.profile_channel != ProfileChannel::Development,
+            pattern.contains('*'),
+            std::cmp::Reverse(pattern.trim_end_matches('*').len()),
+            std::cmp::Reverse(p.meta.expiration_unix),
+            p.path.clone(),
+        )
+    });
+    out
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The Keychain answer from the Development try and, when that missed, the Ad Hoc try: a
+/// match wins; a specific Ad Hoc diagnostic (the iPhone is not in the profile, or only the base
+/// bundle ID has one) replaces a generic Development miss; otherwise the Development answer.
+pub(crate) fn prefer_keychain_match(
+    dev: LocalKeychainMatch,
+    adhoc: impl FnOnce() -> LocalKeychainMatch,
+) -> LocalKeychainMatch {
+    if matches!(dev, LocalKeychainMatch::Matched(_)) {
+        return dev;
+    }
+    match (dev, adhoc()) {
+        (_, LocalKeychainMatch::Matched(plan)) => LocalKeychainMatch::Matched(plan),
+        (
+            LocalKeychainMatch::Unavailable { .. },
+            adhoc @ (LocalKeychainMatch::UdidNotProvisioned { .. }
+            | LocalKeychainMatch::BaseBundleIdOnly { .. }),
+        ) => adhoc,
+        (dev, _) => dev,
+    }
+}
+
+/// A store error that must stop the run instead of letting another path guess: a corrupt team
+/// manifest (moved aside on first read, so a second read would see it as missing) or a
+/// multi-team ambiguity.
+fn is_fatal_store_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<xcloom_asc::AmbiguousTeamError>()
+        .is_some()
+        || is_manifest_corrupt(err)
+}
+
+fn is_manifest_corrupt(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT")
+}
+
+/// Resolve `req` once per cached team; the answer only when exactly one team resolves. A
+/// corrupt manifest in any team is returned as the error.
+fn resolve_in_exactly_one_team(
+    req: &xcloom_asc::LocalSigningResolveRequest,
+    teams: &[String],
+) -> Result<TeamPick> {
+    let mut hits = Vec::new();
+    for team in teams {
+        match xcloom_asc::resolve_local_signing_bundle(&xcloom_asc::LocalSigningResolveRequest {
+            team_id: Some(team.clone()),
+            ..req.clone()
+        }) {
+            Ok(res) => hits.push(res),
+            Err(err) if is_manifest_corrupt(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(match hits.len() {
+        0 => TeamPick::None,
+        1 => TeamPick::One(Box::new(hits.remove(0))),
+        _ => TeamPick::Several,
+    })
+}
+
+/// `req` resolved directly, or, when several teams are cached and `req` names none, in the one
+/// team that can sign it. `None` when nothing (or more than one team) resolves; a corrupt
+/// manifest is the error.
+fn resolve_without_ambiguity(
+    req: &xcloom_asc::LocalSigningResolveRequest,
+) -> Result<Option<xcloom_asc::ResolvedSigningBundle>> {
+    match xcloom_asc::resolve_local_signing_bundle(req) {
+        Ok(res) => Ok(Some(res)),
+        Err(err) if is_manifest_corrupt(&err) => Err(err),
+        Err(err) => match err.downcast_ref::<xcloom_asc::AmbiguousTeamError>() {
+            Some(amb) if req.team_id.is_none() => Ok(
+                match resolve_in_exactly_one_team(req, &amb.cached_team_ids)? {
+                    TeamPick::One(res) => Some(*res),
+                    TeamPick::None | TeamPick::Several => None,
+                },
+            ),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// [`resolve_preview_signing_with_overrides`] without `--device-udid`: first for each connected
+/// iPhone in `preferred_udids` (a profile that covers it wins), then for no device. A failed
+/// preferred attempt leaves nothing behind.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_preview_signing_preferring_devices(
+    prov_cache: Option<&Path>,
+    dev_bid: &str,
+    base_bid: &str,
+    device_udid: Option<&str>,
+    preferred_udids: &[String],
+    effective_team_id: &mut String,
+    effective_profile: &mut Option<PathBuf>,
+    warnings: &mut Vec<String>,
+    quiet_json: bool,
+) -> Result<PreviewSigningBackend> {
+    // An explicit `--profile` is used as given, so there is no preference to apply or report.
+    if device_udid.is_none() && effective_profile.is_none() {
+        for udid in preferred_udids {
+            let (mut team, mut profile, mut notes) = (
+                effective_team_id.clone(),
+                effective_profile.clone(),
+                Vec::new(),
+            );
+            let attempt = resolve_preview_signing_with_overrides(
+                prov_cache,
+                dev_bid,
+                base_bid,
+                Some(udid),
+                &mut team,
+                &mut profile,
+                &mut notes,
+                true,
+                None,
+                None,
+            );
+            let backend = match attempt {
+                Ok(backend) => backend,
+                // A corrupt manifest was moved aside on this read: a retry would not see it.
+                Err(err) if is_fatal_store_error(&err) => return Err(err),
+                Err(_) => continue,
+            };
+            *effective_team_id = team;
+            *effective_profile = profile;
+            for n in &notes {
+                if !quiet_json {
+                    eprintln!("xcloom preview: {n}");
+                }
+            }
+            warnings.extend(notes);
+            warnings.push(format!(
+                "picked a provisioning profile that includes the connected iPhone {udid}"
+            ));
+            return Ok(backend);
+        }
+    }
+    resolve_preview_signing_with_overrides(
+        prov_cache,
+        dev_bid,
+        base_bid,
+        device_udid,
+        effective_team_id,
+        effective_profile,
+        warnings,
+        quiet_json,
+        None,
+        None,
+    )
+}
+
 pub(super) fn prepare_and_sign_preview_app(
     src_app: &Path,
     dst_app: &Path,
     sbs_opts: &SideBySideOptions,
     backend: &PreviewSigningBackend,
     effective_team_id: &str,
+    device_udid: Option<&str>,
 ) -> Result<SideBySideReport> {
     match backend {
         PreviewSigningBackend::Pure(mat) => {
@@ -763,24 +1070,82 @@ pub(super) fn prepare_and_sign_preview_app(
         }
         PreviewSigningBackend::MacOsKeychain(plan) => {
             let mut rep = prepare_side_by_side_app(src_app, dst_app, sbs_opts, None)?;
-            let mut ent = plan
-                .profile
-                .synthesized_entitlements(effective_team_id, &rep.bundle_id);
-            let changes = apply_shared_data_entitlements_policy(
-                &mut ent,
+            keychain_sign_dev_tree(
+                dst_app,
+                &mut rep,
+                plan,
+                &sbs_opts.extra_profile_paths,
                 sbs_opts.entitlements_policy,
                 &sbs_opts.bundle_id_suffix,
-            );
-            rep.entitlement_changes.extend(changes);
-            rep.signed_items = sign_app_tree_with_macos_codesign(
-                dst_app,
-                &plan.identity.sha1_hex,
-                &plan.profile,
                 effective_team_id,
-                &rep.bundle_id,
-                Some(&ent),
+                device_udid,
             )?;
             Ok(rep)
         }
     }
+}
+
+/// Sign a prepared `.dev` tree with the Keychain identity of `plan`: every nested `.appex` and
+/// Watch bundle with its own profile from `extension_profile_paths` (matched by bundle ID,
+/// certificate and `device_udid`), then the main app. `auto` keeps the compiled entitlements
+/// the profile grants and notes what it drops; the other policies sign with the profile's own
+/// entitlements, as before.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn keychain_sign_dev_tree(
+    dst_app: &Path,
+    rep: &mut SideBySideReport,
+    plan: &xcloom_sign::LocalKeychainSigningPlan,
+    extension_profile_paths: &[PathBuf],
+    policy: EntitlementsPolicy,
+    bundle_id_suffix: &str,
+    team_id: &str,
+    device_udid: Option<&str>,
+) -> Result<()> {
+    let ent = if policy == EntitlementsPolicy::Auto {
+        let mut compiled = xcloom_sign::read_bundle_embedded_entitlements(dst_app);
+        let mut notes = drop_macos_only_entitlements(&mut compiled, false);
+        let (narrowed, dropped) = narrow_entitlements_to_profile(
+            &compiled,
+            &plan.profile,
+            team_id,
+            &rep.bundle_id,
+            false,
+        );
+        notes.extend(dropped);
+        rep.entitlement_changes
+            .extend(notes.into_iter().map(|c| format!("main app: {c}")));
+        narrowed
+    } else {
+        let mut ent = plan
+            .profile
+            .synthesized_entitlements(team_id, &rep.bundle_id);
+        rep.entitlement_changes
+            .extend(apply_shared_data_entitlements_policy(
+                &mut ent,
+                policy,
+                bundle_id_suffix,
+            ));
+        ent
+    };
+    let extension_profiles = extension_profile_paths
+        .iter()
+        .map(|p| ProvisioningProfileMeta::from_file(p))
+        .collect::<Result<Vec<_>>>()?;
+    let plans = xcloom_sign::prepare_macos_codesign_bundle_plans(
+        dst_app,
+        &plan.profile,
+        &extension_profiles,
+        team_id,
+        &rep.bundle_id,
+        Some(&ent),
+        device_udid,
+        plan.identity.cert_sha256_hex.as_deref(),
+    )?;
+    // The main app's changes are noted above; a nested bundle's entitlements are its own
+    // compiled ones intersected with its profile here.
+    rep.entitlement_changes
+        .extend(nested_entitlement_changes(dst_app, &plans));
+    rep.signed_items =
+        xcloom_sign::sign_codesign_bundle_plans(dst_app, &plan.identity.sha1_hex, &plans)?;
+    Ok(())
 }

@@ -1043,3 +1043,84 @@ public struct CheckoutCard: View {
         .unwrap()
         .contains("XCLoomSourceTag"));
 }
+
+/// Source tags skip what they could break: a file without a top-level `import SwiftUI`, and a
+/// body with a `return`; the helpers they add compile only where SwiftUI exists.
+#[test]
+fn source_tags_skip_files_without_swiftui_and_bodies_with_return() {
+    let with_return = r#"import SwiftUI
+
+struct Gate: View {
+    let ok: Bool
+    var body: some View {
+        if ok { return AnyView(Text("ok")) }
+        return AnyView(EmptyView())
+    }
+}
+
+struct Plain: View {
+    var body: some View {
+        Text("plain")
+    }
+}
+"#;
+    let r =
+        rewrite_swiftui_opaque_bodies_with_source_tags(with_return, Some("Gate.swift")).unwrap();
+    assert_eq!(r.rewritten_count, 1, "{}", r.rewritten_source);
+    assert_eq!(r.tagged_sites[0].view_type, "Plain");
+    assert!(r
+        .rewritten_source
+        .contains("var body: some View {\n        if ok { return AnyView(Text(\"ok\")) }"));
+    let footer_start = r
+        .rewritten_source
+        .find("#if canImport(SwiftUI)")
+        .expect("guarded footer");
+    assert!(r.rewritten_source[footer_start..]
+        .trim_end()
+        .ends_with("#endif"));
+    assert!(
+        r.rewritten_source[footer_start..].starts_with("#if canImport(SwiftUI)\n// ")
+            && r.rewritten_source[footer_start..].contains("\nimport SwiftUI\n"),
+        "the footer imports what it uses"
+    );
+    assert!(
+        r.rewritten_source
+            .find("fileprivate enum XCLoomSourceTag")
+            .unwrap()
+            > footer_start
+    );
+
+    // `return` inside a nested closure of the body also leaves the body alone.
+    let closure_return = "import SwiftUI\nstruct L: View {\n    var body: some View {\n        List(items, id: \\.self) { i in\n            return Text(i)\n        }\n    }\n}\n";
+    let r = rewrite_swiftui_opaque_bodies_with_source_tags(closure_return, None).unwrap();
+    assert_eq!(
+        (r.rewritten_count, r.rewritten_source.as_str()),
+        (0, closure_return)
+    );
+
+    // A member or label named `return` is not a return statement: the body is tagged.
+    for src in [
+        "import SwiftUI\nstruct F: View {\n    var body: some View {\n        TextField(\"a\", text: .constant(\"\")).submitLabel(.return)\n    }\n}\n",
+        "import SwiftUI\nstruct F: View {\n    var body: some View {\n        Key(return: true)\n    }\n}\n",
+    ] {
+        let r = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
+        assert_eq!(r.rewritten_count, 1, "{src}");
+    }
+
+    // No top-level SwiftUI import: untouched, even with a `var body: some View`.
+    for src in [
+        "import Foundation\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+        "struct V: View { var body: some View { Text(\"x\") } }\n",
+        "import Foundation\nstruct T { func f() { import_SwiftUI() } }\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+    ] {
+        let r = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
+        assert_eq!((r.rewritten_count, r.rewritten_source.as_str()), (0, src), "{src}");
+    }
+    for src in [
+        "@_exported import SwiftUI\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+        "@preconcurrency import SwiftUI\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+    ] {
+        let r = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
+        assert_eq!(r.rewritten_count, 1, "{src}");
+    }
+}

@@ -61,6 +61,7 @@ fn report(findings: Vec<MatrixLayoutFinding>) -> MatrixCommandReport {
             boot_backend: "xcrun_simctl_boot".into(),
             slim_plan: None,
             created_temporary: false,
+            ..Default::default()
         },
         compact_simulator: None,
         parallel_plan: None,

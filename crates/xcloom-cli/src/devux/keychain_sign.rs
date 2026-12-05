@@ -285,6 +285,33 @@ pub(crate) fn has_local_keychain_ios_dev_identity(team_hint: &str) -> bool {
         .any(|id| identity_matches_optional_team(id, team_opt))
 }
 
+/// True when the Keychain holds an identity `xcloom preview` can sign a device app with for
+/// `team_hint`: Apple Development (Development profiles) or Apple Distribution (Ad Hoc profiles).
+/// Same guards as [`has_local_keychain_ios_dev_identity`].
+pub(crate) fn has_local_keychain_preview_identity(team_hint: &str) -> bool {
+    if !cfg!(target_os = "macos")
+        || is_keychain_fallback_disabled_by_env()
+        || xcloom_core::config::is_untrusted_pr_env()
+        || xcloom_core::config::is_cargo_test_process()
+        || is_macos_default_keychain_locked()
+    {
+        return false;
+    }
+    let team_opt = (!team_hint.trim().is_empty()).then_some(team_hint.trim());
+    probe_macos_keychain_codesigning_identities()
+        .iter()
+        .any(|id| preview_identity_matches(id, team_opt))
+}
+
+/// Whether `id` can sign a preview for `team_hint`. Pure.
+pub(crate) fn preview_identity_matches(
+    id: &LocalKeychainIdentity,
+    team_hint: Option<&str>,
+) -> bool {
+    xcloom_sign::is_ios_device_identity_common_name(&id.common_name)
+        && identity_matches_optional_team(id, team_hint)
+}
+
 /// True when local interactive macOS Keychain holds a valid signing identity whose certificate is
 /// authorized by `profile` (matching `profile.profile_channel` and `DeveloperCertificates`).
 pub(crate) fn has_local_keychain_identity_for_profile(

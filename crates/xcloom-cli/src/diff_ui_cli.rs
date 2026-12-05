@@ -46,11 +46,10 @@ use xcloom_canvas::matrix_act::{MatrixActResponse, MatrixCellReport};
 use xcloom_core::config::home_dir;
 use xcloom_feel::FeelAuditReport;
 use xcloom_sim::{
-    analyze_app_slim_requirements, ensure_matrix_probe_dylib_in_dir,
-    execute_parallel_matrix_shards_with_cancel, AppSlimPlan, MatrixCapturePolicy, MatrixCellSpec,
-    MatrixLayoutFinding, MatrixRawCellCapture, MatrixShardRunner, MatrixStateShard,
-    ParallelMatrixPlan, ParallelMatrixTelemetry, SettleMode, SimLeaseGuard, SimLeaseTarget,
-    SlimPolicy, DEFAULT_MATRIX_SETTLE_MS,
+    ensure_matrix_probe_dylib_in_dir, execute_parallel_matrix_shards_with_cancel, AppSlimPlan,
+    MatrixCapturePolicy, MatrixCellSpec, MatrixLayoutFinding, MatrixRawCellCapture,
+    MatrixShardRunner, MatrixStateShard, ParallelMatrixPlan, ParallelMatrixTelemetry, SettleMode,
+    SimLeaseGuard, SimLeaseTarget, DEFAULT_MATRIX_SETTLE_MS,
 };
 use xcloom_worker::{run_local_pipeline, LocalBuildEngine, LocalBuildOptions};
 use xcloom_xray::analyze_target_with_linkmap;
@@ -448,6 +447,9 @@ pub struct DiffUiCommandOutput {
     pub state_head_pngs: BTreeMap<String, PathBuf>,
     pub report: DiffUiReport,
     pub markdown: String,
+    /// Where the slim plan the capture simulators were leased with came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_source: Option<xcloom_sim::SlimPlanSource>,
 }
 
 fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<()> {
@@ -1375,6 +1377,7 @@ fn compare_artifact_directories(req: CompareDirsRequest<'_>) -> Result<DiffUiCom
         state_head_pngs,
         report,
         markdown,
+        slim_source: None,
     })
 }
 
@@ -1967,15 +1970,17 @@ pub(crate) async fn execute_diff_ui_with_cancel(
             let probe_dylib = ensure_matrix_probe_dylib_in_dir(&probe_cache_dir)
                 .context("ensuring libxcloom_matrix_probe.dylib for diff-ui")?;
 
-            let slim_plan = if effective_opts.stock {
-                None
-            } else {
-                Some(
-                    analyze_app_slim_requirements(&head_app, &SlimPolicy::default()).with_context(
-                        || format!("analyzing app slim requirements for {}", head_app.display()),
-                    )?,
-                )
-            };
+            // The one slim-plan resolver, on the head app; an app it cannot analyze leases with
+            // the default profile.
+            let resolved_slim = xcloom_sim::resolve_slim_plan(xcloom_sim::SlimPlanInputs::for_app(
+                &head_app,
+                effective_opts.stock,
+            ));
+            for w in &resolved_slim.warnings {
+                eprintln!("xcloom: {w}");
+            }
+            let slim_source = resolved_slim.source;
+            let slim_plan = resolved_slim.plan;
 
             // Recompute the effective slim mode (`XCLOOM_SIM_NO_SLIM=1` / `--stock`) and parallel
             // plan immediately before EACH simulator capture wave (base, then head).
@@ -2301,7 +2306,8 @@ pub(crate) async fn execute_diff_ui_with_cancel(
             if let Ok(mut owned) = Arc::try_unwrap(retention) {
                 owned.worktrees.cleanup()?;
             }
-            let out = artifacts_out?;
+            let mut out = artifacts_out?;
+            out.slim_source = Some(slim_source);
             finalize_diff_ui_cloud_and_pr(out, &repo_real, opts).await
         }
     }

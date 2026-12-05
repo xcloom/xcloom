@@ -191,6 +191,10 @@ pub struct MacosDirectTestBuildResult {
     /// `TEST_HOST` app build) so `--remote-cas` publishes warm global entries alongside fresh ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_global_cas_entries: Vec<(String, String)>,
+    /// Dependency targets of the test bundles built by `xcodebuild -target` (Layer 2 hybrid
+    /// delegation), by name. Host apps report their own in their build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_targets: Vec<String>,
 }
 
 pub(super) fn detect_test_frameworks(
@@ -218,8 +222,8 @@ fn load_direct_test_project(
     opts: &MacosDirectTestBuildOptions,
     tc: &MacosDirectToolchain,
     stat_cache: &StatHashCache,
-) -> Result<(PbxProject, Option<String>, Vec<String>)> {
-    let (proj, effective_target_hint, testable_names) = match resolved_kind {
+) -> Result<(PbxProject, Option<String>, Vec<String>, PathBuf)> {
+    let (proj, effective_target_hint, testable_names, confine_root) = match resolved_kind {
         LinuxProjectKind::XcWorkspace => {
             let confine_root = opts.workspace_confine_root.clone().or_else(|| {
                 super::preflight::resolve_workspace_confine_root(
@@ -238,10 +242,12 @@ fn load_direct_test_project(
                 &opts.cache_dir,
                 stat_cache,
             )?;
+            let confine = confine_root.unwrap_or_else(|| ws.merged_project.source_root.clone());
             (
                 ws.merged_project,
                 ws.effective_target_hint,
                 ws.testable_names,
+                confine,
             )
         }
         LinuxProjectKind::XcodeProj => {
@@ -305,7 +311,7 @@ fn load_direct_test_project(
                         .unwrap_or_else(|| s.to_string())
                 }
             });
-            (proj, scheme_hint, testables)
+            (proj, scheme_hint, testables, confine_root)
         }
         LinuxProjectKind::XcodeGen => {
             let mut proj = parse_xcodegen_file(
@@ -314,14 +320,15 @@ fn load_direct_test_project(
                 Some(&tc.sdk_version),
             )?;
             apply_extra_build_settings_to_targets(&mut proj, &opts.extra_build_settings)?;
-            (proj, opts.scheme_or_target.clone(), Vec::new())
+            let confine = proj.source_root.clone();
+            (proj, opts.scheme_or_target.clone(), Vec::new(), confine)
         }
         LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => unreachable!(),
     };
     // `XcodeProj` and `XcWorkspace` already evaluate `opts.extra_build_settings` through
     // `SettingsStack` (expanding `$(inherited)` / `$(VAR)` cleanly), while `XcodeGen` calls
     // `apply_extra_build_settings_to_targets` above. Re-applying here would duplicate flags.
-    Ok((proj, effective_target_hint, testable_names))
+    Ok((proj, effective_target_hint, testable_names, confine_root))
 }
 
 fn ensure_host_app_built(
@@ -447,6 +454,7 @@ fn build_test_dependencies(
     proj: &PbxProject,
     combined_order: &[&ResolvedPbxTarget],
     host_apps_built: &BTreeMap<String, MacosDirectBuildResult>,
+    delegated_ids: &BTreeSet<String>,
     opts: &MacosDirectTestBuildOptions,
     default_min_os: &str,
     repo_min_dt: Option<&str>,
@@ -504,12 +512,11 @@ fn build_test_dependencies(
         let target_arch = macos_direct_target_arch(tc.platform, &opts.extra_build_settings);
         let spm_tuning =
             SpmBuildTuning::from_build_settings(&opts.extra_build_settings, is_debug, &target_arch);
-        let empty_delegated = BTreeSet::new();
         compile_full_spm_graph_direct(
             spm_graph,
             &SpmGraphCompileSpec {
                 pbx_targets: &spm_seed_targets,
-                delegated_target_ids: &empty_delegated,
+                delegated_target_ids: delegated_ids,
                 extra_spm_roots: &[],
                 app_target_id: "",
                 source_root: &proj.source_root,
@@ -572,6 +579,8 @@ fn build_test_dependencies(
 
     let mut dep_build_opts =
         MacosDirectBuildOptions::new(&opts.project_path, &opts.work_dir, &opts.cache_dir);
+    dep_build_opts.project_kind = opts.project_kind;
+    dep_build_opts.cloned_source_packages_dirs = opts.cloned_source_packages_dirs.clone();
     dep_build_opts.platform = opts.platform;
     dep_build_opts.configuration = opts.configuration.clone();
     dep_build_opts.developer_dir = opts.developer_dir.clone();
@@ -593,33 +602,29 @@ fn build_test_dependencies(
     for dep_t in combined_order {
         if dep_t.is_unit_test()
             || built_deps.contains_key(&dep_t.id)
-            || (!is_direct_macos_supported_dep_product_type(&dep_t.product_type)
-                && dep_t.product_type != crate::unsupported::PRODUCT_TYPE_AGGREGATE)
+            || !builds_as_dependency(dep_t, delegated_ids)
         {
             continue;
         }
-        let (built, _) = if dep_t.product_type == crate::unsupported::PRODUCT_TYPE_AGGREGATE {
-            build_aggregate_target_direct(dep_t, proj, &dep_build_opts, base_ctx)?
-        } else {
-            build_non_app_target_direct(
-                &NonAppTargetBuildSpec {
-                    target: dep_t,
-                    proj,
-                    built_deps: &built_deps,
-                    spm_compiled: &spm_compiled,
-                    opts: &dep_build_opts,
-                    signing_material: &dep_build_opts.signing_material,
-                    effective_team_hint: &dep_build_opts.team_id,
-                    candidate_profiles: &[],
-                    repo_min_dt,
-                    is_debug,
-                    state_root,
-                    host_plugin_flags,
-                    jobs_override: effective_jobs(),
-                },
-                base_ctx,
-            )?
-        };
+        let (built, _) = build_dependency_target(
+            &NonAppTargetBuildSpec {
+                target: dep_t,
+                proj,
+                built_deps: &built_deps,
+                spm_compiled: &spm_compiled,
+                opts: &dep_build_opts,
+                signing_material: &dep_build_opts.signing_material,
+                effective_team_hint: &dep_build_opts.team_id,
+                candidate_profiles: &[],
+                repo_min_dt,
+                is_debug,
+                state_root,
+                host_plugin_flags,
+                jobs_override: effective_jobs(),
+            },
+            delegated_ids.contains(&dep_t.id),
+            base_ctx,
+        )?;
         built_deps.insert(dep_t.id.clone(), built);
     }
 
@@ -1673,13 +1678,53 @@ pub fn build_macos_direct_tests(
         );
     }
 
-    let (proj, effective_target_hint, testable_names) = load_direct_test_project(
+    let (mut proj, effective_target_hint, testable_names, confine_root) = load_direct_test_project(
         resolved_kind,
         &resolved_project_path,
         opts,
         &tc,
         &stat_cache,
     )?;
+    // Settled before the test targets borrow `proj`: Info.plist preprocessing runs inside them.
+    let shared_module_cache = resolve_build_module_cache_dir(
+        &opts.cache_dir,
+        opts.global_cache_dir.as_deref(),
+        opts.allow_untrusted_plugins,
+        "module-cache",
+    );
+    fs::create_dir_all(&shared_module_cache)?;
+    let session_file = opts.work_dir.join("Session.modulevalidation");
+    let _ = fs::write(&session_file, b"");
+
+    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
+        crate::sandbox::SandboxMode::Auto,
+        opts.allow_untrusted_plugins,
+        &proj.source_root,
+        &opts.work_dir,
+        &opts.cache_dir,
+        opts.global_cache_dir.as_deref(),
+        &shared_module_cache,
+        &opts.cloned_source_packages_dirs,
+        &tc,
+    )?;
+    // Only the test bundles' graphs (their dependencies and TEST_HOST apps).
+    let graph_ids = {
+        let tests =
+            proj.select_unit_test_targets(effective_target_hint.as_deref(), &testable_names);
+        proj.build_graph_ids(&tests)
+    };
+    super::infoplist_preprocess::preprocess_info_plists(
+        &mut proj,
+        &graph_ids,
+        &super::infoplist_preprocess::PreprocessEnv {
+            tc: &tc,
+            work_dir: &opts.work_dir,
+            confine_root: &confine_root,
+            sandbox: Some(&sandbox),
+            flag_policy: Some(&flag_policy),
+        },
+    )?;
+    let proj = proj;
 
     if let Some(reason) = super::preflight::detect_unknown_configuration_error(
         resolved_kind,
@@ -1708,28 +1753,25 @@ pub fn build_macos_direct_tests(
         &opts.swift_testing_filter_ids,
     )?;
 
-    let is_debug = opts.configuration.eq_ignore_ascii_case("debug");
-    let shared_module_cache = resolve_build_module_cache_dir(
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        opts.allow_untrusted_plugins,
-        "module-cache",
-    );
-    fs::create_dir_all(&shared_module_cache)?;
-    let session_file = opts.work_dir.join("Session.modulevalidation");
-    let _ = fs::write(&session_file, b"");
+    // The same unsupported-input plan as the test preflight: dependency targets with issues are
+    // delegated to xcodebuild, anything else stops the build.
+    let mut delegated_ids: BTreeSet<String> = BTreeSet::new();
+    for tt in &test_targets {
+        let plan = super::preflight::plan_test_bundle_graph(
+            &proj,
+            tt,
+            opts.platform,
+            opts.allow_run_scripts,
+            // The same trust an app build asks for before running xcodebuild.
+            opts.allow_untrusted_plugins
+                && opts.allow_run_scripts
+                && resolved_kind != LinuxProjectKind::XcodeGen,
+        );
+        crate::unsupported::enforce_supported_inputs(&plan.remaining, &BTreeSet::new())?;
+        delegated_ids.extend(plan.delegated_ids);
+    }
 
-    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
-        crate::sandbox::SandboxMode::Auto,
-        opts.allow_untrusted_plugins,
-        &proj.source_root,
-        &opts.work_dir,
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        &shared_module_cache,
-        &opts.cloned_source_packages_dirs,
-        &tc,
-    )?;
+    let is_debug = opts.configuration.eq_ignore_ascii_case("debug");
 
     let repo_cfg = if opts.allow_untrusted_plugins {
         XCLoomRepoConfig::load_optional_with_policy(
@@ -1810,6 +1852,7 @@ pub fn build_macos_direct_tests(
         &proj,
         &combined_order,
         &host_apps_built,
+        &delegated_ids,
         opts,
         &default_min_os,
         repo_min_dt,
@@ -1897,6 +1940,12 @@ pub fn build_macos_direct_tests(
         warnings,
         diagnostics: counters.take_diagnostics(),
         used_global_cas_entries: counters.take_used_global_entries(),
+        delegated_targets: proj
+            .targets
+            .iter()
+            .filter(|t| delegated_ids.contains(&t.id))
+            .map(|t| t.name.clone())
+            .collect(),
     })
 }
 
@@ -1997,6 +2046,7 @@ mod unit_tests {
             sprite_atlases: Vec::new(),
             build_rules: Vec::new(),
             extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
             legacy_target: None,
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
@@ -2004,6 +2054,7 @@ mod unit_tests {
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),
@@ -2506,7 +2557,7 @@ targets:
         opts.scheme_or_target = Some("CustomApp".to_string());
         assert_eq!(opts.configuration, "Staging");
 
-        let (loaded_proj, _, testables) =
+        let (loaded_proj, _, testables, _) =
             load_direct_test_project(LinuxProjectKind::XcodeProj, &proj, &opts, &tc, &stat_cache)
                 .unwrap();
         assert_eq!(testables, vec!["CustomTests".to_string()]);
@@ -2537,7 +2588,7 @@ targets:
             "SWIFT_ACTIVE_COMPILATION_CONDITIONS".to_string(),
             "$(inherited) EXTRA_$(CUSTOM_TAG)".to_string(),
         );
-        let (loaded_extra, _, _) = load_direct_test_project(
+        let (loaded_extra, _, _, _) = load_direct_test_project(
             LinuxProjectKind::XcodeProj,
             &proj,
             &opts_extra,

@@ -9,11 +9,10 @@ use super::source_app::{resolve_preview_prov_cache_dir, resolve_source_app};
 use super::{
     build_preview_router_with_token, build_relay_ota_urls, build_single_claim_urls,
     create_private_dir_0700, generate_capability_token_hex, generate_pair_secret_hex, hub,
-    publish_preview_bundle_to_relay, relay_pair, resolve_preview_signing_with_overrides,
-    resolve_relay_upload_token, restrict_private_file_0600, validate_public_https_relay_url,
-    write_private_file_0600, PreviewClaimSlot, PreviewHubState, PreviewOptions,
-    PreviewResignContext, PreviewSigningBackend, DEFAULT_CAMERA_USAGE_DESC, DEFAULT_MIC_USAGE_DESC,
-    PREVIEW_CLAIM_TTL,
+    publish_preview_bundle_to_relay, relay_pair, resolve_relay_upload_token,
+    restrict_private_file_0600, validate_public_https_relay_url, write_private_file_0600,
+    PreviewClaimSlot, PreviewHubState, PreviewOptions, PreviewResignContext, PreviewSigningBackend,
+    DEFAULT_CAMERA_USAGE_DESC, DEFAULT_MIC_USAGE_DESC, PREVIEW_CLAIM_TTL,
 };
 
 use crate::ota_cli::{
@@ -90,6 +89,16 @@ impl LocalPreviewRoomCleanupGuard {
             },
             active_room_id,
         )
+    }
+}
+
+impl LocalPreviewRoomCleanupGuard {
+    /// Keep the room's state after all: nothing is forgotten on drop.
+    pub(crate) fn keep(&mut self) {
+        self.initial_room_id.clear();
+        if let Ok(mut id) = self.active_room_id.lock() {
+            id.clear();
+        }
     }
 }
 
@@ -281,30 +290,21 @@ pub(crate) fn preview_pairing_plist(
     keys
 }
 
-/// Code of `xcloom preview --tunnel relay` without `--relay-url`.
-pub(crate) const RELAY_URL_REQUIRED: &str = "XCLOOM-PREVIEW-RELAY-URL-REQUIRED";
+/// What a transport branch yields: public base URL, room id, room token, host public key, pair
+/// secret, saved host room key path and the live tunnel client.
+type PublicEndpoint = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<PathBuf>,
+    Option<EdgeTunnelHostClient>,
+);
+
 /// Code of `--relay-url` naming a relay that does not take `xcloom login` credentials, with no
 /// `--relay-token`.
 pub(crate) const RELAY_TOKEN_REQUIRED: &str = "XCLOOM-PREVIEW-RELAY-TOKEN-REQUIRED";
-
-/// `--tunnel relay` was given without the relay to use: a usage error whose next step names the
-/// XCLoom relay, with the Cloudflare tunnel as the alternative.
-pub(super) fn relay_url_required_error() -> anyhow::Error {
-    let next = format!(
-        "xcloom preview --tunnel relay --relay-url {} --live",
-        super::relay_auth::HOSTED_RELAY_URL
-    );
-    CliError::with_facts(
-        "usage_error",
-        format!(
-            "{RELAY_URL_REQUIRED}: `--tunnel relay` needs `--relay-url`; run `{next}` to use the XCLoom relay, or `xcloom preview --tunnel cloudflare`"
-        ),
-        crate::error_guidance::ErrorFacts {
-            next_command: Some(next),
-            ..Default::default()
-        },
-    )
-}
 
 /// Publishing to `relay_base` found no upload credentials. The XCLoom relay takes the
 /// `xcloom login` credentials, so that case is the shared login-required error; any other relay
@@ -353,15 +353,132 @@ fn live_watch_dir(opts: &PreviewOptions) -> PathBuf {
     }
 }
 
+/// Start an MCP `preview --live` session in the background and describe it in `report`.
+///
+/// The live loop runs on its own thread (`Handle::block_on`) until `xcloom_ota` `stop` (it is
+/// registered under `service_id`) or until the MCP server exits. It writes its NDJSON receipts to
+/// `<artifacts>/live.ndjson`, never to stdout (the MCP channel), indexes device feedback in
+/// `<artifacts>/events.jsonl` as the CLI does, and keeps `keep` (staging folder, tunnel and room
+/// guards) alive while it runs. `hub` is the local preview hub's stop sender and task, stopped
+/// after the loop.
+fn spawn_mcp_live_session(
+    mut params: crate::preview_live::LivePreviewSessionParams,
+    service_id: String,
+    local_port: u16,
+    keep: Box<dyn std::any::Any + Send>,
+    hub: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
+    report: &mut Value,
+) -> Result<()> {
+    let artifacts_dir = match params.artifacts_dir.clone() {
+        Some(dir) => dir,
+        None => crate::preview_live::default_artifacts_dir(&params.repo_dir)?,
+    };
+    create_private_dir_0700(&artifacts_dir)?;
+    let live_log = artifacts_dir.join("live.ndjson");
+    params.artifacts_dir = Some(artifacts_dir.clone());
+    params.output = crate::preview_live::LiveOutput::NdjsonFile(live_log.clone());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    params.stop_rx = Some(stop_rx);
+    let room_id = params.device_gate.room_id.clone();
+    let handle = tokio::runtime::Handle::current();
+    let log_for_task = live_log.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let _keep = keep;
+        let ended = handle.block_on(crate::preview_live::run_live_preview_loop(params));
+        let last = match ended {
+            Ok(summary) => {
+                json!({"event": "live_session_ended", "interrupted": summary.interrupted})
+            }
+            Err(err) => json!({"event": "live_session_failed", "error": format!("{err:#}")}),
+        };
+        crate::preview_live::LiveOutput::NdjsonFile(log_for_task).emit_line(&last.to_string());
+        if let Some((tx, srv)) = hub {
+            let _ = tx.send(());
+            let _ = handle.block_on(srv);
+        }
+    });
+    register_mcp_active_service(McpActiveService {
+        kind: "ota",
+        id: service_id.clone(),
+        local_port,
+        stop_tx: Some(stop_tx),
+        task,
+    });
+    let events_file =
+        artifacts_dir.join(crate::preview_live::artifacts::events::ARTIFACT_EVENTS_FILE);
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("live_running".into(), json!(true));
+        obj.insert("room_id".into(), json!(room_id));
+        obj.insert("artifacts_dir".into(), json!(artifacts_dir));
+        obj.insert("events_file".into(), json!(events_file));
+        obj.insert("live_log".into(), json!(live_log));
+        obj.insert(
+            "feedback_wait_command".into(),
+            json!(crate::preview_live::feedback_inbox::feedback_wait_command(
+                &artifacts_dir,
+                crate::preview_live::feedback_inbox::read_seen(&artifacts_dir)
+            )),
+        );
+        obj.insert(
+            "stop".into(),
+            json!({"tool": "xcloom_ota", "action": "stop", "token": service_id}),
+        );
+    }
+    Ok(())
+}
+
+/// The options and notice for the local-tunnel retry when `err` is an [`AutoRelayFallback`].
+/// Pure.
+///
+/// [`AutoRelayFallback`]: super::tunnel_plan::AutoRelayFallback
+pub(super) fn local_tunnel_retry(
+    err: &anyhow::Error,
+    opts: &PreviewOptions,
+) -> Option<(PreviewOptions, String)> {
+    let fallback = err.downcast_ref::<super::tunnel_plan::AutoRelayFallback>()?;
+    Some((
+        PreviewOptions {
+            tunnel: "cloudflare".to_string(),
+            ..opts.clone()
+        },
+        fallback.to_string(),
+    ))
+}
+
+/// One preview. An `auto` run the XCLoom relay refuses ([`AutoRelayFallback`]) starts again,
+/// once, on the local cloudflared tunnel, and its report carries the notice.
+///
+/// [`AutoRelayFallback`]: super::tunnel_plan::AutoRelayFallback
 pub(super) async fn execute_preview_internal(
     opts: &PreviewOptions,
     background_for_mcp: bool,
     relay_api_base_override: Option<&str>,
 ) -> Result<Value> {
-    Box::pin(execute_preview_internal_impl(
+    let first = Box::pin(execute_preview_internal_impl(
         opts,
         background_for_mcp,
         relay_api_base_override,
+        None,
+    ))
+    .await;
+    let Some((local, notice)) = first
+        .as_ref()
+        .err()
+        .and_then(|e| local_tunnel_retry(e, opts))
+    else {
+        return first;
+    };
+    if !opts.json {
+        eprintln!("xcloom preview: {notice}");
+    }
+    Box::pin(execute_preview_internal_impl(
+        &local,
+        background_for_mcp,
+        relay_api_base_override,
+        Some(notice),
     ))
     .await
 }
@@ -370,6 +487,7 @@ async fn execute_preview_internal_impl(
     opts: &PreviewOptions,
     background_for_mcp: bool,
     relay_api_base_override: Option<&str>,
+    fallback_notice: Option<String>,
 ) -> Result<Value> {
     if opts.live && opts.prepare_only.is_some() {
         return Err(CliError::err(
@@ -448,38 +566,46 @@ async fn execute_preview_internal_impl(
             }
         }
     }
-    let tunnel_mode = opts.tunnel.trim().to_ascii_lowercase();
-    if opts.relay_url.is_none() && !matches!(tunnel_mode.as_str(), "cloudflare" | "relay") {
+    let explicit_relay_url = opts
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    // `--prepare-only` writes the relay into the app and the QR codes, so it names one itself.
+    if opts.prepare_only.is_some() && explicit_relay_url.is_none() {
         bail!(
-            "XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED: unsupported --tunnel '{}' (expected 'cloudflare' or 'relay' with --relay-url https://...; 127.0.0.1 and localhost URLs are never emitted for physical devices)",
-            opts.tunnel
+            "XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED: `--prepare-only` requires `--relay-url https://<host>` so pairing plist keys and QR URLs never use 127.0.0.1"
         );
     }
-    let explicit_relay_base = match opts.relay_url {
-        Some(ref raw) => Some(validate_public_https_relay_url(raw)?),
-        None => {
-            if tunnel_mode == "relay" {
-                return Err(relay_url_required_error());
-            }
-            if opts.prepare_only.is_some() {
-                bail!(
-                    "XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED: `--prepare-only` requires `--relay-url https://<host>` so pairing plist keys and QR URLs never use 127.0.0.1"
-                );
-            }
-            None
-        }
+    let signed_in = opts.relay_url.is_none() && super::relay_auth::hosted_relay_signed_in();
+    let tunnel_plan = super::tunnel_plan::plan_preview_tunnel(
+        &opts.tunnel,
+        opts.relay_url.as_deref(),
+        signed_in,
+    )
+    .map_err(|e| {
+        anyhow!(
+            "XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED: {e}; 127.0.0.1 and localhost URLs are never emitted for physical devices"
+        )
+    })?;
+    let explicit_relay_base = match tunnel_plan.relay_base() {
+        Some(raw) => Some(validate_public_https_relay_url(raw)?),
+        None => None,
     };
 
     let is_prepare_only = opts.prepare_only.is_some();
     let is_persist_only = opts.persist && !opts.live && !is_prepare_only;
-    let is_external_relay_publish =
-        !is_prepare_only && !is_persist_only && explicit_relay_base.is_some();
-    let relay_auth_token = if is_external_relay_publish {
+    let relay_planned = !is_prepare_only && !is_persist_only && explicit_relay_base.is_some();
+    let relay_auth_token = if relay_planned {
         let relay_base = explicit_relay_base.as_deref().unwrap_or("");
-        Some(
+        // `auto` chose the XCLoom relay because of `xcloom login`, so only that login goes there,
+        // never an OTA token meant for the user's own relay.
+        let token = if tunnel_plan.may_fall_back() {
+            super::relay_auth::xcloom_login_token()
+        } else {
             resolve_relay_upload_token(opts.relay_token.as_deref(), relay_base)
-                .ok_or_else(|| relay_credentials_missing_error(relay_base))?,
-        )
+        };
+        Some(token.ok_or_else(|| relay_credentials_missing_error(relay_base))?)
     } else {
         None
     };
@@ -501,6 +627,7 @@ async fn execute_preview_internal_impl(
     let src_app = resolved_src.app_path;
     let source_tags_stage = resolved_src.source_tags_stage;
     let resolved_adhoc_inspect = resolved_src.adhoc_inspect_used;
+    let source_tag_warnings = resolved_src.warnings;
     let canonical_src_app = fs::canonicalize(&src_app)
         .with_context(|| format!("canonicalizing {}", src_app.display()))?;
     let info_path = if src_app.join("Info.plist").is_file() {
@@ -545,7 +672,8 @@ async fn execute_preview_internal_impl(
     }
 
     let mut effective_profile = opts.profile.clone();
-    let mut warnings = Vec::new();
+    let mut warnings = source_tag_warnings;
+    warnings.extend(fallback_notice);
     if opts.source_tags && opts.target.is_some() {
         warnings.push(
             "--source-tags only applies when building from --repo; prebuilt --target was used without SwiftUI source tagging"
@@ -568,23 +696,32 @@ async fn execute_preview_internal_impl(
         }
         host_tx_check = Some(check);
     }
+    // Without `--device-udid`, a profile that covers a connected iPhone is preferred, for the
+    // app and its nested bundles; the probe runs only when one of them would use it.
+    let connected_udids = if super::signing_defaults::should_probe_connected_devices(
+        opts.device_udid.is_some(),
+        effective_profile.is_some(),
+        !opts.extension_profile.is_empty(),
+        super::signing_defaults::has_nested_bundles(&src_app),
+    ) {
+        super::signing_defaults::connected_device_udids()
+    } else {
+        Vec::new()
+    };
+    let prov_cache = resolve_preview_prov_cache_dir();
     let signing_backend = match resolve_explicit_signing(opts)? {
         Some(mat) => PreviewSigningBackend::Pure(mat),
-        None => {
-            let prov_cache = resolve_preview_prov_cache_dir();
-            resolve_preview_signing_with_overrides(
-                prov_cache.as_deref(),
-                &dev_bid,
-                &orig_bid,
-                opts.device_udid.as_deref(),
-                &mut effective_team_id,
-                &mut effective_profile,
-                &mut warnings,
-                opts.json,
-                None,
-                None,
-            )?
-        }
+        None => super::signing::resolve_preview_signing_preferring_devices(
+            prov_cache.as_deref(),
+            &dev_bid,
+            &orig_bid,
+            opts.device_udid.as_deref(),
+            &connected_udids,
+            &mut effective_team_id,
+            &mut effective_profile,
+            &mut warnings,
+            opts.json,
+        )?,
     };
 
     let prof_path = effective_profile.ok_or_else(|| {
@@ -593,6 +730,48 @@ async fn execute_preview_internal_impl(
         )
     })?;
     let prof_meta = ProvisioningProfileMeta::from_file(&prof_path)?;
+    // Nested `.appex` / Watch bundles: `--extension-profile`, or else every local profile of the
+    // same team, channel and certificate that can cover a bundle under the `.dev` ID (the signer
+    // picks one per bundle).
+    let extension_profiles: Vec<PathBuf> = if !opts.extension_profile.is_empty() {
+        super::signing::check_extension_profiles_cover_udid(
+            &opts.extension_profile,
+            opts.device_udid.as_deref(),
+            &effective_team_id,
+        )?;
+        opts.extension_profile.clone()
+    } else if super::signing_defaults::has_nested_bundles(&src_app) {
+        let cert_sha256 = match &signing_backend {
+            PreviewSigningBackend::Pure(mat) => xcloom_pack::ota::signing_leaf_certificate(mat)
+                .map(|der| hex::encode(Sha256::digest(der))),
+            PreviewSigningBackend::MacOsKeychain(plan) => plan.identity.cert_sha256_hex.clone(),
+        };
+        let found = super::signing_defaults::discover_extension_profiles(
+            prov_cache.as_deref(),
+            &super::signing_defaults::ExtensionPoolCriteria {
+                root_profile: &prof_path,
+                team_id: &effective_team_id,
+                channel: prof_meta.profile_channel,
+                cert_sha256: cert_sha256.as_deref(),
+                dev_bundle_id: &dev_bid,
+                required_udid: opts.device_udid.as_deref(),
+                preferred_udids: &connected_udids,
+                now_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            },
+        );
+        if !found.is_empty() {
+            warnings.push(format!(
+                "offered {} local provisioning profile(s) to the nested extensions (pass --extension-profile to choose)",
+                found.len()
+            ));
+        }
+        found
+    } else {
+        Vec::new()
+    };
     if let Some(ref udid) = opts.device_udid
         && !prof_meta.contains_device_udid(udid)
     {
@@ -661,6 +840,128 @@ async fn execute_preview_internal_impl(
     let mut local_room_guard: Option<LocalPreviewRoomCleanupGuard> = None;
     let mut local_room_active_id: Option<Arc<Mutex<String>>> = None;
 
+    // The relay is tried before the tuple below: an `auto` run that the XCLoom relay refuses
+    // moves to the local tunnel instead of stopping.
+    // A room this run creates on the relay is forgotten from local state unless its upload
+    // succeeds; the relay drops an unpaired room when it expires.
+    let mut fresh_relay_room: Option<String> = None;
+    let relay_endpoint: Option<PublicEndpoint> = if relay_planned {
+        let attempt: Result<PublicEndpoint> = async {
+            let base = explicit_relay_base.clone().unwrap();
+            Ok(if opts.no_runtime {
+                // Static CI OTA mode: no runtime dylib, no E2EE pairing keys, and no `/v1/edge/rooms`
+                // allocation; upload ONLY `app.ipa` + `manifest.plist` and exit cleanly.
+                (base, None, None, None, None, None, None)
+            } else {
+                let api_base = relay_api_base_override.unwrap_or(base.as_str()).to_string();
+                let auth_tok = relay_auth_token.clone().unwrap();
+                let resolved_host = crate::tunnel_cli::resolve_host_keypair(
+                    &room_state_paths,
+                    opts.ephemeral_host_key,
+                )?;
+                let pub_b64 = resolved_host.keypair.public_key_x963_b64();
+                // When reusing a fixed `--relay-url` with a persistent host key, try R-5 `rotate_room`
+                // continuity first so an already-paired iPhone transitions seamlessly without re-pairing.
+                let continued = if opts.live && resolved_host.is_persistent {
+                    crate::tunnel_cli::rotation::try_continue_relay_room_via_rotation(
+                        &room_state_paths,
+                        &base,
+                        &api_base,
+                        Some(&auth_tok),
+                        resolved_host.scalar_bytes(),
+                        &pub_b64,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                if let Some(cont) = continued {
+                    if !opts.json {
+                        eprintln!(
+                            "xcloom preview --live: continued paired device {} from room {} -> {} via R-5 rotate_room",
+                            cont.device_fingerprint, cont.old_room_id, cont.room_id
+                        );
+                    }
+                    let saved_key_path = room_state_paths
+                        .rooms_dir
+                        .join(format!("{}.json", cont.room_id));
+                    (
+                        base,
+                        Some(cont.room_id),
+                        Some(cont.room_token),
+                        Some(cont.host_pubkey_x963_b64),
+                        Some(cont.pair_secret),
+                        Some(saved_key_path),
+                        Some(cont.client),
+                    )
+                } else {
+                    let mut creator = EdgeTunnelHostClient::new()?
+                        .with_create_room_token(Some(auth_tok))
+                        .with_auto_rotate(false)
+                        .with_persistent_host_scalar(resolved_host.persistent_scalar())
+                        .with_device_relay_url(Some(base.clone()));
+                    let (rid, rtok, _, pair_payload) = creator
+                        .create_room_with_keypair(&api_base, None, resolved_host.keypair.clone())
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: failed to create E2EE preview room on relay '{base}'"
+                            )
+                        })?;
+                    fresh_relay_room = Some(rid.clone());
+                    let secret = pair_payload.pair_secret.ok_or_else(|| {
+                        anyhow!(
+                            "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: relay room creation returned no pair_secret"
+                        )
+                    })?;
+                    let saved_key_path = persist_preview_host_room_key(
+                        &stage_root,
+                        &crate::tunnel_cli::NewTunnelRoom {
+                            relay_url: &base,
+                            host_relay_url: Some(&api_base),
+                            room_id: &rid,
+                            room_token: &rtok,
+                            host_scalar: resolved_host.scalar_bytes(),
+                            pair_secret: &secret,
+                            local_hub: false,
+                            create_room_token: None,
+                        },
+                        opts.live,
+                    )?;
+                    (
+                        base,
+                        Some(rid),
+                        Some(rtok),
+                        Some(pub_b64),
+                        Some(secret),
+                        Some(saved_key_path),
+                        Some(creator),
+                    )
+                }
+            })
+        }
+        .await;
+        Some(attempt.map_err(|e| super::tunnel_plan::mark_auto_fallback(&tunnel_plan, e))?)
+    } else {
+        None
+    };
+    let mut fresh_relay_room_guard = fresh_relay_room.map(|id| {
+        LocalPreviewRoomCleanupGuard::new(preview_local_room_cleanup_paths(&stage_root), id).0
+    });
+    let is_external_relay_publish = relay_endpoint.is_some();
+    if relay_endpoint.is_none()
+        && !is_prepare_only
+        && !is_persist_only
+        && let super::tunnel_plan::TunnelPlan::Cloudflare {
+            notice: Some(notice),
+        } = &tunnel_plan
+    {
+        if !opts.json {
+            eprintln!("xcloom preview: {notice}");
+        }
+        warnings.push((*notice).to_string());
+    }
+
     let (
         public_base_url,
         room_id,
@@ -713,98 +1014,8 @@ async fn execute_preview_internal_impl(
                 None,
             )
         }
-    } else if is_external_relay_publish {
-        let base = explicit_relay_base.clone().unwrap();
-        if opts.no_runtime {
-            // Static CI OTA mode: no runtime dylib, no E2EE pairing keys, and no `/v1/edge/rooms`
-            // allocation; upload ONLY `app.ipa` + `manifest.plist` and exit cleanly.
-            (base, None, None, None, None, None, None)
-        } else {
-            let api_base = relay_api_base_override.unwrap_or(base.as_str()).to_string();
-            let auth_tok = relay_auth_token.clone().unwrap();
-            let resolved_host = crate::tunnel_cli::resolve_host_keypair(
-                &room_state_paths,
-                opts.ephemeral_host_key,
-            )?;
-            let pub_b64 = resolved_host.keypair.public_key_x963_b64();
-            // When reusing a fixed `--relay-url` with a persistent host key, try R-5 `rotate_room`
-            // continuity first so an already-paired iPhone transitions seamlessly without re-pairing.
-            let continued = if opts.live && resolved_host.is_persistent {
-                crate::tunnel_cli::rotation::try_continue_relay_room_via_rotation(
-                    &room_state_paths,
-                    &base,
-                    &api_base,
-                    Some(&auth_tok),
-                    resolved_host.scalar_bytes(),
-                    &pub_b64,
-                )
-                .await
-            } else {
-                None
-            };
-            if let Some(cont) = continued {
-                if !opts.json {
-                    eprintln!(
-                        "xcloom preview --live: continued paired device {} from room {} -> {} via R-5 rotate_room",
-                        cont.device_fingerprint, cont.old_room_id, cont.room_id
-                    );
-                }
-                let saved_key_path = room_state_paths
-                    .rooms_dir
-                    .join(format!("{}.json", cont.room_id));
-                (
-                    base,
-                    Some(cont.room_id),
-                    Some(cont.room_token),
-                    Some(cont.host_pubkey_x963_b64),
-                    Some(cont.pair_secret),
-                    Some(saved_key_path),
-                    Some(cont.client),
-                )
-            } else {
-                let mut creator = EdgeTunnelHostClient::new()?
-                    .with_create_room_token(Some(auth_tok))
-                    .with_auto_rotate(false)
-                    .with_persistent_host_scalar(resolved_host.persistent_scalar())
-                    .with_device_relay_url(Some(base.clone()));
-                let (rid, rtok, _, pair_payload) = creator
-                    .create_room_with_keypair(&api_base, None, resolved_host.keypair.clone())
-                    .await
-                    .map_err(|e| {
-                        anyhow!(
-                            "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: failed to create E2EE preview room on relay '{base}': {e:#}"
-                        )
-                    })?;
-                let secret = pair_payload.pair_secret.ok_or_else(|| {
-                    anyhow!(
-                        "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: relay room creation returned no pair_secret"
-                    )
-                })?;
-                let saved_key_path = persist_preview_host_room_key(
-                    &stage_root,
-                    &crate::tunnel_cli::NewTunnelRoom {
-                        relay_url: &base,
-                        host_relay_url: Some(&api_base),
-                        room_id: &rid,
-                        room_token: &rtok,
-                        host_scalar: resolved_host.scalar_bytes(),
-                        pair_secret: &secret,
-                        local_hub: false,
-                        create_room_token: None,
-                    },
-                    opts.live,
-                )?;
-                (
-                    base,
-                    Some(rid),
-                    Some(rtok),
-                    Some(pub_b64),
-                    Some(secret),
-                    Some(saved_key_path),
-                    Some(creator),
-                )
-            }
-        }
+    } else if let Some(endpoint) = relay_endpoint {
+        endpoint
     } else {
         let hub_state = PreviewHubState {
             slot: shared_slot.clone(),
@@ -821,6 +1032,8 @@ async fn execute_preview_internal_impl(
         live_srv_stop_tx = Some(stop_tx);
         let bg_once_notify = once_notify.clone();
         let once_flag = opts.once;
+        // A live session started by MCP runs until `xcloom_ota stop`, not for the idle TTL.
+        let idle_ttl_applies = !opts.live;
         live_srv_task = Some(tokio::spawn(async move {
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
@@ -828,7 +1041,7 @@ async fn execute_preview_internal_impl(
                         tokio::select! {
                             _ = stop_rx => {}
                             _ = bg_once_notify.notified(), if once_flag => {}
-                            _ = tokio::time::sleep(MCP_SERVICE_IDLE_TTL) => {}
+                            _ = tokio::time::sleep(MCP_SERVICE_IDLE_TTL), if idle_ttl_applies => {}
                         }
                     } else {
                         let _ = stop_rx.await;
@@ -962,7 +1175,7 @@ async fn execute_preview_internal_impl(
         bundle_id_suffix: opts.bundle_id_suffix.clone(),
         team_id: effective_team_id.clone(),
         profile_path: Some(prof_path.clone()),
-        extra_profile_paths: opts.extension_profile.clone(),
+        extra_profile_paths: extension_profiles.clone(),
         entitlements_policy,
         inject_runtime_dylib: runtime_dylib_path.clone(),
         tunnel_pairing_plist: tunnel_pairing_plist.clone(),
@@ -979,8 +1192,15 @@ async fn execute_preview_internal_impl(
         &sbs_opts,
         &signing_backend,
         &effective_team_id,
+        opts.device_udid.as_deref(),
     )?;
     warnings.extend(sbs_rep.warnings.clone());
+    if !opts.json && !sbs_rep.entitlement_changes.is_empty() {
+        eprintln!(
+            "xcloom preview: changed entitlements to match the provisioning profiles:\n  {}",
+            sbs_rep.entitlement_changes.join("\n  ")
+        );
+    }
 
     let installability = check_device_installability(&dst_app, signing_backend.leaf_cert_der())?;
     if !installability.installable {
@@ -1039,6 +1259,7 @@ async fn execute_preview_internal_impl(
             "expires_at": uploaded["expires_at"],
             "passcode_protected": uploaded["passcode_protected"],
             "installability": installability,
+            "entitlement_changes": sbs_rep.entitlement_changes,
             "warnings": warnings,
             "cloud_preview": uploaded,
         }));
@@ -1062,7 +1283,7 @@ async fn execute_preview_internal_impl(
         // (the one baked into the app) the code also goes into the key's host slot, so apps
         // installed by earlier runs can use it.
         let pair_code = match (&pair_claim_id, &pairing) {
-            (Some(claim_id), Some((pair, _))) if !background_for_mcp => {
+            (Some(claim_id), Some((pair, _))) => {
                 let host_key = host_pubkey_b64
                     .as_deref()
                     .and_then(|pub_b64| {
@@ -1112,7 +1333,11 @@ async fn execute_preview_internal_impl(
             PREVIEW_CLAIM_TTL.as_secs(),
             pair_code.as_ref().and(pair_claim_id.as_deref()),
         )
-        .await?;
+        .await
+        .map_err(|e| super::tunnel_plan::mark_auto_fallback(&tunnel_plan, e))?;
+        if let Some(guard) = fresh_relay_room_guard.as_mut() {
+            guard.keep();
+        }
 
         write_private_file_0600(&stage_root.join("manifest.plist"), &manifest_bytes)?;
         // Persist external-relay QR artifacts outside the ephemeral `temp_holder` so `qr_png_path`
@@ -1155,6 +1380,7 @@ async fn execute_preview_internal_impl(
             "qr_svg_path": qr.svg_path,
             "qr_png_path": qr.png_path,
             "installability": installability,
+            "entitlement_changes": sbs_rep.entitlement_changes,
             "host_tx_slots": host_tx_check,
             "source_tags": source_tags_stage,
             "warnings": warnings,
@@ -1165,13 +1391,18 @@ async fn execute_preview_internal_impl(
         )?;
         if opts.live
             && !opts.no_live
-            && !background_for_mcp
             && let Some(tunnel_client) = live_tunnel_client
         {
             let mut code_display = pair_code
                 .as_ref()
                 .map(relay_pair::RegisteredPairCode::display);
-            if opts.json {
+            if background_for_mcp {
+                // The agent that started the session shows the user the code.
+                if let (Some(code), Some(display)) = (&pair_code, &code_display) {
+                    report["pair_code"] = json!(display);
+                    report["pair_code_expires_at_ms"] = json!(code.expires_at_ms);
+                }
+            } else if opts.json {
                 let mut ready = hub::build_live_ready_json_event(&report, code_display.as_deref());
                 if let (Some(code), Some(obj)) = (&pair_code, ready.as_object_mut()) {
                     obj.insert(
@@ -1213,6 +1444,61 @@ async fn execute_preview_internal_impl(
             if let Some(ref mut d) = code_display {
                 xcloom_core::edge_tunnel::zeroize_string(d);
             }
+            // No local hub in relay mode: a structural edit is re-signed here and uploaded to the
+            // relay under a new OTA link.
+            let relay_full_ota = crate::preview_live::upgrade::LiveFullOtaUpgradeConfig {
+                target: crate::preview_live::upgrade::FullOtaTarget::Relay(Arc::new(
+                    super::RelayFullOta {
+                        resign: PreviewResignContext {
+                            stage_dir: stage_root.clone(),
+                            team_id: effective_team_id.clone(),
+                            bundle_id_suffix: opts.bundle_id_suffix.clone(),
+                            entitlements_policy,
+                            profile_path: prof_path.clone(),
+                            extra_profile_paths: extension_profiles.clone(),
+                            runtime_dylib_path: runtime_dylib_path.clone(),
+                            tunnel_pairing_plist: tunnel_pairing_plist.clone(),
+                            signing_material: match &signing_backend {
+                                PreviewSigningBackend::Pure(mat) => mat.clone(),
+                                PreviewSigningBackend::MacOsKeychain(_) => SigningMaterial::AdHoc,
+                            },
+                            keychain_plan: match &signing_backend {
+                                PreviewSigningBackend::Pure(_) => None,
+                                PreviewSigningBackend::MacOsKeychain(plan) => {
+                                    Some((**plan).clone())
+                                }
+                            },
+                            device_udid: opts.device_udid.clone(),
+                            allowed_targets: BTreeMap::from([(
+                                "default".to_string(),
+                                canonical_src_app.clone(),
+                            )]),
+                        },
+                        relay_api_base: api_base.to_string(),
+                        public_base_url: public_base_url.clone(),
+                        relay_token: relay_token.to_string(),
+                        version: orig_ver.clone(),
+                        ttl_secs: PREVIEW_CLAIM_TTL.as_secs(),
+                        pair_claim_id: pair_code.as_ref().and(pair_claim_id.clone()),
+                    },
+                )),
+                registered_app_path: canonical_src_app.clone(),
+                target_id: "default".to_string(),
+                branch_id: None,
+                rebuild_spec: opts.target.is_none().then(|| {
+                    crate::preview_live::upgrade::PreviewRebuildSpec {
+                        repo_dir: super::source_app::preview_project_dir(&opts.repo),
+                        staged_source_tags_dir: source_tags_stage
+                            .as_ref()
+                            .map(|s| s.staged_repo_dir.clone()),
+                        scheme: opts.scheme.clone(),
+                        team_id: effective_team_id.clone(),
+                        adhoc_inspect: resolved_adhoc_inspect,
+                        quiet: opts.json,
+                    }
+                }),
+                allow_repackage_without_rebuild: false,
+            };
             drop(pair_code);
             let device_label = opts
                 .device_udid
@@ -1224,38 +1510,49 @@ async fn execute_preview_internal_impl(
                     (SigningMaterial::AdHoc, Some(plan.identity.sha1_hex.clone()))
                 }
             };
-            let summary = Box::pin(crate::preview_live::run_live_preview_loop(
-                crate::preview_live::LivePreviewSessionParams {
-                    repo_dir: live_watch_dir(opts),
-                    scheme: opts.scheme.clone(),
-                    bundle_id: sbs_rep.bundle_id,
-                    device_label,
-                    tunnel_url: public_base_url,
-                    team_id: effective_team_id,
-                    signing_material: live_mat,
-                    keychain_identity_sha1: live_keychain_sha1,
-                    tunnel_client,
-                    device_gate: crate::preview_live::LiveDeviceGate {
-                        room_id: room_id.clone().unwrap_or_default(),
-                        accept_device: opts.accept_device.clone(),
-                        state_paths: preview_room_state_paths(&stage_root),
-                        active_room_id: None,
-                    },
-                    cloudflared: None,
-                    startup_warning: host_tx_warning.clone(),
-                    artifacts_dir: None,
-                    source_tags_staged_repo: source_tags_stage
-                        .as_ref()
-                        .map(|s| s.staged_repo_dir.clone()),
-                    full_ota_upgrade: None,
-                    debounce_ms: opts.debounce_ms,
-                    max_consecutive_failures: opts.max_failures,
-                    once: opts.once,
-                    as_json: opts.json,
+            let params = crate::preview_live::LivePreviewSessionParams {
+                repo_dir: live_watch_dir(opts),
+                scheme: opts.scheme.clone(),
+                bundle_id: sbs_rep.bundle_id,
+                device_label,
+                tunnel_url: public_base_url,
+                team_id: effective_team_id,
+                signing_material: live_mat,
+                keychain_identity_sha1: live_keychain_sha1,
+                tunnel_client,
+                device_gate: crate::preview_live::LiveDeviceGate {
+                    room_id: room_id.clone().unwrap_or_default(),
+                    accept_device: opts.accept_device.clone(),
+                    state_paths: preview_room_state_paths(&stage_root),
+                    active_room_id: None,
                 },
-            ))
-            .await?;
-            apply_live_summary_to_report(&mut report, &summary, opts.once)?;
+                cloudflared: None,
+                startup_warning: host_tx_warning.clone(),
+                artifacts_dir: None,
+                source_tags_staged_repo: source_tags_stage
+                    .as_ref()
+                    .map(|s| s.staged_repo_dir.clone()),
+                full_ota_upgrade: Some(relay_full_ota),
+                debounce_ms: opts.debounce_ms,
+                max_consecutive_failures: opts.max_failures,
+                once: opts.once,
+                output: crate::preview_live::LiveOutput::for_json(opts.json),
+                stop_rx: None,
+                on_feedback: opts.on_feedback.clone(),
+            };
+            if background_for_mcp {
+                spawn_mcp_live_session(
+                    params,
+                    cap_token.clone(),
+                    0,
+                    Box::new(temp_holder),
+                    None,
+                    &mut report,
+                )?;
+            } else {
+                let summary = Box::pin(crate::preview_live::run_live_preview_loop(params)).await?;
+                apply_live_summary_to_report(&mut report, &summary, opts.once)?;
+            }
         }
         return Ok(report);
     }
@@ -1301,6 +1598,7 @@ async fn execute_preview_internal_impl(
             "qr_svg_path": qr.svg_path,
             "qr_png_path": qr.png_path,
             "installability": installability,
+            "entitlement_changes": sbs_rep.entitlement_changes,
             "host_tx_slots": host_tx_check,
             "source_tags": source_tags_stage,
             "warnings": warnings,
@@ -1324,7 +1622,7 @@ async fn execute_preview_internal_impl(
         }))?,
     )?;
 
-    let report = json!({
+    let mut report = json!({
         "ok": true,
         "status": "serving",
         "original_bundle_id": sbs_rep.original_bundle_id,
@@ -1352,6 +1650,7 @@ async fn execute_preview_internal_impl(
         "qr_svg_path": qr.svg_path,
         "qr_png_path": qr.png_path,
         "installability": installability,
+        "entitlement_changes": sbs_rep.entitlement_changes,
         "host_tx_slots": host_tx_check,
         "source_tags": source_tags_stage,
         "warnings": warnings,
@@ -1406,15 +1705,91 @@ async fn execute_preview_internal_impl(
         bundle_id_suffix: opts.bundle_id_suffix.clone(),
         entitlements_policy,
         profile_path: prof_path,
-        extra_profile_paths: opts.extension_profile.clone(),
+        extra_profile_paths: extension_profiles.clone(),
         runtime_dylib_path,
         tunnel_pairing_plist,
         signing_material: resign_mat,
         keychain_plan: resign_kc,
+        device_udid: opts.device_udid.clone(),
         allowed_targets,
     });
 
+    // The live loop's parameters, built once for the foreground CLI and for an MCP session
+    // that runs in the background.
+    let mut cf_guard = cf_guard;
+    let live_params = match (opts.live, live_tunnel_client) {
+        (true, Some(tunnel_client)) => {
+            let device_label = opts
+                .device_udid
+                .clone()
+                .unwrap_or_else(|| "paired iOS device".to_string());
+            Some(crate::preview_live::LivePreviewSessionParams {
+                repo_dir: live_watch_dir(opts),
+                scheme: opts.scheme.clone(),
+                bundle_id: live_bundle_id,
+                device_label,
+                tunnel_url: live_tunnel_url,
+                team_id: live_team_id.clone(),
+                signing_material: live_sign_mat,
+                keychain_identity_sha1: live_keychain_sha1,
+                tunnel_client,
+                device_gate: crate::preview_live::LiveDeviceGate {
+                    room_id: live_room_id.unwrap_or_default(),
+                    accept_device: opts.accept_device.clone(),
+                    state_paths: live_state_paths,
+                    active_room_id: local_room_active_id,
+                },
+                cloudflared: cf_guard.take(),
+                startup_warning: host_tx_warning,
+                artifacts_dir: None,
+                source_tags_staged_repo: source_tags_stage
+                    .as_ref()
+                    .map(|s| s.staged_repo_dir.clone()),
+                full_ota_upgrade: Some(crate::preview_live::upgrade::LiveFullOtaUpgradeConfig {
+                    target: crate::preview_live::upgrade::FullOtaTarget::LocalHub {
+                        upgrade_url: local_upgrade_url,
+                        upgrade_token: upgrade_token.clone(),
+                    },
+                    registered_app_path: registered_src_app_for_upgrade,
+                    target_id: "default".to_string(),
+                    branch_id: None,
+                    rebuild_spec: opts.target.is_none().then(|| {
+                        crate::preview_live::upgrade::PreviewRebuildSpec {
+                            repo_dir: super::source_app::preview_project_dir(&opts.repo),
+                            staged_source_tags_dir: source_tags_stage
+                                .as_ref()
+                                .map(|s| s.staged_repo_dir.clone()),
+                            scheme: opts.scheme.clone(),
+                            team_id: live_team_id.clone(),
+                            adhoc_inspect: resolved_adhoc_inspect,
+                            quiet: opts.json,
+                        }
+                    }),
+                    allow_repackage_without_rebuild: false,
+                }),
+                debounce_ms: opts.debounce_ms,
+                max_consecutive_failures: opts.max_failures,
+                once: opts.once,
+                output: crate::preview_live::LiveOutput::for_json(opts.json),
+                stop_rx: None,
+                on_feedback: opts.on_feedback.clone(),
+            })
+        }
+        _ => None,
+    };
     if background_for_mcp {
+        if let Some(params) = live_params {
+            let hub = live_srv_stop_tx.take().zip(live_srv_task.take());
+            spawn_mcp_live_session(
+                params,
+                claim_token.clone(),
+                live_local_port,
+                Box::new((temp_holder, cf_guard, local_room_guard)),
+                hub,
+                &mut report,
+            )?;
+            return Ok(report);
+        }
         if let Some(srv_task) = live_srv_task.take() {
             let stop_tx = live_srv_stop_tx.take();
             let bg_room_guard = local_room_guard.take();
@@ -1471,65 +1846,9 @@ async fn execute_preview_internal_impl(
     let mut live_cf = cf_guard;
     let _keep_tmp = temp_holder;
     let _keep_local_room = local_room_guard;
-    let mut report = report;
     if opts.live {
-        if let Some(tunnel_client) = live_tunnel_client {
-            let device_label = opts
-                .device_udid
-                .clone()
-                .unwrap_or_else(|| "paired iOS device".to_string());
-            let summary = Box::pin(crate::preview_live::run_live_preview_loop(
-                crate::preview_live::LivePreviewSessionParams {
-                    repo_dir: live_watch_dir(opts),
-                    scheme: opts.scheme.clone(),
-                    bundle_id: live_bundle_id,
-                    device_label,
-                    tunnel_url: live_tunnel_url,
-                    team_id: live_team_id.clone(),
-                    signing_material: live_sign_mat,
-                    keychain_identity_sha1: live_keychain_sha1,
-                    tunnel_client,
-                    device_gate: crate::preview_live::LiveDeviceGate {
-                        room_id: live_room_id.unwrap_or_default(),
-                        accept_device: opts.accept_device.clone(),
-                        state_paths: live_state_paths,
-                        active_room_id: local_room_active_id,
-                    },
-                    cloudflared: live_cf.take(),
-                    startup_warning: host_tx_warning,
-                    artifacts_dir: None,
-                    source_tags_staged_repo: source_tags_stage
-                        .as_ref()
-                        .map(|s| s.staged_repo_dir.clone()),
-                    full_ota_upgrade: Some(
-                        crate::preview_live::upgrade::LiveFullOtaUpgradeConfig {
-                            upgrade_url: local_upgrade_url,
-                            upgrade_token: upgrade_token.clone(),
-                            registered_app_path: registered_src_app_for_upgrade,
-                            target_id: "default".to_string(),
-                            branch_id: None,
-                            rebuild_spec: opts.target.is_none().then(|| {
-                                crate::preview_live::upgrade::PreviewRebuildSpec {
-                                    repo_dir: super::source_app::preview_project_dir(&opts.repo),
-                                    staged_source_tags_dir: source_tags_stage
-                                        .as_ref()
-                                        .map(|s| s.staged_repo_dir.clone()),
-                                    scheme: opts.scheme.clone(),
-                                    team_id: live_team_id.clone(),
-                                    adhoc_inspect: resolved_adhoc_inspect,
-                                    quiet: opts.json,
-                                }
-                            }),
-                            allow_repackage_without_rebuild: false,
-                        },
-                    ),
-                    debounce_ms: opts.debounce_ms,
-                    max_consecutive_failures: opts.max_failures,
-                    once: opts.once,
-                    as_json: opts.json,
-                },
-            ))
-            .await?;
+        if let Some(params) = live_params {
+            let summary = Box::pin(crate::preview_live::run_live_preview_loop(params)).await?;
             apply_live_summary_to_report(&mut report, &summary, opts.once)?;
         }
     } else {

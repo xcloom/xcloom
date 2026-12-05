@@ -6,6 +6,7 @@ mod backend;
 mod device_list;
 mod slim;
 mod slim_profiles;
+mod slim_source;
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +47,9 @@ pub use slim_profiles::{
     KeptCategory, SlimCategory, SlimCategoryCatalogEntry, SlimPlanSummary, SlimPolicy,
     SlimProfileFile, SlimProfilesCatalog, ALWAYS_PROTECTED_DAEMONS, SLIM_CATEGORIES,
     SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
+};
+pub use slim_source::{
+    resolve_slim_plan, slim_plan_source, ResolvedSlimPlan, SlimPlanInputs, SlimPlanSource,
 };
 
 use anyhow::{bail, Context, Result};

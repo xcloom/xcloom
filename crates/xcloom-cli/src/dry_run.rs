@@ -81,14 +81,20 @@ fn resolve_local_mac_dry_run_engine(
         });
 
     let signs = mode == "archive" || mode == "testflight";
-    if args.xcode_archive {
+    let switches = xcloom_worker::local_pipeline::XcodebuildOnlySwitches {
+        mode: mode.to_string(),
+        xcode_archive: args.xcode_archive,
+        xcode_export: args.xcode_export,
+        allow_asc_writes: args.allow_asc_writes,
+        prebuilt_ipa: false,
+        archive_path: false,
+        config_xcode_archive: vcfg.is_some_and(|c| c.uses_xcode_archive()),
+        config_xcode_export: vcfg.is_some_and(|c| c.export.uses_xcode_automatic_export()),
+    };
+    if switches.xcode_archive || (signs && switches.config_xcode_archive) {
         let reason = (requested_engine == LocalBuildEngine::Auto)
-            .then(|| "--xcode-archive requested".to_string());
-        return ("xcodebuild", reason, None);
-    }
-    if signs && vcfg.is_some_and(|c| c.uses_xcode_archive()) {
-        let reason = (requested_engine == LocalBuildEngine::Auto)
-            .then(|| "archive_strategy: xcode-archive in .xcloom.json".to_string());
+            .then(|| xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches))
+            .flatten();
         return ("xcodebuild", reason, None);
     }
 
@@ -98,20 +104,8 @@ fn resolve_local_mac_dry_run_engine(
         LocalBuildEngine::Auto => {}
     }
 
-    if signs && (args.xcode_export || vcfg.is_some_and(|c| c.export.uses_xcode_automatic_export()))
-    {
-        return (
-            "xcodebuild",
-            Some("--xcode-export / export.strategy=xcode-automatic requested".to_string()),
-            None,
-        );
-    }
-    if signs && args.allow_asc_writes {
-        return (
-            "xcodebuild",
-            Some("--allow-asc-writes requires xcodebuild signing/export path".to_string()),
-            None,
-        );
+    if let Some(reason) = xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches) {
+        return ("xcodebuild", Some(reason), None);
     }
 
     let repo_real = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
@@ -122,9 +116,7 @@ fn resolve_local_mac_dry_run_engine(
         && !args.untrusted_pr
         && ((platform_enum == ApplePlatform::Ios && mode == "build")
             || (mode == "archive"
-                && !args.xcode_archive
-                && !args.xcode_export
-                && !args.allow_asc_writes))
+                && xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches).is_none()))
     {
         let (store_hit, _) = xcloom_worker::probe_local_direct_device_signing(
             &cache_base,

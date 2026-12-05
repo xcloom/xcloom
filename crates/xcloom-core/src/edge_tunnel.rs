@@ -69,7 +69,7 @@ pub use relay::{
     fingerprints_match, is_loopback_host, normalize_relay_base_url, relay_url_is_loopback,
     tunnel_key_fingerprint, CreateEdgeRoomRequest, CreateEdgeRoomResponse, EdgePollItem,
     EdgePollResponse, MissingChunksRequest, MissingChunksResponse, PairEdgeRoomRequest,
-    PairEdgeRoomResponse,
+    PairEdgeRoomResponse, RelayHttpStatus,
 };
 pub use session::{
     ChunkUploadItem, ChunkedPayloadManifest, MultiChunkPushPlan, OpenedTunnelEnvelope,

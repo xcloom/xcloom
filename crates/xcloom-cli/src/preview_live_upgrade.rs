@@ -20,17 +20,21 @@ const MAX_UPGRADE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const FULL_OTA_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Directories skipped while staging a shadow copy of a repository for `--source-tags`.
-const SKIP_STAGE_DIRS: &[&str] = &[
-    ".git",
-    ".xcloom",
-    "DerivedData",
-    ".build",
-    "target",
-    ".swiftpm",
-];
-
+const SKIP_STAGE_DIRS: &[&str] = &[".xcloom", "DerivedData", ".build", "target", ".swiftpm"];
 /// Heavy read-only dependency trees symlinked instead of copied into the `--source-tags` stage.
-const SYMLINK_DEP_DIRS: &[&str] = &["Pods", "Carthage", "node_modules", "vendor", ".cocoapods"];
+/// `.git` is linked too, so build scripts that run `git rev-parse` or `git describe` work.
+const SYMLINK_DEP_DIRS: &[&str] = &[
+    ".git",
+    "Pods",
+    "Carthage",
+    "node_modules",
+    "vendor",
+    ".cocoapods",
+];
+/// What the stage remembers about each source file it staged, at the stage root.
+const STAGE_MANIFEST: &str = ".xcloom-source-tags.json";
+/// Lock that orders every change to one stage (a run, a full OTA rebuild, a live re-stage).
+const STAGE_LOCK: &str = ".xcloom-source-tags.lock";
 
 /// Summary of staging a repository into a shadow directory with `XCLoomSourceTag` SwiftUI metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +43,45 @@ pub(crate) struct SourceTaggedRepoStage {
     pub(crate) swift_files_scanned: usize,
     pub(crate) swift_files_tagged: usize,
     pub(crate) tagged_sites: usize,
+    /// Files written this time; the rest were unchanged since the last stage of this repo.
+    #[serde(default)]
+    pub(crate) files_restaged: usize,
+}
+
+/// One staged source file: its size and modification time when staged, and the tag sites it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct StagedFile {
+    len: u64,
+    mtime_ns: i128,
+    tagged_sites: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StageManifest {
+    /// [`stage_format`] when written; a different one restages everything.
+    format: String,
+    files: std::collections::BTreeMap<String, StagedFile>,
+}
+
+/// Changes whenever the tagger's output would: the CLI version and the tagged form of a probe.
+fn stage_format() -> String {
+    use sha2::{Digest, Sha256};
+    let probe = "import SwiftUI\nstruct P: View { var body: some View { Text(\"p\") } }\n";
+    let tagged = xcloom_branches::rewrite_swiftui_opaque_bodies_with_source_tags(probe, Some("p"))
+        .map(|r| r.rewritten_source)
+        .unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(tagged.as_bytes());
+    hex::encode(h.finalize())[..16].to_string()
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> i128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
 }
 
 fn path_is_inside(candidate: &Path, ancestor: &Path) -> bool {
@@ -88,20 +131,130 @@ fn copy_dir_recursive_plain(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stage_repo_dir_walk(
-    src_root: &Path,
-    src_cur: &Path,
-    dst_cur: &Path,
-    skip_exact_dir: Option<&Path>,
-    stats: &mut SourceTaggedRepoStage,
-) -> Result<()> {
-    fs::create_dir_all(dst_cur).with_context(|| format!("creating {}", dst_cur.display()))?;
-    for entry in fs::read_dir(src_cur).with_context(|| format!("reading {}", src_cur.display()))? {
+/// Make `dst` a symlink to `target`, leaving an identical link alone.
+fn ensure_symlink(target: &Path, dst: &Path) -> Result<()> {
+    if fs::read_link(dst).is_ok_and(|cur| cur == target) {
+        return Ok(());
+    }
+    remove_stage_entry(dst)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst)
+            .with_context(|| format!("symlinking {} -> {}", dst.display(), target.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        if target.is_dir() {
+            copy_dir_recursive_plain(target, dst)
+        } else {
+            fs::copy(target, dst).map(|_| ()).map_err(Into::into)
+        }
+    }
+}
+
+/// Remove whatever is at `p` in the stage (file, link or directory), if anything.
+fn remove_stage_entry(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p)
+            .with_context(|| format!("removing stale stage dir {}", p.display())),
+        Ok(_) => fs::remove_file(p).with_context(|| format!("removing stale {}", p.display())),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Remove the stage entry `rel` of a source file that is gone, without ever following a link:
+/// when any parent of it in the stage is no longer a real directory (the source turned into a
+/// link or a file) or the entry itself is no longer a regular file (a directory or a link the
+/// new stage put there), it belongs to the new stage and is left alone.
+fn remove_gone_entry(stage_root: &Path, rel: &str) -> Result<()> {
+    let mut cur = stage_root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return Ok(());
+    };
+    for part in parents {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_dir() => {}
+            _ => return Ok(()),
+        }
+    }
+    cur.push(last);
+    match fs::symlink_metadata(&cur) {
+        // The manifest records regular files only.
+        Ok(m) if m.file_type().is_file() => {
+            fs::remove_file(&cur).with_context(|| format!("removing stale {}", cur.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Make `dst` ready for a staged Swift file: anything there that is not a regular file (a link,
+/// which a write would follow out of the stage, or a directory) is removed first.
+fn clear_non_file_target(dst: &Path) -> Result<()> {
+    match fs::symlink_metadata(dst) {
+        Ok(m) if !m.file_type().is_file() => remove_stage_entry(dst),
+        _ => Ok(()),
+    }
+}
+
+/// Write `manifest` atomically (unique temporary file, then rename). Call under [`STAGE_LOCK`].
+fn write_stage_manifest(stage_root: &Path, manifest: &StageManifest) -> Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".xcloom-source-tags.")
+        .suffix(".tmp")
+        .tempfile_in(stage_root)
+        .with_context(|| format!("creating a manifest file in {}", stage_root.display()))?;
+    tmp.write_all(&serde_json::to_vec(manifest)?)?;
+    tmp.persist(stage_root.join(STAGE_MANIFEST))
+        .map(|_| ())
+        .with_context(|| format!("writing {}", stage_root.join(STAGE_MANIFEST).display()))
+}
+
+fn read_stage_manifest(stage_root: &Path) -> Option<StageManifest> {
+    fs::read(stage_root.join(STAGE_MANIFEST))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Empty a stage whose manifest is missing or of another format, keeping only its lock, so no
+/// file of an older stage outlives it. Never follows links.
+fn reset_stage(stage_root: &Path) -> Result<()> {
+    for entry in
+        fs::read_dir(stage_root).with_context(|| format!("reading {}", stage_root.display()))?
+    {
         let entry = entry?;
+        if entry.file_name() == STAGE_LOCK {
+            continue;
+        }
+        remove_stage_entry(&entry.path())?;
+    }
+    Ok(())
+}
+
+struct StageWalk<'a> {
+    src_root: &'a Path,
+    skip_exact_dir: Option<&'a Path>,
+    old: &'a std::collections::BTreeMap<String, StagedFile>,
+    new: std::collections::BTreeMap<String, StagedFile>,
+    stats: SourceTaggedRepoStage,
+}
+
+fn stage_repo_dir_walk(w: &mut StageWalk<'_>, src_cur: &Path, dst_cur: &Path) -> Result<()> {
+    if fs::symlink_metadata(dst_cur).is_ok_and(|m| !m.is_dir()) {
+        remove_stage_entry(dst_cur)?;
+    }
+    fs::create_dir_all(dst_cur).with_context(|| format!("creating {}", dst_cur.display()))?;
+    let mut entries: Vec<_> = fs::read_dir(src_cur)
+        .with_context(|| format!("reading {}", src_cur.display()))?
+        .collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
         let src_path = entry.path();
-        if let Some(skip) = skip_exact_dir
+        if let Some(skip) = w.skip_exact_dir
             && path_is_inside(&src_path, skip)
         {
             continue;
@@ -109,88 +262,89 @@ fn stage_repo_dir_walk(
         let dst_path = dst_cur.join(&name_os);
         let meta = fs::symlink_metadata(&src_path)
             .with_context(|| format!("stat {}", src_path.display()))?;
-
         if meta.file_type().is_symlink() {
-            let target = fs::read_link(&src_path)?;
-            if dst_path.exists() || fs::symlink_metadata(&dst_path).is_ok() {
-                let _ = fs::remove_file(&dst_path);
-            }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
-                    format!("symlinking {} -> {}", dst_path.display(), target.display())
-                })?;
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = target;
-            }
+            ensure_symlink(&fs::read_link(&src_path)?, &dst_path)?;
             continue;
         }
-
+        if SYMLINK_DEP_DIRS.contains(&name.as_ref()) {
+            // `.git` is a directory, or a file in a git worktree; link either.
+            ensure_symlink(&src_path, &dst_path)?;
+            continue;
+        }
         if meta.is_dir() {
             if SKIP_STAGE_DIRS.contains(&name.as_ref()) {
                 continue;
             }
-            if SYMLINK_DEP_DIRS.contains(&name.as_ref()) {
-                #[cfg(unix)]
-                {
-                    if dst_path.exists() || fs::symlink_metadata(&dst_path).is_ok() {
-                        let _ = fs::remove_file(&dst_path);
-                    }
-                    std::os::unix::fs::symlink(&src_path, &dst_path).with_context(|| {
-                        format!(
-                            "symlinking dependency dir {} -> {}",
-                            dst_path.display(),
-                            src_path.display()
-                        )
-                    })?;
-                    continue;
-                }
-                #[cfg(not(unix))]
-                {
-                    copy_dir_recursive_plain(&src_path, &dst_path)?;
-                    continue;
-                }
-            }
-            stage_repo_dir_walk(src_root, &src_path, &dst_path, skip_exact_dir, stats)?;
+            stage_repo_dir_walk(w, &src_path, &dst_path)?;
             continue;
         }
-
         if !meta.is_file() {
             continue;
         }
-
+        let rel = src_path
+            .strip_prefix(w.src_root)
+            .unwrap_or(src_path.as_path());
+        let key = rel_posix_string(rel);
         let is_swift = src_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("swift"));
-        if is_swift {
-            let rel = src_path
-                .strip_prefix(src_root)
-                .unwrap_or(src_path.as_path());
-            let hint = rel_posix_string(rel);
-            let rewritten = stage_swift_with_dev_source_tags(
-                &src_path,
-                &dst_path,
-                (!hint.is_empty()).then_some(hint.as_str()),
-            )?;
-            stats.swift_files_scanned += 1;
-            if rewritten.rewritten_count > 0 {
-                stats.swift_files_tagged += 1;
-                stats.tagged_sites += rewritten.tagged_sites.len();
+        let (len, mtime) = (meta.len(), mtime_ns(&meta));
+        let unchanged = w
+            .old
+            .get(&key)
+            .filter(|f| f.len == len && f.mtime_ns == mtime)
+            .copied()
+            .filter(|_| fs::symlink_metadata(&dst_path).is_ok_and(|m| m.is_file()));
+        let staged = match unchanged {
+            Some(f) => f,
+            None => {
+                w.stats.files_restaged += 1;
+                if is_swift {
+                    clear_non_file_target(&dst_path)?;
+                    let rewritten = stage_swift_with_dev_source_tags(
+                        &src_path,
+                        &dst_path,
+                        (!key.is_empty()).then_some(key.as_str()),
+                    )?;
+                    StagedFile {
+                        len,
+                        mtime_ns: mtime,
+                        tagged_sites: rewritten.tagged_sites.len(),
+                    }
+                } else {
+                    remove_stage_entry(&dst_path)?;
+                    xcloom_core::fs_clone::clone_or_copy_entry(&src_path, &dst_path).with_context(
+                        || format!("staging {} to {}", src_path.display(), dst_path.display()),
+                    )?;
+                    StagedFile {
+                        len,
+                        mtime_ns: mtime,
+                        tagged_sites: 0,
+                    }
+                }
             }
-        } else {
-            fs::copy(&src_path, &dst_path).with_context(|| {
-                format!("copying {} to {}", src_path.display(), dst_path.display())
-            })?;
+        };
+        if is_swift {
+            w.stats.swift_files_scanned += 1;
+            if staged.tagged_sites > 0 {
+                w.stats.swift_files_tagged += 1;
+                w.stats.tagged_sites += staged.tagged_sites;
+            }
         }
+        w.new.insert(key, staged);
     }
     Ok(())
 }
 
 /// Stage a repository into a separate shadow directory with `XCLoomSourceTag` (`#fileID:#line`)
 /// SwiftUI body instrumentation, never modifying any file inside `repo_dir`.
+///
+/// The stage is incremental: `stage_dir` keeps a manifest of each staged file's size and
+/// modification time, so a later run (or a full OTA rebuild) rewrites only files that changed,
+/// removes files that are gone, and keeps the build products of an unchanged stage valid. Other
+/// files are cloned (APFS `clonefile(2)` on one volume); `.git` and dependency folders are
+/// symlinked to the repository.
 pub(crate) fn stage_repo_with_dev_source_tags(
     repo_dir: &Path,
     stage_dir: &Path,
@@ -203,10 +357,6 @@ pub(crate) fn stage_repo_with_dev_source_tags(
             repo_canon.display()
         );
     }
-    if stage_dir.exists() {
-        fs::remove_dir_all(stage_dir)
-            .with_context(|| format!("clearing previous stage dir {}", stage_dir.display()))?;
-    }
     fs::create_dir_all(stage_dir)
         .with_context(|| format!("creating source-tags stage dir {}", stage_dir.display()))?;
     let stage_canon = fs::canonicalize(stage_dir)
@@ -218,22 +368,53 @@ pub(crate) fn stage_repo_with_dev_source_tags(
             repo_canon.display()
         );
     }
+    let _lock =
+        crate::preview_live::artifacts::events::lock_exclusive(&stage_canon.join(STAGE_LOCK))?;
+    let format = stage_format();
+    let old = match read_stage_manifest(&stage_canon).filter(|m| m.format == format) {
+        Some(m) => m,
+        None => {
+            reset_stage(&stage_canon)?;
+            StageManifest::default()
+        }
+    };
     let skip_nested_stage =
         path_is_inside(&stage_canon, &repo_canon).then_some(stage_canon.as_path());
-    let mut stats = SourceTaggedRepoStage {
-        staged_repo_dir: stage_canon.clone(),
-        swift_files_scanned: 0,
-        swift_files_tagged: 0,
-        tagged_sites: 0,
+    let mut walk = StageWalk {
+        src_root: &repo_canon,
+        skip_exact_dir: skip_nested_stage,
+        old: &old.files,
+        new: std::collections::BTreeMap::new(),
+        stats: SourceTaggedRepoStage {
+            staged_repo_dir: stage_canon.clone(),
+            swift_files_scanned: 0,
+            swift_files_tagged: 0,
+            tagged_sites: 0,
+            files_restaged: 0,
+        },
     };
-    stage_repo_dir_walk(
-        &repo_canon,
-        &repo_canon,
-        &stage_canon,
-        skip_nested_stage,
-        &mut stats,
-    )?;
-    Ok(stats)
+    stage_repo_dir_walk(&mut walk, &repo_canon, &stage_canon)?;
+    for gone in old.files.keys().filter(|k| !walk.new.contains_key(*k)) {
+        remove_gone_entry(&stage_canon, gone)?;
+    }
+    let manifest = StageManifest {
+        format,
+        files: walk.new,
+    };
+    write_stage_manifest(&stage_canon, &manifest)?;
+    Ok(walk.stats)
+}
+
+/// The stable `--source-tags` stage of `repo_dir`: `<cache>/source-tags/<16 hex of its path>`,
+/// so each run and each full OTA rebuild reuses the last stage and its build products.
+pub(crate) fn source_tags_stage_dir(repo_dir: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let canon = fs::canonicalize(repo_dir)
+        .with_context(|| format!("canonicalizing repo {}", repo_dir.display()))?;
+    let id = hex::encode(Sha256::digest(canon.as_os_str().as_encoded_bytes()));
+    Ok(xcloom_core::cache_root::cache_root()
+        .join("source-tags")
+        .join(&id[..16]))
 }
 
 /// Re-stage one modified `.swift` file from the user's real repo into the `--source-tags` shadow
@@ -260,11 +441,48 @@ pub(crate) fn stage_single_swift_file_for_live(
     })?;
     let staged_dst = staged_root.join(rel);
     let hint = rel_posix_string(rel);
-    let _ = stage_swift_with_dev_source_tags(
+    let _lock =
+        crate::preview_live::artifacts::events::lock_exclusive(&staged_root.join(STAGE_LOCK))?;
+    // Never write through a link: a file under a folder the stage links to the repository
+    // (`Pods`, `.git`, or a folder that became a link) is compiled from the repository as is.
+    let mut parent = staged_root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for c in &components[..components.len().saturating_sub(1)] {
+        parent.push(c);
+        match fs::symlink_metadata(&parent) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => return Ok(staged_dst),
+            Ok(_) => bail!(
+                "cannot stage {}: {} in the source-tags stage is not a folder",
+                rel.display(),
+                parent.display()
+            ),
+            Err(_) => break,
+        }
+    }
+    clear_non_file_target(&staged_dst)?;
+    // Read before staging, so the manifest records the source the staged copy was made from.
+    let source_meta = fs::metadata(&file_canon).ok();
+    let rewritten = stage_swift_with_dev_source_tags(
         &file_canon,
         &staged_dst,
         (!hint.is_empty()).then_some(hint.as_str()),
     )?;
+    // Keep the manifest in step, so the next full stage neither rewrites this file needlessly
+    // nor keeps it when the repository later puts back an older copy with an older mtime.
+    if let Some(mut manifest) = read_stage_manifest(staged_root)
+        && let Some(meta) = source_meta
+    {
+        manifest.files.insert(
+            hint.clone(),
+            StagedFile {
+                len: meta.len(),
+                mtime_ns: mtime_ns(&meta),
+                tagged_sites: rewritten.tagged_sites.len(),
+            },
+        );
+        write_stage_manifest(staged_root, &manifest)?;
+    }
     Ok(staged_dst)
 }
 
@@ -312,12 +530,23 @@ pub(crate) struct PreviewRebuildSpec {
     pub(crate) quiet: bool,
 }
 
-/// Configuration binding `PreviewHotTunnelBackend` to the local preview hub's
-/// `POST /v1/preview/needs-full-ota` control endpoint.
+/// Where a full `.dev` OTA upgrade is published.
+#[derive(Debug, Clone)]
+pub(crate) enum FullOtaTarget {
+    /// The local preview hub's `POST /v1/preview/needs-full-ota` (Cloudflare tunnel mode).
+    LocalHub {
+        upgrade_url: String,
+        upgrade_token: String,
+    },
+    /// Re-sign here and upload to the relay under a new OTA link (relay mode).
+    Relay(std::sync::Arc<crate::preview_cli::RelayFullOta>),
+}
+
+/// How `PreviewHotTunnelBackend` publishes a full `.dev` OTA upgrade when an edit cannot be
+/// hot-patched.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveFullOtaUpgradeConfig {
-    pub(crate) upgrade_url: String,
-    pub(crate) upgrade_token: String,
+    pub(crate) target: FullOtaTarget,
     pub(crate) registered_app_path: PathBuf,
     pub(crate) target_id: String,
     pub(crate) branch_id: Option<String>,
@@ -478,7 +707,8 @@ pub(crate) async fn call_needs_full_ota_endpoint(
 }
 
 /// Rebuild the iOS `.app` from source (if configured), refresh the registered target bundle, and
-/// invoke `POST /v1/preview/needs-full-ota` to re-sign and publish a fresh single-claim OTA slot.
+/// re-sign and publish it: through the local hub's `POST /v1/preview/needs-full-ota` (a fresh
+/// single-claim OTA slot), or straight to the relay under a new OTA link.
 pub(crate) async fn rebuild_and_trigger_full_ota(
     cfg: &LiveFullOtaUpgradeConfig,
     trigger_reason: &str,
@@ -521,14 +751,30 @@ pub(crate) async fn rebuild_and_trigger_full_ota(
         );
     }
 
-    let mut receipt = call_needs_full_ota_endpoint(
-        &cfg.upgrade_url,
-        &cfg.upgrade_token,
-        Some(&cfg.target_id),
-        cfg.branch_id.as_deref(),
-        trigger_reason,
-    )
-    .await?;
+    let mut receipt = match &cfg.target {
+        FullOtaTarget::LocalHub {
+            upgrade_url,
+            upgrade_token,
+        } => {
+            call_needs_full_ota_endpoint(
+                upgrade_url,
+                upgrade_token,
+                Some(&cfg.target_id),
+                cfg.branch_id.as_deref(),
+                trigger_reason,
+            )
+            .await?
+        }
+        FullOtaTarget::Relay(relay) => {
+            crate::preview_cli::republish_full_ota_to_relay(
+                relay.clone(),
+                Some(cfg.target_id.clone()),
+                cfg.branch_id.clone(),
+                trigger_reason,
+            )
+            .await?
+        }
+    };
     if receipt.target_host_uuid.is_none() {
         receipt.target_host_uuid = extract_app_bundle_lc_uuid(&cfg.registered_app_path);
     }
@@ -716,6 +962,274 @@ mod tests {
         assert!(restaged_src.contains("Text(\"Pay Now\")"));
         assert!(restaged_src.contains("file: \"App/CheckoutView.swift\""));
         assert_eq!(fs::read_to_string(&swift_file).unwrap(), updated);
+    }
+
+    /// A second stage of an unchanged repo writes nothing (so build products of the stage stay
+    /// valid); an edit restages that file only; a deleted file leaves the stage; `.git` is a link
+    /// to the repository; a different tagger format restages everything.
+    #[test]
+    fn source_tags_stage_is_incremental_and_links_git() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(repo.join("App")).unwrap();
+        fs::create_dir_all(repo.join(".git/refs")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let view = "import SwiftUI\nstruct A: View { var body: some View { Text(\"a\") } }\n";
+        fs::write(repo.join("App/A.swift"), view).unwrap();
+        fs::write(repo.join("App/Model.swift"), "struct M {}\n").unwrap();
+        fs::write(repo.join("App/Info.plist"), "<plist/>").unwrap();
+        let stage = td.path().join("stage");
+
+        let first = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert_eq!(first.files_restaged, 3);
+        assert_eq!(
+            (first.swift_files_scanned, first.swift_files_tagged),
+            (2, 1)
+        );
+        let root = first.staged_repo_dir.clone();
+        assert_eq!(
+            fs::read_link(root.join(".git")).unwrap(),
+            fs::canonicalize(&repo).unwrap().join(".git")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".git/HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        let staged_a = root.join("App/A.swift");
+        let a_mtime = fs::metadata(&staged_a).unwrap().modified().unwrap();
+
+        let again = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert_eq!(
+            again.files_restaged, 0,
+            "an unchanged repo restages nothing"
+        );
+        assert_eq!(
+            (again.swift_files_tagged, again.tagged_sites),
+            (1, 1),
+            "counts are kept"
+        );
+        assert_eq!(
+            fs::metadata(&staged_a).unwrap().modified().unwrap(),
+            a_mtime
+        );
+
+        // One edit (size changes): one file restaged.
+        fs::write(repo.join("App/Model.swift"), "struct M { let x = 1 }\n").unwrap();
+        let edited = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert_eq!(edited.files_restaged, 1);
+        assert_eq!(
+            fs::read_to_string(root.join("App/Model.swift")).unwrap(),
+            "struct M { let x = 1 }\n"
+        );
+
+        // A deleted file leaves the stage.
+        fs::remove_file(repo.join("App/Info.plist")).unwrap();
+        stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert!(!root.join("App/Info.plist").exists());
+
+        // Another tagger format restages every file.
+        let manifest = root.join(STAGE_MANIFEST);
+        let mut m: StageManifest = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        m.format = "older".into();
+        fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(
+            stage_repo_with_dev_source_tags(&repo, &stage)
+                .unwrap()
+                .files_restaged,
+            2
+        );
+        // The repository itself is never written.
+        assert_eq!(fs::read_to_string(repo.join("App/A.swift")).unwrap(), view);
+    }
+
+    /// A file that became a folder: the new folder survives the cleanup of the old file.
+    #[test]
+    fn a_file_turned_folder_keeps_its_new_stage() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("Views"), "was a file\n").unwrap();
+        let stage = td.path().join("stage");
+        stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        fs::remove_file(repo.join("Views")).unwrap();
+        fs::create_dir_all(repo.join("Views")).unwrap();
+        fs::write(repo.join("Views/A.swift"), "struct A {}\n").unwrap();
+        let s = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert_eq!(
+            fs::read_to_string(s.staged_repo_dir.join("Views/A.swift")).unwrap(),
+            "struct A {}\n"
+        );
+    }
+
+    /// A folder that became a link into the repository: cleaning up its old files never follows
+    /// the new link, so the user's files stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_turned_link_never_deletes_through_the_link() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(repo.join("Shared")).unwrap();
+        fs::write(repo.join("Shared/Keep.swift"), "struct Keep {}\n").unwrap();
+        let stage = td.path().join("stage");
+        stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        // `Shared` becomes a link to a folder that holds a file of the same name.
+        let real = td.path().join("elsewhere");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("Keep.swift"), "user's own\n").unwrap();
+        fs::remove_dir_all(repo.join("Shared")).unwrap();
+        std::os::unix::fs::symlink(&real, repo.join("Shared")).unwrap();
+        let s = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert_eq!(
+            fs::read_to_string(real.join("Keep.swift")).unwrap(),
+            "user's own\n"
+        );
+        assert!(fs::symlink_metadata(s.staged_repo_dir.join("Shared"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// A file that became a link keeps the link the new stage installed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_turned_link_keeps_its_new_stage() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(repo.join("Res")).unwrap();
+        fs::write(repo.join("Res/data.json"), "{}\n").unwrap();
+        let stage = td.path().join("stage");
+        stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        let real = td.path().join("shared.json");
+        fs::write(&real, "[1]\n").unwrap();
+        fs::remove_file(repo.join("Res/data.json")).unwrap();
+        std::os::unix::fs::symlink(&real, repo.join("Res/data.json")).unwrap();
+        let s = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        let staged = s.staged_repo_dir.join("Res/data.json");
+        assert!(
+            fs::symlink_metadata(&staged)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link the new stage installed is kept"
+        );
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "[1]\n");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "[1]\n");
+    }
+
+    /// A link where a Swift file is staged is replaced, never written through; a link above a
+    /// file re-staged during `--live` leaves the target untouched.
+    #[cfg(unix)]
+    #[test]
+    fn swift_staging_never_writes_through_a_link() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(repo.join("App")).unwrap();
+        let src = "import SwiftUI\nstruct V: View { var body: some View { Text(\"v\") } }\n";
+        fs::write(repo.join("App/V.swift"), src).unwrap();
+        let stage = td.path().join("stage");
+        let s = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        let outside = td.path().join("outside.swift");
+        fs::write(&outside, "outside\n").unwrap();
+        let staged = s.staged_repo_dir.join("App/V.swift");
+        fs::remove_file(&staged).unwrap();
+        std::os::unix::fs::symlink(&outside, &staged).unwrap();
+        // A link in place of the staged file: the live re-stage replaces it.
+        stage_single_swift_file_for_live(&repo, &s.staged_repo_dir, &repo.join("App/V.swift"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+        assert!(fs::read_to_string(&staged)
+            .unwrap()
+            .contains("XCLoomSourceTag"));
+        // A folder in place of the staged file: replaced too (no EISDIR).
+        fs::remove_file(&staged).unwrap();
+        fs::create_dir_all(staged.join("junk")).unwrap();
+        stage_single_swift_file_for_live(&repo, &s.staged_repo_dir, &repo.join("App/V.swift"))
+            .unwrap();
+        assert!(fs::symlink_metadata(&staged).unwrap().file_type().is_file());
+
+        // A file under a linked folder (`Pods`) is compiled from the repository as it is.
+        fs::create_dir_all(repo.join("Pods/Lib")).unwrap();
+        fs::write(repo.join("Pods/Lib/P.swift"), src).unwrap();
+        stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        let out = stage_single_swift_file_for_live(
+            &repo,
+            &s.staged_repo_dir,
+            &repo.join("Pods/Lib/P.swift"),
+        )
+        .unwrap();
+        assert_eq!(out, s.staged_repo_dir.join("Pods/Lib/P.swift"));
+        assert_eq!(
+            fs::read_to_string(repo.join("Pods/Lib/P.swift")).unwrap(),
+            src
+        );
+    }
+
+    /// The live re-stage records the file in the manifest; a stage of another format (or without
+    /// a manifest) is emptied first, so files of an older stage do not linger.
+    #[test]
+    fn manifest_follows_live_restages_and_old_formats_leave_no_orphans() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(repo.join("App")).unwrap();
+        fs::write(repo.join("App/A.swift"), "struct A {}\n").unwrap();
+        let stage = td.path().join("stage");
+        let s = stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        fs::write(repo.join("App/A.swift"), "struct A { let x = 1 }\n").unwrap();
+        stage_single_swift_file_for_live(&repo, &s.staged_repo_dir, &repo.join("App/A.swift"))
+            .unwrap();
+        assert_eq!(
+            stage_repo_with_dev_source_tags(&repo, &stage)
+                .unwrap()
+                .files_restaged,
+            0,
+            "the live re-stage already recorded the edit"
+        );
+
+        fs::write(s.staged_repo_dir.join("App/Orphan.swift"), "old\n").unwrap();
+        fs::remove_file(s.staged_repo_dir.join(STAGE_MANIFEST)).unwrap();
+        stage_repo_with_dev_source_tags(&repo, &stage).unwrap();
+        assert!(!s.staged_repo_dir.join("App/Orphan.swift").exists());
+        assert!(s.staged_repo_dir.join("App/A.swift").is_file());
+    }
+
+    /// Two stages of one repository at once (a run and a full OTA rebuild) take turns.
+    #[test]
+    fn concurrent_stages_take_turns() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        fs::create_dir_all(repo.join("App")).unwrap();
+        for i in 0..20 {
+            fs::write(
+                repo.join(format!("App/F{i}.swift")),
+                format!("struct F{i} {{}}\n"),
+            )
+            .unwrap();
+        }
+        let stage = td.path().join("stage");
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let (repo, stage) = (repo.clone(), stage.clone());
+                std::thread::spawn(move || stage_repo_with_dev_source_tags(&repo, &stage))
+            })
+            .collect();
+        for w in workers {
+            assert_eq!(w.join().unwrap().unwrap().swift_files_scanned, 20);
+        }
+        let m = read_stage_manifest(&fs::canonicalize(&stage).unwrap()).unwrap();
+        assert_eq!(m.files.len(), 20);
+    }
+
+    #[test]
+    fn source_tags_stage_dir_is_stable_per_repo() {
+        let td = tempfile::tempdir().unwrap();
+        let (a, b) = (td.path().join("a"), td.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let sa = source_tags_stage_dir(&a).unwrap();
+        assert_eq!(sa, source_tags_stage_dir(&a.join(".")).unwrap());
+        assert_ne!(sa, source_tags_stage_dir(&b).unwrap());
+        assert!(sa.parent().unwrap().ends_with("source-tags"));
+        assert_eq!(sa.file_name().unwrap().len(), 16);
     }
 
     #[test]

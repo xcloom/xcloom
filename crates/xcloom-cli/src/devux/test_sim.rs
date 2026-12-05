@@ -32,6 +32,9 @@ pub struct TestSimulatorReport {
     pub kept_running_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_error: Option<String>,
+    /// Where the slim plan the simulator was leased with came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_source: Option<xcloom_sim::SlimPlanSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +91,16 @@ impl TestSimSession {
     /// running or an external boot command owned slimming).
     pub(crate) fn applied_slim_plan(&self) -> Option<SlimPlanSummary> {
         self.slim_plan.clone()
+    }
+
+    /// How the simulator was booted (`already-booted` for one the caller held warm).
+    pub(crate) fn boot_backend(&self) -> &str {
+        &self.boot_backend
+    }
+
+    /// The caller held this simulator's lease before the run (it is never released by it).
+    pub(crate) fn is_caller_owned(&self) -> bool {
+        matches!(self.ownership, Ownership::CallerOwnedLease(_))
     }
 
     /// Finish the test simulator session, honoring `--keep-sim` (keeping a newly leased simulator
@@ -528,29 +541,51 @@ pub(crate) fn build_sim_lease_request(
 }
 
 /// `run` / `dev` on a simulator: `--device sim` (or empty) leases any Shutdown iPhone, a UDID
-/// or device family/model leases a matching simulator through the pool.
-pub(crate) fn lease_sim_for_run(device: &str, ttl_secs: u64) -> Result<SimLease> {
-    lease_sim_for_run_filtered(device, None, None, true, ttl_secs, None)
-}
-
-/// Filtered variant of [`lease_sim_for_run`] honoring `--runtime`, `--min-os`, and `--stock`.
-/// With `reuse`, the token of a simulator lease the caller still holds (the one an earlier
-/// `xcloom run` kept), that simulator is renewed and reused instead of booting another one.
-pub(crate) fn lease_sim_for_run_filtered(
+/// or device family/model leases a matching simulator through the pool, honoring `--runtime`,
+/// `--min-os`, `--stock`, and `slim_plan` (the plan of the built app, see
+/// [`xcloom_sim::resolve_slim_plan`]). With `reuse`, the token of a simulator lease the caller
+/// still holds is renewed and reused instead of booting another one.
+pub(crate) fn lease_sim_for_run_with_plan(
     device: &str,
     runtime_filter: Option<&str>,
     min_os: Option<&str>,
     slim: bool,
+    slim_plan: Option<AppSlimPlan>,
     ttl_secs: u64,
     reuse: Option<xcloom_sim::lease::LeaseToken>,
 ) -> Result<SimLease> {
+    let req = build_run_lease_request(
+        device,
+        runtime_filter,
+        min_os,
+        slim,
+        slim_plan,
+        ttl_secs,
+        reuse,
+    );
+    let query = req.device_query.clone();
+    lease_simulator_request(&req)
+        .with_context(|| format!("leasing an iOS Simulator for `xcloom run` ({query})"))
+}
+
+/// The pool [`LeaseRequest`] of [`lease_sim_for_run_with_plan`] (separated for zero-subprocess
+/// testing). `slim_plan` is dropped for `--stock` runs.
+pub(crate) fn build_run_lease_request(
+    device: &str,
+    runtime_filter: Option<&str>,
+    min_os: Option<&str>,
+    slim: bool,
+    slim_plan: Option<AppSlimPlan>,
+    ttl_secs: u64,
+    reuse: Option<xcloom_sim::lease::LeaseToken>,
+) -> LeaseRequest {
     let low = device.trim().to_ascii_lowercase();
     let explicit = if low == "sim" || low == "simulator" {
         ""
     } else {
         device
     };
-    let mut req = build_sim_lease_request(explicit, slim, None, ttl_secs);
+    let mut req = build_sim_lease_request(explicit, slim, slim_plan, ttl_secs);
     req.token = reuse;
     req.runtime_filter = runtime_filter
         .map(str::trim)
@@ -560,9 +595,7 @@ pub(crate) fn lease_sim_for_run_filtered(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let query = req.device_query.clone();
-    lease_simulator_request(&req)
-        .with_context(|| format!("leasing an iOS Simulator for `xcloom run` ({query})"))
+    req
 }
 
 fn session_from_pool_lease(lease: SimLease, slim: bool) -> TestSimSession {
@@ -1038,7 +1071,7 @@ pub(crate) fn lease_sim_for_xcodebuild_test(
 
 /// The lease on `udid`, with the slim plan actually in effect on the device when its boot backend
 /// (`sim-boot`, a boot hook) recorded none, so slim compatibility is judged on what is running.
-fn read_lease_with_observed_slim_plan(udid: &str) -> Result<Option<SimLease>> {
+pub(crate) fn read_lease_with_observed_slim_plan(udid: &str) -> Result<Option<SimLease>> {
     Ok(read_lease_for_udid(udid)?.map(|mut lease| {
         let observed = xcloom_sim::boot::sim_disabled_slim_categories(&lease.udid);
         lease.slim_plan = xcloom_sim::lease::effective_slim_plan(&lease, &observed);
@@ -1112,6 +1145,38 @@ mod unit_tests {
     use super::*;
     use std::cell::Cell;
     use xcloom_sim::{KeptCategory, SlimPlanSummary};
+
+    #[test]
+    fn run_lease_request_carries_the_app_plan_unless_stock() {
+        let plan = xcloom_sim::AppSlimPlan {
+            mode: "app_bundle".into(),
+            kept_categories: vec![KeptCategory {
+                id: "widgets".into(),
+                reasons: vec!["Demo.app: links WidgetKit.framework".into()],
+            }],
+            disabled_categories: vec!["icloud".into()],
+            ..Default::default()
+        };
+        let req = build_run_lease_request(
+            "sim",
+            Some("27.1"),
+            None,
+            true,
+            Some(plan.clone()),
+            900,
+            None,
+        );
+        assert_eq!(req.device_query, "iPhone");
+        assert_eq!(req.runtime_filter.as_deref(), Some("27.1"));
+        assert_eq!(req.slim_plan.as_ref(), Some(&plan));
+        assert!(req.slim);
+        // `--stock` drops the plan; the old entry point still leases with the default profile.
+        let stock = build_run_lease_request("sim", None, None, false, Some(plan), 900, None);
+        assert!(!stock.slim && stock.slim_plan.is_none());
+        let default = build_run_lease_request("iPhone 17", None, None, true, None, 900, None);
+        assert!(default.slim && default.slim_plan.is_none());
+        assert_eq!(default.device_query, "iPhone 17");
+    }
 
     #[test]
     fn a_slim_mismatch_names_the_command_that_fixes_it() {

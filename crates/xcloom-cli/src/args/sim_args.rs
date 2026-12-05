@@ -141,10 +141,15 @@ pub(crate) struct SimAssertArgs {
     /// Assert that an element at least partly on screen has a label or value containing this substring; text scrolled out of view does not count (repeatable)
     #[arg(long = "text-contains")]
     pub(crate) text_contains: Vec<String>,
-    /// Assert no label ending in `...`/`…` and no horizontal viewport overflow; text on screen
-    /// whose drawn form the accessibility tree cannot show is reported as not checked (exit 1)
+    /// Assert no text is drawn cut with an ellipsis (OCR of a screenshot against the
+    /// accessibility labels) and nothing runs past the screen edge. Fails closed (not checked,
+    /// exit 1) when no text could be read; texts OCR could not match are listed as unchecked
     #[arg(long = "no-truncation")]
     pub(crate) no_truncation: bool,
+    /// With --no-truncation: any on-screen text OCR could not match to its label makes the
+    /// check not checked (exit 1) instead of a pass that lists it
+    #[arg(long = "strict-coverage", requires = "no_truncation")]
+    pub(crate) strict_coverage: bool,
     /// Assert zero recent simulator crash reports
     #[arg(long = "no-crashes")]
     pub(crate) no_crashes: bool,

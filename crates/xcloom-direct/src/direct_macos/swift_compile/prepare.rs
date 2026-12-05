@@ -7,6 +7,10 @@
 //! runs explicit-module dependency scanning.
 
 use super::*;
+use crate::direct_macos::swift_settings::{
+    swift_enable_testability, swift_exclusivity_flag, swift_library_evolution,
+    swift_wholemodule_setting,
+};
 
 pub(super) fn bridging_pch_enabled() -> bool {
     match env::var("XCLOOM_DIRECT_BRIDGING_PCH") {
@@ -278,6 +282,8 @@ pub(super) struct PreparedSwiftInputs {
     pub(super) swift_abs_paths: Vec<PathBuf>,
     pub(super) uses_appintents: bool,
     pub(super) use_incremental: bool,
+    /// Also write `.swiftinterface` / `.private.swiftinterface` next to the `.swiftmodule`.
+    pub(super) emit_interface: bool,
     pub(super) underlying_module_digest: Option<[u8; 32]>,
     pub(super) dep_frameworks_digest: Option<[u8; 32]>,
     pub(super) xcframework_digests: Vec<[u8; 32]>,
@@ -333,15 +339,8 @@ pub(super) fn prepare_swift_inputs<'a>(
     let opt_flag = resolve_swift_opt_flag(&target.build_settings, spec.is_debug);
     let llvm_lto = resolve_swift_lto_mode(&target.build_settings);
     let is_debug_onone = spec.is_debug && opt_flag == "-Onone";
-    let enable_testing = if is_unit_test {
-        true
-    } else {
-        target
-            .build_settings
-            .get("ENABLE_TESTABILITY")
-            .map(|v| v.eq_ignore_ascii_case("YES"))
-            .unwrap_or(spec.is_debug)
-    };
+    let enable_testing =
+        is_unit_test || swift_enable_testability(&target.build_settings, spec.is_debug);
     let app_ext_api_only = target_application_extension_api_only(target, spec.is_appex);
     let effective_bridging_header = if spec.underlying_framework_dir.is_some() {
         None
@@ -396,14 +395,10 @@ pub(super) fn prepare_swift_inputs<'a>(
         );
     }
 
-    let explicit_comp_mode = target
-        .build_settings
-        .get("SWIFT_COMPILATION_MODE")
-        .map(|s| s.trim().to_ascii_lowercase());
-    let use_incremental = match explicit_comp_mode.as_deref() {
-        Some("wholemodule") => false,
-        Some("singlefile") | Some("incremental") => swift_paths_sorted.len() > 1,
-        _ => spec.is_debug && swift_paths_sorted.len() > 1,
+    let use_incremental = match swift_wholemodule_setting(&target.build_settings) {
+        Some(true) => false,
+        Some(false) => swift_paths_sorted.len() > 1,
+        None => spec.is_debug && swift_paths_sorted.len() > 1,
     };
     let base_key_tag: &[u8] = match (use_incremental, spec.is_debug, uses_appintents) {
         (true, _, false) => b"xcloom-direct-swift-inc-v10\0",
@@ -415,13 +410,17 @@ pub(super) fn prepare_swift_inputs<'a>(
     };
     // Unit-test bundles compile with absolute source paths so `#filePath` and XCTest failure
     // locations match Xcode. Their objects embed the checkout path, so scope the key to it.
-    let unit_test_tag;
-    let key_tag: &[u8] = if is_unit_test {
-        unit_test_tag = unit_test_key_tag(base_key_tag, spec.source_root);
-        &unit_test_tag
+    let emit_interface = spec.emit_module
+        && super::super::swift_settings::swift_emit_module_interface(&target.build_settings);
+    let mut key_tag_buf: Vec<u8> = if is_unit_test {
+        unit_test_key_tag(base_key_tag, spec.source_root)
     } else {
-        base_key_tag
+        base_key_tag.to_vec()
     };
+    if emit_interface {
+        key_tag_buf.extend_from_slice(b"emit-module-interface\0");
+    }
+    let key_tag: &[u8] = &key_tag_buf;
 
     let underlying_module_digest = spec.underlying_framework_dir.map(|fw_parent| {
         fingerprint_framework_dirs(
@@ -489,6 +488,7 @@ pub(super) fn prepare_swift_inputs<'a>(
         swift_abs_paths,
         uses_appintents,
         use_incremental,
+        emit_interface,
         underlying_module_digest,
         dep_frameworks_digest,
         xcframework_digests,
@@ -518,8 +518,14 @@ fn assemble_base_flags(
         tc.sdk_path.display().to_string(),
         "-module-name".to_string(),
         target.module_name.clone(),
-        opt_flag,
+        opt_flag.clone(),
     ];
+    if let Some(excl) = swift_exclusivity_flag(&target.build_settings, &opt_flag) {
+        base_flags.push(excl);
+    }
+    if swift_library_evolution(&target.build_settings) {
+        base_flags.push("-enable-library-evolution".into());
+    }
     if let Some(lto_flag) = cctx.llvm_lto.swift_flag() {
         base_flags.push(lto_flag.to_string());
     }

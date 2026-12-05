@@ -3,9 +3,7 @@
 
 use super::target::{ProjectIndex, TargetRef};
 use super::*;
-use crate::unsupported::{
-    is_ignorable_source_member, unsupported_input_category, UnsupportedInput,
-};
+use crate::unsupported::UnsupportedInput;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -18,23 +16,17 @@ pub(super) struct TargetPhaseInputs {
     pub(super) public_headers: Vec<PathBuf>,
     pub(super) private_headers: Vec<PathBuf>,
     pub(super) project_headers: Vec<PathBuf>,
-    pub(super) sources: Vec<PbxSourceFile>,
-    pub(super) resources: Vec<PbxResourceItem>,
-    pub(super) interface_builder_files: Vec<PathBuf>,
-    pub(super) metal_sources: Vec<PathBuf>,
-    pub(super) icon_bundles: Vec<PathBuf>,
-    pub(super) core_data_models: Vec<PathBuf>,
-    pub(super) core_data_mapping_models: Vec<PathBuf>,
-    pub(super) intent_definitions: Vec<PathBuf>,
-    pub(super) ml_models: Vec<PathBuf>,
-    pub(super) scn_assets: Vec<PathBuf>,
-    pub(super) sprite_atlases: Vec<PathBuf>,
+    /// Files of the Sources and Resources phases (and, after `collect_sync_group_members`,
+    /// of synchronized folders), classified by `target_files`.
+    pub(super) files: TargetFiles,
     pub(super) extra_build_rule_inputs: Vec<PathBuf>,
+    pub(super) copy_files: Vec<PbxCopyFile>,
     pub(super) shell_script_phases: Vec<PbxShellScriptPhase>,
     pub(super) xcframeworks: Vec<PathBuf>,
     pub(super) system_frameworks: Vec<String>,
     pub(super) system_libraries: Vec<String>,
     pub(super) dep_embed_subdirs: BTreeMap<String, AppexEmbedSubdir>,
+    pub(super) dep_keep_headers: Vec<String>,
 }
 
 impl ProjectIndex<'_> {
@@ -46,6 +38,7 @@ impl ProjectIndex<'_> {
         target: &TargetRef<'_>,
         build_rules: &[PbxBuildRule],
         infoplist_file: Option<&Path>,
+        file_filter: Option<SourceFileFilter>,
         dep_ids: &mut Vec<String>,
         unsupported_inputs: &mut Vec<UnsupportedInput>,
     ) -> Result<(TargetPhaseInputs, BTreeSet<PathBuf>)> {
@@ -100,23 +93,15 @@ impl ProjectIndex<'_> {
         let mut private_headers = Vec::new();
         let mut project_headers = Vec::new();
         let mut phase_header_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut sources = Vec::new();
-        let mut resources = Vec::new();
-        let mut interface_builder_files = Vec::new();
-        let mut metal_sources = Vec::new();
-        let mut icon_bundles = Vec::new();
-        let mut core_data_models = Vec::new();
-        let mut core_data_mapping_models = Vec::new();
-        let mut intent_definitions = Vec::new();
-        let mut ml_models = Vec::new();
-        let mut scn_assets = Vec::new();
-        let mut sprite_atlases = Vec::new();
+        let mut files = TargetFiles::new(file_filter);
         let mut extra_build_rule_inputs = Vec::new();
+        let mut copy_files: Vec<PbxCopyFile> = Vec::new();
         let mut shell_script_phases = Vec::new();
         let mut xcframeworks = Vec::new();
         let mut system_frameworks = Vec::new();
         let mut system_libraries = Vec::new();
         let mut dep_embed_subdirs: BTreeMap<String, AppexEmbedSubdir> = BTreeMap::new();
+        let mut dep_keep_headers: Vec<String> = Vec::new();
 
         if let Some(phases) = tobj.get_array("buildPhases") {
             let has_sources_phase = phases.iter().any(|pv| {
@@ -310,58 +295,18 @@ impl ProjectIndex<'_> {
                                 confine_root,
                                 "PBXSourcesBuildPhase file",
                             )?;
-                            let Some(lang) = SourceLanguage::from_path_with_assembly(src_path)
-                            else {
-                                let rel = display_rel(src_path, source_root);
-                                if build_rules
+                            let explicit_type = objects
+                                .get(fref_id)
+                                .and_then(|o| o.get_str("explicitFileType"));
+                            let kind = classify_build_file(src_path, explicit_type);
+                            if !matches!(kind, BuildFileKind::Source(_))
+                                && files.keeps(src_path)
+                                && build_rules
                                     .iter()
                                     .any(|r| pbx_build_rule_matches_path(r, src_path))
-                                    && !extra_build_rule_inputs.contains(src_path)
-                                {
-                                    extra_build_rule_inputs.push(src_path.clone());
-                                }
-                                if let Some(cat) = unsupported_input_category(src_path) {
-                                    if cat == "metal" && !metal_sources.contains(src_path) {
-                                        metal_sources.push(src_path.clone());
-                                    }
-                                    if cat == "core-data-model"
-                                        && is_momc_model_path(src_path)
-                                        && !core_data_models.contains(src_path)
-                                    {
-                                        core_data_models.push(src_path.clone());
-                                    }
-                                    if cat == "core-data-model"
-                                        && is_mapc_model_path(src_path)
-                                        && !core_data_mapping_models.contains(src_path)
-                                    {
-                                        core_data_mapping_models.push(src_path.clone());
-                                    }
-                                    if cat == "intents" && !intent_definitions.contains(src_path) {
-                                        intent_definitions.push(src_path.clone());
-                                    }
-                                    if cat == "ml-model" && !ml_models.contains(src_path) {
-                                        ml_models.push(src_path.clone());
-                                    }
-                                    unsupported_inputs.push(UnsupportedInput::new(
-                                        cat,
-                                        Some(name),
-                                        rel,
-                                    ));
-                                } else if !is_ignorable_source_member(src_path) {
-                                    unsupported_inputs.push(UnsupportedInput::new(
-                                        "unsupported-source",
-                                        Some(name),
-                                        rel,
-                                    ));
-                                }
-                                continue;
-                            };
-                            if lang == SourceLanguage::Assembly {
-                                unsupported_inputs.push(UnsupportedInput::new(
-                                    "unsupported-source",
-                                    Some(name),
-                                    display_rel(src_path, source_root),
-                                ));
+                                && !extra_build_rule_inputs.contains(src_path)
+                            {
+                                extra_build_rule_inputs.push(src_path.clone());
                             }
                             let compiler_flags = bf_obj
                                 .as_dict()
@@ -370,11 +315,17 @@ impl ProjectIndex<'_> {
                                 .map(split_shell_words)
                                 .unwrap_or_default();
                             validate_compiler_flags(&compiler_flags)?;
-                            sources.push(PbxSourceFile {
-                                path: src_path.clone(),
-                                language: lang,
+                            files.add(
+                                src_path,
+                                kind,
+                                FilePhase::Sources,
                                 compiler_flags,
-                            });
+                                &mut FileIssues {
+                                    unsupported: unsupported_inputs,
+                                    target_name: name,
+                                    source_root,
+                                },
+                            );
                         }
                     }
                     "PBXResourcesBuildPhase" => {
@@ -399,23 +350,15 @@ impl ProjectIndex<'_> {
                                         confine_root,
                                         "PBXVariantGroup resource",
                                     )?;
-                                    if let Some(cat) = unsupported_input_category(vp) {
-                                        if cat == "interface-builder"
-                                            && !interface_builder_files.contains(vp)
-                                        {
-                                            interface_builder_files.push(vp.clone());
-                                        }
-                                        unsupported_inputs.push(UnsupportedInput::new(
-                                            cat,
-                                            Some(name),
-                                            display_rel(vp, source_root),
-                                        ));
-                                        continue;
-                                    }
-                                    resources.push(PbxResourceItem::LocalizedFile {
-                                        lang: lang.clone(),
-                                        path: vp.clone(),
-                                    });
+                                    files.add_localized(
+                                        lang,
+                                        vp,
+                                        &mut FileIssues {
+                                            unsupported: unsupported_inputs,
+                                            target_name: name,
+                                            source_root,
+                                        },
+                                    );
                                 }
                                 continue;
                             }
@@ -428,63 +371,19 @@ impl ProjectIndex<'_> {
                                 if infoplist_file == Some(rpath.as_path()) {
                                     continue;
                                 }
-                                if unsupported_input_category(rpath) == Some("interface-builder")
-                                    && !interface_builder_files.contains(rpath)
-                                {
-                                    interface_builder_files.push(rpath.clone());
-                                }
-                                if unsupported_input_category(rpath) == Some("metal")
-                                    && !metal_sources.contains(rpath)
-                                {
-                                    metal_sources.push(rpath.clone());
-                                }
-                                if unsupported_input_category(rpath) == Some("core-data-model")
-                                    && is_momc_model_path(rpath)
-                                    && !core_data_models.contains(rpath)
-                                {
-                                    core_data_models.push(rpath.clone());
-                                }
-                                if unsupported_input_category(rpath) == Some("core-data-model")
-                                    && is_mapc_model_path(rpath)
-                                    && !core_data_mapping_models.contains(rpath)
-                                {
-                                    core_data_mapping_models.push(rpath.clone());
-                                }
-                                if rpath
-                                    .extension()
-                                    .and_then(|s| s.to_str())
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("icon"))
-                                    && !icon_bundles.contains(rpath)
-                                {
-                                    icon_bundles.push(rpath.clone());
-                                }
-                                if is_xcstickers_path(rpath)
-                                    && !resources.iter().any(
-                                        |r| matches!(r, PbxResourceItem::XcAssets(p) if p == rpath),
-                                    )
-                                {
-                                    resources.push(PbxResourceItem::XcAssets(rpath.clone()));
-                                }
-                                if is_intent_definition_path(rpath)
-                                    && !intent_definitions.contains(rpath)
-                                {
-                                    intent_definitions.push(rpath.clone());
-                                }
-                                if is_ml_model_path(rpath) && !ml_models.contains(rpath) {
-                                    ml_models.push(rpath.clone());
-                                }
-                                if is_scnassets_path(rpath) && !scn_assets.contains(rpath) {
-                                    scn_assets.push(rpath.clone());
-                                }
-                                if is_spriteatlas_path(rpath) && !sprite_atlases.contains(rpath) {
-                                    sprite_atlases.push(rpath.clone());
-                                }
-                                classify_resource_path(
+                                let explicit_type = objects
+                                    .get(fref_id)
+                                    .and_then(|o| o.get_str("explicitFileType"));
+                                files.add_path(
                                     rpath,
-                                    &mut resources,
-                                    unsupported_inputs,
-                                    name,
-                                    source_root,
+                                    explicit_type,
+                                    FilePhase::Resources,
+                                    Vec::new(),
+                                    &mut FileIssues {
+                                        unsupported: unsupported_inputs,
+                                        target_name: name,
+                                        source_root,
+                                    },
                                 );
                             }
                         }
@@ -620,6 +519,21 @@ impl ProjectIndex<'_> {
                                             ),
                                         ));
                                     } else if copy_dest
+                                        == Some(CopyFilesEmbedDestination::Frameworks)
+                                    {
+                                        let removes_headers = bf_obj
+                                            .as_dict()
+                                            .and_then(|d| d.get("settings"))
+                                            .and_then(|s| s.get_array("ATTRIBUTES"))
+                                            .is_some_and(|a| {
+                                                a.iter().any(|v| {
+                                                    v.as_str() == Some("RemoveHeadersOnCopy")
+                                                })
+                                            });
+                                        if !removes_headers && !dep_keep_headers.contains(dep_tid) {
+                                            dep_keep_headers.push(dep_tid.clone());
+                                        }
+                                    } else if copy_dest
                                         == Some(CopyFilesEmbedDestination::Extensions)
                                     {
                                         record_appex_embed_subdir(
@@ -648,7 +562,33 @@ impl ProjectIndex<'_> {
                                         .and_then(|s| s.to_str())
                                         .map(|e| e.eq_ignore_ascii_case("xcframework"))
                                         .unwrap_or(false);
-                                    if !is_xcframework {
+                                    let attrs: Vec<&str> = bf_obj
+                                        .as_dict()
+                                        .and_then(|d| d.get("settings"))
+                                        .and_then(|s| s.get_array("ATTRIBUTES"))
+                                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                                        .unwrap_or_default();
+                                    let item = (!is_xcframework)
+                                        .then(|| {
+                                            PbxCopyFile::new(
+                                                fpath.clone(),
+                                                dst_spec,
+                                                dst_path,
+                                                self.platform,
+                                                &attrs,
+                                            )
+                                        })
+                                        .flatten();
+                                    if let Some(item) = item {
+                                        ensure_path_confined_to_source_root(
+                                            fpath,
+                                            confine_root,
+                                            "PBXCopyFilesBuildPhase file",
+                                        )?;
+                                        if !copy_files.contains(&item) {
+                                            copy_files.push(item);
+                                        }
+                                    } else if !is_xcframework {
                                         unsupported_inputs.push(UnsupportedInput::new(
                                             "copy-files",
                                             Some(name),
@@ -696,23 +636,15 @@ impl ProjectIndex<'_> {
                 public_headers,
                 private_headers,
                 project_headers,
-                sources,
-                resources,
-                interface_builder_files,
-                metal_sources,
-                icon_bundles,
-                core_data_models,
-                core_data_mapping_models,
-                intent_definitions,
-                ml_models,
-                scn_assets,
-                sprite_atlases,
+                files,
                 extra_build_rule_inputs,
+                copy_files,
                 shell_script_phases,
                 xcframeworks,
                 system_frameworks,
                 system_libraries,
                 dep_embed_subdirs,
+                dep_keep_headers,
             },
             phase_header_dirs,
         ))

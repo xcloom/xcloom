@@ -3,7 +3,7 @@
 use super::schema::{
     discover_e2e_flow_files, load_e2e_flow_file, E2eAssertStep, E2eFlowSpec, E2eStep,
 };
-use crate::assert::{evaluate_sim_assertions, SimAssertSpec};
+use crate::assert::{evaluate_sim_assertions_with, SimAssertEvidence, SimAssertSpec};
 use crate::daemon::{
     default_daemon_idle_secs, default_daemon_socket_path, DaemonRequest, DaemonSnapshotResult,
     SimDaemonClient,
@@ -159,6 +159,10 @@ pub trait E2eDriver {
     fn recent_error_logs(&self, udid: &str, app: Option<&str>) -> Result<Vec<String>> {
         sim_recent_logs(udid, app, 30)
     }
+
+    /// What an `assert` step judges on screen: the tree, which elements a later layer covers,
+    /// and the text OCR reads on a screenshot, as `xcloom sim assert` captures them.
+    fn assert_view(&self, udid: &str, spec: &SimAssertSpec) -> Result<crate::SimAssertView>;
 }
 
 /// Judge a captured E2E frame: a near-uniform frame passes with `allow_blank`, or when the
@@ -237,6 +241,10 @@ impl E2eDriver for DaemonE2eDriver {
             .launch
             .map(|l| l.detail)
             .unwrap_or_else(|| format!("launched {bundle_id}")))
+    }
+
+    fn assert_view(&self, udid: &str, spec: &SimAssertSpec) -> Result<crate::SimAssertView> {
+        crate::capture_sim_assert_view(udid, None, spec)
     }
 
     fn snapshot(&self, udid: &str, include_private_views: bool) -> Result<DaemonSnapshotResult> {
@@ -813,7 +821,7 @@ fn execute_steps(
                     if !spec.has_any_check() {
                         bail!("assert step specifies no checks");
                     }
-                    let snap = driver.snapshot(udid, spec.include_private_views)?;
+                    let view = driver.assert_view(udid, &spec)?;
                     let crashes = if spec.no_crashes {
                         driver.recent_crashes(default_app)?
                     } else {
@@ -824,8 +832,17 @@ fn execute_steps(
                     } else {
                         Vec::new()
                     };
-                    let rep =
-                        evaluate_sim_assertions(udid, &spec, Some(&snap.snapshot), &crashes, &logs);
+                    let rep = evaluate_sim_assertions_with(
+                        udid,
+                        &spec,
+                        &SimAssertEvidence {
+                            tree: view.tree.as_ref(),
+                            occlusion: view.occlusion.as_ref(),
+                            ocr: view.ocr.as_ref(),
+                            crashes: &crashes,
+                            error_logs: &logs,
+                        },
+                    );
                     if !rep.ok {
                         let failed_details: Vec<String> = rep
                             .checks
@@ -995,6 +1012,7 @@ fn build_assert_spec(a: &E2eAssertStep) -> SimAssertSpec {
         no_error_logs: a.no_error_logs,
         include_private_views: a.include_private_views,
         first: false,
+        strict_coverage: a.strict_coverage,
     }
 }
 

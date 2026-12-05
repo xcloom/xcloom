@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-fn target(pairs: &[(&str, &str)]) -> ResolvedPbxTarget {
+pub(crate) fn target(pairs: &[(&str, &str)]) -> ResolvedPbxTarget {
     let mut bs = BTreeMap::new();
     for (k, v) in pairs {
         bs.insert((*k).to_string(), (*v).to_string());
@@ -42,6 +42,7 @@ fn target(pairs: &[(&str, &str)]) -> ResolvedPbxTarget {
         sprite_atlases: Vec::new(),
         build_rules: Vec::new(),
         extra_build_rule_inputs: Vec::new(),
+        copy_files: Vec::new(),
         legacy_target: None,
         header_search_dirs: Vec::new(),
         system_frameworks: Vec::new(),
@@ -49,42 +50,10 @@ fn target(pairs: &[(&str, &str)]) -> ResolvedPbxTarget {
         xcframeworks: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
+        dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
         shell_script_phases: Vec::new(),
         settings_diagnostics: Vec::new(),
-    }
-}
-
-#[test]
-fn modeled_settings_are_read_by_the_engine_source() {
-    // Every name the engine claims to model appears as a string in its sources (outside this
-    // file and the generated tables).
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut blob = String::new();
-    let mut stack = vec![dir];
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if !p.ends_with("product_spec") {
-                    stack.push(p);
-                }
-            } else if p.extension().is_some_and(|x| x == "rs")
-                && !p.ends_with("eligibility.rs")
-                && !p.ends_with("eligibility_tests.rs")
-            {
-                blob.push_str(&std::fs::read_to_string(&p).unwrap());
-            }
-        }
-    }
-    for name in MODELED_SETTINGS {
-        assert!(
-            blob.contains(&format!("\"{name}\"")),
-            "{name} is listed as modeled but never read"
-        );
-    }
-    for (name, _, _) in TOOL_OPTIONS.iter().take(1) {
-        assert!(!name.is_empty());
     }
 }
 
@@ -112,9 +81,7 @@ fn only_unmodeled_non_default_settings_are_reported() {
     // A codegen setting the engine does not implement, set to a non-default value.
     let name = TOOL_OPTIONS
         .iter()
-        .find(|(n, d, _)| {
-            classify_setting(n) == SettingClass::Unmodeled && !d.contains("$(") && *d == "NO"
-        })
+        .find(|(n, d, _)| setting_registry::lookup(n).is_none() && !d.contains("$(") && *d == "NO")
         .map(|(n, _, _)| *n)
         .expect("an unmodeled boolean option with default NO");
     let bad = target(&[(name, "YES")]);
@@ -132,10 +99,11 @@ fn only_unmodeled_non_default_settings_are_reported() {
 
 #[test]
 fn settings_that_reach_an_option_through_its_default_are_reported() {
-    // SWIFT_ENABLE_LIBRARY_EVOLUTION = $(BUILD_LIBRARY_FOR_DISTRIBUTION); the sanitizer
+    // An option defaulting to $(ENABLE_LIBFUZZER) reports ENABLE_LIBFUZZER; the sanitizer
     // feeds both CLANG_ and SWIFT_ADDRESS_SANITIZER and is reported once.
+    // (BUILD_LIBRARY_FOR_DISTRIBUTION, the default of SWIFT_ENABLE_LIBRARY_EVOLUTION, is modeled.)
     let t = target(&[
-        ("BUILD_LIBRARY_FOR_DISTRIBUTION", "YES"),
+        ("ENABLE_LIBFUZZER", "YES"),
         ("ENABLE_ADDRESS_SANITIZER", "YES"),
     ]);
     let mut got = unmodeled_settings(&t);
@@ -143,11 +111,8 @@ fn settings_that_reach_an_option_through_its_default_are_reported() {
     assert_eq!(
         got,
         vec![
-            (
-                "BUILD_LIBRARY_FOR_DISTRIBUTION".to_string(),
-                "YES".to_string()
-            ),
             ("ENABLE_ADDRESS_SANITIZER".to_string(), "YES".to_string()),
+            ("ENABLE_LIBFUZZER".to_string(), "YES".to_string()),
         ]
     );
     // Defaults, settings the engine reads, and settings without effect on the product are fine.
@@ -175,21 +140,125 @@ fn settings_that_reach_an_option_through_its_default_are_reported() {
 
 #[test]
 fn source_file_filters_and_excluded_build_arch_fall_back() {
+    // Planning filters the files (SourceFileFilter); only an invalid pattern falls back.
     for (k, v) in [
         ("EXCLUDED_SOURCE_FILE_NAMES", "Mock*.swift"),
         ("INCLUDED_SOURCE_FILE_NAMES", "Real.swift"),
-        ("EXCLUDED_ARCHS", "arm64"),
     ] {
-        assert_eq!(
-            categories(&target(&[(k, v)]), ApplePlatform::IosSimulator),
-            vec![format!("unmodeled-setting: {k} = {v}")]
+        assert!(
+            categories(&target(&[(k, v)]), ApplePlatform::IosSimulator).is_empty(),
+            "{k}"
         );
     }
-    assert!(categories(
-        &target(&[("EXCLUDED_ARCHS", "i386")]),
-        ApplePlatform::IosSimulator
-    )
-    .is_empty());
+    assert_eq!(
+        categories(
+            &target(&[("EXCLUDED_SOURCE_FILE_NAMES", "Mock[.swift")]),
+            ApplePlatform::IosSimulator
+        ),
+        vec!["unmodeled-setting: EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES = Mock[.swift".to_string()]
+    );
+    // Only excluding the one architecture the engine builds falls back. A device build is
+    // always arm64; `ARCHS` picks the architecture when set.
+    type Row<'a> = (&'a [(&'a str, &'a str)], ApplePlatform, bool);
+    let rows: [Row<'_>; 6] = [
+        (&[("EXCLUDED_ARCHS", "arm64")], ApplePlatform::Ios, true),
+        (
+            &[("EXCLUDED_ARCHS", "i386 x86_64")],
+            ApplePlatform::Ios,
+            false,
+        ),
+        (
+            &[("EXCLUDED_ARCHS", "i386")],
+            ApplePlatform::IosSimulator,
+            false,
+        ),
+        (&[("EXCLUDED_ARCHS", "arm64e")], ApplePlatform::Ios, false),
+        (
+            &[("EXCLUDED_ARCHS", "x86_64"), ("ARCHS", "x86_64")],
+            ApplePlatform::MacOs,
+            true,
+        ),
+        (
+            &[("EXCLUDED_ARCHS", "x86_64"), ("ARCHS", "arm64")],
+            ApplePlatform::MacOs,
+            false,
+        ),
+    ];
+    for (settings, platform, falls_back) in rows {
+        let got: Vec<String> = categories(&target(settings), platform)
+            .into_iter()
+            .filter(|c| c.contains("EXCLUDED_ARCHS"))
+            .collect();
+        assert_eq!(
+            !got.is_empty(),
+            falls_back,
+            "{settings:?} {platform:?}: {got:?}"
+        );
+    }
+    // Entries are patterns, and an entry that does not resolve falls back.
+    let arch = |v: &str| {
+        let m: std::collections::BTreeMap<String, String> = [
+            ("EXCLUDED_ARCHS".to_string(), v.to_string()),
+            ("ARCHS_STANDARD".to_string(), "arm64 x86_64".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        excluded_arch_issue(&m, "arm64").is_some()
+    };
+    for (v, hit) in [
+        ("\"arm64\" i386", true),
+        ("arm64e", false),
+        ("arm64*", true),
+        ("arm*", true),
+        ("*", true),
+        ("x86_64 i386", false),
+        ("$(ARCHS_STANDARD)", true),
+        ("$(SOME_UNKNOWN_ARCHS)", true),
+        ("${NOPE}", true),
+    ] {
+        assert_eq!(arch(v), hit, "{v}");
+    }
+}
+
+#[test]
+fn compiler_and_linker_diagnostic_settings_never_fall_back() {
+    let pairs: &[(&str, &str)] = &[
+        ("CLANG_STATIC_ANALYZER_MODE", "deep"),
+        ("CLANG_TIDY_BUGPRONE_MOVE_FORWARDING_REFERENCE", "NO"),
+        ("CLANG_TIDY_BUGPRONE_REDUNDANT_BRANCH_CONDITION", "YES"),
+        ("SWIFT_WARNINGS_AS_ERRORS_GROUPS", "DeprecatedDeclaration"),
+        ("SWIFT_WARNINGS_AS_WARNINGS_GROUPS", "Unknown"),
+        ("ENABLE_SECURITY_COMPILER_WARNINGS", "YES"),
+        ("CLANG_MACRO_BACKTRACE_LIMIT", "5"),
+        ("CLANG_MODULES_DISABLE_PRIVATE_WARNING", "YES"),
+        (
+            "CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES",
+            "YES",
+        ),
+        ("LD_WARN_DUPLICATE_LIBRARIES", "YES"),
+        ("LD_WARN_UNUSED_DYLIBS", "YES"),
+        ("LINKER_DISPLAYS_MANGLED_NAMES", "YES"),
+        ("diagnostic_message_length", "80"),
+        ("print_note_include_stack", "NO"),
+        ("GCC_TREAT_IMPLICIT_FUNCTION_DECLARATIONS_AS_ERRORS", "YES"),
+        (
+            "GCC_TREAT_INCOMPATIBLE_POINTER_TYPE_WARNINGS_AS_ERRORS",
+            "YES",
+        ),
+    ];
+    for (k, _) in pairs {
+        assert_eq!(
+            setting_registry::lookup(k),
+            Some(setting_registry::Handling::NoProductEffect),
+            "{k}"
+        );
+    }
+    let t = target(pairs);
+    assert!(
+        unmodeled_settings(&t).is_empty(),
+        "{:?}",
+        unmodeled_settings(&t)
+    );
 }
 
 fn categories(t: &ResolvedPbxTarget, p: ApplePlatform) -> Vec<String> {
@@ -229,6 +298,33 @@ fn structural_shapes_the_engine_does_not_lay_out_fall_back() {
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].category, "mergeable-library");
     assert_eq!(issues[0].target.as_deref(), Some("App"));
+    // Copy Files items are assembled into the app only; on another target they fall back.
+    let copy = crate::pbxproj_build::PbxCopyFile {
+        src: "/P/Tool".into(),
+        bundle_dir: "Contents/Resources".into(),
+        code_sign_on_copy: false,
+        remove_headers_on_copy: false,
+    };
+    let mut copying_app = app.clone();
+    copying_app.copy_files.push(copy.clone());
+    let mut copying_fw = target(&[]);
+    copying_fw.id = "FW".into();
+    copying_fw.name = "FW".into();
+    copying_fw.copy_files.push(copy);
+    assert!(copy_files_inputs(&[&copying_app], &[&copying_app]).is_empty());
+    let issues = copy_files_inputs(&[&copying_app], &[&copying_app, &copying_fw]);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].category, "copy-files");
+    assert_eq!(issues[0].target.as_deref(), Some("FW"));
+    // A test bundle's host app is assembled by its own app build.
+    assert!(copy_files_inputs(&[&copying_fw, &copying_app], &[&copying_app]).is_empty());
+    let mut copying_tool = copying_app.clone();
+    copying_tool.product_type = "com.apple.product-type.tool".into();
+    assert_eq!(
+        copy_files_inputs(&[&copying_tool], &[&copying_tool]).len(),
+        1
+    );
+
     let merging_app = target(&[("MERGED_BINARY_TYPE", "automatic")]);
     assert_eq!(merge_inputs(&merging_app, &[&merging_app]).len(), 1);
     assert!(merge_inputs(&app, &[&app]).is_empty());
@@ -252,14 +348,19 @@ fn product_settings_outside_the_tool_specs_are_checked_where_they_apply() {
         categories(&app, IosSimulator).is_empty(),
         "macOS-only and device-only settings"
     );
+    // Sandbox and hardened runtime are signed as Xcode signs them (entitlement_settings,
+    // signing::target_sign_settings); only an unknown folder-access value falls back.
     let mac = categories(&app, MacOs);
     assert!(
-        mac.iter().any(|c| c.contains("ENABLE_APP_SANDBOX = YES")),
+        !mac.iter()
+            .any(|c| c.contains("ENABLE_APP_SANDBOX") || c.contains("HARDENED")),
         "{mac:?}"
     );
-    assert!(mac
+    let mut bad_folder = target(&[("ENABLE_USER_SELECTED_FILES", "everything")]);
+    bad_folder.product_type = "com.apple.product-type.application".into();
+    assert!(categories(&bad_folder, MacOs)
         .iter()
-        .any(|c| c.contains("ENABLE_HARDENED_RUNTIME = YES")));
+        .any(|c| c.contains("ENABLE_USER_SELECTED_FILES = everything")));
     assert!(categories(&app, Ios)
         .iter()
         .any(|c| c.contains("CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO")));
@@ -275,7 +376,8 @@ fn product_settings_outside_the_tool_specs_are_checked_where_they_apply() {
     models.product_type = "com.apple.product-type.application".into();
     // Codegen and Metal settings only matter for targets with those inputs.
     let before = categories(&models, IosSimulator);
-    assert!(before.iter().any(|c| c.contains("INFOPLIST_PREPROCESS")));
+    // INFOPLIST_PREPROCESS is preprocessed (infoplist_preprocess), not a fallback.
+    assert!(!before.iter().any(|c| c.contains("INFOPLIST_PREPROCESS")));
     assert!(before
         .iter()
         .any(|c| c.contains("SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY = MIGRATE")));
@@ -286,20 +388,33 @@ fn product_settings_outside_the_tool_specs_are_checked_where_they_apply() {
     models.intent_definitions.push("I.intentdefinition".into());
     models.metal_sources.push("S.metal".into());
     let after = categories(&models, IosSimulator);
-    assert!(after
-        .iter()
-        .any(|c| c.contains("COREML_CODEGEN_LANGUAGE = Objective-C")));
+    // Objective-C codegen and the Metal settings are modeled (extra_compilers::codegen_mode,
+    // resources::metal_setting_args).
+    assert!(
+        !after
+            .iter()
+            .any(|c| c.contains("COREML") || c.contains("MTL_")),
+        "{after:?}"
+    );
     assert!(
         !after.iter().any(|c| c.contains("INTENTS_CODEGEN_LANGUAGE")),
         "Swift is modeled"
     );
-    assert!(after
-        .iter()
-        .any(|c| c.contains("MTL_PREPROCESSOR_DEFINITIONS = FOO=1")));
-    assert!(
-        !after.iter().any(|c| c.contains("MTL_FAST_MATH")),
-        "fast math is metal's default"
-    );
+    let mut bad = models.clone();
+    bad.build_settings
+        .insert("MTL_LANGUAGE_REVISION".into(), "Metal99".into());
+    bad.build_settings
+        .insert("INTENTS_CODEGEN_LANGUAGE".into(), "Kotlin".into());
+    let bad_cats = categories(&bad, IosSimulator);
+    for want in [
+        "MTL_LANGUAGE_REVISION = Metal99",
+        "INTENTS_CODEGEN_LANGUAGE = Kotlin",
+    ] {
+        assert!(
+            bad_cats.iter().any(|c| c.contains(want)),
+            "{want}: {bad_cats:?}"
+        );
+    }
 }
 
 fn write_extensionkit_copy_files_fixture(
@@ -1218,7 +1333,7 @@ fn finishing_one_target_keeps_a_different_active_target() {
 }
 
 #[test]
-fn coreml_codegen_language_none_is_eligible_while_objc_and_bogus_fall_back() {
+fn coreml_codegen_language_swift_objc_and_none_are_eligible_while_bogus_falls_back() {
     use crate::direct_macos::{
         preflight_direct_macos_eligibility_with_developer_dir, DirectAutoPreflight,
     };
@@ -1236,6 +1351,8 @@ fn coreml_codegen_language_none_is_eligible_while_objc_and_bogus_fall_back() {
         "swift",
         "Automatic",
         "automatic",
+        // Generated Objective-C sources compile with the target's other sources.
+        "Objective-C",
     ] {
         let mut t = target(&[("COREML_CODEGEN_LANGUAGE", allowed)]);
         t.product_type = "com.apple.product-type.application".into();
@@ -1246,7 +1363,8 @@ fn coreml_codegen_language_none_is_eligible_while_objc_and_bogus_fall_back() {
             "COREML_CODEGEN_LANGUAGE={allowed:?} must be accepted without unmodeled-setting: {got:?}"
         );
     }
-    for rejected in ["Objective-C", "Bogus"] {
+    {
+        let rejected = "Bogus";
         let mut t = target(&[("COREML_CODEGEN_LANGUAGE", rejected)]);
         t.product_type = "com.apple.product-type.application".into();
         t.ml_models.push("FilmGrain.mlmodel".into());
@@ -1346,6 +1464,7 @@ fn coreml_codegen_language_none_is_eligible_while_objc_and_bogus_fall_back() {
         ("coreml_none_lower", "none"),
         ("coreml_swift", "Swift"),
         ("coreml_auto", "Automatic"),
+        ("coreml_objc", "Objective-C"),
     ] {
         let repo = make_coreml_repo(dir_name, val);
         assert_eq!(
@@ -1370,7 +1489,8 @@ fn coreml_codegen_language_none_is_eligible_while_objc_and_bogus_fall_back() {
         );
     }
 
-    for (dir_name, val) in [("coreml_objc", "Objective-C"), ("coreml_bogus", "Bogus")] {
+    {
+        let (dir_name, val) = ("coreml_bogus", "Bogus");
         let repo = make_coreml_repo(dir_name, val);
         match preflight_direct_macos_eligibility_with_developer_dir(
             &repo,
@@ -1424,5 +1544,85 @@ fn device_build_without_signing_falls_back_with_a_reason_that_names_no_flag() {
             assert!(!reason.contains("--"), "{reason}");
         }
         other => panic!("expected a fallback, got {other:?}"),
+    }
+}
+
+#[test]
+fn clang_and_swift_codegen_settings_are_modeled() {
+    let t = target(&[
+        ("GCC_SYMBOLS_PRIVATE_EXTERN", "YES"),
+        ("GCC_INLINES_ARE_PRIVATE_EXTERN", "YES"),
+        ("GCC_FAST_MATH", "YES"),
+        ("GCC_ENABLE_OBJC_EXCEPTIONS", "NO"),
+        ("SWIFT_WHOLE_MODULE_OPTIMIZATION", "YES"),
+        ("SWIFT_ENABLE_TESTABILITY", "YES"),
+        ("SWIFT_ENFORCE_EXCLUSIVE_ACCESS", "off"),
+        ("BUILD_LIBRARY_FOR_DISTRIBUTION", "YES"),
+        // Read by `link_settings::dylib_install_name` (the default of the Ld option
+        // CLANG_LD_DYLIB_INSTALL_NAME); it used to send the target to xcodebuild.
+        ("LD_DYLIB_INSTALL_NAME", "@rpath/Kit.framework/Kit"),
+    ]);
+    assert!(
+        unmodeled_settings(&t).is_empty(),
+        "{:?}",
+        unmodeled_settings(&t)
+    );
+}
+
+#[test]
+fn test_builds_assemble_every_app_in_the_graph_and_never_delegate_one() {
+    use crate::direct_macos::hybrid_delegate::plan_hybrid_delegation;
+    use crate::direct_macos::preflight::assembled_targets;
+    let mk = |id: &str, product_type: &str| {
+        let mut t = target(&[]);
+        t.id = id.into();
+        t.name = id.into();
+        t.product_type = product_type.into();
+        t
+    };
+    let tests = mk("Tests", "com.apple.product-type.bundle.unit-test");
+    let host = mk("Host", "com.apple.product-type.application");
+    let other = mk("Other", "com.apple.product-type.application");
+    let fw = mk("Kit", "com.apple.product-type.framework");
+    let order = [&tests, &host, &other, &fw];
+    let ids = |v: Vec<&ResolvedPbxTarget>| v.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(assembled_targets(&tests, &order)),
+        ["Tests", "Host", "Other"]
+    );
+    // An app build assembles only itself.
+    assert_eq!(
+        ids(assembled_targets(&host, &[&host, &other, &fw])),
+        ["Host"]
+    );
+
+    // An issue on a second app of a test graph falls back; one on the framework is delegated.
+    let issue = |t: &str| vec![UnsupportedInput::new("build-rule", Some(t), "rule")];
+    let assembled = assembled_targets(&tests, &order);
+    let plan = plan_hybrid_delegation(&assembled, &order, issue("Other"), true);
+    assert!(plan.delegated_ids.is_empty() && plan.remaining.len() == 1);
+    let plan = plan_hybrid_delegation(&assembled, &order, issue("Kit"), true);
+    assert_eq!(plan.delegated_ids.into_iter().collect::<Vec<_>>(), ["Kit"]);
+    assert!(plan.remaining.is_empty());
+}
+
+#[test]
+fn archive_mode_runs_direct_only_for_signed_device_archives() {
+    use crate::direct_macos::preflight::archive_or_build_mode_reason as reason;
+    use ApplePlatform::{Ios, IosSimulator, MacOs};
+    assert_eq!(reason("build", IosSimulator, false), None);
+    assert_eq!(reason("archive", Ios, true), None);
+    assert_eq!(reason("archive", MacOs, true), None);
+    for (mode, platform, signed) in [
+        ("archive", Ios, false),
+        ("archive", MacOs, false),
+        ("archive", IosSimulator, true),
+        ("test", MacOs, true),
+        ("testflight", Ios, true),
+    ] {
+        assert!(
+            reason(mode, platform, signed).is_some(),
+            "{mode} {platform:?} {signed}"
+        );
     }
 }

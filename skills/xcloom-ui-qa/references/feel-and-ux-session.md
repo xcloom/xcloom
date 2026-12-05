@@ -39,7 +39,7 @@ In `xcloom ux`, an edge is flagged `DEAD_TAP` when the accessibility tree has ze
 ### Simulator Input and Assertion Pitfalls
 - **`sim type` and `ux session step type`**: reads text fields before and after hardware key injection and fails if the text was not accepted or if a composing IME (such as Pinyin, Japanese Kana, or Korean) is active. Switch the simulator to a Latin keyboard layout before typing Latin strings.
 - **`sim assert --exists` / `--text-contains`**: fails if the matched element is scrolled off screen or covered by a sheet, alert, menu, or keyboard (`occlusion.covered`). Swipe it into view or dismiss the overlay first.
-- **`sim assert --no-truncation`**: accessibility trees hold full strings rather than rendered glyphs, so any screen with visible text reports `not_checked: true` (`not_checked_count > 0`, exit `1`). Do not treat that as a truncation bug; use `xcloom matrix` and inspect the screenshot.
+- **`sim assert --no-truncation`**: checks rendered glyphs via Apple Vision OCR on a screenshot in addition to the accessibility tree. It passes when drawn text matches cleanly, fails on visible truncation/overflow, and reports `not_checked: true` (`not_checked_count > 0`, exit `1`) only when OCR is unavailable, the accessibility tree is empty on a screen with text, or `--strict-coverage` is passed with unmatched text elements.
 
 ## 3. Runtime Feel Telemetry (`xcloom feel`)
 

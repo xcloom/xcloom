@@ -126,3 +126,50 @@ async fn relay_uploads_stream_the_file_with_a_content_length() {
     assert_eq!(body, payload);
     srv.abort();
 }
+
+/// On the end of MCP input every `ota` and `tunnel` service gets its stop signal and is awaited;
+/// one that ignores it is counted as not stopped once the budget runs out, and other kinds are
+/// left alone.
+#[tokio::test]
+async fn mcp_exit_stops_every_ota_and_tunnel_service() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let stopped = std::sync::Arc::new(AtomicUsize::new(0));
+    for (kind, id) in [("ota", "exit-ota-1"), ("tunnel", "exit-tunnel-1")] {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let seen = stopped.clone();
+        register_mcp_active_service(McpActiveService {
+            kind,
+            id: id.into(),
+            local_port: 0,
+            stop_tx: Some(tx),
+            task: tokio::spawn(async move {
+                let _ = rx.await;
+                seen.fetch_add(1, Ordering::SeqCst);
+            }),
+        });
+    }
+    // Ignores its stop signal.
+    let (tx, _keep_rx) = tokio::sync::oneshot::channel::<()>();
+    register_mcp_active_service(McpActiveService {
+        kind: "ota",
+        id: "exit-stubborn".into(),
+        local_port: 0,
+        stop_tx: Some(tx),
+        task: tokio::spawn(std::future::pending::<()>()),
+    });
+    // Other tests share the registry, so this one stops only its own services; the production
+    // call picks every `ota` and `tunnel` service the same way.
+    let unstopped = stop_mcp_services_matching(std::time::Duration::from_millis(200), |s| {
+        matches!(s.kind, "ota" | "tunnel") && s.id.starts_with("exit-")
+    })
+    .await;
+    assert_eq!(stopped.load(Ordering::SeqCst), 2);
+    assert_eq!(unstopped, 1);
+    let left = mcp_active_services()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.id.starts_with("exit-"))
+        .count();
+    assert_eq!(left, 0, "every stopped service leaves the registry");
+}

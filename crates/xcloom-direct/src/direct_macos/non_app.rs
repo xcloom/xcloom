@@ -7,10 +7,10 @@ use crate::pbxproj_build::{
 };
 use crate::spm_macros::CompiledHostMacroPlugin;
 use crate::xcframework::{resolve_xcframework_slice, ResolvedXcFrameworkSlice};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value as PlistValue};
 use rayon::prelude::*;
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -409,6 +409,52 @@ pub(super) struct NonAppTargetBuildSpec<'a> {
     pub(super) state_root: &'a Path,
     pub(super) host_plugin_flags: &'a [String],
     pub(super) jobs_override: usize,
+}
+
+/// Whether a dependency target of an app or test build is built by
+/// [`build_dependency_target`]: a product type the engine builds, an aggregate or legacy target,
+/// or a target Layer 2 delegates to `xcodebuild`.
+pub(super) fn builds_as_dependency(
+    target: &ResolvedPbxTarget,
+    delegated_ids: &std::collections::BTreeSet<String>,
+) -> bool {
+    is_direct_macos_supported_dep_product_type(&target.product_type)
+        || target.product_type == crate::unsupported::PRODUCT_TYPE_AGGREGATE
+        || target.product_type == crate::pbxproj_build::PRODUCT_TYPE_LEGACY
+        || delegated_ids.contains(&target.id)
+}
+
+/// Build one dependency target the way its kind requires: delegated to `xcodebuild`, an aggregate
+/// or legacy target's scripts, or compiled by the engine. App builds (in their dependency DAG)
+/// and test builds share this dispatcher.
+pub(super) fn build_dependency_target(
+    spec: &NonAppTargetBuildSpec<'_>,
+    delegated: bool,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<(BuiltDirectTarget, MacosDirectPhaseTimingsMs)> {
+    let t = spec.target;
+    let aggregate = t.product_type == crate::unsupported::PRODUCT_TYPE_AGGREGATE;
+    let legacy = t.product_type == crate::pbxproj_build::PRODUCT_TYPE_LEGACY;
+    if !(delegated || aggregate || legacy) {
+        return build_non_app_target_direct(spec, ctx);
+    }
+    ctx.counters.set_active_target(Some(&t.name));
+    let out = if delegated {
+        delegate_target_via_xcodebuild_cached(
+            t,
+            spec.proj,
+            spec.built_deps,
+            spec.opts,
+            spec.repo_min_dt,
+            ctx,
+        )?
+    } else if aggregate {
+        build_aggregate_target_direct(t, spec.proj, spec.opts, ctx)?
+    } else {
+        build_legacy_target_direct(t, spec.proj, spec.opts, ctx)?
+    };
+    ctx.counters.record_target_completed(Some(&t.name));
+    Ok(out)
 }
 
 /// Execute a `PBXAggregateTarget` directly (running its trusted shell script phases in stage order
@@ -988,11 +1034,8 @@ fn make_non_app_hot_entry(
     }
     let bf = compiled.swift_base_flags.clone()?;
     let target = spec.target;
-    let enable_testability = target
-        .build_settings
-        .get("ENABLE_TESTABILITY")
-        .map(|v| v.eq_ignore_ascii_case("YES"))
-        .unwrap_or(spec.is_debug);
+    let enable_testability =
+        super::swift_settings::swift_enable_testability(&target.build_settings, spec.is_debug);
     let mut src_dirs: Vec<PathBuf> = Vec::new();
     for sf in env.swift_files {
         if let Some(parent) = sf.path.parent() {
@@ -1471,7 +1514,13 @@ fn build_framework_or_dylib_product(
             timings.assets_ms += t_assets.elapsed().as_millis() as u64;
             (
                 fwb.join(&target.product_name),
-                format!("@rpath/{0}.framework/{0}", target.product_name),
+                super::link_settings::dylib_install_name(
+                    &target.build_settings,
+                    &format!("{0}.framework/{0}", target.product_name),
+                )
+                .map_err(|(k, v)| {
+                    anyhow::anyhow!("{} = {v} names a build setting the engine does not know", k)
+                })?,
                 Some(fwb),
                 rk,
                 fw_embedded_digests,
@@ -1483,7 +1532,13 @@ fn build_framework_or_dylib_product(
                 .join(format!("lib{}.dylib", target.product_name));
             (
                 dylib,
-                format!("@rpath/lib{}.dylib", target.product_name),
+                super::link_settings::dylib_install_name(
+                    &target.build_settings,
+                    &format!("lib{}.dylib", target.product_name),
+                )
+                .map_err(|(k, v)| {
+                    anyhow::anyhow!("{} = {v} names a build setting the engine does not know", k)
+                })?,
                 None,
                 String::new(),
                 BTreeMap::new(),
@@ -1616,9 +1671,19 @@ fn build_framework_or_dylib_product(
             dir_tree_content_digest_excluding(bdir, &["_CodeSignature"], env.target_ctx.stat_cache);
     }
 
+    // SWIFT_EMIT_MODULE_INTERFACE (BUILD_LIBRARY_FOR_DISTRIBUTION): the framework carries the
+    // module's interfaces in Modules/<Module>.swiftmodule/, as Xcode lays them out.
+    let iface_key = match (&fw_bundle, &compiled.swiftmodule_dir) {
+        (Some(fwb), Some(smd))
+            if super::swift_settings::swift_emit_module_interface(&target.build_settings) =>
+        {
+            stage_module_interfaces(fwb, smd, &target.module_name, env.triple)?
+        }
+        _ => String::new(),
+    };
     let bundle_digest = hash_bytes_hex(
         format!(
-            "{link_key}:{res_key}:{fw_embedded_digests:?}:{intents_key}:{strip_tag}:{post_link_nonce}"
+            "{link_key}:{res_key}:{fw_embedded_digests:?}:{intents_key}:{strip_tag}:{post_link_nonce}:{iface_key}"
         )
         .as_bytes(),
     );
@@ -1675,6 +1740,56 @@ fn build_framework_or_dylib_product(
         },
         timings,
     ))
+}
+
+/// Xcode's name for a module's per-platform files: the target triple without the OS version
+/// (`arm64-apple-ios17.0-simulator` -> `arm64-apple-ios-simulator`).
+fn module_triple_name(triple: &str) -> String {
+    triple
+        .split('-')
+        .enumerate()
+        .map(|(i, part)| {
+            if i == 2 {
+                part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Copy `<Module>.swiftinterface` and `<Module>.private.swiftinterface` from the compile's
+/// module directory into `Modules/<Module>.swiftmodule/<triple>.(private.)swiftinterface` of the
+/// framework. Returns a digest of what was staged; fails when the compile wrote no interface.
+fn stage_module_interfaces(
+    fw_bundle: &Path,
+    swiftmodule_dir: &Path,
+    module_name: &str,
+    triple: &str,
+) -> Result<String> {
+    let dest = fw_bundle
+        .join("Modules")
+        .join(format!("{module_name}.swiftmodule"));
+    fs::create_dir_all(&dest)?;
+    let triple_name = module_triple_name(triple);
+    let mut h = Sha256::new();
+    for suffix in ["swiftinterface", "private.swiftinterface"] {
+        let src = swiftmodule_dir.join(format!("{module_name}.{suffix}"));
+        let bytes = fs::read(&src).with_context(|| {
+            format!(
+                "SWIFT_EMIT_MODULE_INTERFACE is on but {} was not written",
+                src.display()
+            )
+        })?;
+        let dst = dest.join(format!("{triple_name}.{suffix}"));
+        if fs::read(&dst).ok().as_deref() != Some(bytes.as_slice()) {
+            fs::write(&dst, &bytes)?;
+        }
+        h.update(suffix.as_bytes());
+        h.update(Sha256::digest(&bytes));
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 fn build_appex_product(
@@ -2073,8 +2188,18 @@ fn build_appex_product(
     let effective_team = ext_staged.effective_team;
     let ext_ent = ext_staged.entitlements;
     let ent_hash = hash_optional_entitlements(ext_ent.as_ref());
-    let sign_id_dig =
-        signing_identity_digest(spec.signing_material, &effective_team, &ext_profile_uuids);
+    // ENABLE_HARDENED_RUNTIME applies to extensions and XPC services as to the app.
+    let appex_sign_settings =
+        target_sign_settings(&target.build_settings, tc.platform, spec.signing_material);
+    let sign_id_dig = format!(
+        "{}{}",
+        signing_identity_digest(spec.signing_material, &effective_team, &ext_profile_uuids),
+        if appex_sign_settings.hardened_runtime {
+            ":hardened-runtime"
+        } else {
+            ""
+        }
+    );
     let post_link_tag = if has_appex_bundle_scripts {
         format!(
             "script-tree:{}",
@@ -2109,6 +2234,7 @@ fn build_appex_product(
         spec.opts.code_sign,
         &effective_team,
         spec.signing_material,
+        &appex_sign_settings,
         BundleSignMode::CasTree {
             cas_root: appex_cas_root,
             cas_subdir: "signed-appex",

@@ -27,6 +27,14 @@ use xcloom_sim::{EdgeTunnelHostClient, TunnelDeviceAck, TunnelPayloadKind};
 
 #[path = "preview_live_artifacts.rs"]
 pub(crate) mod artifacts;
+#[path = "preview_live_feedback_command.rs"]
+pub(crate) mod feedback_command;
+#[path = "preview_live_output.rs"]
+mod output;
+pub(crate) use output::LiveOutput;
+use output::{render_artifacts, render_pump, LoopRecord, Rendered};
+#[path = "preview_live_feedback_inbox.rs"]
+pub(crate) mod feedback_inbox;
 use crate::tunnel_cli::status_wait;
 #[path = "preview_live_symbols.rs"]
 pub(crate) mod symbols;
@@ -84,7 +92,12 @@ pub(crate) struct LivePreviewSessionParams {
     pub(crate) debounce_ms: u64,
     pub(crate) max_consecutive_failures: usize,
     pub(crate) once: bool,
-    pub(crate) as_json: bool,
+    /// Where status lines and NDJSON receipts go.
+    pub(crate) output: LiveOutput,
+    /// Stops the session like Ctrl-C (an MCP `xcloom_ota` `stop`).
+    pub(crate) stop_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// `--on-feedback <CMD>`: run for each new `events.jsonl` line, the line on stdin.
+    pub(crate) on_feedback: Option<String>,
 }
 
 /// Approval gate for the device paired with the preview room: a patch is pushed only after the
@@ -177,6 +190,8 @@ pub(crate) struct PreviewHotTunnelBackend {
     device_approved_for_inbox: bool,
     /// Asks about a newly paired, unapproved device on this terminal without blocking the loop.
     approval_prompt: crate::tunnel_cli::pairing::DeviceApprovalPrompter,
+    /// `--on-feedback`: handed each new `events.jsonl` line.
+    feedback_command: Option<feedback_command::FeedbackCommand>,
 }
 
 const DEVICE_ARTIFACT_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -215,11 +230,21 @@ impl PreviewHotTunnelBackend {
             last_artifact_poll: None,
             device_approved_for_inbox: false,
             approval_prompt: crate::tunnel_cli::pairing::DeviceApprovalPrompter::for_terminal(),
+            feedback_command: None,
         }
     }
 
     pub(crate) fn with_artifacts_dir(mut self, dir: PathBuf) -> Self {
         self.artifacts_dir = dir;
+        self
+    }
+
+    /// Run `cmd` for each `events.jsonl` line written from now on (`--on-feedback`). Call after
+    /// [`Self::with_artifacts_dir`].
+    pub(crate) fn with_feedback_command(mut self, cmd: Option<String>) -> Self {
+        self.feedback_command = cmd
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| feedback_command::FeedbackCommand::new(c, &self.artifacts_dir));
         self
     }
 
@@ -496,6 +521,14 @@ impl RebindTelemetrySource for PreviewHotTunnelBackend {
             if !matches!(disp, artifacts::DevicePayloadDisposition::IgnoredAck) {
                 dispositions.push(disp);
             }
+        }
+        if let Some(bridge) = self.feedback_command.as_mut()
+            && dispositions
+                .iter()
+                .any(|d| matches!(d, artifacts::DevicePayloadDisposition::Persisted(_)))
+        {
+            // The worker runs the commands; the loop only queues them.
+            bridge.deliver_new(&artifacts_dir);
         }
         dispositions
     }
@@ -1193,42 +1226,6 @@ where
     }
 }
 
-fn render_artifacts(
-    dispositions: Vec<artifacts::DevicePayloadDisposition>,
-    as_json: bool,
-    received: &mut Vec<artifacts::ReceivedDeviceArtifactEvent>,
-) -> Result<()> {
-    for disp in dispositions {
-        match disp {
-            artifacts::DevicePayloadDisposition::IgnoredAck => {}
-            artifacts::DevicePayloadDisposition::Persisted(event) => {
-                if as_json {
-                    println!("{}", artifacts::render_device_artifact_ndjson(&event)?);
-                } else {
-                    println!("{}", artifacts::render_device_artifact_status_line(&event));
-                }
-                received.push(*event);
-            }
-            artifacts::DevicePayloadDisposition::Rejected { seq, kind, error } => {
-                if as_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "event": "device_artifact_rejected",
-                            "seq": seq,
-                            "kind": kind,
-                            "error": error,
-                        }))?
-                    );
-                } else {
-                    eprintln!("[device] rejected payload seq={seq} kind={kind}: {error}");
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Stop `session` on a blocking thread: cancel a compile in flight, kill and reap its children,
 /// and get the backend back. A push or full rebuild that finished meanwhile is returned as a
 /// pump result so its receipt is still shown.
@@ -1258,98 +1255,6 @@ where
     Ok((session, batch))
 }
 
-/// Receipts and telemetry collected for [`LivePreviewLoopSummary`].
-#[derive(Default)]
-struct LoopRecord {
-    receipts: Vec<LiveReloadReceipt>,
-    rebind_stats: Vec<Option<LiveRebindStats>>,
-    full_ota_upgrades: Vec<Option<upgrade::FullOtaUpgradeReceipt>>,
-    received_artifacts: Vec<artifacts::ReceivedDeviceArtifactEvent>,
-}
-
-/// What printing one pump's output asks the loop to do next.
-struct Rendered {
-    /// `--once` got its answer, or the failure limit was reached.
-    done: bool,
-}
-
-/// Print one pump's notices and receipts and record them. `stats` is read after the pump.
-fn render_pump<B>(
-    session: &LivePreviewSession<B>,
-    out: LivePump,
-    telemetry: Vec<(
-        Option<LiveRebindStats>,
-        Option<upgrade::FullOtaUpgradeReceipt>,
-    )>,
-    once: bool,
-    as_json: bool,
-    record: &mut LoopRecord,
-) -> Result<Rendered>
-where
-    B: LiveReloadBackend,
-{
-    let mut done = false;
-    for notice in &out.notices {
-        if as_json {
-            println!("{}", render_live_notice_ndjson(notice)?);
-        } else {
-            println!("{}", render_live_notice_line(notice));
-        }
-    }
-    let got_receipt = !out.receipts.is_empty();
-    for (receipt, (rebind, full_ota)) in out.receipts.into_iter().zip(telemetry) {
-        if as_json {
-            println!(
-                "{}",
-                render_live_receipt_ndjson_with_telemetry(&receipt, rebind, full_ota.as_ref())?
-            );
-        } else {
-            println!(
-                "{}",
-                render_live_status_line_with_telemetry(
-                    &receipt,
-                    session.stats(),
-                    rebind,
-                    full_ota.as_ref()
-                )
-            );
-            if let Some(ref ota) = full_ota {
-                if let Some(ref png) = ota.qr_png_path {
-                    println!("  Install QR PNG : {}", png.display());
-                }
-                if !ota.qr_utf8.is_empty() {
-                    println!("\n{}", ota.qr_utf8);
-                }
-            }
-            if !receipt.ok
-                && let Some(hint) = receipt
-                    .error
-                    .as_ref()
-                    .and_then(|e| e.diagnostics_hint.as_deref())
-            {
-                eprintln!("  hint: {hint}");
-            }
-        }
-        record.receipts.push(receipt);
-        record.rebind_stats.push(rebind);
-        record.full_ota_upgrades.push(full_ota);
-    }
-    if session.has_reached_failure_limit() && got_receipt {
-        if !as_json {
-            eprintln!(
-                "xcloom preview --live: reached failure limit ({} consecutive failures); stopping degraded live session",
-                session.stats().consecutive_failures
-            );
-        }
-        done = true;
-    }
-    // `--once` ends at its first answer: a receipt, or a notice that only `xcloom preview` can act
-    // on. It waits while a full rebuild it announced is still due to start.
-    let answered = got_receipt || !out.notices.is_empty();
-    done |= once && answered && !session.full_rebuild_will_start();
-    Ok(Rendered { done })
-}
-
 /// Run one live preview watch loop over an arbitrary [`LiveReloadBackend`] and shutdown future.
 ///
 /// Each tick pumps the session on a blocking thread for at most 200 ms; compiles and pushes run
@@ -1360,7 +1265,7 @@ where
 pub(crate) async fn run_live_session_loop<B, F>(
     mut session: LivePreviewSession<B>,
     once: bool,
-    as_json: bool,
+    output: LiveOutput,
     tick_interval: Duration,
     cancel_tx: tokio::sync::watch::Sender<bool>,
     shutdown: F,
@@ -1396,10 +1301,10 @@ where
             }
         };
         session = returned;
-        let step = render_artifacts(batch.artifacts, as_json, &mut record.received_artifacts)
+        let step = render_artifacts(batch.artifacts, &output, &mut record.received_artifacts)
             .and(batch.pump)
             .and_then(|out| {
-                render_pump(&session, out, batch.telemetry, once, as_json, &mut record)
+                render_pump(&session, out, batch.telemetry, once, &output, &mut record)
             });
         match step {
             Err(err) => break 'session Err(err),
@@ -1413,7 +1318,7 @@ where
     let (session, last) = stop_session(session).await?;
     let interrupted = ended?;
     let out = last.pump?;
-    render_pump(&session, out, last.telemetry, false, as_json, &mut record)?;
+    render_pump(&session, out, last.telemetry, false, &output, &mut record)?;
     Ok(LivePreviewLoopSummary {
         stats: session.stats().clone(),
         receipts: record.receipts,
@@ -1422,6 +1327,16 @@ where
         received_artifacts: record.received_artifacts,
         interrupted,
     })
+}
+
+/// Where a live session for `repo_dir` saves device artifacts and `events.jsonl` by default:
+/// `<repo, or its native ios/ folder>/.xcloom/preview-artifacts`.
+pub(crate) fn default_artifacts_dir(repo_dir: &Path) -> Result<PathBuf> {
+    let repo = fs::canonicalize(repo_dir)
+        .with_context(|| format!("resolving repo {}", repo_dir.display()))?;
+    Ok(crate::project_detect::rebase_to_native_ios_subdir(repo)
+        .join(".xcloom")
+        .join("preview-artifacts"))
 }
 
 /// Run the live source-watching and E2EE hot-reload loop until Ctrl-C, failure-limit degradation,
@@ -1453,11 +1368,12 @@ pub(crate) async fn run_live_preview_loop(
         cancel_rx,
     )
     .with_artifacts_dir(artifacts_dir)
+    .with_feedback_command(params.on_feedback)
     .with_source_tags_staged_repo(params.source_tags_staged_repo)
     .with_full_ota_upgrade(params.full_ota_upgrade);
 
     let session = LivePreviewSession::with_fs_notify(cfg, backend)?;
-    if !params.as_json {
+    if params.output == LiveOutput::Text {
         print!("{}", render_live_preview_banner(session.config()));
         print!(
             "{}",
@@ -1471,8 +1387,18 @@ pub(crate) async fn run_live_preview_loop(
     let mut cloudflared = params.cloudflared;
     let cf_death: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let cf_death_w = cf_death.clone();
+    let stop_rx = params.stop_rx;
     let shutdown = async move {
+        let stopped = async move {
+            match stop_rx {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
+            _ = stopped => {}
             _ = crate::tunnel_cli::wait_for_shutdown_signal() => {}
             reason = crate::tunnel_cli::wait_for_cloudflared_exit(&mut cloudflared) => {
                 if let Ok(mut g) = cf_death_w.lock() {
@@ -1484,7 +1410,7 @@ pub(crate) async fn run_live_preview_loop(
     let summary = run_live_session_loop(
         session,
         params.once,
-        params.as_json,
+        params.output,
         Duration::from_millis(25),
         cancel_tx,
         shutdown,
@@ -1690,7 +1616,7 @@ mod tests {
         let summary = run_live_session_loop(
             session,
             false,
-            true,
+            crate::preview_live::LiveOutput::Ndjson,
             Duration::from_millis(1),
             cancel_tx,
             std::future::pending(),
@@ -1768,7 +1694,7 @@ mod tests {
             run_live_session_loop(
                 session,
                 false,
-                true,
+                crate::preview_live::LiveOutput::Ndjson,
                 Duration::from_millis(1),
                 cancel_tx,
                 async move {

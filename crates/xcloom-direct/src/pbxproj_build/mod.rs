@@ -7,6 +7,7 @@ mod lexer_parser;
 mod plan;
 mod plutil_frontend;
 mod rules;
+pub(crate) mod setting_values;
 mod settings;
 mod spm_manifest;
 pub(crate) mod support;
@@ -20,14 +21,16 @@ pub use lexer_parser::{
     parse_openstep_pbxproj, parse_openstep_pbxproj_ref, OpenStepParser, PbxDictRef, PbxValue,
     PbxValueRef,
 };
+pub(crate) use plan::xcodegen_destination_spec;
 pub use plan::{
-    classify_resource_path, collect_synchronized_folder_with_exceptions, display_rel,
+    classify_build_file, collect_synchronized_folder, display_rel,
     is_embeddable_appex_product_type, is_mapc_model_path, is_momc_model_path,
     is_safe_sdk_usr_include_path, is_xcstickers_path, push_header_search_path_token,
     require_target_bundle_id, resolve_appex_embed_subdir_flat,
-    resolve_appex_embed_subdir_for_platform, AppexEmbedSubdir, PbxProject,
-    PbxRemoteSwiftPackageRef, PbxResourceItem, PbxScriptStage, PbxShellScriptPhase, PbxSourceFile,
-    PbxSwiftPackageProductDep, ResolvedPbxTarget, SourceLanguage, SyncFolderIssues, SyncSkipFiles,
+    resolve_appex_embed_subdir_for_platform, AppexEmbedSubdir, BuildFileKind, FileIssues,
+    FilePhase, PbxCopyFile, PbxProject, PbxRemoteSwiftPackageRef, PbxResourceItem, PbxScriptStage,
+    PbxShellScriptPhase, PbxSourceFile, PbxSwiftPackageProductDep, ResolvedPbxTarget,
+    SourceFileFilter, SourceLanguage, SyncFolder, SyncSkipFiles, TargetFiles,
 };
 pub use plutil_frontend::{
     compute_plutil_pbxproj_cache_key, crosscheck_pbxproj_with_plutil, json_value_to_pbx_value,
