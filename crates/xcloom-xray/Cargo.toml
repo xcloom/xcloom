@@ -1,0 +1,51 @@
+[package]
+name = "xcloom-xray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Apple app bundle size profiler, binary/asset treemap analyzer, and dead-code detector."
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+plist.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symbolic-demangle.workspace = true
+xcloom-car.workspace = true
+xcloom-core.workspace = true
+xcloom-sym.workspace = true
+yaxpeax-arch.workspace = true
+yaxpeax-arm.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+# Whole-file oracle suites: T1 only (see [features] above).
+[[test]]
+name = "order_verify_oracle"
+path = "tests/order_verify_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "arm64_otool_oracle"
+path = "tests/arm64_otool_oracle.rs"
+required-features = ["oracle-tests"]

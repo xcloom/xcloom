@@ -1,0 +1,4 @@
+Mac15,14 (Apple M3 Ultra, 32 cores, 512 GiB RAM), macOS 26.6.2 (25G83)
+Xcode 27.2 (27B52)
+xcloom 0.10.4 (3cb4bfe6a09f), cargo build --locked --release -p xcloom-cli
+Shared machine: other agents were building at the same time (load average 42.83 at start).

@@ -1,0 +1,60 @@
+[package]
+name = "xcloom-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Keychain-less Apple Mach-O and bundle code signing engine with CMS signatures and DER entitlements."
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+cms.workspace = true
+const-oid.workspace = true
+der.workspace = true
+ecdsa.workspace = true
+hex.workspace = true
+p12-keystore.workspace = true
+p256.workspace = true
+plist.workspace = true
+rand.workspace = true
+rayon.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+xcloom-car.workspace = true
+xcloom-core.workspace = true
+x509-cert.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+xcloom-test-support.workspace = true
+
+# Whole-file oracle suites: T1 only (see [features] above).
+[[test]]
+name = "differential_codesign"
+path = "tests/differential_codesign.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "nested_code_regressions"
+path = "tests/nested_code_regressions.rs"
+required-features = ["oracle-tests"]

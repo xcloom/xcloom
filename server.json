@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xcloom/xcloom",
+  "title": "XCLoom",
+  "description": "Build, preview, sign & ship Apple apps via 37 MCP tools (FSL-1.1-ALv2 CLI; Apache-2.0 skills).",
+  "version": "0.10.8",
+  "websiteUrl": "https://xcloom.dev",
+  "repository": {
+    "url": "https://github.com/xcloom/xcloom",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "homebrew",
+      "registryBaseUrl": "https://github.com/xcloom/homebrew-tap",
+      "identifier": "xcloom/tap/xcloom",
+      "version": "0.10.8",
+      "runtimeHint": "xcloom",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the XCLoom JSON-RPC 2.0 stdio MCP server"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://cloud.xcloom.dev/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional. Clients that support MCP OAuth only need the URL and sign in through the browser. Other clients send a workspace token from Console, Settings, Tokens, as `Bearer <token>`",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

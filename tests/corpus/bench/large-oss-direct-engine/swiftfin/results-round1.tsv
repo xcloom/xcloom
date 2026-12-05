@@ -1,0 +1,9 @@
+config	scenario	worktree	wall_s	rc	engine	tasks	cacheable	hits	misses	uncached_s	fallback_reason	log
+native	A	wt1	70.55	0	xcodebuild	7245	0	0	0	907.1	-	<bench-root>/presets/swiftfin/logs/native-A.log
+native	B	wt1	11.52	0	xcodebuild	12	0	0	0	0.8	-	<bench-root>/presets/swiftfin/logs/native-B.log
+native	C	wt2	58.70	0	xcodebuild	6882	0	0	0	898.7	-	<bench-root>/presets/swiftfin/logs/native-C.log
+native	D	wt2	32.83	0	xcodebuild	29	0	0	0	16.0	-	<bench-root>/presets/swiftfin/logs/native-D.log
+xcloom	A	wt1	56.65	0	direct	261	261	1	260	-	-	<bench-root>/presets/swiftfin/logs/xcloom-A.log
+xcloom	B	wt1	2.03	0	direct	77	77	77	0	-	-	<bench-root>/presets/swiftfin/logs/xcloom-B.log
+xcloom	C	wt2	3.01	0	direct	78	78	78	0	-	-	<bench-root>/presets/swiftfin/logs/xcloom-C.log
+xcloom	D	wt2	18.28	0	direct	77	77	75	2	-	-	<bench-root>/presets/swiftfin/logs/xcloom-D.log

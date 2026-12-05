@@ -1,0 +1,3 @@
+config	scenario	wall_s	rc	compile_ms	link_ms	sign_ms	artifact_bytes	verified	load_1m
+native	Edit	24.54	0	-	-	-	85396064	ok	40.57
+xcloom-hot	Hot	0.71	0	431	174	0	90816	ok	33.51

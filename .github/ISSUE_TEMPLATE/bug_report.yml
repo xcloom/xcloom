@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a reproducible defect in the XCLoom CLI, MCP server, or GitHub Action.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please strip secrets, tokens, Apple Team IDs, and private paths before submitting.
+        For security vulnerabilities, use GitHub Security Advisories instead of a public issue.
+  - type: input
+    id: xcloom_version
+    attributes:
+      label: XCLoom version
+      description: Output of `xcloom --version`.
+      placeholder: "xcloom 0.10.0"
+    validations:
+      required: true
+  - type: input
+    id: os_arch
+    attributes:
+      label: Operating system and architecture
+      description: macOS or Linux version and CPU architecture (`uname -m`).
+      placeholder: "macOS 15.3 (arm64)"
+    validations:
+      required: true
+  - type: input
+    id: xcode_version
+    attributes:
+      label: Xcode version
+      description: Output of `xcodebuild -version` (or N/A on Linux).
+      placeholder: "Xcode 16.2 (Build version 16C5032a)"
+    validations:
+      required: false
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact command flags and minimal project setup needed to reproduce the issue.
+      placeholder: |
+        1. Run `xcloom ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected and actual behavior
+      description: What you expected to happen and what happened instead, including exit code.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_json
+    attributes:
+      label: "`xcloom doctor --json` output"
+      description: Paste the output of `xcloom doctor --json` with any private paths or tokens redacted.
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional logs or context
+      description: Relevant stderr/stdout output, crash reports, or build trace excerpts.
+    validations:
+      required: false

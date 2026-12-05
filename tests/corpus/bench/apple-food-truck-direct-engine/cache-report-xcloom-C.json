@@ -1,0 +1,222 @@
+{
+  "always_run_scripts": [],
+  "attribution_seconds": 0.029443875,
+  "by_target": {
+    "Food Truck": {
+      "cacheable_tasks": 33,
+      "hit_rate": 1.0,
+      "hits": 33,
+      "misses": 0,
+      "misses_by_reason": {},
+      "reasons": [],
+      "unknown_share": null
+    },
+    "FoodTruckKit": {
+      "cacheable_tasks": 33,
+      "hit_rate": 1.0,
+      "hits": 33,
+      "misses": 0,
+      "misses_by_reason": {},
+      "reasons": [],
+      "unknown_share": null
+    },
+    "Widgets": {
+      "cacheable_tasks": 11,
+      "hit_rate": 1.0,
+      "hits": 11,
+      "misses": 0,
+      "misses_by_reason": {},
+      "reasons": [],
+      "unknown_share": null
+    }
+  },
+  "cacheable_tasks": 77,
+  "environment": {
+    "drift": {
+      "added": [],
+      "changed": [],
+      "changed_since_last_build": false,
+      "compared_against_worktree": "<bench-root>/wt/xcloom/wt1",
+      "removed": []
+    },
+    "dropped_variables": 3,
+    "status": "ok"
+  },
+  "hit_rate": 1.0,
+  "hits": 77,
+  "keys_compared": 0,
+  "misses": 0,
+  "misses_by_reason": {},
+  "priors_fix": {
+    "active": true,
+    "enabled": true,
+    "files_patched": 3,
+    "files_scanned": 3,
+    "inputs_marked": 86,
+    "notices": [],
+    "seconds": 0.006043042,
+    "skipped": [],
+    "skipped_other": 0,
+    "skipped_unsupported_version": 0,
+    "supported_versions": [
+      "1.6"
+    ]
+  },
+  "reasons": [],
+  "script_phases_run": [],
+  "tasks_executed": 204,
+  "uncacheable": [
+    {
+      "category": "resources",
+      "kind": "CompileAssetCatalogVariant",
+      "seconds": 19.021,
+      "tasks": 3
+    },
+    {
+      "category": "planning_bookkeeping",
+      "kind": "SwiftDriver",
+      "seconds": 1.963,
+      "tasks": 3
+    },
+    {
+      "category": "link",
+      "kind": "Ld",
+      "seconds": 0.605,
+      "tasks": 7
+    },
+    {
+      "category": "signing_packaging",
+      "kind": "ValidateEmbeddedBinary",
+      "seconds": 0.537,
+      "tasks": 1
+    },
+    {
+      "category": "app_intents",
+      "kind": "AppIntentsSSUTraining",
+      "seconds": 0.189,
+      "tasks": 2
+    },
+    {
+      "category": "app_intents",
+      "kind": "ExtractAppIntentsMetadata",
+      "seconds": 0.186,
+      "tasks": 3
+    },
+    {
+      "category": "resources",
+      "kind": "GenerateAssetSymbols",
+      "seconds": 0.094,
+      "tasks": 3
+    },
+    {
+      "category": "planning_bookkeeping",
+      "kind": "WriteAuxiliaryFile",
+      "seconds": 0.084,
+      "tasks": 43
+    },
+    {
+      "category": "resources",
+      "kind": "Copy",
+      "seconds": 0.067,
+      "tasks": 16
+    },
+    {
+      "category": "resources",
+      "kind": "ProcessInfoPlistFile",
+      "seconds": 0.024,
+      "tasks": 3
+    },
+    {
+      "category": "signing_packaging",
+      "kind": "RegisterExecutionPolicyException",
+      "seconds": 0.013,
+      "tasks": 3
+    },
+    {
+      "category": "signing_packaging",
+      "kind": "CopySwiftLibs",
+      "seconds": 0.01,
+      "tasks": 1
+    },
+    {
+      "category": "resources",
+      "kind": "CopyStringsFile",
+      "seconds": 0.006,
+      "tasks": 3
+    },
+    {
+      "category": "signing_packaging",
+      "kind": "Touch",
+      "seconds": 0.005,
+      "tasks": 3
+    },
+    {
+      "category": "resources",
+      "kind": "CpResource",
+      "seconds": 0.003,
+      "tasks": 2
+    },
+    {
+      "category": "resources",
+      "kind": "LinkAssetCatalog",
+      "seconds": 0.003,
+      "tasks": 3
+    },
+    {
+      "category": "link",
+      "kind": "ConstructStubExecutorLinkFileList",
+      "seconds": 0.003,
+      "tasks": 2
+    }
+  ],
+  "uncacheable_by_category": {
+    "app_intents": {
+      "kinds": [
+        "AppIntentsSSUTraining",
+        "ExtractAppIntentsMetadata"
+      ],
+      "seconds": 0.375,
+      "tasks": 5
+    },
+    "link": {
+      "kinds": [
+        "Ld",
+        "ConstructStubExecutorLinkFileList"
+      ],
+      "seconds": 0.608,
+      "tasks": 9
+    },
+    "planning_bookkeeping": {
+      "kinds": [
+        "SwiftDriver",
+        "WriteAuxiliaryFile"
+      ],
+      "seconds": 2.047,
+      "tasks": 46
+    },
+    "resources": {
+      "kinds": [
+        "CompileAssetCatalogVariant",
+        "GenerateAssetSymbols",
+        "Copy",
+        "ProcessInfoPlistFile",
+        "CopyStringsFile",
+        "CpResource",
+        "LinkAssetCatalog"
+      ],
+      "seconds": 19.218000000000004,
+      "tasks": 33
+    },
+    "signing_packaging": {
+      "kinds": [
+        "ValidateEmbeddedBinary",
+        "RegisterExecutionPolicyException",
+        "CopySwiftLibs",
+        "Touch"
+      ],
+      "seconds": 0.5650000000000001,
+      "tasks": 8
+    }
+  },
+  "unknown_share": null
+}

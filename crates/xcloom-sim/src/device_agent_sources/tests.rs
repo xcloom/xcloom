@@ -1,0 +1,1007 @@
+use super::*;
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+use std::path::PathBuf;
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+use std::process::Command;
+use tempfile::TempDir;
+
+/// The device-side agents must answer `ok:false` when an action did not run or a tree could
+/// not be read, instead of an unconditional success, default coordinates or an empty tree.
+#[test]
+fn device_agents_report_unperformed_actions_and_missing_trees_as_failures() {
+    let runner = XCLOOM_XCTEST_RUNNER_SWIFT;
+    for marker in [
+        "\"selector_unresolved\"",
+        "\"swipe_coordinates_missing\"",
+        "\"unsupported_op\"",
+        "\"snapshot_failed\"",
+        "tap requires numeric x and y",
+    ] {
+        assert!(runner.contains(marker), "XCTest runner missing `{marker}`");
+    }
+    for banned in [
+        "?? midX",
+        "?? startY",
+        "fallbackTree",
+        "?? 0, y: (body[\"y\"] as? Double) ?? 0",
+        "try? activeApp.snapshot()",
+    ] {
+        assert!(
+            !runner.contains(banned),
+            "XCTest runner still contains `{banned}`"
+        );
+    }
+    let act_start = runner
+        .find("if path == \"/xcloom/act\"")
+        .expect("XCTest runner missing /xcloom/act");
+    let act_body = &runner[act_start..];
+    assert!(
+        act_body.contains("if op == \"tree\"")
+            && act_body.contains("return (503, [\"ok\": false, \"error\": \"snapshot_failed\""),
+        "POST /xcloom/act with op=\"tree\" must return 503 ok:false when snapshot() throws"
+    );
+
+    let agent = XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT;
+    for marker in [
+        "\"action_not_performed\"",
+        "\"target_not_text_input\"",
+        "\"no_active_window_scene\"",
+        "\"uikit_unavailable\"",
+    ] {
+        assert!(agent.contains(marker), "hot agent missing `{marker}`");
+    }
+    for banned in [
+        "_ = targetView.accessibilityActivate()",
+        "targetView.accessibilityValue = val",
+        "[\"ok\": true, \"elements\": [], \"children\": []]",
+    ] {
+        assert!(
+            !agent.contains(banned),
+            "hot agent still contains `{banned}`"
+        );
+    }
+}
+
+#[test]
+fn device_agent_templates_use_active_window_scene_bounds_and_ban_static_uiscreen_main() {
+    for (label, src) in [
+        (
+            "XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT",
+            XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT,
+        ),
+        ("XCLOOM_XCTEST_RUNNER_SWIFT", XCLOOM_XCTEST_RUNNER_SWIFT),
+    ] {
+        assert!(
+            !src.contains("UIScreen.main"),
+            "{label} must never rely on static/deprecated UIScreen.main.bounds on iOS 27 iPhone Duo"
+        );
+        assert!(
+            src.contains("connectedScenes"),
+            "{label} missing connectedScenes"
+        );
+        assert!(
+            src.contains("UIWindowScene"),
+            "{label} missing UIWindowScene"
+        );
+        assert!(
+            src.contains(".foregroundActive"),
+            "{label} missing .foregroundActive"
+        );
+        assert!(src.contains("keyWindow"), "{label} missing keyWindow");
+        assert!(
+            src.contains("coordinateSpace"),
+            "{label} missing coordinateSpace"
+        );
+        assert!(
+            src.contains("horizontalSizeClass"),
+            "{label} missing horizontalSizeClass"
+        );
+        assert!(src.contains("/xcloom/tree"), "{label} missing /xcloom/tree");
+        assert!(
+            src.contains("/xcloom/screenshot"),
+            "{label} missing /xcloom/screenshot"
+        );
+        assert!(src.contains("/xcloom/act"), "{label} missing /xcloom/act");
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let exported = export_xctest_runner_project(tmp.path(), "dev.xcloom", "TEAM12345").unwrap();
+    let host_plist =
+        fs::read_to_string(exported.root_dir.join("XCLoomDeviceRunnerHost/Info.plist")).unwrap();
+    assert!(host_plist.contains("UIApplicationSceneManifest"));
+    assert!(host_plist.contains("UIApplicationSupportsMultipleScenes"));
+    let host_swift = fs::read_to_string(
+        exported
+            .root_dir
+            .join("XCLoomDeviceRunnerHost/HostApp.swift"),
+    )
+    .unwrap();
+    assert!(!host_swift.contains("UIScreen.main"));
+    assert!(host_swift.contains("UIWindowSceneDelegate"));
+}
+
+/// An oracle run needs the Apple SDK: a missing toolchain fails the test instead of skipping it.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+fn require_apple_sdk(sdk: &str) {
+    assert!(
+        Path::new("/usr/bin/xcrun").is_file(),
+        "oracle-tests needs /usr/bin/xcrun (Xcode command line tools)"
+    );
+    let out = Command::new("/usr/bin/xcrun")
+        .args(["--sdk", sdk, "--show-sdk-path"])
+        .output()
+        .unwrap_or_else(|e| panic!("oracle-tests needs `xcrun --sdk {sdk}`: {e}"));
+    assert!(
+        out.status.success(),
+        "oracle-tests needs the {sdk} SDK: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn device_agent_swift_templates_typecheck_cleanly_under_ios_and_macos_sdks_swift6() {
+    require_apple_sdk("iphoneos");
+
+    let tmp = TempDir::new().unwrap();
+    let exported = export_xctest_runner_project(tmp.path(), "dev.xcloom", "").unwrap();
+    let host_swift = exported
+        .root_dir
+        .join("XCLoomDeviceRunnerHost/HostApp.swift");
+    let agent_swift = exported
+        .root_dir
+        .join("XCLoomDeviceRunnerHost/XCLoomDeviceAppHotAgent.swift");
+
+    // 1. iOS SDK + Swift 6 strict concurrency/async-lock typecheck
+    let ios_tc = Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "iphoneos",
+            "swiftc",
+            "-typecheck",
+            "-swift-version",
+            "6",
+            "-target",
+            "arm64-apple-ios17.0",
+            "-DDEBUG",
+            "-parse-as-library",
+        ])
+        .arg(&host_swift)
+        .arg(&agent_swift)
+        .output()
+        .expect("invoke xcrun iphoneos swiftc -typecheck");
+    assert!(
+        ios_tc.status.success(),
+        "iphoneos Swift 6 typecheck failed:\nstderr: {}",
+        String::from_utf8_lossy(&ios_tc.stderr)
+    );
+
+    // 2. macOS SDK + Swift 6 typecheck (matching differential_swift_e2ee compilation path)
+    let mac_tc = Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "swiftc",
+            "-typecheck",
+            "-swift-version",
+            "6",
+            "-DDEBUG",
+            "-parse-as-library",
+        ])
+        .arg(&agent_swift)
+        .output()
+        .expect("invoke xcrun macosx swiftc -typecheck");
+    assert!(
+        mac_tc.status.success(),
+        "macosx Swift 6 typecheck failed:\nstderr: {}",
+        String::from_utf8_lossy(&mac_tc.stderr)
+    );
+
+    // 3. iOS XCTest Runner typecheck against Developer/Library/Frameworks/XCTest.framework
+    if let Ok(plat_out) = Command::new("/usr/bin/xcrun")
+        .args(["--sdk", "iphoneos", "--show-sdk-platform-path"])
+        .output()
+    {
+        let plat = String::from_utf8_lossy(&plat_out.stdout).trim().to_string();
+        let fw_dir = PathBuf::from(&plat).join("Developer/Library/Frameworks");
+        let lib_dir = PathBuf::from(&plat).join("Developer/usr/lib");
+        if fw_dir.join("XCTest.framework").exists() {
+            let runner_tc = Command::new("/usr/bin/xcrun")
+                .args([
+                    "--sdk",
+                    "iphoneos",
+                    "swiftc",
+                    "-typecheck",
+                    "-target",
+                    "arm64-apple-ios17.0",
+                    "-F",
+                    fw_dir.to_str().unwrap(),
+                    "-I",
+                    lib_dir.to_str().unwrap(),
+                    "-parse-as-library",
+                ])
+                .arg(&exported.runner_swift_path)
+                .output()
+                .expect("invoke xcrun iphoneos swiftc -typecheck for XCTest runner");
+            assert!(
+                runner_tc.status.success(),
+                "XCTest runner Swift typecheck failed:\nstderr: {}",
+                String::from_utf8_lossy(&runner_tc.stderr)
+            );
+        }
+    }
+}
+
+/// S4: the agent has a first-class export (local Swift package or single file), entirely inside
+/// `#if DEBUG`, exposing the tunnel entry points apps call.
+#[test]
+fn export_device_hot_agent_writes_debug_only_package_and_file() {
+    let td = TempDir::new().unwrap();
+    let pkg = export_device_hot_agent(&td.path().join("pkg"), true).unwrap();
+    assert_eq!(pkg.format, "spm");
+    let manifest = fs::read_to_string(pkg.package_swift.as_ref().unwrap()).unwrap();
+    assert!(manifest.starts_with("// swift-tools-version:5.9"));
+    assert!(manifest.contains(r#".library(name: "XCLoomHotAgent""#));
+    assert!(manifest.contains(r#".define("DEBUG", .when(configuration: .debug))"#));
+    assert!(pkg
+        .swift_path
+        .ends_with("XCLoomHotAgent/Sources/XCLoomHotAgent/XCLoomDeviceAppHotAgent.swift"));
+    let src = fs::read_to_string(&pkg.swift_path).unwrap();
+    assert!(src.starts_with("#if DEBUG\n"));
+    assert!(src.trim_end().ends_with("#endif"));
+    for api in [
+        "public func start(",
+        "public func handlePairingURL(_ url: URL) -> Bool",
+        "public var tunnelStatus: XCLoomTunnelStatus",
+        "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly",
+    ] {
+        assert!(src.contains(api), "exported agent must contain `{api}`");
+    }
+
+    let file = export_device_hot_agent(&td.path().join("file"), false).unwrap();
+    assert_eq!(file.format, "file");
+    assert!(file.package_swift.is_none());
+    assert_eq!(fs::read_to_string(&file.swift_path).unwrap(), src);
+}
+
+#[test]
+fn device_hot_agent_swift_includes_branch_root_hosting_and_task_teardown() {
+    for sym in [
+        "XCLoomBranchTeardownSummary",
+        "XCLoomBranchLifecycleToken",
+        "XCLoomBranchTaskRegistry",
+        "XCLoomBranchSwitchMetadata",
+        "XCLoomBranchRootModel",
+        "XCLoomBranchRootContainerView",
+        "XCLoomBranchRootHostingController",
+        "UIHostingController<XCLoomBranchRootContainerView>",
+        "AnyView",
+        "beginBranchSwitch",
+        "branchNeedsFullOtaNotification",
+        "needs_full_ota",
+        "/switch_branch",
+        "\"switch_branch\"",
+    ] {
+        assert!(
+            XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT.contains(sym),
+            "XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT missing `{sym}`"
+        );
+    }
+}
+
+#[test]
+fn device_hot_agent_unifies_switch_ordering_chunk_cache_amfi_409_and_edge_handle() {
+    let src = XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT;
+
+    // 1. xcloom_branch_switch must execute strictly BEFORE beginBranchSwitch inside stageAndReloadDylib,
+    //    serialized by branchSwitchSerialLock, with zero nested RunLoop.current.run(until:) reentrancy.
+    let stage_start = src
+        .find("private func stageAndReloadDylib(")
+        .expect("stageAndReloadDylib must exist");
+    let stage_end = src[stage_start..]
+        .find("private func handleReloadDylib(")
+        .map(|off| stage_start + off)
+        .expect("handleReloadDylib must follow stageAndReloadDylib");
+    let stage_body = &src[stage_start..stage_end];
+    assert!(
+        stage_body.contains("branchSwitchSerialLock.lock()"),
+        "stageAndReloadDylib must serialize switches with branchSwitchSerialLock"
+    );
+    assert!(
+        !stage_body.contains("RunLoop.current.run("),
+        "stageAndReloadDylib must not spin nested RunLoop.current.run(until:)"
+    );
+    let switch_call_pos = stage_body.find("XCLoomBranchRuntimeCall.switchTo(").expect(
+        "stageAndReloadDylib must switch through the branch runtime (XCLoomBranchRuntimeCall)",
+    );
+    let teardown_pos = stage_body
+        .find("XCLoomBranchTaskRegistry.shared.beginBranchSwitch(")
+        .expect("stageAndReloadDylib must advance XCLoomBranchTaskRegistry after switch succeeds");
+    assert!(
+        switch_call_pos < teardown_pos,
+        "xcloom_branch_switch must be invoked strictly BEFORE XCLoomBranchTaskRegistry.beginBranchSwitch"
+    );
+
+    // 2. XCBR chunk_ids cache reassembly, AMFI/code-signature 409 + pending_ota_state.json + itms-services://,
+    //    and .dev pass-through XCLoomDevEdgeHandleWindow features.
+    for required in [
+        "reassembleSwitchBranchDylib",
+        "missing_cached_chunks",
+        "requiresFullOtaForDlopenError",
+        "file system sandbox blocked mmap()",
+        "not valid for use in process",
+        "pending_ota_state.json",
+        "itms-services://?action=download-manifest&url=",
+        "XCLoomDevEdgeHandleWindow",
+        "XCLoomDevEdgeHandleController",
+        "captureBeforeSwitchSnapshot",
+        "beginHoldToCompare",
+        "UIApplication.userDidTakeScreenshotNotification",
+        "freezeBlackbox",
+        "xcloom_repro_scrub_json_utf8",
+        "resolveHitContext",
+        "AVAudioRecorder",
+        "submitVoicePin",
+        "agent_session_id",
+    ] {
+        assert!(
+            src.contains(required),
+            "XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT missing `{required}`"
+        );
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn device_hot_agent_live_swift_oracle_switch_order_chunk_reassembly_ota_state_and_blackbox() {
+    require_apple_sdk("iphonesimulator");
+    let tmp = TempDir::new().unwrap();
+    let agent_swift = tmp.path().join("XCLoomDeviceAppHotAgent.swift");
+    write_device_app_hot_agent_swift(&agent_swift).unwrap();
+
+    // Also verify iphonesimulator Swift 6 typecheck covering UIKit + AVFoundation Edge Handle code.
+    if let Ok(sim_sdk) = Command::new("/usr/bin/xcrun")
+        .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+        .output()
+        && sim_sdk.status.success()
+    {
+        let sim_tc = Command::new("/usr/bin/xcrun")
+            .args([
+                "--sdk",
+                "iphonesimulator",
+                "swiftc",
+                "-typecheck",
+                "-swift-version",
+                "6",
+                "-target",
+                "arm64-apple-ios17.0-simulator",
+                "-DDEBUG",
+                "-parse-as-library",
+            ])
+            .arg(&agent_swift)
+            .output()
+            .expect("invoke xcrun iphonesimulator swiftc -typecheck");
+        assert!(
+            sim_tc.status.success(),
+            "iphonesimulator Swift 6 typecheck failed:\n{}",
+            String::from_utf8_lossy(&sim_tc.stderr)
+        );
+    }
+
+    let harness_swift = tmp.path().join("HotAgentOracleMain.swift");
+    let harness_bin = tmp.path().join("HotAgentOracleMain");
+    let harness_src = r##"import Foundation
+import CryptoKit
+
+@main
+struct HotAgentOracleMain {
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func main() async {
+        // 1. AMFI / code-signature error classification & itms-services URL builder (banning loopback).
+        let amfiMatch = XCLoomHotAgent.requiresFullOtaForDlopenError(
+            "dlopen(/tmp/patch.dylib): code signature in (/tmp/patch.dylib) not valid for use in process: AMFI"
+        )
+        let mmapMatch = XCLoomHotAgent.requiresFullOtaForDlopenError(
+            "file system sandbox blocked mmap() of '/tmp/patch.dylib'"
+        )
+        let benignMatch = XCLoomHotAgent.requiresFullOtaForDlopenError("symbol not found: _foo")
+        let validItms = XCLoomHotAgent.buildItmsServicesURL(
+            manifestUrl: "https://ota.xcloom.example/builds/42/manifest.plist"
+        )?.absoluteString ?? ""
+        let loopbackRejected = (XCLoomHotAgent.buildItmsServicesURL(
+            manifestUrl: "https://127.0.0.1:8443/manifest.plist"
+        ) == nil)
+        let httpRejected = (XCLoomHotAgent.buildItmsServicesURL(
+            manifestUrl: "http://ota.xcloom.example/manifest.plist"
+        ) == nil)
+
+        // 2. Pending OTA state persistence + relaunch consume round-trip.
+        let pendingUrl = XCLoomPendingOtaState(
+            branchId: "feat-checkout-v2",
+            routeStack: ["Home", "Cart", "Checkout"],
+            apiBaseUrl: "https://pr-42.preview.example",
+            sandboxDir: "/tmp/sb-42",
+            agentSessionId: "sess-abc-42",
+            otaManifestUrl: "https://ota.xcloom.example/builds/42/manifest.plist",
+            savedAtUnixMs: 1_790_000_000_000
+        ).persist()
+        let fileExistedBeforeConsume = FileManager.default.fileExists(atPath: pendingUrl.path)
+        let consumed = XCLoomPendingOtaState.consume(from: pendingUrl)
+        let fileGoneAfterConsume = !FileManager.default.fileExists(atPath: pendingUrl.path)
+
+        // 3. XCBR verified chunk_ids reassembly from XCLOOM_CHUNK_CACHE_DIR without base64 bloat.
+        let chunkDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["XCLOOM_CHUNK_CACHE_DIR"]!, isDirectory: true)
+        try! FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
+        let partA = Data("XCLOOM_CHUNK_PART_ALPHA_".utf8)
+        let partB = Data("XCLOOM_CHUNK_PART_BETA".utf8)
+        let cidA = sha256Hex(partA)
+        let cidB = sha256Hex(partB)
+        try! partA.write(to: chunkDir.appendingPathComponent(cidA))
+        try! partB.write(to: chunkDir.appendingPathComponent(cidB))
+        var expectedCombined = Data()
+        expectedCombined.append(partA)
+        expectedCombined.append(partB)
+        let combinedSha = sha256Hex(expectedCombined)
+
+        let metaOk = XCLoomBranchSwitchMetadata.from(payloadJson: [
+            "branch_id": "feat-chunked",
+            "chunk_ids": [cidA, cidB],
+            "dylib_sha256": combinedSha
+        ])
+        let reassembledOk: Bool = {
+            if case .success(let bytes) = XCLoomHotAgent.shared.reassembleSwitchBranchDylib(
+                switchMetadata: metaOk,
+                jsonBody: ["chunk_ids": [cidA, cidB], "dylib_sha256": combinedSha]
+            ) {
+                return bytes == expectedCombined
+            }
+            return false
+        }()
+
+        let missingCid = String(repeating: "f", count: 64)
+        let metaMissing = XCLoomBranchSwitchMetadata.from(payloadJson: [
+            "branch_id": "feat-missing",
+            "chunk_ids": [cidA, missingCid]
+        ])
+        let missingStatus: Int = {
+            if case .failure(let err) = XCLoomHotAgent.shared.reassembleSwitchBranchDylib(
+                switchMetadata: metaMissing,
+                jsonBody: ["chunk_ids": [cidA, missingCid]]
+            ) {
+                return err.status
+            }
+            return 200
+        }()
+
+        // 4. Source-tag parsing & 15s Flight Recorder freeze + local secret scrubbing + offline outbox.
+        let parsedTag = XCLoomResolvedSourceTag.parse(
+            fromIdentifier: "xcloom.src:Sources/Checkout/PayButton.swift:88:PayButton"
+        )
+        let recorder = XCLoomDeviceFlightRecorder.shared
+        recorder.resetForTesting()
+        let anchorMs: Int64 = 1_800_000_020_000
+        recorder.recordBreadcrumb(kind: "tap", target: "ExpiredBtn", timestampUnixMs: anchorMs - 20_000)
+        recorder.recordBreadcrumb(kind: "tap", target: "PayNowBtn", timestampUnixMs: anchorMs - 2_000)
+        var req = URLRequest(url: URL(string: "https://api.example.com/v1/charge")!)
+        req.httpMethod = "POST"
+        req.setValue("Bearer live-secret-jwt-value", forHTTPHeaderField: "Authorization")
+        let respJson = #"{"ok":true,"api_key":"sk-live-9999999999","amount":4200}"#.data(using: .utf8)!
+        recorder.recordCompletedHttpExchange(
+            request: req,
+            status: 200,
+            responseHeaders: ["content-type": "application/json"],
+            responseBody: respJson,
+            recordedAtUnixMs: anchorMs - 1_000
+        )
+        let frozen = recorder.freezeBlackbox(atUnixMs: anchorMs, trigger: "user_screenshot")
+        let scrubbedStr = String(decoding: frozen.scrubbedCapsuleData, as: UTF8.self)
+        let delivery = await recorder.confirmAndPushBlackbox(frozen)
+
+        let report: [String: Any] = [
+            "amfi_match": amfiMatch,
+            "mmap_match": mmapMatch,
+            "benign_match": benignMatch,
+            "valid_itms": validItms,
+            "loopback_rejected": loopbackRejected,
+            "http_rejected": httpRejected,
+            "pending_existed": fileExistedBeforeConsume,
+            "pending_branch": consumed?.branchId ?? "",
+            "pending_routes": consumed?.routeStack ?? [],
+            "pending_gone": fileGoneAfterConsume,
+            "reassembled_ok": reassembledOk,
+            "missing_status": missingStatus,
+            "tag_file": parsedTag?.file ?? "",
+            "tag_line": Int(parsedTag?.line ?? 0),
+            "tag_view": parsedTag?.viewType ?? "",
+            "breadcrumb_count": frozen.summary.breadcrumbCount,
+            "exchange_count": frozen.summary.networkExchangeCount,
+            "redacted_count": frozen.summary.redactedCount,
+            "leaked_bearer": scrubbedStr.contains("live-secret-jwt-value"),
+            "leaked_sk": scrubbedStr.contains("sk-live-9999999999"),
+            "has_redacted_marker": scrubbedStr.contains("XCLOOM_REDACTED_"),
+            "queued_offline": (!delivery.pushedOnline && delivery.outboxPath != nil)
+        ]
+        let out = try! JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+        FileHandle.standardOutput.write(out)
+    }
+}
+"##;
+    fs::write(&harness_swift, harness_src).unwrap();
+
+    let compile = Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "swiftc",
+            "-swift-version",
+            "6",
+            "-DDEBUG",
+            "-parse-as-library",
+            "-o",
+        ])
+        .arg(&harness_bin)
+        .arg(&agent_swift)
+        .arg(&harness_swift)
+        .output()
+        .expect("compile HotAgentOracleMain");
+    assert!(
+        compile.status.success(),
+        "HotAgentOracleMain compile failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&harness_bin)
+        .env("XCLOOM_AGENT_STATE_DIR", tmp.path().join("agent_state"))
+        .env(
+            "XCLOOM_BRANCHES_STATE_DIR",
+            tmp.path().join("branches_state"),
+        )
+        .env("XCLOOM_CHUNK_CACHE_DIR", tmp.path().join("chunk_cache"))
+        .output()
+        .expect("run HotAgentOracleMain");
+    assert!(
+        run.status.success(),
+        "HotAgentOracleMain exited non-zero:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let doc: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(doc["amfi_match"], true);
+    assert_eq!(doc["mmap_match"], true);
+    assert_eq!(doc["benign_match"], false);
+    assert!(doc["valid_itms"].as_str().unwrap_or("").starts_with(
+        "itms-services://?action=download-manifest&url=https%3A%2F%2Fota.xcloom.example"
+    ));
+    assert_eq!(doc["loopback_rejected"], true);
+    assert_eq!(doc["http_rejected"], true);
+    assert_eq!(doc["pending_existed"], true);
+    assert_eq!(doc["pending_branch"], "feat-checkout-v2");
+    assert_eq!(
+        doc["pending_routes"],
+        serde_json::json!(["Home", "Cart", "Checkout"])
+    );
+    assert_eq!(doc["pending_gone"], true);
+    assert_eq!(doc["reassembled_ok"], true);
+    assert_eq!(doc["missing_status"], 409);
+    assert_eq!(doc["tag_file"], "Sources/Checkout/PayButton.swift");
+    assert_eq!(doc["tag_line"], 88);
+    assert_eq!(doc["tag_view"], "PayButton");
+    assert_eq!(doc["breadcrumb_count"], 1);
+    assert_eq!(doc["exchange_count"], 1);
+    assert!(doc["redacted_count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(doc["leaked_bearer"], false);
+    assert_eq!(doc["leaked_sk"], false);
+    assert_eq!(doc["has_redacted_marker"], true);
+    assert_eq!(doc["queued_offline"], true);
+}
+
+#[test]
+fn device_hot_agent_supports_canonical_and_legacy_plist_keys_and_state_preserving_redraw() {
+    let swift = XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT;
+    assert!(
+        swift.contains("plistAliases: [\"XCLoomTunnelURL\", \"XCLoomTunnelUrl\"]"),
+        "hot_agent_core.swift must read XCLoomTunnelURL first with fallback to XCLoomTunnelUrl"
+    );
+    assert!(
+        swift.contains("plistAliases: [\"XCLoomRoomID\", \"XCLoomRoomId\"]"),
+        "hot_agent_core.swift must read XCLoomRoomID first with fallback to XCLoomRoomId"
+    );
+    assert!(
+        swift.contains("model.rootView.id(model.branchSwitchIdentity)"),
+        "XCLoomBranchRootContainerView must key .id() on branchSwitchIdentity, not branchGeneration"
+    );
+    assert!(
+        !swift.contains("model.rootView.id(model.branchGeneration)"),
+        "normal hot reloads must not wipe @State via .id(model.branchGeneration)"
+    );
+    assert!(swift.contains("invalidateSwiftUIViewGraphsOnMain"));
+    assert!(swift.contains("xcloom_device_hot_agent_autostart"));
+    assert!(swift.contains("xcloom_swiftui_invalidate_hosting_view"));
+    assert!(swift.contains("\"invalidated_hosting_views\""));
+    assert!(swift.contains("xcloom_branch_apply_hot_patch"));
+    assert!(swift.contains("xcloom_branch_last_applied_swift_count"));
+    assert!(swift.contains("xcloom_branch_last_applied_objc_count"));
+    assert!(swift.contains("currentHostMachOUUID"));
+    assert!(swift.contains("\"host_uuid\""));
+    assert!(swift.contains("(invHosting(ptr, 1) & 7) != 0"));
+
+    let boot = XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C;
+    for sym in [
+        "__attribute__((constructor))",
+        "xcloom_device_hot_agent_autostart",
+        "AGGraphInvalidateAllValues",
+        "$s7SwiftUI20DebugReplaceableViewV20invalidateEverythingyyFZ",
+        "$s7SwiftUI14_UIHostingViewC9viewGraphAA0dF0Cvg",
+        "$s7SwiftUI9GraphHostC5graphSo10AGGraphRefavg",
+        "$s7SwiftUI9GraphHostC16emptyTransactionys6UInt32VAA0F0VFfA_",
+        "$s7SwiftUI9GraphHostC16emptyTransactionys6UInt32VAA0F0VF",
+        "$s7SwiftUI9GraphHostC17flushTransactionsyyF",
+        "xcloom_swiftui_invalidate_hosting_view",
+        "xcloom_swiftui_invalidate_replaceable_views",
+        "swift_release",
+    ] {
+        assert!(
+            boot.contains(sym),
+            "XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C missing `{sym}`"
+        );
+    }
+    assert!(
+        !boot.contains("$s7SwiftUI9GraphHostC14incrementPhaseyyF"),
+        "device bootstrap C must NOT call GraphHost.incrementPhase()"
+    );
+}
+
+// T1: runs the real `xcrun swiftc`, `clang` and `nm` (docs/testing.md, "Which tier a test
+// belongs to"). In T1 a missing iphoneos SDK fails the test instead of skipping it.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn compile_ios_device_hot_agent_dylib_builds_valid_arm64_ios_dylib() {
+    let td = TempDir::new().unwrap();
+    let out = td.path().join("libXCLoomRuntime.dylib");
+    let compiled = compile_ios_device_hot_agent_dylib(&out, &[])
+        .expect("compile iphoneos XCLoomHotAgent dylib");
+    assert!(compiled.path.is_file());
+    assert_eq!(compiled.arch, "arm64");
+    assert!(compiled.adhoc_signed);
+    assert!(compiled.bytes > 10_000);
+    let nm = std::process::Command::new("/usr/bin/nm")
+        .args(["-gU"])
+        .arg(&out)
+        .output()
+        .expect("nm libXCLoomRuntime.dylib");
+    assert!(nm.status.success());
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    for required in [
+        "xcloom_device_hot_agent_autostart",
+        "xcloom_swiftui_invalidate_hosting_view",
+        "xcloom_swiftui_invalidate_replaceable_views",
+        "XCLoomHotAgent",
+        "11TunnelError",
+        "12TunnelStatus",
+    ] {
+        assert!(
+            syms.contains(required),
+            "compiled iphoneos libXCLoomRuntime.dylib missing `{required}`"
+        );
+    }
+}
+
+#[test]
+fn exported_runner_project_has_debug_and_release_and_a_shared_test_scheme() {
+    let tmp = TempDir::new().unwrap();
+    let exported = export_xctest_runner_project(tmp.path(), "dev.acme", "TEAM12345").unwrap();
+    let pbx = fs::read_to_string(&exported.xcodeproj_path).unwrap();
+    assert_eq!(pbx.matches("name = Debug;").count(), 3, "{pbx}");
+    assert_eq!(pbx.matches("name = Release;").count(), 3, "{pbx}");
+    assert_eq!(pbx.matches("defaultConfigurationName = Debug;").count(), 3);
+    assert!(pbx.contains("SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;"));
+    assert_eq!(pbx.matches("DEVELOPMENT_TEAM = TEAM12345;").count(), 6);
+    assert_eq!(
+        pbx.matches("PRODUCT_BUNDLE_IDENTIFIER = \"dev.acme.XCLoomDeviceRunnerUITests\";")
+            .count(),
+        2
+    );
+    for list in [
+        "buildConfigurations = (A81000000000000000000000, A80000000000000000000000);",
+        "buildConfigurations = (A81000010000000000000001, A80000010000000000000001);",
+        "buildConfigurations = (A81000020000000000000002, A80000020000000000000002);",
+    ] {
+        assert!(pbx.contains(list), "missing {list}");
+    }
+    let scheme = fs::read_to_string(exported.root_dir.join(
+        "XCLoomDeviceRunner.xcodeproj/xcshareddata/xcschemes/XCLoomDeviceRunnerUITests.xcscheme",
+    ))
+    .unwrap();
+    assert!(scheme.contains("<TestAction buildConfiguration = \"Debug\""));
+    assert!(scheme.contains("BlueprintIdentifier = \"A60000020000000000000002\""));
+}
+
+#[test]
+fn device_e2ee_client_sends_d2h_direction_header_on_chunk_puts() {
+    let e2ee = include_str!("../../runtime/hot_agent_e2ee_client.swift");
+    assert!(
+        e2ee.contains("public static let directionHeader = \"x-xcloom-direction\""),
+        "hot_agent_e2ee_client.swift must declare x-xcloom-direction header constant matching deploy/cloudflare-relay"
+    );
+    assert!(
+        e2ee.contains("public static let directionDeviceToHost = \"d2h\""),
+        "hot_agent_e2ee_client.swift must declare d2h direction value matching deploy/cloudflare-relay"
+    );
+    let upload_start = e2ee
+        .find("private func uploadChunksConcurrently(")
+        .expect("uploadChunksConcurrently must exist");
+    let upload_body = &e2ee[upload_start..];
+    assert!(
+        upload_body.contains("Self.directionHeader: Self.directionDeviceToHost"),
+        "uploadChunksConcurrently must attach X-XCLoom-Direction: d2h on chunk PUT requests"
+    );
+    assert_eq!(
+        upload_body.matches("extraHeaders: dirHeaders").count(),
+        2,
+        "both initial and sliding-window chunk PUT tasks must send dirHeaders"
+    );
+}
+
+#[test]
+fn edge_handle_repro_scrubber_ffi_matches_exact_rust_3arg_1arg_c_abi() {
+    let handle = include_str!("../../runtime/hot_agent_edge_handle.swift");
+    let fn_start = handle
+        .find("public func scrubJsonBytes(")
+        .expect("scrubJsonBytes must exist");
+    let fn_end = handle[fn_start..]
+        .find("public func freezeBlackbox(")
+        .map(|off| fn_start + off)
+        .expect("freezeBlackbox must follow scrubJsonBytes");
+    let body = &handle[fn_start..fn_end];
+
+    // Exact 3-arg ScrubFn returning heap pointer and 1-arg FreeFn matching crates/xcloom-repro/src/ffi.rs.
+    assert!(
+        body.contains("UnsafePointer<UInt8>?,")
+            && body.contains("UnsafeMutablePointer<UInt>?")
+            && body.contains(") -> UnsafeMutablePointer<UInt8>?"),
+        "ScrubFn must match 3-arg Rust ABI (const uint8_t*, size_t, size_t*) -> uint8_t*:\n{body}"
+    );
+    assert!(
+        body.contains("typealias FreeFn = @convention(c) (UnsafeMutablePointer<UInt8>?) -> Void"),
+        "FreeFn must match 1-arg Rust ABI (uint8_t*) -> void:\n{body}"
+    );
+    assert!(
+        body.contains("defer { freeFn(ptr) }"),
+        "allocated FFI buffer must always be freed even when outLen == 0"
+    );
+    // Regression guard: ensure the broken 4-arg -> Int32 / 2-arg signatures never return.
+    assert!(
+        !body.contains(") -> Int32"),
+        "broken 4-arg -> Int32 FFI cast must not exist in scrubJsonBytes"
+    );
+    assert!(
+        !body.contains("(UnsafeMutablePointer<UInt8>?, Int) -> Void"),
+        "broken 2-arg FreeFn FFI cast must not exist in scrubJsonBytes"
+    );
+}
+
+#[test]
+fn hot_agent_swiftui_accessibility_tree_and_action_dispatch_contract() {
+    let core = include_str!("../../runtime/hot_agent_core.swift");
+    let boot = XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C;
+
+    // 1. C bootstrap enables SwiftUI _UIHostingView.accessibilityEnabled when VoiceOver is off.
+    assert!(
+        boot.contains("int xcloom_swiftui_enable_accessibility(void *hosting_view_ptr)")
+            && boot.contains("$s7SwiftUI14_UIHostingViewC20accessibilityEnabledSbvgTj")
+            && boot.contains("$s7SwiftUI14_UIHostingViewC20accessibilityEnabledSbvsTj")
+            && boot.contains("$s7SwiftUI14_UIHostingViewC30updateAccessibilityEnvironmentyyF"),
+        "bootstrap C bridge must enable SwiftUI _UIHostingView accessibility when VoiceOver is off"
+    );
+
+    // 2. Swift walker extracts accessibilityIdentifier via ObjC selector fallback (SwiftUI.AccessibilityNode
+    //    does not conform to UIAccessibilityIdentification in Swift's existential witness table),
+    //    enables SwiftUI accessibility on UIHostingView/PlatformViewHost, walks automationElements,
+    //    and preserves the underlying axObject on CollectedForegroundElement.
+    for marker in [
+        "Selector((\"accessibilityIdentifier\"))",
+        "xcloom_swiftui_enable_accessibility",
+        "obj.automationElements",
+        "roleName.contains(\"UIHostingView\") || roleName.contains(\"PlatformViewHost\")",
+        "let axObject: NSObject?",
+        "traits.contains(.searchField)",
+        "if rawTarget.hasPrefix(\"id:\")",
+        "if rawTarget.hasPrefix(\"label~:\")",
+        "if rawTarget.hasPrefix(\"label:\")",
+        "hitTestCollectedElement(at:",
+        "if let axObj = matched.axObject {",
+        "if axObj.accessibilityActivate() {",
+    ] {
+        assert!(
+            core.contains(marker),
+            "hot_agent_core.swift missing SwiftUI accessibility marker `{marker}`"
+        );
+    }
+}
+
+/// Runtime files in `XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT` order. Every `.swift` file under
+/// `runtime/hot_agent_*` must be listed here and embedded, so a split file cannot drop out.
+const HOT_AGENT_PARTS: [(&str, &str); 14] = [
+    (
+        "hot_agent_core.swift",
+        include_str!("../../runtime/hot_agent_core.swift"),
+    ),
+    (
+        "hot_agent_branches.swift",
+        include_str!("../../runtime/hot_agent_branches.swift"),
+    ),
+    (
+        "hot_agent_edge_handle.swift",
+        include_str!("../../runtime/hot_agent_edge_handle.swift"),
+    ),
+    (
+        "hot_agent_dev_style.swift",
+        include_str!("../../runtime/hot_agent_dev_style.swift"),
+    ),
+    (
+        "hot_agent_dev_overlay.swift",
+        include_str!("../../runtime/hot_agent_dev_overlay.swift"),
+    ),
+    (
+        "hot_agent_dev_controller.swift",
+        include_str!("../../runtime/hot_agent_dev_controller.swift"),
+    ),
+    (
+        "hot_agent_dev_sheets.swift",
+        include_str!("../../runtime/hot_agent_dev_sheets.swift"),
+    ),
+    (
+        "hot_agent_dev_pin.swift",
+        include_str!("../../runtime/hot_agent_dev_pin.swift"),
+    ),
+    (
+        "hot_agent_dev_pin_queue.swift",
+        include_str!("../../runtime/hot_agent_dev_pin_queue.swift"),
+    ),
+    (
+        "hot_agent_bento_ui.swift",
+        include_str!("../../runtime/hot_agent_bento_ui.swift"),
+    ),
+    (
+        "hot_agent_pair_code.swift",
+        include_str!("../../runtime/hot_agent_pair_code.swift"),
+    ),
+    (
+        "hot_agent_tunnel_lifecycle.swift",
+        include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
+    ),
+    (
+        "hot_agent_link.swift",
+        include_str!("../../runtime/hot_agent_link.swift"),
+    ),
+    (
+        "hot_agent_e2ee_client.swift",
+        include_str!("../../runtime/hot_agent_e2ee_client.swift"),
+    ),
+];
+
+#[test]
+fn hot_agent_swift_embeds_every_runtime_part_in_order() {
+    let joined = HOT_AGENT_PARTS
+        .iter()
+        .map(|(_, src)| *src)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT, joined);
+
+    let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&runtime)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("hot_agent_") && n.ends_with(".swift"))
+        .collect();
+    on_disk.sort();
+    let mut listed: Vec<String> = HOT_AGENT_PARTS.iter().map(|(n, _)| n.to_string()).collect();
+    listed.sort();
+    assert_eq!(
+        on_disk, listed,
+        "every runtime/hot_agent_*.swift file must be embedded"
+    );
+
+    // The `.dev` UI parts sit inside the agent's `#if DEBUG` and each closes its own UIKit guard.
+    for (name, src) in &HOT_AGENT_PARTS[3..9] {
+        assert_eq!(
+            src.matches("#if canImport(UIKit) && !os(watchOS)").count(),
+            1,
+            "{name} must open exactly one UIKit guard"
+        );
+        assert!(
+            src.trim_end().ends_with("#endif"),
+            "{name} must close its UIKit guard"
+        );
+    }
+}
+
+#[test]
+fn dev_overlay_motion_and_materials_go_through_the_style_module() {
+    // Reduce Motion and Reduce Transparency are applied in hot_agent_dev_style.swift, so the other
+    // `.dev` UI files must not start springs, blurs, glass or sheet animations of their own.
+    let compact = |src: &str| src.split_whitespace().collect::<String>();
+    let style = compact(HOT_AGENT_PARTS[3].1);
+    assert!(style.contains("UIView.animate(springDuration:"));
+    for (name, src) in HOT_AGENT_PARTS[4..11].iter() {
+        let src = compact(src);
+        for raw in [
+            "UIView.animate(springDuration:",
+            "UIBlurEffect(",
+            "UIGlassEffect(",
+            "UIColorEffect(",
+            ".animateChanges",
+        ] {
+            assert!(
+                !src.contains(raw),
+                "{name} uses `{raw}` directly; go through XCLoomDevMotion or XCLoomDevMaterial"
+            );
+        }
+    }
+    for marker in [
+        "UIAccessibility.isReduceMotionEnabled",
+        "UIAccessibility.isReduceTransparencyEnabled",
+        "UIAccessibility.reduceTransparencyStatusDidChangeNotification",
+        "viewController.modalTransitionStyle=isReduced?.crossDissolve:.coverVertical",
+        "view.reservedRegions(kind:.division,options:.includeInactive)",
+        "view.reservedRegions(kind:.occlusion)",
+    ] {
+        assert!(
+            style.contains(marker),
+            "hot_agent_dev_style.swift missing `{marker}`"
+        );
+    }
+
+    // The pin composer is measured and placed in its pane (one side of a fold): it never rests
+    // below the pane or the keyboard, and the placement math gets the pane, not the screen.
+    let pin = compact(HOT_AGENT_PARTS[7].1);
+    for marker in [
+        "composer.bottomAnchor.constraint(lessThanOrEqualTo:guide.bottomAnchor,constant:-8)",
+        "composer.bottomAnchor.constraint(lessThanOrEqualTo:keyboardLayoutGuide.topAnchor,constant:-8)",
+        "letpane=capsuleGuide.region",
+        "lettargetWidth=composerWidth(in:pane)",
+        "privatefunccomposerWidth(inpane:CGRect)->CGFloat{min(600,max(240,pane.width-24))}",
+        "XCLoomDevComposerPlacement.resolve(pane:pane,",
+        // An exit interrupted by a new circle must not hide the composer that circle showed.
+        "guard!self.composerVisibleelse{return}self.composer.isHidden=true",
+    ] {
+        assert!(pin.contains(marker), "hot_agent_dev_pin.swift missing `{marker}`");
+    }
+    assert!(
+        !pin.contains("composer.bottomAnchor.constraint(equalTo:keyboardLayoutGuide.topAnchor"),
+        "the composer must not be pinned to the whole view's keyboard guide"
+    );
+
+    // The fold card behaves like a form sheet: a modal card (pairing, busy send) ignores the
+    // backdrop, and the card is placed again on every layout so a fold or rotation moves it.
+    let sheets = compact(HOT_AGENT_PARTS[6].1);
+    let tap_at = sheets
+        .find("@objcprivatefunconBackdropTap(){")
+        .expect("onBackdropTap");
+    let tap = &sheets[tap_at..];
+    let modal_at = tap
+        .find("ifpresentedViewController.isModalInPresentation{delegate?.presentationControllerDidAttemptToDismiss?(self)return}")
+        .expect("onBackdropTap must honor isModalInPresentation");
+    let dismiss_at = tap
+        .find("presentedViewController.dismiss(animated:true)")
+        .expect("onBackdropTap dismisses");
+    assert!(
+        modal_at < dismiss_at,
+        "isModalInPresentation must be checked before dismissing"
+    );
+    for marker in [
+        "privateletregion:XCLoomDevFoldCardTransitioning.RegionProvider",
+        "lettarget=region(",
+        "overridefuncviewWillTransition(tosize:CGSize,withcoordinator:UIViewControllerTransitionCoordinator)",
+    ] {
+        assert!(
+            sheets.contains(marker),
+            "hot_agent_dev_sheets.swift missing `{marker}`"
+        );
+    }
+}

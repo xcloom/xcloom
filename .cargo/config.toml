@@ -1,0 +1,6 @@
+[env]
+# Cap default cargo test thread multiplication (N_CPU libtest threads * N_CPU tokio
+# runtime workers = ~784 threads on 28-core hosts, stalling Mach VM fork() locks).
+# Explicit caller environment variables take precedence (force = false).
+RUST_TEST_THREADS = { value = "8", force = false }
+TOKIO_WORKER_THREADS = { value = "1", force = false }

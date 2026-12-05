@@ -1,0 +1,61 @@
+Building for debugging...
+Build complete! (3.00 sec)
+Test Suite 'All tests' started at 2026-11-28 2:23:17.494 PM.
+Test Suite 'LibTests.xctest' started at 2026-11-28 2:23:17.495 PM.
+Test Suite 'LegacyTests' started at 2026-11-28 2:23:17.495 PM.
+Test Case '-[LibTests.LegacyTests testLegacyExpectedFailure]' started.
+XCTExpectFailure: matcher accepted Assertion Failure at LibTests.swift:17: XCTAssertEqual failed: ("4") is not equal to ("5")
+LibTests.swift:17: Expected failure in -[LibTests.LegacyTests testLegacyExpectedFailure]: XCTAssertEqual failed: ("4") is not equal to ("5")Reason: (known)
+Test Case '-[LibTests.LegacyTests testLegacyExpectedFailure]' passed (0.139 seconds).
+Test Case '-[LibTests.LegacyTests testLegacyPass]' started.
+Test Case '-[LibTests.LegacyTests testLegacyPass]' passed (0.000 seconds).
+Test Case '-[LibTests.LegacyTests testLegacySkip]' started.
+/tmp/Lib/Tests/LibTests/LibTests.swift:18: -[LibTests.LegacyTests testLegacySkip] : Test skipped - skip me
+Test Case '-[LibTests.LegacyTests testLegacySkip]' skipped (0.001 seconds).
+Test Suite 'LegacyTests' passed at 2026-11-28 2:23:17.636 PM.
+	 Executed 3 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.140 (0.141) seconds
+Test Suite 'LibTests.xctest' passed at 2026-11-28 2:23:17.636 PM.
+	 Executed 3 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.140 (0.141) seconds
+Test Suite 'All tests' passed at 2026-11-28 2:23:17.636 PM.
+	 Executed 3 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.140 (0.142) seconds
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Suite "Math suite" started.
+◇ Test freeFunction() started.
+➜ Suite DisabledSuite skipped: "whole suite off"
+◇ Suite Outer started.
+◇ Test failing() started.
+◇ Test knownIssueIntermittentNotRecorded() started.
+◇ Test knownIssuePasses() started.
+➜ Test skipped() skipped: "not today"
+◇ Test knownIssueNotRecordedFails() started.
+◇ Test param(_:) started.
+◇ Test "adds correctly" started.
+➜ Test insideDisabled() skipped: "whole suite off"
+✔ Test freeFunction() passed after 0.001 seconds.
+◇ Suite Inner started.
+✘ Test knownIssueNotRecordedFails() recorded an issue at LibTests.swift:10:60: Known issue was not recorded
+✔ Test knownIssueIntermittentNotRecorded() passed after 0.001 seconds.
+◇ Test case passing 1 argument x → 1 to param(_:) started.
+◇ Test case passing 1 argument x → 2 to param(_:) started.
+◇ Test case passing 1 argument x → 3 to param(_:) started.
+◇ Test nested() started.
+✔ Test nested() passed after 0.001 seconds.
+✘ Test knownIssueNotRecordedFails() failed after 0.001 seconds with 1 issue.
+✔ Test "adds correctly" passed after 0.001 seconds.
+━ Test knownIssuePasses() recorded a known issue at LibTests.swift:8:52: Expectation failed: add(1, 1) == 3
+↳ add(1, 1) == 3 → false
+↳   add(1, 1) → 2
+✘ Test failing() recorded an issue at LibTests.swift:7:26: Expectation failed: add(1, 2) == 4
+↳ add(1, 2) == 4 → false
+↳   add(1, 2) → 3
+✔ Suite Inner passed after 0.001 seconds.
+✔ Suite Outer passed after 0.001 seconds.
+✔ Test param(_:) with 3 test cases passed after 0.001 seconds.
+━ Test knownIssuePasses() passed after 0.001 seconds with 1 known issue.
+✘ Test failing() failed after 0.001 seconds with 1 issue.
+✘ Suite "Math suite" failed after 0.001 seconds with 3 issues (including 1 known issue).
+✘ Test run with 10 tests in 4 suites failed after 0.001 seconds with 3 issues (including 1 known issue).
+Note: Some test targets reported failures:
+  - LibTests (Swift Testing)

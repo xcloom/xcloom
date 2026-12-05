@@ -1,0 +1,90 @@
+# macOS fixture: sandboxed app + versioned framework (symlinks) + two extension-less helper
+# executables (Contents/MacOS/diffhelper and Contents/Helpers/diffagent).
+name: DiffMac
+options:
+  bundleIdPrefix: com.example.xcloomdiff
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.2.3"
+    CURRENT_PROJECT_VERSION: "7"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  DiffMac:
+    type: application
+    platform: macOS
+    sources:
+      - Mac
+      - path: Resources/Assets.xcassets
+    info:
+      path: Mac/Info.plist
+      properties:
+        LSMinimumSystemVersion: "14.0"
+        NSPrincipalClass: NSApplication
+    entitlements:
+      path: Mac/DiffMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.xcloomdiff.mac
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: DiffMacKit
+      - target: DiffResMac
+        embed: true
+        copy:
+          destination: resources
+      - target: diffhelper
+        copy:
+          destination: executables
+      - target: diffagent
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+  DiffResMac:
+    type: bundle
+    platform: macOS
+    sources: [Res]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.xcloomdiff.resmac
+        SKIP_INSTALL: YES
+  DiffMacKit:
+    type: framework
+    platform: macOS
+    sources: [MacKit]
+    info:
+      path: MacKit/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.xcloomdiff.mackit
+  diffhelper:
+    type: tool
+    platform: macOS
+    sources: [Helper]
+    entitlements:
+      path: Helper/diffhelper.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.inherit: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.xcloomdiff.mac.helper
+        SKIP_INSTALL: YES
+  diffagent:
+    type: tool
+    platform: macOS
+    sources: [Agent]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.xcloomdiff.mac.agent
+        SKIP_INSTALL: YES

@@ -1,0 +1,36 @@
+{
+  "_comment": "Differences that are harmless by construction. Each entry needs a concrete reason. Patterns are Python regexes matched against the difference key/field/apple/xcloom (omitted = match anything). Never add a real defect here to make a check green.",
+  "approved": [
+    {
+      "id": "AD-CAR-ICON-RESAMPLE",
+      "check": "car",
+      "key": "^loose AppIcon[^/]*\\.png$",
+      "field": "^pixels \\(downscaled from master",
+      "reason": "Loose home-screen icon PNGs are downscaled by each tool from the same 1024 px master with a different resampling filter. Size, layout and colours match; only anti-aliased edge pixels differ. The check only labels it this way while PSNR stays >= 25 dB, so a wrong or corrupted image still fails as a plain 'pixels' difference."
+    },
+    {
+      "id": "AD-PACK-SYMLINK-MODE",
+      "check": "pack",
+      "field": "^permission bits \\(symlink\\)$",
+      "reason": "Permission bits of a symbolic link are never used for access checks on Darwin (access is decided by the target), and extractors recreate links with the process umask. The link's presence, type and target are still compared exactly."
+    },
+    {
+      "id": "AD-PREFLIGHT-MISSING-SIGNATURE",
+      "check": "preflight",
+      "field": "^error ITMS-\\d+ \\[missing-signature\\]$",
+      "reason": "The suite never uses a signing identity, so Xcode-built Release artifacts are unsigned or ad-hoc until export; the check only assigns this category when codesign itself reports the code as unsigned (or ad-hoc) and the message is about that."
+    },
+    {
+      "id": "AD-PREFLIGHT-MISSING-PROFILE",
+      "check": "preflight",
+      "field": "^error ITMS-\\d+ \\[missing-profile\\]$",
+      "reason": "Entitlements such as beta-reports-active are injected from the distribution provisioning profile at export time; the check only assigns this category when the bundle has no embedded profile and is not identity-signed."
+    },
+    {
+      "id": "AD-SETTINGS-ARCH-CONDITION",
+      "check": "settings",
+      "field": " \\(differs only by \\[arch=arm64\\] tokens\\)$",
+      "reason": "xcodebuild -showBuildSettings evaluates with CURRENT_ARCH=undefined_arch and therefore never applies [arch=] conditions, even with -arch arm64 or CURRENT_ARCH=arm64; an actual `xcodebuild build -arch arm64` of the fixture passes the [arch=arm64] tokens (-DARM64_ONLY) to swiftc. The check only uses this label when removing exactly the tokens of [arch=] assignments matching arm64 from XCLoom's value yields Xcode's value; any other difference fails."
+    }
+  ]
+}

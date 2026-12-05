@@ -1,0 +1,32 @@
+{
+  "no_change_rebuild": {
+    "old_bytes": 6250768,
+    "new_bytes": 6250768,
+    "identical": true,
+    "zstd_level": 19,
+    "whole_zstd": 1025125,
+    "patch_from_zstd": 775,
+    "patch_from_window_log": 27,
+    "fastcdc_chunks_new": 495,
+    "fastcdc_chunks_novel": 0,
+    "fastcdc_new_bytes": 0,
+    "fastcdc_new_zstd": 0,
+    "fixed512k_chunks_novel": 0,
+    "fixed512k_new_bytes": 0
+  },
+  "one_line_edit": {
+    "old_bytes": 6250768,
+    "new_bytes": 6251216,
+    "identical": false,
+    "zstd_level": 19,
+    "whole_zstd": 1023221,
+    "patch_from_zstd": 250916,
+    "patch_from_window_log": 27,
+    "fastcdc_chunks_new": 503,
+    "fastcdc_chunks_novel": 308,
+    "fastcdc_new_bytes": 3679981,
+    "fastcdc_new_zstd": 874940,
+    "fixed512k_chunks_novel": 12,
+    "fixed512k_new_bytes": 6251216
+  }
+}

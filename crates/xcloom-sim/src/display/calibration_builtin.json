@@ -1,0 +1,1292 @@
+[
+ {
+  "key": {
+   "runtime": "iOS.26.1",
+   "runtime_build": "23B80",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "landscape-left"
+  },
+  "formula_rotation": "270",
+  "measured_rotation": "270",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     242.0,
+     250.2
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     242.0,
+     250.0
+    ]
+   },
+   {
+    "ui": [
+     968.0,
+     208.5
+    ],
+    "sent_native": [
+     0.25,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     968.0,
+     208.5
+    ]
+   },
+   {
+    "ui": [
+     605.0,
+     458.70000000000005
+    ],
+    "sent_native": [
+     0.55,
+     0.5
+    ],
+    "observed_ui": [
+     605.0,
+     458.5
+    ]
+   },
+   {
+    "ui": [
+     363.0,
+     667.2
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     363.0,
+     667.0
+    ]
+   },
+   {
+    "ui": [
+     907.5,
+     583.8
+    ],
+    "sent_native": [
+     0.7,
+     0.25
+    ],
+    "observed_ui": [
+     907.5,
+     584.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795855936,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.26.1",
+   "runtime_build": "23B80",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "landscape-right"
+  },
+  "formula_rotation": "90",
+  "measured_rotation": "90",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     242.0,
+     250.2
+    ],
+    "sent_native": [
+     0.7,
+     0.2
+    ],
+    "observed_ui": [
+     242.0,
+     250.0
+    ]
+   },
+   {
+    "ui": [
+     968.0,
+     208.5
+    ],
+    "sent_native": [
+     0.75,
+     0.8
+    ],
+    "observed_ui": [
+     968.0,
+     208.5
+    ]
+   },
+   {
+    "ui": [
+     605.0,
+     458.70000000000005
+    ],
+    "sent_native": [
+     0.44999999999999996,
+     0.5
+    ],
+    "observed_ui": [
+     605.0,
+     458.5
+    ]
+   },
+   {
+    "ui": [
+     363.0,
+     667.2
+    ],
+    "sent_native": [
+     0.19999999999999996,
+     0.3
+    ],
+    "observed_ui": [
+     363.0,
+     667.0
+    ]
+   },
+   {
+    "ui": [
+     907.5,
+     583.8
+    ],
+    "sent_native": [
+     0.30000000000000004,
+     0.75
+    ],
+    "observed_ui": [
+     907.5,
+     584.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795855948,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.26.1",
+   "runtime_build": "23B80",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "portrait-upside-down"
+  },
+  "formula_rotation": "180",
+  "measured_rotation": "180",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     166.8,
+     363.0
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     167.0,
+     363.0
+    ]
+   },
+   {
+    "ui": [
+     667.2,
+     302.5
+    ],
+    "sent_native": [
+     0.19999999999999996,
+     0.75
+    ],
+    "observed_ui": [
+     667.0,
+     302.5
+    ]
+   },
+   {
+    "ui": [
+     417.0,
+     665.5
+    ],
+    "sent_native": [
+     0.5,
+     0.44999999999999996
+    ],
+    "observed_ui": [
+     417.0,
+     665.5
+    ]
+   },
+   {
+    "ui": [
+     250.2,
+     968.0
+    ],
+    "sent_native": [
+     0.7,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     250.0,
+     968.0
+    ]
+   },
+   {
+    "ui": [
+     625.5,
+     847.0
+    ],
+    "sent_native": [
+     0.25,
+     0.30000000000000004
+    ],
+    "observed_ui": [
+     625.5,
+     847.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795855942,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.26.1",
+   "runtime_build": "23B80",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "portrait"
+  },
+  "formula_rotation": "0",
+  "measured_rotation": "0",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     166.8,
+     363.0
+    ],
+    "sent_native": [
+     0.2,
+     0.3
+    ],
+    "observed_ui": [
+     167.0,
+     363.0
+    ]
+   },
+   {
+    "ui": [
+     667.2,
+     302.5
+    ],
+    "sent_native": [
+     0.8,
+     0.25
+    ],
+    "observed_ui": [
+     667.0,
+     302.5
+    ]
+   },
+   {
+    "ui": [
+     417.0,
+     665.5
+    ],
+    "sent_native": [
+     0.5,
+     0.55
+    ],
+    "observed_ui": [
+     417.0,
+     665.5
+    ]
+   },
+   {
+    "ui": [
+     250.2,
+     968.0
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     250.0,
+     968.0
+    ]
+   },
+   {
+    "ui": [
+     625.5,
+     847.0
+    ],
+    "sent_native": [
+     0.75,
+     0.7
+    ],
+    "observed_ui": [
+     625.5,
+     847.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795855929,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.2.iPhone19.4",
+   "runtime_build": "24B91014",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+   "display": "primary-1",
+   "orientation": "landscape-left"
+  },
+  "formula_rotation": "270",
+  "measured_rotation": "270",
+  "max_error_pt": 0.20615528128086097,
+  "points": [
+   {
+    "ui": [
+     190.20000000000002,
+     200.7
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     190.3,
+     200.7
+    ]
+   },
+   {
+    "ui": [
+     760.8000000000001,
+     167.25
+    ],
+    "sent_native": [
+     0.25,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     760.7,
+     167.3
+    ]
+   },
+   {
+    "ui": [
+     475.5,
+     367.95000000000005
+    ],
+    "sent_native": [
+     0.55,
+     0.5
+    ],
+    "observed_ui": [
+     475.3,
+     368.0
+    ]
+   },
+   {
+    "ui": [
+     285.3,
+     535.2
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     285.3,
+     535.3
+    ]
+   },
+   {
+    "ui": [
+     713.25,
+     468.29999999999995
+    ],
+    "sent_native": [
+     0.7,
+     0.25
+    ],
+    "observed_ui": [
+     713.3,
+     468.3
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852360,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.2.iPhone19.4",
+   "runtime_build": "24B91014",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+   "display": "primary",
+   "orientation": "portrait"
+  },
+  "formula_rotation": "0",
+  "measured_rotation": "0",
+  "max_error_pt": 0.22360679774997896,
+  "points": [
+   {
+    "ui": [
+     93.2,
+     203.4
+    ],
+    "sent_native": [
+     0.2,
+     0.3
+    ],
+    "observed_ui": [
+     93.3,
+     203.3
+    ]
+   },
+   {
+    "ui": [
+     372.8,
+     169.5
+    ],
+    "sent_native": [
+     0.8,
+     0.25
+    ],
+    "observed_ui": [
+     372.7,
+     169.7
+    ]
+   },
+   {
+    "ui": [
+     233.0,
+     372.90000000000003
+    ],
+    "sent_native": [
+     0.5,
+     0.55
+    ],
+    "observed_ui": [
+     233.0,
+     373.0
+    ]
+   },
+   {
+    "ui": [
+     139.79999999999998,
+     542.4
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     139.7,
+     542.3
+    ]
+   },
+   {
+    "ui": [
+     349.5,
+     474.59999999999997
+    ],
+    "sent_native": [
+     0.75,
+     0.7
+    ],
+    "observed_ui": [
+     349.7,
+     474.7
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852368,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "landscape-left"
+  },
+  "formula_rotation": "270",
+  "measured_rotation": "270",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     242.0,
+     250.2
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     242.0,
+     250.0
+    ]
+   },
+   {
+    "ui": [
+     968.0,
+     208.5
+    ],
+    "sent_native": [
+     0.25,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     968.0,
+     208.5
+    ]
+   },
+   {
+    "ui": [
+     605.0,
+     458.70000000000005
+    ],
+    "sent_native": [
+     0.55,
+     0.5
+    ],
+    "observed_ui": [
+     605.0,
+     458.5
+    ]
+   },
+   {
+    "ui": [
+     363.0,
+     667.2
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     363.0,
+     667.0
+    ]
+   },
+   {
+    "ui": [
+     907.5,
+     583.8
+    ],
+    "sent_native": [
+     0.7,
+     0.25
+    ],
+    "observed_ui": [
+     907.5,
+     584.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852128,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "landscape-right"
+  },
+  "formula_rotation": "90",
+  "measured_rotation": "90",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     242.0,
+     250.2
+    ],
+    "sent_native": [
+     0.7,
+     0.2
+    ],
+    "observed_ui": [
+     242.0,
+     250.0
+    ]
+   },
+   {
+    "ui": [
+     968.0,
+     208.5
+    ],
+    "sent_native": [
+     0.75,
+     0.8
+    ],
+    "observed_ui": [
+     968.0,
+     208.5
+    ]
+   },
+   {
+    "ui": [
+     605.0,
+     458.70000000000005
+    ],
+    "sent_native": [
+     0.44999999999999996,
+     0.5
+    ],
+    "observed_ui": [
+     605.0,
+     458.5
+    ]
+   },
+   {
+    "ui": [
+     363.0,
+     667.2
+    ],
+    "sent_native": [
+     0.19999999999999996,
+     0.3
+    ],
+    "observed_ui": [
+     363.0,
+     667.0
+    ]
+   },
+   {
+    "ui": [
+     907.5,
+     583.8
+    ],
+    "sent_native": [
+     0.30000000000000004,
+     0.75
+    ],
+    "observed_ui": [
+     907.5,
+     584.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852140,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "portrait-upside-down"
+  },
+  "formula_rotation": "180",
+  "measured_rotation": "180",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     166.8,
+     363.0
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     167.0,
+     363.0
+    ]
+   },
+   {
+    "ui": [
+     667.2,
+     302.5
+    ],
+    "sent_native": [
+     0.19999999999999996,
+     0.75
+    ],
+    "observed_ui": [
+     667.0,
+     302.5
+    ]
+   },
+   {
+    "ui": [
+     417.0,
+     665.5
+    ],
+    "sent_native": [
+     0.5,
+     0.44999999999999996
+    ],
+    "observed_ui": [
+     417.0,
+     665.5
+    ]
+   },
+   {
+    "ui": [
+     250.2,
+     968.0
+    ],
+    "sent_native": [
+     0.7,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     250.0,
+     968.0
+    ]
+   },
+   {
+    "ui": [
+     625.5,
+     847.0
+    ],
+    "sent_native": [
+     0.25,
+     0.30000000000000004
+    ],
+    "observed_ui": [
+     625.5,
+     847.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852134,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-12GB",
+   "display": "primary",
+   "orientation": "portrait"
+  },
+  "formula_rotation": "0",
+  "measured_rotation": "0",
+  "max_error_pt": 0.20000000000004547,
+  "points": [
+   {
+    "ui": [
+     166.8,
+     363.0
+    ],
+    "sent_native": [
+     0.2,
+     0.3
+    ],
+    "observed_ui": [
+     167.0,
+     363.0
+    ]
+   },
+   {
+    "ui": [
+     667.2,
+     302.5
+    ],
+    "sent_native": [
+     0.8,
+     0.25
+    ],
+    "observed_ui": [
+     667.0,
+     302.5
+    ]
+   },
+   {
+    "ui": [
+     417.0,
+     665.5
+    ],
+    "sent_native": [
+     0.5,
+     0.55
+    ],
+    "observed_ui": [
+     417.0,
+     665.5
+    ]
+   },
+   {
+    "ui": [
+     250.2,
+     968.0
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     250.0,
+     968.0
+    ]
+   },
+   {
+    "ui": [
+     625.5,
+     847.0
+    ],
+    "sent_native": [
+     0.75,
+     0.7
+    ],
+    "observed_ui": [
+     625.5,
+     847.0
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852122,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+   "display": "primary",
+   "orientation": "landscape-left"
+  },
+  "formula_rotation": "270",
+  "measured_rotation": "270",
+  "max_error_pt": 0.2236067977500044,
+  "points": [
+   {
+    "ui": [
+     174.8,
+     120.6
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     174.7,
+     120.7
+    ]
+   },
+   {
+    "ui": [
+     699.2,
+     100.5
+    ],
+    "sent_native": [
+     0.25,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     699.3,
+     100.7
+    ]
+   },
+   {
+    "ui": [
+     437.0,
+     221.10000000000002
+    ],
+    "sent_native": [
+     0.55,
+     0.5
+    ],
+    "observed_ui": [
+     437.0,
+     221.0
+    ]
+   },
+   {
+    "ui": [
+     262.2,
+     321.6
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     262.3,
+     321.7
+    ]
+   },
+   {
+    "ui": [
+     655.5,
+     281.4
+    ],
+    "sent_native": [
+     0.7,
+     0.25
+    ],
+    "observed_ui": [
+     655.3,
+     281.3
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852060,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+   "display": "primary",
+   "orientation": "landscape-right"
+  },
+  "formula_rotation": "90",
+  "measured_rotation": "90",
+  "max_error_pt": 0.2236067977500044,
+  "points": [
+   {
+    "ui": [
+     174.8,
+     120.6
+    ],
+    "sent_native": [
+     0.7,
+     0.2
+    ],
+    "observed_ui": [
+     174.7,
+     120.7
+    ]
+   },
+   {
+    "ui": [
+     699.2,
+     100.5
+    ],
+    "sent_native": [
+     0.75,
+     0.8
+    ],
+    "observed_ui": [
+     699.3,
+     100.3
+    ]
+   },
+   {
+    "ui": [
+     437.0,
+     221.10000000000002
+    ],
+    "sent_native": [
+     0.44999999999999996,
+     0.5
+    ],
+    "observed_ui": [
+     437.0,
+     221.0
+    ]
+   },
+   {
+    "ui": [
+     262.2,
+     321.6
+    ],
+    "sent_native": [
+     0.19999999999999996,
+     0.3
+    ],
+    "observed_ui": [
+     262.3,
+     321.7
+    ]
+   },
+   {
+    "ui": [
+     655.5,
+     281.4
+    ],
+    "sent_native": [
+     0.30000000000000004,
+     0.75
+    ],
+    "observed_ui": [
+     655.7,
+     281.3
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852064,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+   "display": "primary",
+   "orientation": "portrait"
+  },
+  "formula_rotation": "0",
+  "measured_rotation": "0",
+  "max_error_pt": 0.22360679774995357,
+  "points": [
+   {
+    "ui": [
+     80.4,
+     262.2
+    ],
+    "sent_native": [
+     0.2,
+     0.3
+    ],
+    "observed_ui": [
+     80.3,
+     262.3
+    ]
+   },
+   {
+    "ui": [
+     321.6,
+     218.5
+    ],
+    "sent_native": [
+     0.8,
+     0.25
+    ],
+    "observed_ui": [
+     321.7,
+     218.7
+    ]
+   },
+   {
+    "ui": [
+     201.0,
+     480.70000000000005
+    ],
+    "sent_native": [
+     0.5,
+     0.55
+    ],
+    "observed_ui": [
+     201.0,
+     480.7
+    ]
+   },
+   {
+    "ui": [
+     120.6,
+     699.2
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     120.7,
+     699.3
+    ]
+   },
+   {
+    "ui": [
+     301.5,
+     611.8
+    ],
+    "sent_native": [
+     0.75,
+     0.7
+    ],
+    "observed_ui": [
+     301.7,
+     611.7
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795852056,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+   "display": "primary-1",
+   "orientation": "landscape-left"
+  },
+  "formula_rotation": "270",
+  "measured_rotation": "270",
+  "max_error_pt": 0.20615528128086097,
+  "points": [
+   {
+    "ui": [
+     190.20000000000002,
+     200.7
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     190.3,
+     200.7
+    ]
+   },
+   {
+    "ui": [
+     760.8000000000001,
+     167.25
+    ],
+    "sent_native": [
+     0.25,
+     0.19999999999999996
+    ],
+    "observed_ui": [
+     760.7,
+     167.3
+    ]
+   },
+   {
+    "ui": [
+     475.5,
+     367.95000000000005
+    ],
+    "sent_native": [
+     0.55,
+     0.5
+    ],
+    "observed_ui": [
+     475.3,
+     368.0
+    ]
+   },
+   {
+    "ui": [
+     285.3,
+     535.2
+    ],
+    "sent_native": [
+     0.8,
+     0.7
+    ],
+    "observed_ui": [
+     285.3,
+     535.3
+    ]
+   },
+   {
+    "ui": [
+     713.25,
+     468.29999999999995
+    ],
+    "sent_native": [
+     0.7,
+     0.25
+    ],
+    "observed_ui": [
+     713.3,
+     468.3
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795851793,
+  "xcloom_version": "0.10.0"
+ },
+ {
+  "key": {
+   "runtime": "iOS.27.3",
+   "runtime_build": "24C5037i",
+   "device_type_id": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+   "display": "primary",
+   "orientation": "portrait"
+  },
+  "formula_rotation": "0",
+  "measured_rotation": "0",
+  "max_error_pt": 0.22360679774997896,
+  "points": [
+   {
+    "ui": [
+     93.2,
+     203.4
+    ],
+    "sent_native": [
+     0.2,
+     0.3
+    ],
+    "observed_ui": [
+     93.3,
+     203.3
+    ]
+   },
+   {
+    "ui": [
+     372.8,
+     169.5
+    ],
+    "sent_native": [
+     0.8,
+     0.25
+    ],
+    "observed_ui": [
+     372.7,
+     169.7
+    ]
+   },
+   {
+    "ui": [
+     233.0,
+     372.90000000000003
+    ],
+    "sent_native": [
+     0.5,
+     0.55
+    ],
+    "observed_ui": [
+     233.0,
+     373.0
+    ]
+   },
+   {
+    "ui": [
+     139.79999999999998,
+     542.4
+    ],
+    "sent_native": [
+     0.3,
+     0.8
+    ],
+    "observed_ui": [
+     139.7,
+     542.3
+    ]
+   },
+   {
+    "ui": [
+     349.5,
+     474.59999999999997
+    ],
+    "sent_native": [
+     0.75,
+     0.7
+    ],
+    "observed_ui": [
+     349.7,
+     474.7
+    ]
+   }
+  ],
+  "measured_at_epoch_secs": 1795851813,
+  "xcloom_version": "0.10.0"
+ }
+]

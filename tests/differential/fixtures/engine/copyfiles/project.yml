@@ -1,0 +1,27 @@
+# Fallback fixture: a Copy Files phase placing a plain file under Resources/Docs. The Direct
+# engine does not place Copy Files items, so `--engine auto` must use xcodebuild.
+name: CopyFiles
+options:
+  bundleIdPrefix: dev.xcloom.copyfiles
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_IDENTITY: "-"
+targets:
+  CopyFiles:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Extras/notes.txt
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Docs
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.copyfiles
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES

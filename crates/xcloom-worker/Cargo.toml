@@ -1,0 +1,54 @@
+[package]
+name = "xcloom-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Local build pipeline, project-generator stamp cache, worktree caches, and source-tree sync engine for XCLoom."
+
+[lib]
+doctest = false
+
+[features]
+default = []
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md. Also exposes loopback-pin test helpers to the remote runner's oracle tests.
+oracle-tests = ["xcloom-cas/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+hex.workspace = true
+libc.workspace = true
+plist.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+xcloom-asc.workspace = true
+xcloom-cas.workspace = true
+xcloom-core = { workspace = true, features = ["http-client"] }
+xcloom-direct.workspace = true
+xcloom-frameworks.workspace = true
+xcloom-pack.workspace = true
+xcloom-sign.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+xcloom-cas = { workspace = true, features = ["test-support"] }
+xcloom-test-support.workspace = true

@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Hosted runners cover the T0 tier (fast unit and property tests), the honesty checks and the CLI
+# suite. The oracle tests (`--features oracle-tests`) and the T1-T3 real-app tiers compare against
+# one specific Xcode and need a booted Simulator or a device, so they run on a machine with that
+# Xcode installed: `scripts/test-tier.sh T1` before merging, and `.github/workflows/e2e.yml` on a
+# self-hosted runner. See docs/testing.md.
+
+jobs:
+  rust-and-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Same version as rust-toolchain.toml, so a new stable release cannot turn `-D warnings` red.
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI & Verify Agent Skill Zero-Drift
+        run: |
+          cargo build -p xcloom-cli --bin xcloom
+          ./target/debug/xcloom skill check --repo .
+      # The gate runs, on both runners: cargo fmt --check, clippy -D warnings, the
+      # --no-default-features check of the open-core crates, cargo test --workspace within the
+      # budget, the claims ledger and its tests, lint-file-size, check-opencore-boundaries and
+      # lint-no-test-crashes. They are not repeated as separate steps here.
+      - name: Check Open-Core Boundaries, Claims Ledger & Lints
+        run: |
+          python3 -I scripts/check-claims-ledger.py
+          python3 -I scripts/test_check_claims_ledger.py
+          python3 -I scripts/lint-file-size.py
+          python3 -I scripts/check-opencore-boundaries.py --oss-tree
+          cargo check -p xcloom-cli -p xcloom-worker -p xcloom-canvas -p xcloom-direct -p xcloom-edge-relay --no-default-features --all-targets --locked
+          cargo fmt --all -- --check
+          bash scripts/lint-no-fabricated-results.sh
+          bash scripts/lint-no-test-crashes.sh
+      - name: Run Deterministic Verification Gate
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+          # The 15 s T0 budget is defined for a developer machine and enforced there by the gate.
+          # Hosted runners (especially 3-vCPU macos-latest with cold Xcode tool launches) are
+          # several times slower, so CI checks correctness with a looser bound.
+          XCLOOM_TEST_BUDGET_SECS: "300"
+        run: |
+          zero_sha="0000000000000000000000000000000000000000"
+          BASE_REF=""
+          if [ -n "${PR_BASE_SHA:-}" ] && [ "${PR_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            BASE_REF="${PR_BASE_SHA}"
+          elif [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}^{commit}" >/dev/null 2>&1; then
+            BASE_REF="origin/${GITHUB_BASE_REF}"
+          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "$zero_sha" ] && git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+            BASE_REF="${PUSH_BEFORE_SHA}"
+          elif git rev-parse --verify "HEAD~1^{commit}" >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          else
+            BASE_REF="HEAD"
+          fi
+          gate_script="scripts/verify-gate.sh"
+          if git cat-file -e "${BASE_REF}:scripts/verify-gate.sh" 2>/dev/null; then
+            gate_script="${RUNNER_TEMP:-/tmp}/verify-gate.sh"
+            git show "${BASE_REF}:scripts/verify-gate.sh" > "$gate_script"
+            chmod +x "$gate_script"
+          fi
+          # A pull request may not change the rules that judge it: the gate and its rule files are
+          # read from the base and edits to them are rejected. A push to main or a manual run is
+          # made by a maintainer who already has write access, so rule edits in it count as approved.
+          if [ "${EVENT_NAME}" = "push" ] || [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            XCLOOM_ALLOW_RULE_EDIT=1 XCLOOM_REPO_ROOT="$PWD" bash "$gate_script" --mode enforce --base "$BASE_REF"
+          else
+            env -u XCLOOM_ALLOW_RULE_EDIT XCLOOM_REPO_ROOT="$PWD" bash "$gate_script" --mode enforce --base "$BASE_REF"
+          fi
+      - name: Test GitHub Action, Homebrew Formula & Differential Checkers
+        run: |
+          python3 -I scripts/test_render_homebrew_formula.py
+          python3 -I tests/differential/test_car_check.py
+          bash deploy/github-actions/xcloom/test-action.sh
+      - name: Run End-to-End CLI Suite
+        env:
+          # The gate step above ran cargo test --workspace in this job and would have failed it.
+          XCLOOM_WORKSPACE_TESTS_DONE: "1"
+        run: |
+          bash tests/test_xcloom.sh
+      - name: Run Tunnel Wait Binary End-to-End Test
+        run: |
+          # The test runs target/debug/xcloom; build it with the same features first.
+          cargo build -p xcloom-cli --features oracle-tests --bin xcloom
+          cargo test -p xcloom-cli --features oracle-tests --bin xcloom -- real_binary_tunnel_wait
+      - name: Run Linux Non-SDK E2E Verification
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/verify-linux-nonsdk.sh --binary ./target/debug/xcloom

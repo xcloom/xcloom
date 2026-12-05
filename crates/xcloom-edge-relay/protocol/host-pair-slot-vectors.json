@@ -1,0 +1,41 @@
+{
+  "comment": "Host pair slot vectors produced by xcloom-core (edge_tunnel/host_pair_slot.rs). Rewrite with XCLOOM_RECORD_HOST_PAIR_SLOT_VECTORS=1 cargo test -p xcloom-edge-relay host_pair_slot_vectors; read by deploy/cloudflare-relay/test/host_pair_slot.test.mjs and crates/xcloom-sim/tests/hot_agent_runtime_oracle.rs.",
+  "keys": [
+    {
+      "host_pub_b64": "BG/wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW/AdxT9sCwx+7ni0DG/30lqW4igrmJzvccFEo=",
+      "host_pub_b64url": "BG_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW_AdxT9sCwx-7ni0DG_30lqW4igrmJzvccFEo",
+      "scalar_byte": 1,
+      "slot": "pclh_19237bf4dd556a8770b37c17fd2fe80b"
+    },
+    {
+      "host_pub_b64": "BFUPRxAD89+Xw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA/0tcAbP/oZarH7MnA2uOY=",
+      "host_pub_b64url": "BFUPRxAD89-Xw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA_0tcAbP_oZarH7MnA2uOY",
+      "scalar_byte": 2,
+      "slot": "pclh_bd3300ae7bee7a2a87623a02f7f17559"
+    },
+    {
+      "host_pub_b64": "BFkat3HrvP1tnLkJTRBlKK3Rpp1EwsH2J/CJ7Fi5xhrfn05qvw0EXAxpOjxorXyXynK+ZN70om/s0mPdmKkngPA=",
+      "host_pub_b64url": "BFkat3HrvP1tnLkJTRBlKK3Rpp1EwsH2J_CJ7Fi5xhrfn05qvw0EXAxpOjxorXyXynK-ZN70om_s0mPdmKkngPA",
+      "scalar_byte": 3,
+      "slot": "pclh_e10c024c9bd9dbf194c03f14066cfc36"
+    }
+  ],
+  "registrations": [
+    {
+      "claim_id": "pclh_19237bf4dd556a8770b37c17fd2fe80b",
+      "code": "482915",
+      "host_sig": "/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==",
+      "pair_url": "xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D",
+      "scalar_byte": 1
+    },
+    {
+      "claim_id": "pclh_bd3300ae7bee7a2a87623a02f7f17559",
+      "code": "000017",
+      "host_sig": "KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==",
+      "pair_url": "xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D",
+      "scalar_byte": 2
+    }
+  ],
+  "sig_label": "xcloom-pair-slot-v1\n",
+  "slot_label": "xcloom-host-pair-slot-v1:"
+}

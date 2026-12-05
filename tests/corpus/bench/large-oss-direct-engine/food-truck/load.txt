@@ -1,0 +1,6 @@
+round-1-start:  6:01  up 11 days, 15:38, 6 users, load averages: 13.50 18.06 25.34
+round-1-end:    6:02  up 11 days, 15:39, 6 users, load averages: 17.79 18.75 25.05
+round-2-start:  6:05  up 11 days, 15:42, 6 users, load averages: 13.30 18.10 23.68
+round-2-end:    6:06  up 11 days, 15:44, 6 users, load averages: 16.05 18.16 23.27
+round-3-start:  6:06  up 11 days, 15:44, 6 users, load averages: 13.82 17.52 22.92
+round-3-end:    6:08  up 11 days, 15:45, 6 users, load averages: 33.23 22.42 24.32

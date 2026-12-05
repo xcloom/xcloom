@@ -1,0 +1,37 @@
+[package]
+name = "xcloom-merge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Semantic 3-way merge engine for Xcode project.pbxproj, Localizable.xcstrings, and SQL/SwiftData migrations"
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (xcodebuild, plutil, git).
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+plist.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+# Whole-file oracle suite: T1 only (t0_semantic_merge remains in default T0).
+[[test]]
+name = "xcodebuild_oracle"
+path = "tests/xcodebuild_oracle.rs"
+required-features = ["oracle-tests"]

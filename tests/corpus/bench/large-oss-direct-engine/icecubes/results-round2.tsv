@@ -1,0 +1,9 @@
+config	scenario	worktree	wall_s	rc	engine	tasks	cacheable	hits	misses	uncached_s	fallback_reason	log
+native	A	wt1	45.68	0	xcodebuild	3803	0	0	0	547.0	-	<bench-root>/presets/icecubes/logs/native-A.log
+native	B	wt1	13.78	0	xcodebuild	25	0	0	0	2.6	-	<bench-root>/presets/icecubes/logs/native-B.log
+native	C	wt2	45.97	0	xcodebuild	3362	0	0	0	543.5	-	<bench-root>/presets/icecubes/logs/native-C.log
+native	D	wt2	9.34	0	xcodebuild	41	0	0	0	6.3	-	<bench-root>/presets/icecubes/logs/native-D.log
+xcloom	A	wt1	25.71	0	direct	99	99	7	92	-	-	<bench-root>/presets/icecubes/logs/xcloom-A.log
+xcloom	B	wt1	0.63	0	direct	57	57	57	0	-	-	<bench-root>/presets/icecubes/logs/xcloom-B.log
+xcloom	C	wt2	1.00	0	direct	63	63	63	0	-	-	<bench-root>/presets/icecubes/logs/xcloom-C.log
+xcloom	D	wt2	3.27	0	direct	57	57	54	3	-	-	<bench-root>/presets/icecubes/logs/xcloom-D.log

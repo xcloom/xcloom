@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "method": "app-store",
+  "short_version": "0.1",
+  "build_version": "202611202153",
+  "checks_passed": 29,
+  "issues": [
+    {
+      "code": "ITMS-91053",
+      "severity": "warning",
+      "message": "bundle does not contain a root PrivacyInfo.xcprivacy manifest"
+    }
+  ],
+  "elapsed_ms": 1873.929584
+}

@@ -1,0 +1,963 @@
+use super::{
+    arch_name, cstr_nul_trimmed, is_thin_macho_magic, read_u32, read_u64, MachoBuildVersion,
+    MachoDylibLoad, MachoUuid, FAT_CIGAM, FAT_CIGAM_64, FAT_MAGIC, FAT_MAGIC_64, MH_CIGAM,
+    MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64, PLATFORM_BRIDGEOS, PLATFORM_DRIVERKIT, PLATFORM_IOS,
+    PLATFORM_IOSSIMULATOR, PLATFORM_MACCATALYST, PLATFORM_MACOS, PLATFORM_TVOS,
+    PLATFORM_TVOSSIMULATOR, PLATFORM_WATCHOS, PLATFORM_WATCHOSSIMULATOR, PLATFORM_XROS,
+    PLATFORM_XROSSIMULATOR,
+};
+use crate::toolchain::SemanticVersion;
+use anyhow::{bail, Context, Result};
+use object::macho::{self, FatHeader, MachHeader32, MachHeader64};
+use object::read::archive::ArchiveFile;
+use object::read::macho::{
+    FatArch, LoadCommandIterator, LoadCommandVariant, MachHeader, MachOFatFile32, MachOFatFile64,
+};
+use object::{BigEndian, Endianness, ReadRef};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+const MAX_FAT_ARCHES: usize = 64;
+const MAX_MACHO_SIZEOFCMDS: usize = 16 * 1024 * 1024;
+const MAX_ARCHIVE_MEMBERS: usize = 65_536;
+
+/// Container classification returned by [`parse_macho_archive_or_object_summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachoContainerKind {
+    ThinObject,
+    FatBinary,
+    StaticArchive,
+    FatStaticArchive,
+}
+
+/// Normalized header/load-command summary for one thin Mach-O object/binary slice or archive member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachoObjectSliceSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
+    pub arch: String,
+    pub is_64: bool,
+    pub filetype: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    pub build_versions: Vec<MachoBuildVersion>,
+    pub dylib_loads: Vec<MachoDylibLoad>,
+    pub section_count: usize,
+    pub symbol_count: u32,
+}
+
+/// Unified summary for thin Mach-O binaries/objects, Universal FAT binaries, BSD/GNU `.a` static
+/// archives, and universal FAT static archives, backed by `object::read::{macho, archive}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachoArchiveOrObjectSummary {
+    pub kind: MachoContainerKind,
+    pub archs: Vec<String>,
+    pub member_count: usize,
+    pub slices: Vec<MachoObjectSliceSummary>,
+}
+
+/// Section count of an `LC_SEGMENT_64` (`is_64`) or `LC_SEGMENT` load command, checked against
+/// the command's own size. `nsects` comes from the file, so it is bounded before any loop runs
+/// over it: `None` when the declared sections do not fit in `cmdsize` (corrupt or hostile input).
+pub fn checked_segment_nsects(nsects: u32, cmdsize: usize, is_64: bool) -> Option<usize> {
+    let (hdr, rec) = if is_64 {
+        (72usize, 80usize)
+    } else {
+        (56usize, 68usize)
+    };
+    let n = usize::try_from(nsects).ok()?;
+    (cmdsize >= hdr && n <= (cmdsize - hdr) / rec).then_some(n)
+}
+
+pub fn macho_platform_name(platform_id: u32) -> &'static str {
+    match platform_id {
+        PLATFORM_MACOS => "macos",
+        PLATFORM_IOS => "ios",
+        PLATFORM_TVOS => "tvos",
+        PLATFORM_WATCHOS => "watchos",
+        PLATFORM_BRIDGEOS => "bridgeos",
+        PLATFORM_MACCATALYST => "maccatalyst",
+        PLATFORM_IOSSIMULATOR => "ios-simulator",
+        PLATFORM_TVOSSIMULATOR => "tvos-simulator",
+        PLATFORM_WATCHOSSIMULATOR => "watchos-simulator",
+        PLATFORM_DRIVERKIT => "driverkit",
+        PLATFORM_XROS => "visionos",
+        PLATFORM_XROSSIMULATOR => "visionos-simulator",
+        _ => "unknown",
+    }
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn push_unique_build_ver(out: &mut Vec<MachoBuildVersion>, item: MachoBuildVersion) {
+    if !out.contains(&item) {
+        out.push(item);
+    }
+}
+
+fn push_dylib_load(out: &mut Vec<MachoDylibLoad>, dylib_path: String, is_weak: bool) {
+    if dylib_path.is_empty() {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|d| d.path == dylib_path) {
+        existing.is_weak = existing.is_weak && is_weak;
+    } else {
+        out.push(MachoDylibLoad {
+            path: dylib_path,
+            is_weak,
+        });
+    }
+}
+
+struct LoadCommandStats {
+    section_count: usize,
+    symbol_count: u32,
+}
+
+fn walk_load_commands(
+    mut cmds: LoadCommandIterator<'_, Endianness>,
+    endian: Endianness,
+    arch: &str,
+    mut uuids: Option<&mut BTreeSet<MachoUuid>>,
+    mut build_vers: Option<&mut Vec<MachoBuildVersion>>,
+    mut dylibs: Option<&mut Vec<MachoDylibLoad>>,
+) -> Result<LoadCommandStats> {
+    let mut section_count = 0usize;
+    let mut symbol_count = 0u32;
+
+    while let Some(cmd) = cmds
+        .next()
+        .map_err(|e| anyhow::anyhow!("invalid Mach-O load command: {e}"))?
+    {
+        let raw_cmd = cmd.cmd();
+        if let Some(ref mut u_out) = uuids
+            && let Some(uuid_cmd) = cmd
+                .uuid()
+                .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_UUID: {e}"))?
+        {
+            u_out.insert(MachoUuid {
+                uuid: format_uuid(&uuid_cmd.uuid),
+                arch: arch.to_string(),
+            });
+        }
+        if let Some(ref mut bv_out) = build_vers {
+            if let Some(bv) = cmd
+                .build_version()
+                .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_BUILD_VERSION: {e}"))?
+            {
+                push_unique_build_ver(
+                    bv_out,
+                    MachoBuildVersion {
+                        arch: arch.to_string(),
+                        platform_id: bv.platform.get(endian),
+                        minos: SemanticVersion::from_macho_packed(bv.minos.get(endian)).to_string(),
+                        sdk: SemanticVersion::from_macho_packed(bv.sdk.get(endian)).to_string(),
+                    },
+                );
+            } else if matches!(
+                raw_cmd,
+                macho::LC_VERSION_MIN_MACOSX
+                    | macho::LC_VERSION_MIN_IPHONEOS
+                    | macho::LC_VERSION_MIN_TVOS
+                    | macho::LC_VERSION_MIN_WATCHOS
+            ) {
+                let vm = cmd
+                    .data::<macho::VersionMinCommand<Endianness>>()
+                    .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_VERSION_MIN: {e}"))?;
+                let platform_id = match raw_cmd {
+                    macho::LC_VERSION_MIN_MACOSX => PLATFORM_MACOS,
+                    macho::LC_VERSION_MIN_IPHONEOS => PLATFORM_IOS,
+                    macho::LC_VERSION_MIN_TVOS => PLATFORM_TVOS,
+                    macho::LC_VERSION_MIN_WATCHOS => PLATFORM_WATCHOS,
+                    _ => unreachable!(),
+                };
+                push_unique_build_ver(
+                    bv_out,
+                    MachoBuildVersion {
+                        arch: arch.to_string(),
+                        platform_id,
+                        minos: SemanticVersion::from_macho_packed(vm.version.get(endian))
+                            .to_string(),
+                        sdk: SemanticVersion::from_macho_packed(vm.sdk.get(endian)).to_string(),
+                    },
+                );
+            }
+        }
+        if let Some(ref mut dylib_out) = dylibs
+            && let Some(dylib_cmd) = cmd
+                .dylib()
+                .map_err(|e| anyhow::anyhow!("invalid Mach-O dylib load command: {e}"))?
+        {
+            let name_off = dylib_cmd.dylib.name.offset.get(endian) as usize;
+            let raw = cmd.raw_data();
+            if name_off < 12 || name_off >= raw.len() {
+                bail!(
+                    "invalid dylib name offset {name_off} in cmdsize {}",
+                    raw.len()
+                );
+            }
+            let dylib_path = match cmd.string(endian, dylib_cmd.dylib.name) {
+                Ok(s) => cstr_nul_trimmed(s),
+                Err(_) => cstr_nul_trimmed(&raw[name_off..]),
+            };
+            push_dylib_load(dylib_out, dylib_path, raw_cmd == macho::LC_LOAD_WEAK_DYLIB);
+        }
+
+        match cmd.variant() {
+            Ok(LoadCommandVariant::Segment64(seg, _)) => {
+                if let Some(n) =
+                    checked_segment_nsects(seg.nsects.get(endian), cmd.cmdsize() as usize, true)
+                {
+                    section_count = section_count.saturating_add(n);
+                }
+            }
+            Ok(LoadCommandVariant::Segment32(seg, _)) => {
+                if let Some(n) =
+                    checked_segment_nsects(seg.nsects.get(endian), cmd.cmdsize() as usize, false)
+                {
+                    section_count = section_count.saturating_add(n);
+                }
+            }
+            Ok(LoadCommandVariant::Symtab(st)) => {
+                symbol_count = st.nsyms.get(endian);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(LoadCommandStats {
+        section_count,
+        symbol_count,
+    })
+}
+
+struct ParsedThinHeaderMeta {
+    arch: String,
+    is_64: bool,
+    filetype: u32,
+    stats: LoadCommandStats,
+}
+
+fn parse_single_macho_with_object(
+    slice: &[u8],
+    uuids: Option<&mut BTreeSet<MachoUuid>>,
+    build_vers: Option<&mut Vec<MachoBuildVersion>>,
+    dylibs: Option<&mut Vec<MachoDylibLoad>>,
+) -> Result<ParsedThinHeaderMeta> {
+    if slice.len() < 28 {
+        bail!("file too small to be Mach-O ({} bytes)", slice.len());
+    }
+    let raw_be = u32::from_be_bytes(slice[0..4].try_into().unwrap());
+    let Some((is_64, _)) = is_thin_macho_magic(raw_be) else {
+        bail!("unrecognized Mach-O magic {raw_be:#x}");
+    };
+
+    if is_64 {
+        let header = MachHeader64::<Endianness>::parse(slice, 0)
+            .map_err(|e| anyhow::anyhow!("truncated or invalid 64-bit Mach-O header: {e}"))?;
+        let endian = header
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O endianness: {e}"))?;
+        let arch = arch_name(header.cputype(endian), header.cpusubtype(endian));
+        let filetype = header.filetype(endian);
+        let cmds = header
+            .load_commands(endian, slice, 0)
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O load commands: {e}"))?;
+        let stats = walk_load_commands(cmds, endian, &arch, uuids, build_vers, dylibs)?;
+        Ok(ParsedThinHeaderMeta {
+            arch,
+            is_64: true,
+            filetype,
+            stats,
+        })
+    } else {
+        let header = MachHeader32::<Endianness>::parse(slice, 0)
+            .map_err(|e| anyhow::anyhow!("truncated or invalid 32-bit Mach-O header: {e}"))?;
+        let endian = header
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O endianness: {e}"))?;
+        let arch = arch_name(header.cputype(endian), header.cpusubtype(endian));
+        let filetype = header.filetype(endian);
+        let cmds = header
+            .load_commands(endian, slice, 0)
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O load commands: {e}"))?;
+        let stats = walk_load_commands(cmds, endian, &arch, uuids, build_vers, dylibs)?;
+        Ok(ParsedThinHeaderMeta {
+            arch,
+            is_64: false,
+            filetype,
+            stats,
+        })
+    }
+}
+
+/// Extract validated slice byte sub-slices from an in-memory thin or FAT Mach-O buffer using
+/// `object::read::macho::{MachOFatFile32, MachOFatFile64}` (plus `FAT_CIGAM` compatibility).
+fn extract_in_memory_slices(buf: &[u8]) -> Result<Vec<&[u8]>> {
+    if buf.len() < 8 {
+        bail!("Mach-O buffer too short ({} bytes)", buf.len());
+    }
+    let raw_be = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    match raw_be {
+        FAT_MAGIC => {
+            let fat_hdr = buf
+                .read_at::<FatHeader>(0)
+                .map_err(|_| anyhow::anyhow!("truncated Mach-O fat header"))?;
+            let nfat = fat_hdr.nfat_arch.get(BigEndian) as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("unreasonable fat nfat_arch {nfat}");
+            }
+            let fat = MachOFatFile32::parse(buf)
+                .map_err(|e| anyhow::anyhow!("invalid FAT32 Mach-O container: {e}"))?;
+            let mut slices = Vec::with_capacity(fat.arches().len());
+            for arch in fat.arches() {
+                let slice = arch
+                    .data(buf)
+                    .map_err(|_| anyhow::anyhow!("fat_arch slice out of bounds"))?;
+                slices.push(slice);
+            }
+            Ok(slices)
+        }
+        FAT_MAGIC_64 => {
+            let fat_hdr = buf
+                .read_at::<FatHeader>(0)
+                .map_err(|_| anyhow::anyhow!("truncated Mach-O fat64 header"))?;
+            let nfat = fat_hdr.nfat_arch.get(BigEndian) as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("unreasonable fat64 nfat_arch {nfat}");
+            }
+            let fat = MachOFatFile64::parse(buf)
+                .map_err(|e| anyhow::anyhow!("invalid FAT64 Mach-O container: {e}"))?;
+            let mut slices = Vec::with_capacity(fat.arches().len());
+            for arch in fat.arches() {
+                let slice = arch
+                    .data(buf)
+                    .map_err(|_| anyhow::anyhow!("fat_arch_64 slice out of bounds"))?;
+                slices.push(slice);
+            }
+            Ok(slices)
+        }
+        FAT_CIGAM => {
+            let nfat = read_u32(buf, 4, false)? as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("unreasonable fat nfat_arch {nfat}");
+            }
+            let mut slices = Vec::with_capacity(nfat);
+            let mut pos = 8usize;
+            for _ in 0..nfat {
+                if pos + 20 > buf.len() {
+                    bail!("truncated fat_arch table");
+                }
+                let offset = read_u32(buf, pos + 8, false)? as usize;
+                let size = read_u32(buf, pos + 12, false)? as usize;
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("fat_arch slice overflow"))?;
+                let slice = buf
+                    .get(offset..end)
+                    .ok_or_else(|| anyhow::anyhow!("fat_arch slice out of bounds"))?;
+                slices.push(slice);
+                pos += 20;
+            }
+            Ok(slices)
+        }
+        FAT_CIGAM_64 => {
+            let nfat = read_u32(buf, 4, false)? as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("unreasonable fat64 nfat_arch {nfat}");
+            }
+            let mut slices = Vec::with_capacity(nfat);
+            let mut pos = 8usize;
+            for _ in 0..nfat {
+                if pos + 32 > buf.len() {
+                    bail!("truncated fat_arch_64 table");
+                }
+                let offset = usize::try_from(read_u64(buf, pos + 8, false)?)
+                    .map_err(|_| anyhow::anyhow!("fat_arch_64 offset overflow"))?;
+                let size = usize::try_from(read_u64(buf, pos + 16, false)?)
+                    .map_err(|_| anyhow::anyhow!("fat_arch_64 size overflow"))?;
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("fat_arch_64 slice overflow"))?;
+                let slice = buf
+                    .get(offset..end)
+                    .ok_or_else(|| anyhow::anyhow!("fat_arch_64 slice out of bounds"))?;
+                slices.push(slice);
+                pos += 32;
+            }
+            Ok(slices)
+        }
+        _ => Ok(vec![buf]),
+    }
+}
+
+pub fn parse_macho_bytes(buf: &[u8]) -> Result<BTreeSet<MachoUuid>> {
+    let mut out = BTreeSet::new();
+    for slice in extract_in_memory_slices(buf)? {
+        parse_single_macho_with_object(slice, Some(&mut out), None, None)?;
+    }
+    Ok(out)
+}
+
+/// Extract `LC_BUILD_VERSION` and legacy `LC_VERSION_MIN_*` entries from an in-memory Mach-O
+/// buffer (Thin 32/64-bit, `FAT_MAGIC`, and `FAT_MAGIC_64`).
+pub fn parse_macho_build_versions(buf: &[u8]) -> Result<Vec<MachoBuildVersion>> {
+    let mut out = Vec::new();
+    for slice in extract_in_memory_slices(buf)? {
+        parse_single_macho_with_object(slice, None, Some(&mut out), None)?;
+    }
+    Ok(out)
+}
+
+/// Read ONLY the thin Mach-O header + `sizeofcmds` load-command region (`~2-16 KB`) via `File` +
+/// `Seek` and parse it through `object::read::macho::{MachHeader64, MachHeader32, LoadCommandIterator}`.
+fn parse_single_macho_reader<R: Read + Seek>(
+    r: &mut R,
+    slice_offset: u64,
+    slice_size: Option<u64>,
+    uuids: Option<&mut BTreeSet<MachoUuid>>,
+    build_vers: Option<&mut Vec<MachoBuildVersion>>,
+    dylibs: Option<&mut Vec<MachoDylibLoad>>,
+) -> Result<()> {
+    r.seek(SeekFrom::Start(slice_offset))?;
+    let mut hdr = [0u8; 32];
+    r.read_exact(&mut hdr[..28])?;
+    let raw_be = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let Some((is_64, _)) = is_thin_macho_magic(raw_be) else {
+        bail!("unrecognized Mach-O magic {raw_be:#x}");
+    };
+    let (hdr_size, sizeofcmds) = if is_64 {
+        r.read_exact(&mut hdr[28..32])?;
+        let parsed = MachHeader64::<Endianness>::parse(&hdr[..32], 0)
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O header: {e}"))?;
+        let endian = parsed
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O endianness: {e}"))?;
+        (32usize, parsed.sizeofcmds(endian) as usize)
+    } else {
+        let parsed = MachHeader32::<Endianness>::parse(&hdr[..28], 0)
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O header: {e}"))?;
+        let endian = parsed
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O endianness: {e}"))?;
+        (28usize, parsed.sizeofcmds(endian) as usize)
+    };
+
+    if sizeofcmds > MAX_MACHO_SIZEOFCMDS {
+        bail!("unreasonable Mach-O sizeofcmds {sizeofcmds}");
+    }
+    let total_hdr_cmds = hdr_size
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| anyhow::anyhow!("Mach-O sizeofcmds overflow"))?;
+    if let Some(sz) = slice_size
+        && (total_hdr_cmds as u64) > sz
+    {
+        bail!("Mach-O sizeofcmds ({sizeofcmds}) exceeds slice length ({sz})");
+    }
+
+    // Bounded header-only read: skip multi-hundred-MB __TEXT/__DWARF payloads!
+    let mut header_and_cmds = vec![0u8; total_hdr_cmds];
+    header_and_cmds[..hdr_size].copy_from_slice(&hdr[..hdr_size]);
+    r.read_exact(&mut header_and_cmds[hdr_size..])?;
+    parse_single_macho_with_object(&header_and_cmds, uuids, build_vers, dylibs)?;
+    Ok(())
+}
+
+fn parse_macho_file_sections(
+    path: &Path,
+    mut uuids: Option<&mut BTreeSet<MachoUuid>>,
+    mut build_vers: Option<&mut Vec<MachoBuildVersion>>,
+) -> Result<()> {
+    let mut f = File::open(path).with_context(|| format!("opening Mach-O {}", path.display()))?;
+    let slices = enumerate_macho_file_slices(&mut f)?;
+    for (offset, size) in slices {
+        parse_single_macho_reader(
+            &mut f,
+            offset,
+            Some(size),
+            uuids.as_deref_mut(),
+            build_vers.as_deref_mut(),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_macho_file(path: &Path) -> Result<BTreeSet<MachoUuid>> {
+    let mut out = BTreeSet::new();
+    parse_macho_file_sections(path, Some(&mut out), None)?;
+    Ok(out)
+}
+
+/// Extract `LC_BUILD_VERSION` and `LC_VERSION_MIN_*` entries from a Mach-O file on disk
+/// (Thin 64/32-bit, `FAT_MAGIC`, `FAT_MAGIC_64`, or `.dSYM` bundle directory) in `O(sizeofcmds)` I/O.
+pub fn macho_file_build_versions(path: &Path) -> Result<Vec<MachoBuildVersion>> {
+    if path.is_dir() {
+        let dwarf_dir = path.join("Contents").join("Resources").join("DWARF");
+        if !dwarf_dir.is_dir() {
+            bail!(
+                "dSYM bundle missing Contents/Resources/DWARF: {}",
+                path.display()
+            );
+        }
+        let mut all = Vec::new();
+        for entry in
+            fs::read_dir(&dwarf_dir).with_context(|| format!("reading {}", dwarf_dir.display()))?
+        {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_file() {
+                let mut part = Vec::new();
+                parse_macho_file_sections(&p, None, Some(&mut part))?;
+                for bv in part {
+                    push_unique_build_ver(&mut all, bv);
+                }
+            }
+        }
+        return Ok(all);
+    }
+    let mut out = Vec::new();
+    parse_macho_file_sections(path, None, Some(&mut out))?;
+    Ok(out)
+}
+
+/// Extract {(UUID, arch)} from either a Mach-O executable file or a `.dSYM` bundle directory,
+/// reading only header + load commands (~4 KB) rather than multi-hundred-MB text/DWARF sections.
+pub fn parse_macho_uuids(path: &Path) -> Result<BTreeSet<MachoUuid>> {
+    if path.is_dir() {
+        let dwarf_dir = path.join("Contents").join("Resources").join("DWARF");
+        if !dwarf_dir.is_dir() {
+            bail!(
+                "dSYM bundle missing Contents/Resources/DWARF: {}",
+                path.display()
+            );
+        }
+        let mut all = BTreeSet::new();
+        for entry in
+            fs::read_dir(&dwarf_dir).with_context(|| format!("reading {}", dwarf_dir.display()))?
+        {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_file() {
+                for item in parse_macho_file(&p)? {
+                    all.insert(item);
+                }
+            }
+        }
+        return Ok(all);
+    }
+    parse_macho_file(path)
+}
+
+/// Enumerate validated `(slice_offset, slice_size)` ranges of a Thin, `FAT_MAGIC`, or `FAT_MAGIC_64`
+/// Mach-O file via bounded `File` + `Seek` backed by `object::read::macho::{FatHeader, MachOFatFile32, MachOFatFile64}`,
+/// rejecting `0xCAFEBABE` Java `.class` files by verifying `1 <= nfat_arch <= 64`, non-overlapping
+/// table bounds, and every slice's thin Mach-O header magic.
+pub(crate) fn enumerate_macho_file_slices(f: &mut File) -> Result<Vec<(u64, u64)>> {
+    let file_len = f.seek(SeekFrom::End(0))?;
+    if file_len < 28 {
+        bail!("file too small to be Mach-O ({file_len} bytes)");
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut magic_hdr = [0u8; 8];
+    f.read_exact(&mut magic_hdr)?;
+    let raw_be = u32::from_be_bytes(magic_hdr[0..4].try_into().unwrap());
+
+    if let Some((is_64, _)) = is_thin_macho_magic(raw_be) {
+        let min_hdr = if is_64 { 32u64 } else { 28u64 };
+        if file_len < min_hdr {
+            bail!("truncated thin Mach-O header ({file_len} < {min_hdr})");
+        }
+        return Ok(vec![(0, file_len)]);
+    }
+
+    let slices: Vec<(u64, u64)> = match raw_be {
+        FAT_MAGIC => {
+            let fat_hdr = magic_hdr
+                .as_slice()
+                .read_at::<FatHeader>(0)
+                .map_err(|_| anyhow::anyhow!("truncated FAT header"))?;
+            let nfat = fat_hdr.nfat_arch.get(BigEndian) as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("invalid FAT nfat_arch {nfat} (not a Universal Mach-O)");
+            }
+            let table_end = 8u64 + (nfat * 20) as u64;
+            if table_end > file_len {
+                bail!("FAT header table ({table_end}) exceeds file length ({file_len})");
+            }
+            let mut hdr_and_table = vec![0u8; table_end as usize];
+            hdr_and_table[..8].copy_from_slice(&magic_hdr);
+            f.read_exact(&mut hdr_and_table[8..])?;
+            let fat = MachOFatFile32::parse(hdr_and_table.as_slice())
+                .map_err(|e| anyhow::anyhow!("invalid FAT32 header table: {e}"))?;
+            let mut out = Vec::with_capacity(nfat);
+            for (i, arch) in fat.arches().iter().enumerate() {
+                let (offset, size) = arch.file_range();
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("FAT slice {i} offset+size overflow"))?;
+                if offset < table_end || size < 28 || end > file_len {
+                    bail!("FAT slice {i} range {offset}..{end} invalid for {file_len}-byte file");
+                }
+                out.push((offset, size));
+            }
+            out
+        }
+        FAT_MAGIC_64 => {
+            let fat_hdr = magic_hdr
+                .as_slice()
+                .read_at::<FatHeader>(0)
+                .map_err(|_| anyhow::anyhow!("truncated FAT64 header"))?;
+            let nfat = fat_hdr.nfat_arch.get(BigEndian) as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("invalid FAT64 nfat_arch {nfat} (not a Universal Mach-O)");
+            }
+            let table_end = 8u64 + (nfat * 32) as u64;
+            if table_end > file_len {
+                bail!("FAT64 header table ({table_end}) exceeds file length ({file_len})");
+            }
+            let mut hdr_and_table = vec![0u8; table_end as usize];
+            hdr_and_table[..8].copy_from_slice(&magic_hdr);
+            f.read_exact(&mut hdr_and_table[8..])?;
+            let fat = MachOFatFile64::parse(hdr_and_table.as_slice())
+                .map_err(|e| anyhow::anyhow!("invalid FAT64 header table: {e}"))?;
+            let mut out = Vec::with_capacity(nfat);
+            for (i, arch) in fat.arches().iter().enumerate() {
+                let (offset, size) = arch.file_range();
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("FAT64 slice {i} offset+size overflow"))?;
+                if offset < table_end || size < 28 || end > file_len {
+                    bail!("FAT64 slice {i} range {offset}..{end} invalid for {file_len}-byte file");
+                }
+                out.push((offset, size));
+            }
+            out
+        }
+        FAT_CIGAM => {
+            let nfat = read_u32(&magic_hdr, 4, false)? as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("invalid FAT nfat_arch {nfat} (not a Universal Mach-O)");
+            }
+            let table_bytes = nfat * 20;
+            let table_end = 8u64 + table_bytes as u64;
+            if table_end > file_len {
+                bail!("FAT header table ({table_end}) exceeds file length ({file_len})");
+            }
+            let mut table = vec![0u8; table_bytes];
+            f.read_exact(&mut table)?;
+            let mut out = Vec::with_capacity(nfat);
+            for i in 0..nfat {
+                let offset = read_u32(&table, i * 20 + 8, false)? as u64;
+                let size = read_u32(&table, i * 20 + 12, false)? as u64;
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("FAT slice {i} offset+size overflow"))?;
+                if offset < table_end || size < 28 || end > file_len {
+                    bail!("FAT slice {i} range {offset}..{end} invalid for {file_len}-byte file");
+                }
+                out.push((offset, size));
+            }
+            out
+        }
+        FAT_CIGAM_64 => {
+            let nfat = read_u32(&magic_hdr, 4, false)? as usize;
+            if nfat == 0 || nfat > MAX_FAT_ARCHES {
+                bail!("invalid FAT64 nfat_arch {nfat} (not a Universal Mach-O)");
+            }
+            let table_bytes = nfat * 32;
+            let table_end = 8u64 + table_bytes as u64;
+            if table_end > file_len {
+                bail!("FAT64 header table ({table_end}) exceeds file length ({file_len})");
+            }
+            let mut table = vec![0u8; table_bytes];
+            f.read_exact(&mut table)?;
+            let mut out = Vec::with_capacity(nfat);
+            for i in 0..nfat {
+                let offset = read_u64(&table, i * 32 + 8, false)?;
+                let size = read_u64(&table, i * 32 + 16, false)?;
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("FAT64 slice {i} offset+size overflow"))?;
+                if offset < table_end || size < 28 || end > file_len {
+                    bail!("FAT64 slice {i} range {offset}..{end} invalid for {file_len}-byte file");
+                }
+                out.push((offset, size));
+            }
+            out
+        }
+        other => bail!("unrecognized Mach-O magic {other:#x}"),
+    };
+
+    // Disambiguate Java `.class` (`0xCAFEBABE`) and corrupt archives by verifying every slice's thin magic!
+    for (idx, &(off, sz)) in slices.iter().enumerate() {
+        f.seek(SeekFrom::Start(off))?;
+        let mut smagic = [0u8; 4];
+        f.read_exact(&mut smagic)?;
+        let s_raw = u32::from_be_bytes(smagic);
+        let Some((is_64, _)) = is_thin_macho_magic(s_raw) else {
+            bail!(
+                "FAT slice {idx} at offset {off} has non-Mach-O magic {s_raw:#x} (likely Java .class or non-Mach-O archive)"
+            );
+        };
+        let min_hdr = if is_64 { 32u64 } else { 28u64 };
+        if sz < min_hdr {
+            bail!("FAT slice {idx} size {sz} smaller than Mach-O header ({min_hdr})");
+        }
+    }
+    Ok(slices)
+}
+
+/// Return `true` iff `path` is a genuine Thin or Universal (`FAT_MAGIC` / `FAT_MAGIC_64`) Mach-O
+/// binary on disk, accurately rejecting `0xCAFEBABE` Java `.class` files via slice-header verification.
+pub fn is_macho_or_fat_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    enumerate_macho_file_slices(&mut f).is_ok()
+}
+
+/// Read slice architectures directly from Thin / FAT32 / FAT64 Mach-O headers via `File` + `Seek`
+/// (without requiring `LC_UUID`, and rejecting `0xCAFEBABE` Java `.class` files).
+pub fn macho_file_archs(path: &Path) -> Result<Vec<String>> {
+    if path.is_dir() {
+        let dwarf_dir = path.join("Contents").join("Resources").join("DWARF");
+        if !dwarf_dir.is_dir() {
+            bail!(
+                "dSYM bundle missing Contents/Resources/DWARF: {}",
+                path.display()
+            );
+        }
+        let mut archs = BTreeSet::new();
+        for entry in
+            fs::read_dir(&dwarf_dir).with_context(|| format!("reading {}", dwarf_dir.display()))?
+        {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_file() {
+                for a in macho_file_archs(&p)? {
+                    archs.insert(a);
+                }
+            }
+        }
+        return Ok(archs.into_iter().collect());
+    }
+
+    let mut f = File::open(path).with_context(|| format!("opening Mach-O {}", path.display()))?;
+    let slices = enumerate_macho_file_slices(&mut f)?;
+    let mut archs = BTreeSet::new();
+    for (off, _) in slices {
+        f.seek(SeekFrom::Start(off))?;
+        let mut hdr = [0u8; 32];
+        f.read_exact(&mut hdr[..28])?;
+        let raw_be = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+        let (is_64, _) = is_thin_macho_magic(raw_be)
+            .ok_or_else(|| anyhow::anyhow!("invalid slice Mach-O magic {raw_be:#x}"))?;
+        let arch = if is_64 {
+            f.read_exact(&mut hdr[28..32])?;
+            let parsed = MachHeader64::<Endianness>::parse(&hdr[..32], 0)
+                .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O header: {e}"))?;
+            let endian = parsed
+                .endian()
+                .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O endianness: {e}"))?;
+            arch_name(parsed.cputype(endian), parsed.cpusubtype(endian))
+        } else {
+            let parsed = MachHeader32::<Endianness>::parse(&hdr[..28], 0)
+                .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O header: {e}"))?;
+            let endian = parsed
+                .endian()
+                .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O endianness: {e}"))?;
+            arch_name(parsed.cputype(endian), parsed.cpusubtype(endian))
+        };
+        archs.insert(arch);
+    }
+    Ok(archs.into_iter().collect())
+}
+
+pub fn macho_archs(path: &Path) -> Result<Vec<String>> {
+    let archs = macho_file_archs(path)?;
+    if archs.is_empty() {
+        Ok(vec!["arm64".to_string()])
+    } else {
+        Ok(archs)
+    }
+}
+
+/// Parse all dylib load commands (`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`,
+/// `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_UPWARD_DYLIB`) across every thin or fat Mach-O slice.
+pub fn parse_macho_dylib_loads_bytes(buf: &[u8]) -> Result<Vec<MachoDylibLoad>> {
+    let mut out = Vec::new();
+    for slice in extract_in_memory_slices(buf)? {
+        parse_single_macho_with_object(slice, None, None, Some(&mut out))?;
+    }
+    Ok(out)
+}
+
+/// Returns `true` if `bytes` begins with a Mach-O thin or universal fat magic number.
+pub fn is_macho_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let raw_be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    matches!(
+        raw_be,
+        MH_MAGIC_64 | MH_CIGAM_64 | MH_MAGIC | MH_CIGAM | FAT_MAGIC | FAT_MAGIC_64
+    )
+}
+
+/// Read ONLY header + load commands (`O(sizeofcmds)` via `File` + `Seek`) from a Mach-O file on
+/// disk and return its dylib load commands across all Thin / `FAT_MAGIC` / `FAT_MAGIC_64` slices.
+pub fn parse_macho_dylib_loads(path: &Path) -> Result<Vec<MachoDylibLoad>> {
+    let mut f = File::open(path).with_context(|| format!("opening Mach-O {}", path.display()))?;
+    let slices = enumerate_macho_file_slices(&mut f)?;
+    let mut out = Vec::new();
+    for (slice_off, slice_sz) in slices {
+        parse_single_macho_reader(
+            &mut f,
+            slice_off,
+            Some(slice_sz),
+            None,
+            None,
+            Some(&mut out),
+        )?;
+    }
+    Ok(out)
+}
+
+fn summarize_thin_macho_slice(
+    slice: &[u8],
+    member_name: Option<String>,
+) -> Result<MachoObjectSliceSummary> {
+    let mut uuids = BTreeSet::new();
+    let mut build_versions = Vec::new();
+    let mut dylib_loads = Vec::new();
+    let meta = parse_single_macho_with_object(
+        slice,
+        Some(&mut uuids),
+        Some(&mut build_versions),
+        Some(&mut dylib_loads),
+    )?;
+    Ok(MachoObjectSliceSummary {
+        member_name,
+        arch: meta.arch,
+        is_64: meta.is_64,
+        filetype: meta.filetype,
+        uuid: uuids.into_iter().next().map(|u| u.uuid),
+        build_versions,
+        dylib_loads,
+        section_count: meta.stats.section_count,
+        symbol_count: meta.stats.symbol_count,
+    })
+}
+
+fn is_archive_symdef_member(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"__.SYMDEF"
+            | b"__.SYMDEF SORTED"
+            | b"__.SYMDEF_64"
+            | b"__.SYMDEF_64 SORTED"
+            | b"/"
+            | b"//"
+            | b"/SYM64/"
+    )
+}
+
+fn summarize_archive_bytes(bytes: &[u8]) -> Result<Vec<MachoObjectSliceSummary>> {
+    let archive = ArchiveFile::parse(bytes)
+        .map_err(|e| anyhow::anyhow!("invalid static archive container: {e}"))?;
+    let mut slices = Vec::new();
+    for (idx, member_res) in archive.members().enumerate() {
+        if idx >= MAX_ARCHIVE_MEMBERS {
+            bail!("static archive exceeds maximum member limit ({MAX_ARCHIVE_MEMBERS})");
+        }
+        let member =
+            member_res.map_err(|e| anyhow::anyhow!("invalid static archive member {idx}: {e}"))?;
+        let raw_name = member.name();
+        if is_archive_symdef_member(raw_name) {
+            continue;
+        }
+        let data = member
+            .data(bytes)
+            .map_err(|e| anyhow::anyhow!("truncated static archive member {idx}: {e}"))?;
+        let name = String::from_utf8_lossy(raw_name).into_owned();
+        if data.len() >= 4
+            && is_thin_macho_magic(u32::from_be_bytes(data[0..4].try_into().unwrap())).is_some()
+        {
+            slices.push(summarize_thin_macho_slice(data, Some(name))?);
+        }
+    }
+    Ok(slices)
+}
+
+/// Inspect a thin Mach-O object/binary, Universal FAT binary, BSD/GNU static `.a` archive, or
+/// Universal FAT static archive using `object::read::{macho, archive}`.
+///
+/// Designed as the shared binary/archive metadata entry point for `xcloom-xray` and `xcloom-direct`.
+pub fn parse_macho_archive_or_object_summary(bytes: &[u8]) -> Result<MachoArchiveOrObjectSummary> {
+    if bytes.len() < 8 {
+        bail!("Mach-O/archive buffer too short ({} bytes)", bytes.len());
+    }
+
+    // 1. BSD / GNU static archive (`!<arch>\n`)
+    if ArchiveFile::parse(bytes).is_ok() {
+        let slices = summarize_archive_bytes(bytes)?;
+        let archs: BTreeSet<String> = slices.iter().map(|s| s.arch.clone()).collect();
+        return Ok(MachoArchiveOrObjectSummary {
+            kind: MachoContainerKind::StaticArchive,
+            archs: archs.into_iter().collect(),
+            member_count: slices.len(),
+            slices,
+        });
+    }
+
+    let raw_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    // 2. Universal FAT32 / FAT64 container (slices may be thin Mach-O binaries or `.a` archives)
+    if matches!(raw_be, FAT_MAGIC | FAT_MAGIC_64 | FAT_CIGAM | FAT_CIGAM_64) {
+        let raw_slices = extract_in_memory_slices(bytes)?;
+        let mut all_slices = Vec::new();
+        let mut saw_archive = false;
+        for slice in raw_slices {
+            if ArchiveFile::parse(slice).is_ok() {
+                saw_archive = true;
+                all_slices.extend(summarize_archive_bytes(slice)?);
+            } else {
+                all_slices.push(summarize_thin_macho_slice(slice, None)?);
+            }
+        }
+        let archs: BTreeSet<String> = all_slices.iter().map(|s| s.arch.clone()).collect();
+        return Ok(MachoArchiveOrObjectSummary {
+            kind: if saw_archive {
+                MachoContainerKind::FatStaticArchive
+            } else {
+                MachoContainerKind::FatBinary
+            },
+            archs: archs.into_iter().collect(),
+            member_count: all_slices.len(),
+            slices: all_slices,
+        });
+    }
+
+    // 3. Thin 32-bit or 64-bit Mach-O object/binary
+    let slice = summarize_thin_macho_slice(bytes, None)?;
+    let archs = vec![slice.arch.clone()];
+    Ok(MachoArchiveOrObjectSummary {
+        kind: MachoContainerKind::ThinObject,
+        archs,
+        member_count: 1,
+        slices: vec![slice],
+    })
+}

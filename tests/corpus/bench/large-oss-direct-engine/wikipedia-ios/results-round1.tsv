@@ -1,0 +1,9 @@
+config	scenario	worktree	wall_s	rc	engine	tasks	cacheable	hits	misses	uncached_s	fallback_reason	log
+native	A	wt1	60.48	0	xcodebuild	3726	0	0	0	638.2	-	<bench-root>/presets/wikipedia-ios/logs/native-A.log
+native	B	wt1	28.90	0	xcodebuild	155	0	0	0	14.2	-	<bench-root>/presets/wikipedia-ios/logs/native-B.log
+native	C	wt2	47.36	0	xcodebuild	3331	0	0	0	463.9	-	<bench-root>/presets/wikipedia-ios/logs/native-C.log
+native	D	wt2	29.46	0	xcodebuild	176	0	0	0	22.7	-	<bench-root>/presets/wikipedia-ios/logs/native-D.log
+xcloom	A	wt1	48.37	0	direct	402	402	77	325	-	-	<bench-root>/presets/wikipedia-ios/logs/xcloom-A.log
+xcloom	B	wt1	9.68	0	direct	234	234	234	0	-	-	<bench-root>/presets/wikipedia-ios/logs/xcloom-B.log
+xcloom	C	wt2	11.95	0	direct	311	311	311	0	-	-	<bench-root>/presets/wikipedia-ios/logs/xcloom-C.log
+xcloom	D	wt2	16.00	0	direct	234	234	220	14	-	-	<bench-root>/presets/wikipedia-ios/logs/xcloom-D.log

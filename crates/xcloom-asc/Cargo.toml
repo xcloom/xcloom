@@ -1,0 +1,47 @@
+[package]
+name = "xcloom-asc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "App Store Connect API client for certificate/profile provisioning, device registration, and TestFlight uploads."
+
+[lib]
+doctest = false
+
+[features]
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+ecdsa.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+libc.workspace = true
+md-5.workspace = true
+p256.workspace = true
+plist.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+x509-parser.workspace = true
+xcloom-core = { workspace = true, features = ["http-client"] }
+xcloom-sign.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net"] }
+xcloom-test-support.workspace = true

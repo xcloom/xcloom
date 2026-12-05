@@ -1,0 +1,5 @@
+#include "Shared.xcconfig"
+CONFIG_LABEL = release
+ENV_SUFFIX[sdk=iphoneos*] = device
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = RELEASE \
+    EXTRA_CONTINUED

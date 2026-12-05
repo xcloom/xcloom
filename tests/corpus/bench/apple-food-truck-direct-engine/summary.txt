@@ -1,0 +1,11 @@
+
+scenario                                native                          xcloom-xcodebuild               xcloom                          
+A     cold, empty cache (wt1)           22.61s(22.55-22.87) 0/0 t=507   21.40s(21.26-21.80) 0/303 t=430 26.41s(26.24-26.92) 2/9 t=11    
+B     no-change rebuild (wt1)           2.44s(2.40-2.68) 0/0 t=7        2.59s(2.50-3.47) 0/0 t=7        0.06s(0.06-0.07) 8/0 t=8        
+H     no-change handoff env (wt1)       3.80s(3.76-3.95) 0/0 t=18       1.93s(1.87-1.98) 0/0 t=0        0.06s(0.06-0.06) 8/0 t=8        
+C     first build, new worktree (wt2)   22.82s(22.70-22.90) 0/0 t=281   20.75s(20.75-21.09) 77/0 t=204  0.25s(0.25-0.26) 10/0 t=10      
+D     1-line edit, full .app (wt2)      3.81s(3.79-3.98) 0/0 t=23       4.11s(4.10-4.43) 0/4 t=21       1.02s(0.97-1.08) 6/2 t=8        
+Hot1  first 1-line edit .dylib patch    -                               -                               2.97s(2.87-3.15) (2774/174/1 ms)
+Hot   warm 1-line edit .dylib patch     -                               -                               0.37s(0.36-0.40) (170/174/1 ms) 
+
+cell = median wall (min-max) over 3 rounds, cache hits/misses, tasks (t); Hot1/Hot show compile/link/sign ms from the median-wall round (round 3)

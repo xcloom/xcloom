@@ -1,0 +1,160 @@
+name: "XCLoom iOS CI"
+description: "Run cached iOS and macOS builds, archives, TestFlight uploads, or runner-signed PR OTA previews on XCLoom"
+inputs:
+  url:
+    description: "XCLoom server URL (defaults to https://cloud.xcloom.dev; must be https:// behind a TLS reverse proxy)"
+    required: false
+    default: "https://cloud.xcloom.dev"
+  token:
+    description: "XCLoom slot bearer token. Optional when the repository is connected through the XCLoom GitHub App with permissions: id-token: write; passed via XCLOOM_TOKEN, never argv."
+    required: false
+    default: ""
+  oidc:
+    description: "GitHub Actions OIDC authentication mode (auto | true | false; default: auto, exchanges the GitHub Actions ID token when token is omitted)"
+    required: false
+    default: "auto"
+  mode:
+    description: "build | archive | testflight"
+    required: false
+    default: "build"
+  ref:
+    description: "Git ref to build"
+    required: false
+    default: "HEAD"
+  scheme:
+    description: "Optional Xcode scheme override"
+    required: false
+    default: ""
+  platform:
+    description: "Optional target platform (ios, ios-simulator, macos, visionos, tvos, watchos). Defaults to ios when preview signing inputs are provided."
+    required: false
+    default: ""
+  trigger:
+    description: "Trigger label shown in XCLoom UI"
+    required: false
+    default: "github-actions"
+  install-url:
+    description: "Installer script URL used when xcloom is not already on PATH"
+    required: false
+    default: "https://raw.githubusercontent.com/xcloom/xcloom/main/install.sh"
+  version:
+    description: "Optional XCLoom release tag to install when xcloom is not already on PATH (passed as XCLOOM_VERSION, e.g. v0.10.0)"
+    required: false
+    default: ""
+  untrusted-pr:
+    description: "Pass --untrusted-pr to xcloom build --remote (auto|true|false; default: auto, enabled automatically on fork PRs)"
+    required: false
+    default: "auto"
+  allow-fork-signing:
+    description: "Explicitly allow local preview signing on pull_request_target or fork PRs (default: false)"
+    required: false
+    default: "false"
+  download-app:
+    description: "Optional directory where the unsigned .app bundle from mode=build is downloaded and unpacked"
+    required: false
+    default: ""
+  preview-p12-base64:
+    description: "Base64-encoded PKCS#12 (.p12) signing keystore (GitHub Secret; stays on this runner)"
+    required: false
+    default: ""
+  preview-p12-password:
+    description: "Password for preview-p12-base64 (GitHub Secret; passed only via XCLOOM_P12_PASSWORD env var to xcloom preview, never argv)"
+    required: false
+    default: ""
+  preview-cert-base64:
+    description: "Base64-encoded PEM/DER signing certificate (alternative to preview-p12-base64; stays on this runner)"
+    required: false
+    default: ""
+  preview-key-base64:
+    description: "Base64-encoded PEM/DER private key for preview-cert-base64 (stays on this runner)"
+    required: false
+    default: ""
+  preview-profile-base64:
+    description: "Base64-encoded .mobileprovision provisioning profile (stays on this runner)"
+    required: false
+    default: ""
+  allow-asc-writes:
+    description: "Allow App Store Connect write operations such as TestFlight upload (auto | true | false; default: auto, enabled when mode is testflight)"
+    required: false
+    default: "auto"
+  preview-relay-url:
+    description: "Optional public HTTPS OTA relay base URL. Leave empty to upload signed previews directly to XCLoom Cloud (${url}/v1/previews) when a Cloud token is active; falls back to https://relay.xcloom.dev otherwise."
+    required: false
+    default: ""
+  preview-relay-token:
+    description: "Optional bearer token for preview-relay-url (falls back to XCLOOM_TOKEN on trusted relay.xcloom.dev)"
+    required: false
+    default: ""
+  preview-bundle-id-suffix:
+    description: "Bundle ID suffix applied when signing the side-by-side preview app"
+    required: false
+    default: ".dev"
+  preview-qr-comment:
+    description: "Post or update a sticky pull request comment with the install link and QR code (true | auto | false; auto skips github-actions[bot] when OIDC is active and the preview is registered with XCLoom Cloud so xcloom[bot] owns the PR card)"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token (typically secrets.GITHUB_TOKEN or github.token) used to post or update the PR preview comment"
+    required: false
+    default: ""
+  xray:
+    description: "Upload app binary size X-Ray report to XCLoom Cloud (auto | true | false; default: auto, runs when an .app/.ipa is locally available and not already uploaded by the worker)"
+    required: false
+    default: "auto"
+  preflight:
+    description: "Run offline App Store ITMS-* preflight on a signed .ipa and upload the summary to XCLoom Cloud (auto | true | false; default: auto)"
+    required: false
+    default: "auto"
+outputs:
+  build-id:
+    description: "Remote XCLoom build ID"
+    value: ${{ steps.xcloom.outputs.build-id }}
+  mac-seconds:
+    description: "Measured Apple-toolchain mac_seconds reported by the build"
+    value: ${{ steps.xcloom.outputs.mac-seconds }}
+  cache-hit-rate:
+    description: "Compilation cache hit rate reported by the build"
+    value: ${{ steps.xcloom.outputs.cache-hit-rate }}
+  install-url:
+    description: "HTTPS OTA preview install page URL (set when preview signing inputs are provided)"
+    value: ${{ steps.xcloom.outputs.install-url }}
+  itms-url:
+    description: "Direct itms-services:// OTA install URL (set when preview signing inputs are provided)"
+    value: ${{ steps.xcloom.outputs.itms-url }}
+  downloaded-app-path:
+    description: "Path to the unpacked unsigned .app bundle (set when download-app or preview signing is used)"
+    value: ${{ steps.xcloom.outputs.downloaded-app-path }}
+runs:
+  using: "composite"
+  steps:
+    - id: xcloom
+      name: Run XCLoom build
+      shell: bash
+      env:
+        XCLOOM_URL: ${{ inputs.url }}
+        XCLOOM_TOKEN: ${{ inputs.token }}
+        INPUT_OIDC: ${{ inputs.oidc }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_REF: ${{ inputs.ref }}
+        INPUT_TRIGGER: ${{ inputs.trigger }}
+        INPUT_SCHEME: ${{ inputs.scheme }}
+        INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_DOWNLOAD_APP: ${{ inputs.download-app }}
+        INPUT_PREVIEW_P12_BASE64: ${{ inputs.preview-p12-base64 }}
+        INPUT_PREVIEW_P12_PASSWORD: ${{ inputs.preview-p12-password }}
+        INPUT_PREVIEW_CERT_BASE64: ${{ inputs.preview-cert-base64 }}
+        INPUT_PREVIEW_KEY_BASE64: ${{ inputs.preview-key-base64 }}
+        INPUT_PREVIEW_PROFILE_BASE64: ${{ inputs.preview-profile-base64 }}
+        INPUT_PREVIEW_RELAY_URL: ${{ inputs.preview-relay-url }}
+        INPUT_PREVIEW_RELAY_TOKEN: ${{ inputs.preview-relay-token }}
+        INPUT_PREVIEW_BUNDLE_ID_SUFFIX: ${{ inputs.preview-bundle-id-suffix }}
+        INPUT_PREVIEW_QR_COMMENT: ${{ inputs.preview-qr-comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        XCLOOM_INSTALL_URL: ${{ inputs.install-url }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_UNTRUSTED_PR: ${{ inputs.untrusted-pr }}
+        INPUT_ALLOW_FORK_SIGNING: ${{ inputs.allow-fork-signing }}
+        INPUT_ALLOW_ASC_WRITES: ${{ inputs.allow-asc-writes }}
+        INPUT_XRAY: ${{ inputs.xray }}
+        INPUT_PREFLIGHT: ${{ inputs.preflight }}
+      run: bash "${{ github.action_path }}/deploy/github-actions/xcloom/run.sh"

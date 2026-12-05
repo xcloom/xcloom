@@ -1,0 +1,79 @@
+[package]
+name = "xcloom-direct"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Direct Apple build engine with Swift/Clang dependency planning, CAS integration, and Metal shader compilation."
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+percent-encoding.workspace = true
+plist.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+xcloom-asc.workspace = true
+xcloom-car.workspace = true
+xcloom-core.workspace = true
+xcloom-pack.workspace = true
+xcloom-sign.workspace = true
+xcloom-sim.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+xcloom-test-support.workspace = true
+
+[[test]]
+name = "direct_incremental_metamorphic_oracle"
+path = "tests/direct_incremental_metamorphic_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_perfile_abi_oracle"
+path = "tests/direct_perfile_abi_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "parser_differential_oracle"
+path = "tests/parser_differential_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_swift_abi_and_widget_release"
+path = "tests/direct_swift_abi_and_widget_release.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_explicit_modules_oracle"
+path = "tests/direct_explicit_modules_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_swift_testing_oracle"
+path = "tests/direct_swift_testing_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_xcodegen_macos_min_os_oracle"
+path = "tests/direct_xcodegen_macos_min_os_oracle.rs"
+required-features = ["oracle-tests"]

@@ -1,0 +1,3 @@
+# Rust edition 2024 with the 2021 formatting style: the 2024 style re-sorts imports and
+# re-wraps lines in most files. Switching is one `cargo fmt` commit on its own.
+style_edition = "2021"

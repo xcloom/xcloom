@@ -1,0 +1,101 @@
+{
+  "errors" : [
+
+  ],
+  "values" : [
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "children" : [
+                {
+                  "kind" : "test",
+                  "name" : "insideDisabled()"
+                }
+              ],
+              "kind" : "class",
+              "name" : "DisabledSuite"
+            },
+            {
+              "children" : [
+                {
+                  "kind" : "test",
+                  "name" : "testLegacyExpectedFailure()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "testLegacyPass()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "testLegacySkip()"
+                }
+              ],
+              "kind" : "class",
+              "name" : "LegacyTests"
+            },
+            {
+              "children" : [
+                {
+                  "kind" : "test",
+                  "name" : "addsCorrectly()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "failing()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "knownIssueIntermittentNotRecorded()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "knownIssueNotRecordedFails()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "knownIssuePasses()"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "param(_:)"
+                },
+                {
+                  "kind" : "test",
+                  "name" : "skipped()"
+                }
+              ],
+              "kind" : "class",
+              "name" : "MathSuite"
+            },
+            {
+              "children" : [
+                {
+                  "children" : [
+                    {
+                      "kind" : "test",
+                      "name" : "nested()"
+                    }
+                  ],
+                  "kind" : "suite",
+                  "name" : "Inner"
+                }
+              ],
+              "kind" : "class",
+              "name" : "Outer"
+            },
+            {
+              "kind" : "test",
+              "name" : "freeFunction()"
+            }
+          ],
+          "kind" : "target",
+          "name" : "LibTests"
+        }
+      ],
+      "kind" : "plan",
+      "name" : "Lib-Package"
+    }
+  ]
+}

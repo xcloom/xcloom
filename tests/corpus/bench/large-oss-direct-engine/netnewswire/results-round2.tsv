@@ -1,0 +1,9 @@
+config	scenario	worktree	wall_s	rc	engine	tasks	cacheable	hits	misses	uncached_s	fallback_reason	log
+native	A	wt1	23.22	0	xcodebuild	1902	0	0	0	200.7	-	<bench-root>/presets/netnewswire/logs/native-A.log
+native	B	wt1	15.18	0	xcodebuild	65	0	0	0	8.0	-	<bench-root>/presets/netnewswire/logs/native-B.log
+native	C	wt2	22.47	0	xcodebuild	1641	0	0	0	199.0	-	<bench-root>/presets/netnewswire/logs/native-C.log
+native	D	wt2	14.29	0	xcodebuild	83	0	0	0	11.9	-	<bench-root>/presets/netnewswire/logs/native-D.log
+xcloom	A	wt1	14.23	0	direct	70	70	14	56	-	-	<bench-root>/presets/netnewswire/logs/xcloom-A.log
+xcloom	B	wt1	0.51	0	direct	44	44	44	0	-	-	<bench-root>/presets/netnewswire/logs/xcloom-B.log
+xcloom	C	wt2	1.60	0	direct	58	58	54	4	-	-	<bench-root>/presets/netnewswire/logs/xcloom-C.log
+xcloom	D	wt2	3.46	0	direct	44	44	41	3	-	-	<bench-root>/presets/netnewswire/logs/xcloom-D.log

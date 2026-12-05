@@ -1,0 +1,9 @@
+config	scenario	worktree	wall_s	rc	engine	tasks	cacheable	hits	misses	uncached_s	fallback_reason	log
+native	A	wt1	82.79	0	xcodebuild	5865	0	0	0	1059.8	-	<bench-root>/presets/signal-ios/logs/native-A.log
+native	B	wt1	10.27	0	xcodebuild	43	0	0	0	2.2	-	<bench-root>/presets/signal-ios/logs/native-B.log
+native	C	wt2	125.34	0	xcodebuild	5470	0	0	0	2125.1	-	<bench-root>/presets/signal-ios/logs/native-C.log
+native	D	wt2	33.46	0	xcodebuild	89	0	0	0	49.9	-	<bench-root>/presets/signal-ios/logs/native-D.log
+xcloom	A	wt1	99.34	0	direct	305	305	5	300	-	-	<bench-root>/presets/signal-ios/logs/xcloom-A.log
+xcloom	B	wt1	2.12	0	direct	70	70	70	0	-	-	<bench-root>/presets/signal-ios/logs/xcloom-B.log
+xcloom	C	wt2	5.31	0	direct	75	75	75	0	-	-	<bench-root>/presets/signal-ios/logs/xcloom-C.log
+xcloom	D	wt2	14.95	0	direct	70	70	68	2	-	-	<bench-root>/presets/signal-ios/logs/xcloom-D.log

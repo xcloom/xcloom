@@ -1,0 +1,1 @@
+{"sdk": "macosx", "platform": "macos", "expect_fallback": "macos-bundle-layout", "or_delegated": "MacKitCore"}

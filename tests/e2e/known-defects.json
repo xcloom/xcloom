@@ -1,0 +1,4 @@
+{
+  "description": "Defects already filed against main. Annotation only: a matching failure is still a FAIL and still fails the tier. When a listed check passes everywhere it ran, the summary prints a NOTE so the entry can be removed.",
+  "defects": []
+}

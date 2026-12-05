@@ -1,0 +1,319 @@
+# xcodebuild output recorded from Xcode 27.2 (build 27B52) on macOS, arm64.
+# Command: xcodebuild build -project BenchShowcase.xcodeproj -scheme BenchShowcase -configuration Debug
+#   -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+# Project: tests/fixtures/bench-showcase after `xcodegen generate`, cold DerivedData.
+# Only the unindented lines are kept (indented command lines and blank lines dropped);
+# the capture directory is replaced by /tmp/xcloom-capture. Re-record after an Xcode upgrade.
+Command line invocation:
+Build settings from command line:
+Resolve Package Graph
+Resolved source packages:
+2026-12-03 11:15:58.805 xcodebuild[11055:413362263] [MT] IDESchemeActionsInvocationRecord: Device <DVTiOSDeviceSimulatorPlaceholder: 0x9e54d1b80 (Any iOS Simulator Device | undefined_arch)> is missing operatingSystemVersion, operatingSystemVersionWithBuildNumber.
+ComputePackagePrebuildTargetDependencyGraph
+Prepare packages
+CreateBuildRequest
+SendProjectDescription
+CreateBuildOperation
+ComputeTargetDependencyGraph
+note: Building targets in dependency order
+note: Target dependency graph (4 targets)
+GatherProvisioningInputs
+CreateBuildDescription
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -v -E -dM -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.2.sdk -x c -c /dev/null
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc --version
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/usr/bin/actool --print-asset-tag-combinations --output-format xml1 /tmp/xcloom-capture/showcase/App/Assets.xcassets
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld -version_details
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/usr/bin/actool --version --output-format xml1
+Build description signature: bd20e3bb46a15a3b01bc7c43252ecc3d
+Build description path: /tmp/xcloom-capture/dd/Build/Intermediates.noindex/XCBuildData/bd20e3bb46a15a3b01bc7c43252ecc3d.xcbuilddata
+CreateBuildDirectory /tmp/xcloom-capture/dd/CompilationCache.noindex
+CreateBuildDirectory /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules
+CreateBuildDirectory /tmp/xcloom-capture/dd/ModuleCache.noindex
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Products
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Intermediates.noindex
+ClangStatCache /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang-stat-cache /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.2.sdk /tmp/xcloom-capture/dd/SDKStatCaches.noindex/iphonesimulator27.2-24B8118-9aa026f88bf9ed31cff8761912ac5bd1cc78df9d8a9de6526dea716b1c70fd8e.sdkstatcache
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase-e870a55417f7d936bb34d248d64c648d-VFS-iphonesimulator/all-product-headers.yaml
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Intermediates.noindex/PrecompiledHeaders
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ExplicitPrecompiledModules
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Intermediates.noindex/EagerLinkingTBDs/Debug-iphonesimulator
+CreateBuildDirectory /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/PackageFrameworks
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders-b.build/empty-ShowcaseShaders_ShowcaseShaders.plist (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders-b.build/ShowcaseShaders_ShowcaseShaders.DependencyMetadataFileList (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+MkDir /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders.bundle (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders-b.build/ShowcaseShaders_ShowcaseShaders.DependencyStaticMetadataFileList (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/ShowcaseShaders.DependencyStaticMetadataFileList (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/ShowcaseShaders.DependencyMetadataFileList (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/ShowcaseShaders.modulemap (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders_const_extract_protocols.json (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.SwiftFileList (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.SwiftConstValuesFileList (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.LinkFileList (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders-OutputFileMap.json (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/DerivedSources/resource_bundle_accessor.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/empty-BenchShowcase.plist (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase_const_extract_protocols.json (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.SwiftFileList (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.SwiftConstValuesFileList (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.LinkFileList (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase-OutputFileMap.json (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase.hmap (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase.DependencyStaticMetadataFileList (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase.DependencyMetadataFileList (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-project-headers.hmap (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-own-target-headers.hmap (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-generated-files.hmap (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-all-target-headers.hmap (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-all-non-framework-target-headers.hmap (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-DebugDylibPath-normal-arm64.txt (in target 'BenchShowcase' from project 'BenchShowcase')
+WriteAuxiliaryFile /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-DebugDylibInstallName-normal-arm64.txt (in target 'BenchShowcase' from project 'BenchShowcase')
+MkDir /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app (in target 'BenchShowcase' from project 'BenchShowcase')
+Copy /tmp/xcloom-capture/dd/Build/Intermediates.noindex/GeneratedModuleMaps-iphonesimulator/ShowcaseShaders.modulemap /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/ShowcaseShaders.modulemap (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+ProcessInfoPlistFile /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders.bundle/Info.plist /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders-b.build/empty-ShowcaseShaders_ShowcaseShaders.plist (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+CompileMetalFile /tmp/xcloom-capture/showcase/Packages/ShowcaseShaders/Sources/ShowcaseShaders/RippleShader.metal (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftDriver ShowcaseShaders normal arm64 com.apple.xcode.tools.swift.compiler (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+MetalLink /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders.bundle/default.metallib (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+RegisterExecutionPolicyException /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders.bundle (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+Touch /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders.bundle (in target 'ShowcaseShaders_ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdbool-BM26OAI137MF3SNWP9C38XD6U.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ptrauth-EH03TK0Z93MVHKIS05OV6ACJV.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/SwiftShims-9CHEAL2FAE6GLZYR69N62H4ZL.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_AvailabilityInternal-6QX48J9FO09YOGGD7AT5N2G9B.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ptrcheck-EI84G4C863LB9MEA30N1OUA7Z.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stddef-FL7GUSSA9RC0LO51XB95XXGK.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdarg-95AYX2KTB2WOWBEPW6LXPXNMZ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_float-AZ15L4HGOS7XDJ43MHTK9X9J1.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_SwiftConcurrencyShims-5E4HTF5SW1EMGI175Q35X0HVW.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/DeveloperToolsSupport-BA327P2MEB6L6L9MC52NBRJOZ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_DarwinFoundation1-8388M69KHE1NVHDRIDY0ZXK34.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_limits-C6GA5LU9Q8F37C7BJEPW69SMX.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_DarwinFoundation2-2FXOAF7JJ3NB0ARQ2LIOHR54B.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_tgmath-7D5M8JSXO2OMFWX7HOFP89CPY.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdint-CVWVVUTYWL01UJGGFDKYQRNVE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/string_h-7IIOAFM29ENKS9409RR5BY4GC.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/sys_types-B6NXAL6PF3RCNV46VJK0TLCDE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_intrinsics-56XHNZP7NBPXHYFBWA7XT43WF.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdatomic-GDUXMFBQRJ0FSC3N26PJX0GB.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_DarwinFoundation3-2IA0H8JKXKAROPVMNP3AIXM06.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_inttypes-7FDLT9Z4XREURQEA94QRKL8K7.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Darwin-6OB5GC5ZN9YMSPD4LUNVPUSN7.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/simd-1ZTWXLBPIXGO4NB83B7FIW84P.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/MachO-UJMKR8OIEUBSX9VQXTIVA6UX.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ObjectiveC-7LC1JXWHRITVFMEXBHCRSA877.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/os_object-AWKQCYLMKMN5ZJMQWFXATAZAO.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/os_workgroup-21LDNE2BWQFE9R13SO8MID8EA.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Spatial-7CFE86VAU6JBQ6JZUD9ADFZSE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Dispatch-DT19LIMC6KHQ4AZQHFQDPD9GO.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/XPC-8S7PZO9X3X5S2W3OM63CYJ58Q.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreFoundation-8OAQU0J48S9W2W9IS4DIMAWQS.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/os-5UUSJYZIGGVWOC2ENRUYORVH3.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CFNetwork-F1CVPU07J7AUHDXI8URRD8L53.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Security-3XYTCNA33WZCOW3BDAYZWQZJ5.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreAudioTypes-47RRYWZB2M32OPSUUTPNS78BY.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreGraphics-6ISXYGNQDGC1AHKVF0AU10T4H.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreAudio-DUTFWALULJXAWK0B69LW3MDPL.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Foundation-DZ6THJ06VILNPSPO40L8TWXYJ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ImageIO-840WHBK90OXGXOFA3LQRZ6BU.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreText-1XY1ZVTQKYI3PJEA80GLBATQ8.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/IOSurface-E6KVVG0BOGMRC8ZZQH1AGIG22.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/OSLog-5CGQZQT1VIBDRJ1IKRJ57YSQJ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UniformTypeIdentifiers-AIT3I7Q2KHPZG5Q55BF7LGRUT.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Accessibility-653GGIKVW9WQB5STCBFDCHBUU.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreData-COOTREAE3ZWNDF0N0QPFXDHEC.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_LocationEssentials-9JU4I2XU28SKT9BNOINS87SSN.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UserNotifications-CMGQ2AXXON40HXMHIU22VQRL7.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreTransferable-227ZQSLSJ6W1J8LQG8Y19YU0V.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Symbols-A3S16CQ63253LZH2FIRU2FUOY.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UIUtilities-13X25FBE3X3I7IU4APGSKXQPG.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/OpenGLES-6QJJZ7RJGID8KG1HX15BIJQ2X.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/DataDetection-8KJJ1B77FG0CTDYUPSOVR5POQ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/FileProvider-36TD8862MCMMDNYL24QK53LXY.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Metal-PAHUOP1G11ZGCEO0CWCNQPT1.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreLocation-9SUZH1G0ZZHPSX2GBAFIVMKB.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreMotion-31PKD6K0VIP1DVR4K2GXEGKKB.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreVideo-FGZP8GQLHAG1DQN2Z62OK6ZS.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreMedia-6ZYHMELSL6HR74F7F9SOMJT7Z.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreImage-AXGCLTHXKLXVUNIRJZPTLPA0H.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/QuartzCore-ACKYB5D9U4L1RMVMD3KRYDIPZ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/SwiftUICore-ALOMKG8SD44HGVTWM8J774BD2.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UIKit-9GJBJKLDRRS6QKXQ2WPAWVXBN.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/SwiftUI-9EPO35J9I1D2L7IU1VZM4XNDH.pcm
+SwiftCompile normal arm64 Compiling\ ShowcaseShaders.swift /tmp/xcloom-capture/showcase/Packages/ShowcaseShaders/Sources/ShowcaseShaders/ShowcaseShaders.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftCompile normal arm64 /tmp/xcloom-capture/showcase/Packages/ShowcaseShaders/Sources/ShowcaseShaders/ShowcaseShaders.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftEmitModule normal arm64 Emitting\ module\ for\ ShowcaseShaders (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftCompile normal arm64 (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftCompile normal arm64 Compiling\ resource_bundle_accessor.swift /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/DerivedSources/resource_bundle_accessor.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftCompile normal arm64 /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/DerivedSources/resource_bundle_accessor.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftDriverJobDiscovery normal arm64 Emitting module for ShowcaseShaders (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftDriver\ Compilation\ Requirements ShowcaseShaders normal arm64 com.apple.xcode.tools.swift.compiler (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftMergeGeneratedHeaders /tmp/xcloom-capture/dd/Build/Intermediates.noindex/GeneratedModuleMaps-iphonesimulator/ShowcaseShaders-Swift.h /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders-Swift.h (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders.swiftmodule/arm64-apple-ios-simulator.swiftmodule /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.swiftmodule (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders.swiftmodule/arm64-apple-ios-simulator.swiftdoc /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.swiftdoc (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders.swiftmodule/arm64-apple-ios-simulator.abi.json /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.abi.json (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders.swiftmodule/Project/arm64-apple-ios-simulator.swiftsourceinfo /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ShowcaseShaders.build/Debug-iphonesimulator/ShowcaseShaders-t.build/Objects-normal/arm64/ShowcaseShaders.swiftsourceinfo (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+MkDir /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/assetcatalog_output/thinned (in target 'BenchShowcase' from project 'BenchShowcase')
+MkDir /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/assetcatalog_output/unthinned (in target 'BenchShowcase' from project 'BenchShowcase')
+GenerateAssetSymbols /tmp/xcloom-capture/showcase/App/Assets.xcassets (in target 'BenchShowcase' from project 'BenchShowcase')
+/* com.apple.actool.compilation-results */
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/DerivedSources/GeneratedAssetSymbols-Index.plist
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/DerivedSources/GeneratedAssetSymbols.h
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/DerivedSources/GeneratedAssetSymbols.swift
+CompileAssetCatalogVariant thinned /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app /tmp/xcloom-capture/showcase/App/Assets.xcassets (in target 'BenchShowcase' from project 'BenchShowcase')
+/* com.apple.actool.compilation-results */
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/assetcatalog_generated_info.plist_thinned
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/assetcatalog_output/thinned/AppIcon60x60@2x.png
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/assetcatalog_output/thinned/AppIcon76x76@2x~ipad.png
+/tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/assetcatalog_output/thinned/Assets.car
+LinkAssetCatalog /tmp/xcloom-capture/showcase/App/Assets.xcassets (in target 'BenchShowcase' from project 'BenchShowcase')
+note: Emplaced /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/Assets.car (in target 'BenchShowcase' from project 'BenchShowcase')
+note: Emplaced /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/AppIcon76x76@2x~ipad.png (in target 'BenchShowcase' from project 'BenchShowcase')
+note: Emplaced /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/AppIcon60x60@2x.png (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Compiling resource_bundle_accessor.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftDriver BenchShowcase normal arm64 com.apple.xcode.tools.swift.compiler (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ptrcheck-DSEXPXP4EA8S1QAIDDTV4YVLO.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdbool-36ZH2JLF8PY2EKZEKAVSHS6OE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stddef-2X7D94KKCGG14MC4DDN5QU9QD.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_AvailabilityInternal-7ERFEB4J4Y3HU68HXOLJPPSIS.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ptrauth-IZ1WZAMUEQUOG478OVDYDZYH.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_SwiftConcurrencyShims-35X0RWP9ZMF71HRMMSZFRUID2.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/SwiftShims-D5QYZS3Z3PEEYFI65XAIAG4UH.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_float-3OITOPSDUGRI6W0PSDI85QBZT.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdarg-1BMY00BYV3LACYCOWR94U99JR.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/DeveloperToolsSupport-B996JU4LD3QIKROY1HLNLDB3Q.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_DarwinFoundation1-E6T0EG4M411NKXX01Y8PJ0272.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ExtensionFoundation-1YWF7M2SGQWTW2T9053X1CFF0.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_limits-813G2XV33KOPWHQX4NO7PRMAP.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_DarwinFoundation2-7JFCMRT2Q8CC5KDA8KJAKEXRD.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdint-5STTNPDQIG96YDGKBI91FFQ3.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/sys_types-BSDFVHG37R0Q8WZMVJTY9AS45.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_tgmath-1NL1HZPWOTTD22JAPBRG397JX.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/string_h-6XL8336HZNCCAR7PEHIRDQO1Z.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_DarwinFoundation3-B3JOCMHHPV8YYDNNYSDYRBLZ2.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_intrinsics-1SX1I9U390D7MASKUXPRUYIWE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_stdatomic-AB26SX0O0DKVE8FOTSS60NTRF.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_Builtin_inttypes-69ZPJRUEL7PDOHJ87B4PMVB9W.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Darwin-4IZNC8LFIJ6QJ2Y9I4SK0KDMG.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/simd-BR3N759TP86BP8J6A40EJ1HKY.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/MachO-65QA6QMMLW01EBS05GL2AATL7.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ObjectiveC-4OBE85ZLCE3A6C8JP1ODNOWIN.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/os_object-A4NKSZP7EUZP5Q6Z315VCDX7.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/os_workgroup-1260MBDY7GFRP1RWZNSNRVC79.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Spatial-ATCQ3Q0QXPVMRGNP1ARCR332K.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Dispatch-8B5D3LM40B8JFEPLVQ4R7IY52.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreFoundation-22P1LIOBMJUQKVYB7JIUZAZTM.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/XPC-5LQUAPTZVBICJMD9XLMEYR3FO.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/dnssd-1IVEZEMZ9926R75QK8ZBHO5YX.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/os-BO8G5O6IFUB0GLOPQZTFRGEX4.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CFNetwork-C2X6DEJPVN77IAA180KSBT1IT.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreGraphics-2W0SDBJTF784P7UW32VIUXUE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Security-E8EWI2K7UVXCU4I0PS4NN2WSE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreAudioTypes-AJW1J1BR80ECUQVWFR1GQ14JW.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreAudio-7EXK0K7HUV5G2DV35QSOU9OZ0.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Foundation-CL83URI8XDTZG3XMJX4OU6LDZ.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/ImageIO-9MT5HMU6N23CNKLICU3KJRUJ5.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreText-36APBD6U006EPXJGODJMKGW2R.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/AppIntentsTypeSupport-2T9X274KNWL5TA5KLRZUXWFBT.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Symbols-AJ7JAF3X8P999CL3E960UW90Z.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Network-AMQJ5WUIXDOSRBE2ZMUEKG5PP.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Accessibility-RF782J9EFF1MTT4OR3UX8OIA.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/_LocationEssentials-8NKDLGMNA5DZ7ILQ8LM5ESAPY.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/OpenGLES-BNUPV6JJAB9NHI37091PJQN9J.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreTransferable-CDM4XHIEO7QTLQMH8OUXCZUAH.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreData-1IUMRKSPVQZVIV4GO1QHCABCK.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UIUtilities-AN0D9XDKVE0BPIDVGF74Q3VTC.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/OSLog-EA7O7V02FGFMGSIXCSOUPKPUE.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UniformTypeIdentifiers-EI9BXU81P45C333EGY2E1MD44.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/DataDetection-5H90WZTF7MTAQ0XSSH0P0BK3A.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/FileProvider-E4CVS6ZBZP3L0A8GH7KVYFLCR.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UserNotifications-4J0GNZAB0AEFYBM01FUES2794.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/AppIntents-5R1FTVMZ6Y35D45VGVEUSQUIB.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/IOSurface-8Z1NDG5AEG93YDM6NJDHIYS0T.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/RelevanceKit-ACQCMWNVQS98UI13835BEE9MO.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreSpotlight-72EQ7K92AC66Y9S59A76NDL5F.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/Metal-62UAL7NIFFZWYUBXGCZFZ6S6P.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreLocation-D2II7DNW2MGWQ62RJG7QA3KSP.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreMotion-7W4YSDEC8QXVYU0HEZVPRHOI7.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreVideo-AZDG3VMWY03Y7MZZKVHENSQQ2.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/QuartzCore-8HDOI0E14YMLR6G8CE5484LTV.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreMedia-7EG4AXR3QOG01S93DLZCYVM54.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/CoreImage-7O19LPQHQ8D2V4S8J0XRBKFBL.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/SwiftUICore-1AV3YM7C3SE7XDWGFHFX8YNW5.pcm
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/UIKit-UWEGBO5G8L77EZRE7KO68151.pcm
+SwiftDriverJobDiscovery normal arm64 Compiling ShowcaseShaders.swift (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+SwiftDriver\ Compilation ShowcaseShaders normal arm64 com.apple.xcode.tools.swift.compiler (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+Ld /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders.o normal (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+ExtractAppIntentsMetadata (in target 'ShowcaseShaders' from project 'ShowcaseShaders')
+2026-12-03 11:16:10.518 appintentsmetadataprocessor[11743:413365862] Starting App Intents metadata extraction
+2026-12-03 11:16:10.591 appintentsmetadataprocessor[11743:413365862] Extracted no relevant App Intents symbols, skipping writing output
+CpResource /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/PrivacyInfo.xcprivacy /tmp/xcloom-capture/showcase/App/PrivacyInfo.xcprivacy (in target 'BenchShowcase' from project 'BenchShowcase')
+Ld /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/__preview.dylib normal (in target 'BenchShowcase' from project 'BenchShowcase')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/ShowcaseShaders_ShowcaseShaders.bundle /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/ShowcaseShaders_ShowcaseShaders.bundle (in target 'BenchShowcase' from project 'BenchShowcase')
+ProcessInfoPlistFile /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/Info.plist /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/empty-BenchShowcase.plist (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftExplicitDependencyGeneratePcm arm64 /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules/SwiftUI-711VOPGKH0MPQH3HV3UM1X0N1.pcm
+SwiftCompile normal arm64 Compiling\ StaticFormView.swift /tmp/xcloom-capture/showcase/App/StaticFormView.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 /tmp/xcloom-capture/showcase/App/StaticFormView.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftEmitModule normal arm64 Emitting\ module\ for\ BenchShowcase (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 Compiling\ ShowcaseIntent.swift /tmp/xcloom-capture/showcase/App/ShowcaseIntent.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 /tmp/xcloom-capture/showcase/App/ShowcaseIntent.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 Compiling\ BenchShowcaseApp.swift /tmp/xcloom-capture/showcase/App/BenchShowcaseApp.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 /tmp/xcloom-capture/showcase/App/BenchShowcaseApp.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 Compiling\ AnimatedShaderView.swift /tmp/xcloom-capture/showcase/App/AnimatedShaderView.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 /tmp/xcloom-capture/showcase/App/AnimatedShaderView.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 Compiling\ GeneratedAssetSymbols.swift /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/DerivedSources/GeneratedAssetSymbols.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftCompile normal arm64 /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/DerivedSources/GeneratedAssetSymbols.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Compiling GeneratedAssetSymbols.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Compiling BenchShowcaseApp.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Emitting module for BenchShowcase (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriver\ Compilation\ Requirements BenchShowcase normal arm64 com.apple.xcode.tools.swift.compiler (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftMergeGeneratedHeaders /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/DerivedSources/BenchShowcase-Swift.h /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase-Swift.h (in target 'BenchShowcase' from project 'BenchShowcase')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.swiftmodule/arm64-apple-ios-simulator.abi.json /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.abi.json (in target 'BenchShowcase' from project 'BenchShowcase')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.swiftmodule/arm64-apple-ios-simulator.swiftmodule /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.swiftmodule (in target 'BenchShowcase' from project 'BenchShowcase')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.swiftmodule/arm64-apple-ios-simulator.swiftdoc /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.swiftdoc (in target 'BenchShowcase' from project 'BenchShowcase')
+Copy /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.swiftmodule/Project/arm64-apple-ios-simulator.swiftsourceinfo /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/Objects-normal/arm64/BenchShowcase.swiftsourceinfo (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Compiling AnimatedShaderView.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Compiling StaticFormView.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriverJobDiscovery normal arm64 Compiling ShowcaseIntent.swift (in target 'BenchShowcase' from project 'BenchShowcase')
+SwiftDriver\ Compilation BenchShowcase normal arm64 com.apple.xcode.tools.swift.compiler (in target 'BenchShowcase' from project 'BenchShowcase')
+Ld /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/BenchShowcase.debug.dylib normal (in target 'BenchShowcase' from project 'BenchShowcase')
+ConstructStubExecutorLinkFileList /tmp/xcloom-capture/dd/Build/Intermediates.noindex/BenchShowcase.build/Debug-iphonesimulator/BenchShowcase.build/BenchShowcase-ExecutorLinkFileList-normal-arm64.txt (in target 'BenchShowcase' from project 'BenchShowcase')
+note: Using stub executor library with Swift entry point. (in target 'BenchShowcase' from project 'BenchShowcase')
+Ld /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/BenchShowcase normal (in target 'BenchShowcase' from project 'BenchShowcase')
+CopySwiftLibs /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app (in target 'BenchShowcase' from project 'BenchShowcase')
+Ignoring --strip-bitcode because --sign was not passed
+ExtractAppIntentsMetadata (in target 'BenchShowcase' from project 'BenchShowcase')
+2026-12-03 11:16:12.738 appintentsmetadataprocessor[12011:413367279] Starting App Intents metadata extraction
+2026-12-03 11:16:12.827 appintentsmetadataprocessor[12011:413367279] Writing Metadata.appintents
+2026-12-03 11:16:12.827 appintentsmetadataprocessor[12011:413367279] Metadata root: /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app/Metadata.appintents
+AppIntentsSSUTraining (in target 'BenchShowcase' from project 'BenchShowcase')
+2026-12-03 11:16:12.853 appintentsnltrainingprocessor[12015:413367304] Parsing options for appintentsnltrainingprocessor
+2026-12-03 11:16:12.854 appintentsnltrainingprocessor[12015:413367304] Starting AppIntents SSU YAML Generation
+2026-12-03 11:16:12.868 appintentsnltrainingprocessor[12015:413367304] No AppShortcuts found - Skipping.
+RegisterExecutionPolicyException /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app (in target 'BenchShowcase' from project 'BenchShowcase')
+Validate /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app (in target 'BenchShowcase' from project 'BenchShowcase')
+Touch /tmp/xcloom-capture/dd/Build/Products/Debug-iphonesimulator/BenchShowcase.app (in target 'BenchShowcase' from project 'BenchShowcase')
+PruneExplicitPrecompiledModules /tmp/xcloom-capture/dd/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules
+PruneExplicitPrecompiledModules /tmp/xcloom-capture/dd/Build/Intermediates.noindex/ExplicitPrecompiledModules
+PruneExplicitPrecompiledModules /tmp/xcloom-capture/dd/SDKExplicitPrecompiledModules
+** BUILD SUCCEEDED **
+# Build Timing Summary from the same Xcode, as printed with -showBuildTimingSummary (which
+# `xcloom build --engine xcodebuild` passes); the old parser rendered "Ld (4 tasks)" as "Ld | (4".
+Build Timing Summary
+SwiftCompile (7 tasks) | 3.231 seconds
+SwiftDriver (2 tasks) | 2.350 seconds
+CompileAssetCatalogVariant (1 task) | 1.481 seconds
+SwiftEmitModule (2 tasks) | 0.633 seconds
+Ld (4 tasks) | 0.473 seconds
+ExtractAppIntentsMetadata (2 tasks) | 0.445 seconds
+CodeSign (4 tasks) | 0.097 seconds
+CompileMetalFile (1 task) | 0.064 seconds
+AppIntentsSSUTraining (1 task) | 0.044 seconds
+Copy (10 tasks) | 0.038 seconds
+MetalLink (1 task) | 0.033 seconds
+ProcessInfoPlistFile (2 tasks) | 0.018 seconds
+GenerateAssetSymbols (1 task) | 0.015 seconds
+RegisterExecutionPolicyException (2 tasks) | 0.012 seconds
+CopySwiftLibs (1 task) | 0.011 seconds
+WriteAuxiliaryFile (29 tasks) | 0.008 seconds
+Touch (2 tasks) | 0.006 seconds

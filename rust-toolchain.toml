@@ -1,0 +1,5 @@
+[toolchain]
+# Keep in sync with `rust-version` in Cargo.toml (checked by crates/xcloom-cli/tests/toolchain_pin.rs).
+channel = "1.98.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

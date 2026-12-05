@@ -1,0 +1,102 @@
+{
+  "description": "Minimum E2E ladder to run before committing a change, by what it touches. Used by `scripts/test-tier.sh T1 --changed-from <ref>`; a full T1 runs everything. fixtures: \"all\" or a list of fixture ids. Levels are L0 build, L1 artifacts, L2 simulator.",
+  "crates": {
+    "xcloom-core": {
+      "levels": ["L0", "L1", "L2"],
+      "fixtures": "all",
+      "why": "config, build numbers, plist/zip/Mach-O helpers and the 2.5.2 scanner sit under every level"
+    },
+    "xcloom-cas": {
+      "levels": ["L0", "L2"],
+      "fixtures": "all",
+      "why": "every local build runs through the embedded CAS server"
+    },
+    "xcloom-worker": {
+      "levels": ["L0", "L2"],
+      "fixtures": "all",
+      "why": "build --local pipeline, project_generator skip, tree-state sync"
+    },
+    "xcloom-cli": {
+      "levels": ["L0", "L1", "L2"],
+      "fixtures": ["swiftui-basic", "widget-ext"],
+      "why": "argument wiring for every subcommand the ladder calls"
+    },
+    "xcloom-pack": {
+      "levels": ["L1"],
+      "fixtures": "all",
+      "why": "preflight, pack-ipa, diff-ipa/diff-archive oracles"
+    },
+    "xcloom-sign": {
+      "levels": ["L1"],
+      "fixtures": "all",
+      "why": "ad-hoc signing judged by codesign --verify --deep --strict; T3 L3 judges real signatures"
+    },
+    "xcloom-car": {
+      "levels": ["L1"],
+      "fixtures": ["swiftui-basic", "widget-ext"],
+      "why": "car inspect vs assetutil on Xcode-built Assets.car with colors and icons"
+    },
+    "xcloom-xray": {
+      "levels": ["L1"],
+      "fixtures": "all",
+      "why": "reachability must not call entry points or by-name assets dead"
+    },
+    "xcloom-sym": {
+      "levels": ["L1"],
+      "fixtures": ["swiftui-basic", "spm-local"],
+      "why": "symbolicate vs atos -i on Release DWARF with inlined frames (Swift and C)"
+    },
+    "xcloom-sim": {
+      "levels": ["L2"],
+      "fixtures": "all",
+      "why": "simulator lifecycle helpers; the ladder itself uses simctl as the judge"
+    },
+    "xcloom-canvas": {
+      "levels": ["L0", "L2"],
+      "fixtures": ["swiftui-basic"],
+      "why": "canvas hot reload builds SwiftUI apps for the simulator; no dedicated canvas rung yet"
+    },
+    "xcloom-asc": {
+      "levels": ["L1"],
+      "fixtures": ["swiftui-basic"],
+      "why": "pack-ipa provisioning paths; uploads are only judged by T3 L4"
+    },
+    "xcloom-direct": {
+      "levels": ["L0"],
+      "fixtures": "all",
+      "why": "pbxproj/xcconfig/project.yml parsing and macOS Direct Build Engine shared with local builds"
+    },
+    "xcloom-edge-relay": {
+      "levels": [],
+      "fixtures": [],
+      "why": "E2EE edge relay HTTP/long-poll router; covered by T0 unit tests and tunnel tests"
+    },
+    "xcloom-linux": {
+      "levels": ["L0"],
+      "fixtures": "all",
+      "why": "headless Linux iOS cross-compilation driver and Xcode.xip SDK extractor; run `scripts/test-tier.sh linux` on a Linux host as well"
+    },
+    "xcloom-server": {
+      "levels": [],
+      "fixtures": [],
+      "why": "control plane only; not exercised by the local ladder (T0 covers it)"
+    }
+  },
+  "paths": {
+    "scripts/e2e/*": {
+      "levels": ["L0", "L1", "L2"],
+      "fixtures": "all",
+      "why": "the ladder itself changed"
+    },
+    "tests/e2e/*": {
+      "levels": ["L0", "L1", "L2"],
+      "fixtures": "all",
+      "why": "ladder configuration changed"
+    },
+    "Cargo.lock": {
+      "levels": ["L0", "L1"],
+      "fixtures": ["swiftui-basic", "spm-local"],
+      "why": "dependency bumps (zip, plist, gimli, crypto) can change artifacts"
+    }
+  }
+}

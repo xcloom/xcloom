@@ -1,0 +1,375 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify Tag Matches Workspace Version
+        run: |
+          ws_ver="$(python3 -I -c 'import re, sys
+          sec = None
+          with open("Cargo.toml", encoding="utf-8") as fh:
+              for raw in fh:
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if line.startswith("["):
+                      mh = re.match(r"^\[+([^\]]+)\]+\s*(?:#.*)?$", line)
+                      sec = re.sub(r"\s+", "", mh.group(1)) if mh else None
+                      continue
+                  if sec == "workspace.package":
+                      mv = re.match(r"^version\s*=\s*(?:\"([^\"\\]*)\"|\x27([^\x27]*)\x27)\s*(?:#.*)?$", line)
+                      if mv:
+                          ver = mv.group(1) if mv.group(1) is not None else mv.group(2)
+                          if ver:
+                              print(ver)
+                              sys.exit(0)
+          sys.exit("ERROR: missing [workspace.package] version in Cargo.toml")')"
+          expected="v${ws_ver}"
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "ERROR: tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${expected}" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+      - name: Check Open-Core Boundaries & No-Default-Features Build
+        run: |
+          python3 -I scripts/check-opencore-boundaries.py --oss-tree
+          cargo check -p xcloom-cli -p xcloom-worker -p xcloom-canvas -p xcloom-direct -p xcloom-edge-relay --no-default-features --all-targets --locked
+      - name: Lint Workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test Workspace
+        run: cargo test --workspace --locked
+      - name: Check File Sizes, Anti-Fabrication, Test Crashes, and Claims Ledger
+        run: |
+          python3 -I scripts/lint-file-size.py
+          bash scripts/lint-no-fabricated-results.sh
+          bash scripts/lint-no-test-crashes.sh
+          python3 -I scripts/check-claims-ledger.py
+          python3 -I scripts/test_render_homebrew_formula.py
+          python3 -I scripts/test_extract_changelog_section.py
+
+  # Runs alongside verify; publish waits for both, so nothing is released unless verify passes.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            zig_target: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            zig_target: ""
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.28
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.28
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      # Keep the runner's home, checkout and registry paths out of the shipped binary (panic
+      # locations and file!() strings); check-binary-host-paths.py below enforces it.
+      - name: Remap Build Paths
+        run: |
+          echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src" >> "$GITHUB_ENV"
+
+      - name: Install zigbuild for glibc 2.28 compatibility
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --user --break-system-packages ziglang==0.13.0 cargo-zigbuild==0.24.1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build Release Binary (Linux, glibc 2.28)
+        if: runner.os == 'Linux'
+        env:
+          DO_NOT_TRACK: "1"
+        run: |
+          cargo zigbuild --release --locked --no-default-features --bin xcloom --target "${{ matrix.zig_target }}"
+          bin="target/${{ matrix.target }}/release/xcloom"
+          max_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+          echo "Max GLIBC version required: ${max_glibc:-none}"
+          bad_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 28)' | sort -Vu || true)"
+          if [ -n "$bad_glibc" ]; then
+            echo "ERROR: release binary requires glibc > 2.28: $bad_glibc" >&2
+            exit 1
+          fi
+          "$bin" --version
+          rc=0
+          doc_out="$("$bin" doctor --json)" || rc=$?
+          [ "$rc" -le 1 ]
+          printf '%s' "$doc_out" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and "ok" in d and "host_tools" in d'
+
+      - name: Build Release Binary (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          DO_NOT_TRACK: "1"
+        run: |
+          cargo build --release --locked --no-default-features --bin xcloom --target "${{ matrix.target }}"
+          bin="target/${{ matrix.target }}/release/xcloom"
+          lipo -info "$bin"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            "$bin" --version
+            rc=0
+            doc_out="$("$bin" doctor --json)" || rc=$?
+            [ "$rc" -le 1 ]
+            printf '%s' "$doc_out" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and "ok" in d and "host_tools" in d'
+          else
+            file "$bin" | grep -q "x86_64"
+          fi
+
+      # Check the unsigned binary right after the build, before it is signed, sent to Apple for
+      # notarization or packaged. codesign adds the signing identity to the file's readable strings.
+      - name: Check Release Binary for Build-Host Paths
+        run: |
+          python3 -I scripts/check-binary-host-paths.py --self-test
+          python3 -I scripts/check-binary-host-paths.py "target/${{ matrix.target }}/release/xcloom"
+
+      - name: Sign and Notarize macOS Binary
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CODESIGN_P12_B64: ${{ secrets.MACOS_CODESIGN_P12_B64 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          MACOS_NOTARY_KEY_B64: ${{ secrets.MACOS_NOTARY_KEY_B64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          # Every run of this workflow is a v* tag release: the macOS binaries are always
+          # Developer ID signed and notarized, and missing secrets fail the release.
+          if [ -z "${MACOS_CODESIGN_P12_B64:-}" ]; then
+            echo "ERROR: MACOS_CODESIGN_P12_B64 is required on v* release tags." >&2
+            exit 1
+          fi
+          if [ -z "${MACOS_CODESIGN_IDENTITY:-}" ]; then
+            echo "ERROR: MACOS_CODESIGN_IDENTITY is required when MACOS_CODESIGN_P12_B64 is set." >&2
+            exit 1
+          fi
+          bin="target/${{ matrix.target }}/release/xcloom"
+          keychain="$RUNNER_TEMP/xcloom-release.keychain-db"
+          cert_p12="$RUNNER_TEMP/xcloom-devid.p12"
+          notary_key="$RUNNER_TEMP/xcloom-notary.p8"
+          notary_zip="$RUNNER_TEMP/xcloom-notary.zip"
+          notary_json="$RUNNER_TEMP/xcloom-notary-result.json"
+          kc_pass="$(openssl rand -hex 24)"
+          cleanup() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -f "$cert_p12" "$notary_key" "$notary_zip" "$notary_json"
+          }
+          trap cleanup EXIT
+
+          (umask 077; printf '%s' "$MACOS_CODESIGN_P12_B64" | base64 --decode > "$cert_p12")
+          chmod 600 "$cert_p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$cert_p12" -P "${MACOS_CODESIGN_P12_PASSWORD:-}" -T /usr/bin/codesign -T /usr/bin/security -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+          codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$MACOS_CODESIGN_IDENTITY" "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+          cs_info="$(codesign -dvv "$bin" 2>&1)"
+          printf '%s\n' "$cs_info"
+          printf '%s\n' "$cs_info" | grep -q "Authority=Developer ID Application" || { echo "ERROR: missing Developer ID Application authority" >&2; exit 1; }
+          printf '%s\n' "$cs_info" | grep -q "flags=.*runtime" || { echo "ERROR: missing hardened runtime flag" >&2; exit 1; }
+          printf '%s\n' "$cs_info" | grep -q "Timestamp=" || { echo "ERROR: missing secure timestamp" >&2; exit 1; }
+
+          if [ -z "${MACOS_NOTARY_KEY_B64:-}" ] || [ -z "${MACOS_NOTARY_KEY_ID:-}" ] || [ -z "${MACOS_NOTARY_ISSUER_ID:-}" ]; then
+            echo "ERROR: MACOS_NOTARY_KEY_B64, MACOS_NOTARY_KEY_ID, and MACOS_NOTARY_ISSUER_ID are required on v* release tags." >&2
+            exit 1
+          fi
+          (umask 077; printf '%s' "$MACOS_NOTARY_KEY_B64" | base64 --decode > "$notary_key")
+          chmod 600 "$notary_key"
+          ditto -c -k --keepParent "$bin" "$notary_zip"
+          xcrun notarytool submit "$notary_zip" \
+            --key "$notary_key" \
+            --key-id "$MACOS_NOTARY_KEY_ID" \
+            --issuer "$MACOS_NOTARY_ISSUER_ID" \
+            --wait \
+            --output-format json > "$notary_json"
+          cat "$notary_json"
+          notary_status="$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$notary_json")"
+          notary_id="$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$notary_json")"
+          if [ "$notary_status" != "Accepted" ]; then
+            echo "ERROR: Apple notarization failed with status '${notary_status}' (id=${notary_id})" >&2
+            if [ -n "$notary_id" ]; then
+              xcrun notarytool log "$notary_id" \
+                --key "$notary_key" \
+                --key-id "$MACOS_NOTARY_KEY_ID" \
+                --issuer "$MACOS_NOTARY_ISSUER_ID" >&2 || true
+            fi
+            exit 1
+          fi
+
+      - name: Package Release Archive
+        run: |
+          rm -rf dist
+          mkdir -p dist/skills
+          cp "target/${{ matrix.target }}/release/xcloom" dist/xcloom
+          cp LICENSE LICENSE-FSL-1.1-ALv2 LICENSE-APACHE NOTICE dist/
+          cp skills/LICENSE-APACHE dist/skills/LICENSE-APACHE
+          tar -C dist -czf "xcloom-${{ matrix.target }}.tar.gz" xcloom LICENSE LICENSE-FSL-1.1-ALv2 LICENSE-APACHE skills/LICENSE-APACHE NOTICE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xcloom-${{ matrix.target }}
+          path: xcloom-${{ matrix.target }}.tar.gz
+
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: xcloom-*
+          path: artifacts
+          merge-multiple: true
+      - name: Generate Checksums
+        working-directory: artifacts
+        run: sha256sum xcloom-*.tar.gz > checksums.txt
+      - name: Smoke Test install.sh Against Staged Release Artifacts
+        env:
+          DO_NOT_TRACK: "1"
+        run: |
+          smoke_root="$(mktemp -d)"
+          trap 'rm -rf "$smoke_root"' EXIT
+          mkdir -p "$smoke_root/home" "$smoke_root/tmp"
+          env -i \
+            HOME="$smoke_root/home" \
+            TMPDIR="$smoke_root/tmp" \
+            PATH="/usr/bin:/bin" \
+            DO_NOT_TRACK="1" \
+            XCLOOM_INSTALL_BASE_URL="file://$PWD/artifacts" \
+            XCLOOM_INSTALL_DIR="$smoke_root/home/.local/bin" \
+            sh ./install.sh
+          env -i \
+            HOME="$smoke_root/home" \
+            TMPDIR="$smoke_root/tmp" \
+            PATH="/usr/bin:/bin" \
+            DO_NOT_TRACK="1" \
+            "$smoke_root/home/.local/bin/xcloom" --version
+          rc=0
+          doc_out="$(env -i \
+            HOME="$smoke_root/home" \
+            TMPDIR="$smoke_root/tmp" \
+            PATH="/usr/bin:/bin" \
+            DO_NOT_TRACK="1" \
+            "$smoke_root/home/.local/bin/xcloom" doctor --json)" || rc=$?
+          [ "$rc" -le 1 ]
+          printf '%s' "$doc_out" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and "ok" in d and "host_tools" in d'
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/xcloom-*.tar.gz
+            artifacts/checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xcloom-checksums
+          path: artifacts/checksums.txt
+      - name: Extract Release Notes from CHANGELOG.md
+        run: |
+          python3 -I scripts/extract-changelog-section.py \
+            --changelog CHANGELOG.md \
+            --version "${GITHUB_REF_NAME}" \
+            --out "${RUNNER_TEMP}/release-notes.md"
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: |
+            artifacts/xcloom-*.tar.gz
+            artifacts/checksums.txt
+
+  update-homebrew-tap:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check Homebrew Tap Token
+        id: tap_gate
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SKIP_HOMEBREW_TAP: ${{ vars.XCLOOM_SKIP_HOMEBREW_TAP }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            if [ "${SKIP_HOMEBREW_TAP:-}" = "true" ]; then
+              echo "WARNING: XCLOOM_SKIP_HOMEBREW_TAP=true; skipping Homebrew tap update."
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "ERROR: HOMEBREW_TAP_TOKEN is required on v* release tags (set repo var XCLOOM_SKIP_HOMEBREW_TAP=true to opt out)." >&2
+            exit 1
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.tap_gate.outputs.enabled == 'true'
+      - uses: actions/download-artifact@v4
+        if: steps.tap_gate.outputs.enabled == 'true'
+        with:
+          name: xcloom-checksums
+          path: artifacts
+      - uses: actions/checkout@v4
+        if: steps.tap_gate.outputs.enabled == 'true'
+        with:
+          repository: xcloom/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          persist-credentials: true
+      - name: Render and Validate Formula/xcloom.rb
+        if: steps.tap_gate.outputs.enabled == 'true'
+        run: |
+          python3 -I scripts/render-homebrew-formula.py \
+            --template packaging/homebrew/xcloom.rb \
+            --checksums artifacts/checksums.txt \
+            --version "${GITHUB_REF_NAME}" \
+            --output homebrew-tap/Formula/xcloom.rb \
+            --check-ruby
+      - name: Commit and Push Homebrew Formula
+        if: steps.tap_gate.outputs.enabled == 'true'
+        working-directory: homebrew-tap
+        run: |
+          git config user.name "XCLoom Release Bot"
+          git config user.email "maintainers@xcloom.dev"
+          git add Formula/xcloom.rb
+          if git diff --cached --quiet; then
+            echo "Formula/xcloom.rb already up to date for ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          git commit -m "xcloom ${GITHUB_REF_NAME}"
+          git push origin main

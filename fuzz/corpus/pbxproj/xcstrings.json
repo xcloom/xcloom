@@ -1,0 +1,1 @@
+{"sourceLanguage":"en","strings":{"hello":{"localizations":{"en":{"stringUnit":{"state":"translated","value":"Hello %@"}},"de":{"variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"%lld Ding"}},"other":{"stringUnit":{"state":"translated","value":"%lld Dinge"}}}}}}}},"version":"1.0"}

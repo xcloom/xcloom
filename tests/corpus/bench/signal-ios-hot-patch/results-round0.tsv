@@ -1,0 +1,3 @@
+config	scenario	wall_s	rc	compile_ms	link_ms	sign_ms	artifact_bytes	verified	load_1m
+native	EditFirst	48.83	0	-	-	-	85396064	ok	57.87
+xcloom-hot	HotFirst	1.52	0	1054	249	1	90816	ok	40.57

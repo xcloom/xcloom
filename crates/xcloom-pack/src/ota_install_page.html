@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="{{HTML_LANG}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F1F1EF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0B0B0C" media="(prefers-color-scheme: dark)">
+<meta name="referrer" content="no-referrer">
+<title>{{PAGE_TITLE}}</title>
+<style nonce="{{NONCE}}">{{STYLE}}</style>
+</head>
+<body>
+<main>
+<p class="brand"><svg class="mark" viewBox="0 0 32 32" width="16" height="16" aria-hidden="true" focusable="false"><g fill="none" stroke-width="3.6"><path d="M2.76 6.44L14.13 17.8M17.87 21.55L25.56 29.24" stroke="currentColor"/><circle cx="2.76" cy="6.44" r="1.8" fill="currentColor"/><circle cx="25.56" cy="29.24" r="1.8" fill="currentColor"/><path d="M6.44 2.76L14.13 10.45M17.87 14.2L29.24 25.56" stroke="currentColor"/><circle cx="6.44" cy="2.76" r="1.8" fill="currentColor"/><circle cx="29.24" cy="25.56" r="1.8" fill="currentColor"/><path d="M25.56 2.76L14.2 14.13M10.45 17.87L2.76 25.56" stroke="#F2481B"/><circle cx="25.56" cy="2.76" r="1.8" fill="#F2481B"/><circle cx="2.76" cy="25.56" r="1.8" fill="#F2481B"/><path d="M29.24 6.44L21.55 14.13M17.8 17.87L6.44 29.24" stroke="#F2481B"/><circle cx="29.24" cy="6.44" r="1.8" fill="#F2481B"/><circle cx="6.44" cy="29.24" r="1.8" fill="#F2481B"/></g></svg>{{BRAND}}</p>
+<div class="app">{{ICON_BLOCK}}<h1>{{TITLE}}</h1></div>
+<section class="{{PANEL_CLASS}}" id="panel" aria-labelledby="panel-title"{{PANEL_HIDDEN}}>
+<h2 id="panel-title">{{PANEL_TITLE}}</h2>
+<p>{{PANEL_BODY}}</p>
+{{QR_BLOCK}}
+<button type="button" id="copy-link">{{COPY}}</button>
+<input id="link-field" type="url" readonly value="{{PAGE_URL}}" aria-label="{{LINK_LABEL}}" hidden>
+<p class="status" id="copy-status" role="status" aria-live="polite"></p>
+</section>
+{{FACTS_BLOCK}}
+{{INSTALL_BLOCK}}
+<p class="status" id="install-status" role="status" aria-live="polite"></p>
+{{STEPS_BLOCK}}
+{{HELP_BLOCK}}
+{{DETAILS_BLOCK}}
+</main>
+<script type="application/json" id="cfg" nonce="{{NONCE}}">{{CFG_JSON}}</script>
+<script nonce="{{NONCE}}">{{SCRIPT}}</script>
+</body>
+</html>

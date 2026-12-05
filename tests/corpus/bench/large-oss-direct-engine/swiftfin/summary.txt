@@ -1,0 +1,9 @@
+# swiftfin (https://github.com/jellyfin/Swiftfin @ 5d48ca973c9e, scheme=Swiftfin)
+xcloom_engine=direct  fallback_reason=-
+scenario                              native                            xcloom                            
+A  cold, empty cache (wt1)            70.55s(67.21-80.77) 0/0 t=7245    56.65s(54.27-57.48) 1/260 t=261   
+B  no-change rebuild (wt1)            11.74s(11.52-17.47) 0/0 t=12      2.03s(1.94-2.26) 77/0 t=77        
+C  first build, new worktree (wt2)    58.70s(56.78-66.54) 0/0 t=6882    3.03s(3.01-3.22) 78/0 t=78        
+D  1-line edit, full .app (wt2)       32.83s(32.23-32.94) 0/0 t=29      18.28s(15.03-18.53) 75/2 t=77     
+
+cell = median wall (min-max) over 3 cold-started rounds, cache hits/misses, tasks (t)

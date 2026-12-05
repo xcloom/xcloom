@@ -1,0 +1,13 @@
+// Shared project-level settings (included by both configuration files).
+SHARED_ROOT = shared
+SWIFT_VERSION = 5.0
+OTHER_LDFLAGS = -lc++
+OTHER_SWIFT_FLAGS = -DSHARED
+OTHER_SWIFT_FLAGS[arch=arm64] = $(inherited) -DARM64_ONLY
+GCC_PREPROCESSOR_DEFINITIONS = SHARED=1
+PATCH_LEVEL = 4
+ENV_SUFFIX = base
+FLAVOR_base = vanilla
+FLAVOR_device = chocolate
+CURRENT_PROJECT_VERSION = 41 // trailing comment
+#include? "Missing-Optional.xcconfig"

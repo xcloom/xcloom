@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a CLI subcommand, MCP tool, or build/simulator workflow improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or bottleneck
+      description: Describe the concrete Apple-platform build, simulator, signing, or CI bottleneck you are hitting.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline the CLI flags, JSON/MCP schema, or workflow change you want.
+    validations:
+      required: true
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: Target platforms
+      options:
+        - label: iOS / iPadOS
+        - label: macOS
+        - label: visionOS / tvOS / watchOS
+        - label: Linux CI / CLI
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds or tools you have tried and where they fall short.
+    validations:
+      required: false

@@ -1,0 +1,32 @@
+# Fallback fixture: a macOS app embedding a dynamic framework. The Direct engine does not lay out
+# macOS frameworks (Versions/A) or extensions (Contents/), so `--engine auto` must use xcodebuild.
+name: MacKit
+options:
+  bundleIdPrefix: dev.xcloom.mackit
+  deploymentTarget:
+    macOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_IDENTITY: "-"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  MacKitCore:
+    type: framework
+    platform: macOS
+    sources: [Kit]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.mackit.core
+  MacKit:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies:
+      - target: MacKitCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.mackit
+        GENERATE_INFOPLIST_FILE: YES

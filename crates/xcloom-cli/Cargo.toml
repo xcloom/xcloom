@@ -1,0 +1,164 @@
+[package]
+name = "xcloom-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Command-line interface and JSON-RPC 2.0 MCP server for building, testing, signing, and shipping Apple apps."
+
+[[bin]]
+name = "xcloom"
+path = "src/main.rs"
+
+[features]
+default = []
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+ignore.workspace = true
+libc.workspace = true
+plist.workspace = true
+png.workspace = true
+rand.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+# `raw_value` keeps `mcp install` order-preserving without enabling `preserve_order`
+# (which would change map ordering for every serde_json user in the workspace).
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+shlex.workspace = true
+tar = "0.4"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+# Parse-only: validates Codex `config.toml` and reports spans for textual edits.
+notify.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+xcloom-asc.workspace = true
+xcloom-branches.workspace = true
+xcloom-canvas.workspace = true
+xcloom-car.workspace = true
+xcloom-cas.workspace = true
+xcloom-core = { workspace = true, features = ["http-client"] }
+xcloom-direct.workspace = true
+xcloom-edge-relay.workspace = true
+xcloom-feel.workspace = true
+xcloom-frameworks.workspace = true
+xcloom-merge.workspace = true
+xcloom-pack.workspace = true
+xcloom-repro.workspace = true
+xcloom-sandbox.workspace = true
+xcloom-sign.workspace = true
+xcloom-sim.workspace = true
+xcloom-sym.workspace = true
+xcloom-worker.workspace = true
+xcloom-xray.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+# `test-util` adds `tokio::time::pause` for tests that wait out real backoff delays.
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+xcloom-test-support.workspace = true
+
+# Whole-file oracle suites: T1 only (see [features] above).
+[[test]]
+name = "cli_dx"
+path = "tests/cli_dx.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "mcp_install_cli"
+path = "tests/mcp_install_cli.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "mcp_stdio"
+path = "tests/mcp_stdio.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "ios_sim_feel_oracle"
+path = "tests/ios_sim_feel_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "cache_why_oracle"
+path = "tests/cache_why_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "ios_sim_branches_oracle"
+path = "tests/ios_sim_branches_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "ios_sim_repro_oracle"
+path = "tests/ios_sim_repro_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "ios_sim_sandbox_oracle"
+path = "tests/ios_sim_sandbox_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "untrusted_pr_security_oracle"
+path = "tests/untrusted_pr_security_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_release_and_xctest_oracle"
+path = "tests/direct_release_and_xctest_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "clean_room_diagnostics_oracle"
+path = "tests/clean_room_diagnostics_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "matrix_and_smoke_oracle"
+path = "tests/matrix_and_smoke_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "broken_pipe_and_xray_summary"
+path = "tests/broken_pipe_and_xray_summary.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "bench_oracle"
+path = "tests/bench_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "spm_exec_run_oracle"
+path = "tests/spm_exec_run_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "first_edit_after_restore_oracle"
+path = "tests/first_edit_after_restore_oracle.rs"
+required-features = ["oracle-tests"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cloud-server", "embedded-server", "cluster-worker", "linux-cross", "studio-ui"))'] }

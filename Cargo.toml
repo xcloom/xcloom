@@ -1,0 +1,227 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xcloom-core",
+    "crates/xcloom-cas",
+    "crates/xcloom-asc",
+    "crates/xcloom-sign",
+    "crates/xcloom-pack",
+    "crates/xcloom-car",
+    "crates/xcloom-direct",
+    "crates/xcloom-edge-relay",
+    "crates/xcloom-xray",
+    "crates/xcloom-sym",
+    "crates/xcloom-sim",
+    "crates/xcloom-canvas",
+    "crates/xcloom-worker",
+    "crates/xcloom-merge",
+    "crates/xcloom-feel",
+    "crates/xcloom-repro",
+    "crates/xcloom-branches",
+    "crates/xcloom-sandbox",
+    "crates/xcloom-frameworks",
+    "crates/xcloom-test-support",
+    "crates/xcloom-cli",
+]
+
+[workspace.package]
+version = "0.10.8"
+edition = "2024"
+rust-version = "1.98"
+license-file = "LICENSE"
+repository = "https://github.com/xcloom/xcloom"
+homepage = "https://xcloom.dev"
+authors = ["Jin Li <maintainers@xcloom.dev>"]
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+aws-credential-types = { version = "1.3.1", default-features = false }
+aws-sigv4 = { version = "1.6.6", default-features = false, features = ["sign-http", "http1"] }
+axum = { version = "0.8", features = ["multipart"] }
+backon = { version = "1.6.0", default-features = false, features = ["std", "tokio-sleep"] }
+base64 = "0.22"
+bytes = "1.7"
+cap-fs-ext = "4.0"
+cap-std = "4.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive", "env", "string", "wrap_help"] }
+clap_complete = "4.5"
+cms = { version = "0.3.0-rc.2", default-features = false }
+const-oid = { version = "0.10", features = ["db"] }
+crc32fast = "1.4"
+der = { version = "0.8", features = ["alloc", "ber", "derive", "oid"] }
+ecdsa = { version = "0.16", features = ["signing", "verifying", "pem", "der"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures-util = "0.3"
+gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1.1"
+http-range-header = "0.4"
+httparse = "1.10"
+hyper-util = { version = "0.1", features = ["tokio"] }
+ignore = "0.4"
+libc = "0.2"
+lzma-rs = "0.3"
+md-5 = "0.10"
+mime_guess = "2.0"
+nix = { version = "0.32", default-features = false, features = ["user"] }
+notify = "8.2"
+object = { version = "0.37", default-features = false, features = ["read_core", "macho", "archive", "std"] }
+p12-keystore = "0.4"
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem", "pkcs8"] }
+percent-encoding = "2.3"
+plist = "1.7"
+png = "0.17"
+proptest = "1.5"
+prost = "0.14"
+qrcode = { version = "0.14", default-features = false }
+quick-xml = "0.42"
+rand = "0.8"
+rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "multipart", "http2", "system-proxy"] }
+ring = "0.17"
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+# Already in the tree through `reqwest` (which enables `ring`); `xcloom_core::http_client`
+# loads the platform root store once per process, at the first TLS handshake, with them.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-native-certs = "0.8"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde-saphyr = { version = "2.2.0", default-features = false, features = ["deserialize", "serialize"] }
+serde_json = "1.0"
+serde_path_to_error = "0.1"
+sha1 = "0.10"
+sha2 = "0.10"
+shlex = "2"
+strsim = "0.11"
+subtle = "2.6"
+symbolic-demangle = "13.9"
+tempfile = "3.12"
+tokio = "1.40"
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = { version = "0.14", default-features = false, features = ["router", "transport"] }
+tonic-prost = "0.14"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+tree-sitter = "0.25"
+tree-sitter-swift = "0.7"
+x509-cert = { version = "0.3.1", default-features = false }
+x509-parser = { version = "0.18", features = ["verify"] }
+yaxpeax-arch = "0.3"
+yaxpeax-arm = "0.5"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = "0.13"
+
+xcloom-core = { path = "crates/xcloom-core" }
+xcloom-cas = { path = "crates/xcloom-cas" }
+xcloom-asc = { path = "crates/xcloom-asc" }
+xcloom-sign = { path = "crates/xcloom-sign" }
+xcloom-pack = { path = "crates/xcloom-pack" }
+xcloom-car = { path = "crates/xcloom-car" }
+xcloom-direct = { path = "crates/xcloom-direct" }
+xcloom-edge-relay = { path = "crates/xcloom-edge-relay" }
+xcloom-xray = { path = "crates/xcloom-xray" }
+xcloom-sym = { path = "crates/xcloom-sym" }
+xcloom-sim = { path = "crates/xcloom-sim" }
+xcloom-canvas = { path = "crates/xcloom-canvas", default-features = false }
+xcloom-worker = { path = "crates/xcloom-worker", default-features = false }
+xcloom-merge = { path = "crates/xcloom-merge" }
+xcloom-feel = { path = "crates/xcloom-feel" }
+xcloom-repro = { path = "crates/xcloom-repro" }
+xcloom-branches = { path = "crates/xcloom-branches" }
+xcloom-sandbox = { path = "crates/xcloom-sandbox" }
+xcloom-frameworks = { path = "crates/xcloom-frameworks" }
+xcloom-test-support = { path = "crates/xcloom-test-support" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+# Keep full file:line backtraces while cutting debug user-CPU overhead and avoiding ld __eh_frame > 16MB warnings.
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package]
+aes = { opt-level = 2 }
+aes-gcm = { opt-level = 2 }
+axum = { opt-level = 2 }
+axum-core = { opt-level = 2 }
+base64 = { opt-level = 2 }
+clap_builder = { opt-level = 2 }
+crc32fast = { opt-level = 2 }
+crypto-bigint = { opt-level = 2 }
+ctr = { opt-level = 2 }
+der = { opt-level = 2 }
+ecdsa = { opt-level = 2 }
+elliptic-curve = { opt-level = 2 }
+fdeflate = { opt-level = 2 }
+ff = { opt-level = 2 }
+flate2 = { opt-level = 2 }
+ghash = { opt-level = 2 }
+gimli = { opt-level = 2 }
+granit-parser = { opt-level = 2 }
+group = { opt-level = 2 }
+h2 = { opt-level = 2 }
+hex = { opt-level = 2 }
+hmac = { opt-level = 2 }
+http = { opt-level = 2 }
+hyper = { opt-level = 2 }
+hyper-util = { opt-level = 2 }
+ignore = { opt-level = 2 }
+libsqlite3-sys = { opt-level = 2 }
+lzfse_rust = { opt-level = 2 }
+md-5 = { opt-level = 2 }
+miniz_oxide = { opt-level = 2 }
+notify = { opt-level = 2 }
+num-bigint = { opt-level = 2 }
+num-bigint-dig = { opt-level = 2 }
+object = { opt-level = 2 }
+p12-keystore = { opt-level = 2 }
+p256 = { opt-level = 2 }
+pkcs8 = { opt-level = 2 }
+plist = { opt-level = 2 }
+png = { opt-level = 2 }
+polyval = { opt-level = 2 }
+primeorder = { opt-level = 2 }
+proptest = { opt-level = 2 }
+prost = { opt-level = 2 }
+quick-xml = { opt-level = 2 }
+regex = { opt-level = 2 }
+regex-automata = { opt-level = 2 }
+regex-syntax = { opt-level = 2 }
+reqwest = { opt-level = 2 }
+ring = { opt-level = 2 }
+rsa = { opt-level = 2 }
+rusqlite = { opt-level = 2 }
+rustls = { opt-level = 2 }
+rustls-webpki = { opt-level = 2 }
+serde = { opt-level = 2 }
+serde-saphyr = { opt-level = 2 }
+serde_core = { opt-level = 2 }
+serde_json = { opt-level = 2 }
+sha1 = { opt-level = 2 }
+sha2 = { opt-level = 2 }
+signature = { opt-level = 2 }
+spki = { opt-level = 2 }
+symbolic-demangle = { opt-level = 2 }
+tar = { opt-level = 2 }
+tokio = { opt-level = 2 }
+tonic = { opt-level = 2 }
+tower = { opt-level = 2 }
+tower-http = { opt-level = 2 }
+tree-sitter = { opt-level = 2 }
+tree-sitter-swift = { opt-level = 2 }
+x509-parser = { opt-level = 2 }
+yaxpeax-arch = { opt-level = 2 }
+yaxpeax-arm = { opt-level = 2 }
+zip = { opt-level = 2 }
+zlib-rs = { opt-level = 2 }
+zstd = { opt-level = 2 }
+zstd-safe = { opt-level = 2 }
+zstd-sys = { opt-level = 2 }

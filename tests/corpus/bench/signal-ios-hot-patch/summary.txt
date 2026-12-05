@@ -1,0 +1,12 @@
+# signal-ios (https://github.com/signalapp/Signal-iOS @ a690a26d2cfe, scheme=Signal, edit=Signal/Calls/CallStrings.swift)
+interleaved_rounds=3 (+1 first-patch round)  scope: plain xcodebuild full incremental .app vs xcloom hot signed .dylib patch
+
+native ColdSetup (one-time)        : 150.72s
+xcloom ColdSetup (one-time direct) : 72.40s
+native EditFirst (1st body edit)   : 48.83s
+xcloom HotFirst (1st .dylib patch) : 1.52s
+native Edit (warm 3 rounds)       : 27.37s (24.54-29.12s)  [spread=16.7%]
+xcloom Hot (warm 3 rounds)        : 1.93s (0.71-2.21s)  [compile=1243ms link=280ms sign=22ms size=90816B]
+
+speedup (warm native Edit vs xcloom Hot): 14.2x (27.37s -> 1.93s)
+speedup (1st native Edit vs xcloom Hot) : 32.1x (48.83s -> 1.52s)

@@ -1,0 +1,34 @@
+# Fallback fixture: a mergeable framework (with a resource) merged into the app. The Direct engine
+# reproduces neither Xcode's merge nor its Debug ReexportedBinaries layout, so `--engine auto`
+# must use xcodebuild for the whole build.
+name: Mergeable
+options:
+  bundleIdPrefix: dev.xcloom.mergeable
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_IDENTITY: "-"
+targets:
+  MergeKit:
+    type: framework
+    platform: iOS
+    sources: [Kit]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.mergeable.kit
+        MERGEABLE_LIBRARY: YES
+  Mergeable:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - target: MergeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.mergeable
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        MERGED_BINARY_TYPE: automatic

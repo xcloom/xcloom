@@ -1,0 +1,7 @@
+{
+  "name": "BenchShowcase",
+  "project_generator": "xcodegen generate",
+  "project": "BenchShowcase.xcodeproj",
+  "scheme": "BenchShowcase",
+  "platform": "ios-simulator"
+}

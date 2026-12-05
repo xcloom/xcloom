@@ -1,0 +1,9 @@
+config	scenario	worktree	wall_s	rc	engine	tasks	cacheable	hits	misses	uncached_s	fallback_reason	log
+native	A	wt1	24.12	0	xcodebuild	507	0	0	0	160.9	-	<bench-root>/presets/food-truck/logs/native-A.log
+native	B	wt1	3.63	0	xcodebuild	7	0	0	0	0.6	-	<bench-root>/presets/food-truck/logs/native-B.log
+native	C	wt2	23.16	0	xcodebuild	281	0	0	0	165.3	-	<bench-root>/presets/food-truck/logs/native-C.log
+native	D	wt2	8.42	0	xcodebuild	23	0	0	0	3.1	-	<bench-root>/presets/food-truck/logs/native-D.log
+xcloom	A	wt1	7.78	0	direct	12	12	2	10	-	-	<bench-root>/presets/food-truck/logs/xcloom-A.log
+xcloom	B	wt1	0.22	0	direct	9	9	9	0	-	-	<bench-root>/presets/food-truck/logs/xcloom-B.log
+xcloom	C	wt2	0.45	0	direct	11	11	11	0	-	-	<bench-root>/presets/food-truck/logs/xcloom-C.log
+xcloom	D	wt2	1.51	0	direct	9	9	6	3	-	-	<bench-root>/presets/food-truck/logs/xcloom-D.log

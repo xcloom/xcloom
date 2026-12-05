@@ -1,0 +1,250 @@
+{
+ "errors": [],
+ "values": [
+  {
+   "children": [
+    {
+     "children": [
+      {
+       "kind": "class",
+       "name": "FactoryIntentTestCase"
+      },
+      {
+       "children": [
+        {
+         "kind": "test",
+         "name": "testAntiDoubleFeedGuardTriggersConfirmation()"
+        },
+        {
+         "kind": "test",
+         "name": "testColdHeadlessLogPetCareAndTelemetryQueue()"
+        },
+        {
+         "kind": "test",
+         "name": "testExportSitterCareSheetIntentProGating()"
+        },
+        {
+         "kind": "test",
+         "name": "testGetPetCareStatusIntentReturnsLiveStatus()"
+        },
+        {
+         "kind": "test",
+         "name": "testGetUpcomingPetRemindersIntentReturnsScheduledItems()"
+        },
+        {
+         "kind": "test",
+         "name": "testPetEntityQueryAndSpotlightIndexing()"
+        },
+        {
+         "disabled": true,
+         "kind": "test",
+         "name": "testUndoCareEventIntentRemovesLoggedEvent()"
+        }
+       ],
+       "kind": "class",
+       "name": "ScampIntentTests"
+      }
+     ],
+     "kind": "target",
+     "name": "ScampIntentTests"
+    },
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "kind": "test",
+         "name": "antiDoubleFeedCrossMidnightDSTClockSkewMultiPetAndUndone()"
+        },
+        {
+         "kind": "test",
+         "name": "antiDoubleFeedWindow()"
+        },
+        {
+         "kind": "test",
+         "name": "appIntentsEntityAndEnumContracts()"
+        },
+        {
+         "kind": "test",
+         "name": "cloudKitConflictTombstonesAndProProtection()"
+        },
+        {
+         "kind": "test",
+         "name": "coldStartShareQueueBufferingAndReplay()"
+        },
+        {
+         "kind": "test",
+         "name": "coreTextPDFBackgroundThreadAndZeroClipping()"
+        },
+        {
+         "kind": "test",
+         "name": "corruptPersistenceQuarantineAndLastGoodRecovery()"
+        },
+        {
+         "kind": "test",
+         "name": "elapsedPhraseGrammarAndLeaveHousehold()"
+        },
+        {
+         "kind": "test",
+         "name": "grdbConcurrentWritesAndLegacyJSONMigration()"
+        },
+        {
+         "kind": "test",
+         "name": "leaveHouseholdClearsAllCloudSyncMetadata()"
+        },
+        {
+         "kind": "test",
+         "name": "liquidBarHiddenIronRuleCoverage()"
+        },
+        {
+         "kind": "test",
+         "name": "liquidPetMealSummaryAndPersistedHouseholdStatus()"
+        },
+        {
+         "kind": "test",
+         "name": "localBackupFullFieldRoundTripAndDirtyRejection()"
+        },
+        {
+         "kind": "test",
+         "name": "localeAwareUnits()"
+        },
+        {
+         "kind": "test",
+         "name": "mascotBehavioralStates()"
+        },
+        {
+         "kind": "test",
+         "name": "mascotSilhouettesAndOffscreenExport()"
+        },
+        {
+         "kind": "test",
+         "name": "offlineConcurrentCaregiverFeedMergeAndReplayDedup()"
+        },
+        {
+         "kind": "test",
+         "name": "proFeatureGatesEnforced()"
+        },
+        {
+         "kind": "test",
+         "name": "reminderCalendarTrigger()"
+        },
+        {
+         "kind": "test",
+         "name": "reminderCap60AndMultiPetLongMedicationPDFPagination()"
+        },
+        {
+         "kind": "test",
+         "name": "reviewPromptThrottlingErrorSuppressionAndUndoIdempotency()"
+        },
+        {
+         "kind": "test",
+         "name": "sitterPDFDynamicPagination()"
+        },
+        {
+         "kind": "test",
+         "name": "standardPhoneLandscapeLayoutGuard()"
+        },
+        {
+         "kind": "test",
+         "name": "swipeConfirmFeedRitualAndGuardRouting()"
+        },
+        {
+         "kind": "test",
+         "name": "ubiquitousPlaceholderDetectionAndTombstoneExclusion()"
+        }
+       ],
+       "kind": "class",
+       "name": "ScampCoreTests"
+      },
+      {
+       "children": [
+        {
+         "kind": "test",
+         "name": "factoryCraftAuditPasses()"
+        }
+       ],
+       "kind": "class",
+       "name": "ScampCraftTests"
+      },
+      {
+       "children": [
+        {
+         "kind": "test",
+         "name": "disabledByDefaultWritesNothing()"
+        },
+        {
+         "kind": "test",
+         "name": "disablingDeletesProjectionFileCleanly()"
+        },
+        {
+         "kind": "test",
+         "name": "enabledWritesMinimalSchemaValidJSONWithoutPrivateData()"
+        },
+        {
+         "kind": "test",
+         "name": "idempotencyPreventsDuplicateLogging()"
+        },
+        {
+         "kind": "test",
+         "name": "readOnlyRejectsWriteCommandsCleanly()"
+        },
+        {
+         "kind": "test",
+         "name": "writeEnabledReconcilesCareGuardAndUndo()"
+        }
+       ],
+       "kind": "class",
+       "name": "ScampLocalAgentBridgeTests"
+      },
+      {
+       "children": [
+        {
+         "kind": "test",
+         "name": "feedButtonStateFollowsMealSchedule()"
+        },
+        {
+         "kind": "test",
+         "name": "focusBySpecies()"
+        },
+        {
+         "kind": "test",
+         "name": "freshActivityThreshold()"
+        },
+        {
+         "kind": "test",
+         "name": "legacyPayloadsDecode()"
+        },
+        {
+         "kind": "test",
+         "name": "lifecycleDecisions()"
+        },
+        {
+         "kind": "test",
+         "name": "liveActivityIntentRefreshesSnapshot()"
+        },
+        {
+         "kind": "test",
+         "name": "staleDateMatchesActivityKitLimits()"
+        },
+        {
+         "kind": "test",
+         "name": "storeFocusFollowsSpeciesAndSetting()"
+        },
+        {
+         "kind": "test",
+         "name": "widgetLineNeverBlank()"
+        }
+       ],
+       "kind": "class",
+       "name": "ScampLockScreenTests"
+      }
+     ],
+     "kind": "target",
+     "name": "ScampTests"
+    }
+   ],
+   "kind": "plan",
+   "name": "ScampSkip"
+  }
+ ]
+}

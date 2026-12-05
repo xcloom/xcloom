@@ -1,0 +1,107 @@
+# Differential fixture: one app embedding one target per product type the Direct engine builds.
+# (An app may carry only one message-payload-provider extension, so the sticker pack stands in for
+# the Messages extension, which the Direct engine delegates to xcodebuild.)
+# Built by tests/differential/checks/engine.py with both xcodebuild and `xcloom build --engine direct`.
+name: Kitchen
+options:
+  bundleIdPrefix: dev.xcloom.kitchen
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  KitchenKit:
+    type: framework
+    platform: iOS
+    sources: [Kit]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen.kit
+  Kitchen:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    dependencies:
+      - target: KitchenKit
+      - target: KitchenWidgets
+      - target: KitchenShare
+      - target: KitchenStickers
+      - target: KitchenClip
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSSupportsLiveActivities: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Kitchen
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+        STRING_CATALOG_GENERATE_SYMBOLS: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+  KitchenWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [Widgets]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen.widgets
+        INFOPLIST_FILE: Widgets/Info.plist
+  KitchenShare:
+    type: app-extension
+    platform: iOS
+    sources: [Share]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen.share
+        INFOPLIST_FILE: Share/Info.plist
+  KitchenStickers:
+    type: app-extension.messages-sticker-pack
+    platform: iOS
+    sources:
+      - path: Stickers
+        excludes: ["Info.plist"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen.stickers
+        INFOPLIST_FILE: Stickers/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+  KitchenClip:
+    type: application.on-demand-install-capable
+    platform: iOS
+    sources: [Clip]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen.Clip
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  KitchenTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Kitchen
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.kitchen.tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Kitchen.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Kitchen
+        BUNDLE_LOADER: $(TEST_HOST)
+schemes:
+  Kitchen:
+    build:
+      targets:
+        Kitchen: all
+    test:
+      targets: [KitchenTests]

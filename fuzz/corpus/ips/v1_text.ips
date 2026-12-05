@@ -1,0 +1,18 @@
+Incident Identifier: 00000000-0000-0000-0000-000000000000
+Hardware Model:      iPhone16,1
+Process:             Fuzz [123]
+Identifier:          com.example.fuzz
+Code Type:           ARM-64 (Native)
+OS Version:          iPhone OS 17.0 (21A329)
+
+Exception Type:  EXC_CRASH (SIGABRT)
+Triggered by Thread:  0
+
+Thread 0 Crashed:
+0   libsystem_kernel.dylib        	0x00000001800a1234 __pthread_kill + 8
+1   Fuzz                          	0x0000000100004010 0x100000000 + 16400
+2   Fuzz                          	0x0000000100004f00 $s4Fuzz6helperyS2iF + 12
+
+Binary Images:
+0x100000000 - 0x100007fff Fuzz arm64  <f6c02522599e3788a275a6e18c14e215> /private/var/containers/Bundle/Application/X/Fuzz.app/Fuzz
+0x1800a0000 - 0x1800affff libsystem_kernel.dylib arm64e  <00000000000000000000000000000001> /usr/lib/system/libsystem_kernel.dylib

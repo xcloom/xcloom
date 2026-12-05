@@ -1,0 +1,9 @@
+# netnewswire (https://github.com/Ranchero-Software/NetNewsWire @ cf07204cce7f, scheme=NetNewsWire-iOS)
+xcloom_engine=direct  fallback_reason=-
+scenario                              native                            xcloom                            
+A  cold, empty cache (wt1)            23.22s(21.86-30.48) 0/0 t=1902    14.27s(14.23-14.51) 14/56 t=70    
+B  no-change rebuild (wt1)            15.12s(14.00-15.18) 0/0 t=65      0.51s(0.50-0.51) 44/0 t=44        
+C  first build, new worktree (wt2)    22.47s(19.07-29.60) 0/0 t=1641    1.60s(1.56-1.62) 54/4 t=58        
+D  1-line edit, full .app (wt2)       14.29s(13.86-16.13) 0/0 t=83      3.49s(3.46-3.56) 41/3 t=44        
+
+cell = median wall (min-max) over 3 cold-started rounds, cache hits/misses, tasks (t)

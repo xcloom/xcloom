@@ -1,0 +1,9 @@
+
+scenario                                native                        native-cache                  xcloom                        xcloom-no-priors              
+A  cold, first worktree                 23.3s(23-25) 0/0 t=507        23.4s(23-24) 0/303 t=430      23.1s(22-24) 0/303 t=430      22.6s(22-28) 0/303 t=430      
+B  no-change rebuild                    2.6s(3-3) 0/0 t=7             2.7s(3-3) 0/0 t=7             2.6s(3-3) 0/0 t=7             2.7s(3-4) 0/0 t=7             
+H  no-change rebuild, other session env 4.2s(4-5) 0/0 t=18            5.0s(5-8) 0/0 t=18            2.0s(2-2) 0/0 t=0             2.0s(2-3) 0/0 t=0             
+C  first build, new worktree            24.6s(24-25) 0/0 t=281        22.7s(22-24) 0/77 t=204       21.8s(21-22) 77/0 t=204       23.2s(21-42) 77/0 t=204       
+D  one-line edit, rebuild               4.3s(4-5) 0/0 t=23            5.2s(4-5) 0/4 t=20            4.4s(4-5) 0/4 t=21            5.3s(5-13) 0/33 t=64          
+
+cell = median wall (min-max) over 3 rounds, wall seconds, cache hits/misses, executed tasks (t)

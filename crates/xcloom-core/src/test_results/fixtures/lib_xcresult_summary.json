@@ -1,0 +1,67 @@
+{
+  "devicesAndConfigurations" : [
+    {
+      "device" : {
+        "architecture" : "arm64",
+        "deviceId" : "00006032-0014490E1A46801C",
+        "deviceName" : "My Mac",
+        "modelName" : "Mac Studio",
+        "osBuildNumber" : "25G83",
+        "osVersion" : "26.6.2",
+        "platform" : "macOS"
+      },
+      "expectedFailures" : 2,
+      "failedTests" : 2,
+      "passedTests" : 8,
+      "skippedTests" : 3,
+      "testPlanConfiguration" : {
+        "configurationId" : "1",
+        "configurationName" : "Test Scheme Action"
+      }
+    }
+  ],
+  "environmentDescription" : "Lib-Package · Built with macOS 26.6.2",
+  "expectedFailures" : 2,
+  "failedTests" : 2,
+  "finishTime" : 1795850675.649,
+  "passedTests" : 6,
+  "result" : "Failed",
+  "runtimeWarnings" : [
+
+  ],
+  "skippedTests" : 3,
+  "startTime" : 1795850635.133,
+  "statistics" : [
+    {
+      "subtitle" : "3 test runs",
+      "title" : "1 test ran with dynamic parameters"
+    }
+  ],
+  "testFailures" : [
+    {
+      "failureText" : "Expectation failed: add(1, 2) == 4\nadd(1, 2) → 3",
+      "targetName" : "LibTests",
+      "testIdentifier" : 9,
+      "testIdentifierString" : "MathSuite/failing()",
+      "testIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/failing()",
+      "testName" : "failing()"
+    },
+    {
+      "failureText" : "Known issue was not recorded",
+      "targetName" : "LibTests",
+      "testIdentifier" : 10,
+      "testIdentifierString" : "MathSuite/knownIssueNotRecordedFails()",
+      "testIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/knownIssueNotRecordedFails()",
+      "testName" : "knownIssueNotRecordedFails()"
+    }
+  ],
+  "title" : "Test - Lib-Package",
+  "topInsights" : [
+    {
+      "category" : "Longest Test Runs",
+      "impact" : "98% of duration",
+      "text" : "1 longest test run with outlier durations exceeding 0.44s (three standard deviations)"
+    }
+  ],
+  "totalTestCount" : 13
+}

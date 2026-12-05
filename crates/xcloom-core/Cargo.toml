@@ -1,0 +1,75 @@
+[package]
+name = "xcloom-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Shared domain types, Mach-O/plist/pbxproj parsers, Xcode toolchain discovery, and E2EE edge tunnel primitives."
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "xcloom-process-watchdog"
+path = "src/process_watchdog_main.rs"
+test = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+# `http_client`: `reqwest` builders that share one load of the platform root certificates.
+http-client = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs"]
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+cms.workspace = true
+const-oid.workspace = true
+crc32fast.workspace = true
+der.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+http-range-header.workspace = true
+libc.workspace = true
+object.workspace = true
+p256.workspace = true
+percent-encoding.workspace = true
+plist.workspace = true
+png.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+sha2.workspace = true
+strsim.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tree-sitter.workspace = true
+tree-sitter-swift.workspace = true
+zip.workspace = true
+zstd.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# System proxy bypass list (`proxy_env`); already in the tree through reqwest.
+system-configuration = "0.7"
+
+[dev-dependencies]
+proptest.workspace = true
+shlex.workspace = true
+xcloom-test-support.workspace = true

@@ -1,0 +1,17 @@
+{
+  "build_number": "202611202153",
+  "archive_seconds": 62.656435166,
+  "export_seconds": 40.091,
+  "upload_seconds": 25.086,
+  "cache_hits": 2343,
+  "cache_misses": 0,
+  "cache_hit_rate": 1.0,
+  "ipa_bytes": 77719741,
+  "uploader": "xcloom upload-asc (v0.10.0, native ASC v4.1 chunked upload)",
+  "upload_response": {
+    "upload": {
+      "bytes_uploaded": 77719741,
+      "chunks_uploaded": 15
+    }
+  }
+}

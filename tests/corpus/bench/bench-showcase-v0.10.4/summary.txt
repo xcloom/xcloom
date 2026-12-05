@@ -1,0 +1,20 @@
+xcloom bench on tests/fixtures/bench-showcase, xcloom 0.10.4
+
+Date: 2026-12-03 21:54-21:56 UTC, one invocation, 3 rounds, 92.6 s wall.
+Command (from a git-initialized copy of tests/fixtures/bench-showcase at 3cb4bfe6, one commit;
+the copy's commit 7909b3f is what results.json calls repo_commit):
+
+  TMPDIR=<scratch> DO_NOT_TRACK=1 xcloom bench --rounds 3 --repo . --json > results.json
+
+xcloom bench gives every build an empty HOME, TMPDIR and XCLoom cache, so no earlier cache was
+reused. Engine: direct (no xcodebuild fallback), ios-simulator, scheme BenchShowcase, edit file
+App/AnimatedShaderView.swift. Load average 42.83 at start and 24.39 at the end (load.txt) on a
+32-core machine shared with other builds; wall times on an idle machine will differ.
+
+Median of 3 rounds (min-max), xcodebuild vs xcloom:
+  Cold, empty cache (wt1)            8.55 s (7.91-14.22)  vs 6.08 s (6.05-6.70)   1.41x
+  No-change rebuild (wt1)            1.45 s (1.44-2.17)   vs 0.05 s (0.04-0.06)   29.0x
+  First build, new worktree (wt2)    7.25 s (6.54-7.69)   vs 0.12 s (0.12-0.13)   60.42x
+  1-line Swift edit (wt2)            2.45 s (2.34-3.40)   vs 0.66 s (0.63-0.93)   3.71x
+  1-line edit live patch (hot)       -                      0.48 s (0.47-0.71)
+Values and speedups are copied from results.json (xcloom bench rounds medians to 0.01 s).

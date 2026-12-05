@@ -1,0 +1,9 @@
+setup-start: 14:40  up 14 days, 17 mins, 7 users, load averages: 60.64 65.12 62.51
+round-0-start: 14:44  up 14 days, 21 mins, 7 users, load averages: 57.87 69.26 65.77
+round-0-end:   14:45  up 14 days, 22 mins, 7 users, load averages: 40.57 62.44 63.43
+round-1-start: 14:45  up 14 days, 22 mins, 7 users, load averages: 40.57 62.44 63.43
+round-1-end:   14:45  up 14 days, 22 mins, 7 users, load averages: 33.51 59.04 62.17
+round-2-start: 14:45  up 14 days, 22 mins, 7 users, load averages: 33.51 59.04 62.17
+round-2-end:   14:46  up 14 days, 23 mins, 7 users, load averages: 30.23 55.76 60.87
+round-3-start: 14:46  up 14 days, 23 mins, 7 users, load averages: 30.23 55.76 60.87
+round-3-end:   14:46  up 14 days, 24 mins, 7 users, load averages: 27.89 52.81 59.63

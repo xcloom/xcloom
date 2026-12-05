@@ -1,0 +1,3322 @@
+use super::repackage::cached_ios_runtime_source_hash;
+use super::repackage::repackage_preview_for_needs_full_ota;
+use super::session::apply_live_summary_to_report;
+use super::session::execute_preview_internal;
+use super::session::relay_credentials_missing_error_for;
+use super::session::resolve_effective_no_runtime;
+use super::session::LocalPreviewRoomCleanupGuard;
+use super::signing::resolve_preview_signing_from_store;
+use super::signing::try_match_cached_cert_for_explicit_profile;
+use super::signing::ExplicitProfileStoreLookup;
+use super::source_app::build_preview_local_build_options;
+use super::source_app::{
+    build_preview_local_build_options_with_context,
+    preview_build_should_use_local_keychain_adhoc_inspect, preview_signs_with_explicit_material,
+    PreviewLocalBuildFallbackContext,
+};
+use super::*;
+use crate::ota_cli::{no_redirect_http_client, unpack_ipa_for_ota};
+use axum::extract::Path as AxumPath;
+use axum::http::HeaderValue;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use plist::{Dictionary, Value as PlistValue};
+use serde_json::{json, Value};
+use xcloom_branches::XCLOOM_BRANCH_RUNTIME_C;
+use xcloom_core::plist_ext::read_plist_preserving_format;
+use xcloom_core::plist_ext::{write_plist_with_format, PlistFormat};
+use xcloom_sign::der_cms::{build_self_signed_x509_cert_der, CodeSignPrivateKey};
+use xcloom_sign::{
+    format_dev_suffix_profile_mismatch_error, LocalKeychainIdentity, ProvisioningProfileMeta,
+};
+use xcloom_worker::LocalBuildEngine;
+
+pub(super) fn make_dev_profile(
+    team_id: &str,
+    app_id: &str,
+    udids: &[&str],
+    certs: &[&[u8]],
+) -> Vec<u8> {
+    let mut ent = Dictionary::new();
+    ent.insert(
+        "application-identifier".into(),
+        PlistValue::String(app_id.to_string()),
+    );
+    ent.insert(
+        "com.apple.developer.team-identifier".into(),
+        PlistValue::String(team_id.to_string()),
+    );
+    ent.insert("get-task-allow".into(), PlistValue::Boolean(true));
+
+    let mut root = Dictionary::new();
+    root.insert("Name".into(), PlistValue::String("Preview Dev".into()));
+    root.insert(
+        "TeamIdentifier".into(),
+        PlistValue::Array(vec![PlistValue::String(team_id.to_string())]),
+    );
+    root.insert("Entitlements".into(), PlistValue::Dictionary(ent));
+    root.insert(
+        "ExpirationDate".into(),
+        PlistValue::Date(plist::Date::from(
+            std::time::SystemTime::now() + Duration::from_secs(90 * 86_400),
+        )),
+    );
+    root.insert(
+        "ProvisionedDevices".into(),
+        PlistValue::Array(
+            udids
+                .iter()
+                .map(|u| PlistValue::String((*u).into()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "DeveloperCertificates".into(),
+        PlistValue::Array(certs.iter().map(|c| PlistValue::Data(c.to_vec())).collect()),
+    );
+
+    let mut xml = Vec::new();
+    PlistValue::Dictionary(root)
+        .to_writer_xml(&mut xml)
+        .unwrap();
+
+    xcloom_test_support::cms_signed_data(&xml)
+}
+
+pub(super) fn synth_test_macho_arm64() -> Vec<u8> {
+    let mut bin = vec![0u8; 0x8000];
+    bin[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+    bin[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    bin[12..16].copy_from_slice(&2u32.to_le_bytes());
+    bin[16..20].copy_from_slice(&2u32.to_le_bytes());
+    bin[20..24].copy_from_slice(&(152u32 + 72).to_le_bytes());
+    bin[24..28].copy_from_slice(&0x0020_0085u32.to_le_bytes());
+
+    let c0 = 32usize;
+    bin[c0..c0 + 4].copy_from_slice(&0x19u32.to_le_bytes());
+    bin[c0 + 4..c0 + 8].copy_from_slice(&152u32.to_le_bytes());
+    bin[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
+    bin[c0 + 24..c0 + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    bin[c0 + 32..c0 + 40].copy_from_slice(&0x4000u64.to_le_bytes());
+    bin[c0 + 48..c0 + 56].copy_from_slice(&0x4000u64.to_le_bytes());
+    bin[c0 + 56..c0 + 60].copy_from_slice(&5u32.to_le_bytes());
+    bin[c0 + 60..c0 + 64].copy_from_slice(&5u32.to_le_bytes());
+    bin[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
+
+    let s0 = c0 + 72;
+    bin[s0..s0 + 6].copy_from_slice(b"__text");
+    bin[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+    bin[s0 + 32..s0 + 40].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+    bin[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
+    bin[s0 + 48..s0 + 52].copy_from_slice(&0x1000u32.to_le_bytes());
+    bin[s0 + 52..s0 + 56].copy_from_slice(&2u32.to_le_bytes());
+    bin[s0 + 64..s0 + 68].copy_from_slice(&0x8000_0400u32.to_le_bytes());
+    bin[0x1000..0x1004].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+
+    let c1 = 184usize;
+    bin[c1..c1 + 4].copy_from_slice(&0x19u32.to_le_bytes());
+    bin[c1..c1 + 8][4..8].copy_from_slice(&72u32.to_le_bytes());
+    bin[c1 + 8..c1 + 18].copy_from_slice(b"__LINKEDIT");
+    bin[c1 + 24..c1 + 32].copy_from_slice(&0x1_0000_4000u64.to_le_bytes());
+    bin[c1 + 32..c1 + 40].copy_from_slice(&0x4000u64.to_le_bytes());
+    bin[c1 + 40..c1 + 48].copy_from_slice(&0x4000u64.to_le_bytes());
+    bin[c1 + 48..c1 + 56].copy_from_slice(&0x4000u64.to_le_bytes());
+    bin[c1 + 56..c1 + 60].copy_from_slice(&1u32.to_le_bytes());
+    bin[c1 + 60..c1 + 64].copy_from_slice(&1u32.to_le_bytes());
+    bin
+}
+
+#[tokio::test]
+async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid_and_single_claim()
+{
+    let td = tempfile::tempdir().unwrap();
+    let src_dir = td.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let app_dir = td.path().join("PreviewDemo.app");
+    fs::create_dir_all(&app_dir).unwrap();
+
+    let macho_bytes = synth_test_macho_arm64();
+    fs::write(app_dir.join("PreviewDemo"), &macho_bytes).unwrap();
+    let rt_dylib = src_dir.join("libXCLoomRuntime.dylib");
+    fs::write(&rt_dylib, &macho_bytes).unwrap();
+
+    let mut pl = Dictionary::new();
+    pl.insert(
+        "CFBundleExecutable".into(),
+        PlistValue::String("PreviewDemo".into()),
+    );
+    pl.insert(
+        "CFBundleIdentifier".into(),
+        PlistValue::String("com.acme.previewdemo".into()),
+    );
+    pl.insert(
+        "CFBundleDisplayName".into(),
+        PlistValue::String("PreviewDemo".into()),
+    );
+    pl.insert("CFBundleVersion".into(), PlistValue::String("1".into()));
+    pl.insert(
+        "CFBundleShortVersionString".into(),
+        PlistValue::String("1.2.0".into()),
+    );
+    write_plist_with_format(&app_dir.join("Info.plist"), &pl, PlistFormat::Xml).unwrap();
+
+    let key = CodeSignPrivateKey::generate_p256();
+    let cert = build_self_signed_x509_cert_der(&key, "Apple Development: Preview", "US").unwrap();
+    let cert_path = td.path().join("dev.cer");
+    let key_path = td.path().join("dev.key");
+    fs::write(&cert_path, &cert).unwrap();
+    fs::write(&key_path, key.to_pkcs8_der().unwrap()).unwrap();
+
+    let prof_path = td.path().join("dev.mobileprovision");
+    fs::write(
+        &prof_path,
+        make_dev_profile(
+            "TEAM112233",
+            "TEAM112233.com.acme.previewdemo.dev",
+            &["00008130-0011223344556677"],
+            &[&cert],
+        ),
+    )
+    .unwrap();
+
+    // 1. Loopback / 127.0.0.1 / HTTP relay URLs MUST fail explicitly!
+    for bad in [
+        "https://127.0.0.1:8443",
+        "https://localhost:8443",
+        "http://relay.example.com",
+    ] {
+        let err = execute_preview(
+            &PreviewOptions {
+                target: Some(app_dir.clone()),
+                cert: Some(cert_path.clone()),
+                key: Some(key_path.clone()),
+                profile: Some(prof_path.clone()),
+                runtime_dylib: Some(rt_dylib.clone()),
+                relay_url: Some(bad.into()),
+                prepare_only: Some(td.path().join("bad_stage")),
+                ..PreviewOptions::default()
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("XCLOOM-PREVIEW-PUBLIC-HTTPS-REQUIRED"),
+            "expected public https error for {bad}, got: {err:#}"
+        );
+    }
+
+    // 2. Unprovisioned --device-udid MUST return explicit UDID + Developer Mode reboot guidance!
+    let udid_err = execute_preview(
+        &PreviewOptions {
+            target: Some(app_dir.clone()),
+            cert: Some(cert_path.clone()),
+            key: Some(key_path.clone()),
+            profile: Some(prof_path.clone()),
+            runtime_dylib: Some(rt_dylib.clone()),
+            device_udid: Some("00008130-9999999999999999".into()),
+            relay_url: Some("https://preview.xcloom.example.com".into()),
+            prepare_only: Some(td.path().join("udid_stage")),
+            ..PreviewOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    let udid_msg = format!("{udid_err:#}");
+    assert!(
+        udid_msg.contains("XCLOOM-PREVIEW-UDID-UNPROVISIONED"),
+        "{udid_msg}"
+    );
+    assert!(
+        udid_msg.contains("--device 00008130-9999999999999999:iPhone"),
+        "{udid_msg}"
+    );
+    assert!(udid_msg.contains("Developer Mode"), "{udid_msg}");
+
+    // 3. Valid --prepare-only stages .dev app, injects LC_LOAD_DYLIB + pairing plist, passes Apple codesign, and renders QR!
+    let out_stage = td.path().join("prepared");
+    let rep = execute_preview(
+        &PreviewOptions {
+            target: Some(app_dir.clone()),
+            cert: Some(cert_path.clone()),
+            key: Some(key_path.clone()),
+            profile: Some(prof_path.clone()),
+            runtime_dylib: Some(rt_dylib.clone()),
+            device_udid: Some("00008130-0011223344556677".into()),
+            relay_url: Some("https://preview.xcloom.example.com".into()),
+            prepare_only: Some(out_stage.clone()),
+            ..PreviewOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(rep["ok"], json!(true));
+    assert_eq!(rep["status"], json!("prepared"));
+    assert_eq!(rep["bundle_id"], json!("com.acme.previewdemo.dev"));
+    assert_eq!(rep["injected_runtime_dylib"], json!(true));
+    let itms = rep["itms_services_url"].as_str().unwrap();
+    assert!(itms.starts_with("itms-services://?action=download-manifest&url=https%3A%2F%2Fpreview.xcloom.example.com%2Fota%2Fclaim%2F"));
+    assert!(!itms.contains("127.0.0.1"));
+    assert!(!itms.contains("localhost"));
+    let install_url = rep["install_url"].as_str().unwrap();
+    let expected_qr =
+        crate::qr::encode_qr_matrix(install_url.as_bytes(), crate::qr::QrEcLevel::M).unwrap();
+    let itms_qr = crate::qr::encode_qr_matrix(itms.as_bytes(), crate::qr::QrEcLevel::M).unwrap();
+    let qr_txt = rep["qr_utf8"].as_str().unwrap();
+    assert!(qr_txt.contains('█'));
+    assert_eq!(qr_txt, crate::qr::render_qr_utf8_half_blocks(&expected_qr));
+    assert_ne!(
+        qr_txt,
+        crate::qr::render_qr_utf8_half_blocks(&itms_qr),
+        "preview QR must encode install_url (Safari page), not itms-services://"
+    );
+    let qr_png_path = PathBuf::from(rep["qr_png_path"].as_str().unwrap());
+    let qr_svg_path = PathBuf::from(rep["qr_svg_path"].as_str().unwrap());
+    assert!(qr_png_path.is_file());
+    assert!(qr_svg_path.is_file());
+    assert!(fs::read(&qr_png_path)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let dev_app = out_stage.join("Payload/PreviewDemo.app");
+    let dylib_loads =
+        xcloom_core::macho::parse_macho_dylib_loads(&dev_app.join("PreviewDemo")).unwrap();
+    assert!(dylib_loads
+        .iter()
+        .any(|d| d.path == "@executable_path/Frameworks/libXCLoomRuntime.dylib"));
+
+    let (dev_pl, _) = read_plist_preserving_format(&dev_app.join("Info.plist")).unwrap();
+    for key_name in ["XCLoomHostPubkey", "NSMicrophoneUsageDescription"] {
+        assert!(
+            dev_pl
+                .get(key_name)
+                .and_then(PlistValue::as_string)
+                .is_some_and(|s| !s.is_empty()),
+            "missing Info.plist key {key_name}"
+        );
+    }
+    // R-2: the IPA goes to the relay and to anyone with the install link, so it never carries
+    // the room token or pair secret (nor a partial pairing set the runtime would reject).
+    for secret_key in [
+        "XCLoomRoomToken",
+        "XCLoomPairSecret",
+        "XCLoomTunnelURL",
+        "XCLoomRoomID",
+    ] {
+        assert!(
+            dev_pl.get(secret_key).is_none(),
+            "{secret_key} must not be written into the .dev Info.plist"
+        );
+    }
+    // The app registers `xcloom` so the pairing link opens it; the runtime handles the URL.
+    let url_schemes: Vec<&str> = dev_pl
+        .get("CFBundleURLTypes")
+        .and_then(PlistValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(PlistValue::as_dictionary)
+        .filter_map(|d| d.get("CFBundleURLSchemes").and_then(PlistValue::as_array))
+        .flatten()
+        .filter_map(PlistValue::as_string)
+        .collect();
+    assert!(url_schemes.contains(&"xcloom"), "{url_schemes:?}");
+    // The pairing link is handed out of band instead: a private file, never the report itself.
+    let link_file = PathBuf::from(rep["pairing"]["pair_link_file"].as_str().unwrap());
+    let link = fs::read_to_string(&link_file).unwrap();
+    assert!(
+        link.starts_with("xcloom://edge-pair?relay=https%3A%2F%2Fpreview.xcloom.example.com&room=")
+    );
+    let secret = link
+        .trim()
+        .split("&secret=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(secret.len() >= 32);
+    // Device contract (hot_agent_core.swift `XCLoomTunnelPairingConfig(pairingURL:)` and
+    // hot_agent_branches.swift `XCLoomPairingLink.validationError`): https relay, room, token,
+    // secret, and a required `host_pub` that is a base64 X9.63 P-256 key.
+    let query: BTreeMap<String, String> = link
+        .trim()
+        .split_once('?')
+        .unwrap()
+        .1
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| {
+            let mut out = Vec::new();
+            let b = v.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' && i + 2 < b.len() {
+                    out.push(u8::from_str_radix(&v[i + 1..i + 3], 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            (k.to_string(), String::from_utf8(out).unwrap())
+        })
+        .collect();
+    for key in ["relay", "room", "token", "secret", "host_pub"] {
+        assert!(
+            query.get(key).is_some_and(|v| !v.is_empty()),
+            "pairing link lacks {key}"
+        );
+    }
+    assert!(query["relay"].starts_with("https://"));
+    xcloom_core::edge_tunnel::TunnelKeyPair::parse_peer_public_key_x963_b64(&query["host_pub"])
+        .expect("host_pub must be a base64 X9.63 P-256 public key");
+    assert_eq!(
+        rep["pairing"]["host_fingerprint"].as_str(),
+        Some(
+            xcloom_core::edge_tunnel::tunnel_key_fingerprint(&query["host_pub"])
+                .unwrap()
+                .as_str()
+        )
+    );
+    assert!(
+        !rep.to_string().contains(&secret),
+        "pair secret leaked into the report"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&link_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Verify persisted host keypair in --prepare-only can actually answer E2EE for Info.plist!
+    let room_key_path = PathBuf::from(rep["host_room_key_path"].as_str().unwrap());
+    assert!(
+        room_key_path.is_file(),
+        "persisted host room key must exist"
+    );
+    let saved_key_json: Value = serde_json::from_slice(&fs::read(&room_key_path).unwrap()).unwrap();
+    let scalar_bytes: [u8; 32] = hex::decode(saved_key_json["host_secret_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let recovered_kp =
+        xcloom_core::edge_tunnel::TunnelKeyPair::from_secret_scalar_bytes(&scalar_bytes).unwrap();
+    assert_eq!(
+        recovered_kp.public_key_x963_b64(),
+        dev_pl
+            .get("XCLoomHostPubkey")
+            .and_then(PlistValue::as_string)
+            .unwrap()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&out_stage).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for secret_file in [
+            out_stage.join("app-dev.ipa"),
+            out_stage.join("manifest.plist"),
+            out_stage.join("preview-report.json"),
+            out_stage.join("qr.txt"),
+            room_key_path.clone(),
+        ] {
+            assert_eq!(
+                fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "secret file {} must be 0600",
+                secret_file.display()
+            );
+        }
+    }
+
+    assert!(xcloom_sign::verify_signature_pure(&dev_app).unwrap().valid);
+    assert!(
+        xcloom_sign::verify_signature_pure(&dev_app.join("Frameworks/libXCLoomRuntime.dylib"))
+            .unwrap()
+            .valid
+    );
+
+    // 4. Verify single-claim manifest + IPA claim/TTL/retirement + hardened needs-full-ota!
+    let mat = SigningMaterial::from_files(&cert_path, &key_path, None).unwrap();
+    let canonical_app = fs::canonicalize(&app_dir).unwrap();
+    let resign_lock = Arc::new(std::sync::OnceLock::new());
+    let _ = resign_lock.set(PreviewResignContext {
+        stage_dir: out_stage.clone(),
+        team_id: "TEAM112233".into(),
+        bundle_id_suffix: ".dev".into(),
+        entitlements_policy: EntitlementsPolicy::Verify,
+        profile_path: prof_path,
+        extra_profile_paths: Vec::new(),
+        runtime_dylib_path: Some(rt_dylib),
+        tunnel_pairing_plist: BTreeMap::from([(
+            "XCLoomTunnelURL".into(),
+            "https://preview.xcloom.example.com".into(),
+        )]),
+        signing_material: mat,
+        keychain_plan: None,
+        allowed_targets: BTreeMap::from([("default".into(), canonical_app)]),
+    });
+    let ipa_file = out_stage.join("app-dev.ipa");
+    let ipa_len = fs::metadata(&ipa_file).unwrap().len();
+    let once_notify = Arc::new(Notify::new());
+    let hub = PreviewHubState {
+        slot: Arc::new(Mutex::new(PreviewClaimSlot {
+            claim_token: "claim-tok-initial".into(),
+            claimed: false,
+            claimed_at: None,
+            ipa_retired: false,
+            ipa_size: ipa_len,
+            downloaded_ranges: Vec::new(),
+            expires_at: Instant::now() + PREVIEW_CLAIM_TTL,
+            artifact: OtaArtifact {
+                token: "ipa-tok-initial".into(),
+                ipa_path: ipa_file,
+                bundle_id: "com.acme.previewdemo.dev".into(),
+                version: "1.2.0".into(),
+                title: "PreviewDemo Dev".into(),
+                ..Default::default()
+            },
+            public_base_url: "https://preview.xcloom.example.com".into(),
+        })),
+        upgrade_token: "upg-secret".into(),
+        resign_ctx: resign_lock,
+        once_notify: once_notify.clone(),
+    };
+    use tower::ServiceExt;
+    let router = build_preview_router_with_token(hub.clone()).0;
+
+    // Before manifest claim, IPA download MUST be refused (410 Gone)!
+    let ipa_before_claim = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_before_claim.status(), StatusCode::GONE);
+
+    // First manifest GET claims the slot (200); iOS may fetch it again while the same install
+    // is still downloading (200), and only after the download completes is it gone (410).
+    let r1 = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ota/claim/claim-tok-initial/manifest.plist")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    let r2 = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ota/claim/claim-tok-initial/manifest.plist")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    // After manifest claim: HEAD succeeds without retiring; partial ranges succeed until full
+    // byte coverage completes, then the IPA retires (410 Gone) and wakes `once_notify`!
+    let ipa_head = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::HEAD)
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_head.status(), StatusCode::OK);
+
+    let ipa_part1 = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .header(header::RANGE, "bytes=0-15")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_part1.status(), StatusCode::PARTIAL_CONTENT);
+    let part1_bytes = axum::body::to_bytes(ipa_part1.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(part1_bytes.len(), 16);
+
+    // Dropping a partial response BEFORE streaming its body must NOT retire the IPA or wake `--once`!
+    let ipa_part2_aborted = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .header(header::RANGE, "bytes=16-")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_part2_aborted.status(), StatusCode::PARTIAL_CONTENT);
+    drop(ipa_part2_aborted);
+    assert!(
+        !hub.slot.lock().unwrap().ipa_retired,
+        "IPA must NOT be retired before body finishes streaming"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), once_notify.notified())
+            .await
+            .is_err(),
+        "--once must NOT fire when IPA body stream was dropped mid-download"
+    );
+
+    // Retrying range 2 and streaming it to EOF MUST retire the IPA and wake `--once`!
+    let ipa_part2 = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .header(header::RANGE, "bytes=16-")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_part2.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(
+        !hub.slot.lock().unwrap().ipa_retired,
+        "IPA must remain active while response body has not yet been streamed"
+    );
+    let part2_bytes = axum::body::to_bytes(ipa_part2.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!((part1_bytes.len() + part2_bytes.len()) as u64, ipa_len);
+    // Full range completion after body EOF must wake `--once` immediately (permit stored).
+    tokio::time::timeout(Duration::from_secs(1), once_notify.notified())
+        .await
+        .expect("full IPA download must notify --once completion after body finishes streaming");
+
+    // Once full IPA bytes have been served, subsequent IPA requests return 410 Gone!
+    let ipa_after_retire = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_after_retire.status(), StatusCode::GONE);
+    let manifest_after_retire = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ota/claim/claim-tok-initial/manifest.plist")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manifest_after_retire.status(), StatusCode::GONE);
+
+    // A passed download window also rejects the IPA even if claimed & unretired.
+    {
+        let mut g = hub.slot.lock().unwrap();
+        g.ipa_retired = false;
+        g.claimed_at =
+            Some(Instant::now() - preview_ipa_download_window(g.ipa_size) - Duration::from_secs(1));
+    }
+    let ipa_expired = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ipa/ipa-tok-initial/app.ipa")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipa_expired.status(), StatusCode::GONE);
+
+    // 5. Hardened `/v1/preview/needs-full-ota` HTTP tests:
+    //    (a) missing auth -> 401
+    let unauth = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/preview/needs-full-ota")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"branch_id":"feat-x"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    //    (b) arbitrary `app_path` in JSON is rejected (deny_unknown_fields -> 422)!
+    let bad_field = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/preview/needs-full-ota")
+                .header(header::AUTHORIZATION, "Bearer upg-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"app_path":"/Applications/Arbitrary.app"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    //    (c) unregistered target_id -> 403 Forbidden with sanitized body (no host paths!)
+    let unreg = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/preview/needs-full-ota")
+                .header(header::AUTHORIZATION, "Bearer upg-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"target_id":"not-registered"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unreg.status(), StatusCode::FORBIDDEN);
+    let unreg_bytes = axum::body::to_bytes(unreg.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let unreg_txt = String::from_utf8_lossy(&unreg_bytes);
+    assert!(
+        unreg_txt.contains("unregistered_preview_target"),
+        "{unreg_txt}"
+    );
+    assert!(
+        !unreg_txt.contains(&td.path().display().to_string()),
+        "error leaked host path: {unreg_txt}"
+    );
+
+    //    (d) valid authenticated request for registered target succeeds via spawn_blocking!
+    let ok_http = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/preview/needs-full-ota")
+                .header(header::AUTHORIZATION, "Bearer upg-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"branch_id":"feat-checkout"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_http.status(), StatusCode::OK);
+    let ok_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ok_http.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_body["ok"], json!(true));
+    assert!(ok_body["itms_services_url"]
+        .as_str()
+        .unwrap()
+        .contains("https%3A%2F%2Fpreview.xcloom.example.com%2Fota%2Fclaim%2F"));
+
+    // Direct call also enforces allowlist: unregistered app dir must fail, registered succeeds.
+    let outside_app = td.path().join("Outside.app");
+    fs::create_dir_all(&outside_app).unwrap();
+    assert!(repackage_preview_for_needs_full_ota(&hub, &outside_app, Some("evil")).is_err());
+
+    let upgraded =
+        repackage_preview_for_needs_full_ota(&hub, &app_dir, Some("feat-checkout")).unwrap();
+    assert_eq!(upgraded["ok"], json!(true));
+    assert!(upgraded["itms_services_url"]
+        .as_str()
+        .unwrap()
+        .contains("https%3A%2F%2Fpreview.xcloom.example.com%2Fota%2Fclaim%2F"));
+}
+
+#[tokio::test]
+async fn preview_relay_url_publishes_real_bundle_and_every_emitted_url_returns_http_200() {
+    let td = tempfile::tempdir().unwrap();
+    let src_dir = td.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let app_dir = td.path().join("RelayDemo.app");
+    fs::create_dir_all(&app_dir).unwrap();
+
+    let macho_bytes = synth_test_macho_arm64();
+    fs::write(app_dir.join("RelayDemo"), &macho_bytes).unwrap();
+    let rt_dylib = src_dir.join("libXCLoomRuntime.dylib");
+    fs::write(&rt_dylib, &macho_bytes).unwrap();
+
+    let mut pl = Dictionary::new();
+    pl.insert(
+        "CFBundleExecutable".into(),
+        PlistValue::String("RelayDemo".into()),
+    );
+    pl.insert(
+        "CFBundleIdentifier".into(),
+        PlistValue::String("com.acme.relaydemo".into()),
+    );
+    pl.insert(
+        "CFBundleDisplayName".into(),
+        PlistValue::String("RelayDemo".into()),
+    );
+    pl.insert("CFBundleVersion".into(), PlistValue::String("1".into()));
+    pl.insert(
+        "CFBundleShortVersionString".into(),
+        PlistValue::String("2.0.0".into()),
+    );
+    write_plist_with_format(&app_dir.join("Info.plist"), &pl, PlistFormat::Xml).unwrap();
+
+    let key = CodeSignPrivateKey::generate_p256();
+    let cert = build_self_signed_x509_cert_der(&key, "Apple Development: Relay", "US").unwrap();
+    let cert_path = td.path().join("dev.cer");
+    let key_path = td.path().join("dev.key");
+    fs::write(&cert_path, &cert).unwrap();
+    fs::write(&key_path, key.to_pkcs8_der().unwrap()).unwrap();
+    let prof_path = td.path().join("dev.mobileprovision");
+    fs::write(
+        &prof_path,
+        make_dev_profile(
+            "TEAMREL001",
+            "TEAMREL001.com.acme.relaydemo.dev",
+            &["00008130-RELAY0001"],
+            &[&cert],
+        ),
+    )
+    .unwrap();
+
+    // 1. Without a relay token (including `--once`), a third-party `--relay-url` fails before
+    //    any upload with XCLOOM-PREVIEW-RELAY-TOKEN-REQUIRED, never with a fabricated
+    //    `"status":"serving"` or 404 URLs.
+    for once_flag in [false, true] {
+        let err = execute_preview_internal(
+            &PreviewOptions {
+                target: Some(app_dir.clone()),
+                cert: Some(cert_path.clone()),
+                key: Some(key_path.clone()),
+                profile: Some(prof_path.clone()),
+                runtime_dylib: Some(rt_dylib.clone()),
+                tunnel: "relay".into(),
+                relay_url: Some("https://relay.example.com".into()),
+                relay_token: None,
+                once: once_flag,
+                ..PreviewOptions::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("XCLOOM-PREVIEW-RELAY-TOKEN-REQUIRED: "),
+            "expected relay token error for once={once_flag}, got: {err:#}"
+        );
+    }
+
+    // 2. Stand up a real local HTTP server implementing Cloudflare Worker's exact routes:
+    //    - POST /v1/edge/rooms (Bearer auth)
+    //    - PUT /v1/ota/bundles/:cap/:asset (Bearer auth)
+    //    - GET|HEAD /ota/:cap/install, /ota/:cap/manifest.plist, /ota/:cap/app.ipa (200 & 206)
+    let expected_tok = "relay-upload-secret-tok";
+    type RelayAssetStore = Arc<Mutex<BTreeMap<(String, String), (String, Vec<u8>)>>>;
+    let store: RelayAssetStore = Arc::new(Mutex::new(BTreeMap::new()));
+
+    let store_put = store.clone();
+    let store_get = store.clone();
+    let relay_router = Router::new()
+        .route(
+            "/v1/edge/rooms",
+            post({
+                move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != format!("Bearer {expected_tok}") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let Some(host_pub) = body["host_pubkey_x963_b64"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "room_id": "rm_relaytest01",
+                            "room_token": "rtk_relaytest01",
+                            "host_pubkey_x963_b64": host_pub,
+                            "expires_in_secs": 900,
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/ota/bundles/{cap}/{asset}",
+            axum::routing::put(
+                move |headers: HeaderMap,
+                      AxumPath((cap, asset)): AxumPath<(String, String)>,
+                      body: axum::body::Bytes| {
+                    let st = store_put.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != format!("Bearer {expected_tok}") {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let ctype = headers
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("application/octet-stream")
+                            .to_string();
+                        st.lock()
+                            .unwrap()
+                            .insert((cap.clone(), asset.clone()), (ctype, body.to_vec()));
+                        (
+                            StatusCode::OK,
+                            Json(json!({"ok": true, "cap_token": cap, "asset": asset})),
+                        )
+                            .into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/ota/{cap}/{asset}",
+            get(
+                move |headers: HeaderMap, AxumPath((cap, asset)): AxumPath<(String, String)>| {
+                    let st = store_get.clone();
+                    async move {
+                        let guard = st.lock().unwrap();
+                        if asset == "install" {
+                            if !guard.contains_key(&(cap.clone(), "manifest.plist".into())) {
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                            let html = guard
+                                .get(&(cap, "install.html".into()))
+                                .map(|(_, b)| b.clone())
+                                .unwrap_or_else(|| b"<html>install</html>".to_vec());
+                            return (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                                html,
+                            )
+                                .into_response();
+                        }
+                        let Some((ctype, bytes)) = guard.get(&(cap, asset)).cloned() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        if let Some(range) =
+                            headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                            && range == "bytes=0-31"
+                            && bytes.len() >= 32
+                        {
+                            let cr = format!("bytes 0-31/{}", bytes.len());
+                            let mut r =
+                                (StatusCode::PARTIAL_CONTENT, bytes[..32].to_vec()).into_response();
+                            r.headers_mut()
+                                .insert(header::CONTENT_RANGE, HeaderValue::from_str(&cr).unwrap());
+                            return r;
+                        }
+                        let mut r = (StatusCode::OK, bytes).into_response();
+                        r.headers_mut()
+                            .insert(header::CONTENT_TYPE, HeaderValue::from_str(&ctype).unwrap());
+                        r
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, relay_router).await;
+    });
+    let local_origin = format!("http://{addr}");
+
+    // 3. Publish via real HTTP against the local relay server while emitting public HTTPS URLs!
+    let rep = execute_preview_internal(
+        &PreviewOptions {
+            target: Some(app_dir.clone()),
+            cert: Some(cert_path.clone()),
+            key: Some(key_path.clone()),
+            profile: Some(prof_path.clone()),
+            runtime_dylib: Some(rt_dylib.clone()),
+            tunnel: "relay".into(),
+            relay_url: Some("https://relay.example.com".into()),
+            relay_token: Some(expected_tok.into()),
+            ..PreviewOptions::default()
+        },
+        false,
+        Some(&local_origin),
+    )
+    .await
+    .expect("real relay publish must succeed");
+
+    assert_eq!(rep["ok"], json!(true));
+    assert_eq!(rep["status"], json!("uploaded"));
+    assert_eq!(rep["relay_uploaded"], json!(true));
+    assert_eq!(rep["room_id"], json!("rm_relaytest01"));
+
+    let install_url = rep["install_url"].as_str().unwrap();
+    let manifest_url = rep["manifest_url"].as_str().unwrap();
+    let ipa_url = rep["ipa_url"].as_str().unwrap();
+    let itms_url = rep["itms_services_url"].as_str().unwrap();
+    assert!(install_url.starts_with("https://relay.example.com/ota/prv_"));
+    assert!(install_url.ends_with("/install"));
+    assert!(manifest_url.ends_with("/manifest.plist"));
+    assert!(ipa_url.ends_with("/app.ipa"));
+    assert!(itms_url.contains(&percent_encode_url_param(manifest_url)));
+
+    // Verify EVERY emitted URL resolves to HTTP 200 on the relay!
+    let http = no_redirect_http_client(Duration::from_secs(10)).unwrap();
+    for url in [install_url, manifest_url, ipa_url] {
+        let local_target = url.replacen("https://relay.example.com", &local_origin, 1);
+        let resp = http.get(&local_target).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "emitted URL {url} did not return 200"
+        );
+        let body = resp.bytes().await.unwrap();
+        assert!(!body.is_empty());
+        if url == manifest_url {
+            let xml = String::from_utf8_lossy(&body);
+            assert!(
+                xml.contains(ipa_url),
+                "manifest must point to {ipa_url}: {xml}"
+            );
+        }
+    }
+    // Verify HTTP 206 byte range on emitted IPA URL!
+    let ipa_local = ipa_url.replacen("https://relay.example.com", &local_origin, 1);
+    let range_resp = http
+        .get(&ipa_local)
+        .header(header::RANGE, "bytes=0-31")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range_resp.bytes().await.unwrap().len(), 32);
+
+    // Wrong relay token fails cleanly with XCLOOM-PREVIEW-RELAY-UNAVAILABLE!
+    let bad_tok_err = execute_preview_internal(
+        &PreviewOptions {
+            target: Some(app_dir),
+            cert: Some(cert_path),
+            key: Some(key_path),
+            profile: Some(prof_path),
+            runtime_dylib: Some(rt_dylib),
+            tunnel: "relay".into(),
+            relay_url: Some("https://relay.example.com".into()),
+            relay_token: Some("wrong-token".into()),
+            ..PreviewOptions::default()
+        },
+        false,
+        Some(&local_origin),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{bad_tok_err:#}").contains("XCLOOM-PREVIEW-RELAY-UNAVAILABLE"));
+
+    srv.abort();
+}
+
+#[test]
+fn preview_store_resolution_propagates_ambiguous_team_and_profile_mismatch_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("provisioning");
+
+    // Populate two teams in the partitioned cache.
+    for (tid, bid) in [
+        ("TEAMAMB001", "com.acme.one.dev"),
+        ("TEAMAMB002", "com.acme.two.dev"),
+    ] {
+        let key = CodeSignPrivateKey::generate_p256();
+        let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+            &key,
+            1,
+            &format!("Apple Development: {tid} ({tid})"),
+            tid,
+            "US",
+            -3600,
+            86_400 * 100,
+        )
+        .unwrap();
+        let prof = make_dev_profile(tid, &format!("{tid}.{bid}"), &["UDID-1"], &[&cert]);
+        let tdir = cache.join(tid);
+        fs::create_dir_all(&tdir).unwrap();
+        fs::write(tdir.join("c1.cer"), &cert).unwrap();
+        fs::write(tdir.join("c1.key.pem"), key.to_pkcs8_pem().unwrap()).unwrap();
+        let p12 = xcloom_sign::der_cms::export_pkcs12_bundle(
+            &key,
+            std::slice::from_ref(&cert),
+            "pw",
+            "c1",
+        )
+        .unwrap();
+        fs::write(tdir.join("c1.p12"), &p12).unwrap();
+        fs::write(tdir.join("p1.mobileprovision"), &prof).unwrap();
+
+        let details = xcloom_sign::der_cms::extract_x509_cert_details(&cert).unwrap();
+        let mut manifest = xcloom_asc::TeamProvisionManifest::new(tid, None);
+        manifest.certs.push(xcloom_asc::CachedCertEntry {
+            id: "c1".into(),
+            sha256_fingerprint: details.sha256_hex,
+            sha1_fingerprint: details.sha1_hex,
+            serial_hex: details.serial_hex,
+            common_name: details.common_name,
+            team_id: tid.into(),
+            not_after_unix: details.not_after_unix,
+            spki_sha256: details.spki_sha256_hex,
+            cert_type: "IOS_DEVELOPMENT".into(),
+            source: xcloom_asc::CertSource::KeychainImported,
+            has_wwdr_chain: false,
+            cert_file: "c1.cer".into(),
+            key_file: "c1.key.pem".into(),
+            p12_file: "c1.p12".into(),
+            p12_password_file: None,
+        });
+        let pm = ProvisioningProfileMeta::from_bytes(prof).unwrap();
+        manifest.profiles.insert(
+            format!("development:{bid}"),
+            xcloom_asc::CachedProfileEntry {
+                id: pm.uuid.clone(),
+                uuid: pm.uuid.clone(),
+                team_id: pm.team_id.clone(),
+                app_id_prefix: pm.app_id_prefix.clone(),
+                bundle_id_pattern: pm.bundle_id_pattern.clone(),
+                profile_channel: pm.profile_channel,
+                expiration_unix: pm.expiration_unix,
+                cert_sha256s: pm.cert_sha256s.clone(),
+                devices_hash: pm.devices_hash_sha256(),
+                profile_file: "p1.mobileprovision".into(),
+            },
+        );
+        xcloom_asc::save_team_manifest_locked(&cache, &manifest).unwrap();
+    }
+
+    // 1. Omitting team_id when 2 teams exist MUST propagate AmbiguousTeamError (never swallowed!).
+    let mut team = String::new();
+    let mut prof = None;
+    let mut warns = Vec::new();
+    let amb_err = resolve_preview_signing_from_store(
+        Some(&cache),
+        "com.acme.one.dev",
+        None,
+        &mut team,
+        &mut prof,
+        &mut warns,
+    )
+    .err()
+    .expect("ambiguous team must be propagated");
+    assert!(
+        amb_err
+            .downcast_ref::<xcloom_asc::AmbiguousTeamError>()
+            .is_some(),
+        "expected AmbiguousTeamError, got: {amb_err:#}"
+    );
+
+    // 2. Selecting TEAMAMB001 with an uncovered bundle ID MUST surface real cert/profile mismatch
+    //    (NOT fall through to an import-keychain hint!).
+    let mut team_explicit = "TEAMAMB001".to_string();
+    let mismatch_err = resolve_preview_signing_from_store(
+        Some(&cache),
+        "com.acme.missing.dev",
+        None,
+        &mut team_explicit,
+        &mut prof,
+        &mut warns,
+    )
+    .err()
+    .expect("uncovered bundle must return mismatch error");
+    let msg = format!("{mismatch_err:#}");
+    assert!(
+        msg.contains("XCLOOM-PREVIEW-SIGNING-MISMATCH") && msg.contains("com.acme.missing.dev"),
+        "expected real mismatch diagnostic, got: {msg}"
+    );
+    assert!(
+        !msg.contains("import-keychain"),
+        "must not tell user to re-run import-keychain when cert is already cached: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn preview_rejects_live_combined_with_prepare_only() {
+    let td = tempfile::tempdir().unwrap();
+    let opts = PreviewOptions {
+        live: true,
+        prepare_only: Some(td.path().join("staged")),
+        relay_url: Some("https://preview.example.com".to_string()),
+        ..PreviewOptions::default()
+    };
+    let err = execute_preview(&opts, false)
+        .await
+        .expect_err("must reject --live combined with --prepare-only");
+    assert!(
+        format!("{err:#}").contains("--live") && format!("{err:#}").contains("--prepare-only"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn preview_live_report_marks_failure_and_exits_nonzero_when_once_fails_or_degraded() {
+    use xcloom_pack::live_preview::{
+        LivePreviewStats, LiveReloadError, LiveReloadErrorPhase, LiveReloadReceipt,
+    };
+
+    let failed_receipt = LiveReloadReceipt {
+        seq: 1,
+        timestamp_ms: 40,
+        changed_files: vec!["App/View.swift".into()],
+        ok: false,
+        compile_ms: 12,
+        push_ms: 0,
+        total_ms: 12,
+        rebound_classes: Vec::new(),
+        patch_bytes: 0,
+        device_ack_ok: false,
+        last_good_seq: None,
+        error: Some(LiveReloadError {
+            phase: LiveReloadErrorPhase::Compile,
+            message: "type mismatch".into(),
+            diagnostics_hint: None,
+        }),
+        cancels: 0,
+        deferrals: 0,
+    };
+
+    let once_summary = crate::preview_live::LivePreviewLoopSummary {
+        stats: LivePreviewStats {
+            total_reloads: 1,
+            succeeded: 0,
+            failed: 1,
+            consecutive_failures: 1,
+            degraded: false,
+            ..LivePreviewStats::default()
+        },
+        receipts: vec![failed_receipt.clone()],
+        rebind_stats: Vec::new(),
+        full_ota_upgrades: Vec::new(),
+        received_artifacts: Vec::new(),
+        interrupted: false,
+    };
+    let mut rep_once = json!({ "ok": true, "status": "serving" });
+    apply_live_summary_to_report(&mut rep_once, &once_summary, true).unwrap();
+    assert_eq!(rep_once["ok"], json!(false));
+    assert_eq!(rep_once["status"], json!("failed"));
+    assert!(check_live_preview_exit_status(&rep_once, true).is_err());
+
+    let degraded_summary = crate::preview_live::LivePreviewLoopSummary {
+        stats: LivePreviewStats {
+            total_reloads: 3,
+            succeeded: 0,
+            failed: 3,
+            consecutive_failures: 3,
+            degraded: true,
+            ..LivePreviewStats::default()
+        },
+        receipts: vec![failed_receipt],
+        rebind_stats: Vec::new(),
+        full_ota_upgrades: Vec::new(),
+        received_artifacts: Vec::new(),
+        interrupted: false,
+    };
+    let mut rep_deg = json!({ "ok": true, "status": "serving" });
+    apply_live_summary_to_report(&mut rep_deg, &degraded_summary, false).unwrap();
+    assert_eq!(rep_deg["ok"], json!(false));
+    assert_eq!(rep_deg["status"], json!("degraded"));
+    assert!(check_live_preview_exit_status(&rep_deg, false).is_err());
+
+    let ok_summary = crate::preview_live::LivePreviewLoopSummary {
+        stats: LivePreviewStats {
+            total_reloads: 1,
+            succeeded: 1,
+            failed: 0,
+            consecutive_failures: 0,
+            degraded: false,
+            last_good_seq: Some(1),
+            ..LivePreviewStats::default()
+        },
+        receipts: vec![LiveReloadReceipt {
+            seq: 1,
+            timestamp_ms: 40,
+            changed_files: vec!["App/View.swift".into()],
+            ok: true,
+            compile_ms: 12,
+            push_ms: 8,
+            total_ms: 20,
+            rebound_classes: vec!["View".into()],
+            patch_bytes: 1024,
+            device_ack_ok: true,
+            last_good_seq: Some(1),
+            error: None,
+            cancels: 0,
+            deferrals: 0,
+        }],
+        rebind_stats: Vec::new(),
+        full_ota_upgrades: Vec::new(),
+        received_artifacts: Vec::new(),
+        interrupted: false,
+    };
+    let mut rep_ok = json!({ "ok": true, "status": "serving" });
+    apply_live_summary_to_report(&mut rep_ok, &ok_summary, true).unwrap();
+    assert_eq!(rep_ok["ok"], json!(true));
+    assert!(check_live_preview_exit_status(&rep_ok, true).is_ok());
+}
+
+#[test]
+fn resolve_relay_upload_token_precedence_falls_back_to_xcloom_token_and_cloud_creds() {
+    // 1. Explicit `--relay-token`, `XCLOOM_OTA_UPLOAD_TOKEN`, and `OTA_UPLOAD_TOKEN` work for
+    //    any relay URL (including third-party self-hosted relays).
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://other-relay.example",
+            Some(" explicit_tok "),
+            Some("ota_xcl"),
+            Some("ota_legacy"),
+            Some("xcloom_tok"),
+            Some("cloud_tok"),
+            Some("https://cloud.xcloom.dev"),
+            None,
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("explicit_tok")
+    );
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://other-relay.example",
+            Some("  "),
+            Some("ota_xcl"),
+            Some("ota_legacy"),
+            Some("xcloom_tok"),
+            Some("cloud_tok"),
+            Some("https://cloud.xcloom.dev"),
+            None,
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("ota_xcl")
+    );
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://other-relay.example",
+            None,
+            None,
+            Some("ota_legacy"),
+            Some("xcloom_tok"),
+            Some("cloud_tok"),
+            Some("https://cloud.xcloom.dev"),
+            None,
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("ota_legacy")
+    );
+
+    // 2. Official XCLoom Cloud relay hosts (`relay.xcloom.dev` / `*.xcloom.dev` over https)
+    //    allow fallback to `XCLOOM_TOKEN` and `cloud.json`.
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://relay.xcloom.dev",
+            None,
+            None,
+            Some(""),
+            Some("xcloom_tok"),
+            Some("cloud_tok"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("xcloom_tok")
+    );
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://preview.xcloom.dev/path",
+            None,
+            None,
+            None,
+            None,
+            Some(" cloud_tok "),
+            None,
+            None,
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("cloud_tok")
+    );
+
+    // 3. Matching `cloud.json` URL, `XCLOOM_CLOUD_URL`/`XCLOOM_URL`, or explicit
+    //    `XCLOOM_TRUSTED_RELAY_URL` origin allows fallback.
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://cloud.acme.internal/ota",
+            None,
+            None,
+            None,
+            None,
+            Some("cloud_tok"),
+            Some("https://cloud.acme.internal/"),
+            None,
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("cloud_tok")
+    );
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://env-cloud.acme.internal",
+            None,
+            None,
+            None,
+            Some("xcloom_tok"),
+            None,
+            None,
+            Some("https://env-cloud.acme.internal:443"),
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("xcloom_tok")
+    );
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://trusted-relay.acme.internal",
+            None,
+            None,
+            None,
+            None,
+            Some("cloud_tok"),
+            Some("https://cloud.acme.internal"),
+            None,
+            None,
+            Some("https://other.acme.internal, https://trusted-relay.acme.internal/"),
+        )
+        .as_deref(),
+        Some("cloud_tok")
+    );
+
+    // 4. Arbitrary third-party, spoofed, cleartext, port-mismatched, or userinfo URLs MUST
+    //    NEVER receive `XCLOOM_TOKEN` or `cloud.json` credentials (fail closed).
+    for untrusted_relay in [
+        "https://other-relay.example",
+        "https://evil.example",
+        "https://evilxcloom.dev",
+        "https://relay.xcloom.dev.evil.example",
+        "http://relay.xcloom.dev",
+        "https://cloud.acme.internal:8443",
+        "http://cloud.acme.internal",
+        "https://relay.xcloom.dev@evil.example",
+        "",
+    ] {
+        assert_eq!(
+            resolve_relay_upload_token_with(
+                untrusted_relay,
+                None,
+                None,
+                None,
+                Some("xcloom_tok"),
+                Some("cloud_tok"),
+                Some("https://cloud.acme.internal"),
+                Some("https://api.acme.internal"),
+                Some("https://legacy.acme.internal"),
+                Some("https://allowed-relay.acme.internal"),
+            ),
+            None,
+            "untrusted relay '{untrusted_relay}' must not receive cloud credentials"
+        );
+    }
+
+    // 5. Empty/whitespace tokens return None even on trusted origin.
+    assert_eq!(
+        resolve_relay_upload_token_with(
+            "https://relay.xcloom.dev",
+            None,
+            Some(" "),
+            None,
+            Some(""),
+            Some(" "),
+            Some("https://relay.xcloom.dev"),
+            None,
+            None,
+            None,
+        ),
+        None
+    );
+}
+
+#[tokio::test]
+async fn preview_static_ci_ota_no_runtime_no_live_signs_in_rust_uploads_only_ipa_and_manifest() {
+    use clap::Parser;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Verify CLI parsing accepts `--no-runtime --no-live --relay-url ... --json` and rejects `--live --no-live`.
+    let parsed = crate::Cli::try_parse_from([
+        "xcloom",
+        "preview",
+        "--target",
+        "./out/MyApp.app",
+        "--p12",
+        "cert.p12",
+        "--profile",
+        "dev.mobileprovision",
+        "--relay-url",
+        "https://relay.xcloom.dev",
+        "--no-runtime",
+        "--no-live",
+        "--json",
+    ])
+    .expect("static CI OTA flags must parse cleanly");
+    let crate::Commands::Preview(pargs) = parsed.cmd else {
+        panic!("expected Commands::Preview");
+    };
+    let popts = PreviewOptions::from(pargs.as_ref());
+    assert!(popts.no_runtime);
+    assert!(popts.no_live);
+    assert!(!popts.live);
+    assert!(crate::Cli::try_parse_from(["xcloom", "preview", "--live", "--no-live"]).is_err());
+    assert!(crate::Cli::try_parse_from(["xcloom", "preview", "--live", "--no-runtime"]).is_err());
+
+    // 2. Build a synthetic unsigned arm64 `.app` + P12 + Development `.mobileprovision`.
+    let td = tempfile::tempdir().unwrap();
+    let app_dir = td.path().join("CiStaticDemo.app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let macho_bytes = synth_test_macho_arm64();
+    fs::write(app_dir.join("CiStaticDemo"), &macho_bytes).unwrap();
+    let mut pl = Dictionary::new();
+    pl.insert(
+        "CFBundleExecutable".into(),
+        PlistValue::String("CiStaticDemo".into()),
+    );
+    pl.insert(
+        "CFBundleIdentifier".into(),
+        PlistValue::String("com.acme.cistatic".into()),
+    );
+    pl.insert(
+        "CFBundleDisplayName".into(),
+        PlistValue::String("CiStaticDemo".into()),
+    );
+    pl.insert("CFBundleVersion".into(), PlistValue::String("7".into()));
+    pl.insert(
+        "CFBundleShortVersionString".into(),
+        PlistValue::String("1.4.0".into()),
+    );
+    write_plist_with_format(&app_dir.join("Info.plist"), &pl, PlistFormat::Xml).unwrap();
+
+    let key = CodeSignPrivateKey::generate_p256();
+    let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &key,
+        1,
+        "Apple Development: CI Static (TEAMCI0001)",
+        "TEAMCI0001",
+        "US",
+        -3600,
+        86_400 * 100,
+    )
+    .unwrap();
+    let p12_pw = "ci-static-p12-pass";
+    let p12_bytes = xcloom_sign::der_cms::export_pkcs12_bundle(
+        &key,
+        std::slice::from_ref(&cert),
+        p12_pw,
+        "ci-dev",
+    )
+    .unwrap();
+    let p12_path = td.path().join("cert.p12");
+    fs::write(&p12_path, &p12_bytes).unwrap();
+    let prof_path = td.path().join("dev.mobileprovision");
+    fs::write(
+        &prof_path,
+        make_dev_profile(
+            "TEAMCI0001",
+            "TEAMCI0001.com.acme.cistatic.dev",
+            &["00008130-CISTATIC1"],
+            &[&cert],
+        ),
+    )
+    .unwrap();
+
+    // Use a dedicated test env var so parallel tests never contend on XCLOOM_P12_PASSWORD.
+    const TEST_PW_ENV: &str = "XCLOOM_TEST_STATIC_CI_OTA_P12_PW";
+    let mut env = xcloom_test_support::EnvGuard::new();
+    env.set(TEST_PW_ENV, p12_pw);
+
+    // 3. Stand up a mock relay asserting ZERO `/v1/edge/rooms` calls and ONLY `app.ipa` + `manifest.plist` PUTs.
+    let expected_tok = "ci-relay-tok-99";
+    let room_calls = Arc::new(AtomicUsize::new(0));
+    type UploadedAsset = (String, String, Vec<u8>);
+    let uploaded_assets: Arc<Mutex<Vec<UploadedAsset>>> = Arc::new(Mutex::new(Vec::new()));
+    let rc_clone = room_calls.clone();
+    let up_clone = uploaded_assets.clone();
+    let relay_router = Router::new()
+        .route(
+            "/v1/edge/rooms",
+            post(move || {
+                let rc = rc_clone.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/v1/ota/bundles/{cap}/{asset}",
+            axum::routing::put(
+                move |headers: HeaderMap,
+                      AxumPath((cap, asset)): AxumPath<(String, String)>,
+                      body: axum::body::Bytes| {
+                    let st = up_clone.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != format!("Bearer {expected_tok}") {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        st.lock()
+                            .unwrap()
+                            .push((cap.clone(), asset.clone(), body.to_vec()));
+                        (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_origin = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, relay_router).await;
+    });
+
+    let rep = execute_preview_internal(
+        &PreviewOptions {
+            target: Some(app_dir),
+            p12: Some(p12_path),
+            p12_password_env: TEST_PW_ENV.to_string(),
+            profile: Some(prof_path),
+            runtime_dylib: None,
+            no_runtime: true,
+            no_live: true,
+            relay_url: Some("https://relay.xcloom.dev".into()),
+            relay_token: Some(expected_tok.into()),
+            json: true,
+            ..PreviewOptions::default()
+        },
+        false,
+        Some(&local_origin),
+    )
+    .await
+    .expect("static CI OTA preview must succeed without runtime dylib or Xcode");
+
+    drop(env);
+
+    assert_eq!(rep["ok"], json!(true));
+    assert_eq!(rep["status"], json!("uploaded"));
+    assert_eq!(rep["no_runtime"], json!(true));
+    assert_eq!(rep["no_live"], json!(true));
+    assert_eq!(rep["injected_runtime_dylib"], json!(false));
+    assert!(rep["room_id"].is_null());
+    assert!(rep["host_room_key_path"].is_null());
+    assert_eq!(
+        room_calls.load(Ordering::SeqCst),
+        0,
+        "static --no-runtime preview must never allocate an E2EE room"
+    );
+
+    let install_url = rep["install_url"].as_str().unwrap();
+    let manifest_url = rep["manifest_url"].as_str().unwrap();
+    let ipa_url = rep["ipa_url"].as_str().unwrap();
+    let itms_url = rep["itms_services_url"].as_str().unwrap();
+    assert!(install_url.starts_with("https://relay.xcloom.dev/ota/prv_"));
+    assert!(install_url.ends_with("/install"));
+    assert!(manifest_url.ends_with("/manifest.plist"));
+    assert!(ipa_url.ends_with("/app.ipa"));
+    assert!(itms_url.starts_with("itms-services://?action=download-manifest&url="));
+
+    let qr_utf8 = rep["qr_utf8"].as_str().unwrap();
+    let qr_svg = rep["qr_svg"].as_str().unwrap();
+    let expected_qr =
+        crate::qr::encode_qr_matrix(install_url.as_bytes(), crate::qr::QrEcLevel::M).unwrap();
+    assert_eq!(qr_utf8, crate::qr::render_qr_utf8_half_blocks(&expected_qr));
+    assert!(qr_utf8.contains('█'));
+    assert!(qr_svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+    assert!(qr_svg.contains("<path d=\"M"));
+    assert!(qr_svg.ends_with("</svg>"));
+    let qr_png_path = PathBuf::from(rep["qr_png_path"].as_str().unwrap());
+    let qr_svg_path = PathBuf::from(rep["qr_svg_path"].as_str().unwrap());
+    assert!(qr_png_path.is_file());
+    assert!(qr_svg_path.is_file());
+    assert!(fs::read(&qr_png_path)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+    if let Some(parent) = qr_png_path.parent() {
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    // Verify ONLY `app.ipa` and `manifest.plist` were uploaded, and unpack the uploaded IPA
+    // to confirm pure-Rust signing succeeded with zero runtime dylib / pairing plist keys!
+    let uploads = uploaded_assets.lock().unwrap().clone();
+    let asset_names: Vec<&str> = uploads.iter().map(|(_, a, _)| a.as_str()).collect();
+    assert_eq!(asset_names, vec!["app.ipa", "manifest.plist"]);
+
+    let ipa_bytes = &uploads[0].2;
+    let check_dir = td.path().join("verify_ipa");
+    fs::create_dir_all(&check_dir).unwrap();
+    let uploaded_ipa_file = check_dir.join("uploaded.ipa");
+    fs::write(&uploaded_ipa_file, ipa_bytes).unwrap();
+    let unpacked_app = unpack_ipa_for_ota(&uploaded_ipa_file, &check_dir.join("out")).unwrap();
+    assert!(
+        !unpacked_app
+            .join("Frameworks/libXCLoomRuntime.dylib")
+            .exists(),
+        "--no-runtime must not embed libXCLoomRuntime.dylib"
+    );
+    let dylib_loads =
+        xcloom_core::macho::parse_macho_dylib_loads(&unpacked_app.join("CiStaticDemo")).unwrap();
+    assert!(
+        !dylib_loads
+            .iter()
+            .any(|d| d.path.contains("libXCLoomRuntime.dylib")),
+        "--no-runtime must not inject LC_LOAD_DYLIB"
+    );
+    let (signed_pl, _) = read_plist_preserving_format(&unpacked_app.join("Info.plist")).unwrap();
+    for forbidden_key in [
+        "NSMicrophoneUsageDescription",
+        "XCLoomTunnelURL",
+        "XCLoomRoomID",
+        "XCLoomTunnelUrl",
+        "XCLoomRoomId",
+        "XCLoomRoomToken",
+        "XCLoomHostPubkey",
+        "XCLoomPairSecret",
+    ] {
+        assert!(
+            signed_pl.get(forbidden_key).is_none(),
+            "--no-runtime must not inject {forbidden_key} into Info.plist"
+        );
+    }
+    assert!(
+        xcloom_sign::verify_signature_pure(&unpacked_app)
+            .unwrap()
+            .valid
+    );
+
+    srv.abort();
+}
+
+#[test]
+fn preview_live_build_options_inject_implicit_dynamic_and_interposable_and_help_drops_pure_rust() {
+    let live_opts = PreviewOptions {
+        live: true,
+        scheme: Some("DemoApp".into()),
+        ..PreviewOptions::default()
+    };
+    let live_build = build_preview_local_build_options(&live_opts);
+    assert_eq!(
+        live_build.engine,
+        LocalBuildEngine::Auto,
+        "preview --live should use LocalBuildEngine::Auto"
+    );
+    assert!(
+        live_build.extra_xcode_args.iter().any(|a| a
+            == "OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -enable-implicit-dynamic -Xfrontend -enable-private-imports"),
+        "preview --live must pass -enable-implicit-dynamic and -enable-private-imports: {:?}",
+        live_build.extra_xcode_args
+    );
+    assert!(
+        live_build
+            .extra_xcode_args
+            .iter()
+            .any(|a| a == "OTHER_LDFLAGS=$(inherited) -Wl,-interposable"),
+        "preview --live must pass -Wl,-interposable: {:?}",
+        live_build.extra_xcode_args
+    );
+
+    let static_opts = PreviewOptions {
+        live: false,
+        ..PreviewOptions::default()
+    };
+    let static_build = build_preview_local_build_options(&static_opts);
+    assert_eq!(
+        static_build.engine,
+        LocalBuildEngine::Auto,
+        "preview should default to LocalBuildEngine::Auto"
+    );
+    assert!(
+        static_build.extra_xcode_args.is_empty(),
+        "non-live preview should not force dynamic replacement flags: {:?}",
+        static_build.extra_xcode_args
+    );
+
+    // Copy check: `--no-runtime` help must not pitch implementation language.
+    let mut cmd = <PreviewArgs as clap::Args>::augment_args(clap::Command::new("preview"));
+    // Help is wrapped, so compare with line breaks folded into spaces.
+    let help = cmd.render_long_help().to_string();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !help.contains("pure-Rust"),
+        "preview --help must not contain 'pure-Rust':\n{help}"
+    );
+    assert!(
+        help.contains("for static CI OTA signing on Linux and macOS"),
+        "preview --help missing updated --no-runtime description:\n{help}"
+    );
+
+    // Runtime cache key incorporates XCLoomHotAgent Swift + bootstrap C (not only pure-C branch stub).
+    let stub_only_hash = sha256_hex(XCLOOM_BRANCH_RUNTIME_C.as_bytes());
+    let real_hash = cached_ios_runtime_source_hash();
+    assert_ne!(real_hash, stub_only_hash);
+
+    // Static `--persist` (without `--live`) skips runtime dylib injection automatically.
+    assert!(resolve_effective_no_runtime(&PreviewOptions {
+        persist: true,
+        live: false,
+        no_runtime: false,
+        ..PreviewOptions::default()
+    }));
+    assert!(!resolve_effective_no_runtime(&PreviewOptions {
+        persist: true,
+        live: true,
+        no_runtime: false,
+        ..PreviewOptions::default()
+    }));
+    assert!(!resolve_effective_no_runtime(&PreviewOptions {
+        persist: false,
+        live: false,
+        no_runtime: false,
+        ..PreviewOptions::default()
+    }));
+    assert!(resolve_effective_no_runtime(&PreviewOptions {
+        persist: false,
+        live: false,
+        no_runtime: true,
+        ..PreviewOptions::default()
+    }));
+}
+
+// T1: compiles the real iphoneos runtime dylib with the Xcode toolchain (several seconds).
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn preview_ios_runtime_dylib_embeds_real_e2ee_hot_agent_and_swiftui_redraw_bridge() {
+    let sdk_ok = std::process::Command::new("/usr/bin/xcrun")
+        .args(["--sdk", "iphoneos", "--show-sdk-path"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    // An oracle run without the iphoneos SDK fails instead of passing silently.
+    assert!(
+        sdk_ok,
+        "oracle-tests needs the iphoneos SDK (`xcrun --sdk iphoneos --show-sdk-path`)"
+    );
+    let td = tempfile::tempdir().unwrap();
+    let out = td.path().join("libXCLoomRuntime.dylib");
+    let rep = crate::branches_cli::execute_build_runtime(&out, "ios")
+        .expect("compile real iphoneos XCLoomHotAgent dylib");
+    assert_eq!(rep["ok"], json!(true));
+    assert_eq!(rep["has_e2ee_hot_agent"], json!(true));
+    assert_eq!(rep["adhoc_signed"], json!(true));
+    assert!(out.is_file());
+
+    let nm = std::process::Command::new("/usr/bin/nm")
+        .args(["-gU"])
+        .arg(&out)
+        .output()
+        .expect("nm libXCLoomRuntime.dylib");
+    assert!(nm.status.success());
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    for required in [
+        "xcloom_device_hot_agent_autostart",
+        "xcloom_swiftui_invalidate_hosting_view",
+        "xcloom_swiftui_invalidate_replaceable_views",
+        "xcloom_branch_switch",
+        "xcloom_branch_apply_hot_patch",
+        "xcloom_branch_host_uuid",
+        "XCLoomHotAgent",
+        "11TunnelError",
+        "12TunnelStatus",
+    ] {
+        assert!(
+            syms.contains(required),
+            "libXCLoomRuntime.dylib must export real E2EE hot agent symbol `{required}`"
+        );
+    }
+}
+
+/// R-10: a claimed install stays downloadable for a window that grows with the IPA size, so a
+/// large build on a slow cellular link keeps receiving its Range requests after five minutes.
+#[tokio::test]
+async fn claimed_ipa_download_window_scales_with_size() {
+    use tower::ServiceExt;
+    assert_eq!(preview_ipa_download_window(0), Duration::from_secs(300));
+    assert!(preview_ipa_download_window(256 * 1024 * 1024) > Duration::from_secs(30 * 60));
+    assert_eq!(
+        preview_ipa_download_window(u64::MAX),
+        Duration::from_secs(2 * 60 * 60)
+    );
+
+    let td = tempfile::tempdir().unwrap();
+    let ipa = td.path().join("big.ipa");
+    fs::write(&ipa, vec![7u8; 4096]).unwrap();
+    let slot = PreviewClaimSlot {
+        claim_token: "claim-big".into(),
+        claimed: true,
+        // Claimed ten minutes ago: past the old fixed five-minute window.
+        claimed_at: Some(Instant::now() - Duration::from_secs(600)),
+        ipa_retired: false,
+        ipa_size: 200_000_000,
+        downloaded_ranges: Vec::new(),
+        expires_at: Instant::now() - Duration::from_secs(1),
+        artifact: OtaArtifact {
+            token: "ipa-big".into(),
+            ipa_path: ipa,
+            bundle_id: "com.acme.big.dev".into(),
+            version: "1.0".into(),
+            title: "Big Dev".into(),
+            ..Default::default()
+        },
+        public_base_url: "https://preview.xcloom.example.com".into(),
+    };
+    let hub = PreviewHubState {
+        slot: Arc::new(Mutex::new(slot)),
+        upgrade_token: "u".into(),
+        resign_ctx: Arc::new(std::sync::OnceLock::new()),
+        once_notify: Arc::new(Notify::new()),
+    };
+    let router = build_preview_router_with_token(hub).0;
+    let get = |uri: &str, range: Option<&str>| {
+        let mut b = axum::http::Request::builder().uri(uri);
+        if let Some(r) = range {
+            b = b.header(header::RANGE, r);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    };
+    let ranged = router
+        .clone()
+        .oneshot(get("/ipa/ipa-big/app.ipa", Some("bytes=100-199")))
+        .await
+        .unwrap();
+    assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+    let refetch = router
+        .clone()
+        .oneshot(get("/ota/claim/claim-big/manifest.plist", None))
+        .await
+        .unwrap();
+    assert_eq!(refetch.status(), StatusCode::OK);
+}
+
+fn write_cached_team_cert_store(
+    cache_root: &Path,
+    team_id: &str,
+    cert_id: &str,
+    cached_bundle_id: &str,
+) -> (Vec<u8>, CodeSignPrivateKey) {
+    let key = CodeSignPrivateKey::generate_p256();
+    let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &key,
+        1,
+        &format!("Apple Development: Cached {team_id} ({team_id})"),
+        team_id,
+        "US",
+        -3600,
+        86_400 * 100,
+    )
+    .unwrap();
+    let prof = make_dev_profile(
+        team_id,
+        &format!("{team_id}.{cached_bundle_id}"),
+        &["UDID-OLD"],
+        &[&cert],
+    );
+    let tdir = cache_root.join(team_id);
+    fs::create_dir_all(&tdir).unwrap();
+    fs::write(tdir.join(format!("{cert_id}.cer")), &cert).unwrap();
+    fs::write(
+        tdir.join(format!("{cert_id}.key.pem")),
+        key.to_pkcs8_pem().unwrap(),
+    )
+    .unwrap();
+    let p12 = xcloom_sign::der_cms::export_pkcs12_bundle(
+        &key,
+        std::slice::from_ref(&cert),
+        "pw",
+        cert_id,
+    )
+    .unwrap();
+    fs::write(tdir.join(format!("{cert_id}.p12")), &p12).unwrap();
+    fs::write(tdir.join("p1.mobileprovision"), &prof).unwrap();
+
+    let details = xcloom_sign::der_cms::extract_x509_cert_details(&cert).unwrap();
+    let mut manifest = xcloom_asc::TeamProvisionManifest::new(team_id, None);
+    manifest.certs.push(xcloom_asc::CachedCertEntry {
+        id: cert_id.into(),
+        sha256_fingerprint: details.sha256_hex,
+        sha1_fingerprint: details.sha1_hex,
+        serial_hex: details.serial_hex,
+        common_name: details.common_name,
+        team_id: team_id.into(),
+        not_after_unix: details.not_after_unix,
+        spki_sha256: details.spki_sha256_hex,
+        cert_type: "IOS_DEVELOPMENT".into(),
+        source: xcloom_asc::CertSource::KeychainImported,
+        has_wwdr_chain: false,
+        cert_file: format!("{cert_id}.cer"),
+        key_file: format!("{cert_id}.key.pem"),
+        p12_file: format!("{cert_id}.p12"),
+        p12_password_file: None,
+    });
+    let pm = ProvisioningProfileMeta::from_bytes(prof).unwrap();
+    manifest.profiles.insert(
+        format!("development:{cached_bundle_id}"),
+        xcloom_asc::CachedProfileEntry {
+            id: pm.uuid.clone(),
+            uuid: pm.uuid.clone(),
+            team_id: pm.team_id.clone(),
+            app_id_prefix: pm.app_id_prefix.clone(),
+            bundle_id_pattern: pm.bundle_id_pattern.clone(),
+            profile_channel: pm.profile_channel,
+            expiration_unix: pm.expiration_unix,
+            cert_sha256s: pm.cert_sha256s.clone(),
+            devices_hash: pm.devices_hash_sha256(),
+            profile_file: "p1.mobileprovision".into(),
+        },
+    );
+    xcloom_asc::save_team_manifest_locked(cache_root, &manifest).unwrap();
+    (cert, key)
+}
+
+#[test]
+fn preview_stale_cached_cert_falls_back_to_macos_keychain_for_explicit_and_xcode_profiles() {
+    let td = tempfile::tempdir().unwrap();
+    let cache = td.path().join("provisioning");
+    let team_id = "ABCDE12345";
+
+    // Stale cached cert in `prov_cache` (does NOT match the live Keychain cert or target bundle ID).
+    let (stale_cert, _stale_key) =
+        write_cached_team_cert_store(&cache, team_id, "stale_c1", "com.acme.unrelated.dev");
+
+    // Live macOS Keychain identity for the same team.
+    let live_key = CodeSignPrivateKey::generate_p256();
+    let live_cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &live_key,
+        2,
+        "Apple Development: Live User (ABCDE12345)",
+        team_id,
+        "US",
+        -3600,
+        86_400 * 100,
+    )
+    .unwrap();
+    let live_details = xcloom_sign::der_cms::extract_x509_cert_details(&live_cert).unwrap();
+    let live_kc_ids = vec![LocalKeychainIdentity {
+        sha1_hex: live_details.sha1_hex.to_ascii_uppercase(),
+        common_name: live_details.common_name.clone(),
+        team_id: Some(team_id.into()),
+        cert_sha256_hex: Some(live_details.sha256_hex.clone()),
+        cert_der: Some(live_cert.clone()),
+    }];
+
+    // Explicit wildcard `--profile` outside `prov_cache` authorizing ONLY `live_cert` + `UDID-LIVE`.
+    let explicit_wildcard = td.path().join("explicit-wildcard.mobileprovision");
+    fs::write(
+        &explicit_wildcard,
+        make_dev_profile(team_id, "ABCDE12345.*", &["UDID-LIVE"], &[&live_cert]),
+    )
+    .unwrap();
+
+    // 1. Stale cached cert + explicit `--profile` matching live Keychain identity -> MUST succeed
+    //    via PreviewSigningBackend::MacOsKeychain instead of failing with XCLOOM-PREVIEW-SIGNING-MISMATCH.
+    let mut team1 = team_id.to_string();
+    let mut prof1 = Some(explicit_wildcard.clone());
+    let mut warns1 = Vec::new();
+    let res1 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-LIVE"),
+        &mut team1,
+        &mut prof1,
+        &mut warns1,
+        true,
+        Some(&live_kc_ids),
+        None,
+    )
+    .expect("stale cached cert must fall through to local Keychain matching explicit --profile");
+    match res1 {
+        PreviewSigningBackend::MacOsKeychain(plan) => {
+            assert_eq!(plan.team_id, team_id);
+            assert_eq!(plan.profile_path, explicit_wildcard);
+            assert_eq!(plan.identity.sha1_hex, live_kc_ids[0].sha1_hex);
+        }
+        PreviewSigningBackend::Pure(_) => panic!("expected MacOsKeychain fallback"),
+    }
+    assert_eq!(prof1, Some(explicit_wildcard.clone()));
+
+    // 2. Stale cached cert + NO `--profile`, but Xcode profile dir holds wildcard matching live
+    //    Keychain identity -> MUST also succeed via PreviewSigningBackend::MacOsKeychain.
+    let xcode_dir = td.path().join("xcode-profiles");
+    fs::create_dir_all(&xcode_dir).unwrap();
+    let xcode_wildcard = xcode_dir.join("xcode-wildcard.mobileprovision");
+    fs::write(
+        &xcode_wildcard,
+        make_dev_profile(team_id, "ABCDE12345.*", &["UDID-LIVE"], &[&live_cert]),
+    )
+    .unwrap();
+    let mut team2 = team_id.to_string();
+    let mut prof2 = None;
+    let mut warns2 = Vec::new();
+    let res2 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-LIVE"),
+        &mut team2,
+        &mut prof2,
+        &mut warns2,
+        true,
+        Some(&live_kc_ids),
+        Some(std::slice::from_ref(&xcode_dir)),
+    )
+    .expect(
+        "stale cached cert must fall through to local Keychain matching Xcode wildcard profile",
+    );
+    match res2 {
+        PreviewSigningBackend::MacOsKeychain(plan) => {
+            assert_eq!(plan.profile_path, xcode_wildcard);
+            assert_eq!(plan.identity.sha1_hex, live_kc_ids[0].sha1_hex);
+        }
+        PreviewSigningBackend::Pure(_) => panic!("expected MacOsKeychain fallback"),
+    }
+    assert_eq!(prof2, Some(xcode_wildcard));
+
+    // 3. Explicit `--profile` matching the cached cert STILL prefers Pure cached signing (zero Keychain prompts).
+    let explicit_cached = td.path().join("explicit-cached.mobileprovision");
+    fs::write(
+        &explicit_cached,
+        make_dev_profile(team_id, "ABCDE12345.*", &["UDID-LIVE"], &[&stale_cert]),
+    )
+    .unwrap();
+    let mut team3 = team_id.to_string();
+    let mut prof3 = Some(explicit_cached.clone());
+    let mut warns3 = Vec::new();
+    let res3 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-LIVE"),
+        &mut team3,
+        &mut prof3,
+        &mut warns3,
+        true,
+        Some(&live_kc_ids),
+        None,
+    )
+    .expect("cached cert matching explicit --profile must succeed via Pure backend");
+    assert!(matches!(res3, PreviewSigningBackend::Pure(_)));
+    assert_eq!(prof3, Some(explicit_cached));
+
+    // 4. Stale cached cert + NO matching Keychain identity + wildcard profile -> MUST surface
+    //    XCLOOM-PREVIEW-SIGNING-MISMATCH and NEVER emit a false `--bundle-id-suffix ""` hint!
+    let mut team4 = team_id.to_string();
+    let mut prof4 = Some(explicit_wildcard);
+    let mut warns4 = Vec::new();
+    let err4 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-LIVE"),
+        &mut team4,
+        &mut prof4,
+        &mut warns4,
+        true,
+        Some(&[]),
+        None,
+    )
+    .err()
+    .expect("must fail when neither cached cert nor Keychain matches explicit --profile");
+    let msg4 = format!("{err4:#}");
+    assert!(
+        msg4.contains("XCLOOM-PREVIEW-SIGNING-MISMATCH"),
+        "expected XCLOOM-PREVIEW-SIGNING-MISMATCH, got: {msg4}"
+    );
+    assert!(
+        !msg4.contains("--bundle-id-suffix"),
+        "wildcard cert mismatch must never suggest --bundle-id-suffix: {msg4}"
+    );
+
+    let mut team5 = team_id.to_string();
+    let mut prof5 = None;
+    let mut warns5 = Vec::new();
+    let err5 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-LIVE"),
+        &mut team5,
+        &mut prof5,
+        &mut warns5,
+        true,
+        Some(&[]),
+        Some(std::slice::from_ref(&xcode_dir)),
+    )
+    .err()
+    .expect("must fail when neither cached cert nor Keychain matches Xcode wildcard");
+    let msg5 = format!("{err5:#}");
+    assert!(
+        msg5.contains("XCLOOM-PREVIEW-SIGNING-MISMATCH"),
+        "expected XCLOOM-PREVIEW-SIGNING-MISMATCH, got: {msg5}"
+    );
+    assert!(
+        !msg5.contains("--bundle-id-suffix"),
+        "wildcard profile in Xcode dir must never emit false --bundle-id-suffix hint: {msg5}"
+    );
+}
+
+#[test]
+fn preview_wildcard_udid_and_exact_base_profile_hints_behave_accurately() {
+    let td = tempfile::tempdir().unwrap();
+    let cache = td.path().join("provisioning");
+    fs::create_dir_all(&cache).unwrap();
+    let team_id = "ABCDE12345";
+
+    let key = CodeSignPrivateKey::generate_p256();
+    let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &key,
+        3,
+        "Apple Development: Dev (ABCDE12345)",
+        team_id,
+        "US",
+        -3600,
+        86_400 * 100,
+    )
+    .unwrap();
+    let details = xcloom_sign::der_cms::extract_x509_cert_details(&cert).unwrap();
+    let kc_ids = vec![LocalKeychainIdentity {
+        sha1_hex: details.sha1_hex.to_ascii_uppercase(),
+        common_name: details.common_name,
+        team_id: Some(team_id.into()),
+        cert_sha256_hex: Some(details.sha256_hex),
+        cert_der: Some(cert.clone()),
+    }];
+
+    // 1. Explicit wildcard `--profile` missing the requested UDID reports UDID-UNPROVISIONED (not BaseBundleIdOnly).
+    let wild_path = td.path().join("wild.mobileprovision");
+    fs::write(
+        &wild_path,
+        make_dev_profile(team_id, "ABCDE12345.*", &["UDID-OTHER"], &[&cert]),
+    )
+    .unwrap();
+    let mut team1 = team_id.to_string();
+    let mut prof1 = Some(wild_path);
+    let mut warns1 = Vec::new();
+    let err1 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-MISSING"),
+        &mut team1,
+        &mut prof1,
+        &mut warns1,
+        true,
+        Some(&kc_ids),
+        None,
+    )
+    .err()
+    .expect("missing UDID in explicit wildcard profile must fail");
+    let msg1 = format!("{err1:#}");
+    assert!(
+        msg1.contains("XCLOOM-PREVIEW-UDID-UNPROVISIONED"),
+        "expected UDID error, got: {msg1}"
+    );
+    assert!(!msg1.contains("--bundle-id-suffix"), "got: {msg1}");
+
+    // 2. Explicit exact non-wildcard `--profile` for `dev.xcloom.t3demo` STILL reports the helpful
+    //    `--bundle-id-suffix ""` hint when `dev.xcloom.t3demo.dev` is requested.
+    let exact_base = td.path().join("exact-base.mobileprovision");
+    fs::write(
+        &exact_base,
+        make_dev_profile(
+            team_id,
+            "ABCDE12345.dev.xcloom.t3demo",
+            &["UDID-1"],
+            &[&cert],
+        ),
+    )
+    .unwrap();
+    let mut team2 = team_id.to_string();
+    let mut prof2 = Some(exact_base);
+    let mut warns2 = Vec::new();
+    let err2 = resolve_preview_signing_with_overrides(
+        Some(&cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-1"),
+        &mut team2,
+        &mut prof2,
+        &mut warns2,
+        true,
+        Some(&kc_ids),
+        None,
+    )
+    .err()
+    .expect("exact base profile without .dev must emit suffix hint");
+    assert_eq!(
+        format!("{err2:#}"),
+        format_dev_suffix_profile_mismatch_error("dev.xcloom.t3demo.dev", "dev.xcloom.t3demo")
+    );
+}
+
+#[test]
+fn preview_local_keychain_adhoc_inspect_decision_enforces_host_and_security_guards() {
+    let base_opts = PreviewOptions {
+        live: true,
+        scheme: Some("T3Demo".into()),
+        team_id: "ABCDE12345".into(),
+        ..PreviewOptions::default()
+    };
+    let eligible = PreviewLocalBuildFallbackContext {
+        is_macos: true,
+        fallback_disabled_by_env: false,
+        untrusted_pr: false,
+        keychain_locked: false,
+        has_local_keychain_dev_identity: true,
+        has_matching_cached_signing: false,
+    };
+
+    // Eligible local macOS fallback without matching cached signing sets `adhoc_inspect: true`
+    // AND preserves `--live` hot-ready Swift/linker flags and `team_id`.
+    let lopts =
+        build_preview_local_build_options_with_context(&base_opts, "ABCDE12345".into(), eligible);
+    assert!(lopts.adhoc_inspect);
+    assert_eq!(lopts.team_id, "ABCDE12345");
+    assert!(lopts
+        .extra_xcode_args
+        .iter()
+        .any(|a| a.contains("-enable-implicit-dynamic")));
+    assert!(lopts
+        .extra_xcode_args
+        .iter()
+        .any(|a| a.contains("-Wl,-interposable")));
+
+    // Non-macOS (Linux), CI/headless, untrusted PR, locked Keychain, missing Keychain identity,
+    // or matching cached signing MUST keep `adhoc_inspect: false`.
+    for (label, ctx) in [
+        (
+            "non-macos",
+            PreviewLocalBuildFallbackContext {
+                is_macos: false,
+                ..eligible
+            },
+        ),
+        (
+            "ci-or-disabled",
+            PreviewLocalBuildFallbackContext {
+                fallback_disabled_by_env: true,
+                ..eligible
+            },
+        ),
+        (
+            "untrusted-pr",
+            PreviewLocalBuildFallbackContext {
+                untrusted_pr: true,
+                ..eligible
+            },
+        ),
+        (
+            "locked-keychain",
+            PreviewLocalBuildFallbackContext {
+                keychain_locked: true,
+                ..eligible
+            },
+        ),
+        (
+            "no-keychain-identity",
+            PreviewLocalBuildFallbackContext {
+                has_local_keychain_dev_identity: false,
+                ..eligible
+            },
+        ),
+        (
+            "cached-signing-matches",
+            PreviewLocalBuildFallbackContext {
+                has_matching_cached_signing: true,
+                ..eligible
+            },
+        ),
+    ] {
+        assert!(
+            !preview_build_should_use_local_keychain_adhoc_inspect(&base_opts, ctx),
+            "adhoc_inspect must be false for {label}"
+        );
+    }
+
+    // Explicit `--p12`, `--cert`, or `--key` MUST NEVER enable Keychain fallback `adhoc_inspect`.
+    for (label, opts) in [
+        (
+            "explicit-p12",
+            PreviewOptions {
+                p12: Some(PathBuf::from("dev.p12")),
+                ..base_opts.clone()
+            },
+        ),
+        (
+            "explicit-cert",
+            PreviewOptions {
+                cert: Some(PathBuf::from("dev.cer")),
+                ..base_opts.clone()
+            },
+        ),
+        (
+            "explicit-key",
+            PreviewOptions {
+                key: Some(PathBuf::from("dev.key")),
+                ..base_opts.clone()
+            },
+        ),
+    ] {
+        assert!(
+            !preview_build_should_use_local_keychain_adhoc_inspect(&opts, eligible),
+            "adhoc_inspect must be false for {label}"
+        );
+    }
+
+    // Explicit signing material (`--p12`, or `--cert` + `--key`) builds unsigned with the `--live`
+    // flags, on any host and without a Keychain identity: preview signs the `.dev` bundle with it
+    // afterwards, so the build never fails with XCLOOM-SIGN-KEYCHAIN-UNIMPORTED.
+    let no_keychain = PreviewLocalBuildFallbackContext {
+        is_macos: false,
+        has_local_keychain_dev_identity: false,
+        has_matching_cached_signing: true,
+        ..eligible
+    };
+    for (label, opts, unsigned) in [
+        (
+            "p12",
+            PreviewOptions {
+                p12: Some(PathBuf::from("dev.p12")),
+                ..base_opts.clone()
+            },
+            true,
+        ),
+        (
+            "cert-key-profile",
+            PreviewOptions {
+                cert: Some(PathBuf::from("dev.cer")),
+                key: Some(PathBuf::from("dev.pem")),
+                profile: Some(PathBuf::from("dev.mobileprovision")),
+                ..base_opts.clone()
+            },
+            true,
+        ),
+        (
+            "cert-without-key",
+            PreviewOptions {
+                cert: Some(PathBuf::from("dev.cer")),
+                ..base_opts.clone()
+            },
+            false,
+        ),
+        ("no-material", base_opts.clone(), false),
+    ] {
+        let lopts =
+            build_preview_local_build_options_with_context(&opts, "ABCDE12345".into(), no_keychain);
+        assert_eq!(lopts.adhoc_inspect, unsigned, "{label}");
+        assert_eq!(
+            preview_signs_with_explicit_material(&opts),
+            unsigned,
+            "{label}"
+        );
+        for flag in [
+            "-enable-implicit-dynamic",
+            "-enable-private-imports",
+            "-Wl,-interposable",
+        ] {
+            assert!(
+                lopts.extra_xcode_args.iter().any(|a| a.contains(flag)),
+                "{label}: {flag}"
+            );
+        }
+    }
+
+    // Verify `try_match_cached_cert_for_explicit_profile` distinguishes stale cert mismatch vs match.
+    let td = tempfile::tempdir().unwrap();
+    let cache = td.path().join("provisioning");
+    let (cached_cert, _) =
+        write_cached_team_cert_store(&cache, "ABCDE12345", "c1", "com.acme.other");
+    let other_key = CodeSignPrivateKey::generate_p256();
+    let other_cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &other_key,
+        9,
+        "Apple Development: Other (ABCDE12345)",
+        "ABCDE12345",
+        "US",
+        -3600,
+        86_400 * 100,
+    )
+    .unwrap();
+    let prof_mismatched = ProvisioningProfileMeta::from_bytes(make_dev_profile(
+        "ABCDE12345",
+        "ABCDE12345.*",
+        &["UDID-1"],
+        &[&other_cert],
+    ))
+    .unwrap();
+    let prof_matched = ProvisioningProfileMeta::from_bytes(make_dev_profile(
+        "ABCDE12345",
+        "ABCDE12345.*",
+        &["UDID-1"],
+        &[&cached_cert],
+    ))
+    .unwrap();
+    assert!(matches!(
+        try_match_cached_cert_for_explicit_profile(&cache, Some("ABCDE12345"), &prof_mismatched)
+            .unwrap(),
+        ExplicitProfileStoreLookup::Mismatched { .. }
+    ));
+    assert!(matches!(
+        try_match_cached_cert_for_explicit_profile(&cache, Some("ABCDE12345"), &prof_matched)
+            .unwrap(),
+        ExplicitProfileStoreLookup::Matched { ref team_id, .. } if team_id == "ABCDE12345"
+    ));
+}
+
+fn der_to_cert_pem(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        b64.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+#[test]
+fn preview_corrupt_manifests_fail_closed_after_readonly_probe_and_pem_cached_cert_matches_profile()
+{
+    let team_id = "ABCDE12345";
+    let live_key = CodeSignPrivateKey::generate_p256();
+    let live_cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+        &live_key,
+        7,
+        "Apple Development: Live (ABCDE12345)",
+        team_id,
+        "US",
+        -3600,
+        86_400 * 100,
+    )
+    .unwrap();
+    let live_details = xcloom_sign::der_cms::extract_x509_cert_details(&live_cert).unwrap();
+    let live_kc_ids = vec![LocalKeychainIdentity {
+        sha1_hex: live_details.sha1_hex.to_ascii_uppercase(),
+        common_name: live_details.common_name,
+        team_id: Some(team_id.into()),
+        cert_sha256_hex: Some(live_details.sha256_hex),
+        cert_der: Some(live_cert.clone()),
+    }];
+
+    let td = tempfile::tempdir().unwrap();
+    let explicit_prof_path = td.path().join("explicit-wildcard.mobileprovision");
+    let explicit_prof_bytes = make_dev_profile(team_id, "ABCDE12345.*", &["UDID-1"], &[&live_cert]);
+    fs::write(&explicit_prof_path, &explicit_prof_bytes).unwrap();
+    let explicit_prof_meta = ProvisioningProfileMeta::from_bytes(explicit_prof_bytes).unwrap();
+
+    // 1. Corrupt legacy flat `<cache>/manifest.json`: read-only probe MUST NOT quarantine it, and
+    //    `resolve_preview_signing_with_overrides` MUST fail closed with XCLOOM-SIGN-MANIFEST-CORRUPT.
+    let legacy_cache = td.path().join("prov-corrupt-legacy");
+    fs::create_dir_all(&legacy_cache).unwrap();
+    let legacy_manifest = legacy_cache.join("manifest.json");
+    fs::write(&legacy_manifest, b"{not valid json").unwrap();
+
+    assert!(
+        probe_has_matching_cached_signing_readonly(
+            &legacy_cache,
+            Some(team_id),
+            Some(&explicit_prof_meta),
+        ),
+        "read-only probe must defer on pending legacy flat manifest"
+    );
+    assert!(
+        probe_has_matching_cached_signing_readonly(&legacy_cache, Some(team_id), None),
+        "read-only probe without explicit profile must defer on pending legacy flat manifest"
+    );
+    assert!(
+        legacy_manifest.is_file(),
+        "read-only probe must never quarantine or move corrupt legacy manifest.json"
+    );
+
+    let mut team_l = team_id.to_string();
+    let mut prof_l = Some(explicit_prof_path.clone());
+    let mut warns_l = Vec::new();
+    let err_legacy = resolve_preview_signing_with_overrides(
+        Some(&legacy_cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-1"),
+        &mut team_l,
+        &mut prof_l,
+        &mut warns_l,
+        true,
+        Some(&live_kc_ids),
+        None,
+    )
+    .err()
+    .expect("corrupt legacy flat manifest must fail closed instead of falling back to Keychain");
+    assert!(
+        format!("{err_legacy:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT"),
+        "expected XCLOOM-SIGN-MANIFEST-CORRUPT, got: {err_legacy:#}"
+    );
+
+    // 2. Corrupt per-team `<cache>/<team_id>/manifest.json`: read-only probe MUST NOT quarantine it,
+    //    and `resolve_preview_signing_with_overrides` MUST fail closed with XCLOOM-SIGN-MANIFEST-CORRUPT.
+    let team_cache = td.path().join("prov-corrupt-team");
+    let tdir_corrupt = team_cache.join(team_id);
+    fs::create_dir_all(&tdir_corrupt).unwrap();
+    let team_manifest = tdir_corrupt.join("manifest.json");
+    fs::write(&team_manifest, b"{corrupt team manifest").unwrap();
+
+    assert!(
+        probe_has_matching_cached_signing_readonly(
+            &team_cache,
+            Some(team_id),
+            Some(&explicit_prof_meta),
+        ),
+        "read-only probe must defer on corrupt team manifest"
+    );
+    assert!(
+        probe_has_matching_cached_signing_readonly(&team_cache, Some(team_id), None),
+        "read-only probe without explicit profile must defer on corrupt team manifest"
+    );
+    assert!(
+        team_manifest.is_file(),
+        "read-only probe must never quarantine or move corrupt <team_id>/manifest.json"
+    );
+
+    let mut team_t = team_id.to_string();
+    let mut prof_t = Some(explicit_prof_path.clone());
+    let mut warns_t = Vec::new();
+    let err_team = resolve_preview_signing_with_overrides(
+        Some(&team_cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-1"),
+        &mut team_t,
+        &mut prof_t,
+        &mut warns_t,
+        true,
+        Some(&live_kc_ids),
+        None,
+    )
+    .err()
+    .expect("corrupt team manifest must fail closed instead of falling back to Keychain");
+    assert!(
+        format!("{err_team:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT"),
+        "expected XCLOOM-SIGN-MANIFEST-CORRUPT, got: {err_team:#}"
+    );
+
+    // 3. PEM-encoded cached `cert_file` matches explicit `--profile` via `PreviewSigningBackend::Pure`
+    //    (never silently skipped by DER-only parsing).
+    let pem_cache = td.path().join("prov-pem-cert");
+    let pem_tdir = pem_cache.join(team_id);
+    fs::create_dir_all(&pem_tdir).unwrap();
+    let pem_cert_str = der_to_cert_pem(&live_cert);
+    fs::write(pem_tdir.join("pem_c1.cer"), pem_cert_str.as_bytes()).unwrap();
+    fs::write(
+        pem_tdir.join("pem_c1.key.pem"),
+        live_key.to_pkcs8_pem().unwrap(),
+    )
+    .unwrap();
+    let p12 = xcloom_sign::der_cms::export_pkcs12_bundle(
+        &live_key,
+        std::slice::from_ref(&live_cert),
+        "pw",
+        "pem_c1",
+    )
+    .unwrap();
+    fs::write(pem_tdir.join("pem_c1.p12"), &p12).unwrap();
+
+    let pem_details = xcloom_sign::der_cms::extract_x509_cert_details(&live_cert).unwrap();
+    let mut pem_manifest = xcloom_asc::TeamProvisionManifest::new(team_id, None);
+    pem_manifest.certs.push(xcloom_asc::CachedCertEntry {
+        id: "pem_c1".into(),
+        sha256_fingerprint: pem_details.sha256_hex,
+        sha1_fingerprint: pem_details.sha1_hex,
+        serial_hex: pem_details.serial_hex,
+        common_name: pem_details.common_name,
+        team_id: team_id.into(),
+        not_after_unix: pem_details.not_after_unix,
+        spki_sha256: pem_details.spki_sha256_hex,
+        cert_type: "IOS_DEVELOPMENT".into(),
+        source: xcloom_asc::CertSource::KeychainImported,
+        has_wwdr_chain: false,
+        cert_file: "pem_c1.cer".into(),
+        key_file: "pem_c1.key.pem".into(),
+        p12_file: "pem_c1.p12".into(),
+        p12_password_file: None,
+    });
+    xcloom_asc::save_team_manifest_locked(&pem_cache, &pem_manifest).unwrap();
+
+    assert!(
+        probe_has_matching_cached_signing_readonly(
+            &pem_cache,
+            Some(team_id),
+            Some(&explicit_prof_meta),
+        ),
+        "PEM-encoded cached cert_file must be recognized by read-only probe"
+    );
+    let mut team_p = team_id.to_string();
+    let mut prof_p = Some(explicit_prof_path);
+    let mut warns_p = Vec::new();
+    let resolved_pem = resolve_preview_signing_with_overrides(
+        Some(&pem_cache),
+        "dev.xcloom.t3demo.dev",
+        "dev.xcloom.t3demo",
+        Some("UDID-1"),
+        &mut team_p,
+        &mut prof_p,
+        &mut warns_p,
+        true,
+        Some(&[]),
+        None,
+    )
+    .expect("PEM-encoded cached cert_file must match explicit --profile");
+    assert!(
+        matches!(resolved_pem, PreviewSigningBackend::Pure(_)),
+        "PEM-encoded cached cert_file must resolve via Pure cached backend"
+    );
+}
+
+fn install_page_test_hub(td: &Path) -> PreviewHubState {
+    let ipa_file = td.join("app-dev.ipa");
+    fs::write(&ipa_file, b"PK\x03\x04dummy-ipa-payload").unwrap();
+    let ipa_len = fs::metadata(&ipa_file).unwrap().len();
+    PreviewHubState {
+        slot: Arc::new(Mutex::new(PreviewClaimSlot {
+            claim_token: "claim-page-test".into(),
+            claimed: false,
+            claimed_at: None,
+            ipa_retired: false,
+            ipa_size: ipa_len,
+            downloaded_ranges: Vec::new(),
+            expires_at: Instant::now() + PREVIEW_CLAIM_TTL,
+            artifact: OtaArtifact {
+                token: "ipa-page-test".into(),
+                ipa_path: ipa_file,
+                bundle_id: "com.acme.pairdemo.dev".into(),
+                version: "1.0.0".into(),
+                title: "PairDemo Dev".into(),
+                ..Default::default()
+            },
+            public_base_url: "https://preview.xcloom.example.com".into(),
+        })),
+        upgrade_token: "upg-page-test".into(),
+        resign_ctx: Arc::new(std::sync::OnceLock::new()),
+        once_notify: Arc::new(Notify::new()),
+    }
+}
+
+/// The local install page only installs the app: no pairing form, field, button or script for
+/// any client or language, no `connect-src`, and no code exchange route on the hub. (A local hub
+/// app pairs with the pairing link or its QR code; a relay app takes the code in Pair with Mac.)
+#[tokio::test]
+async fn local_install_page_takes_no_pairing_code() {
+    use tower::ServiceExt;
+    let td = tempfile::tempdir().unwrap();
+    let router = build_preview_router_with_token(install_page_test_hub(td.path())).0;
+    let clients = [
+        ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", "safari"),
+        ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50", "wechat"),
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15", "desktop"),
+    ];
+    let mut pages = 0;
+    for lang in ["en-US", "zh-CN"] {
+        for (ua, name) in clients {
+            let resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/install/claim-page-test")
+                        .header(header::USER_AGENT, ua)
+                        .header(header::ACCEPT_LANGUAGE, lang)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{lang} {name}");
+            let csp = resp.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(!csp.contains("connect-src"), "{lang} {name}: {csp}");
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains("PairDemo Dev"), "{lang} {name}");
+            for needle in [
+                "pair-card",
+                "id=\"pair-code\"",
+                "pair-submit",
+                "pair-cfg",
+                "/ota/pair-code/",
+                "Pair with Mac",
+            ] {
+                assert!(!html.contains(needle), "{lang} {name}: {needle}");
+            }
+            pages += 1;
+        }
+    }
+    assert_eq!(pages, 6);
+
+    // The former exchange route is gone.
+    let resp = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/ota/pair-code/claim-page-test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"code":"482917"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            resp.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ),
+        "{}",
+        resp.status()
+    );
+}
+
+#[test]
+fn apply_live_summary_enriches_zero_rebind_receipt_and_marks_failure() {
+    use xcloom_pack::live_preview::{
+        LivePreviewStats, LiveReloadError, LiveReloadErrorPhase, LiveReloadReceipt,
+    };
+    let summary = crate::preview_live::LivePreviewLoopSummary {
+        stats: LivePreviewStats {
+            total_reloads: 1,
+            succeeded: 0,
+            failed: 1,
+            consecutive_failures: 1,
+            degraded: false,
+            ..LivePreviewStats::default()
+        },
+        receipts: vec![LiveReloadReceipt {
+            seq: 1,
+            timestamp_ms: 99,
+            changed_files: vec!["App/ContentView.swift".into()],
+            ok: false,
+            compile_ms: 15,
+            push_ms: 10,
+            total_ms: 25,
+            rebound_classes: Vec::new(),
+            patch_bytes: 2048,
+            device_ack_ok: false,
+            last_good_seq: None,
+            error: Some(LiveReloadError {
+                phase: LiveReloadErrorPhase::DeviceAck,
+                message: "0 symbols rebound on device".into(),
+                diagnostics_hint: None,
+            }),
+            cancels: 0,
+            deferrals: 0,
+        }],
+        rebind_stats: vec![Some(crate::preview_live::LiveRebindStats {
+            rebound_swift: 0,
+            rebound_objc: 0,
+            zero_rebind: true,
+        })],
+        full_ota_upgrades: Vec::new(),
+        received_artifacts: Vec::new(),
+        interrupted: false,
+    };
+    let mut rep = json!({ "ok": true, "status": "serving", "live": true });
+    apply_live_summary_to_report(&mut rep, &summary, true).unwrap();
+    assert_eq!(rep["ok"], json!(false));
+    assert_eq!(rep["live_receipts"][0]["rebound_swift"], json!(0));
+    assert_eq!(rep["live_receipts"][0]["rebound_objc"], json!(0));
+    assert_eq!(rep["live_receipts"][0]["zero_rebind"], json!(true));
+    assert_eq!(rep["live_receipts"][0]["rebound_classes"], json!([]));
+    assert!(check_live_preview_exit_status(&rep, true).is_err());
+}
+
+#[test]
+fn local_preview_room_cleanup_guard_forgets_initial_and_rotated_rooms_on_drop() {
+    let td = tempfile::tempdir().unwrap();
+    let paths = crate::tunnel_cli::TunnelStatePaths::under(td.path());
+    let (scalar, _) = crate::tunnel_cli::generate_recoverable_host_keypair();
+    let test_pair_val = "test-pair-".repeat(5);
+
+    // Save initial local-hub room as active.
+    crate::tunnel_cli::save_host_created_tunnel_room_as_active_at(
+        &paths,
+        &crate::tunnel_cli::NewTunnelRoom {
+            relay_url: "https://ephemeral.trycloudflare.com",
+            host_relay_url: Some("http://127.0.0.1:49152"),
+            room_id: "rm_local_1",
+            room_token: "rtk_1",
+            host_scalar: &scalar,
+            pair_secret: &test_pair_val,
+            local_hub: true,
+            create_room_token: Some("ctk_1"),
+        },
+    )
+    .unwrap();
+    assert!(paths.active_file.is_file());
+
+    let (guard, active_tracker) =
+        LocalPreviewRoomCleanupGuard::new(vec![paths.clone()], "rm_local_1".into());
+
+    // Simulate R-5 rotation to `rm_local_2` on the same local hub.
+    crate::tunnel_cli::save_host_created_tunnel_room_as_active_at(
+        &paths,
+        &crate::tunnel_cli::NewTunnelRoom {
+            relay_url: "https://ephemeral.trycloudflare.com",
+            host_relay_url: Some("http://127.0.0.1:49152"),
+            room_id: "rm_local_2",
+            room_token: "rtk_2",
+            host_scalar: &scalar,
+            pair_secret: &test_pair_val,
+            local_hub: true,
+            create_room_token: Some("ctk_1"),
+        },
+    )
+    .unwrap();
+    *active_tracker.lock().unwrap() = "rm_local_2".into();
+
+    drop(guard);
+
+    assert!(
+        !paths.active_file.exists(),
+        "active-tunnel.json must be cleared when local preview hub stops"
+    );
+    assert!(
+        crate::tunnel_cli::load_saved_tunnel_room_from_paths(
+            &paths.rooms_dir,
+            &paths.active_file,
+            Some("rm_local_1"),
+        )
+        .is_none(),
+        "initial local-hub room file must be removed on exit"
+    );
+    assert!(
+        crate::tunnel_cli::load_saved_tunnel_room_from_paths(
+            &paths.rooms_dir,
+            &paths.active_file,
+            Some("rm_local_2"),
+        )
+        .is_none(),
+        "rotated local-hub room file must be removed on exit"
+    );
+
+    // An external relay room saved as active must NOT be clobbered when a different local room stops.
+    crate::tunnel_cli::save_host_created_tunnel_room_as_active_at(
+        &paths,
+        &crate::tunnel_cli::NewTunnelRoom {
+            relay_url: "https://relay.xcloom.dev",
+            host_relay_url: Some("https://relay.xcloom.dev"),
+            room_id: "rm_ext_keep",
+            room_token: "rtk_ext",
+            host_scalar: &scalar,
+            pair_secret: &test_pair_val,
+            local_hub: false,
+            create_room_token: None,
+        },
+    )
+    .unwrap();
+    let (other_guard, _) =
+        LocalPreviewRoomCleanupGuard::new(vec![paths.clone()], "rm_local_other".into());
+    drop(other_guard);
+    assert!(
+        paths.active_file.is_file(),
+        "unrelated external relay room must remain active"
+    );
+}
+
+#[test]
+fn preview_qr_artifacts_and_live_ready_event_expose_png_and_transient_pair_code() {
+    let td = tempfile::tempdir().unwrap();
+    let install_url = "https://preview-live.trycloudflare.com/install/tok_abc123";
+    let qr = hub::write_preview_qr_artifacts(td.path(), install_url).unwrap();
+    assert_eq!(qr.png_path, td.path().join("qr.png"));
+    assert_eq!(qr.svg_path, td.path().join("qr.svg"));
+    let png_bytes = fs::read(&qr.png_path).unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&qr.png_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let report = json!({
+        "ok": true,
+        "status": "serving",
+        "install_url": install_url,
+        "qr_png_path": qr.png_path,
+        "qr_svg_path": qr.svg_path,
+        "room_id": "rm_live_99",
+    });
+    let ready = hub::build_live_ready_json_event(&report, Some("482 917"));
+    assert_eq!(ready["event"], json!("ready"));
+    assert_eq!(ready["pair_code"], json!("482 917"));
+    assert_eq!(ready["install_url"], json!(install_url));
+    assert_eq!(ready["qr_png_path"], json!(qr.png_path));
+    assert_eq!(ready["room_id"], json!("rm_live_99"));
+    assert_eq!(
+        ready["wait_command"],
+        json!("xcloom tunnel wait --room-id rm_live_99 --for paired --json")
+    );
+    // Persisted report object itself must remain free of `pair_code`.
+    assert!(report.get("pair_code").is_none());
+}
+
+/// A used or expired single-claim link shows the expired status page to a browser and keeps the
+/// JSON error for other clients.
+#[test]
+fn closed_claim_link_shows_the_expired_page_to_browsers_and_json_to_clients() {
+    use axum::body::to_bytes;
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    let artifact = OtaArtifact {
+        version: "1.2".into(),
+        build: Some("34".into()),
+        title: "Big Dev".into(),
+        ..Default::default()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let body =
+        |resp: axum::response::Response| rt.block_on(to_bytes(resp.into_body(), 1 << 20)).unwrap();
+
+    let mut html = HeaderMap::new();
+    html.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,*/*;q=0.8"),
+    );
+    let resp = super::pair_code::closed_claim_response(&html, &artifact);
+    assert_eq!(resp.status(), StatusCode::GONE);
+    assert!(resp.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    let page = String::from_utf8(body(resp).to_vec()).unwrap();
+    assert!(
+        page.contains("Big Dev") && page.contains("1.2 (34)"),
+        "{page}"
+    );
+    assert!(!page.contains("manifest_claim_consumed_or_expired"));
+
+    for accept in [
+        None,
+        Some("application/json"),
+        Some("*/*"),
+        Some("text/html;q=0"),
+    ] {
+        let mut h = HeaderMap::new();
+        if let Some(a) = accept {
+            h.insert(header::ACCEPT, HeaderValue::from_static(a));
+        }
+        let resp = super::pair_code::closed_claim_response(&h, &artifact);
+        assert_eq!(resp.status(), StatusCode::GONE);
+        let v: serde_json::Value = serde_json::from_slice(&body(resp)).unwrap();
+        assert_eq!(
+            v["error"], "manifest_claim_consumed_or_expired",
+            "{accept:?}"
+        );
+    }
+}
+
+/// The `--json` error object `xcloom preview --json` prints for `err`.
+fn json_error(err: &anyhow::Error) -> Value {
+    let exit = crate::output::error_exit_code(err);
+    let doc = crate::output::render_cli_error_json(err, exit);
+    let text = crate::output::finish_json_text(
+        serde_json::to_string_pretty(&doc).unwrap(),
+        Some("preview"),
+    );
+    serde_json::from_str::<Value>(&text).unwrap()["error"].clone()
+}
+
+/// `--tunnel relay` without `--relay-url` is a usage error (exit 2) whose next step is the
+/// XCLoom relay, with the Cloudflare tunnel as the alternative; it never suggests `xcloom ota`.
+#[tokio::test]
+async fn relay_tunnel_without_relay_url_is_a_usage_error_naming_the_xcloom_relay() {
+    let err = execute_preview(
+        &PreviewOptions {
+            tunnel: "relay".into(),
+            ..PreviewOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    let msg = crate::output::render_error_message(&err);
+    assert!(
+        msg.starts_with("XCLOOM-PREVIEW-RELAY-URL-REQUIRED: "),
+        "{msg}"
+    );
+    let e = json_error(&err);
+    assert_eq!(e["code"], "usage_error");
+    assert_eq!(e["exit_code"], 2);
+    assert_eq!(
+        e["next_command"],
+        "xcloom preview --tunnel relay --relay-url https://relay.xcloom.dev --live"
+    );
+    assert!(
+        msg.contains("`xcloom preview --tunnel cloudflare`"),
+        "{msg}"
+    );
+    let footer = crate::explain_cli::format_cli_error_footer(&msg, "usage_error");
+    for shown in [
+        msg.as_str(),
+        &e.to_string(),
+        footer.as_deref().unwrap_or(""),
+    ] {
+        assert!(!shown.contains("xcloom ota"), "{shown}");
+    }
+    // The suggested command is one the CLI accepts.
+    let next: Vec<String> = e["next_command"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || {
+            if let Err(e) = <crate::Cli as clap::Parser>::try_parse_from(&next) {
+                panic!("{next:?} does not parse: {e}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A third-party `--relay-url` with `user:password@` never shows the password in the missing
+/// token error, and its next step quotes the URL so a shell reads it as one argument.
+#[test]
+fn missing_relay_token_error_redacts_and_quotes_the_relay_url() {
+    let other = relay_credentials_missing_error_for("https://user:s3cr3t@relay.example.com", false);
+    let msg = crate::output::render_error_message(&other);
+    let o = json_error(&other);
+    let shown = format!("{msg}\n{o}");
+    assert!(
+        !shown.contains("s3cr3t") && !shown.contains("user:"),
+        "{shown}"
+    );
+    assert!(
+        msg.contains("https://<redacted>@relay.example.com is not an XCLoom relay"),
+        "{msg}"
+    );
+    let next = o["next_command"].as_str().unwrap();
+    assert_eq!(
+        next,
+        "xcloom preview --relay-url 'https://<redacted>@relay.example.com' --relay-token <TOKEN>"
+    );
+    let words = shlex::split(next).unwrap();
+    assert_eq!(
+        words[3], "https://<redacted>@relay.example.com",
+        "{words:?}"
+    );
+
+    let odd = relay_credentials_missing_error_for("https://relay.example.com/a;b c", false);
+    let next = json_error(&odd)["next_command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let words = shlex::split(&next).unwrap();
+    assert_eq!(words[3], "https://relay.example.com/a;b c", "{next}");
+
+    let hosted = relay_credentials_missing_error_for("https://user:s3cr3t@relay.xcloom.dev", true);
+    let shown = format!(
+        "{}\n{}",
+        crate::output::render_error_message(&hosted),
+        json_error(&hosted)
+    );
+    assert!(!shown.contains("s3cr3t"), "{shown}");
+}
+
+/// Missing relay credentials are a local problem: the XCLoom relay takes `xcloom login`, any
+/// other relay its own `--relay-token`. Neither error names environment variables `--help` does
+/// not document, nor carries the relay-upload (network failure) explanation.
+#[test]
+fn missing_relay_credentials_point_to_login_or_relay_token_without_internal_env_vars() {
+    let hosted = relay_credentials_missing_error_for("https://relay.xcloom.dev", true);
+    let other = relay_credentials_missing_error_for("https://relay.example.com", false);
+
+    let hosted_msg = crate::output::render_error_message(&hosted);
+    assert_eq!(
+        hosted_msg,
+        "XCLOOM-CLOUD-LOGIN-REQUIRED: publishing a preview to https://relay.xcloom.dev needs XCLoom Cloud credentials (run `xcloom login`)"
+    );
+    let e = json_error(&hosted);
+    assert_eq!(e["code"], "XCLOOM-CLOUD-LOGIN-REQUIRED");
+    assert_eq!(e["next_command"], "xcloom login");
+
+    let other_msg = crate::output::render_error_message(&other);
+    assert!(
+        other_msg.starts_with("XCLOOM-PREVIEW-RELAY-TOKEN-REQUIRED: ")
+            && other_msg.contains("--relay-token <TOKEN>"),
+        "{other_msg}"
+    );
+    let o = json_error(&other);
+    assert_eq!(o["code"], "usage_error");
+    assert_eq!(o["exit_code"], 2);
+    assert_eq!(
+        o["next_command"],
+        "xcloom preview --relay-url https://relay.example.com --relay-token <TOKEN>"
+    );
+
+    for (msg, json, code) in [
+        (&hosted_msg, e, "XCLOOM-CLOUD-LOGIN-REQUIRED"),
+        (&other_msg, o, "usage_error"),
+    ] {
+        let footer = crate::explain_cli::format_cli_error_footer(msg, code).unwrap_or_default();
+        let shown = format!("{msg}\n{json}\n{footer}");
+        for env in [
+            "XCLOOM_OTA_UPLOAD_TOKEN",
+            "OTA_UPLOAD_TOKEN",
+            "XCLOOM_TRUSTED_RELAY_URL",
+            "XCLOOM_TOKEN",
+        ] {
+            assert!(!shown.contains(env), "names {env}: {shown}");
+        }
+        for network in ["network error", "HTTP error", "RELAY-UNAVAILABLE"] {
+            assert!(!shown.contains(network), "network hint: {shown}");
+        }
+    }
+}
+
+/// A repo whose app lives in `ios/` gets the "using <ios>" notice once per preview: the project
+/// check before the build and the build options both resolve the folder, and only the second
+/// tells the user.
+#[test]
+fn preview_of_an_ios_subfolder_app_announces_the_folder_once() {
+    let td = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(td.path()).unwrap();
+    let ios = root.join("ios");
+    std::fs::create_dir_all(ios.join("App.xcodeproj")).unwrap();
+    std::fs::write(ios.join("App.xcodeproj/project.pbxproj"), "{}").unwrap();
+    let opts = PreviewOptions {
+        repo: root.clone(),
+        scheme: Some("App".into()),
+        ..PreviewOptions::default()
+    };
+    let ctx = PreviewLocalBuildFallbackContext {
+        is_macos: true,
+        fallback_disabled_by_env: false,
+        untrusted_pr: false,
+        keychain_locked: false,
+        has_local_keychain_dev_identity: false,
+        has_matching_cached_signing: false,
+    };
+    let notices = || crate::project_detect::REBASE_NOTICES.with(std::cell::Cell::get);
+    let before = notices();
+
+    super::source_app::require_preview_project(&root).unwrap();
+    let lopts = build_preview_local_build_options_with_context(&opts, String::new(), ctx);
+    assert_eq!(lopts.repo_dir, ios);
+    assert_eq!(super::source_app::preview_project_dir(&root), ios);
+    assert_eq!(notices() - before, 1, "the ios/ notice must print once");
+}
+
+/// `xcloom preview` in a folder without a project stops before building, signing or picking an
+/// engine, with the `project_not_found` error and a `--repo` next step that is true for preview.
+#[tokio::test]
+async fn preview_in_an_empty_folder_names_the_repo_flag_before_building() {
+    let empty = tempfile::tempdir().unwrap();
+    let err = execute_preview(
+        &PreviewOptions {
+            repo: empty.path().to_path_buf(),
+            tunnel: "cloudflare".into(),
+            ..PreviewOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    let msg = crate::output::render_error_message(&err);
+    assert!(
+        msg.contains("no Xcode project") && msg.contains("xcloom preview --repo path/to/App"),
+        "{msg}"
+    );
+    for wrong in ["Direct Engine", "xcodebuild", "adhoc-inspect"] {
+        assert!(!msg.contains(wrong), "{wrong}: {msg}");
+    }
+    let e = json_error(&err);
+    assert_eq!(e["code"], "project_not_found");
+    assert_eq!(e["next_command"], "xcloom preview --repo <path/to/App>");
+}

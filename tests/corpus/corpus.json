@@ -1,0 +1,627 @@
+{
+  "schema": 1,
+  "description": "Nightly (T2) corpus of open-source iOS apps pinned to exact commits. Never built without explicit owner consent: building runs third-party scripts.",
+  "verified_on": "2026-11-19",
+  "verification_method": "git ls-remote (default branch + HEAD SHA) and read-only GitHub REST metadata (license, archived flag, directory listings at the pinned SHA); no clone, no build",
+  "apps": [
+    {
+      "id": "apple-backyard-birds",
+      "repo": "https://github.com/apple/sample-backyard-birds",
+      "commit": "1843d5655bf884b501e2889ad9862ec58978fdbe",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "watch",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Backyard Birds.xcodeproj"
+      },
+      "scheme": "Backyard Birds",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Apple SwiftUI/SwiftData sample with watchOS app and widgets; also has 'Backyard Birds (Watch)' scheme; no package manager files at root"
+    },
+    {
+      "id": "apple-food-truck",
+      "repo": "https://github.com/apple/sample-food-truck",
+      "commit": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Food Truck.xcodeproj"
+      },
+      "scheme": "Food Truck",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Apple multiplatform SwiftUI sample with local FoodTruckKit package and widgets; no package manager files at root"
+    },
+    {
+      "id": "artsy-eigen",
+      "repo": "https://github.com/artsy/eigen",
+      "commit": "2090597b0f2a0be0b2d4d8ad18a12fcf3d8f83fc",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "react-native",
+        "cocoapods",
+        "widget-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "ios/Artsy.xcworkspace"
+      },
+      "scheme": "Artsy",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "yarn",
+            "setup:oss"
+          ]
+        },
+        {
+          "cwd": ".",
+          "run": [
+            "yarn",
+            "install",
+            "--immutable"
+          ]
+        },
+        {
+          "cwd": ".",
+          "run": [
+            "yarn",
+            "pod-install"
+          ]
+        }
+      ],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Large React Native app (Yarn Berry, ios/Podfile); setup inferred from package.json scripts setup:oss and pod-install (bundle exec npx pod-install); postinstall runs repo scripts"
+    },
+    {
+      "id": "element-ios",
+      "repo": "https://github.com/element-hq/element-ios",
+      "commit": "7ba8beb088978786a6fc0aa3c9324a33ee77c38a",
+      "default_branch": "develop",
+      "license": "AGPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "cocoapods",
+        "xcodegen",
+        "spm",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "Riot.xcworkspace"
+      },
+      "scheme": "Riot",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "xcodegen",
+            "generate"
+          ]
+        },
+        {
+          "cwd": ".",
+          "run": [
+            "pod",
+            "install"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Native CocoaPods + XcodeGen app (Podfile + project.yml, NSE and broadcast extensions); setup from setup_project.sh minus its fastlane branch-dependency step; share/Siri extensions are commented out in project.yml; matrix-ios-sdk submodule"
+    },
+    {
+      "id": "firefox-ios",
+      "repo": "https://github.com/mozilla-mobile/firefox-ios",
+      "commit": "d0d614aa78d554224f5e2ae30c1b44dda9d89372",
+      "default_branch": "main",
+      "license": "MPL-2.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "firefox-ios/Client.xcodeproj"
+      },
+      "scheme": "Fennec",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "sh",
+            "./bootstrap.sh"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Monorepo (firefox-ios + focus-ios + BrowserKit); README requires Node.js and bootstrap.sh (npm user-script build) and the Fennec scheme for local builds"
+    },
+    {
+      "id": "home-assistant-ios",
+      "repo": "https://github.com/home-assistant/iOS",
+      "commit": "ac2896d2f14a0e80d18e612eef7633d06b5be501",
+      "default_branch": "main",
+      "license": "Apache-2.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm-heavy",
+        "watch",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "HomeAssistant.xcodeproj"
+      },
+      "scheme": "App-Debug",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "bundle",
+            "install"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Watch app plus many extensions; has migrated off CocoaPods to SPM (no Podfile at this SHA); README asks for Xcode 27.0+ and bundle install for Fastlane tooling"
+    },
+    {
+      "id": "icecubes",
+      "repo": "https://github.com/Dimillian/IceCubesApp",
+      "commit": "98098b9c4b5928f89f338203193c2bf40ab7f38c",
+      "default_branch": "main",
+      "license": "AGPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "IceCubesApp.xcodeproj"
+      },
+      "scheme": "IceCubesApp",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "cp",
+            "IceCubesApp.xcconfig.template",
+            "IceCubesApp.xcconfig"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Pure SwiftUI Mastodon client split into many local Swift packages; README requires copying the xcconfig template before building"
+    },
+    {
+      "id": "immich-mobile",
+      "repo": "https://github.com/immich-app/immich",
+      "commit": "ac9362f1010b590825d6090804c7d784d54d610c",
+      "default_branch": "main",
+      "license": "AGPL-3.0",
+      "archived": false,
+      "shapes": [
+        "flutter",
+        "cocoapods",
+        "widget-extension",
+        "share-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "mobile/ios/Runner.xcworkspace"
+      },
+      "scheme": "Runner",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": "mobile",
+          "run": [
+            "flutter",
+            "pub",
+            "get"
+          ]
+        },
+        {
+          "cwd": "mobile",
+          "run": [
+            "flutter",
+            "precache",
+            "--ios"
+          ]
+        },
+        {
+          "cwd": "mobile/ios",
+          "run": [
+            "pod",
+            "install"
+          ]
+        }
+      ],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Second Flutter app (monorepo, app under mobile/); Flutter version pinned by mobile/mise.toml; may also need build_runner/pigeon codegen"
+    },
+    {
+      "id": "kickstarter-ios",
+      "repo": "https://github.com/kickstarter/ios-oss",
+      "commit": "2c710dec9ec2e96f3739a42078c77c7306d1f066",
+      "default_branch": "main",
+      "license": "Apache-2.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Kickstarter.xcodeproj"
+      },
+      "scheme": "Kickstarter iOS",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "make",
+            "dependencies"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Large UIKit/MVVM app; Makefile 'dependencies' copies example configs and tries to clone a private secrets repo, falling back to Secrets.swift.example"
+    },
+    {
+      "id": "kiwix-apple",
+      "repo": "https://github.com/kiwix/kiwix-apple",
+      "commit": "f3ae90cbe80eb076a6a3d0f5b37ce6c1dcd922f6",
+      "default_branch": "main",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "xcodegen",
+        "spm",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Kiwix.xcodeproj"
+      },
+      "scheme": "Kiwix",
+      "scheme_verified": false,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "brew",
+            "bundle"
+          ]
+        },
+        {
+          "cwd": ".",
+          "run": [
+            "python3",
+            "localizations.py",
+            "generate"
+          ]
+        },
+        {
+          "cwd": ".",
+          "run": [
+            "xcodegen",
+            "generate"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "XcodeGen repo (project.yml, no committed .xcodeproj); scheme Kiwix is declared in project.yml; Brewfile installs prebuilt CoreKiwix.xcframework"
+    },
+    {
+      "id": "localsend",
+      "repo": "https://github.com/localsend/localsend",
+      "commit": "541689d1a4e8fd552772109b82ae75ecd7722afd",
+      "default_branch": "main",
+      "license": "Apache-2.0",
+      "archived": false,
+      "shapes": [
+        "flutter",
+        "cocoapods",
+        "share-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "app/ios/Runner.xcworkspace"
+      },
+      "scheme": "Runner",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": "app",
+          "run": [
+            "flutter",
+            "pub",
+            "get"
+          ]
+        },
+        {
+          "cwd": "app",
+          "run": [
+            "flutter",
+            "precache",
+            "--ios"
+          ]
+        },
+        {
+          "cwd": "app/ios",
+          "run": [
+            "pod",
+            "install"
+          ]
+        }
+      ],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Popular Flutter app (app under app/); Flutter SDK pinned via .fvmrc and support/submodules/flutter submodule"
+    },
+    {
+      "id": "mattermost-mobile",
+      "repo": "https://github.com/mattermost/mattermost-mobile",
+      "commit": "342739ee2d02b8be4411b7bef4c29ac258759ba6",
+      "default_branch": "main",
+      "license": "Apache-2.0",
+      "archived": false,
+      "shapes": [
+        "react-native",
+        "cocoapods",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "ios/Mattermost.xcworkspace"
+      },
+      "scheme": "Mattermost",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "npm",
+            "ci"
+          ]
+        },
+        {
+          "cwd": ".",
+          "run": [
+            "npm",
+            "run",
+            "pod-install"
+          ]
+        }
+      ],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "React Native app (npm package-lock, ios/Podfile); preinstall/postinstall run repo scripts and patch-package; pod-install sets RCT_NEW_ARCH_ENABLED=1"
+    },
+    {
+      "id": "netnewswire",
+      "repo": "https://github.com/Ranchero-Software/NetNewsWire",
+      "commit": "cf07204cce7f1c5371140eb314a01bec6b840965",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "NetNewsWire.xcodeproj"
+      },
+      "scheme": "NetNewsWire-iOS",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Mac+iOS project with local Modules packages; setup.sh is interactive (signing team for device builds), not needed for simulator builds"
+    },
+    {
+      "id": "signal-ios",
+      "repo": "https://github.com/signalapp/Signal-iOS",
+      "commit": "a690a26d2cfe1bc15f99d73d2ef2054d41ba5e45",
+      "default_branch": "main",
+      "license": "AGPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "Signal.xcworkspace"
+      },
+      "scheme": "Signal",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Large UIKit app; no longer uses CocoaPods (workspace = Signal.xcodeproj + BinaryDependencies package + blurhash); BUILDING.md says open workspace and build"
+    },
+    {
+      "id": "swiftfin",
+      "repo": "https://github.com/jellyfin/Swiftfin",
+      "commit": "5d48ca973c9e4891a416096c72b06a01dc6f3078",
+      "default_branch": "main",
+      "license": "MPL-2.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm-heavy",
+        "tvos"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Swiftfin.xcodeproj"
+      },
+      "scheme": "Swiftfin",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": false,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI Jellyfin client with many SPM deps and a 'Swiftfin tvOS' scheme in the same project"
+    },
+    {
+      "id": "wikipedia-ios",
+      "repo": "https://github.com/wikimedia/wikipedia-ios",
+      "commit": "11a763dea0c88c140ff8888772aa87ce6fa00c40",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Wikipedia.xcodeproj"
+      },
+      "scheme": "Wikipedia",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "./scripts/setup"
+          ]
+        }
+      ],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Large mixed ObjC/Swift UIKit app with widgets, NSE and stickers; scripts/setup installs Homebrew lint tools and a git hook (host-mutating, likely optional for simulator builds)"
+    }
+  ]
+}

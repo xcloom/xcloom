@@ -1,0 +1,137 @@
+[package]
+name = "xcloom-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license-file = "../LICENSE"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: keeps this crate out of the root workspace so
+# `cargo test --workspace` / `cargo clippy --workspace` never build it.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+test = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+plist = "1.7"
+xcloom-cas = { path = "../crates/xcloom-cas" }
+xcloom-car = { path = "../crates/xcloom-car" }
+xcloom-core = { path = "../crates/xcloom-core" }
+xcloom-direct = { path = "../crates/xcloom-direct" }
+xcloom-sign = { path = "../crates/xcloom-sign" }
+xcloom-sym = { path = "../crates/xcloom-sym" }
+xcloom-xray = { path = "../crates/xcloom-xray" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "macho_core"
+path = "fuzz_targets/macho_core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macho_xray"
+path = "fuzz_targets/macho_xray.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sign_macho"
+path = "fuzz_targets/sign_macho.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_signature"
+path = "fuzz_targets/verify_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "der_cms"
+path = "fuzz_targets/der_cms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip_read"
+path = "fuzz_targets/zip_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dsym"
+path = "fuzz_targets/dsym.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ips"
+path = "fuzz_targets/ips.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plist"
+path = "fuzz_targets/plist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pbxproj"
+path = "fuzz_targets/pbxproj.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xcconfig"
+path = "fuzz_targets/xcconfig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "car"
+path = "fuzz_targets/car.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batch_codec"
+path = "fuzz_targets/batch_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_tunnel"
+path = "fuzz_targets/edge_tunnel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cas_codec"
+path = "fuzz_targets/cas_codec.rs"
+test = false
+doc = false
+bench = false

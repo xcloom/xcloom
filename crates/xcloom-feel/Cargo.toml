@@ -1,0 +1,39 @@
+[package]
+name = "xcloom-feel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "120Hz runtime feel sensor, Mach main-thread hitch sampler, and visual stability analyzer for Apple apps"
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (clang, xcrun swiftc).
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symbolic-demangle.workspace = true
+xcloom-sym.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+xcloom-pack.workspace = true
+
+# Whole-file oracle suite: T1 only (see [features] above).
+[[test]]
+name = "darwin_feel_probe_oracle"
+path = "tests/darwin_feel_probe_oracle.rs"
+required-features = ["oracle-tests"]

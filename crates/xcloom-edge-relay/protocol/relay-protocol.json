@@ -1,0 +1,217 @@
+{
+  "comment": "Wire limits and test vectors shared by the Rust relay (crates/xcloom-edge-relay) and the Cloudflare Worker relay (deploy/cloudflare-relay). Both test suites compare their constants and behaviour against this file.",
+  "limits": {
+    "max_room_bytes": 67108864,
+    "max_chunk_ciphertext_bytes": 614400,
+    "max_chunks_per_manifest": 4096,
+    "max_queue_envelopes_per_dir": 512,
+    "max_long_poll_wait_ms": 30000,
+    "default_room_idle_ttl_secs": 3600,
+    "max_room_lifetime_secs": 86400,
+    "max_control_json_bytes": 65536,
+    "max_missing_chunks_body_bytes": 524288,
+    "poll_page_max_items": 64,
+    "poll_page_max_bytes": 4194304,
+    "min_envelope_accounting_bytes": 64
+  },
+  "codes": {
+    "room_gone": "edge_room_gone",
+    "room_budget_exceeded": "edge_room_budget_exceeded"
+  },
+  "poll_page": [
+    {
+      "name": "empty queue",
+      "after_seq": 0,
+      "entries": [],
+      "expect": {
+        "seqs": [],
+        "has_more": false,
+        "next_after_seq": 0
+      }
+    },
+    {
+      "name": "skips acked entries",
+      "after_seq": 1,
+      "entries": [
+        [1, 100],
+        [2, 200],
+        [3, 300]
+      ],
+      "expect": {
+        "seqs": [2, 3],
+        "has_more": false,
+        "next_after_seq": 3
+      }
+    },
+    {
+      "name": "byte cap",
+      "after_seq": 4,
+      "entries": [
+        [5, 2000000],
+        [6, 2000000],
+        [7, 2000000]
+      ],
+      "expect": {
+        "seqs": [5, 6],
+        "has_more": true,
+        "next_after_seq": 6
+      }
+    },
+    {
+      "name": "first item always fits",
+      "after_seq": 8,
+      "entries": [
+        [9, 5000000],
+        [10, 64]
+      ],
+      "expect": {
+        "seqs": [9],
+        "has_more": true,
+        "next_after_seq": 9
+      }
+    },
+    {
+      "name": "count cap",
+      "after_seq": 0,
+      "entries": [
+        [1, 64],
+        [2, 64],
+        [3, 64],
+        [4, 64],
+        [5, 64],
+        [6, 64],
+        [7, 64],
+        [8, 64],
+        [9, 64],
+        [10, 64],
+        [11, 64],
+        [12, 64],
+        [13, 64],
+        [14, 64],
+        [15, 64],
+        [16, 64],
+        [17, 64],
+        [18, 64],
+        [19, 64],
+        [20, 64],
+        [21, 64],
+        [22, 64],
+        [23, 64],
+        [24, 64],
+        [25, 64],
+        [26, 64],
+        [27, 64],
+        [28, 64],
+        [29, 64],
+        [30, 64],
+        [31, 64],
+        [32, 64],
+        [33, 64],
+        [34, 64],
+        [35, 64],
+        [36, 64],
+        [37, 64],
+        [38, 64],
+        [39, 64],
+        [40, 64],
+        [41, 64],
+        [42, 64],
+        [43, 64],
+        [44, 64],
+        [45, 64],
+        [46, 64],
+        [47, 64],
+        [48, 64],
+        [49, 64],
+        [50, 64],
+        [51, 64],
+        [52, 64],
+        [53, 64],
+        [54, 64],
+        [55, 64],
+        [56, 64],
+        [57, 64],
+        [58, 64],
+        [59, 64],
+        [60, 64],
+        [61, 64],
+        [62, 64],
+        [63, 64],
+        [64, 64],
+        [65, 64],
+        [66, 64],
+        [67, 64],
+        [68, 64],
+        [69, 64],
+        [70, 64]
+      ],
+      "expect": {
+        "seqs": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64],
+        "has_more": true,
+        "next_after_seq": 64
+      }
+    },
+    {
+      "name": "cursor ahead of queue",
+      "after_seq": 5,
+      "entries": [
+        [3, 64]
+      ],
+      "expect": {
+        "seqs": [],
+        "has_more": false,
+        "next_after_seq": 5
+      }
+    }
+  ],
+  "latest_seq": [
+    {
+      "name": "fresh room",
+      "next_seq": 1,
+      "expect": 0
+    },
+    {
+      "name": "drained queue keeps last assigned seq",
+      "next_seq": 8,
+      "expect": 7
+    }
+  ],
+  "pair_hmac": [
+    {
+      "room_token": "rtk_abababababababababababababababababababababababababababababababab",
+      "room_id": "rm_00112233445566778899aabb",
+      "host_pubkey_x963_b64": "BEzco25xSpCYypaeS+wZtQnVLio36/1vLU9CB9LBNzQ3mwzodnuxa8KvaPDNBySAgeI/Fk3b6D0olf+zccLnXI0=",
+      "device_pubkey_x963_b64": "BIcMekRMIqAFu1RxPm377YaArMKSxgVb+GFQpDEyHIrqTBC53EEcpnc5uBFaOaUEFBfOR6yLbldyQEsZW8p402w=",
+      "pair_hmac_hex": "140f8593d7bf37de2530f74c94bb17bcdbdd1547b93cc0000340ae713c857425"
+    },
+    {
+      "room_token": "rtk_0707070707070707070707070707070707070707070707070707070707070707",
+      "room_id": "rm_fixture-room_2",
+      "host_pubkey_x963_b64": "BHuGG4/aE1JCN7lUSQVnd/22phuDPJ5aVxNNph7c0HzijCwGYSbf3NESwzA+LorsrvLVremT1GDixuqQ5eJ6f3g=",
+      "device_pubkey_x963_b64": "BHpQWCVV7wQvEmEdcNT8UjhO+ZbGDmxaPXJrY3q6ucq+KH0+GmvCWMFi80Aj1DtWyDxNLuociiM52zCftuJAy0o=",
+      "pair_hmac_hex": "b008443fed560af2a4d8bcca0cdfa22e502aca58bcf0d82de40216da0b703d0d"
+    }
+  ],
+  "pair_gate": [
+    {
+      "verifier_hex": "c525d7034c323c83dbb6cb05750b463fbfad3b145d82b0fe0b7b08149224af9b",
+      "gate_hex": "cc96bad39e0010b2f2916078de95a2d16999d72a276d05eccab2e5a76aa87ff8",
+      "valid": true
+    },
+    {
+      "verifier_hex": "ce0497a4e094e0cbe8dcab1a780d67bb5ec1fe6545f51f92cd2203bcc844c4b9",
+      "gate_hex": "1103df6f9b60e6541345dd103a48df93b44cf37a307ac4fcaff94e55792faea4",
+      "valid": true
+    },
+    {
+      "verifier_hex": "c525d7034c323c83dbb6cb05750b463fbfad3b145d82b0fe0b7b08149224af9b",
+      "gate_hex": "1103df6f9b60e6541345dd103a48df93b44cf37a307ac4fcaff94e55792faea4",
+      "valid": false
+    },
+    {
+      "verifier_hex": "c525d7034c323c83dbb6cb05750b463fbfad3b145d82b0fe0b7b08149224af9b",
+      "gate_hex": "zz",
+      "valid": false
+    }
+  ]
+}

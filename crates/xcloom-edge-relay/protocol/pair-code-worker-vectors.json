@@ -1,0 +1,516 @@
+{
+ "comment": "Status and error of the Cloudflare Worker for these request bodies, recorded by record-pair-code-vectors.mjs. Re-record after changing deploy/cloudflare-relay/src/pair_code.ts or the pair-code handlers in worker.ts.",
+ "recorded_from": {
+  "worker_commit": "8e1366b6",
+  "node": "v26.13.1"
+ },
+ "create": [
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000001\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000002\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM-LwAaUSuEPSNHexkFuS-naGwHHahF51_vnzX0YtdZE9s-8F8kHDj708MQ6RYVeCLtLd_adFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000003\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&host_pub=BOIWHwPM+LwAaUSuEPSNHexkFuS+naGwHHahF51/vnzX0YtdZE9s+8F8kHDj708MQ6RYVeCLtLd/adFvXUVj8Nc=\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000004\",\"code\":\"123456\",\"pair_url\":\" \ufeffxcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\\n\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000005\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&x=a\u00a0b\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000006\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&x=a\u0085b\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000007\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&x=a\u2028b\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000008\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=http%3A%2F%2F127.0.0.1%3A9&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000009\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=http%3A%2F%2Flocalhost&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000000a\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=http%3A%2F%2F%5B%3A%3A1%5D%3A1&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000000b\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=http%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000000c\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fu%40r.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000000d\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2F%3A%40r.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000000e\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2F%3Ap%40r.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000000f\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3Ar.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000010\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=%20https%3A%2F%2Fr.example%20&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000011\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=HTTPS%3A%2F%2FR.EXAMPLE&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000012\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=ftp%3A%2F%2Fr&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000013\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000014\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000015\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000016\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=YW%20J%20j%20Z%20GVm\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000017\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&p=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000018\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&p=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000019\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&p=\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000001a\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D&relay=https%3A%2F%2Fa&relay=http%3A%2F%2Fb\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000001b\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=http%3A%2F%2Fb&relay=https%3A%2F%2Fa&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000001c\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fa%ZZ&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000001d\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?\"}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000001e\",\"code\":\"123456\",\"pair_url\":42}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_0000000000000000000000000000001f\",\"code\":\"123456\",\"pair_url\":null}",
+   "status": 400,
+   "error": "invalid_pair_url"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":null}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":0}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":-5}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":59.9}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":120.9}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":600.9}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":1000000000000}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":\"60\"}",
+   "status": 400,
+   "error": "invalid_ttl_secs"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":true}",
+   "status": 400,
+   "error": "invalid_ttl_secs"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":[60]}",
+   "status": 400,
+   "error": "invalid_ttl_secs"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_000000000000000000000000000001f4\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\",\"ttl_secs\":{}}",
+   "status": 400,
+   "error": "invalid_ttl_secs"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_aaaaaaaaaaaaaaaaaaaaaaa\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_aaaaaaaaaaaaaaaaaaaaaaaa\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":7,\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000258\",\"code\":\"12345\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_code"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000258\",\"code\":\"1234567\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_code"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000258\",\"code\":\"123 456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_code"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000258\",\"code\":\"\u0661\u0662\u0663\u0664\u0665\u0666\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_code"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000258\",\"code\":123456,\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_code"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_00000000000000000000000000000258\",\"code\":\"\uff11\uff12\uff13\uff14\uff15\uff16\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 400,
+   "error": "invalid_code"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"_lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE-3RBcGzMr_CIk4kOQiStwDpQOA7jrQzlXwMQj-CDbdUr8E2G_Q\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":7}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"999999\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_other_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b0\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237BF4DD556A8770B37C17FD2FE80B\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"482915\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56-WUcDUQGt-al1h6MfvYIi5_M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":7}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSs\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"999999\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_other_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_a&token=rtk_secrettoken&ps=secretpair&host_pub=BG%2FwO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW%2FAdxT9sCwx%2B7ni0DG%2F30lqW4igrmJzvccFEo%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"/lLCqMuLVSgIlPHLpF7wY2nBePONyt9wwoqE+3RBcGzMr/CIk4kOQiStwDpQOA7jrQzlXwMQj+CDbdUr8E2G/Q==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_19237bf4dd556a8770b37c17fd2fe80b\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 403,
+   "error": "invalid_host_signature"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f1755\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_bd3300ae7bee7a2a87623a02f7f175590\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pclh_BD3300AE7BEE7A2A87623A02F7F17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"pcl_bd3300ae7bee7a2a87623a02f7f17559\",\"code\":\"000017\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Frelay.example.test&room=rm_vector_b&token=rtk_secrettoken&ps=secretpair&host_pub=BFUPRxAD89%2BXw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA%2F0tcAbP%2FoZarH7MnA2uOY%3D\",\"host_sig\":\"KY8OI8sqe56+WUcDUQGt+al1h6MfvYIi5/M6QsKbHDXU7GvCWpf2ZF84ux66Z2A5eOqiuITknqtDxcQBczSsRQ==\"}",
+   "status": 201,
+   "error": null
+  },
+  {
+   "raw": "[]",
+   "status": 400,
+   "error": "invalid_json"
+  },
+  {
+   "raw": "{",
+   "status": 400,
+   "error": "invalid_json"
+  },
+  {
+   "raw": "",
+   "status": 400,
+   "error": "invalid_json"
+  },
+  {
+   "raw": "\ufeff{}",
+   "status": 400,
+   "error": "invalid_claim_id"
+  },
+  {
+   "raw": "{\"claim_id\":\"x\",\"claim_id\":\"pcl_000000000000000000000000000002bc\",\"code\":\"123456\",\"pair_url\":\"xcloom://edge-pair?relay=https%3A%2F%2Fr.example&room=rm_1&host_pub=BOIWHwPM%2BLwAaUSuEPSNHexkFuS%2BnaGwHHahF51%2FvnzX0YtdZE9s%2B8F8kHDj708MQ6RYVeCLtLd%2FadFvXUVj8Nc%3D\"}",
+   "status": 201,
+   "error": null
+  }
+ ],
+ "exchange": [
+  {
+   "raw": "{\"code\":\" 482-915 \"}",
+   "status": 410,
+   "error": "pair_code_not_found"
+  },
+  {
+   "raw": "{\"code\":\"48\\t29\\r\\n15\"}",
+   "status": 410,
+   "error": "pair_code_not_found"
+  },
+  {
+   "raw": "{\"code\":\"482915                                                          \"}",
+   "status": 410,
+   "error": "pair_code_not_found"
+  },
+  {
+   "raw": "{\"code\":\"482915                                                           \"}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":\"48_915\"}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":\"\uff14\uff18\uff12\uff19\uff11\uff15\"}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":482915}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":null}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":\"12-34\"}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":\"482915\u00a0\"}",
+   "status": 400,
+   "error": "invalid_pair_code_format"
+  },
+  {
+   "raw": "{\"code\":\"-4-8-2-9-1-5-\"}",
+   "status": 410,
+   "error": "pair_code_not_found"
+  }
+ ]
+}

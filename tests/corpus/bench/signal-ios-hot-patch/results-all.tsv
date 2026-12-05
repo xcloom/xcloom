@@ -1,0 +1,11 @@
+config	scenario	wall_s	rc	compile_ms	link_ms	sign_ms	artifact_bytes	verified	load_1m
+native	ColdSetup	150.72	0	-	-	-	0	ok	68.89
+xcloom-hot	ColdSetup	72.40	0	-	-	-	0	ok	57.87
+native	EditFirst	48.83	0	-	-	-	85396064	ok	57.87
+xcloom-hot	HotFirst	1.52	0	1054	249	1	90816	ok	40.57
+native	Edit	24.54	0	-	-	-	85396064	ok	40.57
+xcloom-hot	Hot	0.71	0	431	174	0	90816	ok	33.51
+native	Edit	27.37	0	-	-	-	85396064	ok	33.51
+xcloom-hot	Hot	2.21	0	1589	280	22	90816	ok	30.23
+native	Edit	29.12	0	-	-	-	85396064	ok	30.23
+xcloom-hot	Hot	1.93	0	1243	423	30	90816	ok	27.89

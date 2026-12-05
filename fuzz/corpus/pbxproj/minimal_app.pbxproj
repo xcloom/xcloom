@@ -1,0 +1,36 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+		A1000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001 /* main.swift */; };
+		A2000001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A2000002 /* Fuzz.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Fuzz.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A3000001 = {isa = PBXGroup; children = (A2000001, A2000002); sourceTree = "<group>"; };
+		A4000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1000001); runOnlyForDeploymentPostprocessing = 0; };
+		A5000001 /* Fuzz */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A7000002;
+			buildPhases = (A4000001);
+			buildRules = ();
+			dependencies = ();
+			name = Fuzz;
+			productName = Fuzz;
+			productReference = A2000002;
+			productType = "com.apple.product-type.application";
+		};
+		A6000001 /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = A7000001;
+			mainGroup = A3000001;
+			targets = (A5000001);
+		};
+		A8000001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; "OTHER_SWIFT_FLAGS[sdk=iphoneos*]" = "-DFUZZ"; }; name = Debug; };
+		A8000002 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {PRODUCT_BUNDLE_IDENTIFIER = com.example.fuzz; PRODUCT_NAME = "$(TARGET_NAME)"; INFOPLIST_KEY_CFBundleDisplayName = "Fuzz \"App\""; }; name = Debug; };
+		A7000001 = {isa = XCConfigurationList; buildConfigurations = (A8000001); defaultConfigurationName = Debug; };
+		A7000002 = {isa = XCConfigurationList; buildConfigurations = (A8000002); defaultConfigurationName = Debug; };
+	};
+	rootObject = A6000001 /* Project object */;
+}

@@ -1,0 +1,48 @@
+Tool time in three Claude Code subagent sessions on the author's private iOS + watchOS app.
+Computed 2026-11-21 01:04 UTC by an inline Python script over the session transcripts
+(Claude Code JSONL). Method:
+  wall = last transcript timestamp - first transcript timestamp
+  tool time = sum over tool calls of (tool_result timestamp - tool_use timestamp)
+  categories = substring match on the Bash command:
+    drive_only        simulator UI driving script, no build in the same command
+    build+drive       build and simulator UI driving in one command
+    build_only        xcodebuild or the project's build script
+    swift_build_test  swift build / swift test
+    verify/checks     lint and check scripts
+    other             every other Bash command
+  non-Bash tools are listed by tool name.
+"Thinking" in published copy is wall - tool time; it also contains idle time.
+Sessions 1 and 2 were still running when this was computed: session 1 ended at 01:21 UTC
+(17 min later), session 2 at 05:00 UTC (about 3.9 h later). Values are snapshots at analysis
+time. The published 71% is session 1, the highest of the three.
+Prompts, worktree names and paths are removed.
+
+session 1 | wall=208.2m | tools=147.1m (71%)
+  Bash:drive_only        n= 53 sum= 5047.7s ( 84.1m) avg= 95.2s max= 610.8s
+  Bash:build+drive       n=  9 sum= 2727.0s ( 45.5m) avg=303.0s max= 968.0s
+  Bash:build_only        n= 10 sum=  563.8s (  9.4m) avg= 56.4s max= 232.9s
+  Bash:swift_build_test  n= 10 sum=  256.9s (  4.3m) avg= 25.7s max= 120.3s
+  Bash:other             n=149 sum=  122.4s (  2.0m) avg=  0.8s max=  70.3s
+  Bash:verify/checks     n= 10 sum=   94.8s (  1.6m) avg=  9.5s max=  28.2s
+  WebFetch               n=  1 sum=    9.5s (  0.2m) avg=  9.5s max=   9.5s
+  Read                   n= 26 sum=    3.8s (  0.1m) avg=  0.1s max=   0.7s
+
+session 2 | wall=109.2m | tools=75.1m (69%)
+  Bash:drive_only        n= 17 sum= 2496.3s ( 41.6m) avg=146.8s max= 648.3s
+  Bash:build+drive       n=  5 sum= 1590.2s ( 26.5m) avg=318.0s max= 607.2s
+  Bash:build_only        n=  7 sum=  224.9s (  3.7m) avg= 32.1s max=  78.1s
+  Bash:other             n=113 sum=   75.0s (  1.3m) avg=  0.7s max=  18.4s
+  Bash:swift_build_test  n=  5 sum=   73.2s (  1.2m) avg= 14.6s max=  31.8s
+  Bash:verify/checks     n= 15 sum=   39.7s (  0.7m) avg=  2.6s max=  16.6s
+  Read                   n= 24 sum=    5.5s (  0.1m) avg=  0.2s max=   3.0s
+  Edit                   n= 12 sum=    1.3s (  0.0m) avg=  0.1s max=   0.2s
+
+session 3 | wall=181.2m | tools=114.6m (63%)
+  Bash:other             n=145 sum= 6308.1s (105.1m) avg= 43.5s max=3003.6s
+  Bash:verify/checks     n= 42 sum=  370.2s (  6.2m) avg=  8.8s max=  60.0s
+  Bash:drive_only        n=  5 sum=  126.2s (  2.1m) avg= 25.2s max= 122.4s
+  Bash:build_only        n= 16 sum=   59.9s (  1.0m) avg=  3.7s max=  54.3s
+  Edit                   n= 95 sum=    8.8s (  0.1m) avg=  0.1s max=   0.2s
+  Read                   n= 23 sum=    1.6s (  0.0m) avg=  0.1s max=   0.1s
+  Write                  n= 10 sum=    0.8s (  0.0m) avg=  0.1s max=   0.1s
+  Bash:build+drive       n=  1 sum=    0.2s (  0.0m) avg=  0.2s max=   0.2s

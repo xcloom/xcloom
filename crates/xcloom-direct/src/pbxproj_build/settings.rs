@@ -1,0 +1,978 @@
+use super::*;
+use crate::xcconfig::{apply_setting_modifier, expand_with_values, SettingsStack};
+use anyhow::{bail, Result};
+use plist::{Dictionary, Value as PlistValue};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use xcloom_core::plist_ext::read_plist_preserving_format;
+use xcloom_core::toolchain::{default_platform_id_for_name, SdkManifest};
+
+/// Zero-copy counterpart to [`collect_config_list_names`] operating on a borrowed [`PbxDictRef`].
+pub(crate) fn collect_config_list_names_ref(
+    objects: &PbxDictRef<'_>,
+    config_list_id: &str,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(clist) = objects.get(config_list_id) else {
+        return names;
+    };
+    let Some(configs) = clist.get_array("buildConfigurations") else {
+        return names;
+    };
+    for v in configs {
+        if let Some(name) = v
+            .as_str()
+            .and_then(|id| objects.get(id))
+            .and_then(|o| o.get_str("name"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !names.iter().any(|existing: &String| existing == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Zero-copy counterpart to [`resolve_config_list`] operating on a borrowed [`PbxDictRef`].
+pub(crate) fn resolve_config_list_ref(
+    objects: &PbxDictRef<'_>,
+    config_list_id: &str,
+    desired_config: &str,
+    file_paths: &BTreeMap<String, PathBuf>,
+    sync_group_dirs: &BTreeMap<String, PathBuf>,
+    confine_root: &Path,
+    stack: &mut SettingsStack,
+) -> Result<()> {
+    let Some(clist) = objects.get(config_list_id) else {
+        return Ok(());
+    };
+    let Some(configs) = clist.get_array("buildConfigurations") else {
+        return Ok(());
+    };
+    let default_name = clist
+        .get_str("defaultConfigurationName")
+        .unwrap_or("Release");
+
+    let chosen_obj = configs
+        .iter()
+        .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+        .find(|o| {
+            o.get_str("name")
+                .map(|n| n.eq_ignore_ascii_case(desired_config))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            configs
+                .iter()
+                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+                .find(|o| o.get_str("name") == Some(default_name))
+        })
+        .or_else(|| {
+            configs
+                .iter()
+                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+                .next()
+        });
+
+    let Some(cfg_obj) = chosen_obj else {
+        return Ok(());
+    };
+
+    let base_xcconfig_path = cfg_obj
+        .get_str("baseConfigurationReference")
+        .and_then(|base_ref| file_paths.get(base_ref).cloned())
+        .or_else(|| {
+            let anchor_id = cfg_obj.get_str("baseConfigurationReferenceAnchor")?;
+            let rel_path = cfg_obj
+                .get_str("baseConfigurationReferenceRelativePath")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let anchor_dir = sync_group_dirs
+                .get(anchor_id)
+                .or_else(|| file_paths.get(anchor_id))?;
+            Some(anchor_dir.join(rel_path))
+        });
+    if let Some(xcconfig_path) = base_xcconfig_path {
+        ensure_path_confined_to_source_root(
+            &xcconfig_path,
+            confine_root,
+            "baseConfigurationReference .xcconfig",
+        )?;
+        if xcconfig_path.is_file() {
+            stack.push_xcconfig_file_ignoring_external_optional_includes(
+                &xcconfig_path,
+                confine_root,
+            )?;
+        }
+    }
+
+    let mut raw_bs = BTreeMap::new();
+    if let Some(bs) = cfg_obj
+        .as_dict()
+        .and_then(|d| d.get("buildSettings"))
+        .and_then(|v| v.as_dict())
+    {
+        for (k, v) in bs {
+            match v {
+                PbxValueRef::String(s) => {
+                    raw_bs.insert(k.to_string(), s.as_ref().to_string());
+                }
+                PbxValueRef::Array(items) => {
+                    let joined = items
+                        .iter()
+                        .filter_map(|i| i.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    raw_bs.insert(k.to_string(), joined);
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.push_settings_map(&raw_bs);
+    Ok(())
+}
+
+/// Collect all declared `XCBuildConfiguration` names from an `XCConfigurationList`, preserving
+/// declaration order and deduplicating.
+pub fn collect_config_list_names(
+    objects: &BTreeMap<String, PbxValue>,
+    config_list_id: &str,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(clist) = objects.get(config_list_id) else {
+        return names;
+    };
+    let Some(configs) = clist.get_array("buildConfigurations") else {
+        return names;
+    };
+    for v in configs {
+        if let Some(name) = v
+            .as_str()
+            .and_then(|id| objects.get(id))
+            .and_then(|o| o.get_str("name"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !names.iter().any(|existing: &String| existing == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+pub fn resolve_config_list(
+    objects: &BTreeMap<String, PbxValue>,
+    config_list_id: &str,
+    desired_config: &str,
+    file_paths: &BTreeMap<String, PathBuf>,
+    sync_group_dirs: &BTreeMap<String, PathBuf>,
+    confine_root: &Path,
+    stack: &mut SettingsStack,
+) -> Result<()> {
+    let Some(clist) = objects.get(config_list_id) else {
+        return Ok(());
+    };
+    let Some(configs) = clist.get_array("buildConfigurations") else {
+        return Ok(());
+    };
+    let default_name = clist
+        .get_str("defaultConfigurationName")
+        .unwrap_or("Release");
+
+    let chosen_obj = configs
+        .iter()
+        .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+        .find(|o| {
+            o.get_str("name")
+                .map(|n| n.eq_ignore_ascii_case(desired_config))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            configs
+                .iter()
+                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+                .find(|o| o.get_str("name") == Some(default_name))
+        })
+        .or_else(|| {
+            configs
+                .iter()
+                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+                .next()
+        });
+
+    let Some(cfg_obj) = chosen_obj else {
+        return Ok(());
+    };
+
+    // Pushes this configuration's assignments (unevaluated) onto `stack`.
+    // Layer A: Optional `baseConfigurationReference` or Xcode 16+ synchronized-group
+    // (`baseConfigurationReferenceAnchor` + `baseConfigurationReferenceRelativePath`) `.xcconfig`
+    // (with `#include`, conditionals, & `$(inherited)`).
+    let base_xcconfig_path = cfg_obj
+        .get_str("baseConfigurationReference")
+        .and_then(|base_ref| file_paths.get(base_ref).cloned())
+        .or_else(|| {
+            let anchor_id = cfg_obj.get_str("baseConfigurationReferenceAnchor")?;
+            let rel_path = cfg_obj
+                .get_str("baseConfigurationReferenceRelativePath")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let anchor_dir = sync_group_dirs
+                .get(anchor_id)
+                .or_else(|| file_paths.get(anchor_id))?;
+            Some(anchor_dir.join(rel_path))
+        });
+    if let Some(xcconfig_path) = base_xcconfig_path {
+        ensure_path_confined_to_source_root(
+            &xcconfig_path,
+            confine_root,
+            "baseConfigurationReference .xcconfig",
+        )?;
+        if xcconfig_path.is_file() {
+            stack.push_xcconfig_file_ignoring_external_optional_includes(
+                &xcconfig_path,
+                confine_root,
+            )?;
+        }
+    }
+
+    // Layer B: `XCBuildConfiguration.buildSettings` (supporting conditionals & `$(inherited)` on top of `.xcconfig`)
+    let mut raw_bs = BTreeMap::new();
+    if let Some(bs) = cfg_obj
+        .as_dict()
+        .and_then(|d| d.get("buildSettings"))
+        .and_then(|v| v.as_dict())
+    {
+        for (k, v) in bs {
+            match v {
+                PbxValue::String(s) => {
+                    raw_bs.insert(k.clone(), s.clone());
+                }
+                PbxValue::Array(items) => {
+                    let joined = items
+                        .iter()
+                        .filter_map(|i| i.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    raw_bs.insert(k.clone(), joined);
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.push_settings_map(&raw_bs);
+    Ok(())
+}
+
+pub(crate) fn is_macho_dyld_rpath_token(tok: &str) -> bool {
+    let prefix_ok = matches!(tok, "@executable_path" | "@loader_path" | "@rpath")
+        || tok.starts_with("@executable_path/")
+        || tok.starts_with("@loader_path/")
+        || tok.starts_with("@rpath/");
+    if !prefix_ok {
+        return false;
+    }
+    let rel = &tok[1..];
+    !rel.contains('\\')
+        && !rel.contains('@')
+        && !rel
+            .split('/')
+            .any(|seg| seg.to_ascii_lowercase().ends_with(".rsp"))
+}
+
+pub(super) fn is_forbidden_single_compiler_token(tok: &str, preceded_by_rpath: bool) -> bool {
+    let t = tok.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('@') {
+        if preceded_by_rpath && is_macho_dyld_rpath_token(t) {
+            return false;
+        }
+        return true;
+    }
+    t.starts_with("-fplugin")
+        || t == "-fpass-plugin"
+        || t.starts_with("-fpass-plugin=")
+        || t == "-load"
+        || t.starts_with("-load=")
+        || t == "-plugin"
+        || t.starts_with("-plugin=")
+        || t == "-add-plugin"
+        || t.starts_with("-add-plugin=")
+        || t == "-lto_library"
+        || t.starts_with("-lto_library=")
+        || t == "--config"
+        || t.starts_with("--config=")
+        || t == "--config-system-dir"
+        || t.starts_with("--config-system-dir=")
+        || t == "--config-user-dir"
+        || t.starts_with("--config-user-dir=")
+        || t.starts_with("-load-pass-plugin")
+        || t == "-load-plugin-executable"
+        || t.starts_with("-load-plugin-executable=")
+        || t == "-load-plugin-library"
+        || t.starts_with("-load-plugin-library=")
+        || t == "-external-plugin-path"
+        || t.starts_with("-external-plugin-path=")
+        || t == "-plugin-path"
+        || t.starts_with("-plugin-path=")
+        || t == "-in-process-plugin-server-path"
+        || t.starts_with("-in-process-plugin-server-path=")
+        || t == "-external-plugin-server-path"
+        || t.starts_with("-external-plugin-server-path=")
+        || t == "-plugin-server-path"
+        || t.starts_with("-plugin-server-path=")
+}
+
+pub(super) fn unwrap_driver_forwarding_prefix(tok: &str) -> &str {
+    let mut cur = tok.trim();
+    while let Some(inner) = cur
+        .strip_prefix("-Xfrontend=")
+        .or_else(|| cur.strip_prefix("-Xcc="))
+        .or_else(|| cur.strip_prefix("-Xclang="))
+        .or_else(|| cur.strip_prefix("-Xswiftc="))
+        .or_else(|| cur.strip_prefix("-Xlinker="))
+    {
+        cur = inner.trim();
+    }
+    cur
+}
+
+/// Return `true` if `raw_flags` contains any compiler plugin, macro server, Clang `-load` /
+/// `-fplugin`, or `@<file>` response-file flag (including `-Xfrontend=...` / `-Wl,...` wrappers).
+pub fn contains_compiler_plugin_or_macro_flag(raw_flags: &str) -> bool {
+    validate_compiler_flags(&split_shell_words(raw_flags)).is_err()
+}
+
+pub fn validate_compiler_flags(flags: &[String]) -> Result<()> {
+    for (idx, raw_tok) in flags.iter().enumerate() {
+        let prev_is_rpath_or_install = (idx > 0
+            && matches!(
+                unwrap_driver_forwarding_prefix(&flags[idx - 1]),
+                "-rpath" | "-install_name"
+            ))
+            || (idx >= 2
+                && flags[idx - 1].trim() == "-Xlinker"
+                && matches!(
+                    unwrap_driver_forwarding_prefix(&flags[idx - 2]),
+                    "-rpath" | "-install_name"
+                ));
+        let unwrapped = unwrap_driver_forwarding_prefix(raw_tok);
+        if is_forbidden_single_compiler_token(raw_tok, prev_is_rpath_or_install)
+            || is_forbidden_single_compiler_token(unwrapped, prev_is_rpath_or_install)
+        {
+            bail!("disallowed compiler/macro plugin or response-file flag: '{raw_tok}'");
+        }
+        let is_wl = unwrapped.starts_with("-Wl,");
+        if let Some(wl_rest) = unwrapped
+            .strip_prefix("-Wl,")
+            .or_else(|| unwrapped.strip_prefix("-Wa,"))
+            .or_else(|| unwrapped.strip_prefix("-Wp,"))
+        {
+            let parts: Vec<&str> = wl_rest.split(',').collect();
+            for (p_idx, &part) in parts.iter().enumerate() {
+                let part_after_rpath = is_wl
+                    && p_idx > 0
+                    && matches!(parts[p_idx - 1].trim(), "-rpath" | "-install_name");
+                if is_forbidden_single_compiler_token(part, part_after_rpath) {
+                    bail!("disallowed forwarded driver/response-file flag: '{raw_tok}'");
+                }
+            }
+        }
+        if matches!(
+            unwrapped,
+            "-Xclang" | "-Xfrontend" | "-Xcc" | "-Xswiftc" | "-Xlinker"
+        ) && let Some(next_tok) = flags.get(idx + 1)
+        {
+            let next_after_rpath = unwrapped == "-Xlinker"
+                && idx > 0
+                && matches!(
+                    unwrap_driver_forwarding_prefix(&flags[idx - 1]),
+                    "-rpath" | "-install_name"
+                );
+            let next_unwrapped = unwrap_driver_forwarding_prefix(next_tok);
+            if is_forbidden_single_compiler_token(next_tok, next_after_rpath)
+                || is_forbidden_single_compiler_token(next_unwrapped, next_after_rpath)
+            {
+                bail!("disallowed forwarded compiler/macro plugin flag: '{raw_tok} {next_tok}'");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand Xcode build setting references (`$(VAR)`, `${VAR}`, nested `$(A_$(B))`, modifiers such
+/// as `$(VAR:rfc1034identifier)` / `$(VAR:default=x)`) against `vars` with the same rules as the
+/// build setting evaluator (`crate::xcconfig::SettingsStack`), bounded to
+/// `MAX_BUILD_SETTING_VALUE_BYTES`. `$(inherited)` is empty; unknown names stay as written.
+pub fn substitute_build_variables(input: &str, vars: &BTreeMap<String, String>) -> String {
+    expand_with_values(input, vars)
+}
+
+pub fn rfc1034_identifier(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Xcode's `:c99extidentifier` (a leading digit becomes `_`), `_Module` for an empty name.
+pub fn c99_ext_identifier(s: &str) -> String {
+    let out = apply_setting_modifier(s, "c99extidentifier").unwrap_or_default();
+    if out.is_empty() {
+        "_Module".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn split_shell_words(raw: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            None if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+pub fn resolve_target_explicit_entitlements(
+    target: &ResolvedPbxTarget,
+) -> Result<Option<Dictionary>> {
+    let mut base = if let Some(ep) = &target.code_sign_entitlements {
+        if ep.is_file() {
+            Some(render_and_load_entitlements(ep, &target.build_settings)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(ref inline) = target.inline_entitlements {
+        let rendered = substitute_plist_dict(inline, &target.build_settings);
+        let dict = base.get_or_insert_with(Dictionary::new);
+        for (k, v) in rendered {
+            dict.insert(k, v);
+        }
+    }
+    Ok(base)
+}
+
+pub fn build_resolved_appex_info_plist(
+    target: &ResolvedPbxTarget,
+    bundle_id: &str,
+    short_version: &str,
+    build_number: &str,
+    min_ios: &str,
+    sdk_ver: &str,
+) -> Result<Dictionary> {
+    build_resolved_appex_info_plist_with_manifest(
+        target,
+        bundle_id,
+        short_version,
+        build_number,
+        min_ios,
+        sdk_ver,
+        None,
+    )
+}
+
+pub fn build_resolved_appex_info_plist_with_manifest(
+    target: &ResolvedPbxTarget,
+    bundle_id: &str,
+    short_version: &str,
+    build_number: &str,
+    min_ios: &str,
+    sdk_ver: &str,
+    sdk_manifest: Option<&SdkManifest>,
+) -> Result<Dictionary> {
+    let mut dict = build_resolved_app_info_plist_with_manifest(
+        target,
+        bundle_id,
+        short_version,
+        build_number,
+        min_ios,
+        sdk_ver,
+        sdk_manifest,
+    )?;
+    // Apple requires `CFBundlePackageType = "XPC!"` on all `.appex` App Extension bundles.
+    dict.insert(
+        "CFBundlePackageType".into(),
+        PlistValue::String("XPC!".into()),
+    );
+    dict.remove("UILaunchScreen");
+    dict.remove("UIApplicationSceneManifest");
+    dict.remove("LSRequiresIPhoneOS");
+    if sdk_manifest.is_some_and(|m| m.platform == "iphoneos")
+        && !dict.contains_key("UIRequiredDeviceCapabilities")
+    {
+        dict.insert(
+            "UIRequiredDeviceCapabilities".into(),
+            PlistValue::Array(vec![PlistValue::String("arm64".into())]),
+        );
+    }
+
+    // Sticker packs carry no `NSExtension` in the Info.plist Xcode generates for them.
+    let is_sticker_pack = crate::product_spec::ProductKind::from_identifier(&target.product_type)
+        == Some(crate::product_spec::ProductKind::StickerPack);
+    if !target.is_xpc_service()
+        && !is_sticker_pack
+        && !dict.contains_key("NSExtension")
+        && !dict.contains_key("EXAppExtensionAttributes")
+    {
+        // No silent default: guessing the extension point produces an `.appex` iOS refuses to load.
+        let Some(ext_point) = target
+            .build_settings
+            .get("INFOPLIST_KEY_NSExtensionPointIdentifier")
+            .map(|v| substitute_build_variables(v, &target.build_settings))
+            .filter(|v| !v.trim().is_empty())
+        else {
+            bail!(
+                "app extension target '{}' declares no extension point: add `NSExtension` (with `NSExtensionPointIdentifier`) or `EXAppExtensionAttributes` to its Info.plist, or set INFOPLIST_KEY_NSExtensionPointIdentifier",
+                target.name
+            );
+        };
+        let mut ns_ext = Dictionary::new();
+        ns_ext.insert(
+            "NSExtensionPointIdentifier".into(),
+            PlistValue::String(ext_point),
+        );
+        dict.insert("NSExtension".into(), PlistValue::Dictionary(ns_ext));
+    }
+    merge_product_info_plist_additions(&mut dict, target, sdk_manifest);
+    Ok(dict)
+}
+
+pub fn build_resolved_xctest_info_plist_with_manifest(
+    target: &ResolvedPbxTarget,
+    bundle_id: &str,
+    short_version: &str,
+    build_number: &str,
+    min_ios: &str,
+    sdk_ver: &str,
+    sdk_manifest: Option<&SdkManifest>,
+) -> Result<Dictionary> {
+    let mut dict = build_resolved_app_info_plist_with_manifest(
+        target,
+        bundle_id,
+        short_version,
+        build_number,
+        min_ios,
+        sdk_ver,
+        sdk_manifest,
+    )?;
+    dict.insert(
+        "CFBundlePackageType".into(),
+        PlistValue::String("BNDL".into()),
+    );
+    dict.remove("UILaunchScreen");
+    dict.remove("UIApplicationSceneManifest");
+    merge_product_info_plist_additions(&mut dict, target, sdk_manifest);
+    Ok(dict)
+}
+
+pub fn build_resolved_app_info_plist(
+    target: &ResolvedPbxTarget,
+    bundle_id: &str,
+    short_version: &str,
+    build_number: &str,
+    min_ios: &str,
+    sdk_ver: &str,
+) -> Result<Dictionary> {
+    build_resolved_app_info_plist_with_manifest(
+        target,
+        bundle_id,
+        short_version,
+        build_number,
+        min_ios,
+        sdk_ver,
+        None,
+    )
+}
+
+pub fn build_resolved_app_info_plist_with_manifest(
+    target: &ResolvedPbxTarget,
+    bundle_id: &str,
+    short_version: &str,
+    build_number: &str,
+    min_ios: &str,
+    sdk_ver: &str,
+    sdk_manifest: Option<&SdkManifest>,
+) -> Result<Dictionary> {
+    let mut vars = target.build_settings.clone();
+    vars.insert("PRODUCT_BUNDLE_IDENTIFIER".into(), bundle_id.to_string());
+    vars.insert("MARKETING_VERSION".into(), short_version.to_string());
+    vars.insert("CURRENT_PROJECT_VERSION".into(), build_number.to_string());
+    vars.insert("EXECUTABLE_NAME".into(), target.product_name.clone());
+    vars.insert("PRODUCT_NAME".into(), target.product_name.clone());
+    vars.insert("PRODUCT_MODULE_NAME".into(), target.module_name.clone());
+    vars.insert("IPHONEOS_DEPLOYMENT_TARGET".into(), min_ios.to_string());
+    if !vars.contains_key("AppIdentifierPrefix")
+        && let Some(team) = vars
+            .get("DEVELOPMENT_TEAM")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    {
+        vars.insert("AppIdentifierPrefix".into(), format!("{team}."));
+    }
+
+    let mut dict = if let Some(ref plist_path) = target.infoplist_file {
+        if plist_path.is_file() {
+            let (raw_dict, _) = read_plist_preserving_format(plist_path)?;
+            substitute_plist_dict(&raw_dict, &vars)
+        } else {
+            Dictionary::new()
+        }
+    } else {
+        Dictionary::new()
+    };
+
+    // Merge inline `info.properties` (from XcodeGen `project.yml`) with `$(VAR)` substitution!
+    if !target.info_plist_properties.is_empty() {
+        let rendered_props = substitute_plist_dict(&target.info_plist_properties, &vars);
+        for (k, v) in rendered_props {
+            dict.insert(k, v);
+        }
+    }
+
+    // Merge Xcode 14+ `INFOPLIST_KEY_*` build settings!
+    for (k, v) in &vars {
+        let Some(rest) = k.strip_prefix("INFOPLIST_KEY_") else {
+            continue;
+        };
+        let expanded = substitute_build_variables(v, &vars);
+        if rest == "UILaunchScreen_Generation" && expanded.eq_ignore_ascii_case("YES") {
+            if !dict.contains_key("UILaunchScreen") {
+                dict.insert(
+                    "UILaunchScreen".into(),
+                    PlistValue::Dictionary(Dictionary::new()),
+                );
+            }
+        } else if rest == "UIApplicationSceneManifest_Generation"
+            && expanded.eq_ignore_ascii_case("YES")
+        {
+            if !dict.contains_key("UIApplicationSceneManifest") {
+                // Xcode 27 (SDK 27) generates `{UIApplicationSupportsMultipleScenes = YES;
+                // UISceneConfigurations = {};}`; earlier SDKs wrote `NO` and no configurations.
+                let sdk_major: u32 = sdk_ver
+                    .split('.')
+                    .next()
+                    .and_then(|m| m.parse().ok())
+                    .unwrap_or(0);
+                let mut scene = Dictionary::new();
+                scene.insert(
+                    "UIApplicationSupportsMultipleScenes".into(),
+                    PlistValue::Boolean(sdk_major >= 27),
+                );
+                if sdk_major >= 27 {
+                    scene.insert(
+                        "UISceneConfigurations".into(),
+                        PlistValue::Dictionary(Dictionary::new()),
+                    );
+                }
+                dict.insert(
+                    "UIApplicationSceneManifest".into(),
+                    PlistValue::Dictionary(scene),
+                );
+            }
+        } else if rest == "UISupportedInterfaceOrientations"
+            || rest.starts_with("UISupportedInterfaceOrientations_")
+        {
+            let arr: Vec<PlistValue> = split_shell_words(&expanded)
+                .into_iter()
+                .map(PlistValue::String)
+                .collect();
+            if !arr.is_empty() {
+                dict.insert(rest.to_string(), PlistValue::Array(arr));
+            }
+        } else if expanded.eq_ignore_ascii_case("YES") || expanded.eq_ignore_ascii_case("NO") {
+            dict.insert(
+                rest.to_string(),
+                PlistValue::Boolean(expanded.eq_ignore_ascii_case("YES")),
+            );
+        } else if !expanded.is_empty() {
+            dict.insert(rest.to_string(), PlistValue::String(expanded));
+        }
+    }
+
+    let dev_lang = vars
+        .get("DEVELOPMENT_LANGUAGE")
+        .cloned()
+        .unwrap_or_else(|| "en".to_string());
+    // Xcode adds these two only to a generated Info.plist; a source Info.plist without them
+    // stays without them (checked against Xcode 27's app-extension output).
+    if target.generate_infoplist && !dict.contains_key("CFBundleDevelopmentRegion") {
+        dict.insert(
+            "CFBundleDevelopmentRegion".into(),
+            PlistValue::String(dev_lang),
+        );
+    }
+    dict.insert(
+        "CFBundleExecutable".into(),
+        PlistValue::String(target.product_name.clone()),
+    );
+    dict.insert(
+        "CFBundleIdentifier".into(),
+        PlistValue::String(bundle_id.to_string()),
+    );
+    if target.generate_infoplist && !dict.contains_key("CFBundleInfoDictionaryVersion") {
+        dict.insert(
+            "CFBundleInfoDictionaryVersion".into(),
+            PlistValue::String("6.0".into()),
+        );
+    }
+    if !dict.contains_key("CFBundleName") {
+        dict.insert(
+            "CFBundleName".into(),
+            PlistValue::String(target.product_name.clone()),
+        );
+    }
+    dict.insert(
+        "CFBundlePackageType".into(),
+        PlistValue::String("APPL".into()),
+    );
+    // An unset MARKETING_VERSION keeps whatever the Info.plist itself says (Xcode adds none).
+    if !short_version.is_empty() {
+        dict.insert(
+            "CFBundleShortVersionString".into(),
+            PlistValue::String(short_version.to_string()),
+        );
+    }
+    dict.insert(
+        "CFBundleVersion".into(),
+        PlistValue::String(build_number.to_string()),
+    );
+
+    // Inject canonical Apple `DT*` + `MinimumOSVersion` entries from `SdkManifest`!
+    let fallback_manifest: SdkManifest;
+    let effective_manifest = match sdk_manifest {
+        Some(m) => m,
+        None => {
+            fallback_manifest = serde_json::from_value(serde_json::json!({
+                "platform": "iphoneos",
+                "canonical_name": format!("iphoneos{sdk_ver}"),
+                "sdk_version": sdk_ver,
+                "default_deployment_target": min_ios,
+                "build_version_platform_id": default_platform_id_for_name("iphoneos"),
+            }))
+            .expect("synthesize fallback Info.plist SdkManifest");
+            &fallback_manifest
+        }
+    };
+    for (dt_key, dt_val) in effective_manifest.dt_info_plist_entries(min_ios) {
+        dict.insert(dt_key, PlistValue::String(dt_val));
+    }
+    // A generated Info.plist (`GENERATE_INFOPLIST_FILE = YES`) for an iOS app carries
+    // `LSRequiresIPhoneOS = YES` (checked against Xcode 27's output); a source Info.plist that
+    // omits it is left alone, as `builtin-infoPlistUtility` does.
+    if target.generate_infoplist
+        && matches!(
+            effective_manifest.platform.as_str(),
+            "iphoneos" | "iphonesimulator"
+        )
+        && !dict.contains_key("LSRequiresIPhoneOS")
+    {
+        dict.insert("LSRequiresIPhoneOS".into(), PlistValue::Boolean(true));
+    }
+    if !dict.contains_key("BuildMachineOSBuild")
+        && let Some(os_build) = vars
+            .get("BUILD_MACHINE_OS_BUILD")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    {
+        dict.insert(
+            "BuildMachineOSBuild".into(),
+            PlistValue::String(os_build.to_string()),
+        );
+    }
+    if !dict.contains_key("CFBundleSupportedPlatforms") {
+        let supported_plat = match effective_manifest.platform.as_str() {
+            "iphonesimulator" => "iPhoneSimulator",
+            "iphoneos" => "iPhoneOS",
+            "macosx" => "MacOSX",
+            "watchsimulator" => "WatchSimulator",
+            "watchos" => "WatchOS",
+            "appletvsimulator" => "AppleTVSimulator",
+            "appletvos" => "AppleTVOS",
+            "xrsimulator" => "XRSimulator",
+            "xros" => "XROS",
+            _ => "iPhoneOS",
+        };
+        dict.insert(
+            "CFBundleSupportedPlatforms".into(),
+            PlistValue::Array(vec![PlistValue::String(supported_plat.into())]),
+        );
+    }
+    if effective_manifest.platform == "macosx" {
+        dict.remove("LSRequiresIPhoneOS");
+        dict.insert(
+            "LSMinimumSystemVersion".into(),
+            PlistValue::String(min_ios.to_string()),
+        );
+    }
+
+    // `UIDeviceFamily` follows TARGETED_DEVICE_FAMILY exactly as Xcode does (the build setting
+    // wins over the Info.plist file; Xcode's default when unset is `1` = iPhone).
+    let family_setting = vars
+        .get("TARGETED_DEVICE_FAMILY")
+        .map(|v| substitute_build_variables(v, &vars))
+        .filter(|v| !v.trim().is_empty());
+    // UIDeviceFamily is an iOS-family key; Xcode never writes it for macOS.
+    if effective_manifest.platform == "macosx" {
+        dict.remove("UIDeviceFamily");
+    } else {
+        match family_setting {
+            Some(raw) => {
+                let mut fams: Vec<PlistValue> = Vec::new();
+                for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+                    let tok = tok.trim();
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    let n: u64 = tok.parse().map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid TARGETED_DEVICE_FAMILY entry '{tok}' in target '{}'",
+                            target.name
+                        )
+                    })?;
+                    let v = PlistValue::Integer(n.into());
+                    if !fams.contains(&v) {
+                        fams.push(v);
+                    }
+                }
+                if fams.is_empty() {
+                    bail!(
+                        "TARGETED_DEVICE_FAMILY is empty in target '{}'",
+                        target.name
+                    );
+                }
+                dict.insert("UIDeviceFamily".into(), PlistValue::Array(fams));
+            }
+            None => {
+                if !dict.contains_key("UIDeviceFamily") {
+                    dict.insert(
+                        "UIDeviceFamily".into(),
+                        PlistValue::Array(vec![PlistValue::Integer(1.into())]),
+                    );
+                }
+            }
+        }
+    }
+
+    merge_product_info_plist_additions(&mut dict, target, sdk_manifest);
+    Ok(dict)
+}
+
+pub(super) fn render_and_load_entitlements(
+    path: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<Dictionary> {
+    let (raw_dict, _) = read_plist_preserving_format(path)?;
+    Ok(substitute_plist_dict(&raw_dict, vars))
+}
+
+pub(super) fn substitute_plist_dict(
+    dict: &Dictionary,
+    vars: &BTreeMap<String, String>,
+) -> Dictionary {
+    let mut out = Dictionary::new();
+    for (k, v) in dict {
+        let new_k = substitute_build_variables(k, vars);
+        out.insert(new_k, substitute_plist_value(v, vars));
+    }
+    out
+}
+
+pub(super) fn substitute_plist_value(
+    val: &PlistValue,
+    vars: &BTreeMap<String, String>,
+) -> PlistValue {
+    match val {
+        PlistValue::String(s) => PlistValue::String(substitute_build_variables(s, vars)),
+        PlistValue::Array(arr) => PlistValue::Array(
+            arr.iter()
+                .map(|item| substitute_plist_value(item, vars))
+                .collect(),
+        ),
+        PlistValue::Dictionary(d) => PlistValue::Dictionary(substitute_plist_dict(d, vars)),
+        other => other.clone(),
+    }
+}
+
+/// `(emit -g, emit dSYM)` from `DEBUG_INFORMATION_FORMAT` (Xcode defaults: Debug `dwarf`,
+/// Release `dwarf-with-dsym`).
+pub fn debug_info_mode(target: &ResolvedPbxTarget, is_debug: bool) -> (bool, bool) {
+    let fmt = target
+        .build_settings
+        .get("DEBUG_INFORMATION_FORMAT")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if is_debug {
+                "dwarf".to_string()
+            } else {
+                "dwarf-with-dsym".to_string()
+            }
+        });
+    match fmt.as_str() {
+        "dwarf-with-dsym" => (true, true),
+        "dwarf" => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Add the product type's `InfoPlistAdditions` (for example `LSApplicationIsStickerProvider`,
+/// `LSApplicationLaunchProhibited`) where the target does not set the key itself, as Xcode does.
+fn merge_product_info_plist_additions(
+    dict: &mut Dictionary,
+    target: &ResolvedPbxTarget,
+    sdk_manifest: Option<&SdkManifest>,
+) {
+    // Without a manifest the build is an iOS one; an SDK XCLoom does not build for gets none.
+    let platform = match sdk_manifest.map(SdkManifest::apple_platform) {
+        None => xcloom_core::config::ApplePlatform::Ios,
+        Some(Ok(p)) => p,
+        Some(Err(_)) => return,
+    };
+    let Some(spec) = crate::product_spec::resolve(&target.product_type, platform) else {
+        return;
+    };
+    for (k, v) in spec.info_plist_additions() {
+        if !dict.contains_key(&k) {
+            dict.insert(k, v);
+        }
+    }
+}

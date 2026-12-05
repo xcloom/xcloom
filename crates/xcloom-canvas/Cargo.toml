@@ -1,0 +1,79 @@
+[package]
+name = "xcloom-canvas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Preview DAG engine, SwiftUI modifier AST rewriter, warm host pool, and hot-reload coordinator for Apple apps."
+exclude = ["ui/**"]
+
+[lib]
+doctest = false
+
+[features]
+default = []
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+libc.workspace = true
+png = "0.17"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-stream.workspace = true
+uuid = { version = "1.10", features = ["v4", "serde"] }
+xcloom-branches.workspace = true
+xcloom-core = { workspace = true, features = ["http-client"] }
+xcloom-direct.workspace = true
+xcloom-feel.workspace = true
+xcloom-repro.workspace = true
+xcloom-sandbox.workspace = true
+xcloom-sign.workspace = true
+xcloom-sim.workspace = true
+xcloom-xray.workspace = true
+
+[dev-dependencies]
+aes-gcm.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tower = { workspace = true, features = ["util"] }
+xcloom-test-support.workspace = true
+zstd.workspace = true
+
+# Whole-file real iOS Simulator Tier 3 oracle suite: T1 only (see [features] above).
+[[test]]
+name = "ios_sim_tier3_oracle"
+path = "tests/ios_sim_tier3_oracle.rs"
+required-features = ["oracle-tests"]
+
+# Real booted iOS Simulator T1 oracle for single-RunLoop One-Action Multi-Screenshot matrix-act.
+[[test]]
+name = "matrix_act_oracle"
+path = "tests/matrix_act_oracle.rs"
+required-features = ["oracle-tests"]
+
+# Real booted iOS Simulator T1 oracle for XCLoomHotAgent SwiftUI _UIHostingView /tree & /act.
+[[test]]
+name = "swiftui_hot_agent_oracle"
+path = "tests/swiftui_hot_agent_oracle.rs"
+required-features = ["oracle-tests"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("studio-ui"))'] }

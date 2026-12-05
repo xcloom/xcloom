@@ -1,0 +1,49 @@
+{
+  "name": "xcloom",
+  "owner": {
+    "name": "Jin Li",
+    "email": "maintainers@xcloom.dev"
+  },
+  "metadata": {
+    "description": "XCLoom Apple-platform build, simulator, signing, TestFlight, and App Store review plugin marketplace (Apache-2.0 skills and manifests; Fair Source FSL-1.1-ALv2 xcloom CLI converting to Apache-2.0 after 2 years).",
+    "version": "0.10.8"
+  },
+  "plugins": [
+    {
+      "name": "xcloom",
+      "source": "./",
+      "description": "Apple-platform build, preview, hot-reload, merge, profiling, signing, TestFlight, UI QA, binary audit, and App Store submission review plugin bundling Apache-2.0 companion skills and the xcloom mcp stdio server (65 public CLI subcommands, 37 MCP tools; xcloom CLI binary is Fair Source FSL-1.1-ALv2, converting to Apache-2.0 after 2 years).",
+      "version": "0.10.8",
+      "author": {
+        "name": "Jin Li",
+        "email": "maintainers@xcloom.dev"
+      },
+      "repository": "https://github.com/xcloom/xcloom",
+      "homepage": "https://xcloom.dev",
+      "license": "Apache-2.0",
+      "keywords": [
+        "ios",
+        "ipados",
+        "macos",
+        "xcode",
+        "swift",
+        "swiftui",
+        "app-store",
+        "testflight",
+        "xcloom"
+      ],
+      "skills": [
+        "./skills/xcloom",
+        "./skills/xcloom-appstore-review",
+        "./skills/xcloom-ui-qa",
+        "./skills/xcloom-binary-audit"
+      ],
+      "mcpServers": {
+        "xcloom": {
+          "command": "xcloom",
+          "args": ["mcp"]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Allowlist for scripts/lint-no-fabricated-results.sh
+# Format: RULE-ID|repo-relative-path|literal substring of the source line # reason: why it is legitimate
+# RULE-ID may be `*`; a path ending in `*` is a prefix match. The substring is a fixed string, so
+# entries survive line-number drift. Only NOT-COUNTED (legitimate) hits belong here — never
+# allowlist a path that reports success with made-up data. Unused entries are reported as WARN.
+
+# --- FAB001: domain terms that only look like "fake data" ---
+FAB001|crates/*|version_placeholders # reason: user-configured `.xcloom.json` version substitution map (real config feature), not substituted output
+FAB001|crates/xcloom-sign/src/lib.rs|dummy_ # reason: first sizing pass of the CodeDirectory/CMS blob; the real signature replaces it before anything is written
+FAB001|crates/xcloom-sym/src/lib.rs|is_synthetic_local_symbol # reason: filters compiler-generated local symbols (ltmp/l_ labels) out of symbolication; no data is invented
+FAB001|crates/xcloom-canvas/src/dag.rs|is_synthetic_sample_tree # reason: detector for the legacy generated tree.json; the layout audit refuses such a file with a "no evidence" error, so the match rejects made-up data instead of producing it
+FAB001|crates/xcloom-cli/src/mcp_server/schema.rs|serve_http_mocks # reason: real local loopback ReplayServer option serving recorded capsule HTTP exchanges during simulator replay
+FAB001|crates/xcloom-cli/src/repro_cli/*|serve_http_mocks # reason: real local loopback ReplayServer option serving recorded capsule HTTP exchanges during simulator replay
+FAB001|crates/xcloom-cli/src/repro_cli/*|serve-http-mocks # reason: CLI flag enabling the real local loopback ReplayServer for recorded capsule HTTP exchanges
+FAB001|crates/xcloom-cli/src/repro_cli/*|http_mock_server # reason: JSON summary field reporting port and real request counts of the local loopback ReplayServer
+FAB001|crates/*|XCLOOM_REPRO_MOCK_URL # reason: child env var passing the bound 127.0.0.1 ReplayServer URL into the simulator app process
+FAB001|crates/xcloom-canvas/src/hot_reload/agent_swift.rs|tf.placeholder # reason: UIKit UITextField.placeholder property read from live view hierarchy, not fabricated output
+FAB001|crates/xcloom-core/src/job_branch.rs|is_commit_or_synthetic_ref # reason: rejects commit SHAs and the content refs the CLI scanner derives for uncommitted trees so they never become cache branch names; no data is invented
+FAB001|crates/xcloom-cli/src/preview_cli_pair_code.rs|placeholder=\"000 000\" # reason: HTML input hint showing the pair-code format in the pairing page (same as the TS `placeholder=` exemption); never submitted as a code
+
+# --- FAB006: discarded results that are best-effort cleanup or already propagate errors ---
+FAB006|crates/xcloom-cli/src/ci_cli.rs|"unload" # reason: unload of a previous LaunchAgent before re-installing it; absence of an old job is the normal case

@@ -1,0 +1,9 @@
+# signal-ios (https://github.com/signalapp/Signal-iOS @ a690a26d2cfe, scheme=Signal)
+xcloom_engine=direct  fallback_reason=-
+scenario                              native                            xcloom                            
+A  cold, empty cache (wt1)            76.70s(76.04-82.79) 0/0 t=5865    69.02s(66.23-99.34) 5/300 t=305   
+B  no-change rebuild (wt1)            10.27s(9.80-12.25) 0/0 t=43       1.94s(1.93-2.12) 70/0 t=70        
+C  first build, new worktree (wt2)    74.10s(70.41-125.34) 0/0 t=5470   5.15s(4.96-5.31) 75/0 t=75        
+D  1-line edit, full .app (wt2)       31.16s(24.34-33.46) 0/0 t=89      14.18s(13.73-14.95) 68/2 t=70     
+
+cell = median wall (min-max) over 3 cold-started rounds, cache hits/misses, tasks (t)

@@ -1,0 +1,190 @@
+{
+  "always_run_scripts": [],
+  "attribution_seconds": 0.190861792,
+  "by_target": {
+    "Food Truck": {
+      "cacheable_tasks": 4,
+      "hit_rate": 0.0,
+      "hits": 0,
+      "misses": 4,
+      "misses_by_reason": {
+        "input_changed": 1,
+        "same_module_changed": 3
+      },
+      "reasons": [
+        {
+          "advice": "This task's primary source is unchanged, but another file in the same module changed (or swift-driver rescheduled the module after a cache-replayed build; XCLOOM_CACHE_FIX_PRIORS=on avoids whole-module rescheduling).",
+          "count": 3,
+          "examples": [
+            "Food Truck: $WT/App/Orders/OrderRow.swift changed (same module; this task's source is unchanged)"
+          ],
+          "reason": "same_module_changed",
+          "targets": [
+            {
+              "count": 3,
+              "target": "Food Truck"
+            }
+          ]
+        },
+        {
+          "advice": "Real change: the source differs from the last build of this task.",
+          "count": 1,
+          "examples": [
+            "Food Truck: $WT/App/Orders/OrderRow.swift changed"
+          ],
+          "reason": "input_changed",
+          "targets": [
+            {
+              "count": 1,
+              "target": "Food Truck"
+            }
+          ]
+        }
+      ],
+      "unknown_share": 0.0
+    }
+  },
+  "cacheable_tasks": 4,
+  "environment": {
+    "drift": {
+      "added": [],
+      "changed": [],
+      "changed_since_last_build": false,
+      "removed": []
+    },
+    "dropped_variables": 3,
+    "status": "ok"
+  },
+  "hit_rate": 0.0,
+  "hits": 0,
+  "keys_compared": 2,
+  "misses": 4,
+  "misses_by_reason": {
+    "input_changed": 1,
+    "same_module_changed": 3
+  },
+  "priors_fix": {
+    "active": true,
+    "enabled": true,
+    "files_patched": 0,
+    "files_scanned": 1,
+    "inputs_marked": 0,
+    "notices": [],
+    "seconds": 0.003786083,
+    "skipped": [],
+    "skipped_other": 0,
+    "skipped_unsupported_version": 0,
+    "supported_versions": [
+      "1.6"
+    ]
+  },
+  "reasons": [
+    {
+      "advice": "This task's primary source is unchanged, but another file in the same module changed (or swift-driver rescheduled the module after a cache-replayed build; XCLOOM_CACHE_FIX_PRIORS=on avoids whole-module rescheduling).",
+      "count": 3,
+      "examples": [
+        "Food Truck: $WT/App/Orders/OrderRow.swift changed (same module; this task's source is unchanged)"
+      ],
+      "reason": "same_module_changed",
+      "targets": [
+        {
+          "count": 3,
+          "target": "Food Truck"
+        }
+      ]
+    },
+    {
+      "advice": "Real change: the source differs from the last build of this task.",
+      "count": 1,
+      "examples": [
+        "Food Truck: $WT/App/Orders/OrderRow.swift changed"
+      ],
+      "reason": "input_changed",
+      "targets": [
+        {
+          "count": 1,
+          "target": "Food Truck"
+        }
+      ]
+    }
+  ],
+  "script_phases_run": [],
+  "tasks_executed": 19,
+  "uncacheable": [
+    {
+      "category": "planning_bookkeeping",
+      "kind": "SwiftDriver",
+      "seconds": 0.638,
+      "tasks": 1
+    },
+    {
+      "category": "signing_packaging",
+      "kind": "ValidateEmbeddedBinary",
+      "seconds": 0.611,
+      "tasks": 1
+    },
+    {
+      "category": "link",
+      "kind": "Ld",
+      "seconds": 0.267,
+      "tasks": 2
+    },
+    {
+      "category": "app_intents",
+      "kind": "ExtractAppIntentsMetadata",
+      "seconds": 0.148,
+      "tasks": 1
+    },
+    {
+      "category": "resources",
+      "kind": "Copy",
+      "seconds": 0.044,
+      "tasks": 6
+    },
+    {
+      "category": "resources",
+      "kind": "ProcessInfoPlistFile",
+      "seconds": 0.02,
+      "tasks": 2
+    }
+  ],
+  "uncacheable_by_category": {
+    "app_intents": {
+      "kinds": [
+        "ExtractAppIntentsMetadata"
+      ],
+      "seconds": 0.148,
+      "tasks": 1
+    },
+    "link": {
+      "kinds": [
+        "Ld"
+      ],
+      "seconds": 0.267,
+      "tasks": 2
+    },
+    "planning_bookkeeping": {
+      "kinds": [
+        "SwiftDriver"
+      ],
+      "seconds": 0.638,
+      "tasks": 1
+    },
+    "resources": {
+      "kinds": [
+        "Copy",
+        "ProcessInfoPlistFile"
+      ],
+      "seconds": 0.064,
+      "tasks": 8
+    },
+    "signing_packaging": {
+      "kinds": [
+        "ValidateEmbeddedBinary"
+      ],
+      "seconds": 0.611,
+      "tasks": 1
+    }
+  },
+  "unknown_share": 0.0
+}

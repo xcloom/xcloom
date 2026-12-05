@@ -1,0 +1,9 @@
+# wikipedia-ios (https://github.com/wikimedia/wikipedia-ios @ 11a763dea0c8, scheme=Wikipedia)
+xcloom_engine=direct  fallback_reason=-
+scenario                              native                            xcloom                            
+A  cold, empty cache (wt1)            62.34s(60.48-62.80) 0/0 t=3726    48.37s(45.94-49.50) 77/325 t=402  
+B  no-change rebuild (wt1)            23.50s(15.15-28.90) 0/0 t=155     9.70s(9.68-9.78) 234/0 t=234      
+C  first build, new worktree (wt2)    47.36s(46.27-51.01) 0/0 t=3331    11.95s(11.57-14.75) 311/0 t=311   
+D  1-line edit, full .app (wt2)       23.96s(22.03-29.46) 0/0 t=176     16.00s(15.04-16.69) 220/14 t=234  
+
+cell = median wall (min-max) over 3 cold-started rounds, cache hits/misses, tasks (t)

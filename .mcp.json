@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "xcloom": {
+      "command": "xcloom",
+      "args": ["mcp"]
+    }
+  }
+}

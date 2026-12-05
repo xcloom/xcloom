@@ -1,0 +1,9 @@
+# icecubes (https://github.com/Dimillian/IceCubesApp @ 98098b9c4b59, scheme=IceCubesApp)
+xcloom_engine=direct  fallback_reason=-
+scenario                              native                            xcloom                            
+A  cold, empty cache (wt1)            45.68s(40.96-50.86) 0/0 t=3803    26.85s(25.71-28.34) 7/92 t=99     
+B  no-change rebuild (wt1)            12.08s(10.19-13.78) 0/0 t=25      0.63s(0.61-1.34) 57/0 t=57        
+C  first build, new worktree (wt2)    45.97s(41.74-46.39) 0/0 t=3362    1.00s(0.64-1.11) 63/0 t=63        
+D  1-line edit, full .app (wt2)       12.94s(9.34-13.08) 0/0 t=41       3.30s(3.27-3.51) 54/3 t=57        
+
+cell = median wall (min-max) over 3 cold-started rounds, cache hits/misses, tasks (t)

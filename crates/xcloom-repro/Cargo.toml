@@ -1,0 +1,49 @@
+[package]
+name = "xcloom-repro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "15s black-box flight recorder, SQLite read-set slicer, zero-knowledge XCLR capsule, and deterministic Darwin replay host"
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (clang, xcrun swiftc, sqlite3).
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
+xcloom-core.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process"] }
+
+# Whole-file oracle suite: T1 only (see [features] above).
+[[test]]
+name = "darwin_repro_e2e_oracle"
+path = "tests/darwin_repro_e2e_oracle.rs"
+required-features = ["oracle-tests"]

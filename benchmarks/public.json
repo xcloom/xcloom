@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "name": "xcloom-public-orthogonal-v1",
+  "description": "Public two-tier orthogonal benchmark manifest for XCLoom (Fair Source FSL-1.1-ALv2, converts to Apache-2.0 after 2 years) covering XcodeGen lifecycle, Release gates, local SwiftPM Metal compilation, targeted tests, simulator daemon latency, visual QA, animated UX exploration, large open-source iOS repositories, multi-agent contention, and hot-reload distribution.",
+  "defaults": {
+    "platform": "ios-simulator",
+    "destination": "generic/platform=iOS Simulator",
+    "rounds": 3,
+    "wait_load_max": 15.0,
+    "sim_device_type": "iPhone",
+    "sim_lease_ttl_secs": 900
+  },
+  "engines": {
+    "direct": {
+      "kind": "xcloom",
+      "engine_flag": "direct",
+      "description": "XCLoom Direct Engine with worktree-independent local CAS"
+    },
+    "xcodebuild": {
+      "kind": "xcodebuild",
+      "description": "Baseline Apple xcodebuild with isolated DerivedData"
+    },
+    "xcode-mcp": {
+      "kind": "xcode-mcp",
+      "bridge_cmd": ["xcrun", "mcpbridge"],
+      "description": "Xcode MCP bridge via xcrun mcpbridge (reported unavailable when headless Xcode MCP is inactive)"
+    }
+  },
+  "repos": {
+    "bench-showcase": {
+      "kind": "local",
+      "path": "tests/fixtures/bench-showcase",
+      "container_kind": "project",
+      "container_path": "BenchShowcase.xcodeproj",
+      "scheme": "BenchShowcase",
+      "bundle_id": "com.example.benchshowcase",
+      "generator": "xcodegen generate",
+      "edit_file": "App/StaticFormView.swift",
+      "add_file_dir": "App",
+      "metal_file": "Packages/ShowcaseShaders/Sources/ShowcaseShaders/RippleShader.metal",
+      "unit_test_target": "BenchShowcaseTests",
+      "unit_test_filter": "BenchShowcaseTests/BenchShowcaseTests/formatsSummaryWithCount()",
+      "ui_test_target": "BenchShowcaseUITests",
+      "ui_test_filter": "BenchShowcaseUITests/BenchShowcaseUITests/testLaunchesFormAndNavigatesToShaderTab",
+      "has_remote_spm": false
+    },
+    "food-truck": {
+      "kind": "git",
+      "url": "https://github.com/apple/sample-food-truck",
+      "commit": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+      "container_kind": "project",
+      "container_path": "Food Truck.xcodeproj",
+      "scheme": "Food Truck",
+      "edit_file": "App/Orders/OrderRow.swift",
+      "has_remote_spm": false
+    },
+    "wikipedia-ios": {
+      "kind": "git",
+      "url": "https://github.com/wikimedia/wikipedia-ios",
+      "commit": "11a763dea0c88c140ff8888772aa87ce6fa00c40",
+      "container_kind": "project",
+      "container_path": "Wikipedia.xcodeproj",
+      "scheme": "Wikipedia",
+      "edit_file": "Wikipedia/Code/AppDelegate.swift",
+      "prep_cmd": "bash scripts/setup_bundle_id ci",
+      "has_remote_spm": true
+    },
+    "signal-ios": {
+      "kind": "git",
+      "url": "https://github.com/signalapp/Signal-iOS",
+      "commit": "a690a26d2cfe1bc15f99d73d2ef2054d41ba5e45",
+      "container_kind": "workspace",
+      "container_path": "Signal.xcworkspace",
+      "scheme": "Signal",
+      "edit_file": "Signal/Calls/CallStrings.swift",
+      "submodules": true,
+      "has_remote_spm": true
+    }
+  },
+  "scenarios": [
+    {
+      "id": "S1_xcodegen_lifecycle",
+      "tier": 1,
+      "title": "XcodeGen and Worktree Debug Lifecycle",
+      "description": "Cold build, no-op rebuild with .xcloom-gen-stamp skip, second worktree wt2 CAS hit, 1-line Swift body edit, and add-file generator regeneration plus incremental rebuild.",
+      "repos": ["bench-showcase", "food-truck"],
+      "engines": ["direct", "xcodebuild", "xcode-mcp"],
+      "requires_simulator": false,
+      "phases": [
+        "cold",
+        "noop_stamp_skip",
+        "wt2_cas_hit",
+        "one_line_body_edit",
+        "add_file_regen_incremental"
+      ]
+    },
+    {
+      "id": "S2_release_and_gates",
+      "tier": 1,
+      "title": "Release Build and Binary Verification Gates",
+      "description": "Release simulator build reusing the built .app for xcloom xray, xcloom preflight, and strict deep codesign verification.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct", "xcodebuild"],
+      "requires_simulator": false,
+      "phases": [
+        "release_build",
+        "xray",
+        "preflight",
+        "codesign_verify"
+      ]
+    },
+    {
+      "id": "S3_spm_metal",
+      "tier": 1,
+      "title": "Local SwiftPM Metal Shader Pipeline",
+      "description": "Compiles local SwiftPM RippleShader.metal into default.metallib via MetalToolchain, then times warm rebuild and single-line shader edit rebuild.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct", "xcodebuild"],
+      "requires_simulator": false,
+      "phases": [
+        "metal_cold_build",
+        "metal_warm_rebuild",
+        "metal_edit_rebuild"
+      ]
+    },
+    {
+      "id": "S4_min_test_loop",
+      "tier": 1,
+      "title": "Targeted Swift Testing and Standalone UI Test Loop",
+      "description": "Single Swift Testing @Test execution via --filter plus standalone bundle.ui-testing execution via --only-testing on a stock simulator.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct", "xcodebuild", "xcode-mcp"],
+      "requires_simulator": true,
+      "simulator_mode": "slim_and_stock",
+      "phases": [
+        "single_swift_testing",
+        "standalone_ui_testing"
+      ]
+    },
+    {
+      "id": "S5_sim_boot_and_daemon",
+      "tier": 1,
+      "title": "Slim Simulator Lease Boot and Resident Daemon Latency",
+      "description": "Measures slim sim lease boot latency and resident sim daemon single-step tree, tap, and screenshot p50/p95 latencies.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct"],
+      "requires_simulator": true,
+      "simulator_mode": "slim",
+      "daemon_iterations": 5,
+      "phases": [
+        "slim_lease_boot",
+        "daemon_tree_latency",
+        "daemon_tap_latency",
+        "daemon_screenshot_latency"
+      ]
+    },
+    {
+      "id": "S6_stage4_visual_qa",
+      "tier": 1,
+      "title": "4-State UI Matrix Sweep and Diff-UI Gate",
+      "description": "Consolidated visual QA pass running 4-state xcloom matrix with layout probe on the static form screen followed by xcloom diff-ui comparison.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct"],
+      "requires_simulator": true,
+      "simulator_mode": "slim",
+      "phases": [
+        "matrix_4state_probe",
+        "diff_ui_compare"
+      ]
+    },
+    {
+      "id": "S7_animated_ux_explore",
+      "tier": 1,
+      "title": "Animated Metal UX State-Tree Explore, Report, and Pack Verify",
+      "description": "Runs xcloom ux explore with animated settle and APFS CoW save/restore on BenchShowcase, generates offline HTML report and .uxpack.tar.gz, and verifies the archive.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct"],
+      "requires_simulator": true,
+      "simulator_mode": "slim",
+      "phases": [
+        "ux_explore_animated_cow",
+        "ux_report_html_pack",
+        "ux_verify_pack"
+      ]
+    },
+    {
+      "id": "L1_large_oss_scale",
+      "tier": 2,
+      "title": "Large Open-Source iOS Repository Scale",
+      "description": "Cold, no-op, second-worktree CAS hit, and 1-line edit builds on SHA-pinned wikipedia-ios and signal-ios repositories.",
+      "repos": ["wikipedia-ios", "signal-ios"],
+      "engines": ["direct", "xcodebuild"],
+      "requires_simulator": false,
+      "phases": [
+        "cold",
+        "noop",
+        "wt2_cas_hit",
+        "one_line_body_edit"
+      ]
+    },
+    {
+      "id": "L2_multi_agent_contention",
+      "tier": 2,
+      "title": "Multi-Agent Build and Simulator Queue Contention",
+      "description": "Three concurrent worktree build/xcodegen workers sharing local CAS followed by two concurrent simulator lease/test workers exercising the queue.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct", "xcodebuild"],
+      "requires_simulator": true,
+      "simulator_mode": "slim",
+      "parallel_worktrees": 3,
+      "parallel_sim_workers": 2,
+      "phases": [
+        "parallel_build_xcodegen_3x",
+        "parallel_sim_lease_test_2x"
+      ]
+    },
+    {
+      "id": "L3_hot_and_pack",
+      "tier": 2,
+      "title": "Single-File Hot-Reload Patch and Distribution Packaging",
+      "description": "Compiles a 1-line Swift change into a hot-reload .dylib via xcloom hot --local and measures archive/pack distribution timing.",
+      "repos": ["bench-showcase"],
+      "engines": ["direct", "xcodebuild"],
+      "requires_simulator": false,
+      "phases": [
+        "hot_patch_dylib_1line",
+        "archive_and_pack"
+      ]
+    }
+  ]
+}

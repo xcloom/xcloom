@@ -1,0 +1,6 @@
+date: 2026-11-30T19:57:53Z
+fixture: apple/sample-food-truck @ 3954a769e99f3cc53297d94f2b960ceb2665b3d6, scheme 'Food Truck', iOS Simulator Debug, direct engine
+edit: one appended line in App/Orders/OrderRow.swift
+zstd: *** Zstandard CLI (64-bit) v1.5.7, by Yann Collet ***
+macOS: 26.6.2 (25G83); Xcode 27.2 Build version 27B52 
+chip: Apple M3 Ultra

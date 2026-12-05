@@ -1,0 +1,4 @@
+{
+ "_comment": "Labels only. A difference matching an entry here is still a failure; the label ties it to a defect that is already reported so triage can skip re-diagnosis. Patterns are Python regexes matched against the difference key/field/apple/xcloom values (omitted = match anything).",
+ "defects": []
+}

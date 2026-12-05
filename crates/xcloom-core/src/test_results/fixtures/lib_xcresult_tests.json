@@ -1,0 +1,265 @@
+{
+  "devices" : [
+    {
+      "architecture" : "arm64",
+      "deviceId" : "00006032-0014490E1A46801C",
+      "deviceName" : "My Mac",
+      "modelName" : "Mac Studio",
+      "osBuildNumber" : "25G83",
+      "osVersion" : "26.6.2",
+      "platform" : "macOS"
+    }
+  ],
+  "testNodes" : [
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "duration" : "0.000063s",
+              "durationInSeconds" : 6.29425048828125e-05,
+              "name" : "freeFunction()",
+              "nodeIdentifier" : "freeFunction()",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/freeFunction()",
+              "nodeType" : "Test Case",
+              "result" : "Passed"
+            },
+            {
+              "children" : [
+                {
+                  "children" : [
+                    {
+                      "name" : "known",
+                      "nodeType" : "Expected Failure"
+                    }
+                  ],
+                  "duration" : "0.55s",
+                  "durationInSeconds" : 0.5451929569244385,
+                  "name" : "testLegacyExpectedFailure()",
+                  "nodeIdentifier" : "LegacyTests/testLegacyExpectedFailure()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/LegacyTests/testLegacyExpectedFailure",
+                  "nodeType" : "Test Case",
+                  "result" : "Expected Failure"
+                },
+                {
+                  "duration" : "0.00072s",
+                  "durationInSeconds" : 0.0007200241088867188,
+                  "name" : "testLegacyPass()",
+                  "nodeIdentifier" : "LegacyTests/testLegacyPass()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/LegacyTests/testLegacyPass",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "children" : [
+                    {
+                      "name" : "Test skipped - skip me",
+                      "nodeType" : "Skip Message"
+                    }
+                  ],
+                  "duration" : "0.0012s",
+                  "durationInSeconds" : 0.0011789798736572266,
+                  "name" : "testLegacySkip()",
+                  "nodeIdentifier" : "LegacyTests/testLegacySkip()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/LegacyTests/testLegacySkip",
+                  "nodeType" : "Test Case",
+                  "result" : "Skipped"
+                }
+              ],
+              "name" : "LegacyTests",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/LegacyTests",
+              "nodeType" : "Test Suite",
+              "result" : "Passed"
+            },
+            {
+              "children" : [
+                {
+                  "children" : [
+                    {
+                      "name" : "Test skipped: whole suite off",
+                      "nodeType" : "Skip Message"
+                    }
+                  ],
+                  "name" : "insideDisabled()",
+                  "nodeIdentifier" : "DisabledSuite/insideDisabled()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/DisabledSuite/insideDisabled()",
+                  "nodeType" : "Test Case",
+                  "result" : "Skipped"
+                }
+              ],
+              "name" : "DisabledSuite",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/DisabledSuite",
+              "nodeType" : "Test Suite",
+              "result" : "Skipped"
+            },
+            {
+              "children" : [
+                {
+                  "children" : [
+                    {
+                      "duration" : "0.000029s",
+                      "durationInSeconds" : 2.9087066650390625e-05,
+                      "name" : "nested()",
+                      "nodeIdentifier" : "Outer/Inner/nested()",
+                      "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/Outer/Inner/nested()",
+                      "nodeType" : "Test Case",
+                      "result" : "Passed"
+                    }
+                  ],
+                  "name" : "Inner",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/Outer/Inner",
+                  "nodeType" : "Test Suite",
+                  "result" : "Passed"
+                }
+              ],
+              "name" : "Outer",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/Outer",
+              "nodeType" : "Test Suite",
+              "result" : "Passed"
+            },
+            {
+              "children" : [
+                {
+                  "duration" : "0.00014s",
+                  "durationInSeconds" : 0.0001361370086669922,
+                  "name" : "knownIssueIntermittentNotRecorded()",
+                  "nodeIdentifier" : "MathSuite/knownIssueIntermittentNotRecorded()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/knownIssueIntermittentNotRecorded()",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "children" : [
+                    {
+                      "name" : "Test skipped: not today",
+                      "nodeType" : "Skip Message"
+                    }
+                  ],
+                  "name" : "skipped()",
+                  "nodeIdentifier" : "MathSuite/skipped()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/skipped()",
+                  "nodeType" : "Test Case",
+                  "result" : "Skipped"
+                },
+                {
+                  "duration" : "0.0001s",
+                  "durationInSeconds" : 0.00010180473327636719,
+                  "name" : "adds correctly",
+                  "nodeIdentifier" : "MathSuite/addsCorrectly()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/addsCorrectly()",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "children" : [
+                    {
+                      "name" : "Expectation failed: add(1, 2) == 4\nadd(1, 2) → 3",
+                      "nodeType" : "Failure Message",
+                      "sourceLocation" : {
+                        "filePath" : "/tmp/Lib/Tests/LibTests/LibTests.swift",
+                        "lineNumber" : 7
+                      }
+                    }
+                  ],
+                  "duration" : "0.00068s",
+                  "durationInSeconds" : 0.0006780624389648438,
+                  "name" : "failing()",
+                  "nodeIdentifier" : "MathSuite/failing()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/failing()",
+                  "nodeType" : "Test Case",
+                  "result" : "Failed"
+                },
+                {
+                  "children" : [
+                    {
+                      "name" : "Known issue was not recorded",
+                      "nodeType" : "Failure Message",
+                      "sourceLocation" : {
+                        "filePath" : "/tmp/Lib/Tests/LibTests/LibTests.swift",
+                        "lineNumber" : 10
+                      }
+                    }
+                  ],
+                  "duration" : "0.00059s",
+                  "durationInSeconds" : 0.0005929470062255859,
+                  "name" : "knownIssueNotRecordedFails()",
+                  "nodeIdentifier" : "MathSuite/knownIssueNotRecordedFails()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/knownIssueNotRecordedFails()",
+                  "nodeType" : "Test Case",
+                  "result" : "Failed"
+                },
+                {
+                  "children" : [
+                    {
+                      "name" : "LibTests.swift:8: Expectation failed: add(1, 1) == 3\nadd(1, 1) → 2",
+                      "nodeType" : "Expected Failure"
+                    }
+                  ],
+                  "duration" : "0.00059s",
+                  "durationInSeconds" : 0.0005922317504882812,
+                  "name" : "knownIssuePasses()",
+                  "nodeIdentifier" : "MathSuite/knownIssuePasses()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/knownIssuePasses()",
+                  "nodeType" : "Test Case",
+                  "result" : "Expected Failure"
+                },
+                {
+                  "children" : [
+                    {
+                      "duration" : "0.00058s",
+                      "durationInSeconds" : 0.0005781650543212891,
+                      "name" : "1",
+                      "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/param(_:)?args=6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+                      "nodeType" : "Arguments",
+                      "result" : "Passed"
+                    },
+                    {
+                      "duration" : "0.00053s",
+                      "durationInSeconds" : 0.0005307197570800781,
+                      "name" : "2",
+                      "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/param(_:)?args=d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+                      "nodeType" : "Arguments",
+                      "result" : "Passed"
+                    },
+                    {
+                      "duration" : "0.00056s",
+                      "durationInSeconds" : 0.0005571842193603516,
+                      "name" : "3",
+                      "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/param(_:)?args=4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+                      "nodeType" : "Arguments",
+                      "result" : "Passed"
+                    }
+                  ],
+                  "duration" : "0.00056s",
+                  "durationInSeconds" : 0.0005553563435872396,
+                  "name" : "param(_:)",
+                  "nodeIdentifier" : "MathSuite/param(_:)",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite/param(_:)",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                }
+              ],
+              "name" : "Math suite",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests/MathSuite",
+              "nodeType" : "Test Suite",
+              "result" : "Failed"
+            }
+          ],
+          "name" : "LibTests",
+          "nodeIdentifierURL" : "test://com.apple.xcode/Lib/LibTests",
+          "nodeType" : "Unit test bundle",
+          "result" : "Failed"
+        }
+      ],
+      "name" : "Lib-Package",
+      "nodeType" : "Test Plan",
+      "result" : "Failed"
+    }
+  ],
+  "testPlanConfigurations" : [
+    {
+      "configurationId" : "1",
+      "configurationName" : "Test Scheme Action"
+    }
+  ]
+}

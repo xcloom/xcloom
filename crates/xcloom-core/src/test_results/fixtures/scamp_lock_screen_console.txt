@@ -1,0 +1,83 @@
+◇ Suite ScampLockScreenTests started.
+◇ Test "staleDate lands exactly at the 8 h active limit and removal at 12 h" started.
+✔ Test "staleDate lands exactly at the 8 h active limit and removal at 12 h" passed after 0.001 seconds.
+◇ Test "Activity is replaced after 7 h, never kept past the 8 h limit, and replaced on clock skew" started.
+✔ Test "Activity is replaced after 7 h, never kept past the 8 h limit, and replaced on clock skew" passed after 0.001 seconds.
+◇ Test "Lifecycle decision: start, update, replace, end" started.
+✔ Test "Lifecycle decision: start, update, replace, end" passed after 0.001 seconds.
+◇ Test "Dogs lead with the walk timer; cats and small pets keep the meal timer" started.
+✔ Test "Dogs lead with the walk timer; cats and small pets keep the meal timer" passed after 0.001 seconds.
+◇ Test "Accessory widgets always show a timer line, including 20 h after the last walk" started.
+✔ Test "Accessory widgets always show a timer line, including 20 h after the last walk" passed after 0.001 seconds.
+◇ Test "Older Live Activity payloads decode as feed-only and are replaced on the next log" started.
+✔ Test "Older Live Activity payloads decode as feed-only and are replaced on the next log" passed after 0.002 seconds.
+◇ Test "Store snapshot and Live Activity content pick walk for dogs, feed for cats, honoring the setting" started.
+2026-11-28 14:12:42.000460+0700 Scamp[70864:288313052] [logging-persist] cannot open file at line 47960 of [8fa8248e30]
+2026-11-28 14:12:42.006379+0700 Scamp[70864:288313052] [logging-persist] os_unix.c:47960: (0) openDirectory(/Users/dev/Library/Developer/CoreSimulator/Devices/00000000-0000-0000-0000-000000000000/data/Containers/Data/Application/E7D2340A-2CB6-4C9B-9FE3-E9B380269514/tmp/scamp-agent-bridge-A5563429-921D-4D87-97D9-2D5485911AD6/app-support/Scamp) - Undefined error: 0
+2026-11-28 14:12:42.027595+0700 Scamp[70864:288315495] [widget] WidgetCenter connection invalidated.
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.027803+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.027833+0700 Scamp[70864:288315495] [widget] reloadAllTimelines() - remoteObjectProxy error: Error Domain=NSCocoaErrorDomain Code=4099 "The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process." UserInfo={NSDebugDescription=The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process.}
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.028084+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.028398+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.028980+0700 Scamp[70864:288315498] [General] Failed to connect to linkd to request update AppShortcut parameters, error: Couldn’t communicate with a helper application.
+2026-11-28 14:12:42.029565+0700 Scamp[70864:288315498] [widget] WidgetCenter connection invalidated.
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.029699+0700 Scamp[70864:288315498] [widget] reloadAllTimelines() - remoteObjectProxy error: Error Domain=NSCocoaErrorDomain Code=4099 "The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process." UserInfo={NSDebugDescription=The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process.}
+2026-11-28 14:12:42.029734+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.030352+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.030679+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.032972+0700 Scamp[70864:288315498] [widget] WidgetCenter connection invalidated.
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.033114+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.033165+0700 Scamp[70864:288315498] [widget] reloadAllTimelines() - remoteObjectProxy error: Error Domain=NSCocoaErrorDomain Code=4099 "The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process." UserInfo={NSDebugDescription=The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process.}
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.033317+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.033497+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.034307+0700 Scamp[70864:288315501] [General] Failed to connect to linkd to request update AppShortcut parameters, error: Couldn’t communicate with a helper application.
+✔ Test "Store snapshot and Live Activity content pick walk for dogs, feed for cats, honoring the setting" passed after 0.043 seconds.
+◇ Test "Walk button intent logs a walk and refreshes snapshot + Live Activity; feed and unknown pets are refused" started.
+2026-11-28 14:12:42.037541+0700 Scamp[70864:288315498] [widget] WidgetCenter connection invalidated.
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.037720+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.038205+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.038838+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.039247+0700 Scamp[70864:288315498] [widget] reloadAllTimelines() - remoteObjectProxy error: Error Domain=NSCocoaErrorDomain Code=4099 "The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process." UserInfo={NSDebugDescription=The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process.}
+2026-11-28 14:12:42.040283+0700 Scamp[70864:288314756] [SpotlightIndexer] Spotlight deleteAllEntities failed
+2026-11-28 14:12:42.040567+0700 Scamp[70864:288315498] [SpotlightIndexer] Spotlight deleteAllEntities failed
+2026-11-28 14:12:42.040914+0700 Scamp[70864:288315495] [General] Failed to connect to linkd to request update AppShortcut parameters, error: Couldn’t communicate with a helper application.
+2026-11-28 14:12:42.041876+0700 Scamp[70864:288315495] [SpotlightIndexer] Spotlight deleteAllEntities failed
+2026-11-28 14:12:42.044230+0700 Scamp[70864:288313026] [SpotlightIndexer] Spotlight indexAppEntities batch failed (size=1)
+2026-11-28 14:12:42.044303+0700 Scamp[70864:288315495] [SpotlightIndexer] Spotlight indexAppEntities batch failed (size=1)
+2026-11-28 14:12:42.046148+0700 Scamp[70864:288315498] [SpotlightIndexer] Spotlight indexAppEntities batch failed (size=1)
+2026-11-28 14:12:42.064110+0700 Scamp[70864:288315498] [widget] WidgetCenter connection invalidated.
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.064246+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.064287+0700 Scamp[70864:288315498] [widget] reloadAllTimelines() - remoteObjectProxy error: Error Domain=NSCocoaErrorDomain Code=4099 "The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process." UserInfo={NSDebugDescription=The connection to service named com.apple.chrono.widgetcenterconnection was invalidated: Connection init failed at lookup with error 3 - No such process.}
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.064420+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+Cannot get endpoint for mach service com.apple.sessionservices
+2026-11-28 14:12:42.064555+0700 Scamp[70864:288311372] [authorization] Authorization Service: Failed to establish a connection
+2026-11-28 14:12:42.066524+0700 Scamp[70864:288315498] [SpotlightIndexer] Spotlight indexAppEntities batch failed (size=1)
+2026-11-28 14:12:42.140715+0700 Scamp[70864:288315482] [logging] BUG IN CLIENT OF libsqlite3.dylib: database integrity compromised by API violation: vnode unlinked while in use: /Users/dev/Library/Developer/CoreSimulator/Devices/00000000-0000-0000-0000-000000000000/data/Containers/Data/Application/E7D2340A-2CB6-4C9B-9FE3-E9B380269514/tmp/scamp-lockscreen-C74BC9EA-BEBB-4BEE-9098-77C274345FEB/Scamp/scamp.sqlite-shm
+2026-11-28 14:12:42.140813+0700 Scamp[70864:288314756] [logging] BUG IN CLIENT OF libsqlite3.dylib: database integrity compromised by API violation: vnode unlinked while in use: /Users/dev/Library/Developer/CoreSimulator/Devices/00000000-0000-0000-0000-000000000000/data/Containers/Data/Application/E7D2340A-2CB6-4C9B-9FE3-E9B380269514/tmp/scamp-lockscreen-C74BC9EA-BEBB-4BEE-9098-77C274345FEB/Scamp/scamp.sqlite-wal
+2026-11-28 14:12:42.140852+0700 Scamp[70864:288315495] [logging] BUG IN CLIENT OF libsqlite3.dylib: database integrity compromised by API violation: vnode unlinked while in use: /Users/dev/Library/Developer/CoreSimulator/Devices/00000000-0000-0000-0000-000000000000/data/Containers/Data/Application/E7D2340A-2CB6-4C9B-9FE3-E9B380269514/tmp/scamp-lockscreen-C74BC9EA-BEBB-4BEE-9098-77C274345FEB/Scamp/scamp.sqlite
+2026-11-28 14:12:42.140880+0700 Scamp[70864:288315482] [logging] invalidated open fd: 79 (0x11)
+2026-11-28 14:12:42.140896+0700 Scamp[70864:288315498] [logging] BUG IN CLIENT OF libsqlite3.dyl✔ Test "Walk button intent logs a walk and refreshes snapshot + Live Activity; feed and unknown pets are refused" passed after 0.106 seconds.
+2026-11-28 14:12:42.141046+0700 Scamp[70864:288315495] [logging] invalidated open fd: 80 (0x11)
+ib: database integrity compromised by API violation: vnode unlinked while in use: /Users/dev/Library/Developer/CoreSimulator/Devices/00000000-0000-0000-0000-000000000000/data/Containers/Data/Application/E7D2340A-2CB6-4C9B-9FE3-E9B380269514/tmp/scamp-lockscreen-C74BC9EA-BEBB-4BEE-9098-77C274345FEB/Scamp/scamp.sqlite-wal
+2026-11-28 14:12:42.141042+0700 Scamp[70864:288314756] [logging] invalidated open fd: 78 (0x11)
+2026-11-28 14:12:42.140844+0700 Scamp[70864:288313026] [logging] BUG IN CLIENT OF libsqlite3.dylib: database integrity compromised by API violation: vnode unlinked while in use: /Users/dev/Library/Developer/CoreSimulator/Devices/00000000-0000-0000-0000-000000000000/data/Containers/Data/Application/E7D2340A-2CB6-4C9B-9FE3-E9B380269514/tmp/scamp-◇ Test "Feed button is calm between meals and loud when a meal is due or nothing was logged" started.
+lockscreen-C74BC9EA-BEBB-4BEE-9098-77C274345FEB/Scamp/scamp.sqlite
+2026-11-28 14:12:42.141384+0700 Scamp[70864:288315498] [logging] invalidated open fd: 83 (0x11)
+2026-11-28 14:12:42.141562+0700 Scamp[70864:288313026] [logging] invalidated open fd: 82 (0x11)
+✔ Test "Feed button is calm between meals and loud when a meal is due or nothing was logged" passed after 0.001 seconds.
+✔ Suite ScampLockScreenTests passed after 0.154 seconds.
+✔ Test run with 41 tests in 4 suites passed after 4.506 seconds.

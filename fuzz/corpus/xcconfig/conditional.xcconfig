@@ -1,0 +1,8 @@
+// Base settings
+#include? "Optional.xcconfig"
+PRODUCT_NAME = Fuzz
+OTHER_SWIFT_FLAGS = $(inherited) -DFUZZ
+OTHER_SWIFT_FLAGS[sdk=iphoneos*][arch=arm64] = $(inherited) -DDEVICE
+OTHER_LDFLAGS[config=Debug] = -ObjC ${PRODUCT_NAME:lower}
+SWIFT_VERSION = 5.0 // trailing comment
+GCC_PREPROCESSOR_DEFINITIONS = $(inherited) NAME=$(PRODUCT_NAME:c99extidentifier)

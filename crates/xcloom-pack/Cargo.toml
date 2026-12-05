@@ -1,0 +1,57 @@
+[package]
+name = "xcloom-pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Apple .xcarchive/.ipa packager, side-by-side OTA rewriter, differential archive oracle, and offline App Store ITMS preflight."
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (swiftc, clang, xcrun,
+# codesign, actool, atos, ...) or the built `xcloom` binary as their judge.
+# Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
+# docs/testing.md.
+oracle-tests = []
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+hex.workspace = true
+http.workspace = true
+libc.workspace = true
+md-5.workspace = true
+notify.workspace = true
+plist.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symbolic-demangle.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+uuid = { version = "1", features = ["v4"] }
+xcloom-asc.workspace = true
+xcloom-car.workspace = true
+xcloom-core.workspace = true
+xcloom-sign.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
+p256.workspace = true
+proptest.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
+tower = { workspace = true, features = ["util"] }
+xcloom-test-support.workspace = true

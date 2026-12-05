@@ -1,0 +1,39 @@
+[package]
+name = "xcloom-edge-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Zero-knowledge encrypted edge relay server for off-LAN device hot-reload and OTA preview transport."
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+# WHATWG URL parsing, so `pair_url` checks match the Worker's `new URL` and `URLSearchParams`.
+url = "2"
+xcloom-core.workspace = true
+
+[dev-dependencies]
+# Standard and URL-safe spellings of keys and signatures in the host slot tests.
+base64.workspace = true
+proptest.workspace = true
+# `http_client::loopback_client` for the tests' plain-HTTP loopback client.
+xcloom-core = { workspace = true, features = ["http-client"] }
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

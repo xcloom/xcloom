@@ -1,0 +1,378 @@
+//! Branch-upgrade repackaging for `xcloom preview`: branch ID checks, the cached iOS runtime
+//! dylib, re-signing a `.dev` IPA for a registered device, and the `409 needs_full_ota` handler.
+
+use super::{
+    build_single_claim_urls, create_private_dir_0700, generate_capability_token_hex, hub,
+    preview_url_schemes, restrict_private_file_0600, NeedsFullOtaRequest, PreviewClaimSlot,
+    PreviewHubState, DEFAULT_CAMERA_USAGE_DESC, DEFAULT_MIC_USAGE_DESC, PREVIEW_CLAIM_TTL,
+};
+
+use crate::branches_cli::execute_build_runtime;
+use anyhow::{anyhow, bail, Context, Result};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use xcloom_branches::XCLOOM_BRANCH_RUNTIME_C;
+use xcloom_core::edge_tunnel::constant_time_eq_bytes;
+use xcloom_pack::ota::{
+    apply_shared_data_entitlements_policy, check_device_installability, prepare_side_by_side_app,
+    signing_leaf_certificate, OtaArtifact, SideBySideOptions,
+};
+use xcloom_pack::zip_parallel::pack_directory_to_ipa_zip;
+use xcloom_sign::sign_app_tree_with_macos_codesign;
+
+#[derive(Debug)]
+enum RepackageError {
+    UnregisteredTarget(String),
+    InvalidBranchId(String),
+    NotInstallable(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for RepackageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnregisteredTarget(id) => {
+                write!(f, "target '{id}' is not in the preview re-sign allowlist")
+            }
+            Self::InvalidBranchId(b) => write!(f, "invalid branch_id '{b}'"),
+            Self::NotInstallable(msg) => {
+                write!(
+                    f,
+                    "repackaged .dev bundle failed device-installability check: {msg}"
+                )
+            }
+            Self::Internal(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for RepackageError {}
+
+fn validate_branch_id(
+    branch_id: Option<&str>,
+) -> std::result::Result<Option<String>, RepackageError> {
+    let Some(raw) = branch_id else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if xcloom_branches::BranchSandboxManager::validate_branch_id(trimmed).is_err() {
+        return Err(RepackageError::InvalidBranchId(trimmed.to_string()));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub(super) fn cached_ios_runtime_source_hash() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xcloom-ios-hot-agent-runtime-v3\0");
+    hasher.update(xcloom_sim::XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(xcloom_sim::XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(XCLOOM_BRANCH_RUNTIME_C.as_bytes());
+    hasher.update(b"\0");
+    if let Ok(staticlib) = std::env::var("XCLOOM_REPRO_IOS_STATICLIB") {
+        let trimmed = staticlib.trim();
+        if !trimmed.is_empty() {
+            hasher.update(b"repro-staticlib:");
+            hasher.update(trimmed.as_bytes());
+            if let Ok(meta) = fs::metadata(trimmed) {
+                hasher.update(meta.len().to_le_bytes());
+                if let Ok(mt) = meta.modified()
+                    && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+                {
+                    hasher.update(dur.as_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub(super) fn ensure_cached_ios_runtime_dylib(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            bail!("--runtime-dylib does not exist: {}", p.display());
+        }
+        return fs::canonicalize(p).with_context(|| format!("canonicalizing {}", p.display()));
+    }
+    let cache_dir = xcloom_core::cache_root::local_state_dir().join("preview-runtime-ios");
+    fs::create_dir_all(&cache_dir).with_context(|| format!("creating {}", cache_dir.display()))?;
+    let src_hash = cached_ios_runtime_source_hash();
+    let dylib_path = cache_dir.join(format!("libXCLoomRuntime-{}.dylib", &src_hash[..16]));
+    if dylib_path.is_file()
+        && let Ok(bvs) = xcloom_core::macho::macho_file_build_versions(&dylib_path)
+        && bvs
+            .iter()
+            .any(|bv| bv.platform_id == xcloom_core::macho::PLATFORM_IOS && bv.arch == "arm64")
+    {
+        return Ok(dylib_path);
+    }
+    let _ = execute_build_runtime(&dylib_path, "ios")?;
+    Ok(dylib_path)
+}
+
+fn repackage_preview_inner(
+    state: &PreviewHubState,
+    new_src_app: &Path,
+    branch_id: Option<&str>,
+) -> std::result::Result<Value, RepackageError> {
+    let clean_branch = validate_branch_id(branch_id)?;
+    let ctx = state.resign_ctx.get().ok_or_else(|| {
+        RepackageError::Internal(anyhow!("preview hub has no re-sign context configured"))
+    })?;
+
+    let canonical_src = fs::canonicalize(new_src_app).map_err(|_| {
+        RepackageError::UnregisteredTarget(
+            new_src_app
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        )
+    })?;
+    if !ctx.allowed_targets.values().any(|p| p == &canonical_src) {
+        return Err(RepackageError::UnregisteredTarget(
+            canonical_src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        ));
+    }
+
+    let seq_tag = generate_capability_token_hex();
+    let repack_dir = ctx.stage_dir.join(format!("repack-{}", &seq_tag[..12]));
+    let app_name = canonical_src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App.app");
+    let dst_app = repack_dir.join("Payload").join(app_name);
+    create_private_dir_0700(&repack_dir).map_err(RepackageError::Internal)?;
+    create_private_dir_0700(dst_app.parent().unwrap()).map_err(RepackageError::Internal)?;
+
+    let mut pairing = ctx.tunnel_pairing_plist.clone();
+    if let Some(ref bid) = clean_branch {
+        pairing.insert("XCLoomBranchId".to_string(), bid.clone());
+    }
+    let sbs_opts = SideBySideOptions {
+        bundle_id_suffix: ctx.bundle_id_suffix.clone(),
+        team_id: ctx.team_id.clone(),
+        profile_path: Some(ctx.profile_path.clone()),
+        extra_profile_paths: ctx.extra_profile_paths.clone(),
+        entitlements_policy: ctx.entitlements_policy,
+        inject_runtime_dylib: ctx.runtime_dylib_path.clone(),
+        tunnel_pairing_plist: pairing,
+        register_url_schemes: preview_url_schemes(ctx.runtime_dylib_path.is_none()),
+        inject_mic_usage_description: ctx
+            .runtime_dylib_path
+            .is_some()
+            .then(|| DEFAULT_MIC_USAGE_DESC.to_string()),
+        inject_camera_usage_description: ctx
+            .runtime_dylib_path
+            .is_some()
+            .then(|| DEFAULT_CAMERA_USAGE_DESC.to_string()),
+        ..SideBySideOptions::default()
+    };
+    let (rep, leaf_der) = if let Some(ref plan) = ctx.keychain_plan {
+        let mut sbs_rep = prepare_side_by_side_app(&canonical_src, &dst_app, &sbs_opts, None)
+            .map_err(RepackageError::Internal)?;
+        let mut ent = plan
+            .profile
+            .synthesized_entitlements(&ctx.team_id, &sbs_rep.bundle_id);
+        let changes = apply_shared_data_entitlements_policy(
+            &mut ent,
+            ctx.entitlements_policy,
+            &ctx.bundle_id_suffix,
+        );
+        sbs_rep.entitlement_changes.extend(changes);
+        sbs_rep.signed_items = sign_app_tree_with_macos_codesign(
+            &dst_app,
+            &plan.identity.sha1_hex,
+            &plan.profile,
+            &ctx.team_id,
+            &sbs_rep.bundle_id,
+            Some(&ent),
+        )
+        .map_err(RepackageError::Internal)?;
+        (sbs_rep, plan.identity.cert_der.as_deref())
+    } else {
+        let sbs_rep = prepare_side_by_side_app(
+            &canonical_src,
+            &dst_app,
+            &sbs_opts,
+            Some(&ctx.signing_material),
+        )
+        .map_err(RepackageError::Internal)?;
+        (sbs_rep, signing_leaf_certificate(&ctx.signing_material))
+    };
+
+    let installability =
+        check_device_installability(&dst_app, leaf_der).map_err(RepackageError::Internal)?;
+    if !installability.installable {
+        return Err(RepackageError::NotInstallable(
+            installability.problem_lines().join("; "),
+        ));
+    }
+
+    let ipa_path = repack_dir.join("app-upgrade.ipa");
+    pack_directory_to_ipa_zip(&repack_dir, &["Payload"], &ipa_path)
+        .map_err(RepackageError::Internal)?;
+    restrict_private_file_0600(&ipa_path).map_err(RepackageError::Internal)?;
+    let ipa_size = fs::metadata(&ipa_path)
+        .map_err(|e| RepackageError::Internal(e.into()))?
+        .len();
+
+    let new_claim_token = generate_capability_token_hex();
+    let new_ipa_token = generate_capability_token_hex();
+    let public_base = {
+        let mut guard = state
+            .slot
+            .lock()
+            .map_err(|_| RepackageError::Internal(anyhow!("preview slot mutex poisoned")))?;
+        let base = guard.public_base_url.clone();
+        let ver = guard.artifact.version.clone();
+        *guard = PreviewClaimSlot {
+            claim_token: new_claim_token.clone(),
+            claimed: false,
+            claimed_at: None,
+            ipa_retired: false,
+            ipa_size,
+            downloaded_ranges: Vec::new(),
+            expires_at: Instant::now() + PREVIEW_CLAIM_TTL,
+            artifact: OtaArtifact {
+                token: new_ipa_token.clone(),
+                ipa_path: ipa_path.clone(),
+                bundle_id: rep.bundle_id.clone(),
+                version: ver,
+                title: rep.display_name.clone(),
+                ..Default::default()
+            },
+            public_base_url: base.clone(),
+        };
+        base
+    };
+
+    let (install_url, manifest_url, itms_url) =
+        build_single_claim_urls(&public_base, &new_claim_token)
+            .map_err(RepackageError::Internal)?;
+    let target_host_uuid = crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&dst_app);
+    let qr_artifacts = hub::write_preview_qr_artifacts(&ctx.stage_dir, &install_url)
+        .map_err(RepackageError::Internal)?;
+    Ok(json!({
+        "ok": true,
+        "reason": "needs_full_ota_repackaged",
+        "branch_id": clean_branch,
+        "bundle_id": rep.bundle_id,
+        "target_host_uuid": target_host_uuid,
+        "injected_runtime_dylib": rep.injected_runtime_dylib,
+        "install_url": install_url,
+        "manifest_url": manifest_url,
+        "itms_services_url": itms_url,
+        "qr_version": qr_artifacts.version,
+        "qr_utf8": qr_artifacts.utf8,
+        "qr_svg": qr_artifacts.svg,
+        "qr_svg_path": qr_artifacts.svg_path,
+        "qr_png_path": qr_artifacts.png_path,
+    }))
+}
+
+fn repackage_preview_for_registered_target(
+    state: &PreviewHubState,
+    target_id: Option<&str>,
+    branch_id: Option<&str>,
+) -> std::result::Result<Value, RepackageError> {
+    let clean_branch = validate_branch_id(branch_id)?;
+    let ctx = state.resign_ctx.get().ok_or_else(|| {
+        RepackageError::Internal(anyhow!("preview hub has no re-sign context configured"))
+    })?;
+
+    let target_path = if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx.allowed_targets
+            .get(tid)
+            .ok_or_else(|| RepackageError::UnregisteredTarget(tid.to_string()))?
+    } else if let Some(ref bid) = clean_branch {
+        ctx.allowed_targets
+            .get(bid)
+            .or_else(|| ctx.allowed_targets.get("default"))
+            .ok_or_else(|| RepackageError::UnregisteredTarget(bid.clone()))?
+    } else {
+        ctx.allowed_targets
+            .get("default")
+            .ok_or_else(|| RepackageError::UnregisteredTarget("default".to_string()))?
+    };
+
+    repackage_preview_inner(state, target_path, clean_branch.as_deref())
+}
+
+/// Re-clone and re-sign a fresh `.dev` `.ipa` + single-claim `itms-services://` manifest URL + QR
+/// when a branch switch returns `409 needs_full_ota` (`FullOtaRequired`).
+/// `new_src_app` MUST match a pre-registered target in `PreviewResignContext::allowed_targets`.
+#[cfg(test)]
+pub fn repackage_preview_for_needs_full_ota(
+    state: &PreviewHubState,
+    new_src_app: &Path,
+    branch_id: Option<&str>,
+) -> Result<Value> {
+    repackage_preview_inner(state, new_src_app, branch_id).map_err(|e| anyhow!("{e}"))
+}
+
+pub(super) async fn handle_needs_full_ota_repackage(
+    State(state): State<PreviewHubState>,
+    headers: HeaderMap,
+    Json(req): Json<NeedsFullOtaRequest>,
+) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if state.upgrade_token.is_empty()
+        || !constant_time_eq_bytes(state.upgrade_token.as_bytes(), auth.as_bytes())
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let state_bg = state.clone();
+    let target_id = req.target_id.clone();
+    let branch_id = req.branch_id.clone();
+    let join_res = tokio::task::spawn_blocking(move || {
+        repackage_preview_for_registered_target(
+            &state_bg,
+            target_id.as_deref(),
+            branch_id.as_deref(),
+        )
+    })
+    .await;
+    match join_res {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(Err(RepackageError::UnregisteredTarget(_))) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "unregistered_preview_target"})),
+        )
+            .into_response(),
+        Ok(Err(RepackageError::InvalidBranchId(_))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "invalid_branch_id"})),
+        )
+            .into_response(),
+        Ok(Err(RepackageError::NotInstallable(_))) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"ok": false, "error": "repackaged_bundle_not_installable"})),
+        )
+            .into_response(),
+        Ok(Err(RepackageError::Internal(_))) | Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "preview_repackage_failed"})),
+        )
+            .into_response(),
+    }
+}

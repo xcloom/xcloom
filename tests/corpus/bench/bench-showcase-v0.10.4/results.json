@@ -1,0 +1,135 @@
+{
+  "ok": true,
+  "repo_name": "showcase",
+  "scheme": "BenchShowcase",
+  "platform": "ios-simulator",
+  "edit_file": "App/AnimatedShaderView.swift",
+  "rounds": 3,
+  "xcloom_engine": "direct",
+  "hot_benchmarked": true,
+  "host": {
+    "model": "Mac15,14",
+    "chip": "Apple M3 Ultra",
+    "ram_gb": 512,
+    "macos_version": "26.6.2",
+    "xcode_version": "Xcode 27.2 / Build version 27B52",
+    "repo_commit": "7909b3f",
+    "xcloom_version": "0.10.4"
+  },
+  "scenarios": [
+    {
+      "id": "cold_wt1",
+      "label": "Cold, empty cache (wt1)",
+      "native": {
+        "median_secs": 8.55,
+        "min_secs": 7.91,
+        "max_secs": 14.22,
+        "samples_secs": [
+          14.22,
+          8.55,
+          7.91
+        ]
+      },
+      "xcloom": {
+        "median_secs": 6.08,
+        "min_secs": 6.05,
+        "max_secs": 6.7,
+        "samples_secs": [
+          6.08,
+          6.05,
+          6.7
+        ]
+      },
+      "speedup": 1.41
+    },
+    {
+      "id": "no_change_wt1",
+      "label": "No-change rebuild (wt1)",
+      "native": {
+        "median_secs": 1.45,
+        "min_secs": 1.44,
+        "max_secs": 2.17,
+        "samples_secs": [
+          2.17,
+          1.45,
+          1.44
+        ]
+      },
+      "xcloom": {
+        "median_secs": 0.05,
+        "min_secs": 0.04,
+        "max_secs": 0.06,
+        "samples_secs": [
+          0.06,
+          0.05,
+          0.04
+        ]
+      },
+      "speedup": 29.0
+    },
+    {
+      "id": "new_worktree_wt2",
+      "label": "First build, new worktree (wt2)",
+      "native": {
+        "median_secs": 7.25,
+        "min_secs": 6.54,
+        "max_secs": 7.69,
+        "samples_secs": [
+          6.54,
+          7.69,
+          7.25
+        ]
+      },
+      "xcloom": {
+        "median_secs": 0.12,
+        "min_secs": 0.12,
+        "max_secs": 0.13,
+        "samples_secs": [
+          0.12,
+          0.12,
+          0.13
+        ]
+      },
+      "speedup": 60.42
+    },
+    {
+      "id": "one_line_edit_wt2",
+      "label": "1-line Swift edit (wt2)",
+      "native": {
+        "median_secs": 2.45,
+        "min_secs": 2.34,
+        "max_secs": 3.4,
+        "samples_secs": [
+          3.4,
+          2.34,
+          2.45
+        ]
+      },
+      "xcloom": {
+        "median_secs": 0.66,
+        "min_secs": 0.63,
+        "max_secs": 0.93,
+        "samples_secs": [
+          0.66,
+          0.63,
+          0.93
+        ]
+      },
+      "speedup": 3.71
+    },
+    {
+      "id": "hot_patch_wt2",
+      "label": "1-line edit live patch (xcloom hot)",
+      "xcloom": {
+        "median_secs": 0.48,
+        "min_secs": 0.47,
+        "max_secs": 0.71,
+        "samples_secs": [
+          0.48,
+          0.47,
+          0.71
+        ]
+      }
+    }
+  ]
+}

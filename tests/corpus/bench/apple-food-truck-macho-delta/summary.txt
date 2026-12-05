@@ -1,0 +1,16 @@
+no_change_rebuild: main Mach-O before 6,250,768 B, after 6,250,768 B, identical=True, zstd -19
+  raw                       6,250,768 B  100.00% of the new file
+  whole_zstd                1,025,125 B   16.40% of the new file
+  patch_from_zstd                 775 B    0.01% of the new file
+  fastcdc_new_bytes                 0 B    0.00% of the new file
+  fastcdc_new_zstd                  0 B    0.00% of the new file
+  fixed512k_new_bytes               0 B    0.00% of the new file
+  fastcdc chunks: 0 of 495 new; 512 KiB chunks: 0 new
+one_line_edit: main Mach-O before 6,250,768 B, after 6,251,216 B, identical=False, zstd -19
+  raw                       6,251,216 B  100.00% of the new file
+  whole_zstd                1,023,221 B   16.37% of the new file
+  patch_from_zstd             250,916 B    4.01% of the new file
+  fastcdc_new_bytes         3,679,981 B   58.87% of the new file
+  fastcdc_new_zstd            874,940 B   14.00% of the new file
+  fixed512k_new_bytes       6,251,216 B  100.00% of the new file
+  fastcdc chunks: 308 of 503 new; 512 KiB chunks: 12 new

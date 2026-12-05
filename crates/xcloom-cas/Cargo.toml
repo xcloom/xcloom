@@ -1,0 +1,54 @@
+[package]
+name = "xcloom-cas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Content-addressed compilation cache (local, S3/R2, and HTTP) with worktree-independent key hashing."
+
+[lib]
+doctest = false
+
+[features]
+# T1 (pre-commit) tests that launch real external tools (clang, llvm-cas).
+# Off by default so `cargo test --workspace` stays the fast T0 loop.
+oracle-tests = []
+# Test-only helpers (such as loopback HTTP SwiftPM pin policy) enabled only by dev-dependencies.
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+aws-credential-types.workspace = true
+aws-sigv4.workspace = true
+backon.workspace = true
+base64.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+hyper-util.workspace = true
+percent-encoding.workspace = true
+prost.workspace = true
+quick-xml = { workspace = true, features = ["serialize"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "rt", "sync", "time"] }
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tower.workspace = true
+xcloom-core = { workspace = true, features = ["http-client"] }
+zstd.workspace = true
+
+[dev-dependencies]
+hmac.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros"] }

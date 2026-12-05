@@ -1,0 +1,42 @@
+# Build-setting fixture: layered xcconfigs (#include, #include?), [sdk=]/[config=]/[arch=]
+# conditionals, $(inherited) across all four layers, nested and modified variable references.
+name: DiffSettings
+options:
+  bundleIdPrefix: com.example.xcloomdiff
+  deploymentTarget:
+    iOS: "17.0"
+configFiles:
+  Debug: Config/Project-Debug.xcconfig
+  Release: Config/Project-Release.xcconfig
+settings:
+  base:
+    PROJECT_LAYER_FLAG: project-pbx
+    OTHER_LDFLAGS: $(inherited) -ObjC
+    "OTHER_SWIFT_FLAGS[sdk=iphoneos*]": $(inherited) -DPBX_DEVICE
+    "OTHER_SWIFT_FLAGS[sdk=iphonesimulator*]": $(inherited) -DPBX_SIM
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      "GCC_PREPROCESSOR_DEFINITIONS[config=Release]": $(inherited) PBX_RELEASE=1
+targets:
+  DiffSettings:
+    type: application
+    platform: iOS
+    sources: [App]
+    configFiles:
+      Debug: Config/Target.xcconfig
+      Release: Config/Target.xcconfig
+    info:
+      path: App/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: Diff Settings
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.xcloomdiff.$(PRODUCT_NAME:rfc1034identifier)
+        OTHER_LDFLAGS: $(inherited) -lz
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) TARGET_PBX
+        MODULE_ALIAS: $(PRODUCT_NAME:c99extidentifier)
+        LOWER_NAME: $(TARGET_NAME:lower)
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": App/Device.entitlements
+      configs:
+        Release:
+          MARKETING_VERSION: 2.0.$(PATCH_LEVEL)

@@ -1,0 +1,68 @@
+Author-measured figures from a private production iOS + watchOS app
+
+These numbers come from the author's own app (77.7 MB App Store .ipa, 7 nested bundles,
+App Store Connect account of the author). The app, its source, and its App Store Connect
+account are not public, so none of these runs can be reproduced from this repository.
+App name, bundle ID, paths, commit hashes, upload IDs and the team ID are removed; the
+numbers are copied verbatim.
+
+Provenance: the original files (timings.json, preflight.json) were written by the author's
+TestFlight step script on 2026-11-20 and later deleted with their scratch folder. The values
+here are taken from verbatim copies of those files kept in agent session logs on the
+measuring Mac. The altool timings come from the author's TestFlight
+script logs, one line per upload. Host: Mac15,14 (Apple M3 Ultra, 32 cores), macOS 26.6.2.
+
+1. upload-asc-timings.json
+   One run (n=1), 2026-11-20 about 21:55 (UTC+7), build 202611202153.
+   xcloom 0.10.0 `upload-asc`: 77,719,741 B (77.7 MB) in 15 chunks, upload_seconds 25.086.
+   Same run: archive 62.66 s with 2343/2343 cache hits, export 40.09 s.
+   Network conditions were not recorded.
+
+2. altool-uploads-2026-11-20-21.tsv
+   Every TestFlight upload of the same app on 2026-11-20 and 2026-11-21 (33 builds), each
+   through `xcrun altool` in the author's script. These are other builds of the app, not the
+   build in (1), and their .ipa sizes were not logged.
+   All 33: upload 65-147 s, median 76 s.
+   The published range "67-118 s" is the six uploads between 02:57 and 07:32 on 2026-11-21
+   (column published_window = yes): 91, 118, 67, 95, 116, 79 s.
+   Archive, export and upload together, archive_s + export_s + upload_s per row:
+   the same six builds 276, 356, 239, 290, 287, 407 s, so 239-407 s (4.0-6.8 min);
+   all 33 builds 196-501 s, median 276 s (4.6 min). For the xcloom run in (1) the same
+   sum is 62.66 + 40.09 + 25.086 = 127.8 s, one run of another build with every compile
+   step from cache, so it is not a like-for-like total.
+
+3. preflight-app-store.json
+   One run (n=1) of `xcloom preflight --method app-store --json` (xcloom 0.10.0) on the
+   .ipa from (1): elapsed_ms 1873.93, checks_passed 29, one ITMS-91053 warning.
+   For comparison, the public 85 MB synthetic .ipa from scripts/bench/fixtures.py took
+   0.39 s (single trial, docs/claims-ledger.md section A, row "Preflight").
+
+4. session-tool-time.txt
+   Tool time in three Claude Code subagent sessions on the app, computed 2026-11-21 from the
+   session transcripts by an ad hoc script (method in the file; the script is not in this
+   repository). Session 1: 147.1 of 208.2 min (71%) in tool calls: simulator UI driving 84.1,
+   build and drive 45.5, build scripts 9.4, everything else 8.1 (= 147.1 - 84.1 - 45.5 - 9.4).
+   Sessions 2 and 3: 69% and 63%; in session 3 most tool time is not builds or simulators.
+
+5. food-truck-5g-hot-reload-2026-12-04.tsv
+   Three hot reloads in a row, 2026-12-04 15:56:41-15:57:05 (UTC+7), of Apple's public
+   Food Truck sample on a physical iPhone over cellular 5G. Unlike (1)-(4) the app is public;
+   what cannot be reproduced from this repository is the device, its signing account and the
+   network. The device OS version was not logged (the app was built against the iPhoneOS 27.2
+   SDK). Host as above; xcloom 0.10.4 built from the private development tree and run
+   as `xcloom preview --tunnel relay --relay-url https://relay.xcloom.dev --live`, watching
+   82 files. Requests from the device to the relay ask for HTTP/3; the protocol actually used was
+   not logged.
+   Provenance: the preview's terminal output went to a scratch log file that a later run
+   overwrote. The lines are copied verbatim from the agent session log that ran it, for
+   example "[#1] TruckView.swift | compile 1633ms | push 2821ms | rebound 1 class |
+   total 4454ms (swift=26, objc=0)". The device name and bundle ID are removed.
+   Each round changed one line of TruckView.swift. compile is the host building the patch
+   dylib. push is from the start of the push to the device's acknowledgement: upload to the
+   relay, the phone picking it up over 5G, loading it and rebinding 26 Swift symbols, and
+   the acknowledgement coming back. total = compile + push.
+   compile 540-1633 ms, median 560 ms (round 1 is the first patch of the session);
+   push 2624-4520 ms, median 2821 ms; total 3164-5080 ms, median 4454 ms.
+   Three rounds only; the cellular link, not the Mac, accounts for most of the time and its
+   spread. A fourth reload in the same log is left out: the app was in the background then
+   and the device had not polled for 66.8 s.

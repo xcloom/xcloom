@@ -1,0 +1,9 @@
+// Target-level xcconfig: sits between the project layers and the target's own settings.
+TARGET_LAYER = target-$(CONFIG_LABEL)
+FLAVOR = $(FLAVOR_$(ENV_SUFFIX))
+OTHER_SWIFT_FLAGS = $(inherited) -DTARGET_XCCONFIG
+OTHER_SWIFT_FLAGS[config=Debug] = $(inherited) -DTARGET_DEBUG
+GCC_PREPROCESSOR_DEFINITIONS[config=Release][sdk=iphoneos*] = $(inherited) DEVICE_RELEASE=1
+IPHONEOS_DEPLOYMENT_TARGET = 17.2
+IPHONEOS_DEPLOYMENT_TARGET[sdk=iphonesimulator*] = 17.0
+INFOPLIST_KEY_CFBundleDisplayName = $(PRODUCT_NAME) ($(CONFIG_LABEL))
