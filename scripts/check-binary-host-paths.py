@@ -110,9 +110,9 @@ def self_test(private_rules: list[tuple[str, object]]) -> int:
     filler = b"\x00\x01\x02" * 64
     cases: list[tuple[str, bytes, bool]] = [
         ("clean", filler + b"/src/crates/xcloom-cli/src/main.rs\x00/cargo/registry/src/x\x00", True),
-        ("mac home", filler + b"\x00/Users/someone/.cargo/registry/src/foo.rs\x00", False),
-        ("runner home", filler + b"\x00/home/runner/work/x/src/lib.rs\x00", False),
-        ("volume", filler + b"\x00/Volumes/Data/build/src/lib.rs\x00", False),
+        ("mac home", filler + b"\x00/" + b"Users/someone/.cargo/registry/src/foo.rs\x00", False),
+        ("linux home", filler + b"\x00/" + b"home/ciuser/work/x/src/lib.rs\x00", False),
+        ("volume", filler + b"\x00/" + b"Volumes" + b"/Data/build/src/lib.rs\x00", False),
         ("no strings", filler, False),
         (
             "own example paths",
