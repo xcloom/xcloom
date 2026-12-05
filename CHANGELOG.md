@@ -4,6 +4,12 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-06
+
+### Fixed
+
+- Fixed Linux test compilation in `xcloom-sign` (`BTreeMap` import guard) and dead-code clippy warning on Linux in `xcloom-worker` (`archive_check::signed_app`).
+
 ## [0.11.0] - 2026-12-06
 
 ### Direct Engine

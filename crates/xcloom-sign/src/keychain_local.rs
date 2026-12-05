@@ -15,7 +15,7 @@ use crate::profile::{
 use anyhow::{bail, Context, Result};
 use plist::Dictionary;
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

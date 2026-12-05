@@ -116,6 +116,7 @@ mod tests {
     }
 
     /// A system executable, ad-hoc signed as `App.app`.
+    #[cfg(target_os = "macos")]
     fn signed_app(app: &Path) {
         let macos = app.join("Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
