@@ -901,7 +901,7 @@ fn sim_crashes_accepts_udid_and_sim_screenshot_accepts_settle_ms() {
         "sim",
         "crashes",
         "--udid",
-        "26138D62-5A6B-4237-B066-389CB827E3A0",
+        "00000000-0000-4000-8000-0000000000A1",
         "--app",
         "Sample",
         "--json",
@@ -917,7 +917,7 @@ fn sim_crashes_accepts_udid_and_sim_screenshot_accepts_settle_ms() {
             } => {
                 assert_eq!(
                     udid.as_deref(),
-                    Some("26138D62-5A6B-4237-B066-389CB827E3A0")
+                    Some("00000000-0000-4000-8000-0000000000A1")
                 );
                 assert_eq!(app.as_deref(), Some("Sample"));
                 assert_eq!(since_secs, 300);
@@ -933,7 +933,7 @@ fn sim_crashes_accepts_udid_and_sim_screenshot_accepts_settle_ms() {
         "screenshot",
         "cover.png",
         "--udid",
-        "26138D62-5A6B-4237-B066-389CB827E3A0",
+        "00000000-0000-4000-8000-0000000000A1",
         "--duo-both",
         "--auto-unfold",
         "--settle-ms",

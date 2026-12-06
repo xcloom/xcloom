@@ -2049,14 +2049,14 @@ mod tests {
     #[test]
     fn ips_udid_filter_matches_escaped_coresimulator_proc_path_and_excludes_other_sims() {
         let sample_ips = r#"{"app_name":"Sample","bug_type":"309"}
-{"procName":"Sample","procPath":"\/Users\/USER\/Library\/Developer\/CoreSimulator\/Devices\/26138D62-5A6B-4237-B066-389CB827E3A0\/data\/Containers\/Bundle\/Application\/4A59B6FD-4A40-4E22-998A-9474818CE90A\/Sample.app\/Sample"}"#;
+{"procName":"Sample","procPath":"\/Users\/USER\/Library\/Developer\/CoreSimulator\/Devices\/00000000-0000-4000-8000-0000000000A1\/data\/Containers\/Bundle\/Application\/00000000-0000-4000-8000-0000000000F6\/Sample.app\/Sample"}"#;
         assert!(ips_matches_udid(
             sample_ips,
-            "26138D62-5A6B-4237-B066-389CB827E3A0"
+            "00000000-0000-4000-8000-0000000000A1"
         ));
         assert!(ips_matches_udid(
             sample_ips,
-            "26138d62-5a6b-4237-b066-389cb827e3a0"
+            "00000000-0000-4000-8000-0000000000a1"
         ));
         assert!(!ips_matches_udid(
             sample_ips,

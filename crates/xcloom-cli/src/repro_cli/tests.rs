@@ -262,7 +262,7 @@ fn build_shim_and_replay_sim_cli_parsing_and_fail_closed_validation() {
         "--key-file",
         "repro.key",
         "--udid",
-        "31382BEE-1B30-4471-82C1-B73FB400CE1A",
+        "00000000-0000-4000-8000-0000000000B2",
         "--bundle-id",
         "com.example.FoodTruck",
         "--timeout-secs",
@@ -286,7 +286,7 @@ fn build_shim_and_replay_sim_cli_parsing_and_fail_closed_validation() {
         "--key-hex",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "--udid",
-        "31382BEE-1B30-4471-82C1-B73FB400CE1A",
+        "00000000-0000-4000-8000-0000000000B2",
         "--bundle-id",
         "com.example.FoodTruck",
     ])
@@ -314,8 +314,8 @@ fn build_shim_and_replay_sim_cli_parsing_and_fail_closed_validation() {
     assert!(validate_explicit_sim_udid("").is_err());
     assert!(validate_explicit_sim_udid("not-a-uuid!").is_err());
     assert_eq!(
-        validate_explicit_sim_udid("31382BEE-1B30-4471-82C1-B73FB400CE1A").unwrap(),
-        "31382BEE-1B30-4471-82C1-B73FB400CE1A"
+        validate_explicit_sim_udid("00000000-0000-4000-8000-0000000000B2").unwrap(),
+        "00000000-0000-4000-8000-0000000000B2"
     );
 
     // 5. MCP replay_sim rejects raw key_hex explicitly.
@@ -325,7 +325,7 @@ fn build_shim_and_replay_sim_cli_parsing_and_fail_closed_validation() {
         "capsule": "/tmp/a.xclr",
         "key_file": "/tmp/a.key",
         "key_hex": rejected_key_hex,
-        "udid": "31382BEE-1B30-4471-82C1-B73FB400CE1A",
+        "udid": "00000000-0000-4000-8000-0000000000B2",
         "bundle_id": "com.example.FoodTruck",
     }))
     .unwrap_err();

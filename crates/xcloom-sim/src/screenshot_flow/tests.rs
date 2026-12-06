@@ -8,7 +8,7 @@ fn sample_report(
     settle_ms: u64,
 ) -> SimScreenshotReport {
     SimScreenshotReport {
-        udid: "26138D62-5A6B-4237-B066-389CB827E3A0".into(),
+        udid: "00000000-0000-4000-8000-0000000000A1".into(),
         path: PathBuf::from("/tmp/out.png"),
         bytes: 1234,
         display: Some(SimDisplayTarget::Primary),
@@ -172,7 +172,7 @@ fn duo_display_resolution_handles_secondary_alias_hinge_and_unknown_fallback_fla
 #[test]
 fn ips_crash_matching_requires_exact_bundle_id_and_respects_pre_launch_snapshot_and_pid() {
     let td = TempDir::new().unwrap();
-    let udid = "26138D62-5A6B-4237-B066-389CB827E3A0";
+    let udid = "00000000-0000-4000-8000-0000000000A1";
     let old_ips = td.path().join("OldApp-2026.ips");
     let new_other_ips = td.path().join("OtherApp-2026.ips");
     let new_match_ips = td.path().join("TargetApp-2026.ips");
@@ -259,7 +259,7 @@ fn adaptive_retry_preserves_installed_and_respects_large_and_small_settle_ms() {
 
     let installed_path = PathBuf::from("/tmp/Demo.app");
     let base_req = SimScreenshotRequest {
-        udid: "26138D62-5A6B-4237-B066-389CB827E3A0".into(),
+        udid: "00000000-0000-4000-8000-0000000000A1".into(),
         out: PathBuf::from("/tmp/out.png"),
         install: Some(installed_path.clone()),
         launch: Some("dev.xcloom.demo".into()),

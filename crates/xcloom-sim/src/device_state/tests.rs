@@ -8,7 +8,7 @@ use super::*;
 use crate::boot::fake::{fail, ok, print_disabled, FakeRunner};
 use crate::posture::SimOrientation;
 
-const UDID: &str = "A956DD13-C997-4DD9-B59B-4CBCE6A07A2D";
+const UDID: &str = "00000000-0000-4000-8000-0000000000C3";
 
 fn light_large() -> DeviceUiState {
     DeviceUiState {

@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn stages_storekit_configuration_into_group_com_apple_storekit_octane_dir() {
         let td = tempfile::tempdir().unwrap();
-        let udid = "483A91C9-FDBB-4FA0-9BCF-7F143F22BC3F";
+        let udid = "00000000-0000-4000-8000-0000000000E5";
         let groups_root = td.path().join(udid).join("data/Containers/Shared/AppGroup");
         write_group_metadata(&groups_root.join("AAAA-OTHER"), "group.com.apple.other");
         let sk_group = groups_root.join("BBBB-STOREKIT");
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn returns_none_when_storekit_app_group_is_missing_and_rejects_unsafe_bundle_id() {
         let td = tempfile::tempdir().unwrap();
-        let udid = "483A91C9-FDBB-4FA0-9BCF-7F143F22BC3F";
+        let udid = "00000000-0000-4000-8000-0000000000E5";
         let src = td.path().join("App.storekit");
         fs::write(&src, b"{}").unwrap();
 

@@ -777,7 +777,7 @@ mod tests {
 
     #[test]
     fn devicectl_orientation_args_and_hinge_validation() {
-        let udid = "00AE7696-7EAA-4E87-9588-961F44E3088E";
+        let udid = "00000000-0000-4000-8000-0000000000D4";
         let args = build_devicectl_orientation_args(udid, SimOrientation::LandscapeLeft);
         assert_eq!(
             args,
@@ -821,7 +821,7 @@ mod tests {
         use crate::device_state::{FieldValue, LedgerStore};
         let td = tempfile::tempdir().unwrap();
         let store = LedgerStore::new(td.path());
-        let udid = "26138D62-5A6B-4237-B066-389CB827E3A0";
+        let udid = "00000000-0000-4000-8000-0000000000A1";
         let hinge = |token: &str| store.load(udid, token).last_known.hinge_deg;
         assert_eq!(hinge("boot-1"), None);
         assert!(!is_hinge_already_at_target(None, 0.0));
