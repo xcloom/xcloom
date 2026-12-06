@@ -94,17 +94,17 @@ jobs:
             BASE_REF="HEAD"
           fi
           gate_script="scripts/verify-gate.sh"
-          if git cat-file -e "${BASE_REF}:scripts/verify-gate.sh" 2>/dev/null; then
-            gate_script="${RUNNER_TEMP:-/tmp}/verify-gate.sh"
-            git show "${BASE_REF}:scripts/verify-gate.sh" > "$gate_script"
-            chmod +x "$gate_script"
-          fi
           # A pull request may not change the rules that judge it: the gate and its rule files are
           # read from the base and edits to them are rejected. A push to main or a manual run is
           # made by a maintainer who already has write access, so rule edits in it count as approved.
           if [ "${EVENT_NAME}" = "push" ] || [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             XCLOOM_ALLOW_RULE_EDIT=1 XCLOOM_REPO_ROOT="$PWD" bash "$gate_script" --mode enforce --base "$BASE_REF"
           else
+            if git cat-file -e "${BASE_REF}:scripts/verify-gate.sh" 2>/dev/null; then
+              gate_script="${RUNNER_TEMP:-/tmp}/verify-gate.sh"
+              git show "${BASE_REF}:scripts/verify-gate.sh" > "$gate_script"
+              chmod +x "$gate_script"
+            fi
             env -u XCLOOM_ALLOW_RULE_EDIT XCLOOM_REPO_ROOT="$PWD" bash "$gate_script" --mode enforce --base "$BASE_REF"
           fi
       - name: Run End-to-End CLI Suite

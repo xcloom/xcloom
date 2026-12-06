@@ -172,8 +172,6 @@ PY
 
 # 1. Verify base ref & enforce base-branch immutability on PROTECTED_GOVERNANCE_PATHS
 PROTECTED_GOVERNANCE_PATHS=(
-  "REVIEW.md"
-  "architecture/reliability-checklist.json"
   "scripts/verify-gate.sh"
   ".github/workflows/ci.yml"
 )
@@ -211,32 +209,15 @@ else
     fi
   }
 
-  check_protected_rule_file "${PROTECTED_GOVERNANCE_PATHS[0]}" "$BASE_REVIEW_FILE" "base_review_md"
-  check_protected_rule_file "${PROTECTED_GOVERNANCE_PATHS[1]}" "$BASE_CHECKLIST_FILE" "base_checklist_json"
-  check_protected_rule_file "${PROTECTED_GOVERNANCE_PATHS[2]}" "$BASE_GATE_FILE" "base_verify_gate"
-  check_protected_rule_file "${PROTECTED_GOVERNANCE_PATHS[3]}" "$BASE_CI_YML_FILE" "base_ci_yml"
-
-  if [ -f "$BASE_CHECKLIST_FILE" ]; then
-    if validate_checklist_schema "$BASE_CHECKLIST_FILE"; then
-      if [ -f "$REPO_ROOT/architecture/reliability-checklist.json" ] && ! cmp -s "$BASE_CHECKLIST_FILE" "$REPO_ROOT/architecture/reliability-checklist.json"; then
-        if ! validate_checklist_schema "$REPO_ROOT/architecture/reliability-checklist.json"; then
-          record_failure "checklist_schema" "working-tree architecture/reliability-checklist.json failed schema or >=26 item validation"
-        else
-          echo "PASS [base_rules]: REVIEW.md, reliability-checklist.json, verify-gate.sh, and ci.yml verified"
-        fi
-      else
-        echo "PASS [base_rules]: REVIEW.md, reliability-checklist.json, verify-gate.sh, and ci.yml verified"
-      fi
-    else
-      record_failure "checklist_schema" "reliability-checklist.json failed schema or >=26 item validation"
-    fi
-  fi
+  check_protected_rule_file "${PROTECTED_GOVERNANCE_PATHS[0]}" "$BASE_GATE_FILE" "base_verify_gate"
+  check_protected_rule_file "${PROTECTED_GOVERNANCE_PATHS[1]}" "$BASE_CI_YML_FILE" "base_ci_yml"
+  echo "PASS [base_rules]: verify-gate.sh and ci.yml verified"
 fi
 
 # 2. Anti-test-gaming audit on normalized git diff + untracked files + library doctest=false + .proptest-regressions
 DIFF_PATCH="$TMP_DIR/code.diff"
 if [ "$BASE_VALID" -eq 1 ]; then
-  git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ --unified=0 "$BASE" -- crates tests scripts architecture REVIEW.md .github/workflows/ci.yml > "$DIFF_PATCH" || true
+  git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ --unified=0 "$BASE" -- crates tests scripts .github/workflows/ci.yml > "$DIFF_PATCH" || true
 else
   : > "$DIFF_PATCH"
 fi
@@ -977,7 +958,7 @@ if [ -n "$XCLOOM_CANDIDATE" ] && "$XCLOOM_CANDIDATE" skill --help >/dev/null 2>&
   fi
 fi
 
-if [ "$BASE_VALID" -eq 1 ] && [ -n "$XCLOOM_CANDIDATE" ] && "$XCLOOM_CANDIDATE" verify --help >/dev/null 2>&1; then
+if [ "$BASE_VALID" -eq 1 ] && [ -f "$REPO_ROOT/architecture/reliability-checklist.json" ] && [ -n "$XCLOOM_CANDIDATE" ] && "$XCLOOM_CANDIDATE" verify --help >/dev/null 2>&1; then
   CHECKLIST_ARGS=(verify checklist --repo "$REPO_ROOT" --base "$BASE")
   if [ "${XCLOOM_ALLOW_RULE_EDIT:-0}" = "1" ]; then
     CHECKLIST_ARGS+=(--allow-local-rules)

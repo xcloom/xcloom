@@ -1,8 +1,8 @@
 # XCLoom
 
-A single-binary build, hot-patch, simulator, and release CLI for Apple platforms (`iOS`, `iPadOS`, `macOS`, `visionOS`, `tvOS`, `watchOS`). XCLoom compiles supported Xcode and SwiftPM projects directly with a cross-worktree APFS cache, patches edited Swift files as signed `.dylib`s, boots app-aware slim simulators, and runs signing, `Assets.car` compilation, preflight, and TestFlight uploads on macOS and Linux.
+A single-binary CLI for Apple-platform builds, Swift hot-patching, slim simulators, signing, and App Store release (`iOS`, `iPadOS`, `macOS`, `visionOS`, `tvOS`, `watchOS`). XCLoom drives `swiftc`, `clang`, `actool`, `ibtool`, `metal`, and `xcstringstool` directly with an APFS `clonefile(2)` cache shared across git worktrees, compiles edited Swift files into signed `.dylib` patches, trims unused simulator daemons before boot, and runs signing, `Assets.car` compilation, preflight, and TestFlight uploads on macOS and Linux.
 
-[xcloom.dev](https://xcloom.dev) · [English](README.md) · [简体中文](README.zh-CN.md) · [Agent Setup](docs/agent-setup.md) · [Direct Engine](docs/direct-engine.md) · [Docs](#documentation)
+[xcloom.dev](https://xcloom.dev) · [English](README.md) · [简体中文](README.zh-CN.md) · [Direct Engine](docs/direct-engine.md) · [Benchmarks](#benchmarks) · [Docs](#documentation)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xcloom-hero-worktree.en-dark@2x.png">
@@ -11,23 +11,15 @@ A single-binary build, hot-patch, simulator, and release CLI for Apple platforms
 
 *First build in a fresh git worktree across six public iOS apps (`xcodebuild` vs `xcloom build --engine direct`, 3-round median; [full matrix](#benchmarks) and [reproduction ledger](docs/claims-ledger.md)).*
 
-Local iOS and macOS compilation requires macOS with Xcode SDKs and compilers. Supported projects compile through the direct engine; a project that uses a build rule the engine does not cover falls back to `xcodebuild`, and the build output says why. Works alongside Claude Code, Codex, Antigravity, Cursor, OpenCode, and Apple's `xcrun mcpbridge`.
+Local iOS and macOS compilation uses macOS with Xcode SDKs and compilers. Supported projects compile directly; build rules the direct engine does not cover fall back to `xcodebuild` and print the reason. Works on existing repositories with no config file, project edits, account, or agent setup required.
 
 ## Install & Quickstart
-
-If you work with a coding agent (Claude Code, Codex, Antigravity, Cursor, OpenCode), paste this one line into it and it installs and configures everything below:
-
-```text
-Read https://xcloom.dev/agent-setup.md and set up XCLoom for this repository.
-```
-
-To install by hand:
 
 ```sh
 brew install xcloom/tap/xcloom
 ```
 
-Or via `install.sh` (SHA-256 verified, macOS `arm64`/`x86_64` and Linux `x86_64`/`aarch64`) or Cargo (requires Rust 1.98, pinned in `rust-toolchain.toml`):
+Other install methods: SHA-256 verified `install.sh` (macOS `arm64`/`x86_64` and Linux `x86_64`/`aarch64`) or Cargo (requires Rust 1.98, pinned in `rust-toolchain.toml`):
 
 ```sh
 curl -fsSL https://xcloom.dev/install.sh | sh
@@ -36,40 +28,28 @@ curl -fsSL https://xcloom.dev/install.sh | sh
 
 Prefer Homebrew or `install.sh` to downloading the release `.tar.gz` in a browser: macOS quarantines browser downloads and then checks notarization online, which fails on an offline Mac.
 
-Run in any directory with an `.xcodeproj`, `.xcworkspace`, XcodeGen `project.yml`, Tuist `Project.swift`, or `Package.swift`:
+Run directly inside any directory with an `.xcodeproj`, `.xcworkspace`, XcodeGen `project.yml`, Tuist `Project.swift`, or `Package.swift`. No `xcloom init` or repository changes are needed:
 
 ```sh
-xcloom doctor                            # verify Xcode, signing identities, and ASC credentials
-xcloom init                              # set up .xcloom.json, .mcp.json, merge drivers, and agent skills
-xcloom build                             # build on this Mac with the direct engine + cross-worktree cache
-xcloom run                               # build, install on a simulator, launch, and show the app's logs
-xcloom hot --file App/Home.swift         # compile a single-file signed .dylib patch (add --reload to push live to a running sim)
+xcloom build                             # compile with the direct engine and local cross-worktree cache
+xcloom run                               # build, boot a slim simulator, install, launch, and stream logs
+xcloom hot --file App/Home.swift         # compile one edited Swift file into a signed .dylib patch (add --reload to push to a running sim)
 ```
 
-To see the cross-worktree cache, build once, then build again in a second worktree of the same repository. Local builds keep one content-addressed compilation cache under `~/.cache/xcloom` for every worktree, with cache keys built from repository-relative paths, so the new worktree takes compiled actions from it and runs only the work the cache does not cover ([docs/direct-engine.md](docs/direct-engine.md)); `xcloom build --local --explain-cache` in the new worktree lists each miss and its cause.
+To test the cross-worktree cache, build once, then build again in a second worktree of the same repository. Local builds share one content-addressed cache under `~/.cache/xcloom` keyed by repository-relative paths, so a fresh worktree reuses compiled actions and runs only misses ([docs/direct-engine.md](docs/direct-engine.md)); `xcloom build --local --explain-cache` prints each miss and its cause.
 
 ```sh
 git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 ```
 
-Pass `--dry-run` to inspect build or release plans before running, or `--json` on any command for structured output (`0` ok, `1` failure, `2` usage error).
-
-### Device and Release
-
-These need Apple signing material, so run them after the steps above work.
-
-- `xcloom preview --team-id <TEAM_ID>` builds a side-by-side `.dev` copy of the app, signs it, and prints an install QR for an iPhone. Before the first run, export your Development identity once from an interactive terminal with `xcloom sign import-keychain --team-id <TEAM_ID>`, and register the phone's UDID in a Development provisioning profile ([device prerequisites](skills/xcloom/references/ota-and-cloudflare-tunnel.md)).
-- `xcloom testflight` runs the offline preflight checks and plans the upload; it uploads only with `--allow-asc-writes`. It reads an App Store Connect API key from `ASC_KEY_ID`, `ASC_ISSUER_ID`, and `ASC_PRIVATE_KEY_PATH`, and needs a distribution identity (`xcloom sign import-keychain --team-id <TEAM_ID> --include-distribution`, or `--p12` and `--profile`).
-
-For live preview on a physical iPhone, run `xcloom login` once, then `xcloom preview --live`: it publishes the `.dev` app through the XCLoom relay, so the phone can be on cellular, away from the Mac. Without a login, the same command serves the preview through a local Cloudflare quick tunnel and prints how to switch. The OTA install link lasts 24 hours, and so does the 6-digit code the app takes under Pair with Mac. Each saved Swift file then reaches the running app as a hot-reload patch. In the app, Compare shows a screen before and after a change, and Circle & Pin sends notes on circled elements from several pages at once, each with a screenshot marked with numbered circles. An agent waits for that feedback with `xcloom tunnel wait --for feedback --json`, which prints the note and the screenshot path ([agent setup](docs/agent-setup.md#physical-iphone-live-preview-and-agent-feedback-loop)). On Apple's Food Truck sample, three single-file edits on one iPhone over 5G took a median `560 ms` to compile and `4.45 s` from the start of the compile to the device's acknowledgement; that is three rounds on one device, and most of the time is the cellular link ([record](tests/corpus/bench/author-production-app/food-truck-5g-hot-reload-2026-12-04.tsv)).
+Run `xcloom doctor` to check Xcode versions, signing identities, and App Store Connect credentials. Build and release commands accept `--dry-run`, and every command accepts `--json` (`0` ok, `1` failure, `2` usage error).
 
 ## What It Replaces
 
 - **Cross-worktree builds & remote CAS (`build`, `xcodebuild`, `cache serve`):** Drives Xcode's `swiftc`, `clang`, `actool`, `ibtool`, `metal`, and `xcstringstool` directly with an APFS `clonefile(2)` content-addressed cache shared across git worktrees (`3.96x`–`51.5x` faster fresh worktree builds across six public iOS apps), plus self-hosted HTTP or S3/R2 remote L2 caching ([docs/direct-engine.md](docs/direct-engine.md), [docs/remote-cas.md](docs/remote-cas.md)).
 - **Single-file `.dylib` hot patches & side-by-side `.dev` OTA (`hot`, `preview`, `ota`, `tunnel`):** Rebuilds one Swift file into a signed `.dylib` (`0.37 s` warm on Food Truck; `1.93 s` vs `27.37 s`, `14.2x` on Signal-iOS) and installs a `.dev` companion app over HTTPS QR without touching your TestFlight or production install ([skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)).
-- **Queued slim simulators & visual checks (`sim`, `matrix`, `diff-ui`, `e2e`, `ux`):** Queues cold boots so parallel agents do not overload the Mac, and turns off simulator services the app does not use before boot, cutting minimal SwiftUI app boot memory from `1.70 GiB` to `0.72 GiB` (`-57.3%`) and daemons from `190` to `85` (`-55.3%`). Generates 4-state contact sheets (Light, Dark, Compact SE, Dark + AX-XXXL by default; RTL and other states via `--states`) and PR visual-diff cards.
+- **Queued slim simulators & visual checks (`sim`, `matrix`, `diff-ui`, `e2e`, `ux`):** Queues cold boots so parallel runs do not overload the Mac, and turns off simulator services the app does not use before boot, cutting minimal SwiftUI app boot memory from `1.70 GiB` to `0.72 GiB` (`-57.3%`) and daemons from `190` to `85` (`-55.3%`). Generates 4-state contact sheets (Light, Dark, Compact SE, Dark + AX-XXXL by default; RTL and other states via `--states`) and PR visual-diff cards.
 - **Keychain-free signing, `Assets.car`, preflight & crash symbolication:** Packs an `85 MB` archive in `0.70 s` (`pack-ipa`), signs Mach-O `CS_SuperBlob` and CMS structures in memory in `0.43 s` without Keychain (`sign`), compiles and inspects `Assets.car` (`car`), runs offline `ITMS-*` / Privacy Manifest / `2.5.2` checks (`preflight`), analyzes binary reachability (`xray`, `0.37 s`), and symbolicates `.ips` crashes (`symbolicate`, `41 ms` vs `501 ms` `atos`); the timings are from macOS. Verified natively on Linux `x86_64`: `car`, `sign`, `preflight`, `xray`, `symbolicate`, `upload-asc --dry-run`, and `cache serve`.
-- **One-shot agent setup & semantic merge (`init`, `mcp`, `skill`, `merge`):** Installs semantic `.pbxproj` and `.xcstrings` git merge drivers, bundled agent skills, and the built-in stdio MCP server across Claude Code, Codex, Antigravity, Cursor, OpenCode, Zed, VS Code, and Windsurf ([docs/agent-setup.md](docs/agent-setup.md)).
 
 ## Benchmarks
 
@@ -108,12 +88,33 @@ Every measurement below has a runnable script and recorded row in [docs/claims-l
 | Crash symbolication (`78 MB` `.dSYM`, 64 addrs) | `/usr/bin/atos`: `501 ms` per launch | `xcloom symbolicate`: `41 ms`, exact name match (macOS); verified on Linux `x86_64` |
 | Monorepo delta scan (`4,953` files, `78 MB`) | `git archive`: `295 ms` | `xcloom build --scan-only`: `85 ms` (warm git index) |
 
-## Agent & MCP Setup
+## Device & Release
 
-XCLoom ships bundled agent skills and a built-in JSON-RPC 2.0 stdio MCP server for Claude Code, Codex, Antigravity, Cursor, OpenCode, Zed, VS Code, and Windsurf (full guide: [docs/agent-setup.md](docs/agent-setup.md)):
+These commands use Apple signing material and run without any prior `xcloom init`:
+
+- `xcloom preview --team-id <TEAM_ID>` builds a side-by-side `.dev` copy of the app, signs it, and prints an install QR for an iPhone. Before the first run, export your Development identity once from an interactive terminal with `xcloom sign import-keychain --team-id <TEAM_ID>`, and register the phone's UDID in a Development provisioning profile ([device prerequisites](skills/xcloom/references/ota-and-cloudflare-tunnel.md)).
+- `xcloom testflight` runs the offline preflight checks and plans the upload; it uploads only with `--allow-asc-writes`. It reads an App Store Connect API key from `ASC_KEY_ID`, `ASC_ISSUER_ID`, and `ASC_PRIVATE_KEY_PATH`, and needs a distribution identity (`xcloom sign import-keychain --team-id <TEAM_ID> --include-distribution`, or `--p12` and `--profile`).
+
+For live preview on a physical iPhone, `xcloom preview --live` serves the `.dev` app and hot-reload tunnel through a local Cloudflare quick tunnel with no login (or through the XCLoom relay after `xcloom login` so the phone can stay on cellular away from the Mac). The OTA install link and the 6-digit Pair with Mac code last 24 hours. Each saved Swift file reaches the running app as a hot-reload patch; in the app, Compare shows before/after screens and Circle & Pin sends annotated screenshots back to `xcloom tunnel wait --for feedback --json` ([details](docs/agent-setup.md#physical-iphone-live-preview-and-agent-feedback-loop)). On Apple's Food Truck sample, three single-file edits on one iPhone over 5G took a median `560 ms` to compile and `4.45 s` from compile start to device acknowledgement, with most of the time on the cellular link ([record](tests/corpus/bench/author-production-app/food-truck-5g-hot-reload-2026-12-04.tsv)).
+
+## Optional Integrations
+
+Everything above runs from the plain CLI with zero repository files or accounts. The sections below are opt-in.
+
+### Coding Agents, MCP & Semantic Git Merge
+
+XCLoom bundles a JSON-RPC 2.0 stdio MCP server, agent skills, and semantic `.pbxproj` / `.xcstrings` git merge drivers for Claude Code, Codex, Antigravity, Cursor, OpenCode, Zed, VS Code, and Windsurf (full guide: [docs/agent-setup.md](docs/agent-setup.md)). Works alongside Apple's `xcrun mcpbridge`.
+
+If you want a coding agent to install and wire up the repository automatically:
+
+```text
+Read https://xcloom.dev/agent-setup.md and set up XCLoom for this repository.
+```
+
+Or configure selectively from the CLI:
 
 ```sh
-xcloom init                                  # .mcp.json for Claude Code, skills in your home directory
+xcloom init                                  # optional: writes .xcloom.json, .mcp.json, merge drivers, and user-level skills
 xcloom mcp install --antigravity             # writes global ~/.gemini/config/mcp_config.json
 # or install explicitly across every supported client (repo files plus Antigravity's user-level file):
 # xcloom mcp install --all

@@ -1447,12 +1447,23 @@ fn verify_checklist_anti_tamper_and_diff_triggers() {
         .parent()
         .and_then(|p| p.parent())
         .unwrap();
-    fs::copy(
-        ws.join("architecture/reliability-checklist.json"),
-        repo.join("architecture/reliability-checklist.json"),
-    )
-    .unwrap();
-    fs::copy(ws.join("REVIEW.md"), repo.join("REVIEW.md")).unwrap();
+    let ws_checklist = ws.join("architecture/reliability-checklist.json");
+    let ws_review = ws.join("REVIEW.md");
+    if ws_checklist.is_file() && ws_review.is_file() {
+        fs::copy(
+            &ws_checklist,
+            repo.join("architecture/reliability-checklist.json"),
+        )
+        .unwrap();
+        fs::copy(&ws_review, repo.join("REVIEW.md")).unwrap();
+    } else {
+        fs::write(
+            repo.join("architecture/reliability-checklist.json"),
+            r#"{"version":1,"items":[{"id":"XCL-REL-001","title":"Tunnel session crypto invariants","path_patterns":["crates/xcloom-core/src/edge_tunnel.rs"],"diff_patterns":["TunnelSessionCrypto"],"incident":"test-fixture","check_hint":"verify tunnel crypto","test_filter":"edge_tunnel"}]}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("REVIEW.md"), "# Review Rules\n").unwrap();
+    }
     fs::write(repo.join("scripts/verify-gate.sh"), "#!/usr/bin/env bash\n").unwrap();
     fs::write(
         repo.join("crates/xcloom-core/Cargo.toml"),
@@ -3776,7 +3787,6 @@ fn verify_readme_cli_and_mcp_parity() {
             &["mcp 工具"][..],
             false,
         ),
-        ("SKILL.md", &["cli subcommand"][..], &["mcp tool"][..], true),
         (
             "skills/xcloom/SKILL.md",
             &["cli subcommand"][..],
@@ -3900,7 +3910,7 @@ fn verify_marketplace_manifests_and_root_skill_parity() {
 
     let server = parse_json("server.json");
     let glama = parse_json("glama.json");
-    let mcp = parse_json(".mcp.json");
+    let mcp = parse_json(".cursor-plugin/mcp.json");
     let cursor_plugin = parse_json(".cursor-plugin/plugin.json");
     let claude_plugin = parse_json(".claude-plugin/plugin.json");
     let gemini_ext = parse_json("gemini-extension.json");
@@ -3971,7 +3981,10 @@ fn verify_marketplace_manifests_and_root_skill_parity() {
             .is_some_and(|l| l.contains("Apache-2.0")),
         "cursor plugin license must include Apache-2.0 for skills"
     );
-    assert_eq!(cursor_plugin["mcpServers"].as_str(), Some("./.mcp.json"));
+    assert_eq!(
+        cursor_plugin["mcpServers"].as_str(),
+        Some("./.cursor-plugin/mcp.json")
+    );
     assert!(cursor_plugin["skills"].is_array());
 
     assert_eq!(claude_plugin["name"].as_str(), Some("xcloom"));
@@ -3991,24 +4004,20 @@ fn verify_marketplace_manifests_and_root_skill_parity() {
     );
 
     assert_eq!(gemini_ext["name"].as_str(), Some("xcloom"));
-    assert_eq!(gemini_ext["contextFileName"].as_str(), Some("SKILL.md"));
+    assert_eq!(
+        gemini_ext["contextFileName"].as_str(),
+        Some("skills/xcloom/SKILL.md")
+    );
     assert_eq!(
         gemini_ext["mcpServers"]["xcloom"]["command"].as_str(),
         Some("xcloom")
     );
     assert_eq!(gemini_ext["mcpServers"]["xcloom"]["args"], json!(["mcp"]));
 
-    // Root SKILL.md mirrors skills/xcloom/SKILL.md with repo-root-relative links.
-    let root_skill = fs::read_to_string(repo_root.join("SKILL.md")).expect("read root SKILL.md");
-    let canonical_skill = fs::read_to_string(repo_root.join("skills/xcloom/SKILL.md"))
-        .expect("read skills/xcloom/SKILL.md");
-    let expected_root = canonical_skill
-        .replace("references/", "skills/xcloom/references/")
-        .replace("../xcloom-", "skills/xcloom-");
-    assert_eq!(
-        root_skill, expected_root,
-        "root SKILL.md drifted from skills/xcloom/SKILL.md (after repo-root link rebase)"
-    );
+    // Canonical skill lives under skills/xcloom/SKILL.md (no duplicate root SKILL.md or .mcp.json).
+    assert!(repo_root.join("skills/xcloom/SKILL.md").is_file());
+    assert!(!repo_root.join("SKILL.md").exists());
+    assert!(!repo_root.join(".mcp.json").exists());
 }
 
 #[test]

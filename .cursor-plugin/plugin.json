@@ -27,5 +27,5 @@
     "./skills/xcloom-ui-qa",
     "./skills/xcloom-binary-audit"
   ],
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.cursor-plugin/mcp.json"
 }

@@ -1,8 +1,8 @@
 # XCLoom
 
-面向 Apple 平台（`iOS`、`iPadOS`、`macOS`、`visionOS`、`tvOS`、`watchOS`）的单二进制构建、热补丁、模拟器管理与发布工具。XCLoom 通过带跨工作树 APFS 缓存的直接构建引擎编译工程，把单文件 Swift 改动编成签名 `.dylib` 热补丁，按应用需求裁剪并排队启动模拟器，并在 macOS 与 Linux 上执行免弹窗签名、`Assets.car` 编译、上架预检与 TestFlight 上传。
+面向 Apple 平台（`iOS`、`iPadOS`、`macOS`、`visionOS`、`tvOS`、`watchOS`）的单二进制构建、Swift 热补丁、模拟器裁剪与发布 CLI。XCLoom 直接驱动 `swiftc`、`clang`、`actool`、`ibtool`、`metal` 与 `xcstringstool`，通过跨 git worktree 的 APFS `clonefile(2)` 缓存复用编译产物，把改动的 Swift 文件编成签名 `.dylib` 补丁，在模拟器启动前关闭无关后台服务，并在 macOS 与 Linux 上完成免钥匙串签名、`Assets.car` 编译、上架预检与 TestFlight 上传。
 
-[xcloom.dev](https://xcloom.dev) · [English](README.md) · [简体中文](README.zh-CN.md) · [Agent 接入指南](docs/agent-setup.md) · [直接构建引擎](docs/direct-engine.md) · [文档](#文档索引)
+[xcloom.dev](https://xcloom.dev) · [English](README.md) · [简体中文](README.zh-CN.md) · [直接构建引擎](docs/direct-engine.md) · [实测基准](#实测基准) · [文档](#文档索引)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xcloom-hero-worktree.zh-dark@2x.png">
@@ -11,23 +11,15 @@
 
 *6 个公开 iOS 应用在新建 git worktree 中的首次构建耗时（`xcodebuild` 对比 `xcloom build --engine direct`，3 轮中位数；[完整数据](#实测基准)与[复现记录](docs/claims-ledger.md)）。*
 
-在 macOS 上编译 iOS / macOS 应用仍需安装 Xcode 以提供 SDK 与编译器。支持的工程默认走直接构建引擎；工程用到引擎尚未覆盖的构建规则时，自动回退到 `xcodebuild`，并在构建输出中说明原因。可与 Claude Code、Codex、Antigravity、Cursor、OpenCode 及苹果的 `xcrun mcpbridge` 配合使用。
+在 macOS 上编译 iOS / macOS 应用仍需安装 Xcode 以提供 SDK 与编译器。支持的工程默认走直接构建引擎；工程用到引擎尚未覆盖的构建规则时，自动回退到 `xcodebuild`，并在构建输出中说明原因。现有仓库可直接运行，无需配置文件、无需改动工程、无需注册账号或配置任何 Agent。
 
 ## 安装与上手
-
-如果使用编程 Agent（Claude Code、Codex、Antigravity、Cursor、OpenCode），把下面这句话发给它，它会完成本节的安装与配置：
-
-```text
-Read https://xcloom.dev/agent-setup.md and set up XCLoom for this repository.
-```
-
-手动安装：
 
 ```sh
 brew install xcloom/tap/xcloom
 ```
 
-也可以通过带 SHA-256 校验的 `install.sh`（支持 macOS `arm64`/`x86_64` 与 Linux `x86_64`/`aarch64`）安装，或从源码编译（需要 Rust 1.98，版本固定在 `rust-toolchain.toml`）：
+其他安装方式：带 SHA-256 校验的 `install.sh`（支持 macOS `arm64`/`x86_64` 与 Linux `x86_64`/`aarch64`），或从源码编译（需要 Rust 1.98，版本固定在 `rust-toolchain.toml`）：
 
 ```sh
 curl -fsSL https://xcloom.dev/install.sh | sh
@@ -36,40 +28,28 @@ curl -fsSL https://xcloom.dev/install.sh | sh
 
 建议通过 Homebrew 或 `install.sh` 安装，而不是在浏览器中下载发布页的 `.tar.gz`：浏览器下载的文件带有隔离标记，macOS 需要联网核验公证，离线的 Mac 上会因此无法运行。
 
-在包含 `.xcodeproj`、`.xcworkspace`、XcodeGen `project.yml`、Tuist `Project.swift` 或 `Package.swift` 的目录运行：
+在任何包含 `.xcodeproj`、`.xcworkspace`、XcodeGen `project.yml`、Tuist `Project.swift` 或 `Package.swift` 的目录中直接运行，不需要先执行 `xcloom init`，也不会修改仓库里的任何文件：
 
 ```sh
-xcloom doctor                            # 检查 Xcode、签名证书与 App Store Connect 凭据
-xcloom init                              # 配置 .xcloom.json、.mcp.json、合并驱动与 Agent Skill
-xcloom build                             # 在本机用直接构建引擎与跨工作树缓存编译
-xcloom run                               # 构建并安装到模拟器，启动应用并显示日志
+xcloom build                             # 用直接构建引擎与本地跨工作树缓存编译
+xcloom run                               # 构建、启动精简模拟器、安装运行并输出日志
 xcloom hot --file App/Home.swift         # 把单个 Swift 文件编译为签名 .dylib 补丁（加 --reload 推送到运行中的模拟器）
 ```
 
-想看跨工作树缓存的效果，先构建一次，再给同一仓库开第二个 worktree 构建。本机所有工作树共用 `~/.cache/xcloom` 下的一份内容寻址编译缓存，缓存键按仓库内的相对路径计算，所以新工作树能直接取用已编译的结果，只重跑缓存覆盖不到的部分（见 [docs/direct-engine.md](docs/direct-engine.md)）。在新工作树里运行 `xcloom build --local --explain-cache`，可以看到每个未命中项及其原因。
+验证跨工作树缓存只需构建一次，再给同一仓库新建第二个 worktree 执行构建。本机所有工作树共用 `~/.cache/xcloom` 下按仓库相对路径索引的内容寻址缓存，新工作树直接复用已编译产物，只执行未命中的步骤（见 [docs/direct-engine.md](docs/direct-engine.md)）；`xcloom build --local --explain-cache` 会列出每个未命中项及其原因。
 
 ```sh
 git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 ```
 
-构建和发版命令都支持 `--dry-run` 预演步骤，所有命令均支持 `--json` 结构化输出（退出码：`0` 成功、`1` 失败、`2` 参数错误）。
-
-### 上真机与发版
-
-这两条命令要用到苹果的签名材料，建议先把上面几步跑通再用。
-
-- `xcloom preview --team-id <TEAM_ID>` 构建一份可与正式版并存的 `.dev` 应用，签名后给出 iPhone 扫码安装用的二维码。第一次运行前，先在交互式终端里执行一次 `xcloom sign import-keychain --team-id <TEAM_ID>`，把钥匙串里的开发证书导出给 XCLoom，并把手机的 UDID 加进 Development 描述文件（[真机前置条件](skills/xcloom/references/ota-and-cloudflare-tunnel.md)）。
-- `xcloom testflight` 先离线预检、列出上传计划，加 `--allow-asc-writes` 才会真正上传。它从 `ASC_KEY_ID`、`ASC_ISSUER_ID`、`ASC_PRIVATE_KEY_PATH` 读取 App Store Connect API 密钥，还需要发布证书（`xcloom sign import-keychain --team-id <TEAM_ID> --include-distribution`，或用 `--p12` 与 `--profile` 指定）。
-
-想在真机上实时预览，先运行一次 `xcloom login`，然后直接运行 `xcloom preview --live`：`.dev` 应用会经 XCLoom 中继发布，手机离开 Mac 用蜂窝网络也能装、能连（未登录时同一条命令自动走本地 Cloudflare quick tunnel 并提示如何切换）。OTA 安装链接 24 小时内有效，应用里 Pair with Mac 要输入的 6 位配对码也是 24 小时。之后每保存一个 Swift 文件，改动就以热重载补丁的形式送到正在运行的应用里。在应用中，Compare 可以对照改动前后的同一屏；Circle & Pin 可以跨几个页面圈出元素、写下意见后一起发出，每条都附一张用编号红圈标好的截图。Agent 用 `xcloom tunnel wait --for feedback --json` 等这些反馈，拿到意见原文和截图路径（见 [Agent 接入指南](docs/agent-setup.md#physical-iphone-live-preview-and-agent-feedback-loop)）。在苹果的 Food Truck 示例上，我们用一台 iPhone 走 5G 连续改了三次单个文件：编译中位数 `560 ms`，从开始编译到设备确认的中位数 `4.45 s`。这只是同一台设备上的三轮，耗时大头在蜂窝网络（[原始记录](tests/corpus/bench/author-production-app/food-truck-5g-hot-reload-2026-12-04.tsv)）。
+需要核查本机 Xcode、签名证书与 App Store Connect 凭据时可运行 `xcloom doctor`。构建和发版命令支持 `--dry-run`，所有命令均支持 `--json` 结构化输出（退出码：`0` 成功、`1` 失败、`2` 参数错误）。
 
 ## 核心能力
 
 - **跨工作树直接构建与远程缓存（`build`、`xcodebuild`、`cache serve`）：** 直接调用 Xcode 自带的 `swiftc`、`clang`、`actool`、`ibtool`、`metal` 与 `xcstringstool`，以基于 APFS `clonefile(2)` 的内容寻址缓存跨 git worktree 复用产物（6 个公开 iOS 应用新工作树首次构建提速 `3.96x`–`51.5x`），并支持自托管 HTTP 或 S3/R2 远程二级缓存（[docs/direct-engine.md](docs/direct-engine.md)、[docs/remote-cas.md](docs/remote-cas.md)）。
 - **单文件 `.dylib` 热补丁与并存 `.dev` OTA（`hot`、`preview`、`ota`、`tunnel`）：** 只重新编译改动的 Swift 文件，生成签名 `.dylib`（Food Truck 热态 `0.37 s`；Signal-iOS `1.93 s` 对比 `xcodebuild` `27.37 s`，提速 `14.2x`）；扫码通过 HTTPS 安装独立的 `.dev` 版本，不覆盖真机上的 TestFlight 或正式版应用（[skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)）。
-- **排队裁剪模拟器与界面校验（`sim`、`matrix`、`diff-ui`、`e2e`、`ux`）：** 为模拟器冷启动排队，避免多个 Agent 同时启动拖垮本机；启动前停用应用用不到的模拟器服务，最小 SwiftUI 应用物理内存由 `1.70 GiB` 降至 `0.72 GiB`（`-57.3%`），守护进程由 `190` 降至 `85`（`-55.3%`）。生成四态界面拼图（默认浅色、深色、Compact SE、深色 + AX-XXXL；RTL 等其他状态通过 `--states` 指定）与 PR 视觉差分卡片。
+- **排队裁剪模拟器与界面校验（`sim`、`matrix`、`diff-ui`、`e2e`、`ux`）：** 为模拟器冷启动排队，避免并行任务同时启动拖垮本机；启动前停用应用用不到的模拟器服务，最小 SwiftUI 应用物理内存由 `1.70 GiB` 降至 `0.72 GiB`（`-57.3%`），守护进程由 `190` 降至 `85`（`-55.3%`）。生成四态界面拼图（默认浅色、深色、Compact SE、深色 + AX-XXXL；RTL 等其他状态通过 `--states` 指定）与 PR 视觉差分卡片。
 - **免弹窗签名、`Assets.car`、预检与崩溃符号化：** `0.70 s` 打出 `85 MB` `.ipa`（`pack-ipa`），`0.43 s` 在内存中生成 Mach-O `CS_SuperBlob` 与 CMS 签名（`sign`），编译与检视 `Assets.car`（`car`），离线运行 `ITMS-*`、隐私清单与 `2.5.2` 检查（`preflight`）、包体符号可达性分析（`xray`，`0.37 s`）及 `.ips` 崩溃符号化（`symbolicate`，`41 ms` 对比 `atos` `501 ms`），以上耗时均在 macOS 上测得。在 Linux `x86_64` 上原生验证过的有 `car`、`sign`、`preflight`、`xray`、`symbolicate`、`upload-asc --dry-run` 与 `cache serve`。
-- **一键接入编程 Agent 与语义合并（`init`、`mcp`、`skill`、`merge`）：** 一条命令配置 `.pbxproj` / `.xcstrings` 语义合并驱动、内置 Skill，以及面向 Claude Code、Codex、Antigravity、Cursor、OpenCode、Zed、VS Code 与 Windsurf 的本地 stdio MCP 服务（[docs/agent-setup.md](docs/agent-setup.md)）。
 
 ## 实测基准
 
@@ -108,12 +88,33 @@ Mac15,14（Apple M3 Ultra、macOS 26.6.2、Xcode 27.1，`iphonesimulator` `arm64
 | 崩溃符号化（`78 MB` `.dSYM`，64 个地址） | `/usr/bin/atos`：单次启动 `501 ms` | `xcloom symbolicate`：`41 ms`，符号名完全一致（macOS）；Linux `x86_64` 原生通过 |
 | 工程增量扫描（`4,953` 文件，`78 MB`） | `git archive`：`295 ms` | `xcloom build --scan-only`：`85 ms`（git 索引已缓存） |
 
-## Agent 与 MCP 接入
+## 上真机与发版
 
-XCLoom 内置面向 Claude Code、Codex、Antigravity、Cursor、OpenCode、Zed、VS Code 与 Windsurf 的 Agent Skill 与 JSON-RPC 2.0 stdio MCP 服务（完整步骤见 [docs/agent-setup.md](docs/agent-setup.md)）：
+以下两条命令需要苹果签名材料，同样不依赖 `xcloom init`：
+
+- `xcloom preview --team-id <TEAM_ID>` 构建一份可与正式版并存的 `.dev` 应用，签名后给出 iPhone 扫码安装用的二维码。第一次运行前，先在交互式终端里执行一次 `xcloom sign import-keychain --team-id <TEAM_ID>`，把钥匙串里的开发证书导出给 XCLoom，并把手机的 UDID 加进 Development 描述文件（[真机前置条件](skills/xcloom/references/ota-and-cloudflare-tunnel.md)）。
+- `xcloom testflight` 先离线预检、列出上传计划，加 `--allow-asc-writes` 才会真正上传。它从 `ASC_KEY_ID`、`ASC_ISSUER_ID`、`ASC_PRIVATE_KEY_PATH` 读取 App Store Connect API 密钥，还需要发布证书（`xcloom sign import-keychain --team-id <TEAM_ID> --include-distribution`，或用 `--p12` 与 `--profile` 指定）。
+
+真机实时预览可直接运行 `xcloom preview --live`：未登录时默认经本地 Cloudflare quick tunnel 提供服务，先运行 `xcloom login` 后则改走 XCLoom 中继，手机离开 Mac 走蜂窝网络也能安装并接收热重载补丁。OTA 安装链接与 6 位配对码均为 24 小时有效；应用内的 Compare 可对比改动前后画面，Circle & Pin 可在多页圈选标注后经 `xcloom tunnel wait --for feedback --json` 回传意见与标注截图（[详见文档](docs/agent-setup.md#physical-iphone-live-preview-and-agent-feedback-loop)）。在苹果 Food Truck 示例上，用一台 iPhone 走 5G 连续改三次单文件，编译中位数 `560 ms`，从开始编译到设备确认的中位数 `4.45 s`，耗时主要在蜂窝网络（[原始记录](tests/corpus/bench/author-production-app/food-truck-5g-hot-reload-2026-12-04.tsv)）。
+
+## 可选集成
+
+以上所有构建、运行、热补丁、签名与发布能力均只需单个 CLI，不要求改动仓库、写配置文件或登录账号。以下集成均按需启用。
+
+### 编程 Agent、MCP 与语义合并驱动
+
+XCLoom 内置 JSON-RPC 2.0 stdio MCP 服务、Agent Skill 及 `.pbxproj` / `.xcstrings` 语义合并驱动，支持 Claude Code、Codex、Antigravity、Cursor、OpenCode、Zed、VS Code 与 Windsurf，可与苹果 `xcrun mcpbridge` 并行使用（完整步骤见 [docs/agent-setup.md](docs/agent-setup.md)）。
+
+如果希望由编程 Agent 自动完成安装与仓库配置，可直接发送：
+
+```text
+Read https://xcloom.dev/agent-setup.md and set up XCLoom for this repository.
+```
+
+或按需手动配置：
 
 ```sh
-xcloom init                                  # 为 Claude Code 写 .mcp.json，Skill 装到用户目录
+xcloom init                                  # 可选：写入 .xcloom.json、.mcp.json、合并驱动，并安装用户级 Skill
 xcloom mcp install --antigravity             # 直接写入全局 ~/.gemini/config/mcp_config.json
 # 或显式为全部受支持客户端安装（仓库内配置加 Antigravity 的用户级配置）：
 # xcloom mcp install --all

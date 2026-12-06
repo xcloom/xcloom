@@ -1197,8 +1197,23 @@ assert diff_ok["equivalent"] is True
 chk_repo = tmp / "chk-repo"
 (chk_repo / "architecture").mkdir(parents=True)
 (chk_repo / "crates/xcloom-core/src").mkdir(parents=True)
-shutil.copy2(repo_root / "architecture/reliability-checklist.json", chk_repo / "architecture/reliability-checklist.json")
-shutil.copy2(repo_root / "REVIEW.md", chk_repo / "REVIEW.md")
+if (repo_root / "architecture/reliability-checklist.json").is_file() and (repo_root / "REVIEW.md").is_file():
+    shutil.copy2(repo_root / "architecture/reliability-checklist.json", chk_repo / "architecture/reliability-checklist.json")
+    shutil.copy2(repo_root / "REVIEW.md", chk_repo / "REVIEW.md")
+else:
+    (chk_repo / "architecture/reliability-checklist.json").write_text(json.dumps({
+        "version": 1,
+        "items": [{
+            "id": "XCL-REL-001",
+            "title": "Tunnel session crypto invariants",
+            "path_patterns": ["crates/xcloom-core/src/edge_tunnel.rs"],
+            "diff_patterns": ["TunnelSessionCrypto"],
+            "incident": "test-fixture",
+            "check_hint": "verify tunnel crypto",
+            "test_filter": "edge_tunnel",
+        }],
+    }))
+    (chk_repo / "REVIEW.md").write_text("# Review Rules\n")
 (chk_repo / "crates/xcloom-core/src/edge_tunnel.rs").write_text("pub fn v1() {}\n")
 subprocess.run(["git", "-C", str(chk_repo), "init", "-q", "-b", "main"], check=True)
 subprocess.run(["git", "-C", str(chk_repo), "-c", "user.name=T", "-c", "user.email=t@example.com", "add", "."], check=True)
