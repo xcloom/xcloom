@@ -1451,7 +1451,10 @@ struct HardeningOracleMain {
 
     let run = Command::new(&harness_bin)
         .env("XCLOOM_AGENT_STATE_DIR", tmp.path().join("agent_state"))
-        .env("XCLOOM_BRANCHES_STATE_DIR", tmp.path().join("branches_state"))
+        .env(
+            "XCLOOM_BRANCHES_STATE_DIR",
+            tmp.path().join("branches_state"),
+        )
         .env("XCLOOM_CHUNK_CACHE_DIR", tmp.path().join("chunk_cache"))
         .output()
         .expect("run HardeningOracleMain");

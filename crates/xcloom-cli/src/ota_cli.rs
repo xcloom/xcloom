@@ -531,31 +531,32 @@ async fn file_slice_upload_body(
         .await
         .with_context(|| format!("seeking IPA file handle to byte offset {offset}"))?;
     let limited = file.take(len);
-    let stream = futures_util::stream::unfold((limited, len), |(mut reader, remaining)| async move {
-        if remaining == 0 {
-            return None;
-        }
-        let chunk_cap = (256 * 1024usize).min(remaining as usize);
-        let mut buf = vec![0u8; chunk_cap];
-        match reader.read(&mut buf).await {
-            Ok(0) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("file truncated mid-upload ({remaining} bytes remaining)"),
-                )),
-                (reader, 0),
-            )),
-            Ok(n) => {
-                buf.truncate(n);
-                let next_rem = remaining.saturating_sub(n as u64);
-                Some((
-                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                    (reader, next_rem),
-                ))
+    let stream =
+        futures_util::stream::unfold((limited, len), |(mut reader, remaining)| async move {
+            if remaining == 0 {
+                return None;
             }
-            Err(e) => Some((Err(e), (reader, 0))),
-        }
-    });
+            let chunk_cap = (256 * 1024usize).min(remaining as usize);
+            let mut buf = vec![0u8; chunk_cap];
+            match reader.read(&mut buf).await {
+                Ok(0) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("file truncated mid-upload ({remaining} bytes remaining)"),
+                    )),
+                    (reader, 0),
+                )),
+                Ok(n) => {
+                    buf.truncate(n);
+                    let next_rem = remaining.saturating_sub(n as u64);
+                    Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                        (reader, next_rem),
+                    ))
+                }
+                Err(e) => Some((Err(e), (reader, 0))),
+            }
+        });
     Ok(reqwest::Body::wrap_stream(stream))
 }
 
@@ -808,10 +809,13 @@ pub(crate) async fn upload_ota_ipa_to_relay_with_limits(
         .await);
     }
 
-    let init: OtaMultipartInitResponse =
-        read_json_capped(init_resp, MAX_OTA_CONTROL_RESPONSE_BYTES, "OTA multipart init")
-            .await
-            .map_err(|e| anyhow!("{}", redact_ota_secrets(&format!("{e:#}"), cap_token, None)))?;
+    let init: OtaMultipartInitResponse = read_json_capped(
+        init_resp,
+        MAX_OTA_CONTROL_RESPONSE_BYTES,
+        "OTA multipart init",
+    )
+    .await
+    .map_err(|e| anyhow!("{}", redact_ota_secrets(&format!("{e:#}"), cap_token, None)))?;
     if init.upload_id.trim().is_empty()
         || init.upload_token.trim().is_empty()
         || init.part_size == 0

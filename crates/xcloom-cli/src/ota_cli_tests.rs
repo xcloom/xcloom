@@ -391,7 +391,10 @@ async fn multipart_ota_upload_drives_init_parts_complete_and_reassembles_exact_b
     assert_eq!(g.init_body.as_ref().unwrap()["ttl"], 3600);
     assert_eq!(g.part_requests.len(), 3);
     assert_eq!(g.part_requests[0].0, 1);
-    assert_eq!(g.part_requests[0].2, None, "parts must not resend Bearer auth");
+    assert_eq!(
+        g.part_requests[0].2, None,
+        "parts must not resend Bearer auth"
+    );
     assert_eq!(
         g.part_requests[0].3.as_deref(),
         Some((256 * 1024usize).to_string().as_str())
@@ -455,7 +458,11 @@ async fn multipart_ota_upload_aborts_on_part_failure_and_redacts_secrets() {
     assert_eq!(status.status, 500);
 
     let g = state.lock().unwrap();
-    assert_eq!(g.aborted_ids.len(), 1, "failed part must trigger DELETE abort");
+    assert_eq!(
+        g.aborted_ids.len(),
+        1,
+        "failed part must trigger DELETE abort"
+    );
     assert_eq!(g.aborted_ids[0].0, "mpu_test_upload_0123456789abcdef");
     assert_eq!(
         g.aborted_ids[0].1.as_deref(),
@@ -535,7 +542,10 @@ async fn ota_upload_at_or_below_threshold_uses_single_put_directly() {
     srv.abort();
 
     let g = state.lock().unwrap();
-    assert_eq!(g.init_calls, 0, "file_len <= threshold must skip /multipart");
+    assert_eq!(
+        g.init_calls, 0,
+        "file_len <= threshold must skip /multipart"
+    );
     assert_eq!(g.single_put_bytes.as_deref(), Some(payload.as_slice()));
 }
 
@@ -578,7 +588,10 @@ async fn proxy_html_413_error_is_summarized_cleanly_without_raw_html() {
 
     let msg = format!("{err:#}");
     assert!(!msg.contains("<html"), "raw HTML must not appear: {msg}");
-    assert!(!msg.contains("<h1>"), "raw HTML tags must not appear: {msg}");
+    assert!(
+        !msg.contains("<h1>"),
+        "raw HTML tags must not appear: {msg}"
+    );
     assert!(msg.contains("413 Request Entity Too Large"), "{msg}");
     assert!(msg.contains("multipart"), "{msg}");
     let status = err
@@ -687,7 +700,11 @@ async fn multipart_ota_upload_detects_mid_upload_size_change_and_aborts() {
         "expected mid-upload size change error, got: {msg}"
     );
     let g = state.lock().unwrap();
-    assert_eq!(g.part_requests.len(), 1, "part 2 must fail before HTTP send");
+    assert_eq!(
+        g.part_requests.len(),
+        1,
+        "part 2 must fail before HTTP send"
+    );
     assert_eq!(
         g.aborted_ids.len(),
         1,
