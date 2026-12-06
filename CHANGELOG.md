@@ -4,6 +4,15 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.2] - 2026-12-06
+
+### Fixed
+
+- Hardened the injected iOS hot-reload and dev-overlay Swift runtime against real-app crashes on iOS 26 and iOS 27: guarded non-finite `CGRect` and floating-point values before `Int` casts and `JSONSerialization` (which throws uncatchable Objective-C exceptions in Swift), replaced `Mirror.displayStyle` checks on `SwiftUI.ViewGraph` with runtime superclass walking, guarded `XCLoomSceneURLHook` against `NSProxy` delegates via `object_getClass`, bounded accessibility child traversal in `resolveHitContext`, moved branch routing config out of live multi-threaded `setenv`/`unsetenv` calls into locked in-memory state in both Swift and `branch_runtime.c`, synchronized `URLProtocol` `stopLoading()` against in-flight delegate callbacks, anchored `Data.subdata(in:)` to `startIndex`, failed closed past depth 32 in the flight-recorder JSON scrubber, and guarded `CGRect.null`, `UIGraphicsImageRenderer`, `AVAudioRecorder.currentTime`, `NSRange`, and `NSLog` format strings.
+- Deprioritized generic untagged chrome containers (`Toolbar`, `Navigation Bar`, `Tab Bar`) in Circle & Pin hit ranking so circled cards are selected cleanly while preserving `staticText` and `header` elements.
+- Added chunked R2 multipart OTA uploads (`64 MiB` parts with single-authorization session tokens and deterministic per-bundle active locks) in the Cloudflare relay worker and unified CLI uploader (`xcloom preview` and `xcloom ota`) so `100 MiB` to `512 MiB` `.ipa` bundles upload cleanly without hitting Cloudflare Free/Pro's `100 MB` request-body cap, with clean single-PUT fallback for relays without multipart endpoints.
+- Replaced leftover local simulator UDIDs in Rust unit tests with deterministic synthetic UUIDs.
+
 ## [0.11.1] - 2026-12-06
 
 ### Fixed
