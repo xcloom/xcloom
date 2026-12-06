@@ -609,7 +609,12 @@ fn darwin_live_multibranch_switch_diff_writes_dedup_rollback_and_failures() {
     assert_eq!(s1.teardown_callback_count, 1);
     assert_eq!(s1.active_branch_id, "branch-1");
     assert_eq!(s1.active_api_base_url, "https://pr-1.preview.example");
-    assert_eq!(s1.env_api_base_url, "https://pr-1.preview.example");
+    // Live multi-threaded switches must NOT mutate POSIX `environ` via setenv/unsetenv (UB/SIGSEGV
+    // with concurrent CFNetwork/Foundation readers); routing is read from xcloom_active_api_base_url().
+    assert_eq!(
+        s1.env_api_base_url, "",
+        "live runtime switch must not mutate process environ via setenv/unsetenv"
+    );
     assert_eq!(
         s1.env_sandbox_dir, "",
         "no environment variable pretends to sandbox data"

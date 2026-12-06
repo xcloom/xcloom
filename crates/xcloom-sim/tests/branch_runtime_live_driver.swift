@@ -47,9 +47,9 @@ struct BranchRuntimeLiveDriver {
                 "c_active_branch_id": String(cString: c_active_branch_id()),
                 "c_active_api_base_url": String(cString: c_active_api_base_url()),
                 "swift_branch_id": agent.currentBranchId,
-                "env_active_branch_id": envStr("XCLOOM_ACTIVE_BRANCH_ID"),
-                "env_api_base_url": envStr("XCLOOM_API_BASE_URL"),
-                "env_backend_url": envStr("XCLOOM_BRANCH_BACKEND_URL"),
+                "env_active_branch_id": XCLoomRuntimeConfigStore.shared.activeBranchId ?? envStr("XCLOOM_ACTIVE_BRANCH_ID"),
+                "env_api_base_url": XCLoomRuntimeConfigStore.shared.apiBaseUrl ?? envStr("XCLOOM_API_BASE_URL"),
+                "env_backend_url": XCLoomRuntimeConfigStore.shared.branchBackendUrl ?? envStr("XCLOOM_BRANCH_BACKEND_URL"),
             ])
         case "p1-4":
             guard args.count >= 5 else {

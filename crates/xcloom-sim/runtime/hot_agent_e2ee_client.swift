@@ -734,7 +734,8 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
             }
         }
         if written > 0 && (UInt64(written) * 100 < UInt64(raw.count) * 95) {
-            return (dst.subdata(in: 0..<written), raw.count, written, shaHex, "deflate-raw")
+            let base = dst.startIndex
+            return (dst.subdata(in: base..<(base + written)), raw.count, written, shaHex, "deflate-raw")
         } else {
             return (raw, raw.count, raw.count, shaHex, "identity")
         }
@@ -781,7 +782,8 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
             guard decodedLen == rawLen else {
                 throw XCLoomTunnelError.lengthMismatch("deflate-raw decoded \(decodedLen), expected \(rawLen)")
             }
-            out = dst.subdata(in: 0..<rawLen)
+            let base = dst.startIndex
+            out = dst.subdata(in: base..<(base + rawLen))
         } else {
             throw XCLoomTunnelError.unsupportedEncoding(encoding)
         }
@@ -820,7 +822,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
         Data("\(roomId):\(direction):\(frameKind):\(seq):\(partIdx)".utf8)
     }
 
-    private func sealFrame(
+    func sealFrame(
         key: SymmetricKey,
         direction: UInt8,
         frameKind: UInt8,
@@ -840,7 +842,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
         return out
     }
 
-    private func decryptFrameNoCommit(
+    func decryptFrameNoCommit(
         key: SymmetricKey,
         direction: UInt8,
         frameKind: UInt8,
@@ -854,9 +856,10 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
         guard ciphertextAndTag.count >= 16 else {
             throw XCLoomTunnelError.aeadAuthenticationFailed
         }
+        let base = ciphertextAndTag.startIndex
         let ctLen = ciphertextAndTag.count - 16
-        let ct = ciphertextAndTag.subdata(in: 0..<ctLen)
-        let tag = ciphertextAndTag.subdata(in: ctLen..<ciphertextAndTag.count)
+        let ct = ciphertextAndTag.subdata(in: base..<(base + ctLen))
+        let tag = ciphertextAndTag.subdata(in: (base + ctLen)..<(base + ciphertextAndTag.count))
         let nonce = try Self.buildNonce(direction: direction, frameKind: frameKind, partIdx: partIdx, seq: seq)
         let aad = Self.buildAad(roomId: roomId, direction: direction, frameKind: frameKind, seq: seq, partIdx: partIdx)
         do {
@@ -865,6 +868,20 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
         } catch {
             throw XCLoomTunnelError.aeadAuthenticationFailed
         }
+    }
+
+    static func sliceChunks(from data: Data, chunkSize: Int) -> [Data] {
+        guard chunkSize > 0, !data.isEmpty else { return [] }
+        let base = data.startIndex
+        var out: [Data] = []
+        out.reserveCapacity((data.count - 1) / chunkSize + 1)
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + chunkSize, data.count)
+            out.append(data.subdata(in: (base + offset)..<(base + end)))
+            offset = end
+        }
+        return out
     }
 
     private func sendHttp(
@@ -1015,7 +1032,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
             )
             reqObj["pair_gate"] = Self.computeRelayPairGateHex(pairSecret: sec)
         }
-        let reqData = try JSONSerialization.data(withJSONObject: reqObj)
+        let reqData = try xcSafeJSONDataThrowing(reqObj)
         let respData = try await sendHttp(
             method: "POST",
             pathAndQuery: "/v1/edge/rooms/\(roomId)/pair",
@@ -1507,7 +1524,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
                 "plaintext_sha256": compressed.sha256Hex,
                 "encoding": compressed.encoding
             ]
-            let metaBytes = try JSONSerialization.data(withJSONObject: metaObj)
+            let metaBytes = try xcSafeJSONDataThrowing(metaObj)
             let metaCt = try sealFrame(
                 key: key,
                 direction: 0x02,
@@ -1525,7 +1542,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
                 "ciphertext_b64": ct.base64EncodedString(),
                 "meta_ciphertext_b64": metaCt.base64EncodedString()
             ]
-            let envBytes = try JSONSerialization.data(withJSONObject: envObj)
+            let envBytes = try xcSafeJSONDataThrowing(envObj)
             _ = try await sendHttp(
                 method: "POST",
                 pathAndQuery: "/v1/edge/rooms/\(roomId)/device-to-host",
@@ -1551,21 +1568,17 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
         slices.reserveCapacity(numChunks)
         var uniqueIds: [String] = []
         var seenUnique = Set<String>()
-        var offset = 0
         var idx: UInt16 = 0
-        while offset < compressed.compressedLen {
-            let end = min(offset + Self.chunkPlaintextBytes, compressed.compressedLen)
-            let part = compressed.data.subdata(in: offset..<end)
+        for part in Self.sliceChunks(from: compressed.data, chunkSize: Self.chunkPlaintextBytes) {
             let cid = Self.computeChunkIdHex(chunkMacKey: chunkMacKey, plain: part)
             slices.append((partIdx: idx, chunkId: cid, plain: part))
             if seenUnique.insert(cid).inserted {
                 uniqueIds.append(cid)
             }
-            offset = end
             idx += 1
         }
 
-        let missReq = try JSONSerialization.data(withJSONObject: ["chunk_ids": uniqueIds])
+        let missReq = try xcSafeJSONDataThrowing(["chunk_ids": uniqueIds])
         let missResp = try await sendHttp(
             method: "POST",
             pathAndQuery: "/v1/edge/rooms/\(roomId)/chunks/missing",
@@ -1649,7 +1662,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
             "encoding": compressed.encoding,
             "chunks": manifestRefs
         ]
-        let manifestBytes = try JSONSerialization.data(withJSONObject: manifestObj)
+        let manifestBytes = try xcSafeJSONDataThrowing(manifestObj)
         let manifestCt = try sealFrame(
             key: key,
             direction: 0x02,
@@ -1667,7 +1680,7 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
             "ciphertext_b64": manifestCt.base64EncodedString(),
             "chunk_ids": uniqueIds
         ]
-        let envBytes = try JSONSerialization.data(withJSONObject: envObj)
+        let envBytes = try xcSafeJSONDataThrowing(envObj)
         _ = try await sendHttp(
             method: "POST",
             pathAndQuery: "/v1/edge/rooms/\(roomId)/device-to-host",

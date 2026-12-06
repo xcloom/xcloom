@@ -21,6 +21,50 @@ import Compression
 #endif
 import Security
 
+/// Finite floating-point & safe `JSONSerialization` helpers shared across the assembled hot-agent
+/// runtime so non-finite `CGRect`/`Double` values never trigger an uncatchable Objective-C
+/// `NSInvalidArgumentException`.
+@inline(__always)
+func xcFinite(_ v: Double, fallback: Double = 0.0) -> Double {
+    v.isFinite ? v : fallback
+}
+
+@inline(__always)
+func xcFinite(_ v: CGFloat, fallback: Double = 0.0) -> Double {
+    let d = Double(v)
+    return d.isFinite ? d : fallback
+}
+
+@inline(__always)
+func xcIsFiniteRect(_ r: CGRect) -> Bool {
+    !r.isNull && !r.isInfinite
+        && r.origin.x.isFinite && r.origin.y.isFinite
+        && r.size.width.isFinite && r.size.height.isFinite
+        && r.minX.isFinite && r.minY.isFinite
+        && r.width.isFinite && r.height.isFinite
+}
+
+@inline(__always)
+func xcFiniteRect(_ r: CGRect) -> CGRect {
+    xcIsFiniteRect(r) ? r : .zero
+}
+
+func xcSafeJSONData(_ obj: Any, options: JSONSerialization.WritingOptions = []) -> Data? {
+    guard JSONSerialization.isValidJSONObject(obj) else { return nil }
+    return try? JSONSerialization.data(withJSONObject: obj, options: options)
+}
+
+func xcSafeJSONDataThrowing(_ obj: Any, options: JSONSerialization.WritingOptions = []) throws -> Data {
+    guard JSONSerialization.isValidJSONObject(obj) else {
+        throw NSError(
+            domain: "XCLoomJSON",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "object contains non-JSON or non-finite values"]
+        )
+    }
+    return try JSONSerialization.data(withJSONObject: obj, options: options)
+}
+
 /// C entry point invoked by `libXCLoomRuntime.dylib`'s `__attribute__((constructor))`
 /// bootstrapper so injected `.dev` apps auto-start `XCLoomHotAgent` with zero source edits.
 @_cdecl("xcloom_device_hot_agent_autostart")
@@ -323,7 +367,7 @@ final class XCLoomAgentStore: @unchecked Sendable {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             return true
         } catch {
-            NSLog("[XCLoomHotAgent] cannot persist \(url.lastPathComponent): \(error)")
+            NSLog("[XCLoomHotAgent] cannot persist %@: %@", url.lastPathComponent, "\(error)")
             return false
         }
     }
@@ -916,15 +960,22 @@ public struct XCLoomColdLaunchBranchConfig: Codable, Equatable, Sendable {
             guard let rawHdr = _dyld_get_image_header(idx) else { continue }
             let mh = rawHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { $0.pointee }
             guard mh.magic == MH_MAGIC_64 && mh.filetype == UInt32(MH_EXECUTE) else { continue }
-            var cmdPtr = UnsafeRawPointer(rawHdr).advanced(by: MemoryLayout<mach_header_64>.size)
+            let cmdsBase = UnsafeRawPointer(rawHdr).advanced(by: MemoryLayout<mach_header_64>.size)
+            let sizeofcmds = UInt64(mh.sizeofcmds)
+            let minLoadCmdSize = UInt64(MemoryLayout<load_command>.size)
+            let uuidCmdSize = UInt64(MemoryLayout<uuid_command>.size)
+            var offset: UInt64 = 0
             for _ in 0..<mh.ncmds {
+                guard offset <= sizeofcmds, sizeofcmds - offset >= minLoadCmdSize else { break }
+                let cmdPtr = cmdsBase.advanced(by: Int(offset))
                 let lc = cmdPtr.assumingMemoryBound(to: load_command.self).pointee
-                if lc.cmdsize < UInt32(MemoryLayout<load_command>.size) { break }
-                if lc.cmd == UInt32(LC_UUID) && lc.cmdsize >= UInt32(MemoryLayout<uuid_command>.size) {
+                let cmdSize = UInt64(lc.cmdsize)
+                guard cmdSize >= minLoadCmdSize, cmdSize <= sizeofcmds - offset else { break }
+                if lc.cmd == UInt32(LC_UUID) && cmdSize >= uuidCmdSize {
                     let uc = cmdPtr.assumingMemoryBound(to: uuid_command.self).pointee
                     return UUID(uuid: uc.uuid).uuidString.uppercased()
                 }
-                cmdPtr = cmdPtr.advanced(by: Int(lc.cmdsize))
+                offset += cmdSize
             }
             break
         }
@@ -1023,7 +1074,7 @@ public struct XCLoomColdLaunchBranchConfig: Codable, Equatable, Sendable {
         }
         if let sess = agentSessionId, !sess.isEmpty { obj["agent_session_id"] = sess }
         if let code = code, !code.isEmpty { obj["code"] = code }
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else {
+        guard let data = xcSafeJSONData(obj, options: [.sortedKeys]) else {
             return
         }
         _ = xcloomWriteProtected(data, to: dst)
@@ -1102,14 +1153,264 @@ public struct XCLoomPendingOtaState: Codable, Equatable, Sendable {
     }
 }
 
+/// Thread-safe in-memory runtime configuration store for branch routing and tunnel state.
+/// Seeded from launch environment once during startup hydration and updated atomically on
+/// branch switches so CFNetwork `URLProtocol` hooks and background workers never touch
+/// `getenv` or `ProcessInfo.processInfo.environment` concurrently with environment writes.
+final class XCLoomRuntimeConfigStore: @unchecked Sendable {
+    static let shared = XCLoomRuntimeConfigStore()
+
+    private let lock = NSLock()
+    private var seeded = false
+    private var _apiBaseUrl: String?
+    private var _branchBackendUrl: String?
+    private var _apiRewriteHosts: [String] = []
+    private var _activeBranchId: String?
+    private var _activeSandboxDir: String?
+    private var _tunnelUrl: String?
+
+    private static func clean(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else {
+            return nil
+        }
+        return t
+    }
+
+    private static func normalizeApiBase(_ raw: String?) -> String? {
+        guard var s = clean(raw) else { return nil }
+        while s.hasSuffix("/") { s.removeLast() }
+        return s.isEmpty ? nil : s
+    }
+
+    private static func readEnv(_ env: [String: String], _ plain: String, _ simctl: String? = nil) -> String? {
+        if let v = clean(env[plain]) { return v }
+        if let simctl, let v = clean(env[simctl]) { return v }
+        return nil
+    }
+
+    private func seedIfNeededLocked() {
+        guard !seeded else { return }
+        seeded = true
+        let env = ProcessInfo.processInfo.environment
+        if _apiBaseUrl == nil {
+            _apiBaseUrl = Self.normalizeApiBase(
+                Self.readEnv(env, "XCLOOM_API_BASE_URL", "SIMCTL_CHILD_XCLOOM_API_BASE_URL")
+            )
+        }
+        if _branchBackendUrl == nil {
+            _branchBackendUrl = Self.normalizeApiBase(
+                Self.readEnv(env, "XCLOOM_BRANCH_BACKEND_URL", "SIMCTL_CHILD_XCLOOM_BRANCH_BACKEND_URL")
+            ) ?? _apiBaseUrl
+        }
+        if _apiRewriteHosts.isEmpty,
+           let raw = Self.readEnv(env, "XCLOOM_API_REWRITE_HOSTS", "SIMCTL_CHILD_XCLOOM_API_REWRITE_HOSTS"),
+           let parsed = XCLoomColdLaunchBranchConfig.parseApiRewriteHostsValue(raw) {
+            _apiRewriteHosts = parsed
+        }
+        if _activeBranchId == nil {
+            _activeBranchId = Self.readEnv(env, "XCLOOM_ACTIVE_BRANCH_ID", "SIMCTL_CHILD_XCLOOM_ACTIVE_BRANCH_ID")
+        }
+        if _activeSandboxDir == nil {
+            _activeSandboxDir = Self.readEnv(env, "XCLOOM_ACTIVE_SANDBOX_DIR", "SIMCTL_CHILD_XCLOOM_ACTIVE_SANDBOX_DIR")
+        }
+        if _tunnelUrl == nil {
+            _tunnelUrl = Self.clean(Self.readEnv(env, "XCLOOM_TUNNEL_URL", "SIMCTL_CHILD_XCLOOM_TUNNEL_URL"))
+        }
+    }
+
+    /// Seed from the process launch environment (called once during single-threaded startup hydration).
+    func seedFromLaunchEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) {
+        let (hostsForC, tunnelForC): (String?, String?) = lock.withLock {
+            seeded = true
+            _apiBaseUrl = Self.normalizeApiBase(
+                Self.readEnv(env, "XCLOOM_API_BASE_URL", "SIMCTL_CHILD_XCLOOM_API_BASE_URL")
+            )
+            _branchBackendUrl = Self.normalizeApiBase(
+                Self.readEnv(env, "XCLOOM_BRANCH_BACKEND_URL", "SIMCTL_CHILD_XCLOOM_BRANCH_BACKEND_URL")
+            ) ?? _apiBaseUrl
+            if let raw = Self.readEnv(env, "XCLOOM_API_REWRITE_HOSTS", "SIMCTL_CHILD_XCLOOM_API_REWRITE_HOSTS"),
+               let parsed = XCLoomColdLaunchBranchConfig.parseApiRewriteHostsValue(raw) {
+                _apiRewriteHosts = parsed
+            } else {
+                _apiRewriteHosts = []
+            }
+            _activeBranchId = Self.readEnv(env, "XCLOOM_ACTIVE_BRANCH_ID", "SIMCTL_CHILD_XCLOOM_ACTIVE_BRANCH_ID")
+            _activeSandboxDir = Self.readEnv(env, "XCLOOM_ACTIVE_SANDBOX_DIR", "SIMCTL_CHILD_XCLOOM_ACTIVE_SANDBOX_DIR")
+            _tunnelUrl = Self.clean(Self.readEnv(env, "XCLOOM_TUNNEL_URL", "SIMCTL_CHILD_XCLOOM_TUNNEL_URL"))
+            let hosts = _apiRewriteHosts.isEmpty ? nil : _apiRewriteHosts.joined(separator: ",")
+            return (hosts, _tunnelUrl)
+        }
+        if let h = hostsForC {
+            XCLoomBranchRuntimeCall.setApiRewriteHosts(h)
+        }
+        if let t = tunnelForC {
+            XCLoomBranchRuntimeCall.setTunnelUrl(t)
+        }
+    }
+
+    var apiBaseUrl: String? {
+        lock.withLock {
+            seedIfNeededLocked()
+            return _apiBaseUrl
+        }
+    }
+
+    var branchBackendUrl: String? {
+        lock.withLock {
+            seedIfNeededLocked()
+            return _branchBackendUrl
+        }
+    }
+
+    var apiRewriteHosts: [String] {
+        lock.withLock {
+            seedIfNeededLocked()
+            return _apiRewriteHosts
+        }
+    }
+
+    var apiRewriteHostsString: String? {
+        let hosts = apiRewriteHosts
+        return hosts.isEmpty ? nil : hosts.joined(separator: ",")
+    }
+
+    var activeBranchId: String? {
+        lock.withLock {
+            seedIfNeededLocked()
+            return _activeBranchId
+        }
+    }
+
+    var activeSandboxDir: String? {
+        lock.withLock {
+            seedIfNeededLocked()
+            return _activeSandboxDir
+        }
+    }
+
+    var tunnelUrl: String? {
+        lock.withLock {
+            seedIfNeededLocked()
+            return _tunnelUrl
+        }
+    }
+
+    func setTunnelUrl(_ url: String?) {
+        let cleaned = Self.clean(url)
+        lock.withLock {
+            seedIfNeededLocked()
+            _tunnelUrl = cleaned
+        }
+        XCLoomBranchRuntimeCall.setTunnelUrl(cleaned)
+    }
+
+    func clearBranchRouting() {
+        lock.withLock {
+            seeded = true
+            _apiBaseUrl = nil
+            _branchBackendUrl = nil
+            _apiRewriteHosts = []
+            _activeBranchId = nil
+            _activeSandboxDir = nil
+        }
+        XCLoomBranchRuntimeCall.setApiRewriteHosts(nil)
+    }
+
+    func setApiRewriteHosts(_ hosts: [String]?) {
+        let normalized = XCLoomColdLaunchBranchConfig.normalizeApiRewriteHosts(hosts) ?? []
+        lock.withLock {
+            seedIfNeededLocked()
+            _apiRewriteHosts = normalized
+        }
+        XCLoomBranchRuntimeCall.setApiRewriteHosts(normalized.isEmpty ? nil : normalized.joined(separator: ","))
+    }
+
+    func hydrateBranchDefaults(
+        branchId: String?,
+        apiBaseUrl: String?,
+        apiRewriteHosts: [String]?,
+        sandboxDir: String?
+    ) {
+        let normalizedHosts = XCLoomColdLaunchBranchConfig.normalizeApiRewriteHosts(apiRewriteHosts) ?? []
+        let hostsForC: String? = lock.withLock {
+            seedIfNeededLocked()
+            if let b = Self.clean(branchId), _activeBranchId == nil {
+                _activeBranchId = b
+            }
+            if let api = Self.normalizeApiBase(apiBaseUrl) {
+                if _apiBaseUrl == nil { _apiBaseUrl = api }
+                if _branchBackendUrl == nil { _branchBackendUrl = api }
+            }
+            if !normalizedHosts.isEmpty, _apiRewriteHosts.isEmpty {
+                _apiRewriteHosts = normalizedHosts
+            }
+            if let sb = Self.clean(sandboxDir), _activeSandboxDir == nil {
+                _activeSandboxDir = sb
+            }
+            return _apiRewriteHosts.isEmpty ? nil : _apiRewriteHosts.joined(separator: ",")
+        }
+        XCLoomBranchRuntimeCall.setApiRewriteHosts(hostsForC)
+    }
+
+    func updateBranchRouting(
+        activeBranchId: String?? = nil,
+        apiBaseUrl: String?? = nil,
+        branchBackendUrl: String?? = nil,
+        apiRewriteHosts: [String]?? = nil,
+        activeSandboxDir: String?? = nil
+    ) {
+        var pushHosts = false
+        var hostsForC: String? = nil
+        lock.withLock {
+            seedIfNeededLocked()
+            if let b = activeBranchId {
+                _activeBranchId = Self.clean(b)
+            }
+            if let api = apiBaseUrl {
+                _apiBaseUrl = Self.normalizeApiBase(api)
+            }
+            if let backend = branchBackendUrl {
+                _branchBackendUrl = Self.normalizeApiBase(backend)
+            }
+            if let hostsOpt = apiRewriteHosts {
+                let normalized = XCLoomColdLaunchBranchConfig.normalizeApiRewriteHosts(hostsOpt) ?? []
+                _apiRewriteHosts = normalized
+                pushHosts = true
+                hostsForC = normalized.isEmpty ? nil : normalized.joined(separator: ",")
+            }
+            if let sb = activeSandboxDir {
+                _activeSandboxDir = Self.clean(sb)
+            }
+        }
+        if pushHosts {
+            XCLoomBranchRuntimeCall.setApiRewriteHosts(hostsForC)
+        }
+    }
+}
+
 /// Outgoing `URLSession` API base rewriter (`XCLOOM_API_BASE_URL`) + passive 15s HTTP/SSE flight
 /// recorder injector for `URLSessionConfiguration.default` and `.ephemeral`.
 final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
     static let handledMarkerKey = "XCLoomHotAgentHandledRequest"
     private static let installLock = NSLock()
     private nonisolated(unsafe) static var installed = false
-    private var forwardTask: URLSessionDataTask?
-    private var forwardSession: URLSession?
+    private let forwardState = ForwardState()
+
+    private final class ForwardState: @unchecked Sendable {
+        /// Recursive lock serializing `stopLoading()` against `ForwardAndRecordDelegate` delivery so
+        /// zero `URLProtocolClient` callbacks can fire after `stopLoading()` returns while tolerating
+        /// same-thread re-entrant `stopLoading()` invoked synchronously by CFNetwork inside a client
+        /// callback. Flight-recorder writes run outside this lock to avoid lock-order inversions.
+        let lock = NSRecursiveLock()
+        var stopped = false
+        weak var owner: XCLoomHotAgentApiRewriteProtocol?
+        var forwardTask: URLSessionDataTask?
+        var forwardSession: URLSession?
+        var emittedResponse = false
+        var statusCode: Int = 200
+        var responseHeaders: [String: String] = [:]
+        var capturedBody = Data()
+    }
 
     static func installSessionHooksIfNeeded() {
         installLock.lock()
@@ -1131,10 +1432,7 @@ final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
     }
 
     static func activeApiBaseUrl() -> String? {
-        guard let raw = getenv("XCLOOM_API_BASE_URL") else { return nil }
-        var s = String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        while s.hasSuffix("/") { s.removeLast() }
-        return s.isEmpty ? nil : s
+        XCLoomRuntimeConfigStore.shared.apiBaseUrl
     }
 
     static func isHostAllowedForApiRewrite(_ url: URL, apiBase: String) -> Bool {
@@ -1143,17 +1441,7 @@ final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
             if let p = url.port { return "\(reqHost):\(p)" }
             return reqHost
         }()
-        let rawAllow: String = {
-            if let raw = getenv("XCLOOM_API_REWRITE_HOSTS") {
-                return String(cString: raw)
-            }
-            let env = ProcessInfo.processInfo.environment
-            return env["XCLOOM_API_REWRITE_HOSTS"] ?? env["SIMCTL_CHILD_XCLOOM_API_REWRITE_HOSTS"] ?? ""
-        }()
-        let entries = rawAllow
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
+        let entries = XCLoomRuntimeConfigStore.shared.apiRewriteHosts
         if !entries.isEmpty {
             for entry in entries {
                 if entry.hasPrefix("*.") {
@@ -1175,9 +1463,10 @@ final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
 
     private static func isInternalTunnelOrAgentRequest(_ url: URL) -> Bool {
         if url.path.hasPrefix("/v1/edge/rooms/") { return true }
-        if let rawTunnel = getenv("XCLOOM_TUNNEL_URL") {
-            let tunnel = String(cString: rawTunnel)
-            if !tunnel.isEmpty && url.absoluteString.hasPrefix(tunnel) { return true }
+        if let tunnel = XCLoomRuntimeConfigStore.shared.tunnelUrl,
+           !tunnel.isEmpty,
+           url.absoluteString.hasPrefix(tunnel) {
+            return true
         }
         return false
     }
@@ -1230,74 +1519,102 @@ final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
         let finalReq = mutable as URLRequest
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = (cfg.protocolClasses ?? []).filter { $0 != XCLoomHotAgentApiRewriteProtocol.self }
-        let delegate = ForwardAndRecordDelegate(owner: self, originalRequest: finalReq)
+        let delegate = ForwardAndRecordDelegate(state: forwardState, originalRequest: finalReq)
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        self.forwardSession = session
         let task = session.dataTask(with: finalReq)
-        self.forwardTask = task
+        let alreadyStopped: Bool = forwardState.lock.withLock {
+            if forwardState.stopped {
+                return true
+            }
+            forwardState.owner = self
+            forwardState.forwardSession = session
+            forwardState.forwardTask = task
+            return false
+        }
+        if alreadyStopped {
+            task.cancel()
+            session.invalidateAndCancel()
+            return
+        }
         task.resume()
     }
 
     override func stopLoading() {
-        forwardTask?.cancel()
-        forwardTask = nil
-        forwardSession?.invalidateAndCancel()
-        forwardSession = nil
+        let (task, session): (URLSessionDataTask?, URLSession?) = forwardState.lock.withLock {
+            forwardState.stopped = true
+            forwardState.owner = nil
+            let t = forwardState.forwardTask
+            let s = forwardState.forwardSession
+            forwardState.forwardTask = nil
+            forwardState.forwardSession = nil
+            return (t, s)
+        }
+        task?.cancel()
+        session?.invalidateAndCancel()
     }
 
     private final class ForwardAndRecordDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-        weak var owner: XCLoomHotAgentApiRewriteProtocol?
+        let state: ForwardState
         let originalRequest: URLRequest
-        private var emittedResponse = false
-        private var statusCode: Int = 200
-        private var responseHeaders: [String: String] = [:]
-        private var capturedBody = Data()
         private static let maxRecordedBodyBytes = 512 * 1024
 
-        init(owner: XCLoomHotAgentApiRewriteProtocol, originalRequest: URLRequest) {
-            self.owner = owner
+        init(state: ForwardState, originalRequest: URLRequest) {
+            self.state = state
             self.originalRequest = originalRequest
         }
 
-        private func emitResponseIfNeeded(_ task: URLSessionTask) {
-            guard !emittedResponse, let proto = owner, let resp = task.response else { return }
-            emittedResponse = true
+        private func emitResponseIfNeededLocked(_ task: URLSessionTask) {
+            guard !state.stopped, !state.emittedResponse,
+                  let proto = state.owner,
+                  let resp = task.response else { return }
+            state.emittedResponse = true
             if let http = resp as? HTTPURLResponse {
-                statusCode = http.statusCode
+                state.statusCode = http.statusCode
                 for (k, v) in http.allHeaderFields {
-                    responseHeaders[String(describing: k).lowercased()] = String(describing: v)
+                    state.responseHeaders[String(describing: k).lowercased()] = String(describing: v)
                 }
             }
             proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            emitResponseIfNeeded(dataTask)
-            if capturedBody.count < Self.maxRecordedBodyBytes {
-                let rem = Self.maxRecordedBodyBytes - capturedBody.count
-                capturedBody.append(data.prefix(rem))
-            }
-            if let proto = owner {
+            state.lock.withLock {
+                guard !state.stopped, let proto = state.owner else { return }
+                emitResponseIfNeededLocked(dataTask)
+                guard !state.stopped else { return }
+                if state.capturedBody.count < Self.maxRecordedBodyBytes {
+                    let rem = Self.maxRecordedBodyBytes - state.capturedBody.count
+                    state.capturedBody.append(data.prefix(rem))
+                }
                 proto.client?.urlProtocol(proto, didLoad: data)
             }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            if let proto = owner {
+            let recordPayload: (Int, [String: String], Data)? = state.lock.withLock {
+                defer {
+                    state.owner = nil
+                    state.forwardTask = nil
+                    state.forwardSession = nil
+                }
+                guard !state.stopped, let proto = state.owner else { return nil }
                 if let err = error {
                     proto.client?.urlProtocol(proto, didFailWithError: err)
-                } else {
-                    emitResponseIfNeeded(task)
-                    proto.client?.urlProtocolDidFinishLoading(proto)
-                    if XCLoomDeviceFlightRecorder.shared.isRecordingEnabled {
-                        XCLoomDeviceFlightRecorder.shared.recordCompletedHttpExchange(
-                            request: originalRequest,
-                            status: statusCode,
-                            responseHeaders: responseHeaders,
-                            responseBody: capturedBody
-                        )
-                    }
+                    return nil
                 }
+                emitResponseIfNeededLocked(task)
+                guard !state.stopped else { return nil }
+                proto.client?.urlProtocolDidFinishLoading(proto)
+                return (state.statusCode, state.responseHeaders, state.capturedBody)
+            }
+            if let (status, headers, body) = recordPayload,
+               XCLoomDeviceFlightRecorder.shared.isRecordingEnabled {
+                XCLoomDeviceFlightRecorder.shared.recordCompletedHttpExchange(
+                    request: originalRequest,
+                    status: status,
+                    responseHeaders: headers,
+                    responseBody: body
+                )
             }
             session.finishTasksAndInvalidate()
         }
@@ -1812,29 +2129,14 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         coldLaunchHydrated = true
         stateLock.unlock()
 
+        XCLoomRuntimeConfigStore.shared.seedFromLaunchEnvironment()
         XCLoomHotAgentApiRewriteProtocol.installSessionHooksIfNeeded()
         let pendingDecision = XCLoomPendingBranchTarget.resolveOnLaunch()
         let (coldCfg, restoreFailure) = XCLoomBranchRestore.restore(XCLoomColdLaunchBranchConfig.resolve())
         if let failure = restoreFailure {
             // Baseline code must not run with a branch label, backend URL, or rewrite allowlist.
-            for key in [
-                "XCLOOM_API_BASE_URL",
-                "XCLOOM_BRANCH_BACKEND_URL",
-                "XCLOOM_API_REWRITE_HOSTS",
-                "XCLOOM_ACTIVE_BRANCH_ID",
-                "XCLOOM_ACTIVE_SANDBOX_DIR"
-            ] {
-                unsetenv(key)
-            }
+            XCLoomRuntimeConfigStore.shared.clearBranchRouting()
             NSLog("[XCLoomHotAgent] %@", failure)
-        }
-        if let hosts = XCLoomColdLaunchBranchConfig.normalizeApiRewriteHosts(coldCfg.apiRewriteHosts),
-           !hosts.isEmpty {
-            if getenv("XCLOOM_API_REWRITE_HOSTS") == nil {
-                setenv("XCLOOM_API_REWRITE_HOSTS", hosts.joined(separator: ","), 1)
-            }
-        } else if restoreFailure != nil {
-            unsetenv("XCLOOM_API_REWRITE_HOSTS")
         }
         let confirmedPendingOta: Bool = {
             if case .confirmed = pendingDecision { return true }
@@ -1853,21 +2155,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     NSLog("[XCLoomHotAgent] failed to publish active branch %@ to branch runtime: %@", coldCfg.branchId, err)
                 }
             }
-            if getenv("XCLOOM_ACTIVE_BRANCH_ID") == nil {
-                setenv("XCLOOM_ACTIVE_BRANCH_ID", coldCfg.branchId, 1)
-            }
         }
-        if let api = coldCfg.apiBaseUrl, !api.isEmpty {
-            if getenv("XCLOOM_API_BASE_URL") == nil {
-                setenv("XCLOOM_API_BASE_URL", api, 1)
-            }
-            if getenv("XCLOOM_BRANCH_BACKEND_URL") == nil {
-                setenv("XCLOOM_BRANCH_BACKEND_URL", api, 1)
-            }
-        }
-        if let sb = coldCfg.sandboxDir, !sb.isEmpty, getenv("XCLOOM_ACTIVE_SANDBOX_DIR") == nil {
-            setenv("XCLOOM_ACTIVE_SANDBOX_DIR", sb, 1)
-        }
+        XCLoomRuntimeConfigStore.shared.hydrateBranchDefaults(
+            branchId: (coldCfg.branchId != "baseline" || confirmedPendingOta) ? coldCfg.branchId : nil,
+            apiBaseUrl: coldCfg.apiBaseUrl,
+            apiRewriteHosts: coldCfg.apiRewriteHosts,
+            sandboxDir: coldCfg.sandboxDir
+        )
         stateLock.lock()
         activeBranchName = coldCfg.branchId
         branchRestoreFailure = restoreFailure
@@ -2124,7 +2418,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         payload: [String: Any],
         outboxPrefix: String
     ) async -> (pushedOnline: Bool, outboxPath: String?) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+        guard let data = xcSafeJSONData(payload, options: [.sortedKeys]) else {
             return (false, nil)
         }
         #if canImport(CryptoKit) && canImport(Compression)
@@ -2257,7 +2551,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
     private static func waitMillisecondsAsync(_ ms: Int) async {
         let clamped = UInt64(max(0, ms))
-        try? await Task.sleep(nanoseconds: clamped * 1_000_000)
+        let (ns, overflow) = clamped.multipliedReportingOverflow(by: 1_000_000)
+        try? await Task.sleep(nanoseconds: overflow ? UInt64.max : ns)
     }
 
     private static func looksLikeMachODylib(_ data: Data) -> Bool {
@@ -2357,6 +2652,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     func startOutboundTunnelLoop(config: XCLoomTunnelPairingConfig, forceRestart: Bool) {
+        XCLoomRuntimeConfigStore.shared.setTunnelUrl(config.relayUrl)
         stateLock.lock()
         if outboundTunnelStarted && !forceRestart {
             stateLock.unlock()
@@ -2626,7 +2922,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     private static func sendTunnelReceipt(_ ack: [String: Any], client: XCLoomEdgeTunnelClient) async {
-        guard let bytes = try? JSONSerialization.data(withJSONObject: ack) else { return }
+        guard let bytes = xcSafeJSONData(ack) else { return }
         do {
             _ = try await client.pushPayload(bytes)
         } catch {
@@ -2984,7 +3280,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     private func sendJsonAndClose(_ conn: NWConnection, status: Int, obj: [String: Any]) {
-        let respBytes = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        let respBytes = xcSafeJSONData(obj) ?? Data("{}".utf8)
         let hdr = "HTTP/1.1 \(status) Error\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \(respBytes.count)\r\n\r\n"
         var pkt = Data(hdr.utf8)
         pkt.append(respBytes)
@@ -3028,34 +3324,41 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return runOnMainSync {
             let ctx = Self.resolveActiveWindowContext()
             var routes: [String] = []
-            func walkVC(_ vc: UIViewController?) {
-                guard let vc = vc else { return }
+            var seen = Set<ObjectIdentifier>()
+            func walkVC(_ vc: UIViewController?, depth: Int) {
+                guard let vc = vc, depth <= 64, seen.insert(ObjectIdentifier(vc)).inserted else { return }
                 if let nav = vc as? UINavigationController {
                     for child in nav.viewControllers {
-                        let name = child.title?.isEmpty == false
-                            ? child.title!
-                            : String(describing: type(of: child))
+                        let name: String
+                        if let title = child.title, !title.isEmpty {
+                            name = title
+                        } else {
+                            name = String(describing: type(of: child))
+                        }
                         routes.append(name)
                     }
                     if let visible = nav.visibleViewController, !nav.viewControllers.contains(visible) {
-                        walkVC(visible)
+                        walkVC(visible, depth: depth + 1)
                     }
                     return
                 }
                 if let tab = vc as? UITabBarController {
                     routes.append("tab:\(tab.selectedIndex)")
-                    walkVC(tab.selectedViewController)
+                    walkVC(tab.selectedViewController, depth: depth + 1)
                     return
                 }
-                let label = vc.title?.isEmpty == false
-                    ? vc.title!
-                    : String(describing: type(of: vc))
+                let label: String
+                if let title = vc.title, !title.isEmpty {
+                    label = title
+                } else {
+                    label = String(describing: type(of: vc))
+                }
                 routes.append(label)
                 if let presented = vc.presentedViewController {
-                    walkVC(presented)
+                    walkVC(presented, depth: depth + 1)
                 }
             }
-            walkVC(ctx.window?.rootViewController)
+            walkVC(ctx.window?.rootViewController, depth: 0)
             if routes.isEmpty {
                 routes.append("/")
             }
@@ -3429,25 +3732,37 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     }
                 }
 
+                let prevHostsForC = XCLoomRuntimeConfigStore.shared.apiRewriteHostsString
+                let nextHosts: [String]?? = !switchMetadata.apiRewriteHosts.isEmpty
+                    ? .some(switchMetadata.apiRewriteHosts)
+                    : ((isBranchSwitch || targetBranch == "baseline" || switchMetadata.apiBaseUrl == nil) ? .some(nil) : nil)
+                if let hostsOpt = nextHosts {
+                    let normalized = XCLoomColdLaunchBranchConfig.normalizeApiRewriteHosts(hostsOpt) ?? []
+                    XCLoomBranchRuntimeCall.setApiRewriteHosts(normalized.isEmpty ? nil : normalized.joined(separator: ","))
+                }
                 if let failure = XCLoomBranchRuntimeCall.switchTo(
                     branchId: targetBranch,
                     dylibPath: dylibPath,
                     sandboxDir: switchMetadata.sandboxDir,
                     apiBaseUrl: switchMetadata.apiBaseUrl
                 ) {
+                    if nextHosts != nil {
+                        XCLoomBranchRuntimeCall.setApiRewriteHosts(prevHostsForC)
+                    }
                     switchErrorMsg = failure
                 } else {
                     usedBranchRuntime = true
-                    if let api = switchMetadata.apiBaseUrl, !api.isEmpty {
-                        setenv("XCLOOM_BRANCH_BACKEND_URL", api, 1)
-                    } else {
-                        unsetenv("XCLOOM_BRANCH_BACKEND_URL")
-                    }
-                    if !switchMetadata.apiRewriteHosts.isEmpty {
-                        setenv("XCLOOM_API_REWRITE_HOSTS", switchMetadata.apiRewriteHosts.joined(separator: ","), 1)
-                    } else if isBranchSwitch || targetBranch == "baseline" || switchMetadata.apiBaseUrl == nil {
-                        unsetenv("XCLOOM_API_REWRITE_HOSTS")
-                    }
+                    let nextBranchId: String?? = targetBranch == "baseline" ? .some(nil) : .some(targetBranch)
+                    let nextApi: String?? = (switchMetadata.apiBaseUrl?.isEmpty == false)
+                        ? .some(switchMetadata.apiBaseUrl)
+                        : .some(nil)
+                    XCLoomRuntimeConfigStore.shared.updateBranchRouting(
+                        activeBranchId: nextBranchId,
+                        apiBaseUrl: nextApi,
+                        branchBackendUrl: nextApi,
+                        apiRewriteHosts: nextHosts,
+                        activeSandboxDir: (switchMetadata.sandboxDir?.isEmpty == false) ? .some(switchMetadata.sandboxDir) : nil
+                    )
                     if let stagePath = dylibPath {
                         loadedHandle = dlopen(stagePath, RTLD_NOW | RTLD_NOLOAD)
                     }
@@ -3455,28 +3770,25 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             } else if let stagePath = dylibPath {
                 if let h = dlopen(stagePath, RTLD_NOW) {
                     loadedHandle = h
-                    if let api = switchMetadata.apiBaseUrl, !api.isEmpty {
-                        setenv("XCLOOM_API_BASE_URL", api, 1)
-                        setenv("XCLOOM_BRANCH_BACKEND_URL", api, 1)
-                    } else if isBranchSwitch || targetBranch == "baseline" {
-                        unsetenv("XCLOOM_API_BASE_URL")
-                        unsetenv("XCLOOM_BRANCH_BACKEND_URL")
-                    }
-                    if !switchMetadata.apiRewriteHosts.isEmpty {
-                        setenv("XCLOOM_API_REWRITE_HOSTS", switchMetadata.apiRewriteHosts.joined(separator: ","), 1)
-                    } else if isBranchSwitch || targetBranch == "baseline" || switchMetadata.apiBaseUrl == nil {
-                        unsetenv("XCLOOM_API_REWRITE_HOSTS")
-                    }
-                    if isBranchSwitch {
-                        if targetBranch == "baseline" {
-                            unsetenv("XCLOOM_ACTIVE_BRANCH_ID")
-                        } else {
-                            setenv("XCLOOM_ACTIVE_BRANCH_ID", targetBranch, 1)
-                        }
-                    }
-                    if let sb = switchMetadata.sandboxDir, !sb.isEmpty {
-                        setenv("XCLOOM_ACTIVE_SANDBOX_DIR", sb, 1)
-                    }
+                    let nextApi: String?? = (switchMetadata.apiBaseUrl?.isEmpty == false)
+                        ? .some(switchMetadata.apiBaseUrl)
+                        : ((isBranchSwitch || targetBranch == "baseline") ? .some(nil) : nil)
+                    let nextHosts: [String]?? = !switchMetadata.apiRewriteHosts.isEmpty
+                        ? .some(switchMetadata.apiRewriteHosts)
+                        : ((isBranchSwitch || targetBranch == "baseline" || switchMetadata.apiBaseUrl == nil) ? .some(nil) : nil)
+                    let nextBranchId: String?? = isBranchSwitch
+                        ? (targetBranch == "baseline" ? .some(nil) : .some(targetBranch))
+                        : nil
+                    let nextSandbox: String?? = (switchMetadata.sandboxDir?.isEmpty == false)
+                        ? .some(switchMetadata.sandboxDir)
+                        : nil
+                    XCLoomRuntimeConfigStore.shared.updateBranchRouting(
+                        activeBranchId: nextBranchId,
+                        apiBaseUrl: nextApi,
+                        branchBackendUrl: nextApi,
+                        apiRewriteHosts: nextHosts,
+                        activeSandboxDir: nextSandbox
+                    )
                 } else {
                     switchErrorMsg = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
                 }
@@ -3714,6 +4026,101 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     /// connected windows. Uses the verified `dlsym` C `swiftcall` bridge (`AGGraphInvalidateAllValues`
     /// + `GraphHost.emptyTransaction` + `GraphHost.flushTransactions` + `DebugReplaceableView.invalidateEverything`,
     /// deliberately skipping `GraphHost.incrementPhase()`) with safe `setNeedsLayout`/`setNeedsDisplay` fallback.
+    /// Unwraps nested Swift `Optional` values reflected as `Any`, returning `nil` for `.none`.
+    static func unwrapOptionalMirrorValue(_ value: Any, maxDepth: Int = 8) -> Any? {
+        var current = value
+        for _ in 0..<maxDepth {
+            let mirror = Mirror(reflecting: current)
+            guard mirror.displayStyle == .optional else {
+                return current
+            }
+            guard let (_, wrapped) = mirror.children.first else {
+                return nil
+            }
+            current = wrapped
+        }
+        let finalMirror = Mirror(reflecting: current)
+        return finalMirror.displayStyle == .optional ? nil : current
+    }
+
+    /// True only when `cls` or a superclass in its Objective-C hierarchy is Apple's real
+    /// `SwiftUI._UIHostingView<...>` (never a user view whose name merely contains `"UIHostingView"`).
+    static func isSwiftUIHostingViewClass(_ cls: AnyClass) -> Bool {
+        var cur: AnyClass? = cls
+        var steps = 0
+        while let c = cur, steps < 64 {
+            steps += 1
+            let objcName = NSStringFromClass(c)
+            if objcName.hasPrefix("_TtGC7SwiftUI14_UIHostingView")
+                || objcName.hasPrefix("_TtC7SwiftUI14_UIHostingView")
+                || objcName.hasPrefix("SwiftUI._UIHostingView<")
+                || objcName == "SwiftUI._UIHostingView" {
+                return true
+            }
+            let swiftName = String(reflecting: c)
+            if swiftName.hasPrefix("SwiftUI._UIHostingView<")
+                || swiftName == "SwiftUI._UIHostingView" {
+                return true
+            }
+            cur = class_getSuperclass(c)
+        }
+        return false
+    }
+
+    /// Extracts a genuine `SwiftUI.ViewGraph` / `SwiftUI.GraphHost` (or `SwiftUICore.*`) class
+    /// instance from a `Mirror` child value, rejecting `Optional.none`, `NSNull`, and value types.
+    /// Real Apple `SwiftUI.ViewGraph` conforms to `CustomReflectable` with `displayStyle == nil`,
+    /// so we check runtime class metadata via `type(of:) as? AnyClass` and `class_getSuperclass`.
+    static func unwrapSwiftUIViewGraphObject(_ value: Any) -> AnyObject? {
+        guard let unwrapped = unwrapOptionalMirrorValue(value) else { return nil }
+        guard let cls = type(of: unwrapped) as? AnyClass else { return nil }
+        let obj = unwrapped as AnyObject
+        if obj is NSNull { return nil }
+        var cur: AnyClass? = cls
+        var steps = 0
+        while let c = cur, steps < 16 {
+            steps += 1
+            let reflected = String(reflecting: c)
+            if reflected == "SwiftUI.ViewGraph"
+                || reflected.hasPrefix("SwiftUI.ViewGraph<")
+                || reflected == "SwiftUI.GraphHost"
+                || reflected.hasPrefix("SwiftUI.GraphHost<")
+                || reflected == "SwiftUICore.ViewGraph"
+                || reflected.hasPrefix("SwiftUICore.ViewGraph<")
+                || reflected == "SwiftUICore.GraphHost"
+                || reflected.hasPrefix("SwiftUICore.GraphHost<") {
+                return obj
+            }
+            cur = class_getSuperclass(c)
+        }
+        return nil
+    }
+
+    /// Safely locates a `SwiftUI.ViewGraph` inside a hosting view via `Mirror` without ever
+    /// bridging `Optional.none` to `NSNull` or returning a non-ViewGraph object.
+    static func findGraphObject(_ root: Any, depth: Int = 0) -> AnyObject? {
+        guard depth <= 2, let unwrapped = unwrapOptionalMirrorValue(root) else { return nil }
+        var cur: Mirror? = Mirror(reflecting: unwrapped)
+        var superSteps = 0
+        while let m = cur, superSteps < 32 {
+            superSteps += 1
+            for child in m.children {
+                if child.label == "viewGraph" {
+                    if let graphObj = unwrapSwiftUIViewGraphObject(child.value) {
+                        return graphObj
+                    }
+                }
+                if child.label == "viewGraphHost" {
+                    if let found = findGraphObject(child.value, depth: depth + 1) {
+                        return found
+                    }
+                }
+            }
+            cur = m.superclassMirror
+        }
+        return nil
+    }
+
     private func invalidateSwiftUIViewGraphsOnMain() -> Int {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         typealias InvalidateReplaceableFn = @convention(c) () -> Int32
@@ -3735,25 +4142,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
         func invalidateViewGraphViaMirror(_ hostingView: AnyObject) -> Bool {
             guard let invGraph = invGraphFn else { return false }
-            func findGraphObject(_ root: Any, depth: Int) -> AnyObject? {
-                if depth > 2 { return nil }
-                var cur: Mirror? = Mirror(reflecting: root)
-                while let m = cur {
-                    for child in m.children {
-                        if child.label == "viewGraph" {
-                            return child.value as AnyObject
-                        }
-                        if child.label == "viewGraphHost" {
-                            if let found = findGraphObject(child.value, depth: depth + 1) {
-                                return found
-                            }
-                        }
-                    }
-                    cur = m.superclassMirror
-                }
-                return nil
-            }
-            guard let vgObj = findGraphObject(hostingView, depth: 0) else { return false }
+            guard let vgObj = Self.findGraphObject(hostingView, depth: 0) else { return false }
             let ptr = Unmanaged.passUnretained(vgObj).toOpaque()
             return invGraph(ptr) != 0
         }
@@ -3761,9 +4150,10 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         #if canImport(UIKit)
         return MainActor.assumeIsolated { () -> Int in
             var count = 0
-            func walkIOS(_ v: UIView) {
-                let clsName = NSStringFromClass(type(of: v))
-                if clsName.contains("UIHostingView") {
+            var seen = Set<ObjectIdentifier>()
+            func walkIOS(_ v: UIView, depth: Int) {
+                guard depth <= 64, seen.insert(ObjectIdentifier(v)).inserted else { return }
+                if Self.isSwiftUIHostingViewClass(type(of: v)) {
                     var did = false
                     if let invHosting = invHostingFn {
                         let ptr = Unmanaged.passUnretained(v).toOpaque()
@@ -3779,11 +4169,11 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     v.layoutIfNeeded()
                     v.setNeedsDisplay()
                 }
-                for sub in v.subviews { walkIOS(sub) }
+                for sub in v.subviews { walkIOS(sub, depth: depth + 1) }
             }
             for scene in Self.orderedWindowScenes() {
                 for win in scene.windows where !Self.isInternalOverlayWindow(win) {
-                    walkIOS(win)
+                    walkIOS(win, depth: 0)
                 }
             }
             return count
@@ -3879,7 +4269,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         if !tok.isEmpty {
             info["token"] = tok
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: info, options: []) else { return }
+        guard let data = xcSafeJSONData(info, options: []) else { return }
         let dir = NSTemporaryDirectory() as NSString
         let dstPath = dir.appendingPathComponent("xcloom_hot_agent.json")
         let tmpPath = dir.appendingPathComponent("xcloom_hot_agent.json.tmp.\(ProcessInfo.processInfo.processIdentifier)")
@@ -3956,25 +4346,25 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let activeWindow: UIWindow? = {
             guard let scene = activeScene else { return nil }
             let appWindows = scene.windows.filter { !isInternalOverlayWindow($0) }
-            if let kw = scene.keyWindow, !isInternalOverlayWindow(kw), !kw.isHidden, kw.bounds.width > 0, kw.bounds.height > 0 {
+            if let kw = scene.keyWindow, !isInternalOverlayWindow(kw), !kw.isHidden, xcIsFiniteRect(kw.bounds), kw.bounds.width > 0, kw.bounds.height > 0 {
                 return kw
             }
-            if let kw2 = appWindows.first(where: { $0.isKeyWindow && !$0.isHidden && $0.bounds.width > 0 && $0.bounds.height > 0 }) {
+            if let kw2 = appWindows.first(where: { $0.isKeyWindow && !$0.isHidden && xcIsFiniteRect($0.bounds) && $0.bounds.width > 0 && $0.bounds.height > 0 }) {
                 return kw2
             }
-            if let vis = appWindows.first(where: { !$0.isHidden && $0.bounds.width > 0 && $0.bounds.height > 0 }) {
+            if let vis = appWindows.first(where: { !$0.isHidden && xcIsFiniteRect($0.bounds) && $0.bounds.width > 0 && $0.bounds.height > 0 }) {
                 return vis
             }
             return appWindows.first
         }()
 
         let bounds: CGRect = {
-            if let win = activeWindow, win.bounds.width > 0, win.bounds.height > 0 {
+            if let win = activeWindow, xcIsFiniteRect(win.bounds), win.bounds.width > 0, win.bounds.height > 0 {
                 return win.bounds
             }
             if let scene = activeScene {
                 let csBounds = scene.coordinateSpace.bounds
-                if csBounds.width > 0 && csBounds.height > 0 {
+                if xcIsFiniteRect(csBounds) && csBounds.width > 0 && csBounds.height > 0 {
                     return csBounds
                 }
             }
@@ -4036,7 +4426,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    private static func extractAccessibilityIdentifier(_ obj: NSObject) -> String {
+    static func extractAccessibilityIdentifier(_ obj: NSObject) -> String {
         if let ident = (obj as? UIAccessibilityIdentification)?.accessibilityIdentifier {
             let trimmed = ident.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
@@ -4052,9 +4442,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    private static func enableSwiftUIAccessibilityIfNeeded(_ view: UIView) {
-        let clsName = String(describing: type(of: view))
-        guard clsName.contains("UIHostingView") else { return }
+    static func enableSwiftUIAccessibilityIfNeeded(_ view: UIView) {
+        guard Self.isSwiftUIHostingViewClass(type(of: view)) else { return }
         typealias EnableAxFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         guard let sym = dlsym(rtldDefault, "xcloom_swiftui_enable_accessibility") else { return }
@@ -4140,17 +4529,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             let rawValue = (obj.accessibilityValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawId = Self.extractAccessibilityIdentifier(obj)
             let screenRect = obj.accessibilityFrame
-            let rectSane = !screenRect.isNull
-                && !screenRect.isInfinite
-                && screenRect.origin.x.isFinite
-                && screenRect.origin.y.isFinite
-                && screenRect.width.isFinite
-                && screenRect.height.isFinite
+            let rectSane = xcIsFiniteRect(screenRect)
                 && screenRect.width > 0.5
                 && screenRect.height > 0.5
-            let r = rectSane
+            let rawRect = rectSane
                 ? win.convert(screenRect, from: nil)
                 : win.convert(hostView.bounds, from: hostView)
+            let r = xcFiniteRect(rawRect)
             let effectiveLabel = !rawLabel.isEmpty ? rawLabel : rawValue
             let meta = axRoleAndFlags(obj, label: effectiveLabel)
 
@@ -4179,12 +4564,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "focused": false,
                 "interactive": meta.interactive,
                 "frame": [
-                    "x": Double(r.minX),
-                    "y": Double(r.minY),
-                    "w": Double(r.width),
-                    "h": Double(r.height),
-                    "width": Double(r.width),
-                    "height": Double(r.height)
+                    "x": xcFinite(r.minX),
+                    "y": xcFinite(r.minY),
+                    "w": xcFinite(r.width),
+                    "h": xcFinite(r.height),
+                    "width": xcFinite(r.width),
+                    "height": xcFinite(r.height)
                 ]
             ]
             if let srcTag = XCLoomResolvedSourceTag.parse(fromIdentifier: rawId) {
@@ -4212,7 +4597,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             if v.isHidden || v.alpha <= 0.01 || depth > 24 || counter >= 1500 { return nil }
             counter += 1
             let elemId = "@e\(counter)"
-            let r = win.convert(v.bounds, from: v)
+            let r = xcFiniteRect(win.convert(v.bounds, from: v))
             let lbl: String
             var valStr = v.accessibilityValue ?? ""
             if let ul = v as? UILabel, let t = ul.text, !t.isEmpty {
@@ -4272,12 +4657,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "focused": focused,
                 "interactive": interactive,
                 "frame": [
-                    "x": Double(r.minX),
-                    "y": Double(r.minY),
-                    "w": Double(r.width),
-                    "h": Double(r.height),
-                    "width": Double(r.width),
-                    "height": Double(r.height)
+                    "x": xcFinite(r.minX),
+                    "y": xcFinite(r.minY),
+                    "w": xcFinite(r.width),
+                    "h": xcFinite(r.height),
+                    "width": xcFinite(r.width),
+                    "height": xcFinite(r.height)
                 ]
             ]
             if let srcTag = XCLoomResolvedSourceTag.parse(fromIdentifier: ident) {
@@ -4329,15 +4714,16 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     private func snapshotForegroundSceneTreeOnMain() -> [String: Any] {
         runOnMainSync {
             let ctx = Self.resolveActiveWindowContext()
-            let w = Double(ctx.bounds.width)
-            let h = Double(ctx.bounds.height)
+            let safeBounds = xcFiniteRect(ctx.bounds)
+            let w = xcFinite(safeBounds.width)
+            let h = xcFinite(safeBounds.height)
             var out: [String: Any] = [
                 "ok": true,
                 "type": "Application",
                 "role": "Application",
                 "frame": [
-                    "x": Double(ctx.bounds.origin.x),
-                    "y": Double(ctx.bounds.origin.y),
+                    "x": xcFinite(safeBounds.origin.x),
+                    "y": xcFinite(safeBounds.origin.y),
                     "width": w,
                     "height": h
                 ],
@@ -4367,14 +4753,23 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     private func captureForegroundSceneScreenshotOnMain() -> (Int, [String: Any]) {
         runOnMainSync {
             let ctx = Self.resolveActiveWindowContext()
-            guard let win = ctx.window, ctx.bounds.width > 0, ctx.bounds.height > 0 else {
+            guard let win = ctx.window else {
                 return (503, [
                     "ok": false,
                     "error": "no_active_window_scene",
                     "viewport": ["width": 0.0, "height": 0.0]
                 ])
             }
-            let renderBounds = win.bounds.width > 0 && win.bounds.height > 0 ? win.bounds : ctx.bounds
+            let renderBounds: CGRect = (xcIsFiniteRect(win.bounds) && win.bounds.width >= 1 && win.bounds.height >= 1)
+                ? win.bounds
+                : ctx.bounds
+            guard xcIsFiniteRect(renderBounds), renderBounds.width >= 1, renderBounds.height >= 1 else {
+                return (503, [
+                    "ok": false,
+                    "error": "no_active_window_scene",
+                    "viewport": ["width": 0.0, "height": 0.0]
+                ])
+            }
             let renderer = UIGraphicsImageRenderer(bounds: renderBounds)
             let png = renderer.pngData { _ in
                 win.drawHierarchy(in: renderBounds, afterScreenUpdates: false)
@@ -4384,8 +4779,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "sessionId": "xcloom-hot-1",
                 "value": png.base64EncodedString(),
                 "viewport": [
-                    "width": Double(renderBounds.width),
-                    "height": Double(renderBounds.height)
+                    "width": xcFinite(renderBounds.width),
+                    "height": xcFinite(renderBounds.height)
                 ]
             ]
             if let hClass = ctx.horizontalSizeClass {
@@ -4410,7 +4805,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let comps = t.split(separator: ",")
         guard comps.count == 2,
               let x = Double(comps[0].trimmingCharacters(in: .whitespaces)),
-              let y = Double(comps[1].trimmingCharacters(in: .whitespaces)) else {
+              let y = Double(comps[1].trimmingCharacters(in: .whitespaces)),
+              x.isFinite, y.isFinite else {
             return nil
         }
         return (x, y)
@@ -4433,6 +4829,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     ) -> CollectedForegroundElement {
         let axHits = flat.filter { el in
             el.axObject != nil
+                && xcIsFiniteRect(el.frame)
                 && el.frame.width > 0.5
                 && el.frame.height > 0.5
                 && el.frame.contains(pt)
@@ -4454,7 +4851,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             identifier: hitView.accessibilityIdentifier ?? "",
             label: hitView.accessibilityLabel ?? "",
             value: hitView.accessibilityValue ?? "",
-            frame: win.convert(hitView.bounds, from: hitView),
+            frame: xcFiniteRect(win.convert(hitView.bounds, from: hitView)),
             interactive: hitView is UIControl || hitView.isAccessibilityElement,
             view: hitView,
             axObject: nil,
@@ -4470,6 +4867,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     ) -> CollectedForegroundElement? {
         if let explicitX = (body["x"] as? NSNumber)?.doubleValue,
            let explicitY = (body["y"] as? NSNumber)?.doubleValue {
+            guard explicitX.isFinite, explicitY.isFinite else { return nil }
             return hitTestCollectedElement(at: CGPoint(x: explicitX, y: explicitY), flat: flat, win: win)
         }
         guard let rawTarget = (body["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -4653,13 +5051,24 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     ]))
                 }
                 let inset = sv.adjustedContentInset
-                let minX = -inset.left
-                let maxX = max(minX, sv.contentSize.width - sv.bounds.width + inset.right)
-                let minY = -inset.top
-                let maxY = max(minY, sv.contentSize.height - sv.bounds.height + inset.bottom)
-                let stepX = max(60.0, sv.bounds.width * 0.55)
-                let stepY = max(80.0, sv.bounds.height * 0.55)
-                var next = sv.contentOffset
+                let contentW = sv.contentSize.width.isFinite ? sv.contentSize.width : 0
+                let contentH = sv.contentSize.height.isFinite ? sv.contentSize.height : 0
+                let boundsW = sv.bounds.width.isFinite ? sv.bounds.width : 0
+                let boundsH = sv.bounds.height.isFinite ? sv.bounds.height : 0
+                let leftIn = inset.left.isFinite ? inset.left : 0
+                let rightIn = inset.right.isFinite ? inset.right : 0
+                let topIn = inset.top.isFinite ? inset.top : 0
+                let bottomIn = inset.bottom.isFinite ? inset.bottom : 0
+                let minX = -leftIn
+                let maxX = max(minX, contentW - boundsW + rightIn)
+                let minY = -topIn
+                let maxY = max(minY, contentH - boundsH + bottomIn)
+                let stepX = max(60.0, boundsW * 0.55)
+                let stepY = max(80.0, boundsH * 0.55)
+                var next = CGPoint(
+                    x: sv.contentOffset.x.isFinite ? sv.contentOffset.x : minX,
+                    y: sv.contentOffset.y.isFinite ? sv.contentOffset.y : minY
+                )
                 switch dir {
                 case "up": next.y = min(maxY, next.y + stepY)
                 case "down": next.y = max(minY, next.y - stepY)
@@ -4667,7 +5076,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 case "right": next.x = max(minX, next.x - stepX)
                 default: break
                 }
-                sv.setContentOffset(next, animated: false)
+                if next.x.isFinite && next.y.isFinite {
+                    sv.setContentOffset(next, animated: false)
+                }
                 XCLoomDeviceFlightRecorder.shared.recordBreadcrumb(
                     kind: "swipe",
                     target: target ?? (sv.accessibilityIdentifier ?? String(describing: type(of: sv))),
@@ -4688,12 +5099,16 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             // Time from the action to the end of its layout pass. No settle detection happens
             // here, so the short run-loop turn below (it lets queued UI work run before the tree
             // is read) is not counted.
-            let layoutMs = (CACurrentMediaTime() - t0) * 1000.0
+            let layoutMs = xcFinite((CACurrentMediaTime() - t0) * 1000.0)
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.006))
             let refreshedCtx = Self.resolveActiveWindowContext()
             let fpsVal: Any = stateLock.withLock { () -> Any in
-                (observedFrameIntervals >= 1 && observedFps != nil) ? (observedFps! as Any) : NSNull()
+                if observedFrameIntervals >= 1, let fps = observedFps, fps.isFinite {
+                    return fps
+                }
+                return NSNull()
             }
+            let refreshedBounds = xcFiniteRect(refreshedCtx.bounds)
 
             var out: [String: Any] = [
                 "ok": true,
@@ -4702,8 +5117,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "phys_footprint_bytes": samplePhysFootprintBytes(),
                 "fps": fpsVal,
                 "viewport": [
-                    "width": Double(refreshedCtx.bounds.width),
-                    "height": Double(refreshedCtx.bounds.height)
+                    "width": xcFinite(refreshedBounds.width),
+                    "height": xcFinite(refreshedBounds.height)
                 ]
             ]
             if let hClass = refreshedCtx.horizontalSizeClass {
@@ -4769,7 +5184,10 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 )
             } else if parsed.path == "/status" {
                 let fpsVal: Any = stateLock.withLock { () -> Any in
-                    (observedFrameIntervals >= 1 && observedFps != nil) ? (observedFps! as Any) : NSNull()
+                    if observedFrameIntervals >= 1, let fps = observedFps, fps.isFinite {
+                        return fps
+                    }
+                    return NSNull()
                 }
                 var valObj: [String: Any] = [
                     "ready": true,
@@ -4782,10 +5200,11 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 ]
                 #if canImport(UIKit)
                 let ctx = runOnMainSync { Self.resolveActiveWindowContext() }
-                if ctx.bounds.width > 0 && ctx.bounds.height > 0 {
+                let stBounds = xcFiniteRect(ctx.bounds)
+                if stBounds.width > 0 && stBounds.height > 0 {
                     valObj["viewport"] = [
-                        "width": Double(ctx.bounds.width),
-                        "height": Double(ctx.bounds.height)
+                        "width": xcFinite(stBounds.width),
+                        "height": xcFinite(stBounds.height)
                     ]
                 }
                 if let hClass = ctx.horizontalSizeClass {
@@ -4819,7 +5238,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             } else {
                 (status, respObj) = (404, ["ok": false, "error": "unknown_endpoint"])
             }
-            let respBytes = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data("{}".utf8)
+            let respBytes = xcSafeJSONData(respObj) ?? Data("{}".utf8)
             let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: \(respBytes.count)\r\n\r\n"
             var packet = Data(header.utf8)
             packet.append(respBytes)

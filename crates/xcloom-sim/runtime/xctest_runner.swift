@@ -25,6 +25,26 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }()
 
+    private static func isFiniteRect(_ r: CGRect) -> Bool {
+        !r.isNull && !r.isInfinite
+            && r.origin.x.isFinite && r.origin.y.isFinite
+            && r.size.width.isFinite && r.size.height.isFinite
+            && r.width.isFinite && r.height.isFinite
+    }
+
+    private static func finiteDouble(_ v: CGFloat) -> Double {
+        let d = Double(v)
+        return d.isFinite ? d : 0.0
+    }
+
+    private static func safeJSONData(_ obj: Any) -> Data {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj) else {
+            return Data("{}".utf8)
+        }
+        return data
+    }
+
     private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8)
         let bb = Array(b.utf8)
@@ -88,17 +108,17 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
             return nil
         }
         let win = scene.keyWindow
-            ?? scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden && $0.bounds.width > 0 && $0.bounds.height > 0 })
-            ?? scene.windows.first(where: { !$0.isHidden && $0.bounds.width > 0 && $0.bounds.height > 0 })
+            ?? scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden && Self.isFiniteRect($0.bounds) && $0.bounds.width > 0 && $0.bounds.height > 0 })
+            ?? scene.windows.first(where: { !$0.isHidden && Self.isFiniteRect($0.bounds) && $0.bounds.width > 0 && $0.bounds.height > 0 })
             ?? scene.windows.first
         let bounds: CGRect = {
-            if let w = win, w.bounds.width > 0, w.bounds.height > 0 {
+            if let w = win, Self.isFiniteRect(w.bounds), w.bounds.width > 0, w.bounds.height > 0 {
                 return w.bounds
             }
             let cs = scene.coordinateSpace.bounds
-            return (cs.width > 0 && cs.height > 0) ? cs : .zero
+            return (Self.isFiniteRect(cs) && cs.width > 0 && cs.height > 0) ? cs : .zero
         }()
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        guard Self.isFiniteRect(bounds), bounds.width > 0, bounds.height > 0 else { return nil }
         let traits = win?.traitCollection ?? scene.traitCollection
         let hClass: String = {
             switch traits.horizontalSizeClass {
@@ -128,14 +148,23 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
     ) {
         if let snap = appSnap {
             let windowFrames = snap.children
-                .filter { $0.elementType == .window && $0.frame.width > 0 && $0.frame.height > 0 }
+                .filter {
+                    let f = $0.frame
+                    return $0.elementType == .window
+                        && Self.isFiniteRect(f)
+                        && f.width > 0 && f.height > 0
+                }
                 .map { $0.frame }
-            if let bestWin = windowFrames.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            if let bestWin = windowFrames.max(by: { a, b in
+                let aa = Double(a.width) * Double(a.height)
+                let ba = Double(b.width) * Double(b.height)
+                return (aa.isFinite ? aa : 0.0) < (ba.isFinite ? ba : 0.0)
+            }) {
                 let hClass = bestWin.width >= 620.0 ? "regular" : "compact"
                 let vClass = bestWin.height >= 620.0 ? "regular" : "compact"
                 return (bestWin, hClass, vClass)
             }
-            if snap.frame.width > 0 && snap.frame.height > 0 {
+            if Self.isFiniteRect(snap.frame), snap.frame.width > 0 && snap.frame.height > 0 {
                 let hClass = snap.frame.width >= 620.0 ? "regular" : "compact"
                 let vClass = snap.frame.height >= 620.0 ? "regular" : "compact"
                 return (snap.frame, hClass, vClass)
@@ -145,7 +174,7 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         let firstWin = activeApp.windows.firstMatch
         if firstWin.exists {
             let wf = firstWin.frame
-            if wf.width > 0 && wf.height > 0 {
+            if Self.isFiniteRect(wf), wf.width > 0 && wf.height > 0 {
                 let hClass = wf.width >= 620.0 ? "regular" : "compact"
                 let vClass = wf.height >= 620.0 ? "regular" : "compact"
                 return (wf, hClass, vClass)
@@ -178,7 +207,8 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         rootViewport: (bounds: CGRect, horizontalSizeClass: String?, verticalSizeClass: String?)? = nil
     ) -> [String: Any] {
         let vp = (depth == 0) ? (rootViewport ?? resolveActiveViewport(appSnap: snap)) : nil
-        let fr = (depth == 0 && vp != nil) ? vp!.bounds : snap.frame
+        let rawFr: CGRect = (depth == 0) ? (vp?.bounds ?? snap.frame) : snap.frame
+        let fr = Self.isFiniteRect(rawFr) ? rawFr : .zero
         var kids: [[String: Any]] = []
         if depth < 18 {
             for ch in snap.children {
@@ -195,17 +225,18 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
             "selected": snap.isSelected,
             "focused": snap.hasFocus,
             "frame": [
-                "x": fr.origin.x,
-                "y": fr.origin.y,
-                "width": fr.size.width,
-                "height": fr.size.height
+                "x": Self.finiteDouble(fr.origin.x),
+                "y": Self.finiteDouble(fr.origin.y),
+                "width": Self.finiteDouble(fr.size.width),
+                "height": Self.finiteDouble(fr.size.height)
             ],
             "children": kids
         ]
         if let rootVp = vp {
+            let vpBounds = Self.isFiniteRect(rootVp.bounds) ? rootVp.bounds : .zero
             out["viewport"] = [
-                "width": rootVp.bounds.size.width,
-                "height": rootVp.bounds.size.height
+                "width": Self.finiteDouble(vpBounds.size.width),
+                "height": Self.finiteDouble(vpBounds.size.height)
             ]
             if let hClass = rootVp.horizontalSizeClass {
                 out["horizontalSizeClass"] = hClass
@@ -406,7 +437,7 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
     }
 
     private func sendJsonAndClose(_ conn: NWConnection, status: Int, obj: [String: Any]) {
-        let respBytes = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        let respBytes = Self.safeJSONData(obj)
         let header = "HTTP/1.1 \(status) Error\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \(respBytes.count)\r\n\r\n"
         var packet = Data(header.utf8)
         packet.append(respBytes)
@@ -454,7 +485,7 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
                         body: parsed.body
                     )
                 }
-            let respBytes = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data("{}".utf8)
+            let respBytes = Self.safeJSONData(respObj)
             let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: \(respBytes.count)\r\n\r\n"
             var packet = Data(header.utf8)
             packet.append(respBytes)
@@ -514,7 +545,7 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         }
         if path.hasSuffix("/wda/apps/launch") {
             let rawBid = (body["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let bid = (rawBid?.isEmpty == false ? rawBid! : "com.apple.springboard")
+            let bid = (rawBid.flatMap { $0.isEmpty ? nil : $0 }) ?? "com.apple.springboard"
             activeBundleId = bid
             activeApp = XCUIApplication(bundleIdentifier: bid)
             if (body["activateOnly"] as? Bool) == true {
@@ -527,14 +558,14 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         }
         if path.hasSuffix("/wda/apps/activate") {
             let rawBid = (body["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let bid = (rawBid?.isEmpty == false ? rawBid! : "com.apple.springboard")
+            let bid = (rawBid.flatMap { $0.isEmpty ? nil : $0 }) ?? "com.apple.springboard"
             activeBundleId = bid
             activeApp = XCUIApplication(bundleIdentifier: bid)
             activeApp.activate()
             return (200, ["value": ["bundleId": bid], "sessionId": "xcloom-1"])
         }
         if path.hasSuffix("/wda/tap") || path.contains("/wda/tap/") {
-            guard let x = body["x"] as? Double, let y = body["y"] as? Double else {
+            guard let x = body["x"] as? Double, let y = body["y"] as? Double, x.isFinite, y.isFinite else {
                 return (400, ["value": ["error": "invalid argument", "message": "tap requires numeric x and y"], "sessionId": "xcloom-1"])
             }
             tapCoordinate(x: x, y: y)
@@ -542,15 +573,17 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         }
         if path.hasSuffix("/wda/dragfromtoforduration") {
             guard let fromX = body["fromX"] as? Double, let fromY = body["fromY"] as? Double,
-                  let toX = body["toX"] as? Double, let toY = body["toY"] as? Double else {
+                  let toX = body["toX"] as? Double, let toY = body["toY"] as? Double,
+                  fromX.isFinite, fromY.isFinite, toX.isFinite, toY.isFinite else {
                 return (400, ["value": ["error": "invalid argument", "message": "drag requires numeric fromX, fromY, toX and toY"], "sessionId": "xcloom-1"])
             }
+            let rawDur = (body["duration"] as? Double) ?? 0.35
             dragCoordinate(
                 fromX: fromX,
                 fromY: fromY,
                 toX: toX,
                 toY: toY,
-                duration: (body["duration"] as? Double) ?? 0.35
+                duration: rawDur.isFinite ? rawDur : 0.35
             )
             return (200, ["value": NSNull(), "sessionId": "xcloom-1"])
         }
@@ -586,13 +619,14 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
         if path == "/xcloom/screenshot" || path == "/screenshot" {
             let png = captureActiveScreenshotPng()
             let vp = resolveActiveViewport(appSnap: nil)
+            let vpBounds = Self.isFiniteRect(vp.bounds) ? vp.bounds : .zero
             var resp: [String: Any] = [
                 "ok": true,
                 "value": png.base64EncodedString(),
                 "sessionId": "xcloom-1",
                 "viewport": [
-                    "width": vp.bounds.size.width,
-                    "height": vp.bounds.size.height
+                    "width": Self.finiteDouble(vpBounds.size.width),
+                    "height": Self.finiteDouble(vpBounds.size.height)
                 ]
             ]
             if let hClass = vp.horizontalSizeClass {
@@ -606,7 +640,7 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
             // to the success reply below without having run.
             switch op {
             case "tap":
-                guard let x = body["x"] as? Double, let y = body["y"] as? Double else {
+                guard let x = body["x"] as? Double, let y = body["y"] as? Double, x.isFinite, y.isFinite else {
                     return (422, [
                         "ok": false,
                         "error": "selector_unresolved",
@@ -617,19 +651,21 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
                 tapCoordinate(x: x, y: y)
             case "swipe":
                 guard let fromX = body["x"] as? Double, let fromY = body["y"] as? Double,
-                      let toX = body["toX"] as? Double, let toY = body["toY"] as? Double else {
+                      let toX = body["toX"] as? Double, let toY = body["toY"] as? Double,
+                      fromX.isFinite, fromY.isFinite, toX.isFinite, toY.isFinite else {
                     return (422, [
                         "ok": false,
                         "error": "swipe_coordinates_missing",
                         "detail": "swipe needs numeric x, y, toX and toY; nothing was swiped"
                     ])
                 }
+                let rawDur = (body["duration"] as? Double) ?? 0.3
                 dragCoordinate(
                     fromX: fromX,
                     fromY: fromY,
                     toX: toX,
                     toY: toY,
-                    duration: (body["duration"] as? Double) ?? 0.3
+                    duration: rawDur.isFinite ? rawDur : 0.3
                 )
             case "type":
                 guard let txt = body["text"] as? String else {
@@ -666,14 +702,15 @@ final class XCLoomDeviceRunnerTests: XCTestCase {
                 }
             }
             let vp = resolveActiveViewport(appSnap: postSnap)
+            let vpBounds = Self.isFiniteRect(vp.bounds) ? vp.bounds : .zero
             // No settle time, memory or frame-rate fields: this out-of-process runner cannot
             // measure them for the app under test (the in-app XCLoomHotAgent reports them).
             var out: [String: Any] = [
                 "ok": true,
                 "detail": "executed \(op) via XCLoomDeviceRunner",
                 "viewport": [
-                    "width": vp.bounds.size.width,
-                    "height": vp.bounds.size.height
+                    "width": Self.finiteDouble(vpBounds.size.width),
+                    "height": Self.finiteDouble(vpBounds.size.height)
                 ]
             ]
             if let hClass = vp.horizontalSizeClass {

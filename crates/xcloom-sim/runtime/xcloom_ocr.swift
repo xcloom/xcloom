@@ -18,11 +18,15 @@ import ImageIO
 import Vision
 
 func emit(_ obj: [String: Any], code: Int32) -> Never {
-    if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+    if JSONSerialization.isValidJSONObject(obj),
+       let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
        let text = String(data: data, encoding: .utf8) {
         print(text)
+        exit(code)
+    } else {
+        print("{\"ok\":false,\"error\":\"non-serializable OCR result\"}")
+        exit(1)
     }
-    exit(code)
 }
 
 func fail(_ message: String) -> Never {
@@ -51,6 +55,9 @@ guard let source, let image = CGImageSourceCreateImageAtIndex(source, 0, nil) el
 }
 let width = Double(image.width)
 let height = Double(image.height)
+guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+    fail("image has invalid dimensions")
+}
 
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
@@ -82,13 +89,22 @@ for obs in request.results ?? [] {
     guard let best = obs.topCandidates(1).first else { continue }
     // Vision boxes are normalized with the origin at the bottom-left corner.
     let box = obs.boundingBox
+    let conf = Double(best.confidence)
+    let x = Double(box.origin.x) * width
+    let y = (1.0 - Double(box.origin.y) - Double(box.size.height)) * height
+    let w = Double(box.size.width) * width
+    let h = Double(box.size.height) * height
+    guard !box.isNull, !box.isInfinite,
+          conf.isFinite, x.isFinite, y.isFinite, w.isFinite, h.isFinite else {
+        continue
+    }
     observations.append([
         "text": best.string,
-        "confidence": Double(best.confidence),
-        "x": box.origin.x * width,
-        "y": (1.0 - box.origin.y - box.size.height) * height,
-        "w": box.size.width * width,
-        "h": box.size.height * height,
+        "confidence": conf,
+        "x": x,
+        "y": y,
+        "w": w,
+        "h": h,
     ])
 }
 

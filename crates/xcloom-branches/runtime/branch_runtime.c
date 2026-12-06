@@ -146,6 +146,8 @@ static size_t g_loaded_branches_cap = 0;
 
 static char g_active_branch_id[256] = {0};
 static char g_active_api_base_url[2048] = {0};
+static char g_active_api_rewrite_hosts[2048] = {0};
+static char g_cached_tunnel_url[2048] = {0};
 static char g_last_error[1024] = {0};
 static void *g_active_branch_dl_handle = NULL;
 static const struct mach_header_64 *g_active_branch_mh = NULL;
@@ -1058,23 +1060,37 @@ static void xcloom_plan_symtab_overrides_locked(const struct mach_header_64 *bra
     }
 }
 
-/* Publish the active branch id and API base URL. There is deliberately no per-branch data
- * directory: an in-process switch shares the app's Documents/ and Library/, and an environment
- * variable naming a directory would not isolate anything. */
-static void xcloom_update_routing_env_locked(const char *branch_id, const char *api_base_url) {
+/* Update the locked in-memory active branch id and API base URL without mutating POSIX
+ * `environ` (`setenv`/`unsetenv` are not thread-safe once app/CFNetwork threads exist).
+ * There is deliberately no per-branch data directory: an in-process switch shares the app's
+ * Documents/ and Library/, and an environment variable naming a directory would not isolate
+ * anything. */
+static void xcloom_update_routing_state_locked(const char *branch_id, const char *api_base_url) {
     if (branch_id && branch_id[0] != '\0') {
         snprintf(g_active_branch_id, sizeof(g_active_branch_id), "%s", branch_id);
-        setenv("XCLOOM_ACTIVE_BRANCH_ID", g_active_branch_id, 1);
     } else {
         g_active_branch_id[0] = '\0';
-        unsetenv("XCLOOM_ACTIVE_BRANCH_ID");
     }
 
     if (api_base_url && api_base_url[0] != '\0') {
         snprintf(g_active_api_base_url, sizeof(g_active_api_base_url), "%s", api_base_url);
-        setenv("XCLOOM_API_BASE_URL", g_active_api_base_url, 1);
     } else {
         g_active_api_base_url[0] = '\0';
+    }
+}
+
+/* Single-threaded constructor-only mirror of cold-launch branch routing into POSIX `environ`.
+ * NEVER call this after `xcloom_branch_runtime_sim_bootstrap` returns. */
+static void xcloom_publish_routing_env_ctor_only(const char *branch_id, const char *api_base_url) {
+    if (branch_id && branch_id[0] != '\0') {
+        setenv("XCLOOM_ACTIVE_BRANCH_ID", branch_id, 1);
+    } else {
+        unsetenv("XCLOOM_ACTIVE_BRANCH_ID");
+    }
+
+    if (api_base_url && api_base_url[0] != '\0') {
+        setenv("XCLOOM_API_BASE_URL", api_base_url, 1);
+    } else {
         unsetenv("XCLOOM_API_BASE_URL");
     }
 }
@@ -1103,6 +1119,28 @@ static const char *xcloom_nsstring_cstr(id str_obj) {
     return ((xcloom_msg_cstr_fn)objc_msgSend)(str_obj, sel_registerName("UTF8String"));
 }
 
+__attribute__((visibility("default"), used))
+void xcloom_branch_set_api_rewrite_hosts(const char *hosts) {
+    pthread_mutex_lock(&g_runtime_lock);
+    if (hosts && hosts[0] != '\0') {
+        snprintf(g_active_api_rewrite_hosts, sizeof(g_active_api_rewrite_hosts), "%s", hosts);
+    } else {
+        g_active_api_rewrite_hosts[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_runtime_lock);
+}
+
+__attribute__((visibility("default"), used))
+void xcloom_branch_set_tunnel_url(const char *tunnel_url) {
+    pthread_mutex_lock(&g_runtime_lock);
+    if (tunnel_url && tunnel_url[0] != '\0') {
+        snprintf(g_cached_tunnel_url, sizeof(g_cached_tunnel_url), "%s", tunnel_url);
+    } else {
+        g_cached_tunnel_url[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_runtime_lock);
+}
+
 static void xcloom_copy_active_api_base_url(char *out_buf, size_t out_cap) {
     if (!out_buf || out_cap == 0) return;
     out_buf[0] = '\0';
@@ -1111,16 +1149,30 @@ static void xcloom_copy_active_api_base_url(char *out_buf, size_t out_cap) {
         snprintf(out_buf, out_cap, "%s", g_active_api_base_url);
     }
     pthread_mutex_unlock(&g_runtime_lock);
-    if (out_buf[0] == '\0') {
-        const char *env_val = getenv("XCLOOM_API_BASE_URL");
-        if (env_val && env_val[0] != '\0') {
-            snprintf(out_buf, out_cap, "%s", env_val);
-        }
-    }
     size_t n = strlen(out_buf);
     while (n > 0 && out_buf[n - 1] == '/') {
         out_buf[--n] = '\0';
     }
+}
+
+static void xcloom_copy_active_api_rewrite_hosts(char *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    pthread_mutex_lock(&g_runtime_lock);
+    if (g_active_api_rewrite_hosts[0] != '\0') {
+        snprintf(out_buf, out_cap, "%s", g_active_api_rewrite_hosts);
+    }
+    pthread_mutex_unlock(&g_runtime_lock);
+}
+
+static void xcloom_copy_cached_tunnel_url(char *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    pthread_mutex_lock(&g_runtime_lock);
+    if (g_cached_tunnel_url[0] != '\0') {
+        snprintf(out_buf, out_cap, "%s", g_cached_tunnel_url);
+    }
+    pthread_mutex_unlock(&g_runtime_lock);
 }
 
 static int xcloom_extract_origin_and_path(
@@ -1293,11 +1345,9 @@ static int xcloom_is_host_allowed_for_rewrite(const char *req_url, const char *a
         return 0;
     }
 
-    const char *allowlist = xcloom_getenv_branch(
-        "XCLOOM_API_REWRITE_HOSTS",
-        "SIMCTL_CHILD_XCLOOM_API_REWRITE_HOSTS"
-    );
-    if (allowlist && allowlist[0] != '\0') {
+    char allowlist[2048];
+    xcloom_copy_active_api_rewrite_hosts(allowlist, sizeof(allowlist));
+    if (allowlist[0] != '\0') {
         int has_entries = 0;
         const char *p = allowlist;
         while (*p != '\0') {
@@ -1378,8 +1428,9 @@ static BOOL xcloom_proto_can_init_with_request(id self, SEL _cmd, id request) {
     if (req_pq && strncmp(req_pq, "/v1/edge/rooms/", 15) == 0) {
         return (BOOL)0;
     }
-    const char *tunnel_url = getenv("XCLOOM_TUNNEL_URL");
-    if (tunnel_url && tunnel_url[0] != '\0') {
+    char tunnel_url[2048];
+    xcloom_copy_cached_tunnel_url(tunnel_url, sizeof(tunnel_url));
+    if (tunnel_url[0] != '\0') {
         size_t tlen = strlen(tunnel_url);
         if (strncmp(abs_str, tunnel_url, tlen) == 0) {
             return (BOOL)0;
@@ -2052,8 +2103,9 @@ static int xcloom_branch_switch_impl(
     g_active_branch_dl_handle = switching_to_baseline ? NULL : branch_handle;
     g_active_branch_mh = switching_to_baseline ? NULL : branch_mh;
 
-    /* Step 6: Publish the active branch id and API routing base URL. */
-    xcloom_update_routing_env_locked(branch_id, api_base_url);
+    /* Step 6: Publish the active branch id and API routing base URL in locked memory only
+     * (never call setenv/unsetenv on live multi-threaded switches). */
+    xcloom_update_routing_state_locked(branch_id, api_base_url);
     g_switch_count++;
 
     pthread_mutex_unlock(&g_runtime_lock);
@@ -2686,13 +2738,16 @@ static void xcloom_read_store_meta_sha(const char *id, char *out, size_t out_cap
     xcloom_extract_json_string_field(meta, "dylib_sha256", out, out_cap);
 }
 
-/* Undo everything a branch launch would have published: branch id, API base URL and backend
- * URL (including values the launcher passed in the environment). */
-static void xcloom_reset_branch_labels_to_baseline(void) {
+/* Undo everything a branch launch would have published: branch id, API base URL, rewrite
+ * allowlist, and backend URL (constructor-only, single-threaded before main()). */
+static void xcloom_reset_branch_labels_to_baseline_ctor_only(void) {
     pthread_mutex_lock(&g_runtime_lock);
-    xcloom_update_routing_env_locked(NULL, NULL);
+    xcloom_update_routing_state_locked(NULL, NULL);
+    g_active_api_rewrite_hosts[0] = '\0';
     pthread_mutex_unlock(&g_runtime_lock);
+    xcloom_publish_routing_env_ctor_only(NULL, NULL);
     unsetenv("XCLOOM_BRANCH_BACKEND_URL");
+    unsetenv("XCLOOM_API_REWRITE_HOSTS");
 }
 
 /* Cold-launch restore order: XCLOOM_* / SIMCTL_CHILD_XCLOOM_* environment, then
@@ -2706,6 +2761,25 @@ static void xcloom_reset_branch_labels_to_baseline(void) {
 __attribute__((constructor))
 static void xcloom_branch_runtime_sim_bootstrap(void) {
     xcloom_ensure_url_protocol_registered();
+
+    /* Cache launch-time rewrite allowlist and tunnel URL while single-threaded so CFNetwork
+     * URLProtocol threads never call getenv() concurrently with environment mutations. */
+    const char *env_rewrite_hosts = xcloom_getenv_branch(
+        "XCLOOM_API_REWRITE_HOSTS",
+        "SIMCTL_CHILD_XCLOOM_API_REWRITE_HOSTS"
+    );
+    const char *env_tunnel_url = xcloom_getenv_branch(
+        "XCLOOM_TUNNEL_URL",
+        "SIMCTL_CHILD_XCLOOM_TUNNEL_URL"
+    );
+    pthread_mutex_lock(&g_runtime_lock);
+    if (env_rewrite_hosts && env_rewrite_hosts[0] != '\0') {
+        snprintf(g_active_api_rewrite_hosts, sizeof(g_active_api_rewrite_hosts), "%s", env_rewrite_hosts);
+    }
+    if (env_tunnel_url && env_tunnel_url[0] != '\0') {
+        snprintf(g_cached_tunnel_url, sizeof(g_cached_tunnel_url), "%s", env_tunnel_url);
+    }
+    pthread_mutex_unlock(&g_runtime_lock);
 
     const char *env_branch_id = xcloom_getenv_branch(
         "XCLOOM_BRANCH_ID",
@@ -2890,6 +2964,10 @@ static void xcloom_branch_runtime_sim_bootstrap(void) {
             }
             if (branch_ok) {
                 dlopen_status = "ok";
+                xcloom_publish_routing_env_ctor_only(
+                    branch_id ? branch_id : "unnamed",
+                    backend_url
+                );
                 if (backend_url) {
                     setenv("XCLOOM_BRANCH_BACKEND_URL", backend_url, 1);
                 }
@@ -2903,7 +2981,7 @@ static void xcloom_branch_runtime_sim_bootstrap(void) {
         }
         if (strcmp(dlopen_status, "ok") != 0) {
             /* The branch code is not running: keep neither its label nor its backend URL. */
-            xcloom_reset_branch_labels_to_baseline();
+            xcloom_reset_branch_labels_to_baseline_ctor_only();
             if (dylib_from_state) {
                 xcloom_unlink_home_rel(XCLOOM_ACTIVE_STATE_REL);
                 xcloom_unlink_home_rel(XCLOOM_LAUNCH_ATTEMPTS_REL);
@@ -2913,9 +2991,10 @@ static void xcloom_branch_runtime_sim_bootstrap(void) {
         /* No branch dylib: the installed binary is the branch (an OTA install confirmed by
          * host_uuid) or only the backend differs. */
         pthread_mutex_lock(&g_runtime_lock);
-        xcloom_update_routing_env_locked(branch_id, backend_url);
+        xcloom_update_routing_state_locked(branch_id, backend_url);
         g_switch_count++;
         pthread_mutex_unlock(&g_runtime_lock);
+        xcloom_publish_routing_env_ctor_only(branch_id, backend_url);
         if (backend_url) {
             setenv("XCLOOM_BRANCH_BACKEND_URL", backend_url, 1);
         }
@@ -2982,6 +3061,8 @@ int xcloom_branch_switch_to(const char *branch_id, const char *dylib_path, const
     (void)branch_id; (void)dylib_path; (void)api_base_url; return -1;
 }
 int xcloom_branch_apply_hot_patch(const char *dylib_path) { (void)dylib_path; return -1; }
+void xcloom_branch_set_api_rewrite_hosts(const char *hosts) { (void)hosts; }
+void xcloom_branch_set_tunnel_url(const char *tunnel_url) { (void)tunnel_url; }
 const char *xcloom_branch_host_uuid(void) { return ""; }
 const char *xcloom_active_branch_id(void) { return ""; }
 const char *xcloom_active_api_base_url(void) { return ""; }

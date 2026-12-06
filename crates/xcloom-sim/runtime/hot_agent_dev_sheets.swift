@@ -129,13 +129,19 @@ final class XCLoomDevFoldCardPresentationController: UIPresentationController {
     override var frameOfPresentedViewInContainerView: CGRect {
         guard let container = containerView else { return .zero }
         let preferred = presentedViewController.preferredContentSize
-        let target = region(preferred.width > 0 ? preferred.width : 410)
+        let reqWidth = (preferred.width.isFinite && preferred.width > 0) ? preferred.width : 410
+        let target = region(reqWidth)
             .map { container.convert($0, from: presentingViewController.view) }
             ?? container.bounds.inset(by: container.safeAreaInsets)
-        let area = target.insetBy(dx: XCLoomDevFold.cardMargin, dy: XCLoomDevFold.cardMargin)
-        let width = min(preferred.width > 0 ? preferred.width : area.width, area.width)
-        let height = min(preferred.height > 0 ? preferred.height : area.height, area.height)
-        return CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height).integral
+        guard xcIsFiniteRect(target), target.width > 0, target.height > 0 else { return .zero }
+        let insetArea = target.insetBy(dx: XCLoomDevFold.cardMargin, dy: XCLoomDevFold.cardMargin)
+        let area = (xcIsFiniteRect(insetArea) && insetArea.width > 0 && insetArea.height > 0) ? insetArea : target
+        let prefW = (preferred.width.isFinite && preferred.width > 0) ? preferred.width : area.width
+        let prefH = (preferred.height.isFinite && preferred.height > 0) ? preferred.height : area.height
+        let width = max(0, min(prefW, area.width))
+        let height = max(0, min(prefH, area.height))
+        let frame = CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height).integral
+        return xcIsFiniteRect(frame) ? frame : .zero
     }
 
     override func presentationTransitionWillBegin() {
@@ -182,7 +188,10 @@ final class XCLoomDevFoldCardPresentationController: UIPresentationController {
 
     override func containerViewWillLayoutSubviews() {
         super.containerViewWillLayoutSubviews()
-        presentedView?.frame = frameOfPresentedViewInContainerView
+        let f = frameOfPresentedViewInContainerView
+        if xcIsFiniteRect(f) {
+            presentedView?.frame = f
+        }
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {

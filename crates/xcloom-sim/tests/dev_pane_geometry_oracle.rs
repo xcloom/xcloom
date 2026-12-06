@@ -749,3 +749,100 @@ fn pin_hit_context_ranks_elements_and_carries_screenshots() {
     let passed = stdout.lines().filter(|l| l.starts_with("ok ")).count();
     assert_eq!(passed, 50, "{stdout}");
 }
+
+const HARDENING_DRIVER: &str = r#"
+@main
+struct PinHardeningOracle {
+    nonisolated(unsafe) static var failures = 0
+
+    static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+        if ok {
+            print("ok \(name)")
+        } else {
+            failures += 1
+            print("FAIL \(name) \(detail())")
+        }
+    }
+
+    typealias E = XCLoomPinHitElement
+    typealias R = XCLoomPinHitResolver
+
+    static func main() {
+        let circle = CGRect(x: 0.10, y: 0.20, width: 0.80, height: 0.25)
+
+        // 1. Non-finite frames (CGRect.infinite, CGRect.null, NaN) never trap rank/dedupKey/wire/payload.
+        let infEl = E(label: "Inf", frame: .infinite, depth: 5)
+        let nullEl = E(label: "Null", frame: .null, depth: 5)
+        let nanEl = E(label: "NaN", frame: CGRect(x: .nan, y: 0.2, width: 0.4, height: 0.2), depth: 5)
+        let hugeEl = E(label: "Huge", frame: CGRect(x: 0.1, y: 0.2, width: .infinity, height: 0.2), depth: 5)
+        let card = E(label: "New Orders", value: "3", traits: ["button"], frame: CGRect(x: 0.05, y: 0.18, width: 0.90, height: 0.24), depth: 3)
+
+        let ranked = R.rank([infEl, nullEl, nanEl, hugeEl, card], targetRect: circle)
+        check("nonfinite-filtered", ranked.map(\.label) == ["New Orders"], "\(ranked.map(\.label))")
+        check("nonfinite-target-empty", R.rank([card], targetRect: .infinite).isEmpty
+              && R.rank([card], targetRect: .null).isEmpty
+              && R.rank([card], targetRect: CGRect(x: .nan, y: 0, width: 0.2, height: 0.2)).isEmpty)
+        check("dedup-nonfinite-safe", !R.dedupKey(infEl).isEmpty && !R.dedupKey(nullEl).isEmpty && !R.dedupKey(nanEl).isEmpty)
+        check("secret-nonfinite-safe", R.withoutSecretValues([card, nullEl], secretFrames: [.infinite, .null]).count == 2)
+
+        // 2. Wire & payload dictionaries sanitize non-finite rects so JSONSerialization never throws NSInvalidArgumentException.
+        for (name, el) in [("wire-inf", infEl), ("wire-null", nullEl), ("wire-nan", nanEl)] {
+            let w = el.wire
+            let valid = JSONSerialization.isValidJSONObject(w)
+            let data = valid ? (try? JSONSerialization.data(withJSONObject: w)) : nil
+            check(name, valid && data != nil, "\(w)")
+        }
+        let badDraft = XCLoomDevPinDraft(
+            id: "pin-bad-rect",
+            route: "/Orders",
+            rect: .infinite,
+            hitElementId: "label:New Orders",
+            targetLabel: "New Orders",
+            note: "check layout",
+            createdAtMs: 123,
+            hitElements: [infEl, nullEl, nanEl, card]
+        )
+        let item = XCLoomDevPinPayload.item(badDraft)
+        let itemValid = JSONSerialization.isValidJSONObject(item)
+        let itemData = itemValid ? (try? JSONSerialization.data(withJSONObject: item)) : nil
+        check("payload-item-nonfinite-valid", itemValid && itemData != nil, "\(item)")
+        let single = XCLoomDevPinPayload.forSend([badDraft], branchCommit: "main", agentSessionId: nil, createdAtMs: 123)!
+        let singleValid = JSONSerialization.isValidJSONObject(single)
+        let singleData = singleValid ? (try? JSONSerialization.data(withJSONObject: single)) : nil
+        check("payload-single-nonfinite-valid", singleValid && singleData != nil, "\(single)")
+
+        // 3. Generic untagged "Toolbar" chrome container & screen backdrop never outrank circled "New Orders" card.
+        let toolbar = E(label: "Toolbar", frame: CGRect(x: 0.0, y: 0.28, width: 1.0, height: 0.08), depth: 4)
+        let backdrop = E(label: "Main Scroll", frame: CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.96), depth: 1)
+        let rankedCard = R.rank([toolbar, backdrop, card], targetRect: circle)
+        check("card-beats-toolbar-chrome", rankedCard.first?.label == "New Orders", "\(rankedCard.map(\.label))")
+        // A real interactive button, staticText, or section header labeled "Toolbar" is not penalized as chrome.
+        let toolbarBtn = E(label: "Toolbar", traits: ["button"], frame: CGRect(x: 0.4, y: 0.29, width: 0.2, height: 0.06), depth: 4)
+        check("interactive-toolbar-button-not-penalized", R.rank([toolbarBtn, card], targetRect: circle).first?.label == "Toolbar")
+        let toolbarText = E(label: "Toolbar", traits: ["staticText"], frame: CGRect(x: 0.4, y: 0.29, width: 0.2, height: 0.06), depth: 4)
+        check("static-text-toolbar-not-penalized", R.rank([toolbarText, card], targetRect: circle).first?.label == "Toolbar")
+        let toolbarHeader = E(label: "Toolbar", traits: ["header"], frame: CGRect(x: 0.4, y: 0.29, width: 0.2, height: 0.06), depth: 4)
+        check("header-toolbar-not-penalized", R.rank([toolbarHeader, card], targetRect: circle).first?.label == "Toolbar")
+
+        // 4. wholeSeconds clamps NaN, +/-Infinity, negative, and huge TimeInterval values safely.
+        check("whole-seconds-nan", XCLoomDevPinLimits.wholeSeconds(.nan) == 0)
+        check("whole-seconds-pos-inf", XCLoomDevPinLimits.wholeSeconds(.infinity) == 0)
+        check("whole-seconds-neg-inf", XCLoomDevPinLimits.wholeSeconds(-.infinity) == 0)
+        check("whole-seconds-neg", XCLoomDevPinLimits.wholeSeconds(-42.7) == 0)
+        check("whole-seconds-huge", XCLoomDevPinLimits.wholeSeconds(1e20) == 86_400)
+        check("whole-seconds-clamp", XCLoomDevPinLimits.wholeSeconds(90_000) == 86_400)
+        check("whole-seconds-normal", XCLoomDevPinLimits.wholeSeconds(65.9) == 65)
+
+        if failures > 0 {
+            exit(1)
+        }
+    }
+}
+"#;
+
+#[test]
+fn pin_hit_and_payload_survive_non_finite_rects_chrome_and_bad_durations() {
+    let stdout = run_with_driver("pin_hardening_oracle", HARDENING_DRIVER);
+    let passed = stdout.lines().filter(|l| l.starts_with("ok ")).count();
+    assert_eq!(passed, 20, "{stdout}");
+}

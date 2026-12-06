@@ -64,11 +64,25 @@ final class XCLoomDevOverlayRootViewController: UIViewController {
 
     private var appStatusBarOwner: UIViewController? {
         var current = appRootViewController
-        while let next = current?.presentedViewController, !next.isBeingDismissed {
-            current = next
+        var seen = Set<ObjectIdentifier>()
+        var depth = 0
+        while let cur = current, depth < 64, seen.insert(ObjectIdentifier(cur)).inserted {
+            depth += 1
+            if let next = cur.presentedViewController, !next.isBeingDismissed {
+                current = next
+            } else {
+                break
+            }
         }
-        while let child = current?.childForStatusBarStyle {
-            current = child
+        seen.removeAll()
+        depth = 0
+        while let cur = current, depth < 64, seen.insert(ObjectIdentifier(cur)).inserted {
+            depth += 1
+            if let child = cur.childForStatusBarStyle {
+                current = child
+            } else {
+                break
+            }
         }
         return current
     }
@@ -205,7 +219,12 @@ final class XCLoomDevEdgeHandleView: UIControl {
         }
         #endif
         hairlineLayer.frame = bounds
-        hairlineLayer.path = UIBezierPath(roundedRect: capsule.insetBy(dx: 0.25, dy: 0.25), cornerRadius: radius).cgPath
+        let hairlineRect = capsule.insetBy(dx: 0.25, dy: 0.25)
+        if xcIsFiniteRect(hairlineRect), hairlineRect.width > 0, hairlineRect.height > 0 {
+            hairlineLayer.path = UIBezierPath(roundedRect: hairlineRect, cornerRadius: max(0, radius)).cgPath
+        } else {
+            hairlineLayer.path = nil
+        }
         statusDot.frame = CGRect(
             x: capsule.midX - m.statusDotSize / 2,
             y: capsule.midY - m.statusDotSize / 2,

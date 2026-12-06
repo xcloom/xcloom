@@ -153,8 +153,8 @@ final class XCLoomTunnelLifecycleGate: @unchecked Sendable {
 
     /// Sleep `ms`, or less when the app moves to the background or returns.
     func sleep(milliseconds ms: Int) async {
-        let ns = UInt64(max(0, ms)) * 1_000_000
-        _ = try? await run { try await Task.sleep(nanoseconds: ns) }
+        let (ns, overflow) = UInt64(max(0, ms)).multipliedReportingOverflow(by: 1_000_000)
+        _ = try? await run { try await Task.sleep(nanoseconds: overflow ? UInt64.max : ns) }
     }
 
     /// Returns at once in the foreground; in the background, when the app returns or the calling

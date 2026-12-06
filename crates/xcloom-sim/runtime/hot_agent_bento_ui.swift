@@ -154,7 +154,7 @@ struct XCLoomDevDiagnosticsContent: Equatable {
     static func previewText(_ capsule: Data) -> String {
         var text: String
         if let object = try? JSONSerialization.jsonObject(with: capsule),
-           let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) {
+           let pretty = xcSafeJSONData(object, options: [.prettyPrinted, .sortedKeys]) {
             text = String(decoding: pretty, as: UTF8.self)
         } else {
             text = String(decoding: capsule, as: UTF8.self)

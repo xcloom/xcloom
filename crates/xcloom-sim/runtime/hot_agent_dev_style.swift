@@ -280,6 +280,32 @@ enum XCLoomDevPinLimits {
     static func note(_ raw: String) -> String {
         clipScalars(raw.trimmingCharacters(in: .whitespacesAndNewlines), maxScalars: noteScalars)
     }
+
+    /// Finite, clamped whole seconds (`0...86_400`) so non-finite `TimeInterval` values never trap
+    /// `Int(...)` in VoiceOver labels or recording clocks.
+    static func wholeSeconds(_ seconds: TimeInterval) -> Int {
+        guard seconds.isFinite else { return 0 }
+        let floored = seconds.rounded(.down)
+        guard floored.isFinite else { return 0 }
+        return Int(min(max(floored, 0), 86_400))
+    }
+
+    /// Converts a `CGRect` into a finite JSON dictionary, replacing null/infinite/NaN rects with zeros.
+    static func finiteRectDict(_ r: CGRect) -> [String: Double] {
+        guard !r.isNull, !r.isInfinite,
+              r.origin.x.isFinite, r.origin.y.isFinite,
+              r.size.width.isFinite, r.size.height.isFinite,
+              r.minX.isFinite, r.minY.isFinite,
+              r.width.isFinite, r.height.isFinite else {
+            return ["x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0]
+        }
+        return [
+            "x": Double(r.minX),
+            "y": Double(r.minY),
+            "width": Double(r.width),
+            "height": Double(r.height)
+        ]
+    }
 }
 
 struct XCLoomDevPinDraft: Equatable {
@@ -518,12 +544,7 @@ enum XCLoomDevPinPayload {
         var out: [String: Any] = [
             "pin_id": draft.id,
             "route": draft.route,
-            "circle_norm_rect": [
-                "x": Double(draft.rect.minX),
-                "y": Double(draft.rect.minY),
-                "width": Double(draft.rect.width),
-                "height": Double(draft.rect.height)
-            ],
+            "circle_norm_rect": XCLoomDevPinLimits.finiteRectDict(draft.rect),
             "transcript": draft.note.isEmpty ? hint : draft.note,
             "hit_element_id": draft.hitElementId,
             "created_at_unix_ms": draft.createdAtMs
@@ -727,12 +748,7 @@ struct XCLoomPinHitElement: Equatable, Sendable {
 
     var wire: [String: Any] {
         var out: [String: Any] = [
-            "frame": [
-                "x": Double(frame.minX),
-                "y": Double(frame.minY),
-                "width": Double(frame.width),
-                "height": Double(frame.height)
-            ],
+            "frame": XCLoomDevPinLimits.finiteRectDict(frame),
             "traits": traits
         ]
         if let label { out["label"] = label }
@@ -748,21 +764,58 @@ struct XCLoomPinHitElement: Equatable, Sendable {
 enum XCLoomPinHitResolver {
     static let defaultMaxCount = 6
 
-    /// Elements that touch `targetRect` (normalized), best first: a source tag, then the circle's
-    /// centre inside, then the smaller area (a button beats the screen-sized list around it), then
-    /// the deeper. Elements with the same label, identifier and frame (to 0.01) appear once.
+    /// Generic system chrome container labels (UIKit/SwiftUI toolbars and bars) that should not
+    /// outrank circled app content when untagged and non-interactive.
+    private static let genericChromeContainerLabels: Set<String> = [
+        "toolbar", "navigation bar", "tab bar"
+    ]
+
+    private static func isDeprioritizedChromeOrBackdrop(_ e: XCLoomPinHitElement) -> Bool {
+        guard e.sourceTag == nil, e.identifier == nil else { return false }
+        let area = e.frame.width * e.frame.height
+        if area > 0.85 {
+            return true
+        }
+        if e.value == nil,
+           let lbl = e.label?.lowercased(),
+           genericChromeContainerLabels.contains(lbl),
+           !e.traits.contains("button"),
+           !e.traits.contains("link"),
+           !e.traits.contains("staticText"),
+           !e.traits.contains("header") {
+            return true
+        }
+        return false
+    }
+
+    /// Elements that touch `targetRect` (normalized), best first: a source tag, then non-chrome
+    /// content over generic chrome/full-screen backdrops, then the circle's centre inside, then
+    /// the smaller area (a button beats the screen-sized list around it), then the deeper.
+    /// Elements with the same label, identifier and frame (to 0.01) appear once.
     static func rank(
         _ elements: [XCLoomPinHitElement],
         targetRect: CGRect,
         maxCount: Int = defaultMaxCount
     ) -> [XCLoomPinHitElement] {
+        guard !targetRect.isNull, !targetRect.isInfinite,
+              targetRect.minX.isFinite, targetRect.minY.isFinite,
+              targetRect.width.isFinite, targetRect.height.isFinite,
+              targetRect.width > 0, targetRect.height > 0 else {
+            return []
+        }
         let center = CGPoint(x: targetRect.midX, y: targetRect.midY)
         let hits = elements.enumerated().filter { _, e in
-            e.hasContent && e.frame.width > 0 && e.frame.height > 0 && e.frame.intersects(targetRect)
+            let f = e.frame
+            return e.hasContent
+                && !f.isNull && !f.isInfinite
+                && f.minX.isFinite && f.minY.isFinite && f.width.isFinite && f.height.isFinite
+                && f.width > 0 && f.height > 0 && f.intersects(targetRect)
         }
         let sorted = hits.sorted { a, b in
             let x = a.element, y = b.element
             if (x.sourceTag != nil) != (y.sourceTag != nil) { return x.sourceTag != nil }
+            let xDep = isDeprioritizedChromeOrBackdrop(x), yDep = isDeprioritizedChromeOrBackdrop(y)
+            if xDep != yDep { return !xDep }
             let xc = x.frame.contains(center), yc = y.frame.contains(center)
             if xc != yc { return xc }
             let xa = x.frame.width * x.frame.height, ya = y.frame.width * y.frame.height
@@ -781,7 +834,13 @@ enum XCLoomPinHitResolver {
     }
 
     static func dedupKey(_ e: XCLoomPinHitElement) -> String {
-        func q(_ v: CGFloat) -> Int { Int((v * 100).rounded()) }
+        func q(_ v: CGFloat) -> Int {
+            guard v.isFinite else { return 0 }
+            let scaled = (v * 100).rounded()
+            guard scaled.isFinite else { return 0 }
+            let limit: CGFloat = 1_000_000_000
+            return Int(min(max(scaled, -limit), limit))
+        }
         let f = e.frame
         return "\(e.label ?? "")\u{1F}\(e.identifier ?? "")\u{1F}\(q(f.minX)),\(q(f.minY)),\(q(f.width)),\(q(f.height))"
     }
@@ -793,8 +852,9 @@ enum XCLoomPinHitResolver {
         guard !secretFrames.isEmpty else { return elements }
         return elements.map { e in
             let overlaps = secretFrames.contains { f in
+                guard !f.isNull, !f.isInfinite, !e.frame.isNull, !e.frame.isInfinite else { return false }
                 let i = f.intersection(e.frame)
-                return !i.isNull && i.width > 0 && i.height > 0
+                return !i.isNull && !i.isInfinite && i.width > 0 && i.height > 0
             }
             guard e.value != nil, overlaps else { return e }
             return XCLoomPinHitElement(

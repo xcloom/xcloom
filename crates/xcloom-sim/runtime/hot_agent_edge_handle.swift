@@ -142,10 +142,15 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
     private let scrubSaltKey = SymmetricKey(size: .bits256)
     #endif
 
-    /// Opt-in network/breadcrumb recording (`false` by default unless `XCLOOM_NET_RECORD=1` or explicitly enabled).
-    public var isRecordingEnabled: Bool = XCLoomHotAgent.isTruthyFlag(
+    private var _isRecordingEnabled: Bool = XCLoomHotAgent.isTruthyFlag(
         XCLoomHotAgent.resolveConfigString("XCLOOM_NET_RECORD", plistAliases: ["XCLoomNetRecord"])
     )
+
+    /// Opt-in network/breadcrumb recording (`false` by default unless `XCLOOM_NET_RECORD=1` or explicitly enabled).
+    public var isRecordingEnabled: Bool {
+        get { lock.withLock { _isRecordingEnabled } }
+        set { lock.withLock { _isRecordingEnabled = newValue } }
+    }
 
     private init() {}
 
@@ -176,7 +181,7 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
         breadcrumbs.removeAll()
         exchanges.removeAll()
         lastFrozen = nil
-        isRecordingEnabled = enableRecording
+        _isRecordingEnabled = enableRecording
         lock.unlock()
     }
 
@@ -451,7 +456,9 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
         return value
     }
 
-    private func scrubStringValue(_ value: String, redactedCounter: inout Int) -> String {
+    private static let maxScrubDepth = 32
+
+    private func scrubStringValue(_ value: String, redactedCounter: inout Int, depth: Int = 0) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("XCLOOM_REDACTED_") || trimmed.hasPrefix("XCLOOM_KC_SHADOW_") {
             return value
@@ -468,20 +475,37 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
                 return scrubUrlOrPathAndQuery(value, redactedCounter: &redactedCounter)
             }
         }
-        // Scrub embedded JSON inside SSE data strings
-        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
-           let subData = trimmed.data(using: .utf8),
-           let subObj = try? JSONSerialization.jsonObject(with: subData) {
-            let scrubbedSub = scrubJsonAny(subObj, redactedCounter: &redactedCounter)
-            if let encoded = try? JSONSerialization.data(withJSONObject: scrubbedSub, options: [.sortedKeys]),
-               let str = String(data: encoded, encoding: .utf8) {
-                return str
+        // Scrub embedded JSON inside SSE data strings (fail-closed at max recursion depth).
+        let looksLikeJsonContainer = (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
+            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
+        if looksLikeJsonContainer {
+            if depth >= Self.maxScrubDepth {
+                redactedCounter += 1
+                return "XCLOOM_REDACTED_MAX_DEPTH"
+            }
+            if let subData = trimmed.data(using: .utf8),
+               let subObj = try? JSONSerialization.jsonObject(with: subData) {
+                let scrubbedSub = scrubJsonAny(subObj, redactedCounter: &redactedCounter, depth: depth + 1)
+                if let encoded = xcSafeJSONData(scrubbedSub, options: [.sortedKeys]),
+                   let str = String(data: encoded, encoding: .utf8) {
+                    return str
+                }
             }
         }
         return value
     }
 
-    private func scrubJsonAny(_ anyVal: Any, redactedCounter: inout Int) -> Any {
+    private func scrubJsonAny(_ anyVal: Any, redactedCounter: inout Int, depth: Int = 0) -> Any {
+        if depth >= Self.maxScrubDepth {
+            if anyVal is [String: Any] || anyVal is [Any] {
+                redactedCounter += 1
+                return "XCLOOM_REDACTED_MAX_DEPTH"
+            }
+            if let s = anyVal as? String {
+                return scrubStringValue(s, redactedCounter: &redactedCounter, depth: Self.maxScrubDepth)
+            }
+            return anyVal
+        }
         if let dict = anyVal as? [String: Any] {
             var out: [String: Any] = [:]
             out.reserveCapacity(dict.count)
@@ -509,16 +533,16 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
                         out[k] = strVal
                     }
                 } else {
-                    out[k] = scrubJsonAny(v, redactedCounter: &redactedCounter)
+                    out[k] = scrubJsonAny(v, redactedCounter: &redactedCounter, depth: depth + 1)
                 }
             }
             return out
         }
         if let arr = anyVal as? [Any] {
-            return arr.map { scrubJsonAny($0, redactedCounter: &redactedCounter) }
+            return arr.map { scrubJsonAny($0, redactedCounter: &redactedCounter, depth: depth + 1) }
         }
         if let s = anyVal as? String {
-            return scrubStringValue(s, redactedCounter: &redactedCounter)
+            return scrubStringValue(s, redactedCounter: &redactedCounter, depth: depth + 1)
         }
         return anyVal
     }
@@ -558,7 +582,7 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
         var redactedCount = 0
         if let parsed = try? JSONSerialization.jsonObject(with: workingData) {
             let scrubbedObj = scrubJsonAny(parsed, redactedCounter: &redactedCount)
-            if let encoded = try? JSONSerialization.data(withJSONObject: scrubbedObj, options: [.sortedKeys]) {
+            if let encoded = xcSafeJSONData(scrubbedObj, options: [.sortedKeys]) {
                 let text = String(decoding: encoded, as: UTF8.self)
                 let totalMarkers = max(redactedCount, text.components(separatedBy: "XCLOOM_REDACTED_").count - 1)
                 return (encoded, totalMarkers)
@@ -635,7 +659,7 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
             "network_exchanges": encodedExchanges,
             "ui_breadcrumbs": (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(frozenBreadcrumbs))) ?? []
         ]
-        let rawJson = (try? JSONSerialization.data(withJSONObject: rawCapsuleDict, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let rawJson = xcSafeJSONData(rawCapsuleDict, options: [.sortedKeys]) ?? Data("{}".utf8)
         let (scrubbedData, jsonRedactedCount) = scrubJsonBytes(rawJson)
         let redactedCount = jsonRedactedCount + preBodyRedactions
 

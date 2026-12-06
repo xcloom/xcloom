@@ -383,10 +383,10 @@ struct HotAgentRuntimeOracleDriver {
                     "branch_id": agent.currentBranchId,
                     "restore_failure": agent.lastBranchRestoreFailure ?? NSNull(),
                     "host_uuid": XCLoomColdLaunchBranchConfig.currentHostMachOUUID() ?? NSNull(),
-                    "api_base_url": getenv("XCLOOM_API_BASE_URL").map { String(cString: $0) as Any } ?? NSNull(),
-                    "api_rewrite_hosts_env": getenv("XCLOOM_API_REWRITE_HOSTS").map { String(cString: $0) as Any } ?? NSNull(),
-                    "active_branch_env": getenv("XCLOOM_ACTIVE_BRANCH_ID").map { String(cString: $0) as Any } ?? NSNull(),
-                    "backend_url_env": getenv("XCLOOM_BRANCH_BACKEND_URL").map { String(cString: $0) as Any } ?? NSNull(),
+                    "api_base_url": XCLoomRuntimeConfigStore.shared.apiBaseUrl ?? NSNull(),
+                    "api_rewrite_hosts_env": XCLoomRuntimeConfigStore.shared.apiRewriteHostsString ?? NSNull(),
+                    "active_branch_env": XCLoomRuntimeConfigStore.shared.activeBranchId ?? NSNull(),
+                    "backend_url_env": XCLoomRuntimeConfigStore.shared.branchBackendUrl ?? NSNull(),
                 ])
             case "save_pairing_config":
                 let cfg = XCLoomTunnelPairingConfig(

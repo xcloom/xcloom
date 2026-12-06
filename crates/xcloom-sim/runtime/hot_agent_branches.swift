@@ -65,7 +65,7 @@ func xcloomWriteProtected(_ data: Data, to url: URL) -> Bool {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return true
     } catch {
-        NSLog("[XCLoomHotAgent] cannot write \(url.lastPathComponent): \(error)")
+        NSLog("[XCLoomHotAgent] cannot write %@: %@", url.lastPathComponent, "\(error)")
         return false
     }
 }
@@ -174,11 +174,22 @@ enum XCLoomSceneURLHook {
     nonisolated(unsafe) private static var hookedClasses: Set<ObjectIdentifier> = []
     nonisolated(unsafe) private static var setterHooked: Set<ObjectIdentifier> = []
 
+    /// Safely narrows an Objective-C object to `NSObject` without sending `isKindOfClass:`
+    /// (which throws `NSInvalidArgumentException` / aborts on `NSProxy` subclasses).
+    private static func asSafeNSObject(_ raw: AnyObject?) -> NSObject? {
+        guard let obj = raw,
+              let cls = object_getClass(obj),
+              cls is NSObject.Type else {
+            return nil
+        }
+        return obj as? NSObject
+    }
+
     static func urls(fromContexts raw: Any?) -> [(context: AnyObject, url: URL)] {
         guard let set = raw as? NSSet else { return [] }
         return set.allObjects.compactMap { item in
-            let obj = item as AnyObject
-            guard obj.responds(to: NSSelectorFromString("URL")),
+            guard let obj = asSafeNSObject(item as AnyObject),
+                  obj.responds(to: NSSelectorFromString("URL")),
                   let url = obj.value(forKey: "URL") as? URL else { return nil }
             return (obj, url)
         }
@@ -205,13 +216,14 @@ enum XCLoomSceneURLHook {
     /// an inherited one is called the same way from a method added to `cls`; when none exists the
     /// added method only routes the agent's links.
     static func hookDelegateClass(_ cls: AnyClass) {
+        guard cls is NSObject.Type else { return }
         let key = ObjectIdentifier(cls)
         let fresh = lock.withLock { hookedClasses.insert(key).inserted }
         guard fresh else { return }
 
-        typealias OpenFn = @convention(c) (AnyObject, Selector, AnyObject, NSSet) -> Void
+        typealias OpenFn = @convention(c) (AnyObject, Selector, AnyObject?, NSSet?) -> Void
         let openOriginal = class_getInstanceMethod(cls, openURLContextsSelector).map(method_getImplementation)
-        let openBlock: @convention(block) (AnyObject, AnyObject, NSSet) -> Void = { obj, scene, contexts in
+        let openBlock: @convention(block) (AnyObject, AnyObject?, NSSet?) -> Void = { obj, scene, contexts in
             let kept = routeContexts(contexts)
             if kept.count > 0, let imp = openOriginal {
                 unsafeBitCast(imp, to: OpenFn.self)(obj, openURLContextsSelector, scene, kept)
@@ -219,13 +231,14 @@ enum XCLoomSceneURLHook {
         }
         install(cls, openURLContextsSelector, imp_implementationWithBlock(openBlock), "v@:@@")
 
-        typealias ConnectFn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject, AnyObject) -> Void
+        typealias ConnectFn = @convention(c) (AnyObject, Selector, AnyObject?, AnyObject?, AnyObject?) -> Void
         let connectOriginal = class_getInstanceMethod(cls, willConnectSelector).map(method_getImplementation)
-        let connectBlock: @convention(block) (AnyObject, AnyObject, AnyObject, AnyObject) -> Void = { obj, scene, session, options in
+        let connectBlock: @convention(block) (AnyObject, AnyObject?, AnyObject?, AnyObject?) -> Void = { obj, scene, session, options in
             // Cold launch: the link arrives in the connection options. They cannot be rebuilt
             // without it, so the app's willConnect still receives the same options.
-            if options.responds(to: NSSelectorFromString("URLContexts")) {
-                _ = routeContexts(options.value(forKey: "URLContexts"))
+            if let optObj = asSafeNSObject(options),
+               optObj.responds(to: NSSelectorFromString("URLContexts")) {
+                _ = routeContexts(optObj.value(forKey: "URLContexts"))
             }
             if let imp = connectOriginal {
                 unsafeBitCast(imp, to: ConnectFn.self)(obj, willConnectSelector, scene, session, options)
@@ -242,6 +255,7 @@ enum XCLoomSceneURLHook {
 
     /// Wrap a delegate setter (`setDelegate:`) on `cls` so each assigned delegate class is hooked.
     static func hookDelegateSetter(on cls: AnyClass, selector sel: Selector = NSSelectorFromString("setDelegate:")) {
+        guard cls is NSObject.Type else { return }
         let key = ObjectIdentifier(cls)
         let fresh = lock.withLock { setterHooked.insert(key).inserted }
         guard fresh, let method = class_getInstanceMethod(cls, sel) else { return }
@@ -257,7 +271,8 @@ enum XCLoomSceneURLHook {
     }
 
     static func hookDelegate(of scene: AnyObject?) {
-        guard let scene = scene, scene.responds(to: NSSelectorFromString("delegate")),
+        guard let scene = asSafeNSObject(scene),
+              scene.responds(to: NSSelectorFromString("delegate")),
               let d = scene.value(forKey: "delegate") as AnyObject?,
               let dcls = object_getClass(d) else { return }
         hookDelegateClass(dcls)
@@ -283,8 +298,9 @@ enum XCLoomSceneURLHook {
     /// Reached through the runtime so it is safe before `UIApplicationMain` created the app.
     static func hookConnectedScenes() {
         #if canImport(UIKit) && !os(watchOS)
-        guard let app = UIApplication.perform(NSSelectorFromString("sharedApplication"))?
-                .takeUnretainedValue() as AnyObject?,
+        guard let rawApp = UIApplication.perform(NSSelectorFromString("sharedApplication"))?
+                .takeUnretainedValue(),
+              let app = asSafeNSObject(rawApp),
               app.responds(to: NSSelectorFromString("connectedScenes")),
               let scenes = app.value(forKey: "connectedScenes") as? NSSet else { return }
         for scene in scenes.allObjects {
@@ -523,7 +539,7 @@ enum XCLoomBranchRestore {
         if XCLoomBranchRuntimeCall.isAvailable {
             if let hosts = XCLoomColdLaunchBranchConfig.normalizeApiRewriteHosts(cfg.apiRewriteHosts),
                !hosts.isEmpty {
-                setenv("XCLOOM_API_REWRITE_HOSTS", hosts.joined(separator: ","), 1)
+                XCLoomRuntimeConfigStore.shared.setApiRewriteHosts(hosts)
             }
             return XCLoomBranchRuntimeCall.switchTo(
                 branchId: cfg.branchId, dylibPath: path, sandboxDir: cfg.sandboxDir, apiBaseUrl: cfg.apiBaseUrl
@@ -562,6 +578,32 @@ enum XCLoomBranchRuntimeCall {
         }
         let s = String(cString: cStr)
         return s.isEmpty ? nil : s
+    }
+
+    /// Forward normalized `XCLOOM_API_REWRITE_HOSTS` to the C branch runtime's locked in-memory
+    /// buffer without touching `setenv`/`unsetenv`.
+    static func setApiRewriteHosts(_ hosts: String?) {
+        typealias SetHostsFn = @convention(c) (UnsafePointer<CChar>?) -> Void
+        guard let sym = dlsym(rtldDefault, "xcloom_branch_set_api_rewrite_hosts") else { return }
+        let fn = unsafeBitCast(sym, to: SetHostsFn.self)
+        if let hosts, !hosts.isEmpty {
+            hosts.withCString { fn($0) }
+        } else {
+            fn(nil)
+        }
+    }
+
+    /// Forward active tunnel relay URL to the C branch runtime's locked in-memory buffer so
+    /// dynamic pairing keeps C URLProtocol exclusions in sync without touching `setenv`.
+    static func setTunnelUrl(_ url: String?) {
+        typealias SetTunnelFn = @convention(c) (UnsafePointer<CChar>?) -> Void
+        guard let sym = dlsym(rtldDefault, "xcloom_branch_set_tunnel_url") else { return }
+        let fn = unsafeBitCast(sym, to: SetTunnelFn.self)
+        if let url, !url.isEmpty {
+            url.withCString { fn($0) }
+        } else {
+            fn(nil)
+        }
     }
 
     /// Switch to `branchId` (`dylibPath` nil returns to the installed code). Returns nil on

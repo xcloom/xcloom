@@ -115,6 +115,13 @@ enum XCLoomPairCode {
         return digits.count == length ? digits : nil
     }
 
+    /// Safely applies a `UITextField` `NSRange` replacement, returning `nil` for out-of-bounds
+    /// or invalid UTF-16 surrogate ranges instead of throwing `NSRangeException`.
+    static func proposedFieldText(current: String, range: NSRange, replacement: String) -> String? {
+        guard let swiftRange = Range(range, in: current) else { return nil }
+        return current.replacingCharacters(in: swiftRange, with: replacement)
+    }
+
     /// What the code field keeps from an edit: digits only, at most six.
     static func fieldText(_ raw: String) -> String {
         var kept = String.UnicodeScalarView()
@@ -286,7 +293,7 @@ enum XCLoomPairCodeExchange {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: ["code": digits])
+            request.httpBody = xcSafeJSONData(["code": digits])
             do {
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else { return .invalidResponse }
@@ -722,8 +729,10 @@ final class XCLoomDevPairSheetController: UIViewController, UIAdaptivePresentati
     func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
         guard textField === codeField else { return true }
         // Typed or pasted text with spaces or hyphens keeps only its digits, at most six.
-        let current = (textField.text ?? "") as NSString
-        let proposed = current.replacingCharacters(in: range, with: string)
+        let current = textField.text ?? ""
+        guard let proposed = XCLoomPairCode.proposedFieldText(current: current, range: range, replacement: string) else {
+            return false
+        }
         let kept = XCLoomPairCode.fieldText(proposed)
         if kept != proposed {
             textField.text = kept

@@ -57,9 +57,14 @@ extension XCLoomDevEdgeHandleController {
         currentPinSnapshotId = nil
         trimPinSnapshots()
         guard let appWin = XCLoomHotAgent.resolveActiveWindowContext().window,
-              appWin.bounds.width > 0, appWin.bounds.height > 0 else { return }
+              xcIsFiniteRect(appWin.bounds),
+              appWin.bounds.width >= 1, appWin.bounds.height >= 1 else { return }
+        let scale = XCLoomDevPinShot.captureScale(pointWidth: appWin.bounds.width)
+        guard scale.isFinite, scale > 0,
+              appWin.bounds.width * scale >= 1,
+              appWin.bounds.height * scale >= 1 else { return }
         let format = UIGraphicsImageRendererFormat()
-        format.scale = XCLoomDevPinShot.captureScale(pointWidth: appWin.bounds.width)
+        format.scale = scale
         format.opaque = true
         // Text inputs that hold text (passwords, codes, anything typed) are covered, not sent.
         let secrets = Self.textInputFrames(in: appWin).filter(\.holdsText).map(\.frame)
@@ -67,7 +72,10 @@ extension XCLoomDevEdgeHandleController {
             appWin.drawHierarchy(in: appWin.bounds, afterScreenUpdates: false)
             UIColor.systemGray3.setFill()
             for frame in secrets {
-                UIBezierPath(roundedRect: frame.insetBy(dx: -2, dy: -2), cornerRadius: 6).fill()
+                guard xcIsFiniteRect(frame), frame.width > 0, frame.height > 0 else { continue }
+                let padded = frame.insetBy(dx: -2, dy: -2)
+                guard xcIsFiniteRect(padded), padded.width > 0, padded.height > 0 else { continue }
+                UIBezierPath(roundedRect: padded, cornerRadius: 6).fill()
             }
         }
         pinSnapshotSeq += 1
@@ -94,19 +102,27 @@ extension XCLoomDevEdgeHandleController {
         let shots = XCLoomDevPinShot.groups(drafts).compactMap { group -> XCLoomDevPinShot? in
             guard let snap = pinSnapshots[group.snapshotId] else { return nil }
             let size = snap.image.size
+            let scale = snap.image.scale
+            guard size.width.isFinite, size.height.isFinite, scale.isFinite, scale > 0 else { return nil }
+            let pxW = (size.width * scale).rounded()
+            let pxH = (size.height * scale).rounded()
+            guard pxW.isFinite, pxH.isFinite, pxW >= 1, pxH >= 1 else { return nil }
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
-            let pixel = CGSize(width: (size.width * snap.image.scale).rounded(), height: (size.height * snap.image.scale).rounded())
+            let pixel = CGSize(width: pxW, height: pxH)
             let rendered = UIGraphicsImageRenderer(size: pixel, format: format).image { _ in
                 snap.image.draw(in: CGRect(origin: .zero, size: pixel))
                 let line = max(3, pixel.width / 160)
                 for index in group.indices {
+                    guard index >= 1, index <= drafts.count else { continue }
                     let r = drafts[index - 1].rect
+                    guard xcIsFiniteRect(r), r.width > 0, r.height > 0 else { continue }
                     let box = CGRect(x: r.minX * pixel.width, y: r.minY * pixel.height,
                                      width: r.width * pixel.width, height: r.height * pixel.height)
                         .insetBy(dx: -line * 1.5, dy: -line * 1.5)
-                    let path = UIBezierPath(roundedRect: box, cornerRadius: min(box.width, box.height) / 4)
+                    guard xcIsFiniteRect(box), box.width > 0, box.height > 0 else { continue }
+                    let path = UIBezierPath(roundedRect: box, cornerRadius: max(0, min(box.width, box.height) / 4))
                     UIColor.white.setStroke()
                     path.lineWidth = line + 3
                     path.stroke()
@@ -358,22 +374,28 @@ extension XCLoomDevEdgeHandleController {
         guard let pill = pendingPinsPill, let root = pill.superview else { return }
         let safe = root.safeAreaInsets
         let bounds = root.bounds
+        guard xcIsFiniteRect(bounds), bounds.width > 0, bounds.height > 0 else { return }
+        let availW = max(1, bounds.width - safe.left - safe.right - 16)
         let size = pill.systemLayoutSizeFitting(
-            CGSize(width: min(360, bounds.width - safe.left - safe.right - 16), height: UIView.layoutFittingCompressedSize.height),
+            CGSize(width: min(360, availW), height: UIView.layoutFittingCompressedSize.height),
             withHorizontalFittingPriority: .fittingSizeLevel,
             verticalFittingPriority: .fittingSizeLevel
         )
-        let width = min(size.width, bounds.width - safe.left - safe.right - 16)
-        let handle = handleView.frame
+        let width = max(1, min(size.width.isFinite ? size.width : availW, availW))
+        let height = max(1, size.height.isFinite ? size.height : 44)
+        let handle = xcIsFiniteRect(handleView.frame) ? handleView.frame : .zero
         let x = handleEdge == .right
             ? bounds.maxX - safe.right - 8 - width
             : bounds.minX + safe.left + 8
         var y = handle.maxY + 8
-        if y + size.height > bounds.maxY - safe.bottom - 8 {
-            y = handle.minY - 8 - size.height
+        if y + height > bounds.maxY - safe.bottom - 8 {
+            y = handle.minY - 8 - height
         }
         y = max(bounds.minY + safe.top + 8, y)
-        pill.frame = CGRect(x: x, y: y, width: width, height: size.height)
+        let frame = CGRect(x: x, y: y, width: width, height: height)
+        if xcIsFiniteRect(frame) {
+            pill.frame = frame
+        }
     }
 
     func pendingPinsPillAcceptsTouch(atWindowPoint point: CGPoint) -> Bool {

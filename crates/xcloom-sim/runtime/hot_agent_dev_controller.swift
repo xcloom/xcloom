@@ -599,13 +599,18 @@ public final class XCLoomDevEdgeHandleController: NSObject {
     /// Shake-to-undo belongs to the app while one of its text inputs is editing.
     private func appHasActiveTextInput() -> Bool {
         guard let appWindow = XCLoomHotAgent.resolveActiveWindowContext().window else { return false }
-        func search(_ view: UIView) -> Bool {
+        var seen = Set<ObjectIdentifier>()
+        var visited = 0
+        func search(_ view: UIView, depth: Int) -> Bool {
+            guard depth <= 64, visited < Self.hitWalkMaxNodes,
+                  seen.insert(ObjectIdentifier(view)).inserted else { return false }
+            visited += 1
             if view.isFirstResponder, view is UITextInput {
                 return true
             }
-            return view.subviews.contains(where: search)
+            return view.subviews.contains { search($0, depth: depth + 1) }
         }
-        return search(appWindow)
+        return search(appWindow, depth: 0)
     }
 
     // MARK: - Modes, key window and presentation
@@ -720,9 +725,13 @@ public final class XCLoomDevEdgeHandleController: NSObject {
     /// Width of a card on a wide canvas: `preferred`, narrowed to fit beside the fold.
     func wideCardWidth(_ preferred: CGFloat) -> CGFloat {
         let canvasWidth = rootViewController.view.bounds.width
-        let width = min(preferred, max(320, canvasWidth - 48))
-        guard let region = foldCardRegion(width: width) else { return width }
-        return min(width, region.width - 2 * XCLoomDevFold.cardMargin)
+        let safePreferred = (preferred.isFinite && preferred > 0) ? preferred : 320
+        let safeCanvas = canvasWidth.isFinite ? canvasWidth : safePreferred + 48
+        let width = min(safePreferred, max(320, safeCanvas - 48))
+        guard let region = foldCardRegion(width: width), xcIsFiniteRect(region) else { return max(1, width) }
+        let available = region.width - 2 * XCLoomDevFold.cardMargin
+        guard available.isFinite, available > 0 else { return max(1, width) }
+        return max(1, min(width, available))
     }
 
     func presentAsSheet(
@@ -744,10 +753,19 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         let anchorToHandle = foldRegion == nil && anchorToHandleOnWideCanvas
             && !handleView.isHidden && handleView.superview != nil
         let region = foldRegion ?? root.bounds.inset(by: root.safeAreaInsets)
-        let maxCardH = foldRegion != nil
-            ? region.height - 2 * XCLoomDevFold.cardMargin
-            : anchorToHandle ? max(300, region.height - 24) : max(340, root.bounds.height - 96)
-        viewController.preferredContentSize = CGSize(width: width, height: min(cardSize.height, maxCardH))
+        let safeRegion = xcIsFiniteRect(region) ? region : root.bounds
+        let maxCardH: CGFloat
+        if foldRegion != nil {
+            let availH = safeRegion.height - 2 * XCLoomDevFold.cardMargin
+            maxCardH = (availH.isFinite && availH > 0) ? availH : max(1, root.bounds.height - 96)
+        } else if anchorToHandle {
+            maxCardH = max(300, safeRegion.height - 24)
+        } else {
+            maxCardH = max(340, root.bounds.height - 96)
+        }
+        let safeW = (width.isFinite && width > 0) ? width : 320
+        let safeH = (cardSize.height.isFinite && maxCardH.isFinite) ? max(1, min(cardSize.height, maxCardH)) : 340
+        viewController.preferredContentSize = CGSize(width: safeW, height: safeH)
         if foldRegion != nil {
             let transitioning = XCLoomDevFoldCardTransitioning { [weak self] width in
                 self?.foldCardRegion(width: width)
@@ -915,8 +933,9 @@ public final class XCLoomDevEdgeHandleController: NSObject {
     /// The app's own window (never the overlay) drawn as it is now, or nil when it has no size.
     private static func renderAppWindowPNG(explicitWindow: UIWindow? = nil) -> Data? {
         guard let appWin = explicitWindow ?? XCLoomHotAgent.resolveActiveWindowContext().window,
-              appWin.bounds.width > 0,
-              appWin.bounds.height > 0 else {
+              xcIsFiniteRect(appWin.bounds),
+              appWin.bounds.width >= 1,
+              appWin.bounds.height >= 1 else {
             return nil
         }
         let renderer = UIGraphicsImageRenderer(bounds: appWin.bounds)
@@ -1379,7 +1398,11 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         route: String
     ) -> XCLoomPinHitContext {
         let wb = appWindow.bounds
-        guard wb.width > 0, wb.height > 0 else { return XCLoomPinHitContext(elements: [], route: route) }
+        guard xcIsFiniteRect(wb), wb.width > 0, wb.height > 0 else { return XCLoomPinHitContext(elements: [], route: route) }
+        guard normalizedRect.x.isFinite, normalizedRect.y.isFinite,
+              normalizedRect.width.isFinite, normalizedRect.height.isFinite else {
+            return XCLoomPinHitContext(elements: [], route: route)
+        }
         let target = CGRect(x: normalizedRect.x, y: normalizedRect.y, width: normalizedRect.width, height: normalizedRect.height)
         let targetInWindow = CGRect(
             x: wb.minX + target.minX * wb.width,
@@ -1390,10 +1413,13 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         let screenSpace = appWindow.screen.coordinateSpace
         var found: [XCLoomPinHitElement] = []
         var visited = 0
+        var seenAxIds = Set<ObjectIdentifier>()
         var secretFrames = Self.textInputFrames(in: appWindow).map(\.frame)
         func normalized(_ f: CGRect) -> CGRect {
-            CGRect(x: (f.minX - wb.minX) / wb.width, y: (f.minY - wb.minY) / wb.height,
-                   width: f.width / wb.width, height: f.height / wb.height)
+            guard xcIsFiniteRect(f) else { return .zero }
+            let n = CGRect(x: (f.minX - wb.minX) / wb.width, y: (f.minY - wb.minY) / wb.height,
+                           width: f.width / wb.width, height: f.height / wb.height)
+            return xcFiniteRect(n)
         }
 
         // Records `obj` when it touches the circle; returns the source tag its children inherit.
@@ -1404,9 +1430,10 @@ public final class XCLoomDevEdgeHandleController: NSObject {
             inherited: XCLoomResolvedSourceTag?,
             hidesText: Bool
         ) -> XCLoomResolvedSourceTag? {
-            let ident = (obj as? UIAccessibilityIdentification)?.accessibilityIdentifier
+            let rawIdent = XCLoomHotAgent.extractAccessibilityIdentifier(obj)
+            let ident: String? = rawIdent.isEmpty ? nil : rawIdent
             let tag = XCLoomResolvedSourceTag.parse(fromIdentifier: ident) ?? inherited
-            guard frame.width > 0, frame.height > 0, frame.intersects(targetInWindow) else { return tag }
+            guard xcIsFiniteRect(frame), frame.width > 0, frame.height > 0, frame.intersects(targetInWindow) else { return tag }
             var label = obj.accessibilityLabel
             if label?.isEmpty ?? true {
                 if let l = obj as? UILabel {
@@ -1441,27 +1468,35 @@ public final class XCLoomDevEdgeHandleController: NSObject {
             guard depth <= Self.hitWalkMaxDepth, visited < Self.hitWalkMaxNodes else { return }
             func visit(_ child: Any) {
                 guard let element = child as? NSObject, !(element is UIView) else { return }
-                visited += 1
+                guard seenAxIds.insert(ObjectIdentifier(element)).inserted else { return }
                 let hides = Self.hidesText(element)
-                let frame = appWindow.convert(element.accessibilityFrame, from: screenSpace)
-                if hides { secretFrames.append(frame) }
+                let rawAxFrame = element.accessibilityFrame
+                let frame: CGRect = xcIsFiniteRect(rawAxFrame)
+                    ? xcFiniteRect(appWindow.convert(rawAxFrame, from: screenSpace))
+                    : .zero
+                if hides && frame.width > 0 && frame.height > 0 { secretFrames.append(frame) }
                 let childTag = record(element, frame: frame, depth: depth, inherited: tag, hidesText: hides)
                 if !hides {
                     walkAccessibility(element, depth: depth + 1, tag: childTag)
                 }
             }
-            if let listed = obj.accessibilityElements {
-                for child in listed {
+            if let listed = obj.accessibilityElements, !listed.isEmpty {
+                let cap = min(listed.count, Self.hitWalkMaxAxChildren)
+                for index in 0..<cap {
                     guard visited < Self.hitWalkMaxNodes else { return }
-                    visit(child)
+                    visited += 1
+                    visit(listed[index])
                 }
                 return
             }
             let count = obj.accessibilityElementCount()
             guard count > 0, count != NSNotFound else { return }
-            // One child at a time, so a large container is not read past the node limit.
-            for index in 0..<count {
+            let cap = min(count, Self.hitWalkMaxAxChildren)
+            // One child at a time, counting every iteration before filtering nil/UIView so a
+            // virtualized container cannot spin until watchdog kill.
+            for index in 0..<cap {
                 guard visited < Self.hitWalkMaxNodes else { return }
+                visited += 1
                 if let child = obj.accessibilityElement(at: index) {
                     visit(child)
                 }
@@ -1473,9 +1508,15 @@ public final class XCLoomDevEdgeHandleController: NSObject {
                   !v.isHidden, v.alpha > 0.001 else { return }
             visited += 1
             let hides = Self.hidesText(v)
-            let ownTag = record(v, frame: appWindow.convert(v.bounds, from: v), depth: depth, inherited: tag, hidesText: hides)
+            let frame = xcFiniteRect(appWindow.convert(v.bounds, from: v))
+            let ownTag = record(v, frame: frame, depth: depth, inherited: tag, hidesText: hides)
             // A text input's field editor, text view and accessibility children hold its text.
             if hides { return }
+            if XCLoomHotAgent.isSwiftUIHostingViewClass(type(of: v)),
+               (v.accessibilityElements?.isEmpty ?? true),
+               v.accessibilityElementCount() <= 0 {
+                XCLoomHotAgent.enableSwiftUIAccessibilityIfNeeded(v)
+            }
             walkAccessibility(v, depth: depth + 1, tag: ownTag)
             for sub in v.subviews {
                 walkView(sub, depth: depth + 1, tag: ownTag)
@@ -1518,10 +1559,14 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         var frames: [(frame: CGRect, holdsText: Bool)] = []
         var visited = 0
         func walk(_ v: UIView, depth: Int) {
-            guard depth <= hitWalkMaxDepth, visited < hitWalkMaxNodes else { return }
+            guard depth <= hitWalkMaxDepth, visited < hitWalkMaxNodes,
+                  !v.isHidden, v.alpha > 0.001 else { return }
             visited += 1
             if hidesText(v) {
-                frames.append((appWindow.convert(v.bounds, from: v), (v as? UIKeyInput)?.hasText ?? true))
+                let frame = appWindow.convert(v.bounds, from: v)
+                if xcIsFiniteRect(frame), frame.width > 0, frame.height > 0 {
+                    frames.append((frame, (v as? UIKeyInput)?.hasText ?? true))
+                }
                 return
             }
             for sub in v.subviews {
@@ -1534,6 +1579,7 @@ public final class XCLoomDevEdgeHandleController: NSObject {
 
     static let hitWalkMaxDepth = 32
     static let hitWalkMaxNodes = 1500
+    static let hitWalkMaxAxChildren = 200
 
     static func hitTraitNames(_ traits: UIAccessibilityTraits) -> [String] {
         let table: [(UIAccessibilityTraits, String)] = [

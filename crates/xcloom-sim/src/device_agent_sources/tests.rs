@@ -1005,3 +1005,462 @@ fn dev_overlay_motion_and_materials_go_through_the_style_module() {
         );
     }
 }
+
+#[test]
+fn hot_agent_runtime_hardening_invariants() {
+    let core = include_str!("../../runtime/hot_agent_core.swift");
+    let branches = include_str!("../../runtime/hot_agent_branches.swift");
+    let pin = include_str!("../../runtime/hot_agent_dev_pin.swift");
+    let edge = include_str!("../../runtime/hot_agent_edge_handle.swift");
+    let controller = include_str!("../../runtime/hot_agent_dev_controller.swift");
+    let ocr = include_str!("../../runtime/xcloom_ocr.swift");
+    let runner = include_str!("../../runtime/xctest_runner.swift");
+
+    // P0-4: zero setenv/unsetenv/getenv in the assembled Swift runtime (CFNetwork / background threads
+    // read exclusively from the NSLock-protected XCLoomRuntimeConfigStore).
+    for (name, src) in HOT_AGENT_PARTS {
+        assert!(
+            !src.contains("setenv(") && !src.contains("unsetenv(") && !src.contains("getenv("),
+            "{name} must not call setenv/unsetenv/getenv directly (use XCLoomRuntimeConfigStore)"
+        );
+    }
+    assert!(core.contains("final class XCLoomRuntimeConfigStore"));
+
+    // P0-1: safe JSON serialization helpers in all three Swift runtime targets.
+    assert!(core.contains("func xcSafeJSONData("));
+    assert!(core.contains("JSONSerialization.isValidJSONObject("));
+    assert!(ocr.contains("JSONSerialization.isValidJSONObject("));
+    assert!(runner.contains("JSONSerialization.isValidJSONObject("));
+
+    // P0-2: exact SwiftUI _UIHostingView & ViewGraph verification before raw swiftcall.
+    assert!(core.contains("static func isSwiftUIHostingViewClass("));
+    assert!(core.contains("static func unwrapSwiftUIViewGraphObject("));
+    assert!(core.contains("static func findGraphObject("));
+
+    // P0-3: bounded accessibility walk with cycle detection.
+    assert!(controller.contains("hitWalkMaxAxChildren"));
+    assert!(controller.contains("seenAxIds"));
+
+    // P1-5: no format-string interpolation in NSLog.
+    assert!(!core.contains("NSLog(\"[XCLoomHotAgent] cannot persist \\("));
+    assert!(!branches.contains("NSLog(\"[XCLoomHotAgent] cannot write \\("));
+
+    // P1-8 & P2: bounded JSON scrub recursion, locked isRecordingEnabled, safe Dictionary init.
+    assert!(edge.contains("maxScrubDepth"));
+    assert!(edge.contains("private var _isRecordingEnabled"));
+    assert!(!pin.contains("Dictionary(uniqueKeysWithValues:"));
+}
+
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn device_hot_agent_negative_fixtures_zero_crash_oracle() {
+    let tmp = TempDir::new().unwrap();
+    let agent_swift = tmp.path().join("XCLoomDeviceAppHotAgent.swift");
+    write_device_app_hot_agent_swift(&agent_swift).unwrap();
+
+    let harness_swift = tmp.path().join("HardeningOracleMain.swift");
+    let harness_bin = tmp.path().join("HardeningOracleMain");
+    let harness_src = r##"import Foundation
+import CryptoKit
+import Network
+import SwiftUI
+import AppKit
+import ObjectiveC.runtime
+
+final class FakeViewGraph {}
+
+final class FakeHostingWithNilGraph {
+    var viewGraph: FakeViewGraph? = nil
+    var viewGraphHost: FakeHostBox? = nil
+}
+
+final class FakeHostBox {
+    var viewGraph: Any? = nil
+}
+
+final class FakeHostingWithValueGraph {
+    var viewGraph: Int = 42
+}
+
+final class FakeHostingWithNSNullGraph {
+    var viewGraph: AnyObject = NSNull()
+}
+
+final class FakeHostingWithWrongClassGraph {
+    var viewGraph: FakeViewGraph = FakeViewGraph()
+}
+
+final class MyCustomUIHostingView: NSObject {}
+
+final class PureSwiftNotNSObject {}
+
+final class RecordingSceneDelegate: NSObject {
+    @objc var openCalls = 0
+    @objc var connectCalls = 0
+    @objc func scene(_ scene: AnyObject?, openURLContexts contexts: NSSet?) {
+        openCalls += 1
+    }
+    @objc func scene(_ scene: AnyObject?, willConnectToSession session: AnyObject?, options: AnyObject?) {
+        connectCalls += 1
+    }
+}
+
+final class FakeSceneWithProxyDelegate: NSObject {
+    @objc var delegate: AnyObject?
+    init(delegate: AnyObject?) {
+        self.delegate = delegate
+    }
+}
+
+final class RecordingProtocolClient: NSObject, URLProtocolClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var _beforeStop = 0
+    private var _afterStop = 0
+
+    var callbacksBeforeStop: Int { lock.withLock { _beforeStop } }
+    var callbacksAfterStop: Int { lock.withLock { _afterStop } }
+
+    func markStopped() {
+        lock.withLock { stopped = true }
+    }
+
+    private func record() {
+        lock.withLock {
+            if stopped {
+                _afterStop += 1
+            } else {
+                _beforeStop += 1
+            }
+        }
+    }
+
+    func urlProtocol(_ protocol: URLProtocol, wasRedirectedTo request: URLRequest, redirectResponse response: URLResponse) { record() }
+    func urlProtocol(_ protocol: URLProtocol, cachedResponseIsValid cachedResponse: CachedURLResponse) { record() }
+    func urlProtocol(_ protocol: URLProtocol, didReceive response: URLResponse, cacheStoragePolicy policy: URLCache.StoragePolicy) { record() }
+    func urlProtocol(_ protocol: URLProtocol, didLoad data: Data) { record() }
+    func urlProtocolDidFinishLoading(_ protocol: URLProtocol) { record() }
+    func urlProtocol(_ protocol: URLProtocol, didFailWithError error: Error) { record() }
+    func urlProtocol(_ protocol: URLProtocol, didReceive challenge: URLAuthenticationChallenge) { record() }
+    func urlProtocol(_ protocol: URLProtocol, didCancel challenge: URLAuthenticationChallenge) { record() }
+}
+
+@main
+struct HardeningOracleMain {
+    nonisolated(unsafe) static var failures = 0
+
+    static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+        if ok {
+            print("ok \(name)")
+        } else {
+            failures += 1
+            print("FAIL \(name) \(detail())")
+        }
+    }
+
+    static func main() async {
+        // P0-1: xcSafeJSONData rejects NaN/Infinity without throwing NSInvalidArgumentException.
+        check("json-rejects-nan", xcSafeJSONData(["v": Double.nan]) == nil)
+        check("json-rejects-pos-inf", xcSafeJSONData(["v": Double.infinity]) == nil)
+        check("json-rejects-neg-inf", xcSafeJSONData(["v": -Double.infinity]) == nil)
+        check("json-accepts-sanitized", xcSafeJSONData(["v": xcFinite(Double.nan), "r": XCLoomDevPinLimits.finiteRectDict(.infinite)]) != nil)
+        check("finite-rect-null", xcFiniteRect(.null) == .zero && xcFiniteRect(.infinite) == .zero)
+        let badArtifact = await XCLoomHotAgent.shared.pushOrQueueDeviceArtifact(
+            payload: ["bad": Double.nan],
+            outboxPrefix: "bad_artifact"
+        )
+        check("artifact-rejects-nan-safely", !badArtifact.pushedOnline && badArtifact.outboxPath == nil)
+
+        // P0-2: findGraphObject never bridges Optional.none to NSNull, rejects non-SwiftUI types,
+        // AND positively resolves a real Apple SwiftUI ViewGraph from NSHostingView.
+        check("mirror-optional-none-nil", XCLoomHotAgent.findGraphObject(FakeHostingWithNilGraph()) == nil)
+        let nestedNil = FakeHostingWithNilGraph()
+        nestedNil.viewGraphHost = FakeHostBox()
+        check("mirror-nested-optional-none-nil", XCLoomHotAgent.findGraphObject(nestedNil) == nil)
+        check("mirror-value-type-nil", XCLoomHotAgent.findGraphObject(FakeHostingWithValueGraph()) == nil)
+        check("mirror-nsnull-nil", XCLoomHotAgent.findGraphObject(FakeHostingWithNSNullGraph()) == nil)
+        check("mirror-wrong-class-nil", XCLoomHotAgent.findGraphObject(FakeHostingWithWrongClassGraph()) == nil)
+        check("fake-uihostingview-rejected", !XCLoomHotAgent.isSwiftUIHostingViewClass(MyCustomUIHostingView.self))
+        let realGraphFound: Bool = await MainActor.run {
+            let hosting = NSHostingView(rootView: Text("hi"))
+            return XCLoomHotAgent.findGraphObject(hosting) != nil
+        }
+        check("mirror-real-swiftui-viewgraph-found", realGraphFound)
+
+        // P0-4: concurrent XCLoomRuntimeConfigStore writes vs URLProtocol reads never race or crash.
+        let store = XCLoomRuntimeConfigStore.shared
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for i in 0..<400 {
+                    if i % 2 == 0 {
+                        store.updateBranchRouting(
+                            activeBranchId: .some("branch-\(i)"),
+                            apiBaseUrl: .some("https://pr-\(i).preview.example"),
+                            branchBackendUrl: .some("https://pr-\(i).preview.example"),
+                            apiRewriteHosts: .some(["api.example.com", "*.staging.example.com"])
+                        )
+                    } else {
+                        store.clearBranchRouting()
+                    }
+                }
+            }
+            for _ in 0..<4 {
+                group.addTask {
+                    let testURL = URL(string: "https://api.example.com/v1/orders")!
+                    for _ in 0..<400 {
+                        if let base = XCLoomHotAgentApiRewriteProtocol.activeApiBaseUrl() {
+                            _ = XCLoomHotAgentApiRewriteProtocol.isHostAllowedForApiRewrite(testURL, apiBase: base)
+                        }
+                    }
+                }
+            }
+        }
+        store.clearBranchRouting()
+        check("config-store-concurrent-safe", store.apiBaseUrl == nil && store.apiRewriteHosts.isEmpty)
+
+        // P0-5: URLProtocol startLoading/stopLoading delivers ZERO URLProtocolClient callbacks after stopLoading().
+        let listenerQueue = DispatchQueue(label: "oracle.urlproto.server")
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: 0)
+        let listener = try! NWListener(using: params)
+        let boundPort: UInt16 = await withCheckedContinuation { cont in
+            let resumed = NSLock()
+            nonisolated(unsafe) var didResume = false
+            listener.stateUpdateHandler = { st in
+                if case .ready = st, let p = listener.port?.rawValue, p > 0 {
+                    let should = resumed.withLock { () -> Bool in
+                        if didResume { return false }
+                        didResume = true
+                        return true
+                    }
+                    if should { cont.resume(returning: p) }
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: listenerQueue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                    let hdr = Data("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 65536\r\n\r\n".utf8)
+                    let chunk = Data(repeating: 0x41, count: 4096)
+                    conn.send(content: hdr + chunk, completion: .contentProcessed { _ in
+                        for step in 1...6 {
+                            listenerQueue.asyncAfter(deadline: .now() + .milliseconds(step * 8)) {
+                                conn.send(content: chunk, completion: .contentProcessed { _ in
+                                    if step == 6 { conn.cancel() }
+                                })
+                            }
+                        }
+                    })
+                }
+            }
+            listener.start(queue: listenerQueue)
+        }
+        let streamReq = URLRequest(url: URL(string: "http://127.0.0.1:\(boundPort)/stream")!)
+        let preClient = RecordingProtocolClient()
+        let preStopped = XCLoomHotAgentApiRewriteProtocol(request: streamReq, cachedResponse: nil, client: preClient)
+        preStopped.stopLoading()
+        preClient.markStopped()
+        preStopped.startLoading()
+        preStopped.stopLoading()
+
+        let liveClient = RecordingProtocolClient()
+        let liveProto = XCLoomHotAgentApiRewriteProtocol(request: streamReq, cachedResponse: nil, client: liveClient)
+        liveProto.startLoading()
+        for _ in 0..<100 where liveClient.callbacksBeforeStop == 0 {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        liveProto.stopLoading()
+        liveClient.markStopped()
+        liveProto.stopLoading()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        listener.cancel()
+        check(
+            "urlprotocol-zero-callbacks-after-stop",
+            preClient.callbacksAfterStop == 0 && liveClient.callbacksBeforeStop > 0 && liveClient.callbacksAfterStop == 0,
+            "pre=\(preClient.callbacksAfterStop) before=\(liveClient.callbacksBeforeStop) after=\(liveClient.callbacksAfterStop)"
+        )
+
+        // P1-1: wholeSeconds clamps non-finite/negative/huge values.
+        check("whole-seconds-hardened",
+              XCLoomDevPinLimits.wholeSeconds(.nan) == 0
+              && XCLoomDevPinLimits.wholeSeconds(.infinity) == 0
+              && XCLoomDevPinLimits.wholeSeconds(-.infinity) == 0
+              && XCLoomDevPinLimits.wholeSeconds(1e25) == 86_400
+              && XCLoomDevPinLimits.wholeSeconds(42.8) == 42)
+
+        // P1-4: non-zero startIndex Data slices work cleanly in decryptFrameNoCommit & sliceChunks.
+        let client = try! XCLoomEdgeTunnelClient(
+            relayUrl: "http://127.0.0.1:8787",
+            roomId: "rm_slice_test",
+            roomToken: "rtk_slice_test",
+            pairSecret: "abcdefghijklmnopqrstuvwxyz012345",
+            pinnedHostPubkeyB64: nil
+        )
+        let key = SymmetricKey(size: .bits256)
+        let plaintext = Data("hello-nonzero-start-index".utf8)
+        let sealed = try! client.sealFrame(key: key, direction: 0x01, frameKind: 0x01, seq: 1, partIdx: 0, plaintext: plaintext)
+        var paddedSealed = Data([0x11, 0x22, 0x33, 0x44, 0x55])
+        paddedSealed.append(sealed)
+        let slicedSealed = paddedSealed.dropFirst(5)
+        check("slice-has-nonzero-start", slicedSealed.startIndex == 5)
+        let opened = try? client.decryptFrameNoCommit(
+            key: key,
+            direction: 0x01,
+            frameKind: 0x01,
+            seq: 1,
+            partIdx: 0,
+            ciphertextAndTag: slicedSealed
+        )
+        check("decrypt-nonzero-start-ok", opened == plaintext)
+
+        // Chunk slicing on non-zero startIndex Data slice (simulating incompressible dropFirst slice in pushPayload).
+        var rawBig = Data([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03])
+        let payloadBody = Data((0..<1000).map { UInt8(($0 * 73 + 19) & 0xff) })
+        rawBig.append(payloadBody)
+        let slicedPayload = rawBig.dropFirst(7)
+        check("chunk-slice-nonzero-start", slicedPayload.startIndex == 7)
+        let chunks = XCLoomEdgeTunnelClient.sliceChunks(from: slicedPayload, chunkSize: 128)
+        let joined = chunks.reduce(into: Data()) { $0.append($1) }
+        check("chunk-slice-roundtrip", joined == payloadBody && chunks.count == 8)
+
+        // P1-6 & P0-2: XCLoomSceneURLHook skips non-NSObject & real NSProxy classes/instances without sending isKindOfClass:.
+        XCLoomSceneURLHook.hookDelegateClass(PureSwiftNotNSObject.self)
+        XCLoomSceneURLHook.hookDelegateSetter(on: PureSwiftNotNSObject.self)
+        let proxyCls: AnyClass = objc_allocateClassPair(NSProxy.self, "XCLoomOracleTestProxy", 0)!
+        objc_registerClassPair(proxyCls)
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        let allocSel = Selector(("alloc"))
+        let allocImp = method_getImplementation(class_getClassMethod(NSProxy.self, allocSel)!)
+        let proxyObj = unsafeBitCast(allocImp, to: AllocFn.self)(proxyCls, allocSel).takeRetainedValue()
+        XCLoomSceneURLHook.hookDelegateClass(proxyCls)
+        XCLoomSceneURLHook.hookDelegateSetter(on: proxyCls)
+        XCLoomSceneURLHook.hookDelegate(of: proxyObj)
+        let fakeScene = FakeSceneWithProxyDelegate(delegate: proxyObj)
+        XCLoomSceneURLHook.hookDelegate(of: fakeScene)
+        XCLoomSceneURLHook.hookDelegateSetter(on: FakeSceneWithProxyDelegate.self)
+        fakeScene.delegate = proxyObj
+        XCLoomSceneURLHook.hookDelegateClass(RecordingSceneDelegate.self)
+        let del = RecordingSceneDelegate()
+        del.perform(XCLoomSceneURLHook.openURLContextsSelector, with: nil, with: nil)
+        typealias ConnectImp = @convention(c) (AnyObject, Selector, AnyObject?, AnyObject?, AnyObject?) -> Void
+        if let m = class_getInstanceMethod(RecordingSceneDelegate.self, XCLoomSceneURLHook.willConnectSelector) {
+            let fn = unsafeBitCast(method_getImplementation(m), to: ConnectImp.self)
+            fn(del, XCLoomSceneURLHook.willConnectSelector, nil, nil, nil)
+            fn(del, XCLoomSceneURLHook.willConnectSelector, nil, nil, proxyObj)
+        }
+        check("scene-hook-nil-and-nsproxy-safe", del.openCalls == 0 && del.connectCalls == 2)
+
+        // P1-7: XCLoomPairCode.proposedFieldText rejects out-of-bounds NSRange without throwing NSRangeException.
+        check("pair-range-nsnotfound", XCLoomPairCode.proposedFieldText(current: "123", range: NSRange(location: NSNotFound, length: 0), replacement: "4") == nil)
+        check("pair-range-oob-loc", XCLoomPairCode.proposedFieldText(current: "123", range: NSRange(location: 99, length: 1), replacement: "4") == nil)
+        check("pair-range-oob-len", XCLoomPairCode.proposedFieldText(current: "123", range: NSRange(location: 1, length: 99), replacement: "4") == nil)
+        check("pair-range-valid", XCLoomPairCode.proposedFieldText(current: "123", range: NSRange(location: 1, length: 1), replacement: "9") == "193")
+
+        // P1-8 / P1-2: deeply nested JSON + nested JSON-in-string fail CLOSED at maxScrubDepth without leaking secrets.
+        let deepMarker = "deep-placeholder-value-one"
+        let topAuthMarker = "top-auth-placeholder-value"
+        var deepObj: [String: Any] = ["token": deepMarker]
+        for i in 0..<80 {
+            deepObj = ["lvl_\(i)": deepObj]
+        }
+        deepObj["authorization"] = "Bearer \(topAuthMarker)"
+        let deepJson = try! JSONSerialization.data(withJSONObject: deepObj)
+        let (scrubbedDeep, redactedDeep) = XCLoomDeviceFlightRecorder.shared.scrubJsonBytes(deepJson)
+        let scrubbedStr = String(decoding: scrubbedDeep, as: UTF8.self)
+        check(
+            "scrub-deep-json-fail-closed",
+            !scrubbedDeep.isEmpty
+                && redactedDeep >= 2
+                && !scrubbedStr.contains(topAuthMarker)
+                && !scrubbedStr.contains(deepMarker)
+                && scrubbedStr.contains("XCLOOM_REDACTED_MAX_DEPTH"),
+            "redacted=\(redactedDeep)"
+        )
+
+        let nestedMarker = "nested-placeholder-value-two"
+        var nestedStr = "{\"secret\":\"\(nestedMarker)\"}"
+        for _ in 0..<8 {
+            let wrapped = try! JSONSerialization.data(withJSONObject: ["s": nestedStr])
+            nestedStr = String(decoding: wrapped, as: UTF8.self)
+        }
+        var deepWithEmbedded: [String: Any] = ["embedded": nestedStr]
+        for i in 0..<40 {
+            deepWithEmbedded = ["d_\(i)": deepWithEmbedded]
+        }
+        let nestedData = try! JSONSerialization.data(withJSONObject: deepWithEmbedded)
+        let (scrubbedNested, _) = XCLoomDeviceFlightRecorder.shared.scrubJsonBytes(nestedData)
+        let scrubbedNestedStr = String(decoding: scrubbedNested, as: UTF8.self)
+        check(
+            "scrub-deep-json-strings-fail-closed",
+            !scrubbedNested.isEmpty
+                && !scrubbedNestedStr.contains(nestedMarker)
+                && scrubbedNestedStr.contains("XCLOOM_REDACTED_MAX_DEPTH")
+        )
+
+        // Also hit scrubStringValue's own depth >= maxScrubDepth branch (container depth 31 -> string at depth 32).
+        let limitMarker = "atlimit-placeholder-value-three"
+        var stringAtLimit: [String: Any] = ["sse_data": "{\"secret\":\"\(limitMarker)\"}"]
+        for i in 0..<31 {
+            stringAtLimit = ["k_\(i)": stringAtLimit]
+        }
+        let limitData = try! JSONSerialization.data(withJSONObject: stringAtLimit)
+        let (scrubbedLimit, _) = XCLoomDeviceFlightRecorder.shared.scrubJsonBytes(limitData)
+        let scrubbedLimitStr = String(decoding: scrubbedLimit, as: UTF8.self)
+        check(
+            "scrub-string-at-depth-limit-fail-closed",
+            !scrubbedLimitStr.contains(limitMarker)
+                && scrubbedLimitStr.contains("XCLOOM_REDACTED_MAX_DEPTH")
+        )
+
+        // P2: Int.max milliseconds sleep does not overflow-trap.
+        let gate = XCLoomTunnelLifecycleGate()
+        let sleeper = Task { await gate.sleep(milliseconds: Int.max) }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        sleeper.cancel()
+        await sleeper.value
+        check("lifecycle-sleep-intmax-no-overflow", true)
+
+        if failures > 0 {
+            exit(1)
+        }
+    }
+}
+"##;
+    fs::write(&harness_swift, harness_src).unwrap();
+
+    let compile = Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "swiftc",
+            "-swift-version",
+            "6",
+            "-DDEBUG",
+            "-parse-as-library",
+            "-o",
+        ])
+        .arg(&harness_bin)
+        .arg(&agent_swift)
+        .arg(&harness_swift)
+        .output()
+        .expect("invoke macosx swiftc for hardening oracle");
+    assert!(
+        compile.status.success(),
+        "compiling HardeningOracleMain failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&harness_bin)
+        .env("XCLOOM_AGENT_STATE_DIR", tmp.path().join("agent_state"))
+        .env("XCLOOM_BRANCHES_STATE_DIR", tmp.path().join("branches_state"))
+        .env("XCLOOM_CHUNK_CACHE_DIR", tmp.path().join("chunk_cache"))
+        .output()
+        .expect("run HardeningOracleMain");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "HardeningOracleMain failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let passed = stdout.lines().filter(|l| l.starts_with("ok ")).count();
+    assert_eq!(passed, 29, "stdout:\n{stdout}");
+}

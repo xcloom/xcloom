@@ -142,9 +142,11 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
                 cornerRadius: radius
             ).cgPath
         }
-        if let rect = currentSelectionRect() {
+        if let rect = currentSelectionRect(), xcIsFiniteRect(rect), rect.width > 0, rect.height > 0 {
             boxLayer.frame = bounds
             boxLayer.path = UIBezierPath(roundedRect: rect, cornerRadius: 12).cgPath
+        } else {
+            boxLayer.path = nil
         }
         updateBoxLayerMask()
         layoutMarkers()
@@ -363,13 +365,23 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func currentSelectionRect() -> CGRect? {
-        guard let rect = normalizedRect, bounds.width > 0, bounds.height > 0 else { return nil }
-        return CGRect(
+        guard let rect = normalizedRect,
+              xcIsFiniteRect(bounds), bounds.width > 0, bounds.height > 0,
+              rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite else {
+            return nil
+        }
+        let raw = CGRect(
             x: bounds.minX + CGFloat(rect.x) * bounds.width,
             y: bounds.minY + CGFloat(rect.y) * bounds.height,
-            width: CGFloat(rect.width) * bounds.width,
-            height: CGFloat(rect.height) * bounds.height
-        ).insetBy(dx: -6, dy: -6).intersection(bounds.insetBy(dx: 4, dy: 4))
+            width: max(0, CGFloat(rect.width) * bounds.width),
+            height: max(0, CGFloat(rect.height) * bounds.height)
+        ).insetBy(dx: -6, dy: -6)
+        let clip = (bounds.width > 8 && bounds.height > 8) ? bounds.insetBy(dx: 4, dy: 4) : bounds
+        let clipped = raw.intersection(clip)
+        guard xcIsFiniteRect(clipped), clipped.width > 0, clipped.height > 0 else {
+            return nil
+        }
+        return clipped
     }
 
     private func updateComposerPlacement(animated: Bool, duration: TimeInterval, curve: UIView.AnimationCurve) {
@@ -423,8 +435,15 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
     private func updateBoxLayerMask() {
         guard composerVisible,
               !composer.isHidden,
+              xcIsFiniteRect(bounds), bounds.width > 0, bounds.height > 0,
+              xcIsFiniteRect(composer.frame), composer.frame.width > 0, composer.frame.height > 0,
               let sel = currentSelectionRect(),
               sel.intersects(composer.frame) else {
+            boxLayer.mask = nil
+            return
+        }
+        let cutoutRect = composer.frame.insetBy(dx: -4, dy: -4)
+        guard xcIsFiniteRect(cutoutRect), cutoutRect.width > 0, cutoutRect.height > 0 else {
             boxLayer.mask = nil
             return
         }
@@ -433,7 +452,7 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
         maskLayer.fillRule = .evenOdd
         let path = UIBezierPath(rect: bounds)
         // Concentric with the card: its 26 pt corners plus the 4 pt margin.
-        let cutout = UIBezierPath(roundedRect: composer.frame.insetBy(dx: -4, dy: -4), cornerRadius: 30)
+        let cutout = UIBezierPath(roundedRect: cutoutRect, cornerRadius: 30)
         path.append(cutout)
         maskLayer.path = path.cgPath
         boxLayer.mask = maskLayer
@@ -546,9 +565,11 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
             return
         }
         normalizedRect = result.rect
-        if let rect = currentSelectionRect() {
+        if let rect = currentSelectionRect(), xcIsFiniteRect(rect), rect.width > 0, rect.height > 0 {
             boxLayer.frame = bounds
             boxLayer.path = UIBezierPath(roundedRect: rect, cornerRadius: 12).cgPath
+        } else {
+            boxLayer.path = nil
         }
         // Fade the raw lasso stroke out once the snapped selection box locks in so there are never
         // two competing red outlines around the element.
@@ -570,7 +591,7 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
 
     private func updateCapsuleGuide() {
         let anchor: CGPoint
-        if let rect = currentSelectionRect() {
+        if let rect = currentSelectionRect(), xcIsFiniteRect(rect) {
             anchor = CGPoint(x: rect.midX, y: rect.midY)
         } else if let handle = owner?.handleView, handle.window != nil {
             anchor = handle.convert(CGPoint(x: handle.bounds.midX, y: handle.bounds.midY), to: self)
@@ -701,17 +722,18 @@ final class XCLoomDevCirclePinView: UIView, UIGestureRecognizerDelegate {
 
     /// Markers sit on the top-left corner of their region; the regions get dashed outlines.
     private func layoutMarkers() {
-        guard let queue = owner?.pinQueue else { return }
+        guard let queue = owner?.pinQueue, xcIsFiniteRect(bounds), bounds.width > 0, bounds.height > 0 else { return }
         let path = UIBezierPath()
-        let byId = Dictionary(uniqueKeysWithValues: queue.markers(on: route).map { ($0.id, $0) })
+        let byId = Dictionary(queue.markers(on: route).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for marker in markers {
-            guard let mark = byId[marker.draftId] else { continue }
+            guard let mark = byId[marker.draftId], xcIsFiniteRect(mark.rect) else { continue }
             let rect = CGRect(
                 x: bounds.minX + mark.rect.minX * bounds.width,
                 y: bounds.minY + mark.rect.minY * bounds.height,
-                width: mark.rect.width * bounds.width,
-                height: mark.rect.height * bounds.height
+                width: max(0, mark.rect.width * bounds.width),
+                height: max(0, mark.rect.height * bounds.height)
             ).insetBy(dx: -6, dy: -6)
+            guard xcIsFiniteRect(rect), rect.width > 0, rect.height > 0 else { continue }
             path.append(UIBezierPath(roundedRect: rect, cornerRadius: 12))
             marker.frame = markerFrame(around: rect)
         }
@@ -1386,14 +1408,14 @@ final class XCLoomDevPinComposerView: UIView, UITextViewDelegate {
             hasVoiceNote = false
             problemRow.isHidden = true
             recordingTime.text = Self.clock(seconds)
-            recordingTime.accessibilityLabel = "Recording, \(Int(seconds)) seconds"
+            recordingTime.accessibilityLabel = "Recording, \(Self.wholeSeconds(seconds)) seconds"
         case .recorded(let seconds):
             isRecording = false
             isMicMuted = false
             hasVoiceNote = true
             problemRow.isHidden = true
             voiceChipTime.text = Self.clock(seconds)
-            voiceChipLabels.accessibilityLabel = "Voice note, \(Int(seconds)) seconds"
+            voiceChipLabels.accessibilityLabel = "Voice note, \(Self.wholeSeconds(seconds)) seconds"
         case .problem(let problem):
             isRecording = false
             hasVoiceNote = false
@@ -1426,8 +1448,12 @@ final class XCLoomDevPinComposerView: UIView, UITextViewDelegate {
         onLayoutChanged?()
     }
 
+    static func wholeSeconds(_ seconds: TimeInterval) -> Int {
+        XCLoomDevPinLimits.wholeSeconds(seconds)
+    }
+
     static func clock(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded(.down)))
+        let total = Self.wholeSeconds(seconds)
         return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
