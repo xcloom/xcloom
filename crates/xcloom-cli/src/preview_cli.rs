@@ -16,7 +16,7 @@
 
 use crate::ota_cli::random_hex;
 use crate::output::Output;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use axum::routing::{get, post};
 use axum::Router;
 use clap::Args;
@@ -532,14 +532,12 @@ fn build_relay_ota_urls(
 }
 
 /// `text` with every occurrence of the capability token `cap` replaced by `<capability>`. Pure.
+#[cfg(test)]
 pub(crate) fn redact_capability(text: &str, cap: &str) -> String {
-    if cap.is_empty() {
-        return text.to_string();
-    }
-    text.replace(cap, "<capability>")
+    crate::ota_cli::redact_ota_secrets(text, cap, None)
 }
 
-async fn publish_preview_bundle_to_relay(
+pub(crate) async fn publish_preview_bundle_to_relay(
     relay_api_base: &str,
     cap_token: &str,
     relay_token: &str,
@@ -548,52 +546,25 @@ async fn publish_preview_bundle_to_relay(
     ttl_secs: u64,
     pair_claim_id: Option<&str>,
 ) -> Result<()> {
-    // Relay server renders `/ota/:cap/install` directly with strict CSP and rejects arbitrary
-    // HTML uploads to eliminate stored XSS on the relay origin. The IPA streams from disk.
-    let manifest_tmp = tempfile::NamedTempFile::new().context("staging manifest for upload")?;
-    fs::write(manifest_tmp.path(), manifest_xml)?;
-    let assets: [(&str, &str, &Path); 2] = [
-        ("app.ipa", "application/octet-stream", ipa_path),
-        ("manifest.plist", "application/xml", manifest_tmp.path()),
-    ];
-    for (asset_name, content_type, file) in assets {
-        let mut put_url =
-            format!("{relay_api_base}/v1/ota/bundles/{cap_token}/{asset_name}?ttl={ttl_secs}");
-        // Non-secret hint linking the install link to the app's pairing claim (the claim id is
-        // in the app's Info.plist anyway); the code and claim secret never go here.
-        if asset_name == "manifest.plist"
-            && let Some(claim_id) = pair_claim_id
+    crate::ota_cli::upload_ota_bundle_assets_to_relay(
+        relay_api_base,
+        cap_token,
+        Some(relay_token),
+        ipa_path,
+        manifest_xml,
+        Some(ttl_secs),
+        pair_claim_id,
+    )
+    .await
+    .map_err(|e| {
+        if e.chain()
+            .any(|c| c.is::<xcloom_core::edge_tunnel::RelayHttpStatus>())
         {
-            put_url.push_str(&format!(
-                "&pair_claim={}",
-                percent_encode_url_param(claim_id)
-            ));
+            e.context("XCLOOM-PREVIEW-RELAY-UNAVAILABLE: the relay refused the preview upload")
+        } else {
+            e.context("XCLOOM-PREVIEW-RELAY-UNAVAILABLE: failed to upload preview bundle to relay")
         }
-        // The capability token is the install link's secret: errors name the URL without it.
-        let shown_url = redact_capability(&put_url, cap_token);
-        let resp = crate::ota_cli::put_file_streaming(&put_url, file, content_type, Some(relay_token))
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "XCLOOM-PREVIEW-RELAY-UNAVAILABLE: failed to upload preview {asset_name} to {shown_url}: {}",
-                    // A transport error can quote the URL.
-                    redact_capability(&format!("{e:#}"), cap_token)
-                )
-            })?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = redact_capability(resp.text().await.unwrap_or_default().trim(), cap_token);
-            return Err(
-                anyhow::Error::new(xcloom_core::edge_tunnel::RelayHttpStatus {
-                    action: format!("relay OTA upload PUT {shown_url}"),
-                    status,
-                    body,
-                })
-                .context("XCLOOM-PREVIEW-RELAY-UNAVAILABLE: the relay refused the preview upload"),
-            );
-        }
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn parse_content_range_bounds(raw: &str) -> Option<(u64, u64, u64)> {
