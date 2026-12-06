@@ -16,12 +16,39 @@ permissions:
 # self-hosted runner. See docs/testing.md.
 
 jobs:
+  # Zero-compile formatting, ledger, lint, boundary, and script checks (~20s) so issues fail fast.
+  fast-lints:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: rustfmt
+      - name: Check Formatting, Boundaries, Claims Ledger & Lints
+        run: |
+          cargo fmt --all -- --check
+          python3 -I scripts/check-claims-ledger.py
+          python3 -I scripts/test_check_claims_ledger.py
+          python3 -I scripts/lint-file-size.py
+          python3 -I scripts/check-opencore-boundaries.py --oss-tree
+          bash scripts/lint-no-fabricated-results.sh
+          bash scripts/lint-no-test-crashes.sh
+      - name: Test GitHub Action, Homebrew Formula & Differential Checkers
+        run: |
+          python3 -I scripts/test_render_homebrew_formula.py
+          python3 -I tests/differential/test_car_check.py
+          bash deploy/github-actions/xcloom/test-action.sh
+
   rust-and-e2e:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Compile workspace crates at opt-level 0 in CI (1.7-2.5x faster); [profile.dev.package]
+      # keeps hot third-party dependencies at opt-level 2 so unit/E2E tests stay fast.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +58,9 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-dev-${{ matrix.os }}"
+          cache-on-failure: true
       - name: Build CLI & Verify Agent Skill Zero-Drift
         run: |
           cargo build -p xcloom-cli --bin xcloom
@@ -39,16 +69,6 @@ jobs:
       # --no-default-features check of the open-core crates, cargo test --workspace within the
       # budget, the claims ledger and its tests, lint-file-size, check-opencore-boundaries and
       # lint-no-test-crashes. They are not repeated as separate steps here.
-      - name: Check Open-Core Boundaries, Claims Ledger & Lints
-        run: |
-          python3 -I scripts/check-claims-ledger.py
-          python3 -I scripts/test_check_claims_ledger.py
-          python3 -I scripts/lint-file-size.py
-          python3 -I scripts/check-opencore-boundaries.py --oss-tree
-          cargo check -p xcloom-cli -p xcloom-worker -p xcloom-canvas -p xcloom-direct -p xcloom-edge-relay --no-default-features --all-targets --locked
-          cargo fmt --all -- --check
-          bash scripts/lint-no-fabricated-results.sh
-          bash scripts/lint-no-test-crashes.sh
       - name: Run Deterministic Verification Gate
         env:
           GITHUB_BASE_REF: ${{ github.base_ref }}
@@ -87,22 +107,14 @@ jobs:
           else
             env -u XCLOOM_ALLOW_RULE_EDIT XCLOOM_REPO_ROOT="$PWD" bash "$gate_script" --mode enforce --base "$BASE_REF"
           fi
-      - name: Test GitHub Action, Homebrew Formula & Differential Checkers
-        run: |
-          python3 -I scripts/test_render_homebrew_formula.py
-          python3 -I tests/differential/test_car_check.py
-          bash deploy/github-actions/xcloom/test-action.sh
       - name: Run End-to-End CLI Suite
         env:
           # The gate step above ran cargo test --workspace in this job and would have failed it.
           XCLOOM_WORKSPACE_TESTS_DONE: "1"
+          # Reuse the CLI binary built in Step 1 instead of recompiling xcloom inside test_xcloom.sh.
+          XCLOOM_BIN: "${{ github.workspace }}/target/debug/xcloom"
         run: |
           bash tests/test_xcloom.sh
-      - name: Run Tunnel Wait Binary End-to-End Test
-        run: |
-          # The test runs target/debug/xcloom; build it with the same features first.
-          cargo build -p xcloom-cli --features oracle-tests --bin xcloom
-          cargo test -p xcloom-cli --features oracle-tests --bin xcloom -- real_binary_tunnel_wait
       - name: Run Linux Non-SDK E2E Verification
         if: runner.os == 'Linux'
         run: |

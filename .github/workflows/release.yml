@@ -9,16 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+  # Fast fail-closed preflight (~15s): checks tag/version
+  # parity, and skips the redundant `verify` fallback only when CI already passed on GITHUB_SHA.
+  check-ci:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ci_passed: ${{ steps.ci_gate.outputs.ci_passed }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
       - name: Verify Tag Matches Workspace Version
         run: |
           ws_ver="$(python3 -I -c 'import re, sys
@@ -45,10 +48,154 @@ jobs:
             echo "ERROR: tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${expected}" >&2
             exit 1
           fi
+      - name: Check If CI Already Passed On Tagged Commit
+        id: ci_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          sha = os.environ.get("GITHUB_SHA", "").strip()
+          out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+
+          def emit(passed: bool, reason: str) -> None:
+              val = "true" if passed else "false"
+              print(f"check-ci: ci_passed={val} ({reason})")
+              if out_path:
+                  with open(out_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"ci_passed={val}\n")
+
+          if not repo or not sha:
+              emit(False, "missing GITHUB_REPOSITORY or GITHUB_SHA")
+              sys.exit(0)
+
+          def gh_api_json(endpoint: str):
+              proc = subprocess.run(
+                  ["gh", "api", endpoint],
+                  capture_output=True,
+                  text=True,
+                  timeout=30,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  detail = (proc.stderr or proc.stdout).strip()[:300]
+                  raise RuntimeError(f"gh api {endpoint} exited {proc.returncode}: {detail}")
+              return json.loads(proc.stdout)
+
+          required_jobs = (
+              "fast-lints",
+              "rust-and-e2e (ubuntu-latest)",
+              "rust-and-e2e (macos-latest)",
+          )
+
+          try:
+              runs_data = gh_api_json(
+                  f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100"
+              )
+              if not isinstance(runs_data, dict):
+                  raise RuntimeError("workflow runs API response is not a JSON object")
+              runs = runs_data.get("workflow_runs")
+              if not isinstance(runs, list):
+                  raise RuntimeError("workflow_runs missing or non-list in API response")
+
+              for run in runs:
+                  if not isinstance(run, dict):
+                      continue
+                  if run.get("head_sha") != sha:
+                      continue
+                  if run.get("status") != "completed" or run.get("conclusion") != "success":
+                      continue
+                  if run.get("event") not in ("push", "workflow_dispatch"):
+                      print(f"check-ci: skipping run {run.get('id')} with event={run.get('event')!r}")
+                      continue
+                  run_id = run.get("id")
+                  if not isinstance(run_id, int):
+                      continue
+
+                  jobs = []
+                  page = 1
+                  total_count = 0
+                  while True:
+                      jobs_data = gh_api_json(
+                          f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}"
+                      )
+                      if not isinstance(jobs_data, dict):
+                          raise RuntimeError(f"run {run_id}: jobs API response is not a JSON object")
+                      page_jobs = jobs_data.get("jobs")
+                      if not isinstance(page_jobs, list):
+                          raise RuntimeError(f"run {run_id}: jobs missing or non-list")
+                      jobs.extend(j for j in page_jobs if isinstance(j, dict))
+                      total_count = jobs_data.get("total_count", len(jobs))
+                      if not page_jobs or len(jobs) >= total_count or page >= 10:
+                          break
+                      page += 1
+
+                  if len(jobs) < total_count:
+                      print(f"check-ci: run {run_id} job list truncated ({len(jobs)}/{total_count}); skipping")
+                      continue
+
+                  by_name = {j.get("name"): j for j in jobs if isinstance(j.get("name"), str)}
+                  missing = [name for name in required_jobs if name not in by_name]
+                  if missing:
+                      print(f"check-ci: run {run_id} missing required jobs: {missing}")
+                      continue
+
+                  bad_required = [
+                      (name, by_name[name].get("status"), by_name[name].get("conclusion"))
+                      for name in required_jobs
+                      if by_name[name].get("status") != "completed"
+                      or by_name[name].get("conclusion") != "success"
+                  ]
+                  if bad_required:
+                      print(f"check-ci: run {run_id} has non-success required jobs: {bad_required}")
+                      continue
+
+                  bad_other = [
+                      (j.get("name"), j.get("status"), j.get("conclusion"))
+                      for j in jobs
+                      if j.get("status") != "completed"
+                      or j.get("conclusion") not in ("success", "skipped")
+                  ]
+                  if bad_other:
+                      print(f"check-ci: run {run_id} has incomplete or failed jobs: {bad_other}")
+                      continue
+
+                  summary = ", ".join(f"{name}={by_name[name].get('conclusion')}" for name in required_jobs)
+                  print(f"check-ci: matched CI run {run_id} (event={run.get('event')}, head_sha={sha}): {summary}")
+                  emit(True, f"verified CI run {run_id} on {sha}")
+                  sys.exit(0)
+
+              emit(False, f"no qualifying successful CI run found for {sha}; running full verify fallback")
+          except Exception as exc:
+              emit(False, f"fail-closed fallback due to API/parse error: {exc}")
+          PY
+
+  verify:
+    needs: [check-ci]
+    if: ${{ needs.check-ci.outputs.ci_passed != 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      # Compile workspace crates at opt-level 0 in fallback verify; [profile.dev.package]
+      # keeps hot third-party dependencies at opt-level 2 so unit tests stay fast.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-dev-${{ matrix.os }}"
+          cache-on-failure: true
       - name: Check Formatting
         run: cargo fmt --all -- --check
       - name: Check Open-Core Boundaries & No-Default-Features Build
@@ -68,7 +215,7 @@ jobs:
           python3 -I scripts/test_render_homebrew_formula.py
           python3 -I scripts/test_extract_changelog_section.py
 
-  # Runs alongside verify; publish waits for both, so nothing is released unless verify passes.
+  # Runs in parallel with check-ci and verify; publish gates on check-ci, verify, and build.
   build:
     strategy:
       fail-fast: false
@@ -93,6 +240,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.target }}"
+          cache-on-failure: true
 
       # Keep the runner's home, checkout and registry paths out of the shipped binary (panic
       # locations and file!() strings); check-binary-host-paths.py below enforces it.
@@ -244,7 +394,8 @@ jobs:
           path: xcloom-${{ matrix.target }}.tar.gz
 
   publish:
-    needs: [verify, build]
+    needs: [check-ci, verify, build]
+    if: ${{ always() && !cancelled() && needs.check-ci.result == 'success' && (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.check-ci.outputs.ci_passed == 'true')) && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
