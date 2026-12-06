@@ -140,7 +140,9 @@ xcloom-test-support = { path = "crates/xcloom-test-support" }
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+# `lto = "thin"` optimizes across codegen units in parallel; `codegen-units = 1` serialized LLVM
+# codegen (>16 min on CI runners vs ~2.5 min clean / ~64 s warm with 16 units).
+codegen-units = 16
 strip = "symbols"
 
 [profile.dev]

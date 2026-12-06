@@ -105,6 +105,10 @@ fi
 
 cd "$ROOT" || exit 2
 
+# All rules, identifiers, and test-module markers are ASCII; LC_ALL=C avoids per-byte UTF-8
+# decoding overhead in BSD awk and makes [a-z] / sort collation deterministic across platforms.
+export LC_ALL=C
+
 FILES_LIST="$(find crates -type f -name '*.rs' -path 'crates/*/src/*' 2>/dev/null;
   find crates/*/ui/src web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null)"
 FILES_LIST="$(printf '%s\n' "$FILES_LIST" | awk 'NF' | grep -v -E '(/tests/|/benches/|/examples/|/__tests__/|/node_modules/|/dist/|(^|/)tests\.rs$|_test\.rs$|\.(test|spec)\.tsx?$)' | sort)"
@@ -112,7 +116,17 @@ FILES_LIST="$(printf '%s\n' "$FILES_LIST" | awk 'NF' | grep -v -E '(/tests/|/ben
 # Out-of-line `#[cfg(test)] mod NAME;` (including `#[path = "..."]`) modules: print `<dir>/NAME.rs`
 # and `<dir>/NAME/` (prefix) or the normalized `#[path = "..."]` target (resolved relative to
 # the declaring file's parent directory `file_dir`, matching rustc).
-TEST_MODS="$(printf '%s\n' "$FILES_LIST" | grep '\.rs$' | awk '
+RS_CANDIDATES=""
+RS_FILES="$(printf '%s\n' "$FILES_LIST" | grep '\.rs$' || true)"
+if [ -n "$RS_FILES" ]; then
+  RS_CFG_FILES="$(printf '%s\n' "$RS_FILES" | tr '\n' '\0' | xargs -0 grep -l -F '#[cfg(' 2>/dev/null || true)"
+  if [ -n "$RS_CFG_FILES" ]; then
+    RS_CANDIDATES="$(printf '%s\n' "$RS_CFG_FILES" | tr '\n' '\0' | xargs -0 grep -l -E 'mod[[:space:]]' 2>/dev/null || true)"
+  fi
+fi
+TEST_MODS=""
+if [ -n "$RS_CANDIDATES" ]; then
+TEST_MODS="$(printf '%s\n' "$RS_CANDIDATES" | awk '
 function norm_path(p,   n, parts, i, sp, stk, out) {
   n = split(p, parts, "/")
   sp = 0
@@ -131,28 +145,32 @@ function norm_path(p,   n, parts, i, sp, stk, out) {
   dir = file_dir
   if (base != "lib.rs" && base != "main.rs" && base != "mod.rs") { stem = base; sub(/\.rs$/, "", stem); dir = dir "/" stem }
   while ((getline src < file) > 0) {
-    if (src ~ /^[[:space:]]*#\[/) {
+    if (index(src, "#[") > 0 && src ~ /^[[:space:]]*#\[/) {
       if (src ~ /^[[:space:]]*#\[cfg\((all\()?test[,)]/) { pend = 1 }
-      if (src ~ /^[[:space:]]*#\[path[[:space:]]*=[[:space:]]*"[^"]+"/) {
+      if (index(src, "path") > 0 && src ~ /^[[:space:]]*#\[path[[:space:]]*=[[:space:]]*"[^"]+"/) {
         p = src; sub(/^.*#\[path[[:space:]]*=[[:space:]]*"/, "", p); sub(/".*$/, "", p)
         mod_path = p
       }
       continue
     }
-    if (pend && match(src, /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/)) {
-      if (mod_path != "") {
-        resolved = norm_path(file_dir "/" mod_path)
-        print resolved
-        if (resolved ~ /\/mod\.rs$/) { sub(/mod\.rs$/, "", resolved); print resolved }
-      } else {
-        name = src; sub(/^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+/, "", name); sub(/[[:space:]]*;.*$/, "", name)
-        print dir "/" name ".rs"; print dir "/" name "/"
+    if (pend) {
+      if (match(src, /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/)) {
+        if (mod_path != "") {
+          resolved = norm_path(file_dir "/" mod_path)
+          print resolved
+          if (resolved ~ /\/mod\.rs$/) { sub(/mod\.rs$/, "", resolved); print resolved }
+        } else {
+          name = src; sub(/^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+/, "", name); sub(/[[:space:]]*;.*$/, "", name)
+          print dir "/" name ".rs"; print dir "/" name "/"
+        }
       }
+      pend = 0
     }
-    pend = 0; mod_path = ""
+    if (mod_path != "") mod_path = ""
   }
   close(file)
 }')"
+fi
 if [ -n "$TEST_MODS" ]; then
   FILES_LIST="$(printf '%s\n' "$FILES_LIST" | TEST_MODS="$TEST_MODS" awk '
     BEGIN { n = split(ENVIRON["TEST_MODS"], m, "\n") }
@@ -171,6 +189,7 @@ function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); ret
 function indent_of(s,   t) { t = s; sub(/[^[:space:]].*$/, "", t); return t }
 # Track Rust raw-string state across lines (only needed while skipping test regions).
 function rawscan(s,   i, c, h, n, close_tok, p) {
+  if (!inraw && (index(s, "\"") == 0 || index(s, "r") == 0)) return
   i = 1; n = length(s)
   while (i <= n) {
     if (inraw) {
@@ -226,16 +245,20 @@ function strip_prose_strings(s, kind,   out, i, n, c, j, q, body, esc) {
   }
   return out
 }
-function check_line(file, ln, src, kind,   low, low1, k) {
-  low = tolower(src)
-  # FAB001 in TS/TSX: HTML `placeholder=` input hints and Tailwind `placeholder:` variants are UI
-  # affordances, not substituted data.
-  low1 = strip_prose_strings(low, kind)
-  if (kind == "ts") gsub(/placeholder(=|:|\{)/, "", low1)
+function check_line(file, ln, src, low, kind,   low1, k) {
   for (k = 1; k <= nrules; k++) {
     if (r_scope[k] != "all" && r_scope[k] != kind) continue
     if (r_id[k] == "FAB006") continue
-    if (r_id[k] == "FAB001") { if (low1 ~ r_re[k]) report(r_id[k], file, ln, src); continue }
+    if (r_id[k] == "FAB001") {
+      if (low ~ r_re[k]) {
+        # FAB001 in TS/TSX: HTML `placeholder=` input hints and Tailwind `placeholder:` variants are UI
+        # affordances, not substituted data.
+        low1 = strip_prose_strings(low, kind)
+        if (kind == "ts") gsub(/placeholder(=|:|\{)/, "", low1)
+        if (low1 ~ r_re[k]) report(r_id[k], file, ln, src)
+      }
+      continue
+    }
     if (low ~ r_re[k]) report(r_id[k], file, ln, src)
   }
 }
@@ -248,11 +271,20 @@ function fab006_eval(file, ln, stmt,   low) {
 }
 BEGIN {
   FS = "\n"
+  any_re_rs = ""; any_re_ts = ""
   while ((getline rl < rules_file) > 0) {
     split(rl, parts, "\t")
     nrules++
     r_id[nrules] = parts[1]; r_scope[nrules] = parts[2]; r_re[nrules] = parts[3]
     r_reason[parts[1]] = parts[4]
+    if (parts[1] != "FAB006") {
+      if (parts[2] == "all" || parts[2] == "rs") {
+        any_re_rs = (any_re_rs == "" ? "(" parts[3] ")" : any_re_rs "|(" parts[3] ")")
+      }
+      if (parts[2] == "all" || parts[2] == "ts") {
+        any_re_ts = (any_re_ts == "" ? "(" parts[3] ")" : any_re_ts "|(" parts[3] ")")
+      }
+    }
   }
   close(rules_file)
   bad_allow = 0
@@ -287,34 +319,37 @@ BEGIN {
   file = $0
   if (file == "") next
   kind = (file ~ /\.rs$/) ? "rs" : "ts"
+  file_re = (kind == "rs") ? any_re_rs : any_re_ts
   ln = 0; skip = 0; pend = 0; inraw = 0; rawh = ""; let_active = 0
   while ((getline src < file) > 0) {
     ln++; nlines++
     if (kind == "rs") {
       if (skip) {
-        rawscan(src)
+        if (inraw || (index(src, "\"") > 0 && index(src, "r") > 0)) rawscan(src)
         if (!inraw && src == skip_ind "}") skip = 0
         continue
       }
-      if (src ~ /^[[:space:]]*#\[(cfg\((all\()?test|test\])/) { pend = 1; continue }
+      if (index(src, "#[") > 0 && src ~ /^[[:space:]]*#\[(cfg\((all\()?test|test\])/) { pend = 1; continue }
       if (pend) {
         if (src ~ /^[[:space:]]*#\[/ || src ~ /^[[:space:]]*$/) continue
         pend = 0
         if (src ~ /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?(mod|((async|unsafe|const)[[:space:]]+)*fn)[[:space:]]/ && src !~ /;[[:space:]]*$/) {
           if (src ~ /\{.*\}[[:space:]]*$/) continue   # one-line `fn x() { .. }` / `mod m {}`
-          skip = 1; skip_ind = indent_of(src); inraw = 0; rawscan(src); continue
+          skip = 1; skip_ind = indent_of(src); inraw = 0
+          if (index(src, "\"") > 0 && index(src, "r") > 0) rawscan(src)
+          continue
         }
         continue
       }
     }
-    t = src; sub(/^[[:space:]]+/, "", t)
-    if (t ~ /^\/\// || t ~ /^\/\*/ || t ~ /^\*/) continue
-    check_line(file, ln, src, kind)
+    if (src ~ /^[[:space:]]*(\/\/|\/\*|\*)/) continue
+    low = tolower(src)
+    if (file_re != "" && low ~ file_re) check_line(file, ln, src, low, kind)
     if (kind == "rs") {
       if (let_active) {
         let_stmt = let_stmt " " trim(src); let_lines++
         if (src ~ /;[[:space:]]*$/ || let_lines >= 15) { fab006_eval(file, let_ln, let_stmt); let_active = 0 }
-      } else if (tolower(src) ~ /let[[:space:]]+_[[:space:]]*=/) {
+      } else if (index(low, "let") > 0 && low ~ /let[[:space:]]+_[[:space:]]*=/) {
         let_stmt = trim(src); let_ln = ln; let_lines = 1
         if (src ~ /;[[:space:]]*$/) fab006_eval(file, let_ln, let_stmt); else let_active = 1
       }

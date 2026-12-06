@@ -3,6 +3,9 @@
 set -euo pipefail
 test_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_dir="$(cd "$test_dir/.." && pwd)"
+if [[ -n "${XCLOOM_BIN:-}" && -f "${XCLOOM_BIN}" && -x "${XCLOOM_BIN}" ]]; then
+  XCLOOM_BIN="$(cd "$(dirname "$XCLOOM_BIN")" && pwd)/$(basename "$XCLOOM_BIN")"
+fi
 cd "$repo_dir"
 
 sh -n install.sh
@@ -23,8 +26,12 @@ else
   echo "ok    2/11 cargo test --workspace passed"
 fi
 
-CARGO_TARGET_DIR="$target_dir" cargo build --bin xcloom --quiet
-XCLOOM_BIN="${XCLOOM_BIN:-$target_dir/debug/xcloom}"
+if [[ -n "${XCLOOM_BIN:-}" && -f "${XCLOOM_BIN}" && -x "${XCLOOM_BIN}" ]]; then
+  XCLOOM_BIN="$(cd "$(dirname "$XCLOOM_BIN")" && pwd)/$(basename "$XCLOOM_BIN")"
+else
+  CARGO_TARGET_DIR="$target_dir" cargo build -p xcloom-cli --bin xcloom --quiet
+  XCLOOM_BIN="$target_dir/debug/xcloom"
+fi
 
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/xcloom-e2e.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT
