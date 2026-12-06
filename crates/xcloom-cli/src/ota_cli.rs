@@ -923,12 +923,28 @@ pub(crate) async fn upload_ota_ipa_to_relay_with_limits(
         let abort_url = format!(
             "{relay_base_url}/v1/ota/bundles/{cap_token}/app.ipa/multipart/{encoded_upload_id}"
         );
-        let _ = http
+        let shown_abort_url = redact_ota_secrets(&abort_url, cap_token, Some(upload_tok));
+        match http
             .delete(&abort_url)
             .timeout(Duration::from_secs(10))
             .header(OTA_UPLOAD_TOKEN_HEADER, upload_tok)
             .send()
-            .await;
+            .await
+        {
+            Ok(resp) if !resp.status().is_success() => {
+                eprintln!(
+                    "warning: failed to abort OTA multipart upload at {shown_abort_url} (HTTP {})",
+                    resp.status().as_u16()
+                );
+            }
+            Ok(_) => {}
+            Err(abort_err) => {
+                eprintln!(
+                    "warning: failed to abort OTA multipart upload at {shown_abort_url}: {}",
+                    redact_ota_secrets(&format!("{abort_err:#}"), cap_token, Some(upload_tok))
+                );
+            }
+        }
     }
 
     upload_res
