@@ -190,6 +190,58 @@ fn cached_stub_filename(kind: &str, body: &str) -> String {
     format!("stub-{kind}-{digest}.sh")
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn write_executable_via_child(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // On Linux, if thread A holds an open write FD to an executable file while
+    // thread B forks/spawns a child in a parallel test, the child inherits that
+    // write FD until `execve()` closes `O_CLOEXEC` descriptors, causing a concurrent
+    // `execve()` of the inode to fail with `ETXTBSY` (errno 26). Delegating the
+    // write to a short-lived child process that exits before we return guarantees
+    // the parent process never holds a writable FD to the executable inode.
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .env("PATH", "/usr/bin:/bin")
+        .arg("-c")
+        .arg("umask 077 && exec cat > \"$1\"")
+        .arg("xcloom-write-stub")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)
+    } else {
+        Ok(())
+    };
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "stub writer exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    write_res?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(unix)]
+fn write_executable_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        write_executable_via_child(path, bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::write(path, bytes)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    }
+}
+
 /// Ensures an immutable, user-owned, mode `0755` executable stub with exact contents `body`
 /// exists inside a verified `0700` non-symlink cache directory under `base`.
 ///
@@ -212,11 +264,7 @@ fn ensure_cached_stub_in(base: &Path, kind: &str, body: &str) -> Option<PathBuf>
         ".stub-{kind}-{short_hash}-{}-{seq}.tmp",
         std::process::id()
     ));
-    if fs::write(&tmp, expected).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return None;
-    }
-    if fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).is_err() {
+    if write_executable_bytes(&tmp, expected).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;
     }
@@ -262,8 +310,7 @@ fn write_direct_executable(path: &Path, body: &str) {
     if let Some(body_path) = sidecar_body_path(path) {
         let _ = fs::remove_file(&body_path);
     }
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_bytes(path, body.as_bytes()).unwrap();
 }
 
 #[cfg(unix)]
@@ -879,5 +926,93 @@ mod tests {
         let o2 = Command::new(&c2).output().unwrap();
         assert_eq!(String::from_utf8(o1.stdout).unwrap(), "spec=alpha\n");
         assert_eq!(String::from_utf8(o2.stdout).unwrap(), "spec=beta\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_executable_via_child_writes_exact_bytes_and_reaps_on_error() {
+        let td = ScratchDir::new("child-writer");
+        let script = td.path().join("-weird $name 'quoted'.sh");
+        let body = b"#!/bin/sh\nprintf 'child:%s\\n' \"$1\"\n";
+        write_executable_via_child(&script, body).unwrap();
+
+        let meta = fs::symlink_metadata(&script).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&script).unwrap(), body);
+
+        // Execute directly via kernel `execve` on Linux (the platform that uses this writer in
+        // production tests and has no `syspolicyd` scan overhead per fresh inode); on macOS run
+        // under `/bin/sh` so warm T0 runs stay well inside the 15s workspace test budget.
+        #[cfg(target_os = "linux")]
+        let out = Command::new(&script).arg("ok").output().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let out = Command::new("/bin/sh")
+            .arg(&script)
+            .arg("ok")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "child:ok\n");
+
+        // Missing parent directory must return an error cleanly (reaping child).
+        let bad = td.path().join("no-such-dir").join("stub.sh");
+        assert!(write_executable_via_child(&bad, body).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_cold_cache_stub_creation_and_execution_never_hits_etxtbsy() {
+        let td = ScratchDir::new("concurrent-etxtbsy");
+        let base = td.path().to_path_buf();
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let thread_dir = base.join(format!("t{tid}"));
+                let cache_base = thread_dir.join("cache");
+                fs::create_dir_all(&cache_base).unwrap();
+                std::thread::spawn(move || {
+                    for iter in 0..4 {
+                        let script = thread_dir.join(format!("run_{iter}.sh"));
+                        let body = if iter % 2 == 0 {
+                            format!("#!/bin/sh\nprintf 't{tid}-i{iter}-%s\\n' \"$1\"\n")
+                        } else {
+                            format!("#!/usr/bin/env sh\nprintf 't{tid}-i{iter}-%s\\n' \"$1\"\n")
+                        };
+                        // On Linux, use a cold isolated cache per thread so concurrent cold
+                        // trampoline writes overlap with sibling `fork`/`execve` calls and would
+                        // immediately trigger `ETXTBSY` if the parent held writable FDs. On macOS,
+                        // reuse the shared per-UID cache to avoid 8 serial `syspolicyd` scans.
+                        #[cfg(target_os = "linux")]
+                        write_cached_stub_script_in(&cache_base, &script, &body);
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = &cache_base;
+                            write_cached_stub_script(&script, &body);
+                        }
+                        let out = Command::new(&script)
+                            .arg("ok")
+                            .output()
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "spawn failed for {} (tid={tid}, iter={iter}): {e}",
+                                    script.display()
+                                )
+                            });
+                        assert!(
+                            out.status.success(),
+                            "stderr: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        assert_eq!(
+                            String::from_utf8(out.stdout).unwrap(),
+                            format!("t{tid}-i{iter}-ok\n")
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
