@@ -869,7 +869,8 @@ mod tests {
 
         let paths_bg = paths.clone();
         let producer = tokio::spawn(async move {
-            for _ in 0..40 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
                 if let Ok(Some(req)) =
                     xcloom_pack::live_preview::session_ipc::take_apply_request(&paths_bg)
                 {
@@ -884,7 +885,7 @@ mod tests {
                         .unwrap();
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::task::yield_now().await;
             }
         });
 
@@ -969,7 +970,7 @@ mod tests {
         // 2. Omitted `--after-gen` uses `settled_gen` (1), so in-flight gen 2 settling is caught!
         let paths_bg = paths.clone();
         let emit_gen2 = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::task::yield_now().await;
             let mut l = EventLog::open(&paths_bg).unwrap();
             l.append(&LiveEvent::new(
                 2,
@@ -998,7 +999,8 @@ mod tests {
 
         let paths_ota = paths.clone();
         let emit_ota = tokio::spawn(async move {
-            for _ in 0..40 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
                 let reqs = xcloom_pack::live_preview::session_ipc::take_apply_requests(&paths_ota)
                     .unwrap();
                 if !reqs.is_empty() {
@@ -1046,7 +1048,7 @@ mod tests {
                     .unwrap();
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::task::yield_now().await;
             }
         });
         let req = ApplyRequestFile {
