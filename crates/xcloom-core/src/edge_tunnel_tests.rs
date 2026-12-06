@@ -27,6 +27,59 @@ fn incompressible(len: usize, seed: u64) -> Vec<u8> {
     v
 }
 
+/// The chain link of a hot patch travels inside the AEAD-sealed metadata (inline) or manifest
+/// (chunked), never in the cleartext envelope, and payloads without one keep the old format.
+#[test]
+fn patch_chain_link_is_sealed_in_inline_meta_and_chunked_manifest() {
+    use super::patch_chain::{BaselineUuid, PatchChainMeta};
+    let (mut host, mut dev) = session_pair("rm_patchchain");
+    let link = |generation| PatchChainMeta {
+        baseline_uuid: BaselineUuid::from_bytes([0xAB; 16]),
+        generation,
+        parent_gen: generation - 1,
+        patch_sha256: "ab".repeat(32),
+    };
+
+    host.set_tx_patch_chain(Some(link(3)));
+    let inline = host.seal_payload(b"small hot patch").unwrap();
+    assert_eq!(inline.meta.patch_chain, Some(link(3)));
+    let env_json = serde_json::to_string(&inline.envelope).unwrap();
+    assert!(
+        !env_json.contains("patch_chain") && !env_json.contains("ABABABAB"),
+        "{env_json}"
+    );
+    dev.open_payload(&inline.envelope, |_| unreachable!())
+        .unwrap();
+    assert_eq!(dev.last_opened_patch_chain(), Some(&link(3)));
+
+    host.set_tx_patch_chain(Some(link(4)));
+    let big = incompressible(INLINE_MAX_COMPRESSED_BYTES + 1, 7);
+    let chunked = host.seal_payload(&big).unwrap();
+    assert_eq!(
+        chunked.envelope.frame_kind,
+        TunnelFrameKind::ChunkedManifest
+    );
+    let map: HashMap<String, Vec<u8>> = chunked
+        .uploads
+        .into_iter()
+        .map(|u| (u.chunk_id, u.ciphertext))
+        .collect();
+    dev.open_payload(&chunked.envelope, |id| {
+        map.get(id).cloned().ok_or_else(|| anyhow!("missing {id}"))
+    })
+    .unwrap();
+    assert_eq!(dev.last_opened_patch_chain(), Some(&link(4)));
+
+    host.set_tx_patch_chain(None);
+    let plain = host.seal_payload(b"control").unwrap();
+    assert!(!serde_json::to_string(&plain.meta)
+        .unwrap()
+        .contains("patch_chain"));
+    dev.open_payload(&plain.envelope, |_| unreachable!())
+        .unwrap();
+    assert_eq!(dev.last_opened_patch_chain(), None);
+}
+
 #[test]
 fn generation_is_sealed_in_inline_meta_and_chunked_manifest() {
     let (mut host, mut dev) = session_pair("rm_patchgen");

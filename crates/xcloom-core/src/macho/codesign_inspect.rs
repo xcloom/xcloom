@@ -489,8 +489,10 @@ fn dylib_cmd_label(cmd: u32) -> &'static str {
 
 /// Canonical XCLoom development-time dylib / framework identifiers forbidden in App Store builds
 /// (checked in both Mach-O `LC_LOAD_*DYLIB` load commands and embedded bundle filenames).
-pub const XCLOOM_252_FORBIDDEN_DYLIB_MARKERS: [&str; 9] = [
+pub const XCLOOM_252_FORBIDDEN_DYLIB_MARKERS: [&str; 11] = [
     "XCLoomHotAgent",
+    "XCLoomHotKernel",
+    "XCLoomDevOverlay",
     "XCLoomDevice",
     "XCLoomEdgeTunnel",
     "XCLoomFeelProbe",
@@ -510,9 +512,13 @@ pub fn is_forbidden_252_dylib_name(path_or_name: &str) -> bool {
         .any(|marker| low.contains(&marker.to_ascii_lowercase()))
 }
 
-const XCLOOM_AGENT_PROPRIETARY_MARKERS: [&str; 26] = [
+const XCLOOM_AGENT_PROPRIETARY_MARKERS: [&str; 30] = [
     "XCLoomDeviceAppHotAgent",
     "XCLoomHotAgent",
+    "XCLoomHotKernel",
+    "XCLoomDevOverlay",
+    "XCLoomHotPatchChainStore",
+    "xcloom_dev_overlay_autostart",
     "XCLoomEdgeTunnelClient",
     "xcloom-e2ee-v1",
     "_xcloom_last_rebound",

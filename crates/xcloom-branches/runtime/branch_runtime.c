@@ -1889,7 +1889,9 @@ static int xcloom_branch_switch_impl(
     const char *dylib_path,
     const char *api_base_url
 ) {
-    xcloom_ensure_url_protocol_registered();
+    if (api_base_url && api_base_url[0] != '\0') {
+        xcloom_ensure_url_protocol_registered();
+    }
 
     pthread_mutex_lock(&g_runtime_lock);
     xcloom_set_last_error_locked(NULL);
@@ -2760,8 +2762,6 @@ static void xcloom_reset_branch_labels_to_baseline_ctor_only(void) {
  * runs as the baseline and says so. */
 __attribute__((constructor))
 static void xcloom_branch_runtime_sim_bootstrap(void) {
-    xcloom_ensure_url_protocol_registered();
-
     /* Cache launch-time rewrite allowlist and tunnel URL while single-threaded so CFNetwork
      * URLProtocol threads never call getenv() concurrently with environment mutations. */
     const char *env_rewrite_hosts = xcloom_getenv_branch(
@@ -2998,6 +2998,10 @@ static void xcloom_branch_runtime_sim_bootstrap(void) {
         if (backend_url) {
             setenv("XCLOOM_BRANCH_BACKEND_URL", backend_url, 1);
         }
+    }
+
+    if (g_active_api_base_url[0] != '\0') {
+        xcloom_ensure_url_protocol_registered();
     }
 
     char doc_state[256];

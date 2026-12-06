@@ -107,7 +107,12 @@ const PARITY: &[Parity] = &[
     },
     Parity {
         tool: "xcloom_hot",
-        cli_paths: &[&["hot"]],
+        cli_paths: &[
+            &["hot"],
+            &["hot", "apply"],
+            &["hot", "wait"],
+            &["hot", "status"],
+        ],
         renamed: &[REPO],
         cli_only: &[
             ("json", OUTPUT),
@@ -145,7 +150,7 @@ const PARITY: &[Parity] = &[
             ("hook", "CLI-only PostToolUse hook quiet no-op mode"),
             ("quiet", "CLI-only human terminal output suppression"),
         ],
-        mcp_only: &[("full_output", COMPACT)],
+        mcp_only: &[("action", ACTION_DISPATCH), ("full_output", COMPACT)],
     },
     Parity {
         tool: "xcloom_status",

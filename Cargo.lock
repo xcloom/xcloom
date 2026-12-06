@@ -4526,6 +4526,7 @@ dependencies = [
  "anyhow",
  "globset",
  "hex",
+ "object",
  "percent-encoding",
  "plist",
  "proptest",

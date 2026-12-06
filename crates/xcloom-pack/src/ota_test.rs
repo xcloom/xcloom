@@ -2430,8 +2430,8 @@ fn side_by_side_real_clang_runtime_injection_verifies_developer_certs_otool_and_
         &SideBySideOptions {
             team_id: "TEAM445566".into(),
             badge_icons: false,
-            profile_path: Some(prof_path),
-            inject_runtime_dylib: Some(rt_dylib),
+            profile_path: Some(prof_path.clone()),
+            inject_runtime_dylib: Some(rt_dylib.clone()),
             tunnel_pairing_plist: pairing,
             inject_mic_usage_description: Some("Voice pin annotations".into()),
             ..SideBySideOptions::default()
@@ -2462,6 +2462,96 @@ fn side_by_side_real_clang_runtime_injection_verifies_developer_certs_otool_and_
     );
     let gate = check_device_installability(&dst_app, Some(&leaf)).unwrap();
     assert!(gate.installable, "{:?}", gate.problem_lines());
+
+    // 3. Split runtime injection (`inject_runtime_dylibs`):
+    //    (a) Kernel-only (`--no-overlay`) embeds ONLY libXCLoomHotKernel.dylib.
+    let dst_kernel_only = tmp.path().join("signed_kernel_only/RealApp.app");
+    let kernel_src = tmp.path().join("libXCLoomHotKernel-src.dylib");
+    let overlay_src = tmp.path().join("libXCLoomDevOverlay-src.dylib");
+    fs::copy(&rt_dylib, &kernel_src).unwrap();
+    fs::copy(&rt_dylib, &overlay_src).unwrap();
+    let rep_kernel = prepare_side_by_side_app(
+        &app_dir,
+        &dst_kernel_only,
+        &SideBySideOptions {
+            team_id: "TEAM445566".into(),
+            badge_icons: false,
+            profile_path: Some(prof_path.clone()),
+            inject_runtime_dylibs: vec![RuntimeDylibInjection {
+                source: kernel_src.clone(),
+                bundle_filename: "libXCLoomHotKernel.dylib".into(),
+            }],
+            ..SideBySideOptions::default()
+        },
+        Some(mat),
+    )
+    .unwrap();
+    assert!(rep_kernel.injected_runtime_dylib);
+    assert_eq!(
+        rep_kernel.injected_runtime_dylib_names,
+        vec!["libXCLoomHotKernel.dylib"]
+    );
+    assert!(dst_kernel_only
+        .join("Frameworks/libXCLoomHotKernel.dylib")
+        .is_file());
+    assert!(!dst_kernel_only
+        .join("Frameworks/libXCLoomDevOverlay.dylib")
+        .exists());
+    let otool_k = Command::new("/usr/bin/otool")
+        .arg("-L")
+        .arg(dst_kernel_only.join("RealApp"))
+        .output()
+        .unwrap();
+    let otool_k_str = String::from_utf8_lossy(&otool_k.stdout);
+    assert!(otool_k_str.contains("@executable_path/Frameworks/libXCLoomHotKernel.dylib"));
+    assert!(!otool_k_str.contains("libXCLoomDevOverlay.dylib"));
+
+    //    (b) Kernel + Overlay embeds & signs BOTH dylibs and passes codesign --verify --deep --strict!
+    let dst_split = tmp.path().join("signed_split/RealApp.app");
+    let rep_split = prepare_side_by_side_app(
+        &app_dir,
+        &dst_split,
+        &SideBySideOptions {
+            team_id: "TEAM445566".into(),
+            badge_icons: false,
+            profile_path: Some(prof_path),
+            inject_runtime_dylibs: vec![
+                RuntimeDylibInjection {
+                    source: kernel_src,
+                    bundle_filename: "libXCLoomHotKernel.dylib".into(),
+                },
+                RuntimeDylibInjection {
+                    source: overlay_src,
+                    bundle_filename: "libXCLoomDevOverlay.dylib".into(),
+                },
+            ],
+            ..SideBySideOptions::default()
+        },
+        Some(mat),
+    )
+    .unwrap();
+    assert_eq!(
+        rep_split.injected_runtime_dylib_names,
+        vec!["libXCLoomHotKernel.dylib", "libXCLoomDevOverlay.dylib"]
+    );
+    let otool_s = Command::new("/usr/bin/otool")
+        .arg("-L")
+        .arg(dst_split.join("RealApp"))
+        .output()
+        .unwrap();
+    let otool_s_str = String::from_utf8_lossy(&otool_s.stdout);
+    assert!(otool_s_str.contains("@executable_path/Frameworks/libXCLoomHotKernel.dylib"));
+    assert!(otool_s_str.contains("@executable_path/Frameworks/libXCLoomDevOverlay.dylib"));
+    let cs_split = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "-vv"])
+        .arg(&dst_split)
+        .output()
+        .unwrap();
+    assert!(
+        cs_split.status.success(),
+        "split dylib codesign --verify --deep --strict failed: {}",
+        String::from_utf8_lossy(&cs_split.stderr)
+    );
 }
 
 /// The `.dev` app registers the `xcloom` scheme so pairing links open it (the runtime handles

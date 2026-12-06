@@ -74,9 +74,7 @@ fn voice_pin_canonical_swift_payload_roundtrips_and_persists_safely() {
     assert_eq!(parsed.matched_source_line, Some(42));
     assert_eq!(parsed.audio_opus_or_wav, m4a_bytes);
 
-    let ndjson = render_device_artifact_ndjson(&ev).unwrap();
-    let nd_val: Value = serde_json::from_str(&ndjson).unwrap();
-    assert_eq!(nd_val["event"], "device_artifact_received");
+    let nd_val = serde_json::to_value(&ev).unwrap();
     assert_eq!(nd_val["kind"], "voice_pin");
 }
 
@@ -232,9 +230,8 @@ fn voice_pin_batch_stores_every_comment_in_order() {
             json_path.display()
         )
     );
-    let nd: Value = serde_json::from_str(&render_device_artifact_ndjson(&ev).unwrap()).unwrap();
+    let nd = serde_json::to_value(&ev).unwrap();
     assert_eq!(nd["kind"], "voice_pin_batch");
-    assert_eq!(nd["event"], "device_artifact_received");
     assert_eq!(nd["count"], 3);
 }
 

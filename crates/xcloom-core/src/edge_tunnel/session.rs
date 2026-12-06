@@ -22,6 +22,9 @@ pub struct ChunkedPayloadManifest {
     /// Host patch generation (see [`TunnelPayloadMeta::generation`]); sealed inside the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    /// Chain link (see [`TunnelPayloadMeta::patch_chain`]); sealed inside the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_chain: Option<super::patch_chain::PatchChainMeta>,
 }
 
 impl ChunkedPayloadManifest {
@@ -77,6 +80,8 @@ pub struct MultiChunkPushPlan {
     pub parts: Vec<RawChunkSlice>,
     /// Generation captured when the plan was prepared; sealed into the manifest.
     pub generation: Option<u64>,
+    /// Chain link captured when the plan was prepared; sealed into the manifest.
+    pub patch_chain: Option<super::patch_chain::PatchChainMeta>,
 }
 
 impl MultiChunkPushPlan {
@@ -163,6 +168,8 @@ pub struct TunnelSessionCrypto {
     uploaded_chunks: HashMap<String, UploadedChunkBinding>,
     tx_payload_generation: Option<u64>,
     rx_last_generation: Option<u64>,
+    tx_patch_chain: Option<super::patch_chain::PatchChainMeta>,
+    rx_last_patch_chain: Option<super::patch_chain::PatchChainMeta>,
 }
 
 impl fmt::Debug for TunnelSessionCrypto {
@@ -195,6 +202,8 @@ impl TunnelSessionCrypto {
             uploaded_chunks: HashMap::new(),
             tx_payload_generation: None,
             rx_last_generation: None,
+            tx_patch_chain: None,
+            rx_last_patch_chain: None,
         })
     }
 
@@ -206,6 +215,17 @@ impl TunnelSessionCrypto {
 
     pub fn tx_payload_generation(&self) -> Option<u64> {
         self.tx_payload_generation
+    }
+
+    /// Chain link sealed into the metadata of every payload prepared after this call; `None`
+    /// omits it. Set it for exactly one hot-patch push and clear it afterwards.
+    pub fn set_tx_patch_chain(&mut self, link: Option<super::patch_chain::PatchChainMeta>) {
+        self.tx_patch_chain = link;
+    }
+
+    /// Chain link carried by the most recently opened envelope (authenticated), if any.
+    pub fn last_opened_patch_chain(&self) -> Option<&super::patch_chain::PatchChainMeta> {
+        self.rx_last_patch_chain.as_ref()
     }
 
     /// Generation carried by the most recently opened envelope (authenticated), if any.
@@ -396,6 +416,7 @@ impl TunnelSessionCrypto {
             let ct = self.seal_frame_with_seq(TunnelFrameKind::Inline, seq, 0, &compressed.data)?;
             let mut meta = compressed.meta();
             meta.generation = self.tx_payload_generation;
+            meta.patch_chain = self.tx_patch_chain.clone();
             let meta_bytes = serde_json::to_vec(&meta)?;
             let meta_ct =
                 self.seal_frame_with_seq(TunnelFrameKind::InlineMeta, seq, 0, &meta_bytes)?;
@@ -437,6 +458,7 @@ impl TunnelSessionCrypto {
             compressed,
             parts,
             generation: self.tx_payload_generation,
+            patch_chain: self.tx_patch_chain.clone(),
         }))
     }
 
@@ -530,6 +552,7 @@ impl TunnelSessionCrypto {
         let total_chunks = refs.len();
         let mut meta = plan.compressed.meta();
         meta.generation = plan.generation;
+        meta.patch_chain = plan.patch_chain.clone();
         let manifest = ChunkedPayloadManifest {
             raw_len: plan.compressed.raw_len,
             compressed_len: plan.compressed.compressed_len,
@@ -537,6 +560,7 @@ impl TunnelSessionCrypto {
             encoding: plan.compressed.encoding,
             chunks: refs,
             generation: plan.generation,
+            patch_chain: plan.patch_chain.clone(),
         };
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let manifest_ct = self.seal_frame_with_seq(
@@ -655,6 +679,7 @@ impl TunnelSessionCrypto {
                 )?;
                 self.rx_replay.commit(envelope.seq);
                 self.rx_last_generation = auth_meta.generation;
+                self.rx_last_patch_chain = auth_meta.patch_chain;
                 Ok(OpenedTunnelEnvelope::Inline(raw))
             }
             TunnelFrameKind::ChunkedManifest => {
@@ -676,6 +701,7 @@ impl TunnelSessionCrypto {
                 }
                 self.rx_replay.commit(envelope.seq);
                 self.rx_last_generation = manifest.generation;
+                self.rx_last_patch_chain = manifest.patch_chain.clone();
                 Ok(OpenedTunnelEnvelope::Chunked(manifest))
             }
             other => bail!("unexpected outer envelope frame_kind {:?}", other),

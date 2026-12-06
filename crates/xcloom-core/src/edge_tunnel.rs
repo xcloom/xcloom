@@ -32,6 +32,7 @@ mod frame;
 mod host_pair_slot;
 mod keys;
 mod pairing;
+pub mod patch_chain;
 mod payload;
 mod relay;
 mod session;

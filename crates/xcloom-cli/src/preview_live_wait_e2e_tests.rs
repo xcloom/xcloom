@@ -197,7 +197,7 @@ async fn ingest(
     PreviewHotTunnelBackend,
     Vec<artifacts::DevicePayloadDisposition>,
 ) {
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     tokio::task::spawn_blocking(move || {
         let d = backend.poll_device_artifacts();
         (backend, d)

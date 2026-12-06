@@ -95,6 +95,27 @@ impl Default for LayoutVersion {
     }
 }
 
+/// Typed pipeline stage attached to `build_direct_hot_dylib` errors via `anyhow::Context`
+/// so callers classify `compile` vs `sign` vs `link` without substring matching on error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotPatchStage {
+    Compile,
+    Link,
+    Sign,
+}
+
+impl std::fmt::Display for HotPatchStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Compile => f.write_str("hot-patch compile stage"),
+            Self::Link => f.write_str("hot-patch dynamic library link stage"),
+            Self::Sign => f.write_str("hot-patch code signing stage"),
+        }
+    }
+}
+
+impl std::error::Error for HotPatchStage {}
+
 /// Persisted index written to `<work_dir>/hot-index.json` by `build_macos_direct`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DirectHotIndex {
@@ -1550,7 +1571,77 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             if need_spm_module_refresh {
                 let _ = fs::remove_dir_all(&refreshed_smod_dir);
             }
-            return Err(err);
+            return Err(err.context(HotPatchStage::Compile));
+        }
+
+        // Compiler-backed ABI verification (P1-2): inspect the freshly compiled `.o` files
+        // (`__swift5_fieldmd`, address-ordered `Tq` vtable/witness descriptors, generic signature
+        // headers/constraints) against the target's baseline Mach-O executable BEFORE linking or
+        // signing. Catches cross-file type inference, `@State`/`@Observable` macro-expanded
+        // storage changes, vtable slot swaps, enum changes, and disabled reflection metadata.
+        let baseline_candidate = if !entry.app_bundle_path.as_os_str().is_empty() {
+            super::hot_layout_binary::resolve_app_bundle_executable(&entry.app_bundle_path).or_else(
+                || {
+                    (!entry.executable_path.as_os_str().is_empty())
+                        .then(|| entry.executable_path.clone())
+                },
+            )
+        } else if !entry.executable_path.as_os_str().is_empty() {
+            Some(entry.executable_path.clone())
+        } else {
+            None
+        };
+        let expects_baseline = !entry.app_bundle_path.as_os_str().is_empty()
+            || !entry.executable_path.as_os_str().is_empty();
+        if expects_baseline {
+            let abi_changes = match baseline_candidate {
+                Some(ref baseline_bin) if baseline_bin.is_file() => {
+                    super::hot_layout_binary::verify_patch_objects_against_baseline_binary(
+                        baseline_bin,
+                        &target_objs,
+                    )
+                }
+                _ => vec![super::hot_layout_binary::BinaryLayoutChange::UnverifiableReflectionMetadata {
+                    mangled_base: "<baseline>".into(),
+                    detail: format!(
+                        "baseline executable for target '{}' is missing or unreadable (app_bundle='{}', executable='{}')",
+                        entry.target_name,
+                        entry.app_bundle_path.display(),
+                        entry.executable_path.display()
+                    ),
+                }],
+            };
+            if !abi_changes.is_empty() {
+                for p in &compiled_obj_paths {
+                    let _ = fs::remove_file(p);
+                }
+                for p in &target_objs {
+                    let _ = fs::remove_file(p);
+                }
+                if need_spm_module_refresh {
+                    let _ = fs::remove_dir_all(&refreshed_smod_dir);
+                }
+                let first_src = work
+                    .dirty_abs_files
+                    .first()
+                    .map(|(_, p, _)| p.clone())
+                    .unwrap_or_default();
+                let summary = abi_changes
+                    .iter()
+                    .take(4)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Ok(make_requires_full_rebuild_result(
+                    entry,
+                    first_src,
+                    format!(
+                        "XCLOOM-HOT-ABI-CHANGED: compiler ABI check detected incompatible layout/vtable/generic change in target '{}': {summary}; a full rebuild/OTA is required",
+                        entry.target_name
+                    ),
+                    t_total.elapsed(),
+                ));
+            }
         }
         compiled_obj_paths.extend(target_objs);
     }
@@ -1670,7 +1761,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
     }
     if let Err(err) = link_res {
         let _ = fs::remove_file(&staged_dylib);
-        return Err(err);
+        return Err(err.context(HotPatchStage::Link));
     }
     set_exec_permissions(&staged_dylib)?;
     let link_ms = t_link.elapsed().as_millis() as u64;
@@ -1694,7 +1785,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         .and_then(|()| sign_macho_file_pure(&staged_dylib, &sign_opts))
     {
         let _ = fs::remove_file(&staged_dylib);
-        return Err(err);
+        return Err(err.context(HotPatchStage::Sign));
     }
     fs::rename(&staged_dylib, &out_dylib).with_context(|| {
         format!(

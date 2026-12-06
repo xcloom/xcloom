@@ -50,7 +50,7 @@ pub use direct_macos::{
     BuiltDirectTestBundle, DirectAutoPreflight, DirectBuildTarget, DirectHotIndex,
     DirectHotPatchOptions, DirectHotPatchResult, DirectHotTargetEntry, DirectInvalidInputError,
     DirectInvalidInputKind, DirectProgressCounters, DirectProgressSnapshot, DirectTestFilterSpec,
-    DirectXctestRunResult, HotIndexAddition, HotRunControl, MacosDirectBuildOptions,
+    DirectXctestRunResult, HotIndexAddition, HotPatchStage, HotRunControl, MacosDirectBuildOptions,
     MacosDirectBuildResult, MacosDirectPhaseTimingsMs, MacosDirectTestBuildOptions,
     MacosDirectTestBuildResult, MacosDirectToolchain, PrebakedPcmManifest, PrebakedPcmSeedOutcome,
     PrebakedPcmSpec, DEFAULT_PREBAKED_PCM_DIR, PREBAKED_PCM_MANIFEST_SCHEMA_VERSION,

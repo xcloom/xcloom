@@ -23,6 +23,7 @@ oracle-tests = []
 anyhow.workspace = true
 globset.workspace = true
 hex.workspace = true
+object.workspace = true
 percent-encoding.workspace = true
 plist.workspace = true
 quick-xml.workspace = true

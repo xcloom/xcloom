@@ -160,9 +160,38 @@ int xcloom_device_hot_agent_bootstrap_non_apple_stub(void) { return 0; }
 #endif
 "#;
 
-/// Metadata for a compiled `iphoneos` `libXCLoomRuntime.dylib` bundling the full E2EE
-/// `XCLoomHotAgent` Swift runtime, auto-start constructor, SwiftUI AttributeGraph redraw bridge,
-/// and any optional C runtime companions (such as `XCLOOM_BRANCH_RUNTIME_C`).
+/// Canonical bundle filename for the minimal zero-UI hot-reload kernel dylib.
+pub const XCLOOM_HOT_KERNEL_DYLIB_NAME: &str = "libXCLoomHotKernel.dylib";
+
+/// Canonical bundle filename for the optional interactive `.dev` overlay dylib (excluded under `--no-overlay`).
+pub const XCLOOM_DEV_OVERLAY_DYLIB_NAME: &str = "libXCLoomDevOverlay.dylib";
+
+/// Embedded C `__attribute__((constructor))` bootstrapper linked into `libXCLoomDevOverlay.dylib`
+/// so the optional interactive overlay registers its hooks with `libXCLoomHotKernel.dylib`.
+pub const XCLOOM_DEV_OVERLAY_BOOTSTRAP_C: &str = r#"
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#include <stdlib.h>
+
+extern void xcloom_dev_overlay_autostart(void);
+
+__attribute__((constructor))
+static void xcloom_dev_overlay_bootstrap_ctor(void) {
+    const char *disabled = getenv("XCLOOM_HOT_DISABLE");
+    if (disabled && (disabled[0] == '1' || disabled[0] == 't' || disabled[0] == 'T')) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        xcloom_dev_overlay_autostart();
+    });
+}
+#else
+int xcloom_dev_overlay_bootstrap_non_apple_stub(void) { return 0; }
+#endif
+"#;
+
+/// Metadata for a compiled `iphoneos` hot-reload runtime dylib (`libXCLoomHotKernel.dylib`,
+/// `libXCLoomDevOverlay.dylib`, or legacy combined `libXCLoomRuntime.dylib`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledDeviceHotAgentDylib {
     pub path: PathBuf,
@@ -173,6 +202,311 @@ pub struct CompiledDeviceHotAgentDylib {
     pub adhoc_signed: bool,
     pub bytes: usize,
     pub sha256: String,
+}
+
+#[cfg(target_os = "macos")]
+fn finalize_compiled_ios_dylib(
+    out: &Path,
+    identifier: &str,
+) -> Result<CompiledDeviceHotAgentDylib> {
+    let sign_opts = xcloom_sign::PureSignOptions {
+        identifier: identifier.to_string(),
+        team_id: String::new(),
+        entitlements: None,
+        info_plist_bytes: None,
+        code_resources_bytes: None,
+        material: xcloom_sign::SigningMaterial::AdHoc,
+    };
+    xcloom_sign::sign_macho_file(out, &sign_opts)
+        .with_context(|| format!("ad-hoc signing iphoneos {identifier}"))?;
+
+    let bvs = xcloom_core::macho::macho_file_build_versions(out)?;
+    let bv = bvs
+        .iter()
+        .find(|b| b.platform_id == xcloom_core::macho::PLATFORM_IOS && b.arch == "arm64")
+        .ok_or_else(|| {
+            anyhow::anyhow!("compiled {} lacks arm64 PLATFORM_IOS slice", out.display())
+        })?;
+    let sig = xcloom_sign::verify_signature_pure(out)?;
+    let bytes = fs::read(out).with_context(|| format!("reading {}", out.display()))?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    Ok(CompiledDeviceHotAgentDylib {
+        path: out.to_path_buf(),
+        arch: "arm64".to_string(),
+        target_triple: "arm64-apple-ios17.0".to_string(),
+        minos: bv.minos.clone(),
+        sdk_version: bv.sdk.clone(),
+        adhoc_signed: sig.valid,
+        bytes: bytes.len(),
+        sha256,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn compile_ios_c_objects(
+    td: &Path,
+    c_sources: &[(&str, &str)],
+    with_blocks: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut obj_paths = Vec::with_capacity(c_sources.len());
+    for (idx, (name, src)) in c_sources.iter().enumerate() {
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("extra");
+        let c_file = td.join(format!("{idx}_{stem}.c"));
+        let o_file = td.join(format!("{idx}_{stem}.o"));
+        fs::write(&c_file, src.as_bytes())?;
+        let mut cmd = Command::new("/usr/bin/xcrun");
+        cmd.args([
+            "--sdk",
+            "iphoneos",
+            "clang",
+            "-target",
+            "arm64-apple-ios17.0",
+            "-O2",
+        ]);
+        if with_blocks {
+            cmd.arg("-fblocks");
+        }
+        cmd.args(["-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&o_file);
+        let c_out = cmd
+            .output()
+            .with_context(|| format!("invoking xcrun --sdk iphoneos clang for {name}"))?;
+        if !c_out.status.success() {
+            bail!(
+                "compiling iphoneos {name} failed ({}): {}",
+                c_out.status,
+                String::from_utf8_lossy(&c_out.stderr).trim()
+            );
+        }
+        obj_paths.push(o_file);
+    }
+    Ok(obj_paths)
+}
+
+/// Compile the minimal zero-UI `iphoneos` `arm64` hot-reload kernel `.dylib`
+/// (`install_name: @executable_path/Frameworks/libXCLoomHotKernel.dylib`) from
+/// [`XCLOOM_HOT_KERNEL_SWIFT`] + [`XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C`] + optional extra C
+/// sources. Contains zero `UIWindow`, zero `CADisplayLink`, and zero `URLSession`/`sendEvent`
+/// swizzling (only a pass-through `-[UIScene setDelegate:]` hook for `xcloom://` pairing links).
+/// When `emit_module_dir` is `Some`, also emits `XCLoomHotKernel.swiftmodule` so
+/// [`compile_ios_dev_overlay_dylib`] can link dynamically against it.
+#[cfg(target_os = "macos")]
+pub fn compile_ios_hot_kernel_dylib(
+    out: &Path,
+    emit_module_dir: Option<&Path>,
+    extra_c_sources: &[(&str, &str)],
+) -> Result<CompiledDeviceHotAgentDylib> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let td =
+        tempfile::tempdir().context("creating temp dir for ios XCLoomHotKernel dylib build")?;
+    let mut c_list = Vec::with_capacity(1 + extra_c_sources.len());
+    c_list.push((
+        "xcloom_device_hot_agent_bootstrap.c",
+        XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
+    ));
+    c_list.extend_from_slice(extra_c_sources);
+    let obj_paths = compile_ios_c_objects(td.path(), &c_list, true)?;
+
+    let swift_src = td.path().join("XCLoomHotKernel.swift");
+    fs::write(&swift_src, XCLOOM_HOT_KERNEL_SWIFT.as_bytes())?;
+
+    let install_name = format!("@executable_path/Frameworks/{XCLOOM_HOT_KERNEL_DYLIB_NAME}");
+    let mut swiftc = Command::new("/usr/bin/xcrun");
+    swiftc
+        .args([
+            "--sdk",
+            "iphoneos",
+            "swiftc",
+            "-swift-version",
+            "6",
+            "-target",
+            "arm64-apple-ios17.0",
+            "-DDEBUG",
+            "-emit-library",
+            "-parse-as-library",
+            "-module-name",
+            "XCLoomHotKernel",
+            "-Osize",
+            "-Xlinker",
+            "-install_name",
+            "-Xlinker",
+            &install_name,
+            "-Xlinker",
+            "-headerpad_max_install_names",
+            "-lobjc",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Foundation",
+        ])
+        .arg(&swift_src);
+    if let Some(mod_dir) = emit_module_dir {
+        fs::create_dir_all(mod_dir).with_context(|| format!("creating {}", mod_dir.display()))?;
+        swiftc
+            .arg("-emit-module")
+            .arg("-emit-module-path")
+            .arg(mod_dir.join("XCLoomHotKernel.swiftmodule"));
+    }
+    for obj in &obj_paths {
+        swiftc.arg(obj);
+    }
+    if let Some(repro_a_raw) =
+        std::env::var_os("XCLOOM_REPRO_IOS_STATICLIB").filter(|v| !v.is_empty())
+    {
+        let repro_a = PathBuf::from(repro_a_raw);
+        if !repro_a.is_file() {
+            bail!(
+                "XCLOOM_REPRO_IOS_STATICLIB does not exist or is not a file: {}",
+                repro_a.display()
+            );
+        }
+        swiftc.arg("-Xlinker").arg("-force_load").arg(&repro_a);
+    }
+    swiftc.arg("-o").arg(out);
+
+    let swift_out = swiftc.output().context(
+        "invoking xcrun --sdk iphoneos swiftc for XCLoomHotKernel libXCLoomHotKernel.dylib",
+    )?;
+    if !swift_out.status.success() {
+        bail!(
+            "compiling iphoneos XCLoomHotKernel libXCLoomHotKernel.dylib failed ({}): {}",
+            swift_out.status,
+            String::from_utf8_lossy(&swift_out.stderr).trim()
+        );
+    }
+    finalize_compiled_ios_dylib(out, "io.xcloom.hotkernel.ios.arm64")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn compile_ios_hot_kernel_dylib(
+    _out: &Path,
+    _emit_module_dir: Option<&Path>,
+    _extra_c_sources: &[(&str, &str)],
+) -> Result<CompiledDeviceHotAgentDylib> {
+    bail!(
+        "XCLOOM-BRANCH-PLATFORM-UNSUPPORTED: compiling 'ios' libXCLoomHotKernel.dylib requires macOS with xcrun --sdk iphoneos swiftc"
+    )
+}
+
+/// Compile the optional interactive `.dev` overlay dylib
+/// (`install_name: @executable_path/Frameworks/libXCLoomDevOverlay.dylib`) linking dynamically
+/// against a previously compiled `libXCLoomHotKernel.dylib` and its `.swiftmodule`.
+#[cfg(target_os = "macos")]
+pub fn compile_ios_dev_overlay_dylib(
+    out: &Path,
+    kernel_dylib: &Path,
+    kernel_module_dir: &Path,
+) -> Result<CompiledDeviceHotAgentDylib> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let td =
+        tempfile::tempdir().context("creating temp dir for ios XCLoomDevOverlay dylib build")?;
+    let obj_paths = compile_ios_c_objects(
+        td.path(),
+        &[(
+            "xcloom_dev_overlay_bootstrap.c",
+            XCLOOM_DEV_OVERLAY_BOOTSTRAP_C,
+        )],
+        true,
+    )?;
+
+    let swift_src = td.path().join("XCLoomDevOverlay.swift");
+    fs::write(&swift_src, XCLOOM_DEV_OVERLAY_SWIFT.as_bytes())?;
+
+    let install_name = format!("@executable_path/Frameworks/{XCLOOM_DEV_OVERLAY_DYLIB_NAME}");
+    let mut swiftc = Command::new("/usr/bin/xcrun");
+    swiftc
+        .args([
+            "--sdk",
+            "iphoneos",
+            "swiftc",
+            "-swift-version",
+            "6",
+            "-target",
+            "arm64-apple-ios17.0",
+            "-DDEBUG",
+            "-DXCLOOM_SEPARATE_OVERLAY_MODULE",
+            "-emit-library",
+            "-parse-as-library",
+            "-module-name",
+            "XCLoomDevOverlay",
+            "-Osize",
+            "-I",
+        ])
+        .arg(kernel_module_dir)
+        .args([
+            "-Xlinker",
+            "-install_name",
+            "-Xlinker",
+            &install_name,
+            "-Xlinker",
+            "-headerpad_max_install_names",
+            "-lobjc",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Foundation",
+        ])
+        .arg(&swift_src)
+        .arg(kernel_dylib);
+    for obj in &obj_paths {
+        swiftc.arg(obj);
+    }
+    swiftc.arg("-o").arg(out);
+
+    let swift_out = swiftc.output().context(
+        "invoking xcrun --sdk iphoneos swiftc for XCLoomDevOverlay libXCLoomDevOverlay.dylib",
+    )?;
+    if !swift_out.status.success() {
+        bail!(
+            "compiling iphoneos XCLoomDevOverlay libXCLoomDevOverlay.dylib failed ({}): {}",
+            swift_out.status,
+            String::from_utf8_lossy(&swift_out.stderr).trim()
+        );
+    }
+    finalize_compiled_ios_dylib(out, "io.xcloom.devoverlay.ios.arm64")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn compile_ios_dev_overlay_dylib(
+    _out: &Path,
+    _kernel_dylib: &Path,
+    _kernel_module_dir: &Path,
+) -> Result<CompiledDeviceHotAgentDylib> {
+    bail!(
+        "XCLOOM-BRANCH-PLATFORM-UNSUPPORTED: compiling 'ios' libXCLoomDevOverlay.dylib requires macOS with xcrun --sdk iphoneos swiftc"
+    )
+}
+
+/// Compile `libXCLoomHotKernel.dylib` and, when `overlay_out` is `Some`, also compile
+/// `libXCLoomDevOverlay.dylib` linked dynamically against it.
+pub fn compile_ios_hot_runtime_dylibs(
+    kernel_out: &Path,
+    overlay_out: Option<&Path>,
+    extra_c_sources: &[(&str, &str)],
+) -> Result<(
+    CompiledDeviceHotAgentDylib,
+    Option<CompiledDeviceHotAgentDylib>,
+)> {
+    if let Some(ov_out) = overlay_out {
+        let mod_td = tempfile::tempdir().context("creating swiftmodule dir for XCLoomHotKernel")?;
+        let kernel =
+            compile_ios_hot_kernel_dylib(kernel_out, Some(mod_td.path()), extra_c_sources)?;
+        let overlay = compile_ios_dev_overlay_dylib(ov_out, kernel_out, mod_td.path())?;
+        Ok((kernel, Some(overlay)))
+    } else {
+        let kernel = compile_ios_hot_kernel_dylib(kernel_out, None, extra_c_sources)?;
+        Ok((kernel, None))
+    }
 }
 
 /// Compile the real `iphoneos` `arm64` `XCLoomHotAgent` E2EE + hot-reload runtime `.dylib`
@@ -188,75 +522,13 @@ pub fn compile_ios_device_hot_agent_dylib(
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let td = tempfile::tempdir().context("creating temp dir for ios XCLoomHotAgent dylib build")?;
-    let mut obj_paths: Vec<PathBuf> = Vec::new();
-
-    let bootstrap_c = td.path().join("xcloom_device_hot_agent_bootstrap.c");
-    let bootstrap_o = td.path().join("xcloom_device_hot_agent_bootstrap.o");
-    fs::write(&bootstrap_c, XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C.as_bytes())?;
-    let boot_out = Command::new("/usr/bin/xcrun")
-        .args([
-            "--sdk",
-            "iphoneos",
-            "clang",
-            "-target",
-            "arm64-apple-ios17.0",
-            "-O2",
-            "-fblocks",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-c",
-        ])
-        .arg(&bootstrap_c)
-        .arg("-o")
-        .arg(&bootstrap_o)
-        .output()
-        .context("invoking xcrun --sdk iphoneos clang for XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C")?;
-    if !boot_out.status.success() {
-        bail!(
-            "compiling iphoneos XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C failed ({}): {}",
-            boot_out.status,
-            String::from_utf8_lossy(&boot_out.stderr).trim()
-        );
-    }
-    obj_paths.push(bootstrap_o);
-
-    for (idx, (name, src)) in extra_c_sources.iter().enumerate() {
-        let stem = Path::new(name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("extra");
-        let c_file = td.path().join(format!("{idx}_{stem}.c"));
-        let o_file = td.path().join(format!("{idx}_{stem}.o"));
-        fs::write(&c_file, src.as_bytes())?;
-        let c_out = Command::new("/usr/bin/xcrun")
-            .args([
-                "--sdk",
-                "iphoneos",
-                "clang",
-                "-target",
-                "arm64-apple-ios17.0",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-c",
-            ])
-            .arg(&c_file)
-            .arg("-o")
-            .arg(&o_file)
-            .output()
-            .with_context(|| format!("invoking xcrun --sdk iphoneos clang for {name}"))?;
-        if !c_out.status.success() {
-            bail!(
-                "compiling iphoneos {name} failed ({}): {}",
-                c_out.status,
-                String::from_utf8_lossy(&c_out.stderr).trim()
-            );
-        }
-        obj_paths.push(o_file);
-    }
+    let mut c_list = Vec::with_capacity(1 + extra_c_sources.len());
+    c_list.push((
+        "xcloom_device_hot_agent_bootstrap.c",
+        XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
+    ));
+    c_list.extend_from_slice(extra_c_sources);
+    let obj_paths = compile_ios_c_objects(td.path(), &c_list, true)?;
 
     let swift_src = td.path().join("XCLoomDeviceAppHotAgent.swift");
     fs::write(&swift_src, XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT.as_bytes())?;
@@ -317,38 +589,7 @@ pub fn compile_ios_device_hot_agent_dylib(
             String::from_utf8_lossy(&swift_out.stderr).trim()
         );
     }
-
-    let sign_opts = xcloom_sign::PureSignOptions {
-        identifier: "io.xcloom.runtime.ios.arm64".to_string(),
-        team_id: String::new(),
-        entitlements: None,
-        info_plist_bytes: None,
-        code_resources_bytes: None,
-        material: xcloom_sign::SigningMaterial::AdHoc,
-    };
-    xcloom_sign::sign_macho_file(out, &sign_opts)
-        .context("ad-hoc signing iphoneos XCLoomHotAgent libXCLoomRuntime.dylib")?;
-
-    let bvs = xcloom_core::macho::macho_file_build_versions(out)?;
-    let bv = bvs
-        .iter()
-        .find(|b| b.platform_id == xcloom_core::macho::PLATFORM_IOS && b.arch == "arm64")
-        .ok_or_else(|| {
-            anyhow::anyhow!("compiled {} lacks arm64 PLATFORM_IOS slice", out.display())
-        })?;
-    let sig = xcloom_sign::verify_signature_pure(out)?;
-    let bytes = fs::read(out).with_context(|| format!("reading {}", out.display()))?;
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    Ok(CompiledDeviceHotAgentDylib {
-        path: out.to_path_buf(),
-        arch: "arm64".to_string(),
-        target_triple: "arm64-apple-ios17.0".to_string(),
-        minos: bv.minos.clone(),
-        sdk_version: bv.sdk.clone(),
-        adhoc_signed: sig.valid,
-        bytes: bytes.len(),
-        sha256,
-    })
+    finalize_compiled_ios_dylib(out, "io.xcloom.runtime.ios.arm64")
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -611,19 +852,62 @@ pub fn export_device_hot_agent(out_dir: &Path, as_swift_package: bool) -> Result
     }
 }
 
-/// Embeddable in-process Swift agent (`#if DEBUG`) for the target iOS application (`XCLoomHotAgent`).
-///
-/// Supports pure-outbound HTTPS/2 E2EE mode (`XCLOOM_TUNNEL_URL`, `XCLOOM_ROOM_ID`, `XCLOOM_ROOM_TOKEN`,
-/// mandatory `XCLOOM_PAIR_SECRET`, optional `XCLOOM_HOST_PUBKEY`, via launch environment, `Info.plist`,
-/// the `xcloom://edge-pair` deep link (`handlePairingURL`), or the configuration persisted by an
-/// earlier launch; persistent Keychain device key so relaunches re-pair idempotently — zero `NWListener`,
-/// zero host `utun`/DNS mutation, Apple `CryptoKit` + `Compression` `COMPRESSION_ZLIB` + 16-stream
-/// `URLSession` HTTP/2 + LRU `Library/Caches/XCLoomChunks/<sha256>` cache) alongside local `127.0.0.1:8790`
-/// keep-alive mode (`XCLOOM_LAN_DISABLE=1` disables `NWListener`).
+/// Minimal zero-UI Swift hot-reload kernel (`#if DEBUG`) compiled into `libXCLoomHotKernel.dylib`.
+/// Contains E2EE tunnel client, level-triggered `DeviceState` sync, persistent ordered patch chain
+/// with 3-strike crash guard, background `dlopen` + bounded main-queue rebind, and direct
+/// `itms-services://` OTA handoff. Contains ZERO `UIWindow`, ZERO `CADisplayLink`, and ZERO
+/// `URLSession`/`sendEvent` swizzling.
+pub const XCLOOM_HOT_KERNEL_SWIFT: &str = concat!(
+    include_str!("../../runtime/hot_agent_core.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_kernel_state.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_branches.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_link.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_e2ee_client.swift"),
+);
+
+/// Optional interactive `.dev` overlay (`#if DEBUG`) compiled into `libXCLoomDevOverlay.dylib`
+/// (omitted completely under `--no-overlay`): edge handle, Compare, Circle & Pin, Bento UI,
+/// non-blocking compile-error capsule, and opt-in `URLSession` rewrite/recorder hooks.
+pub const XCLOOM_DEV_OVERLAY_SWIFT: &str = concat!(
+    include_str!("../../runtime/hot_agent_edge_handle.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_dev_style.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_dev_overlay.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_dev_controller.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_dev_sheets.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_dev_pin.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_dev_pin_queue.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_bento_ui.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_pair_code.swift"),
+);
+
+/// Combined single-file Swift hot-reload agent (`#if DEBUG`) for SPM/single-file source exports
+/// and single-module oracle harnesses (`XCLOOM_HOT_KERNEL_SWIFT` + `XCLOOM_DEV_OVERLAY_SWIFT`).
 pub const XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT: &str = concat!(
     include_str!("../../runtime/hot_agent_core.swift"),
     "\n",
+    include_str!("../../runtime/hot_agent_kernel_state.swift"),
+    "\n",
     include_str!("../../runtime/hot_agent_branches.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_link.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_e2ee_client.swift"),
     "\n",
     include_str!("../../runtime/hot_agent_edge_handle.swift"),
     "\n",
@@ -642,12 +926,6 @@ pub const XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT: &str = concat!(
     include_str!("../../runtime/hot_agent_bento_ui.swift"),
     "\n",
     include_str!("../../runtime/hot_agent_pair_code.swift"),
-    "\n",
-    include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
-    "\n",
-    include_str!("../../runtime/hot_agent_link.swift"),
-    "\n",
-    include_str!("../../runtime/hot_agent_e2ee_client.swift"),
 );
 
 mod xctest_runner;

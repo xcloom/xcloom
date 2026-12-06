@@ -1,47 +1,87 @@
-//! The live preview session: the imperative shell around [`super::scheduler`].
+//! The live preview session: the imperative shell around [`super::scheduler`],
+//! [`super::sync`] and [`super::full_ota`].
 //!
-//! The session owns the source watcher and the backend. [`LivePreviewSession::pump`] waits for
-//! file changes or a finished job, feeds them to the scheduler with the current time and host
-//! load, and carries out the actions it returns. Compiles, pushes and full rebuilds run on a
-//! worker thread that holds the backend for the duration of the job and hands it back with the
-//! result, so the session keeps watching files (and can cancel a compile) while one runs.
+//! The session owns the source watcher, the backend, the patch chain on disk, and the session
+//! directory other processes read ([`super::session_ipc`]). [`LivePreviewSession::pump`] waits
+//! for file changes or a finished job, feeds them to the scheduler with the current time and
+//! host load, carries out the actions it returns, and reconciles the device against the chain.
+//! Compiles, deliveries and full rebuilds run on a worker thread that holds the backend for the
+//! duration of the job and hands it back with the result, so the session keeps watching files
+//! (and can cancel a compile) while one runs.
+//!
+//! What it reports is the [`LiveEvent`] stream. A patch is `applied` only when the device says
+//! it loaded it; a full rebuild is done only when the device reports the new build.
 
+use super::chain_store::{sha256_hex, ChainStore};
+use super::events::{ErrorPhase, LiveEvent, LiveEventKind, LiveSummary};
+use super::full_ota::{
+    self, FullOtaEffect, FullOtaEvent, FullOtaState, OtaFailPhase, DEFAULT_INSTALL_TIMEOUT_MS,
+};
 use super::scheduler::{
     self, CompileResult, Phase, SchedAction, SchedEvent, SchedulerPolicy, SchedulerState,
 };
+use super::session_ipc::{
+    self, EventLog, LiveSessionPaths, LiveSessionState, SessionLock,
+    LIVE_SESSION_STATE_SCHEMA_VERSION,
+};
+use super::sync::{reconcile, DeliveryAttempts, DesiredChain, SyncAction, SyncPolicy};
 use super::{
-    ChangedFilesBatch, FsNotifyLiveWatcher, LivePreviewConfig, LivePreviewStats, LiveReloadError,
-    LiveReloadErrorPhase, LiveReloadReceipt, LiveReloadStepOutcome, LiveWaker, SourceTreeWatcher,
+    ChangedFilesBatch, FsNotifyLiveWatcher, LivePreviewConfig, LiveWaker, SourceTreeWatcher,
 };
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use xcloom_core::diagnostics::CompilerDiagnostic;
+use xcloom_core::edge_tunnel::patch_chain::{BaselineUuid, DeviceState, PatchChainMeta};
 use xcloom_core::process_guard::CancelToken;
 
-/// How often the scheduler gets a tick while a debounce, load deferral, cancel, or quiet period
-/// for a full rebuild is running.
+/// How often the scheduler gets a tick while a debounce, load deferral, cancel, quiet period,
+/// retry, or install wait is running.
 const TICK: Duration = Duration::from_millis(25);
 
-/// Compiles, signs, and pushes hot patches for a [`LivePreviewSession`]. Each call runs on a
-/// worker thread that owns the backend until it returns.
-pub trait LiveReloadBackend: Send + 'static {
-    /// A compiled, signed patch waiting to be pushed.
-    type Patch: Send + 'static;
+/// A compiled, signed patch.
+pub trait ChainPatch: Send + 'static {
+    /// The signed dylib.
+    fn bytes(&self) -> &[u8];
+    /// What [`LiveReloadBackend::on_applied`] needs once the device has loaded it; stored with
+    /// the patch so a resend after a host restart still has it.
+    fn sidecar(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
 
-    /// Compile and sign a patch for the Swift changes in `batch`. Check `cancel` before each
-    /// child process and before signing, and return [`LiveCompileOutcome::Canceled`] once it
-    /// fires. Must not push anything.
+/// Compiles and signs hot patches, delivers chain links, and rebuilds the `.dev` app for a
+/// [`LivePreviewSession`]. Each call runs on a worker thread that owns the backend until it
+/// returns, except [`Self::baseline`] and [`Self::poll_device`], which the session calls while it
+/// holds the backend.
+pub trait LiveReloadBackend: Send + 'static {
+    type Patch: ChainPatch;
+
+    /// `LC_UUID` of the build hot patches are compiled against (the installed `.dev`).
+    fn baseline(&mut self) -> Result<BaselineUuid>;
+
+    /// Compile and sign a patch for the Swift changes in `batch` as `generation`. Check `cancel`
+    /// before each child process and before signing, and return
+    /// [`LiveCompileOutcome::Canceled`] once it fires. Must not deliver anything.
     fn compile(
         &mut self,
+        generation: u64,
         batch: &ChangedFilesBatch,
         cancel: &CancelToken,
     ) -> LiveCompileOutcome<Self::Patch>;
 
-    /// Push `patch` to the device and wait for its acknowledgement. The scheduler never cancels
-    /// a push; only shutdown may stop it.
-    fn push(&mut self, patch: Self::Patch) -> LiveReloadStepOutcome;
+    /// Send `links`, in order, each with its signed bytes, and wait for the device's answer. A
+    /// link counts as applied only through the [`DeviceState`] the device reports.
+    fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport;
+
+    /// The device loaded `generation`: do what its [`ChainPatch::sidecar`] says (record new
+    /// files in the hot index). Called once per generation per session; must be idempotent.
+    fn on_applied(&mut self, _generation: u64, _sidecar: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether [`Self::full_rebuild`] can rebuild and reinstall the `.dev` app.
     fn supports_full_rebuild(&self) -> bool {
@@ -49,16 +89,19 @@ pub trait LiveReloadBackend: Send + 'static {
     }
 
     /// Rebuild the whole `.dev` app and offer it to the device.
-    fn full_rebuild(&mut self, reasons: &[String]) -> LiveReloadStepOutcome {
-        LiveReloadStepOutcome::Failed {
-            compile_ms: 0,
-            push_ms: 0,
-            error: LiveReloadError {
-                phase: LiveReloadErrorPhase::Compile,
-                message: format!("full .dev rebuild is unavailable: {}", reasons.join(", ")),
-                diagnostics_hint: Some("run `xcloom preview` to rebuild and reinstall".into()),
-            },
+    fn full_rebuild(&mut self, reasons: &[String]) -> FullRebuildOutcome {
+        FullRebuildOutcome::Failed {
+            phase: OtaFailPhase::Build,
+            reason: format!(
+                "full .dev rebuild is unavailable here; run `xcloom preview` to rebuild and reinstall ({})",
+                reasons.join(", ")
+            ),
         }
+    }
+
+    /// States the device reported on its own (hello, heartbeat) since the last call.
+    fn poll_device(&mut self) -> Vec<DeviceState> {
+        Vec::new()
     }
 }
 
@@ -71,7 +114,9 @@ pub enum LiveCompileOutcome<P> {
     },
     Failed {
         compile_ms: u64,
-        error: LiveReloadError,
+        phase: ErrorPhase,
+        error: String,
+        diagnostics: Vec<CompilerDiagnostic>,
     },
     /// The hot path cannot apply these changes (a stored-property layout change, a deleted file).
     NeedsFullRebuild {
@@ -81,24 +126,99 @@ pub enum LiveCompileOutcome<P> {
     Canceled,
 }
 
-/// Session events other than receipts, for the status line and `--json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum LiveSessionNotice {
-    /// Changes the hot path cannot apply wait for a full `.dev` rebuild. The session starts it
-    /// after `starts_after_ms` without edits; `None` means it will not (no preview hub, or the
-    /// session's automatic rebuilds are used up) and `xcloom preview` must do it.
-    FullRebuildPending {
-        reasons: Vec<String>,
-        starts_after_ms: Option<u64>,
+/// The device's answer to one link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkAck {
+    pub generation: u64,
+    pub rebound_swift: usize,
+    pub rebound_objc: usize,
+}
+
+/// A link the device tried and refused to load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRejection {
+    pub generation: u64,
+    pub phase: ErrorPhase,
+    pub error: String,
+}
+
+/// What [`LiveReloadBackend::deliver`] learned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeliveryReport {
+    /// The newest state the device reported during the delivery.
+    pub device: Option<DeviceState>,
+    /// Links the device acknowledged as loaded, with its rebind counts.
+    pub acks: Vec<LinkAck>,
+    pub rejected: Option<LinkRejection>,
+    /// Why the delivery stopped early (no pairing, relay error, no answer in time).
+    pub failure: Option<(ErrorPhase, String)>,
+    pub roundtrip_ms: u64,
+}
+
+/// Result of [`LiveReloadBackend::full_rebuild`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FullRebuildOutcome {
+    /// The new build is published; `prompt` says whether the device took the install prompt.
+    Published {
+        new_baseline_uuid: BaselineUuid,
+        new_bundle_build_id: Option<String>,
+        manifest_url: String,
+        prompt: Result<(), String>,
+    },
+    Failed {
+        phase: OtaFailPhase,
+        reason: String,
     },
 }
 
-/// What one [`LivePreviewSession::pump`] produced.
+/// Rolling statistics of a session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LivePreviewStats {
+    pub applied: u64,
+    pub failed: u64,
+    pub full_installs: u64,
+    pub consecutive_failures: usize,
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_gen: Option<u64>,
+    pub avg_compile_ms: f64,
+    pub avg_roundtrip_ms: f64,
+    /// Compiles stopped because a newer edit arrived.
+    pub total_cancels: u64,
+    /// Times a compile waited for host load to drop.
+    pub total_deferrals: u64,
+}
+
+impl LivePreviewStats {
+    fn success(&mut self) {
+        self.consecutive_failures = 0;
+        self.degraded = false;
+    }
+
+    fn applied(&mut self, generation: u64, compile_ms: Option<u64>, roundtrip_ms: u64) {
+        self.success();
+        self.applied += 1;
+        self.last_applied_gen = Some(generation);
+        let n = self.applied as f64;
+        if let Some(c) = compile_ms {
+            self.avg_compile_ms += (c as f64 - self.avg_compile_ms) / n;
+        }
+        self.avg_roundtrip_ms += (roundtrip_ms as f64 - self.avg_roundtrip_ms) / n;
+    }
+
+    fn failure(&mut self, max_consecutive_failures: usize) {
+        self.failed += 1;
+        self.consecutive_failures += 1;
+        if self.consecutive_failures >= max_consecutive_failures {
+            self.degraded = true;
+        }
+    }
+}
+
+/// Events one [`LivePreviewSession::pump`] produced, in order.
 #[derive(Debug, Default)]
 pub struct LivePump {
-    pub receipts: Vec<LiveReloadReceipt>,
-    pub notices: Vec<LiveSessionNotice>,
+    pub events: Vec<LiveEvent>,
 }
 
 enum JobDone<B: LiveReloadBackend> {
@@ -107,15 +227,15 @@ enum JobDone<B: LiveReloadBackend> {
         backend: B,
         outcome: LiveCompileOutcome<B::Patch>,
     },
-    Pushed {
+    Delivered {
         epoch: u64,
         backend: B,
-        outcome: LiveReloadStepOutcome,
+        report: DeliveryReport,
     },
     Rebuilt {
         epoch: u64,
         backend: B,
-        outcome: LiveReloadStepOutcome,
+        outcome: FullRebuildOutcome,
     },
 }
 
@@ -131,111 +251,44 @@ enum LiveWatcherMode {
     FsNotify(FsNotifyLiveWatcher),
 }
 
-/// Receipt numbering and rolling statistics.
-#[derive(Debug, Default)]
-pub(crate) struct ReceiptBook {
-    seq: u64,
-    sum_compile_ms: u128,
-    sum_push_ms: u128,
-    pub(crate) stats: LivePreviewStats,
-    pub(crate) last_receipt: Option<LiveReloadReceipt>,
+/// A compile that ended in an error, waiting for the scheduler's `Report`.
+struct CompileFailure {
+    epoch: u64,
+    phase: ErrorPhase,
+    error: String,
+    diagnostics: Vec<CompilerDiagnostic>,
 }
 
-impl ReceiptBook {
-    /// Turn one finished job into a receipt. Never reports `ok` without a device acknowledgement,
-    /// and keeps `last_good_seq` across failures.
-    pub(crate) fn record(
-        &mut self,
-        changed_files: Vec<String>,
-        outcome: LiveReloadStepOutcome,
-        now_ms: u64,
-        max_consecutive_failures: usize,
-        cancels: u32,
-        deferrals: u32,
-    ) -> LiveReloadReceipt {
-        self.seq = self.seq.saturating_add(1);
-        let seq = self.seq;
-        self.stats.total_reloads = self.stats.total_reloads.saturating_add(1);
-        self.stats.total_deferrals = self
-            .stats
-            .total_deferrals
-            .saturating_add(u64::from(deferrals));
-        let mut receipt = LiveReloadReceipt {
-            seq,
-            timestamp_ms: now_ms,
-            changed_files,
-            ok: false,
-            compile_ms: 0,
-            push_ms: 0,
-            total_ms: 0,
-            rebound_classes: Vec::new(),
-            patch_bytes: 0,
-            device_ack_ok: false,
-            last_good_seq: None,
-            error: None,
-            cancels,
-            deferrals,
-        };
-        match outcome {
-            LiveReloadStepOutcome::Applied(step) if step.device_ack_ok => {
-                self.stats.succeeded = self.stats.succeeded.saturating_add(1);
-                self.stats.consecutive_failures = 0;
-                self.stats.degraded = false;
-                self.stats.last_good_seq = Some(seq);
-                self.stats.last_good_at_ms = Some(now_ms);
-                self.sum_compile_ms += u128::from(step.compile_ms);
-                self.sum_push_ms += u128::from(step.push_ms);
-                let n = self.stats.succeeded as f64;
-                self.stats.avg_compile_ms = self.sum_compile_ms as f64 / n;
-                self.stats.avg_push_ms = self.sum_push_ms as f64 / n;
-                receipt.ok = true;
-                receipt.compile_ms = step.compile_ms;
-                receipt.push_ms = step.push_ms;
-                receipt.rebound_classes = step.rebound_classes;
-                receipt.patch_bytes = step.patch_bytes;
-                receipt.device_ack_ok = true;
-            }
-            LiveReloadStepOutcome::Applied(step) => {
-                self.record_failure(max_consecutive_failures);
-                receipt.compile_ms = step.compile_ms;
-                receipt.push_ms = step.push_ms;
-                receipt.patch_bytes = step.patch_bytes;
-                receipt.error = Some(LiveReloadError {
-                    phase: LiveReloadErrorPhase::DeviceAck,
-                    message: "device did not acknowledge hot-patch load".to_string(),
-                    diagnostics_hint: Some(
-                        "verify the .dev app is in the foreground and paired with this tunnel"
-                            .to_string(),
-                    ),
-                });
-            }
-            LiveReloadStepOutcome::Failed {
-                compile_ms,
-                push_ms,
-                error,
-            } => {
-                self.record_failure(max_consecutive_failures);
-                receipt.compile_ms = compile_ms;
-                receipt.push_ms = push_ms;
-                receipt.error = Some(error);
-            }
-        }
-        receipt.total_ms = receipt.compile_ms.saturating_add(receipt.push_ms);
-        receipt.last_good_seq = self.stats.last_good_seq;
-        self.last_receipt = Some(receipt.clone());
-        receipt
-    }
-
-    fn record_failure(&mut self, max_consecutive_failures: usize) {
-        self.stats.failed = self.stats.failed.saturating_add(1);
-        self.stats.consecutive_failures = self.stats.consecutive_failures.saturating_add(1);
-        if self.stats.consecutive_failures >= max_consecutive_failures {
-            self.stats.degraded = true;
-        }
-    }
+/// The chain, the device's last report, and what is still owed an answer.
+struct SyncBook {
+    store: ChainStore,
+    /// `None` until the session knows the installed build (`unanchored` says why not).
+    desired: Option<DesiredChain>,
+    unanchored: Option<String>,
+    /// Newest generation used on this work dir, persisted before each use.
+    last_gen: u64,
+    policy: SyncPolicy,
+    reported: Option<DeviceState>,
+    attempts: Option<DeliveryAttempts>,
+    retry_at: Option<u64>,
+    /// Highest generation whose load this session has handled ([`LiveReloadBackend::on_applied`]).
+    handled_through: u64,
+    /// Generations compiled by this session that have no terminal event yet, with their compile
+    /// time.
+    awaiting: BTreeMap<u64, Awaiting>,
+    /// Rebind counts acknowledged per generation (until announced).
+    acks: BTreeMap<u64, LinkAck>,
+    last_failure: Option<(ErrorPhase, String)>,
+    /// The reason last handed to the scheduler for a device hot patches cannot reach.
+    flagged_need: Option<String>,
 }
 
-/// A `xcloom preview --live` session: source watching, scheduling, backend jobs, receipts.
+#[derive(Debug, Clone, Copy)]
+struct Awaiting {
+    compile_ms: u64,
+}
+
+/// A `xcloom preview --live` session: watching, scheduling, delivery, events.
 pub struct LivePreviewSession<B: LiveReloadBackend> {
     config: LivePreviewConfig,
     watcher: LiveWatcherMode,
@@ -246,15 +299,23 @@ pub struct LivePreviewSession<B: LiveReloadBackend> {
     job: Option<RunningJob>,
     /// `(epoch, compile_ms, patch)` between a finished compile and the scheduler's `StartPush`.
     ready: Option<(u64, u64, B::Patch)>,
-    /// `compile_ms` of the patch being pushed, for its receipt.
-    pushing_compile_ms: u64,
-    /// The outcome of a finished job, waiting for the scheduler's `Report`.
-    finished: Option<(u64, LiveReloadStepOutcome)>,
+    failure: Option<CompileFailure>,
     done_tx: mpsc::Sender<JobDone<B>>,
     done_rx: mpsc::Receiver<JobDone<B>>,
     clock: Box<dyn Fn() -> u64 + Send>,
     load_1m: fn() -> Option<f64>,
-    book: ReceiptBook,
+    stats: LivePreviewStats,
+    sync: SyncBook,
+    ota: FullOtaState,
+    install_timeout_ms: u64,
+    ipc: LiveSessionPaths,
+    log: EventLog,
+    session_start_offset: u64,
+    settled_gen: u64,
+    _lock: SessionLock,
+    session_id: String,
+    out: Vec<LiveEvent>,
+    state_dirty: bool,
 }
 
 impl<B: LiveReloadBackend> std::fmt::Debug for LivePreviewSession<B> {
@@ -263,32 +324,100 @@ impl<B: LiveReloadBackend> std::fmt::Debug for LivePreviewSession<B> {
             .field("config", &self.config)
             .field("watcher", &self.watcher)
             .field("phase", &self.sched.phase)
-            .field("stats", &self.book.stats)
+            .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 impl<B: LiveReloadBackend> LivePreviewSession<B> {
-    /// Start a session over a polling [`SourceTreeWatcher`].
-    pub fn new(config: LivePreviewConfig, backend: B) -> Result<Self> {
+    /// Start a session over a polling [`SourceTreeWatcher`], owning the session directory
+    /// `ipc`.
+    pub fn new(config: LivePreviewConfig, backend: B, ipc: LiveSessionPaths) -> Result<Self> {
         config.validate()?;
         let watcher =
             SourceTreeWatcher::with_extensions(&config.repo_root, &config.watch_extensions)?;
-        Self::build(config, LiveWatcherMode::Polling(watcher), backend)
+        Self::build(
+            config,
+            LiveWatcherMode::Polling(watcher),
+            backend,
+            ipc,
+            None,
+        )
     }
 
     /// Start a session over the native OS watcher ([`FsNotifyLiveWatcher`]).
-    pub fn with_fs_notify(config: LivePreviewConfig, backend: B) -> Result<Self> {
+    pub fn with_fs_notify(
+        config: LivePreviewConfig,
+        backend: B,
+        ipc: LiveSessionPaths,
+    ) -> Result<Self> {
         config.validate()?;
         let watcher =
             FsNotifyLiveWatcher::with_extensions(&config.repo_root, &config.watch_extensions)?;
-        Self::build(config, LiveWatcherMode::FsNotify(watcher), backend)
+        Self::build(
+            config,
+            LiveWatcherMode::FsNotify(watcher),
+            backend,
+            ipc,
+            None,
+        )
     }
 
-    fn build(mut config: LivePreviewConfig, watcher: LiveWatcherMode, backend: B) -> Result<Self> {
+    /// [`Self::with_fs_notify`] in a session directory whose lock the caller already holds (it
+    /// checked for a running session before answering, and keeps the directory from then on).
+    pub fn with_fs_notify_holding(
+        config: LivePreviewConfig,
+        backend: B,
+        ipc: LiveSessionPaths,
+        lock: SessionLock,
+    ) -> Result<Self> {
+        config.validate()?;
+        let watcher =
+            FsNotifyLiveWatcher::with_extensions(&config.repo_root, &config.watch_extensions)?;
+        Self::build(
+            config,
+            LiveWatcherMode::FsNotify(watcher),
+            backend,
+            ipc,
+            Some(lock),
+        )
+    }
+
+    fn build(
+        mut config: LivePreviewConfig,
+        watcher: LiveWatcherMode,
+        mut backend: B,
+        ipc: LiveSessionPaths,
+        lock: Option<SessionLock>,
+    ) -> Result<Self> {
+        ipc.create()?;
+        let lock = match lock {
+            Some(held) => held,
+            None => SessionLock::acquire(&ipc)?,
+        };
+        let log = EventLog::open(&ipc)?;
+        let session_start_offset = log.len();
+        // Without a build to anchor to (no direct-engine hot index), the session still runs:
+        // device feedback flows, and every hot patch reports why it cannot be made.
+        let store = ChainStore::new(&ipc.chain_dir);
+        let (desired, last_gen, unanchored) = match backend.baseline() {
+            Ok(baseline) => {
+                let (chain, last) = store.load(&baseline)?;
+                (Some(chain), last, None)
+            }
+            Err(err) => (None, store.last_gen(), Some(format!("{err:#}"))),
+        };
+        store.save(desired.as_ref(), last_gen)?;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let policy =
+        let mut policy =
             SchedulerPolicy::for_host(config.debounce_ms, cores, backend.supports_full_rebuild());
+        policy.manual_apply = config.manual_apply;
         let (done_tx, done_rx) = mpsc::channel();
         let started = Instant::now();
         let mut session = Self {
@@ -296,19 +425,57 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             watcher,
             backend: Some(backend),
             policy,
-            sched: SchedulerState::default(),
+            sched: SchedulerState::starting_after(last_gen),
             job: None,
             ready: None,
-            pushing_compile_ms: 0,
-            finished: None,
+            failure: None,
             done_tx,
             done_rx,
             clock: Box::new(move || started.elapsed().as_millis() as u64),
             load_1m: xcloom_core::host_load::load_average_1m,
-            book: ReceiptBook::default(),
+            stats: LivePreviewStats::default(),
+            sync: SyncBook {
+                store,
+                handled_through: 0,
+                desired,
+                unanchored,
+                last_gen,
+                policy: SyncPolicy::default(),
+                reported: None,
+                attempts: None,
+                retry_at: None,
+                awaiting: BTreeMap::new(),
+                acks: BTreeMap::new(),
+                last_failure: None,
+                flagged_need: None,
+            },
+            ota: FullOtaState::Idle,
+            install_timeout_ms: DEFAULT_INSTALL_TIMEOUT_MS,
+            ipc,
+            log,
+            session_start_offset,
+            settled_gen: last_gen,
+            _lock: lock,
+            session_id: uuid::Uuid::new_v4().to_string(),
+            out: Vec::new(),
+            state_dirty: true,
         };
         config.watched_file_count = Some(session.watcher().watched_file_count());
         session.config = config;
+        session.emit(LiveEventKind::SessionReady {
+            session_id: session.session_id.clone(),
+            bundle_id: session.config.bundle_id.clone(),
+            device_label: session.config.device_label.clone(),
+            watched_files: session.config.watched_file_count.unwrap_or(0),
+            manual_apply: session.config.manual_apply,
+            baseline_uuid: session
+                .sync
+                .desired
+                .as_ref()
+                .map(|d| d.baseline_uuid.clone()),
+            latest_gen: last_gen,
+        })?;
+        session.write_state()?;
         Ok(session)
     }
 
@@ -321,6 +488,18 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
     /// Replace the 1-minute load probe (tests).
     pub fn with_load_probe(mut self, probe: fn() -> Option<f64>) -> Self {
         self.load_1m = probe;
+        self
+    }
+
+    /// Replace the delivery bounds (tests).
+    pub fn with_sync_policy(mut self, policy: SyncPolicy) -> Self {
+        self.sync.policy = policy;
+        self
+    }
+
+    /// Replace how long a published build may wait to be installed (tests).
+    pub fn with_install_timeout_ms(mut self, ms: u64) -> Self {
+        self.install_timeout_ms = ms;
         self
     }
 
@@ -337,7 +516,20 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
     }
 
     pub fn stats(&self) -> &LivePreviewStats {
-        &self.book.stats
+        &self.stats
+    }
+
+    pub fn session_paths(&self) -> &LiveSessionPaths {
+        &self.ipc
+    }
+
+    /// The chain hot patches join, once the installed build is known.
+    pub fn desired_chain(&self) -> Option<&DesiredChain> {
+        self.sync.desired.as_ref()
+    }
+
+    pub fn ota_state(&self) -> &FullOtaState {
+        &self.ota
     }
 
     pub fn uses_native_fs_notify(&self) -> bool {
@@ -367,23 +559,20 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         self.backend.as_mut()
     }
 
-    pub fn last_receipt(&self) -> Option<&LiveReloadReceipt> {
-        self.book.last_receipt.as_ref()
-    }
-
     pub fn has_reached_failure_limit(&self) -> bool {
-        self.book.stats.consecutive_failures >= self.config.max_consecutive_failures
+        self.stats.consecutive_failures >= self.config.max_consecutive_failures
     }
 
-    /// Wait up to `wait` for file changes or a finished job, run the scheduler, and start, cancel,
-    /// or report jobs as it says. `on_receipt` sees each receipt together with the backend, which
-    /// is home at that moment, so per-reload telemetry can be read from it. Fails when the
-    /// scheduler gives up (a canceled compile that never came back) or a worker thread died.
-    pub fn pump(
-        &mut self,
-        wait: Duration,
-        on_receipt: &mut dyn FnMut(&LiveReloadReceipt, &mut B),
-    ) -> Result<LivePump> {
+    /// Whether a pending full rebuild will still start on its own (or one is running).
+    pub fn full_rebuild_will_start(&self) -> bool {
+        self.sched.full_rebuild_will_start(&self.policy)
+    }
+
+    /// Wait up to `wait` for file changes, an apply request, a device report, or a finished
+    /// job; run the scheduler and the reconciler; start, cancel, or settle jobs as they say.
+    /// Fails when the scheduler gives up (a canceled compile that never came back) or a worker
+    /// thread died.
+    pub fn pump(&mut self, wait: Duration) -> Result<LivePump> {
         let mut done: Vec<JobDone<B>> = self.done_rx.try_iter().collect();
         // A result that is already waiting must not sit behind a blocking wait.
         let slice = if !done.is_empty() {
@@ -408,120 +597,213 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         };
         done.extend(self.done_rx.try_iter());
 
-        let mut out = LivePump::default();
         for d in done {
-            self.on_job_done(d, &mut out, on_receipt)?;
+            self.on_job_done(d)?;
         }
         if let Some(batch) = batch {
-            self.feed(
-                SchedEvent::FsBatch { files: batch.files },
-                &mut out,
-                on_receipt,
-            )?;
+            self.emit(LiveEventKind::ChangeDetected {
+                files: batch.rel_paths(),
+            })?;
+            self.feed(SchedEvent::FsBatch { files: batch.files })?;
         }
-        self.check_worker(&mut out, on_receipt)?;
+        let apply_reqs = session_ipc::take_apply_requests(&self.ipc)?;
+        if !apply_reqs.is_empty() {
+            // Synchronous tree scan BEFORE processing an explicit `xcloom hot apply` request so
+            // edits written right before `hot apply` never race OS FSEvents delivery latency and
+            // falsely return `ApplyNoop`.
+            let sync_batch = match &mut self.watcher {
+                LiveWatcherMode::FsNotify(w) => w.poll_now()?,
+                LiveWatcherMode::Polling(w) => w.poll_changes((self.clock)(), 0)?,
+            };
+            if let Some(sb) = sync_batch {
+                self.emit(LiveEventKind::ChangeDetected {
+                    files: sb.rel_paths(),
+                })?;
+                self.feed(SchedEvent::FsBatch { files: sb.files })?;
+            }
+            for req in apply_reqs {
+                self.feed(SchedEvent::ApplyRequested {
+                    request_id: req.request_id,
+                })?;
+            }
+        }
+        self.check_worker()?;
+        let polled = self
+            .backend
+            .as_mut()
+            .map(|b| b.poll_device())
+            .unwrap_or_default();
+        for state in polled {
+            self.on_device_state(state)?;
+        }
+        self.ota_step(FullOtaEvent::Tick)?;
+        self.sync_step()?;
         let load_1m = (self.load_1m)();
-        self.feed(SchedEvent::Tick { load_1m }, &mut out, on_receipt)?;
+        self.feed(SchedEvent::Tick { load_1m })?;
         self.config.watched_file_count = Some(self.watcher().watched_file_count());
-        Ok(out)
+        if self.state_dirty {
+            self.write_state()?;
+        }
+        Ok(LivePump {
+            events: std::mem::take(&mut self.out),
+        })
     }
 
     /// Stop the session: cancel a compile in flight and wait up to `timeout` for its worker to
-    /// kill and reap its children and hand the backend back. A push or full rebuild in flight is
-    /// waited for too (the caller stops it through its own shutdown signal); if it finished, its
-    /// receipt is returned, since the device may already run the patch.
-    pub fn shutdown(
-        &mut self,
-        timeout: Duration,
-        on_receipt: &mut dyn FnMut(&LiveReloadReceipt, &mut B),
-    ) -> Result<LivePump> {
-        let in_flight = match &self.sched.phase {
-            Phase::Compiling(job) | Phase::Pushing(job) => Some(job.clone()),
-            _ => None,
-        };
-        let mut out = LivePump::default();
-        self.feed(SchedEvent::Shutdown, &mut out, &mut |_, _| {})?;
-        let Some(job) = self.job.as_ref() else {
-            return Ok(out);
-        };
-        let epoch = job.epoch;
-        let done = self.done_rx.recv_timeout(timeout).map_err(|_| {
-            anyhow::anyhow!(
-                "live preview job #{epoch} did not stop within {} ms of shutdown",
-                timeout.as_millis()
-            )
-        })?;
-        self.job = None;
-        let (backend, outcome) = match done {
-            JobDone::Compiled { backend, .. } => (backend, None),
-            JobDone::Pushed {
-                backend, outcome, ..
-            } => (
-                backend,
-                Some(with_compile_ms(outcome, self.pushing_compile_ms)),
-            ),
-            JobDone::Rebuilt {
-                backend, outcome, ..
-            } => (backend, Some(outcome)),
-        };
-        let backend = self.backend.insert(backend);
-        if let (Some(outcome), Some(job)) = (outcome, in_flight.filter(|j| j.epoch == epoch)) {
-            let receipt = self.book.record(
-                job.changed_files(),
-                outcome,
-                (self.clock)(),
-                self.config.max_consecutive_failures,
-                job.canceled,
-                job.deferred,
-            );
-            on_receipt(&receipt, backend);
-            out.receipts.push(receipt);
+    /// kill and reap its children and hand the backend back. A delivery or full rebuild in
+    /// flight is waited for too (the caller stops it through its own shutdown signal), and what
+    /// it learned is still reported, since the device may already run the patch.
+    pub fn shutdown(&mut self, timeout: Duration) -> Result<LivePump> {
+        self.feed(SchedEvent::Shutdown)?;
+        if let Some(job) = self.job.as_ref() {
+            let epoch = job.epoch;
+            let done = self.done_rx.recv_timeout(timeout).map_err(|_| {
+                anyhow::anyhow!(
+                    "live preview job #{epoch} did not stop within {} ms of shutdown",
+                    timeout.as_millis()
+                )
+            })?;
+            self.job = None;
+            match done {
+                JobDone::Compiled { backend, .. } => self.backend = Some(backend),
+                JobDone::Delivered {
+                    backend, report, ..
+                } => {
+                    self.backend = Some(backend);
+                    self.on_delivered(report)?;
+                }
+                JobDone::Rebuilt {
+                    epoch,
+                    backend,
+                    outcome,
+                } => {
+                    self.backend = Some(backend);
+                    // The scheduler has stopped; a failed rebuild's reasons end with the session.
+                    let _ = self.on_rebuilt(epoch, outcome)?;
+                }
+            }
         }
-        Ok(out)
+        self.write_state()?;
+        Ok(LivePump {
+            events: std::mem::take(&mut self.out),
+        })
     }
 
-    /// Whether a pending full rebuild will still start on its own (or one is running).
-    pub fn full_rebuild_will_start(&self) -> bool {
-        self.sched.full_rebuild_will_start(&self.policy)
+    /// Add an event that happened outside the session (a device artifact the caller saved) to
+    /// the stream and `events.ndjson`.
+    pub fn record(&mut self, kind: LiveEventKind) -> Result<LiveEvent> {
+        self.emit(kind)?;
+        Ok(self.out.pop().expect("emit pushed the event"))
+    }
+
+    /// The closing `summary` event (also appended to `events.ndjson`).
+    pub fn finish(&mut self, interrupted: bool, error: Option<String>) -> Result<LiveEvent> {
+        let s = &self.stats;
+        let summary = LiveSummary {
+            applied: s.applied,
+            failed: s.failed,
+            consecutive_failures: s.consecutive_failures,
+            degraded: s.degraded,
+            last_applied_gen: s.last_applied_gen,
+            avg_compile_ms: s.avg_compile_ms,
+            avg_roundtrip_ms: s.avg_roundtrip_ms,
+            total_cancels: s.total_cancels,
+            total_deferrals: s.total_deferrals,
+            interrupted,
+            error,
+        };
+        self.emit(LiveEventKind::Summary(summary))?;
+        self.write_state()?;
+        Ok(self.out.pop().expect("emit pushed the summary"))
     }
 
     fn needs_ticks(&self) -> bool {
-        match self.sched.phase {
+        let sched = match self.sched.phase {
             Phase::Debouncing | Phase::Cooldown | Phase::Canceling { .. } => true,
             Phase::Idle => self.sched.full_rebuild_will_start(&self.policy),
             _ => false,
-        }
+        };
+        sched
+            || self.sync.retry_at.is_some()
+            || self.ota.pending_install().is_some()
+            || self.sched.apply.is_some()
     }
 
-    fn feed(
-        &mut self,
-        event: SchedEvent,
-        out: &mut LivePump,
-        on_receipt: &mut dyn FnMut(&LiveReloadReceipt, &mut B),
-    ) -> Result<()> {
+    fn emit(&mut self, kind: LiveEventKind) -> Result<()> {
+        if let Some((g, _)) = super::events::terminal_outcome(&kind) {
+            self.settled_gen = self.settled_gen.max(g);
+        }
+        let ev = LiveEvent::new(unix_ms(), kind);
+        self.log.append(&ev)?;
+        self.out.push(ev);
+        self.state_dirty = true;
+        Ok(())
+    }
+
+    fn write_state(&mut self) -> Result<()> {
+        let ota_state = match &self.ota {
+            FullOtaState::Idle => None,
+            other => Some(other),
+        }
+        .map(ota_state_summary);
+        session_ipc::write_state(
+            &self.ipc,
+            &LiveSessionState {
+                schema_version: LIVE_SESSION_STATE_SCHEMA_VERSION,
+                session_id: self.session_id.clone(),
+                pid: std::process::id(),
+                baseline_uuid: self.sync.desired.as_ref().map(|d| d.baseline_uuid.clone()),
+                latest_gen: self.sync.last_gen,
+                settled_gen: self.settled_gen,
+                reported_device_state: self.sync.reported.clone(),
+                ota_state,
+                manual_apply: self.config.manual_apply,
+                session_start_offset: self.session_start_offset,
+                events_offset: self.log.len(),
+                updated_at_ms: unix_ms(),
+            },
+        )?;
+        self.state_dirty = false;
+        Ok(())
+    }
+
+    /// Record `generation` as used before anything is built under it.
+    fn claim_generation(&mut self, generation: u64) -> Result<()> {
+        self.sync.last_gen = self.sync.last_gen.max(generation);
+        self.sync
+            .store
+            .save(self.sync.desired.as_ref(), self.sync.last_gen)
+    }
+
+    fn feed(&mut self, event: SchedEvent) -> Result<()> {
         let now_ms = (self.clock)();
         let state = std::mem::take(&mut self.sched);
         let (state, actions) = scheduler::step(state, event, &self.policy, now_ms);
         self.sched = state;
         for action in actions {
-            self.act(action, now_ms, out, on_receipt)?;
+            self.act(action, now_ms)?;
         }
         Ok(())
     }
 
-    fn act(
-        &mut self,
-        action: SchedAction,
-        now_ms: u64,
-        out: &mut LivePump,
-        on_receipt: &mut dyn FnMut(&LiveReloadReceipt, &mut B),
-    ) -> Result<()> {
+    fn act(&mut self, action: SchedAction, now_ms: u64) -> Result<()> {
         match action {
-            SchedAction::StartCompile { epoch, batch, .. } => {
+            SchedAction::StartCompile {
+                epoch,
+                batch,
+                request_id,
+                ..
+            } => {
+                self.claim_generation(epoch)?;
+                self.emit(LiveEventKind::Compiling {
+                    generation: epoch,
+                    files: batch.rel_paths(),
+                    request_id,
+                })?;
                 let cancel = CancelToken::new();
                 let token = cancel.clone();
                 self.spawn_job(epoch, cancel, move |mut backend| {
-                    let outcome = backend.compile(&batch, &token);
+                    let outcome = backend.compile(epoch, &batch, &token);
                     JobDone::Compiled {
                         epoch,
                         backend,
@@ -533,8 +815,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 if let Some(job) = self.job.as_ref().filter(|j| j.epoch == epoch) {
                     job.cancel.cancel();
                     if self.sched.phase != Phase::Stopped {
-                        self.book.stats.total_cancels =
-                            self.book.stats.total_cancels.saturating_add(1);
+                        self.stats.total_cancels += 1;
                     }
                 }
             }
@@ -545,17 +826,28 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 if ready_epoch != epoch {
                     bail!("scheduler asked to push #{epoch} but the ready patch is #{ready_epoch}");
                 }
-                self.pushing_compile_ms = compile_ms;
-                self.spawn_job(epoch, CancelToken::new(), move |mut backend| {
-                    let outcome = backend.push(patch);
-                    JobDone::Pushed {
-                        epoch,
-                        backend,
-                        outcome,
-                    }
-                })?;
+                let links = self.join_chain(epoch, compile_ms, &patch, now_ms)?;
+                self.spawn_delivery(epoch, links, now_ms)?;
             }
-            SchedAction::StartFullRebuild { epoch, reasons } => {
+            SchedAction::StartResync { epoch } => {
+                let Some(desired) = self.sync.desired.as_ref() else {
+                    return self.spawn_delivery(epoch, Vec::new(), now_ms);
+                };
+                let links = match reconcile(
+                    desired,
+                    self.sync.reported.as_ref(),
+                    self.sync.attempts.as_ref(),
+                    &self.sync.policy,
+                    now_ms,
+                ) {
+                    SyncAction::Send { links } => self.with_bytes(links)?,
+                    _ => Vec::new(),
+                };
+                self.spawn_delivery(epoch, links, now_ms)?;
+            }
+            SchedAction::StartFullRebuild { epoch, reasons, .. } => {
+                self.claim_generation(epoch)?;
+                self.ota_step(FullOtaEvent::BuildStarted { epoch })?;
                 self.spawn_job(epoch, CancelToken::new(), move |mut backend| {
                     let outcome = backend.full_rebuild(&reasons);
                     JobDone::Rebuilt {
@@ -566,39 +858,134 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 })?;
             }
             SchedAction::Report {
-                epoch,
-                changed_files,
-                canceled,
-                deferred,
+                epoch, deferred, ..
             } => {
-                let Some((done_epoch, outcome)) = self.finished.take() else {
-                    bail!("scheduler reported #{epoch} but no outcome is recorded");
-                };
-                if done_epoch != epoch {
-                    bail!("scheduler reported #{epoch} but the recorded outcome is #{done_epoch}");
+                self.stats.total_deferrals += u64::from(deferred);
+                if let Some(f) = self.failure.take() {
+                    if f.epoch != epoch {
+                        bail!(
+                            "scheduler reported #{epoch} but the recorded failure is #{}",
+                            f.epoch
+                        );
+                    }
+                    self.stats.failure(self.config.max_consecutive_failures);
+                    self.emit(LiveEventKind::CompileFailed {
+                        generation: epoch,
+                        phase: f.phase,
+                        error: f.error,
+                        diagnostics: f.diagnostics,
+                    })?;
                 }
-                let receipt = self.book.record(
-                    changed_files,
-                    outcome,
-                    now_ms,
-                    self.config.max_consecutive_failures,
-                    canceled,
-                    deferred,
-                );
-                if let Some(backend) = self.backend.as_mut() {
-                    on_receipt(&receipt, backend);
-                }
-                out.receipts.push(receipt);
             }
-            SchedAction::FullRebuildPending { reasons, auto } => {
-                out.notices.push(LiveSessionNotice::FullRebuildPending {
+            SchedAction::FullRebuildPending {
+                reasons,
+                auto,
+                generation,
+            } => {
+                self.emit(LiveEventKind::NeedsFullOta {
+                    generation,
                     reasons,
-                    starts_after_ms: auto.then_some(self.policy.full_rebuild_quiet_ms),
-                });
+                    auto_rebuilding: auto,
+                })?;
+            }
+            SchedAction::ApplyNoop { request_id } => {
+                self.emit(LiveEventKind::ApplyNoop { request_id })?;
             }
             SchedAction::Fatal { reason } => bail!("xcloom preview --live: {reason}"),
         }
         Ok(())
+    }
+
+    /// Store a compiled patch, add it to the chain, and return the links to send: everything
+    /// the device is missing when it is known to be on this chain, else just the new link.
+    fn join_chain(
+        &mut self,
+        epoch: u64,
+        compile_ms: u64,
+        patch: &B::Patch,
+        now_ms: u64,
+    ) -> Result<Vec<(PatchChainMeta, Vec<u8>)>> {
+        let bytes = patch.bytes();
+        let desired = self
+            .sync
+            .desired
+            .as_mut()
+            .context("a patch was ready before the installed build was known")?;
+        let meta = desired
+            .plan_append(
+                epoch,
+                &sha256_hex(bytes),
+                bytes.len() as u64,
+                &self.sync.policy,
+            )
+            .map_err(|r| anyhow::anyhow!("patch #{epoch} cannot join the chain: {}", r.reason()))?;
+        self.sync.store.put(&meta, bytes, &patch.sidecar())?;
+        desired.append(&meta, bytes.len() as u64);
+        let desired = desired.clone();
+        self.sync
+            .store
+            .save(self.sync.desired.as_ref(), self.sync.last_gen)?;
+        self.sync.awaiting.insert(epoch, Awaiting { compile_ms });
+        match reconcile(
+            &desired,
+            self.sync.reported.as_ref(),
+            None,
+            &self.sync.policy,
+            now_ms,
+        ) {
+            SyncAction::Send { links } => self.with_bytes(links),
+            // If no device has reported yet, push the fresh link so a newly paired app gets it
+            // immediately; if the device is backgrounded or already known to need a full OTA,
+            // leave the link in the chain without spawning a doomed push.
+            SyncAction::WaitForDevice => Ok(vec![(meta, bytes.to_vec())]),
+            SyncAction::WaitForForeground
+            | SyncAction::NeedsFullOta(_)
+            | SyncAction::InSync
+            | SyncAction::RetryAt { .. }
+            | SyncAction::DeliveryFailed { .. } => Ok(Vec::new()),
+        }
+    }
+
+    fn with_bytes(&self, links: Vec<PatchChainMeta>) -> Result<Vec<(PatchChainMeta, Vec<u8>)>> {
+        links
+            .into_iter()
+            .map(|m| {
+                let b = self.sync.store.patch(&m)?;
+                Ok((m, b))
+            })
+            .collect()
+    }
+
+    fn spawn_delivery(
+        &mut self,
+        epoch: u64,
+        links: Vec<(PatchChainMeta, Vec<u8>)>,
+        now_ms: u64,
+    ) -> Result<()> {
+        if !links.is_empty()
+            && let (Some(device), Some(desired)) =
+                (self.sync.reported.as_ref(), self.sync.desired.as_ref())
+        {
+            self.sync.attempts = Some(DeliveryAttempts::record(
+                self.sync.attempts.as_ref(),
+                device,
+                desired,
+                now_ms,
+            ));
+        }
+        self.sync.retry_at = None;
+        self.spawn_job(epoch, CancelToken::new(), move |mut backend| {
+            let report = if links.is_empty() {
+                DeliveryReport::default()
+            } else {
+                backend.deliver(&links)
+            };
+            JobDone::Delivered {
+                epoch,
+                backend,
+                report,
+            }
+        })
     }
 
     fn spawn_job(
@@ -631,13 +1018,8 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         Ok(())
     }
 
-    fn on_job_done(
-        &mut self,
-        done: JobDone<B>,
-        out: &mut LivePump,
-        on_receipt: &mut dyn FnMut(&LiveReloadReceipt, &mut B),
-    ) -> Result<()> {
-        let event = match done {
+    fn on_job_done(&mut self, done: JobDone<B>) -> Result<()> {
+        match done {
             JobDone::Compiled {
                 epoch,
                 backend,
@@ -647,18 +1029,47 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 self.job = None;
                 let result = match outcome {
                     LiveCompileOutcome::Ready { compile_ms, patch } => {
-                        self.ready = Some((epoch, compile_ms, patch));
-                        CompileResult::Ready
-                    }
-                    LiveCompileOutcome::Failed { compile_ms, error } => {
-                        self.finished = Some((
-                            epoch,
-                            LiveReloadStepOutcome::Failed {
-                                compile_ms,
-                                push_ms: 0,
-                                error,
+                        let bytes = patch.bytes().len() as u64;
+                        let policy = self.sync.policy.clone();
+                        match self.anchor()?.map(|d| {
+                            d.plan_append(epoch, &sha256_hex(patch.bytes()), bytes, &policy)
+                        }) {
+                            Some(Ok(_)) => {
+                                self.ready = Some((epoch, compile_ms, patch));
+                                CompileResult::Ready
+                            }
+                            Some(Err(refusal)) => CompileResult::NeedsFullRebuild {
+                                reason: refusal.reason(),
                             },
-                        ));
+                            None => {
+                                self.failure = Some(CompileFailure {
+                                    epoch,
+                                    phase: ErrorPhase::Compile,
+                                    error: format!(
+                                        "hot reload is unavailable for this build: {}",
+                                        self.sync
+                                            .unanchored
+                                            .as_deref()
+                                            .unwrap_or("no installed build is known")
+                                    ),
+                                    diagnostics: Vec::new(),
+                                });
+                                CompileResult::Failed
+                            }
+                        }
+                    }
+                    LiveCompileOutcome::Failed {
+                        phase,
+                        error,
+                        diagnostics,
+                        ..
+                    } => {
+                        self.failure = Some(CompileFailure {
+                            epoch,
+                            phase,
+                            error,
+                            diagnostics,
+                        });
                         CompileResult::Failed
                     }
                     LiveCompileOutcome::NeedsFullRebuild { reason, .. } => {
@@ -666,17 +1077,21 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                     }
                     LiveCompileOutcome::Canceled => CompileResult::Canceled,
                 };
-                SchedEvent::CompileFinished { epoch, result }
+                self.feed(SchedEvent::CompileFinished { epoch, result })?;
+                // A patch the scheduler did not push (its compile was canceled) is dropped here,
+                // and a failure it did not report is dropped too.
+                self.ready = None;
+                self.failure = None;
             }
-            JobDone::Pushed {
+            JobDone::Delivered {
                 epoch,
                 backend,
-                outcome,
+                report,
             } => {
                 self.backend = Some(backend);
                 self.job = None;
-                self.finished = Some((epoch, with_compile_ms(outcome, self.pushing_compile_ms)));
-                SchedEvent::PushFinished { epoch }
+                self.on_delivered(report)?;
+                self.feed(SchedEvent::PushFinished { epoch })?;
             }
             JobDone::Rebuilt {
                 epoch,
@@ -685,24 +1100,323 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             } => {
                 self.backend = Some(backend);
                 self.job = None;
-                self.finished = Some((epoch, outcome));
-                SchedEvent::FullRebuildFinished { epoch }
+                let result = self.on_rebuilt(epoch, outcome)?;
+                self.feed(SchedEvent::FullRebuildFinished { epoch, result })?;
             }
+        }
+        Ok(())
+    }
+
+    fn on_delivered(&mut self, report: DeliveryReport) -> Result<()> {
+        for ack in report.acks {
+            self.sync.acks.insert(ack.generation, ack);
+        }
+        if let Some(device) = report.device {
+            self.record_device_state(device)?;
+        }
+        self.sync.last_failure = report.failure.or_else(|| {
+            report
+                .rejected
+                .as_ref()
+                .filter(|r| r.phase == ErrorPhase::Timeout)
+                .map(|r| (r.phase, r.error.clone()))
+        });
+        self.handle_applied(report.roundtrip_ms)?;
+        if let Some(rej) = report.rejected
+            && rej.phase != ErrorPhase::Timeout
+            && self
+                .sync
+                .desired
+                .as_ref()
+                .is_some_and(|d| d.links.iter().any(|l| l.generation == rej.generation))
+        {
+            if let Some(d) = self.sync.desired.as_mut() {
+                d.drop_from(rej.generation);
+            }
+            self.sync
+                .store
+                .save(self.sync.desired.as_ref(), self.sync.last_gen)?;
+            if let Some(d) = self.sync.desired.as_ref() {
+                self.sync.store.prune(d)?;
+            }
+            let dropped: Vec<u64> = self
+                .sync
+                .awaiting
+                .range(rej.generation..)
+                .map(|(g, _)| *g)
+                .collect();
+            for g in dropped {
+                self.sync.awaiting.remove(&g);
+                self.stats.failure(self.config.max_consecutive_failures);
+                let error = if g == rej.generation {
+                    rej.error.clone()
+                } else {
+                    format!(
+                        "built on patch #{}, which the device refused: {}",
+                        rej.generation, rej.error
+                    )
+                };
+                self.emit(LiveEventKind::ApplyFailed {
+                    generation: g,
+                    phase: rej.phase,
+                    error,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Announce every link the device now reports loaded that this session has not handled.
+    fn handle_applied(&mut self, roundtrip_ms: u64) -> Result<()> {
+        let Some(device) = self.sync.reported.clone() else {
+            return Ok(());
         };
-        self.feed(event, out, on_receipt)?;
-        // A patch the scheduler did not push (its compile was canceled) is dropped here, and
-        // a failure it did not report is dropped too: neither may leak into a later epoch.
-        self.ready = None;
-        self.finished = None;
+        let Some(desired) = self.sync.desired.as_ref() else {
+            return Ok(());
+        };
+        if device.baseline_uuid != desired.baseline_uuid {
+            return Ok(());
+        }
+        let newly: Vec<u64> = desired
+            .links
+            .iter()
+            .map(|l| l.generation)
+            .filter(|g| *g > self.sync.handled_through && *g <= device.applied_gen)
+            .collect();
+        for g in newly {
+            self.sync.handled_through = g;
+            let awaiting = self.sync.awaiting.remove(&g);
+            let ack = self.sync.acks.remove(&g);
+            let (swift, objc) = ack
+                .as_ref()
+                .map_or((0, 0), |a| (a.rebound_swift, a.rebound_objc));
+            if ack.is_some() && swift + objc == 0 {
+                self.stats.failure(self.config.max_consecutive_failures);
+                self.emit(LiveEventKind::ApplyFailed {
+                    generation: g,
+                    phase: ErrorPhase::Rebind,
+                    error: "the device loaded the patch but rebound 0 symbols: the installed build lacks dynamic replacement slots (-enable-implicit-dynamic / -Wl,-interposable); rebuild with `xcloom preview --live --repo <path>`".into(),
+                })?;
+                continue;
+            }
+            let sidecar = self
+                .sync
+                .store
+                .sidecar(g)
+                .unwrap_or(serde_json::Value::Null);
+            if let Some(backend) = self.backend.as_mut()
+                && let Err(err) = backend.on_applied(g, &sidecar)
+            {
+                eprintln!("xcloom preview --live: warning: after patch #{g} loaded: {err:#}");
+            }
+            self.stats
+                .applied(g, awaiting.map(|a| a.compile_ms), roundtrip_ms);
+            self.emit(LiveEventKind::Applied {
+                generation: g,
+                baseline_uuid: device.baseline_uuid.clone(),
+                rebound_swift: swift,
+                rebound_objc: objc,
+                compile_ms: awaiting.map_or(0, |a| a.compile_ms),
+                roundtrip_ms,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn on_rebuilt(
+        &mut self,
+        epoch: u64,
+        outcome: FullRebuildOutcome,
+    ) -> Result<Result<(), OtaFailPhase>> {
+        match outcome {
+            FullRebuildOutcome::Published {
+                new_baseline_uuid,
+                new_bundle_build_id,
+                manifest_url,
+                prompt,
+            } => {
+                self.start_chain(new_baseline_uuid.clone())?;
+                self.ota_step(FullOtaEvent::Published {
+                    epoch,
+                    new_baseline_uuid,
+                    new_bundle_build_id,
+                    manifest_url,
+                })?;
+                self.ota_step(FullOtaEvent::PromptResult { result: prompt })?;
+                Ok(Ok(()))
+            }
+            FullRebuildOutcome::Failed { phase, reason } => {
+                self.stats.failure(self.config.max_consecutive_failures);
+                self.ota_step(FullOtaEvent::BuildFailed {
+                    epoch,
+                    phase,
+                    reason,
+                })?;
+                Ok(Err(phase))
+            }
+        }
+    }
+
+    /// A new build was published: hot patches from now on are compiled against it, so the chain
+    /// starts over. Patches still owed an answer were built for the old build.
+    fn start_chain(&mut self, baseline: BaselineUuid) -> Result<()> {
+        let owed: Vec<u64> = self.sync.awaiting.keys().copied().collect();
+        for g in owed {
+            self.emit(LiveEventKind::NeedsFullOta {
+                generation: Some(g),
+                reasons: vec![format!(
+                    "superseded: a full .dev rebuild ({baseline}) now carries this change"
+                )],
+                auto_rebuilding: false,
+            })?;
+        }
+        self.sync.awaiting.clear();
+        self.sync.acks.clear();
+        self.sync.desired = Some(DesiredChain::new(baseline));
+        self.sync.unanchored = None;
+        self.sync.attempts = None;
+        self.sync.retry_at = None;
+        self.sync.handled_through = 0;
+        self.sync.flagged_need = None;
+        self.sync
+            .store
+            .save(self.sync.desired.as_ref(), self.sync.last_gen)?;
+        let chain = self.sync.desired.as_ref().expect("set above");
+        self.sync.store.prune(chain)
+    }
+
+    /// A state the device reported on its own (hello, heartbeat). Loads learned this way have no
+    /// round trip of their own to report.
+    fn on_device_state(&mut self, state: DeviceState) -> Result<()> {
+        self.record_device_state(state)?;
+        self.handle_applied(0)
+    }
+
+    fn record_device_state(&mut self, state: DeviceState) -> Result<()> {
+        if self.sync.reported.as_ref() != Some(&state) {
+            self.emit(LiveEventKind::DeviceState {
+                state: state.clone(),
+            })?;
+        }
+        self.sync.reported = Some(state.clone());
+        self.ota_step(FullOtaEvent::DeviceReported(state))
+    }
+
+    fn ota_step(&mut self, event: FullOtaEvent) -> Result<()> {
+        let now_ms = (self.clock)();
+        let state = std::mem::take(&mut self.ota);
+        let (next, effects) = full_ota::step(state, event, self.install_timeout_ms, now_ms);
+        self.ota = next;
+        for e in effects {
+            match e {
+                FullOtaEffect::Emit(update) => self.emit(LiveEventKind::OtaState(update))?,
+                FullOtaEffect::Installed { .. } => {
+                    self.stats.full_installs += 1;
+                    self.stats.success();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The chain, loading it now if the installed build became known since the session started
+    /// (a direct-engine build wrote the hot index). `None` when it still is not.
+    fn anchor(&mut self) -> Result<Option<&DesiredChain>> {
+        if self.sync.desired.is_none()
+            && let Some(Ok(baseline)) = self.backend.as_mut().map(|b| b.baseline())
+        {
+            let (chain, last) = self.sync.store.load(&baseline)?;
+            self.sync.last_gen = self.sync.last_gen.max(last);
+            self.sync.desired = Some(chain);
+            self.sync.unanchored = None;
+        }
+        Ok(self.sync.desired.as_ref())
+    }
+
+    /// Compare the device with the chain and act on the answer.
+    fn sync_step(&mut self) -> Result<()> {
+        let now_ms = (self.clock)();
+        let Some(desired) = self.sync.desired.as_ref() else {
+            return Ok(());
+        };
+        let action = reconcile(
+            desired,
+            self.sync.reported.as_ref(),
+            self.sync.attempts.as_ref(),
+            &self.sync.policy,
+            now_ms,
+        );
+        match action {
+            SyncAction::InSync | SyncAction::WaitForDevice | SyncAction::WaitForForeground => {
+                self.sync.retry_at = None;
+            }
+            SyncAction::RetryAt { at_ms } => self.sync.retry_at = Some(at_ms),
+            SyncAction::Send { .. } => {
+                self.sync.retry_at = None;
+                self.feed(SchedEvent::DeviceBehind)?;
+            }
+            SyncAction::DeliveryFailed {
+                generation,
+                attempts,
+            } => {
+                self.sync.retry_at = None;
+                let owed: Vec<u64> = self
+                    .sync
+                    .awaiting
+                    .range(generation..)
+                    .map(|(g, _)| *g)
+                    .collect();
+                let applied = self.sync.reported.as_ref().map_or(0, |d| d.applied_gen);
+                let (phase, last) = self
+                    .sync
+                    .last_failure
+                    .clone()
+                    .unwrap_or((ErrorPhase::Delivery, "no error reported".to_string()));
+                for g in owed {
+                    self.sync.awaiting.remove(&g);
+                    self.stats.failure(self.config.max_consecutive_failures);
+                    self.emit(LiveEventKind::ApplyFailed {
+                        generation: g,
+                        phase,
+                        error: format!(
+                            "sent {attempts} times; the device stays at patch {applied} (last error: {last}); keep the .dev app open and connected, the next change sends it again"
+                        ),
+                    })?;
+                }
+            }
+            SyncAction::NeedsFullOta(need) => {
+                self.sync.retry_at = None;
+                let awaiting_install = self.ota.pending_install().is_some_and(|p| {
+                    self.sync
+                        .desired
+                        .as_ref()
+                        .is_some_and(|d| p.new_baseline_uuid == d.baseline_uuid)
+                });
+                let reason = need.reason();
+                // A build is already published for this: installing it is the answer.
+                if !awaiting_install && self.sync.flagged_need.as_deref() != Some(reason.as_str()) {
+                    self.sync.flagged_need = Some(reason.clone());
+                    self.feed(SchedEvent::FullRebuildNeeded {
+                        reason: reason.clone(),
+                    })?;
+                }
+                let auto_rebuilding = !awaiting_install && self.full_rebuild_will_start();
+                let owed: Vec<u64> = self.sync.awaiting.keys().copied().collect();
+                for g in owed {
+                    self.sync.awaiting.remove(&g);
+                    self.emit(LiveEventKind::NeedsFullOta {
+                        generation: Some(g),
+                        reasons: vec![reason.clone()],
+                        auto_rebuilding,
+                    })?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// A worker thread that ended without sending its result panicked and took the backend.
-    fn check_worker(
-        &mut self,
-        out: &mut LivePump,
-        on_receipt: &mut dyn FnMut(&LiveReloadReceipt, &mut B),
-    ) -> Result<()> {
+    fn check_worker(&mut self) -> Result<()> {
         let Some(job) = self.job.as_ref() else {
             return Ok(());
         };
@@ -711,9 +1425,39 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         }
         let epoch = job.epoch;
         match self.done_rx.try_recv() {
-            Ok(d) => self.on_job_done(d, out, on_receipt),
+            Ok(d) => self.on_job_done(d),
             Err(_) => bail!("live preview worker for job #{epoch} stopped without a result"),
         }
+    }
+}
+
+fn ota_state_summary(state: &FullOtaState) -> super::full_ota::OtaStateUpdate {
+    use super::full_ota::{OtaStateName, OtaStateUpdate};
+    let pending = state.pending_install();
+    let (name, phase, reason) = match state {
+        FullOtaState::Idle | FullOtaState::Building { .. } => (OtaStateName::Building, None, None),
+        FullOtaState::Published { .. } => (OtaStateName::Published, None, None),
+        FullOtaState::Prompted { .. } => (OtaStateName::Prompted, None, None),
+        FullOtaState::Installed { .. } => (OtaStateName::Installed, None, None),
+        FullOtaState::Failed { phase, reason, .. } => {
+            (OtaStateName::Failed, Some(*phase), Some(reason.clone()))
+        }
+    };
+    OtaStateUpdate {
+        state: name,
+        new_baseline_uuid: match state {
+            FullOtaState::Installed { baseline_uuid, .. } => Some(baseline_uuid.clone()),
+            _ => pending.map(|p| p.new_baseline_uuid.clone()),
+        },
+        new_bundle_build_id: match state {
+            FullOtaState::Installed {
+                bundle_build_id, ..
+            } => bundle_build_id.clone(),
+            _ => pending.and_then(|p| p.new_bundle_build_id.clone()),
+        },
+        manifest_url: pending.map(|p| p.manifest_url.clone()),
+        phase,
+        reason,
     }
 }
 
@@ -726,20 +1470,6 @@ impl<B: LiveReloadBackend> Drop for LivePreviewSession<B> {
             job.cancel.cancel();
             let _ = self.done_rx.recv_timeout(Duration::from_secs(2));
         }
-    }
-}
-
-fn with_compile_ms(outcome: LiveReloadStepOutcome, compile_ms: u64) -> LiveReloadStepOutcome {
-    match outcome {
-        LiveReloadStepOutcome::Applied(mut step) => {
-            step.compile_ms = compile_ms;
-            LiveReloadStepOutcome::Applied(step)
-        }
-        LiveReloadStepOutcome::Failed { push_ms, error, .. } => LiveReloadStepOutcome::Failed {
-            compile_ms,
-            push_ms,
-            error,
-        },
     }
 }
 

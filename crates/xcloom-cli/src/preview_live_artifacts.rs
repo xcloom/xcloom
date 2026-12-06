@@ -1132,14 +1132,6 @@ fn persist_device_payload(
     }
 }
 
-pub(crate) fn render_device_artifact_ndjson(event: &ReceivedDeviceArtifactEvent) -> Result<String> {
-    let mut val = serde_json::to_value(event).context("serializing device artifact event")?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("event".to_string(), json!("device_artifact_received"));
-    }
-    serde_json::to_string(&val).context("encoding device artifact NDJSON")
-}
-
 pub(crate) fn render_device_artifact_status_line(event: &ReceivedDeviceArtifactEvent) -> String {
     match event {
         ReceivedDeviceArtifactEvent::VoicePin {
@@ -1284,6 +1276,11 @@ fn classify_d2h_payload(raw: &[u8]) -> (&'static str, Option<u64>) {
     match obj.get("kind").and_then(Value::as_str).unwrap_or("") {
         "voice_pin" | "voice_pin_batch" | "repro_blackbox_xclr" => ("artifact", None),
         _ => match obj.get("ack_seq").and_then(Value::as_u64) {
+            // A state report the app sends on its own (hello, heartbeat) answers no payload:
+            // it goes to the live session, not to a waiter.
+            Some(0) | None if obj.get("device_state").is_some_and(Value::is_object) => {
+                ("other", None)
+            }
             Some(seq) => ("ack", Some(seq)),
             None => ("other", None),
         },
@@ -1498,6 +1495,23 @@ pub(crate) async fn drain_room_artifact_payloads_via_shared_inbox(
 /// inbox under `RoomStateFileLock(room_id)`. Never holds the room lock across `wait_ms > 0`
 /// long-polls; routes unrelated `voice_pin`/`repro_blackbox_xclr` artifacts to
 /// `preview-artifacts/<rid>/` and preserves sibling `ack_seq` replies in `<safe_rid>.inbox.jsonl`.
+/// The device sent no receipt for a payload in time.
+#[derive(Debug)]
+pub(crate) struct AckTimeout(String);
+
+impl std::fmt::Display for AckTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AckTimeout {}
+
+/// Whether `err` is (or wraps) an [`AckTimeout`].
+pub(crate) fn is_ack_timeout(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<AckTimeout>().is_some()
+}
+
 pub(crate) async fn wait_for_shared_inbox_ack_payload(
     paths: &crate::tunnel_cli::TunnelStatePaths,
     room_id: &str,
@@ -1597,10 +1611,10 @@ pub(crate) async fn wait_for_shared_inbox_ack_payload(
                 }
                 Err(e) => format!("relay status unavailable: {e:#}"),
             };
-            bail!(
+            return Err(anyhow::Error::new(AckTimeout(format!(
                 "no device receipt (ack_seq={expected_ack_seq}) within {:.1}s in room {room_id}: {state}",
                 timeout.as_secs_f64()
-            );
+            ))));
         }
         let peek_ms = u64::try_from(rem.as_millis()).unwrap_or(150).clamp(1, 150);
         let peek_t0 = std::time::Instant::now();

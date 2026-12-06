@@ -2,6 +2,7 @@ use super::*;
 use crate::live_preview::FileChangeKind;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const TICK_MS: u64 = 25;
@@ -15,6 +16,7 @@ fn policy() -> SchedulerPolicy {
         cancel_timeout_ms: 10_000,
         full_rebuild_quiet_ms: 3_000,
         max_auto_full_rebuilds: 2,
+        manual_apply: false,
     }
 }
 
@@ -47,6 +49,11 @@ struct Sim {
     /// Time of the last edit of each Swift file.
     last_swift_edit: BTreeMap<String, u64>,
     max_wait_seen: u64,
+    /// Every full-rebuild reason ever raised, those a running rebuild carries, and those a
+    /// rebuild published: together they must always cover the first (conservation).
+    reasons_raised: BTreeSet<String>,
+    full_running: BTreeSet<String>,
+    reasons_published: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +61,7 @@ enum Running {
     Compile,
     Push,
     Full,
+    Resync,
 }
 
 impl Sim {
@@ -69,6 +77,9 @@ impl Sim {
             reports: Vec::new(),
             last_swift_edit: BTreeMap::new(),
             max_wait_seen: 0,
+            reasons_raised: BTreeSet::new(),
+            full_running: BTreeSet::new(),
+            reasons_published: BTreeSet::new(),
         }
     }
 
@@ -112,10 +123,17 @@ impl Sim {
                     self.running = Some((epoch, Running::Compile));
                     self.started_at.insert(epoch, (self.now, batch.rel_paths()));
                 }
-                SchedAction::StartFullRebuild { epoch, .. } => {
+                SchedAction::StartFullRebuild { epoch, reasons, .. } => {
                     assert!(self.running.is_none(), "two jobs in flight");
+                    assert!(!reasons.is_empty(), "a rebuild without a reason");
                     self.running = Some((epoch, Running::Full));
+                    self.full_running = reasons.into_iter().collect();
                 }
+                SchedAction::StartResync { epoch } => {
+                    assert!(self.running.is_none(), "two jobs in flight");
+                    self.running = Some((epoch, Running::Resync));
+                }
+                SchedAction::ApplyNoop { .. } => {}
                 SchedAction::CancelCompile { epoch } => {
                     assert_eq!(self.running.map(|r| r.0), Some(epoch));
                     self.canceled.push(epoch);
@@ -140,11 +158,23 @@ impl Sim {
                 SchedAction::Fatal { reason } => panic!("unexpected fatal: {reason}"),
             }
         }
+        for r in &self.reasons_raised {
+            assert!(
+                self.st.full_rebuild_pending.contains(r)
+                    || self.full_running.contains(r)
+                    || self.reasons_published.contains(r),
+                "full-rebuild reason {r:?} was lost"
+            );
+        }
     }
 
     fn edit(&mut self, files: Vec<ChangedFileEntry>) {
-        for f in files.iter().filter(|f| f.is_swift()) {
-            self.last_swift_edit.insert(f.rel_path.clone(), self.now);
+        for f in &files {
+            if f.is_hot_swift() {
+                self.last_swift_edit.insert(f.rel_path.clone(), self.now);
+            } else {
+                self.reasons_raised.insert(f.rel_path.clone());
+            }
         }
         self.apply(SchedEvent::FsBatch { files });
     }
@@ -173,6 +203,7 @@ impl Sim {
                         1 => CompileResult::Failed,
                         _ => {
                             self.settled.push(epoch);
+                            self.reasons_raised.insert("layout change".into());
                             CompileResult::NeedsFullRebuild {
                                 reason: "layout change".into(),
                             }
@@ -181,8 +212,18 @@ impl Sim {
                 };
                 SchedEvent::CompileFinished { epoch, result }
             }
-            Running::Push => SchedEvent::PushFinished { epoch },
-            Running::Full => SchedEvent::FullRebuildFinished { epoch },
+            Running::Push | Running::Resync => SchedEvent::PushFinished { epoch },
+            Running::Full => {
+                // On failure the scheduler must put the reasons back in this same step.
+                let carried = std::mem::take(&mut self.full_running);
+                let result = if outcome % 2 == 1 {
+                    Err(OtaFailPhase::Build)
+                } else {
+                    self.reasons_published.extend(carried);
+                    Ok(())
+                };
+                SchedEvent::FullRebuildFinished { epoch, result }
+            }
         };
         self.apply(ev);
     }
@@ -192,10 +233,7 @@ impl Sim {
         for _ in 0..2_000 {
             if self.running.is_some() {
                 self.finish(0);
-            } else if self.st.phase == Phase::Idle
-                && (self.st.full_rebuild_pending.is_empty()
-                    || self.st.auto_full_rebuilds >= self.p.max_auto_full_rebuilds)
-            {
+            } else if self.st.phase == Phase::Idle && !self.st.full_rebuild_will_start(&self.p) {
                 return;
             } else {
                 self.tick(TICK_MS, 0.5);
@@ -212,6 +250,8 @@ enum Op {
     EditHeader(u8),
     Tick { ms: u64, high_load: bool },
     Finish(u8),
+    Apply,
+    DeviceBehind,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -221,6 +261,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0u8..2).prop_map(Op::EditHeader),
         6 => (1u64..=TICK_MS, any::<bool>()).prop_map(|(ms, high_load)| Op::Tick { ms, high_load }),
         2 => any::<u8>().prop_map(Op::Finish),
+        1 => Just(Op::Apply),
+        1 => Just(Op::DeviceBehind),
     ]
 }
 
@@ -239,6 +281,10 @@ fn run_ops(ops: &[Op]) -> Sim {
             )]),
             Op::Tick { ms, high_load } => sim.tick(*ms, if *high_load { 99.0 } else { 0.5 }),
             Op::Finish(o) => sim.finish(*o),
+            Op::Apply => sim.apply(SchedEvent::ApplyRequested {
+                request_id: "r".into(),
+            }),
+            Op::DeviceBehind => sim.apply(SchedEvent::DeviceBehind),
         }
     }
     sim
@@ -489,7 +535,10 @@ fn late_results_shutdown_and_cancel_timeout() {
             result: CompileResult::Ready,
         },
         SchedEvent::PushFinished { epoch },
-        SchedEvent::FullRebuildFinished { epoch },
+        SchedEvent::FullRebuildFinished {
+            epoch,
+            result: Ok(()),
+        },
     ] {
         let (next, a) = step(st.clone(), ev, &p, 200);
         assert_eq!(next, st);
@@ -576,7 +625,8 @@ fn every_hot_path_refusal_is_announced() {
             a,
             vec![SchedAction::FullRebuildPending {
                 reasons: vec!["layout changed in V0.swift".into()],
-                auto: false
+                auto: false,
+                generation: Some(epoch),
             }],
             "round {round}"
         );
@@ -585,4 +635,329 @@ fn every_hot_path_refusal_is_announced() {
         st = s;
     }
     assert!(st.full_rebuild_will_start(&policy()));
+}
+
+/// Manual apply: edits only accumulate; one request compiles them to the end, then runs the one
+/// pending full rebuild; a failed rebuild keeps its reasons; a request with nothing to do says so.
+#[test]
+fn manual_apply_runs_everything_pending_once_per_request() {
+    let p = SchedulerPolicy {
+        manual_apply: true,
+        ..policy()
+    };
+    let mut st = SchedulerState::starting_after(41);
+    let edits = vec![
+        swift(0),
+        swift(1),
+        entry("App/Info.plist", FileChangeKind::Modified),
+    ];
+    let (s, a) = step(st, SchedEvent::FsBatch { files: edits }, &p, 0);
+    assert!(
+        matches!(
+            a.as_slice(),
+            [SchedAction::FullRebuildPending { auto: false, .. }]
+        ),
+        "{a:?}"
+    );
+    st = s;
+    for now in [1_000, 10_000, 60_000] {
+        let (s, a) = step(st, SchedEvent::Tick { load_1m: None }, &p, now);
+        assert!(a.is_empty(), "nothing starts without a request: {a:?}");
+        st = s;
+    }
+    let (s, a) = step(
+        st,
+        SchedEvent::ApplyRequested {
+            request_id: "r1".into(),
+        },
+        &p,
+        60_000,
+    );
+    let [SchedAction::StartCompile {
+        epoch: 42,
+        batch,
+        no_preempt: true,
+        request_id: Some(r),
+    }] = a.as_slice()
+    else {
+        panic!("{a:?}")
+    };
+    assert_eq!(r, "r1");
+    assert_eq!(batch.files.len(), 2);
+    // A further edit during the compile does not preempt it.
+    let (s, a) = step(
+        s,
+        SchedEvent::FsBatch {
+            files: vec![swift(2)],
+        },
+        &p,
+        60_100,
+    );
+    assert!(a.is_empty(), "{a:?}");
+    let (s, a) = step(
+        s,
+        SchedEvent::CompileFinished {
+            epoch: 42,
+            result: CompileResult::Ready,
+        },
+        &p,
+        60_200,
+    );
+    assert_eq!(a, vec![SchedAction::StartPush { epoch: 42 }]);
+    // The push ends; the request goes on: the edit that came in meanwhile, then the rebuild.
+    let (s, a) = step(s, SchedEvent::PushFinished { epoch: 42 }, &p, 60_300);
+    assert!(
+        matches!(
+            a.as_slice(),
+            [
+                SchedAction::Report { epoch: 42, .. },
+                SchedAction::StartCompile { epoch: 43, .. }
+            ]
+        ),
+        "{a:?}"
+    );
+    let (s, _) = step(
+        s,
+        SchedEvent::CompileFinished {
+            epoch: 43,
+            result: CompileResult::Ready,
+        },
+        &p,
+        60_400,
+    );
+    let (s, a) = step(s, SchedEvent::PushFinished { epoch: 43 }, &p, 60_500);
+    let Some(SchedAction::StartFullRebuild {
+        epoch: 44,
+        reasons,
+        request_id: Some(_),
+    }) = a.last()
+    else {
+        panic!("{a:?}")
+    };
+    assert_eq!(reasons, &vec!["App/Info.plist".to_string()]);
+    // The rebuild fails: its reason is pending again, and the same request does not loop.
+    let (s, a) = step(
+        s,
+        SchedEvent::FullRebuildFinished {
+            epoch: 44,
+            result: Err(OtaFailPhase::Build),
+        },
+        &p,
+        61_000,
+    );
+    assert!(
+        a.iter().any(|a| matches!(a, SchedAction::FullRebuildPending { reasons, auto: false, .. } if reasons == &vec!["App/Info.plist".to_string()])),
+        "{a:?}"
+    );
+    assert!(!a
+        .iter()
+        .any(|a| matches!(a, SchedAction::StartFullRebuild { .. })));
+    assert_eq!(s.apply, None);
+    assert_eq!(s.phase, Phase::Idle);
+    // A new request retries it; a request after that, with nothing pending, is a no-op.
+    let (s, a) = step(
+        s,
+        SchedEvent::ApplyRequested {
+            request_id: "r2".into(),
+        },
+        &p,
+        62_000,
+    );
+    assert!(
+        matches!(
+            a.as_slice(),
+            [SchedAction::StartFullRebuild { epoch: 45, .. }]
+        ),
+        "{a:?}"
+    );
+    let (s, _) = step(
+        s,
+        SchedEvent::FullRebuildFinished {
+            epoch: 45,
+            result: Ok(()),
+        },
+        &p,
+        63_000,
+    );
+    let (_, a) = step(
+        s,
+        SchedEvent::ApplyRequested {
+            request_id: "r3".into(),
+        },
+        &p,
+        64_000,
+    );
+    assert_eq!(
+        a,
+        vec![SchedAction::ApplyNoop {
+            request_id: "r3".into()
+        }]
+    );
+}
+
+/// A device that is behind gets a resync only while the backend is free.
+#[test]
+fn resync_waits_for_a_free_backend() {
+    let p = policy();
+    let (st, a) = step(SchedulerState::default(), SchedEvent::DeviceBehind, &p, 0);
+    assert_eq!(a, vec![SchedAction::StartResync { epoch: 1 }]);
+    // Busy: ignored (the delivery in flight carries the missing links anyway).
+    let (st2, a) = step(st.clone(), SchedEvent::DeviceBehind, &p, 1);
+    assert!(a.is_empty());
+    assert_eq!(st2, st);
+    // Its end reports nothing (no receipt for a resend) and frees the backend; it used no
+    // generation, so the next compile gets epoch 1.
+    let (st, a) = step(st, SchedEvent::PushFinished { epoch: 1 }, &p, 2);
+    assert!(a.is_empty(), "{a:?}");
+    assert_eq!(st.phase, Phase::Idle);
+    assert_eq!(st.next_epoch, 1);
+}
+
+#[test]
+fn concurrent_apply_requests_coalesce_without_dropping_ids_or_duplicating_failed_rebuilds() {
+    let mut p = policy();
+    p.manual_apply = true;
+
+    // 1. Two concurrent `ApplyRequested` arriving during a `Resync` both receive `ApplyNoop`.
+    let (st, _) = step(SchedulerState::default(), SchedEvent::DeviceBehind, &p, 0);
+    let (st, a1) = step(
+        st,
+        SchedEvent::ApplyRequested {
+            request_id: "req-a".into(),
+        },
+        &p,
+        10,
+    );
+    assert!(a1.is_empty());
+    let (st, a2) = step(
+        st,
+        SchedEvent::ApplyRequested {
+            request_id: "req-b".into(),
+        },
+        &p,
+        20,
+    );
+    assert!(a2.is_empty());
+    let (st, done) = step(st, SchedEvent::PushFinished { epoch: 1 }, &p, 30);
+    assert_eq!(
+        done,
+        vec![
+            SchedAction::ApplyNoop {
+                request_id: "req-a".into()
+            },
+            SchedAction::ApplyNoop {
+                request_id: "req-b".into()
+            },
+        ]
+    );
+    assert_eq!(st.apply, None);
+
+    // 2. A second `ApplyRequested` arriving mid-full-rebuild must NOT reset `full_started`
+    //    and trigger a redundant immediate retry when the build fails.
+    let (st, _) = step(
+        st,
+        SchedEvent::FsBatch {
+            files: vec![entry("App/Info.plist", FileChangeKind::Modified)],
+        },
+        &p,
+        100,
+    );
+    let (st, start) = step(
+        st,
+        SchedEvent::ApplyRequested {
+            request_id: "full-a".into(),
+        },
+        &p,
+        110,
+    );
+    assert!(matches!(
+        start.as_slice(),
+        [SchedAction::StartFullRebuild { epoch: 1, .. }]
+    ));
+    let (st, mid) = step(
+        st,
+        SchedEvent::ApplyRequested {
+            request_id: "full-b".into(),
+        },
+        &p,
+        120,
+    );
+    assert!(mid.is_empty());
+    let (st, failed) = step(
+        st,
+        SchedEvent::FullRebuildFinished {
+            epoch: 1,
+            result: Err(OtaFailPhase::Build),
+        },
+        &p,
+        130,
+    );
+    assert!(
+        !failed
+            .iter()
+            .any(|a| matches!(a, SchedAction::StartFullRebuild { .. })),
+        "concurrent ApplyRequested must not trigger redundant back-to-back rebuild: {failed:?}"
+    );
+    assert_eq!(st.phase, Phase::Idle);
+    assert_eq!(st.apply, None);
+}
+
+#[test]
+fn auto_mode_pauses_full_rebuild_retries_after_failure_until_next_edit() {
+    let mut p = policy();
+    p.manual_apply = false;
+    p.max_auto_full_rebuilds = 3;
+    p.full_rebuild_quiet_ms = 1_000;
+
+    let (st, _) = step(
+        SchedulerState::default(),
+        SchedEvent::FsBatch {
+            files: vec![entry("App/Info.plist", FileChangeKind::Modified)],
+        },
+        &p,
+        0,
+    );
+    let (st, a) = step(st, SchedEvent::Tick { load_1m: Some(0.5) }, &p, 1_000);
+    assert!(matches!(
+        a.as_slice(),
+        [SchedAction::StartFullRebuild { epoch: 1, .. }]
+    ));
+    assert_eq!(st.auto_full_rebuilds, 1);
+
+    // Full rebuild fails -> reasons stay pending, but automatic mode must NOT immediately fire
+    // retry #2 on the next 25ms tick while the broken tree is unchanged.
+    let (st, _) = step(
+        st,
+        SchedEvent::FullRebuildFinished {
+            epoch: 1,
+            result: Err(OtaFailPhase::Build),
+        },
+        &p,
+        1_100,
+    );
+    assert!(st.full_rebuild_wait_for_change);
+    assert!(!st.full_rebuild_will_start(&p));
+    let (st, tick_actions) = step(st, SchedEvent::Tick { load_1m: Some(0.5) }, &p, 5_000);
+    assert!(
+        tick_actions.is_empty(),
+        "auto mode must not retry failed full rebuild without a new edit: {tick_actions:?}"
+    );
+    assert_eq!(st.auto_full_rebuilds, 1);
+
+    // Once a new edit arrives and goes quiet, automatic full rebuild resumes.
+    let (st, _) = step(
+        st,
+        SchedEvent::FsBatch {
+            files: vec![entry("App/Info.plist", FileChangeKind::Modified)],
+        },
+        &p,
+        6_000,
+    );
+    assert!(!st.full_rebuild_wait_for_change);
+    let (st, retry) = step(st, SchedEvent::Tick { load_1m: Some(0.5) }, &p, 7_000);
+    assert!(matches!(
+        retry.as_slice(),
+        [SchedAction::StartFullRebuild { epoch: 2, .. }]
+    ));
+    assert_eq!(st.auto_full_rebuilds, 2);
 }

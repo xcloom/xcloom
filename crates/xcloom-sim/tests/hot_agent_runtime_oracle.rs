@@ -3579,3 +3579,205 @@ async fn a_path_change_during_backoff_probes_at_once() {
     proxy.stop();
     room.relay.abort();
 }
+
+/// Real Rust host <-> real compiled Swift kernel patch-chain contract:
+/// 1. On pair, Swift sends an unsolicited `hello` (`ack_seq == 0`) with its real Mach-O `LC_UUID`
+///    and `applied_gen == 0`.
+/// 2. Rust seals `PatchChainMeta` into `TunnelPayloadMeta`; Swift refuses out-of-order links
+///    (`parent_gen != applied_gen`) and wrong `baseline_uuid` with `kind: "state_sync"` without
+///    mutating `applied_gen`.
+/// 3. Rust seals valid sequential links `[1, 2]` with real macOS `.dylib`s; Swift loads and
+///    persists both and reports `applied_gen == 1` then `applied_gen == 2`.
+/// 4. After process exit and cold relaunch in the same container, Swift replays the persisted
+///    chain `[1, 2]` and sends a fresh `hello` carrying `applied_gen == 2`, the same `install_id`,
+///    and a new `process_epoch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rust_host_and_compiled_swift_kernel_reconcile_patch_chain_and_cold_replay() {
+    use xcloom_core::edge_tunnel::patch_chain::{BaselineUuid, DeviceState, PatchChainMeta};
+
+    let _ = driver_binary();
+    let _serial = serial().await;
+    let dirs = DeviceDirs::new();
+    let (port, create_tok, relay) = spawn_local_edge_relay().await.unwrap();
+    let host_key = TunnelKeyPair::generate();
+    let mut host = EdgeTunnelHostClient::new()
+        .unwrap()
+        .with_create_room_token(Some(create_tok.clone()))
+        .with_ack_timeout(None);
+    let (_, _, _, payload) = host
+        .create_room_with_keypair(&format!("http://127.0.0.1:{port}"), None, host_key)
+        .await
+        .unwrap();
+    let mut room = Room {
+        host,
+        payload,
+        relay,
+        port,
+        create_token: create_tok,
+    };
+
+    let dev = launch_paired(&dirs, &mut room).await;
+
+    // 1. Unsolicited `hello` on pair (`ack_seq == 0`, valid DeviceState with driver's LC_UUID).
+    let (_, hello_bytes) = room
+        .host
+        .poll_next_device_payload(Duration::from_secs(10))
+        .await
+        .expect("compiled Swift kernel must send hello after pairing");
+    let hello_json: Value = serde_json::from_slice(&hello_bytes).unwrap();
+    assert_eq!(hello_json["kind"], "hello", "{hello_json}");
+    assert_eq!(
+        hello_json["ack_seq"].as_u64().unwrap_or(0),
+        0,
+        "{hello_json}"
+    );
+    let hello_state = DeviceState::from_json(&hello_json["device_state"]).unwrap();
+    assert_eq!(hello_state.applied_gen, 0, "{hello_state:?}");
+    assert!(!hello_state.foreign_patches, "{hello_state:?}");
+    let baseline = hello_state.baseline_uuid.clone();
+    let first_install_id = hello_state.install_id.clone();
+    let first_epoch = hello_state.process_epoch.clone();
+
+    let dylib1 = marker_dylib("chain1");
+    let dylib2 = marker_dylib("chain2");
+    let sha1 = sha256_hex(&dylib1);
+    let sha2 = sha256_hex(&dylib2);
+
+    async fn push_chain_link(
+        room: &mut Room,
+        meta: PatchChainMeta,
+        bytes: &[u8],
+    ) -> (Value, DeviceState) {
+        {
+            let sess = room.host.session_mut().unwrap();
+            sess.set_tx_payload_generation(Some(meta.generation));
+            sess.set_tx_patch_chain(Some(meta));
+        }
+        let metrics = room
+            .host
+            .push_payload_bytes(TunnelPayloadKind::HotDylib, bytes)
+            .await
+            .unwrap();
+        room.host.session_mut().unwrap().set_tx_patch_chain(None);
+        loop {
+            let (_, raw) = room
+                .host
+                .poll_next_device_payload(ACK_TIMEOUT)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&raw).unwrap();
+            if v["ack_seq"].as_u64() == Some(metrics.seq) {
+                let st = DeviceState::from_json(&v["device_state"]).unwrap();
+                return (v, st);
+            }
+        }
+    }
+
+    // 2a. Out-of-order link (parent_gen=1 while applied_gen=0) -> state_sync, no mutation.
+    let (skip_ack, skip_state) = push_chain_link(
+        &mut room,
+        PatchChainMeta {
+            baseline_uuid: baseline.clone(),
+            generation: 2,
+            parent_gen: 1,
+            patch_sha256: sha2.clone(),
+        },
+        &dylib2,
+    )
+    .await;
+    assert_eq!(skip_ack["ok"], true, "{skip_ack}");
+    assert_eq!(skip_ack["kind"], "state_sync", "{skip_ack}");
+    assert_eq!(skip_state.applied_gen, 0, "{skip_state:?}");
+
+    // 2b. Wrong baseline_uuid -> state_sync reporting the real baseline, no mutation.
+    let (wrong_base_ack, wrong_base_state) = push_chain_link(
+        &mut room,
+        PatchChainMeta {
+            baseline_uuid: BaselineUuid::parse("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF").unwrap(),
+            generation: 1,
+            parent_gen: 0,
+            patch_sha256: sha1.clone(),
+        },
+        &dylib1,
+    )
+    .await;
+    assert_eq!(wrong_base_ack["ok"], true, "{wrong_base_ack}");
+    assert_eq!(wrong_base_ack["kind"], "state_sync", "{wrong_base_ack}");
+    assert_eq!(wrong_base_state.baseline_uuid, baseline);
+    assert_eq!(wrong_base_state.applied_gen, 0);
+
+    // 2c. Mismatched patch_sha256 -> fail-closed rejection (ok=false), applied_gen stays 0.
+    let (bad_sha_ack, bad_sha_state) = push_chain_link(
+        &mut room,
+        PatchChainMeta {
+            baseline_uuid: baseline.clone(),
+            generation: 1,
+            parent_gen: 0,
+            patch_sha256: "0".repeat(64),
+        },
+        &dylib1,
+    )
+    .await;
+    assert_eq!(bad_sha_ack["ok"], false, "{bad_sha_ack}");
+    assert_eq!(bad_sha_state.applied_gen, 0, "{bad_sha_state:?}");
+
+    // 3. Valid sequential links [1, 2] load and advance applied_gen 0 -> 1 -> 2.
+    let (ack1, st1) = push_chain_link(
+        &mut room,
+        PatchChainMeta {
+            baseline_uuid: baseline.clone(),
+            generation: 1,
+            parent_gen: 0,
+            patch_sha256: sha1,
+        },
+        &dylib1,
+    )
+    .await;
+    assert_eq!(ack1["ok"], true, "{ack1}");
+    assert_eq!(ack1["kind"], "dylib_reloaded", "{ack1}");
+    assert_eq!(st1.applied_gen, 1, "{st1:?}");
+
+    let (ack2, st2) = push_chain_link(
+        &mut room,
+        PatchChainMeta {
+            baseline_uuid: baseline.clone(),
+            generation: 2,
+            parent_gen: 1,
+            patch_sha256: sha2,
+        },
+        &dylib2,
+    )
+    .await;
+    assert_eq!(ack2["ok"], true, "{ack2}");
+    assert_eq!(ack2["kind"], "dylib_reloaded", "{ack2}");
+    assert_eq!(st2.applied_gen, 2, "{st2:?}");
+
+    // 4. Cold restart the compiled Swift binary in the SAME container: it must replay persisted
+    //    links [1, 2] and emit a fresh `hello` reporting applied_gen == 2 with a new process_epoch.
+    dev.quit().await;
+    let (_, _, _, payload2) = room
+        .host
+        .create_room(&format!("http://127.0.0.1:{}", room.port), None)
+        .await
+        .unwrap();
+    room.payload = payload2;
+    let dev2 = launch_paired(&dirs, &mut room).await;
+    let (_, hello2_bytes) = room
+        .host
+        .poll_next_device_payload(Duration::from_secs(10))
+        .await
+        .expect("restarted Swift kernel must send hello after cold replay");
+    let hello2_json: Value = serde_json::from_slice(&hello2_bytes).unwrap();
+    assert_eq!(hello2_json["kind"], "hello", "{hello2_json}");
+    let hello2_state = DeviceState::from_json(&hello2_json["device_state"]).unwrap();
+    assert_eq!(hello2_state.baseline_uuid, baseline);
+    assert_eq!(
+        hello2_state.applied_gen, 2,
+        "cold restart must replay persisted chain [1, 2]: {hello2_state:?}"
+    );
+    assert_eq!(hello2_state.install_id, first_install_id);
+    assert_ne!(hello2_state.process_epoch, first_epoch);
+
+    dev2.quit().await;
+    room.relay.abort();
+}

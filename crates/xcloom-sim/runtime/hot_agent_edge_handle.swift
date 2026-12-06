@@ -1,7 +1,351 @@
-// MARK: - 15s Flight Recorder, Source-Tag Hit Resolution, and Voice Note Lifecycle
+#if DEBUG
+#if XCLOOM_SEPARATE_OVERLAY_MODULE
+import Foundation
+import Dispatch
+import QuartzCore
+import ObjectiveC.runtime
+#if canImport(UIKit)
+import UIKit
+#endif
+#if canImport(SwiftUI)
+import SwiftUI
+#endif
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+import XCLoomHotKernel
+#else
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
+#endif
+
+// MARK: - 15s Flight Recorder, Optional URLSession Rewrite, Overlay Bootstrap & Voice Note Lifecycle
 //
-// Concatenated after hot_agent_branches.swift inside `#if DEBUG`. The `.dev` overlay UI that
-// presents this data lives in hot_agent_dev_{style,overlay,controller,sheets,pin}.swift.
+// Compiled either standalone into `libXCLoomDevOverlay.dylib` (`-DXCLOOM_SEPARATE_OVERLAY_MODULE`)
+// or concatenated after `XCLOOM_HOT_KERNEL_SWIFT` for single-file SPM exports.
+
+/// C entry point invoked by `libXCLoomDevOverlay.dylib`'s `__attribute__((constructor))`
+/// bootstrapper so interactive `.dev` overlay hooks register cleanly against `libXCLoomHotKernel.dylib`.
+@_cdecl("xcloom_dev_overlay_autostart")
+public func xcloomDevOverlayAutostart() {
+    XCLoomDevOverlayBootstrap.registerIfNeeded()
+}
+
+enum XCLoomDevOverlayBootstrap {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var registered = false
+
+    static func registerIfNeeded() {
+        let shouldRegister = lock.withLock { () -> Bool in
+            if registered { return false }
+            registered = true
+            return true
+        }
+        guard shouldRegister else { return }
+
+        XCLoomDeviceFlightRecorder.shared.installObserversIfNeeded()
+        // Opt-in only: NEVER unconditionally swizzle URLSessionConfiguration unless branch API
+        // rewriting (`XCLOOM_API_BASE_URL`) or network blackbox recording (`XCLOOM_NET_RECORD=1`)
+        // is explicitly enabled.
+        XCLoomHotAgentApiRewriteProtocol.installSessionHooksIfOptedIn()
+
+        var hooks = XCLoomHotKernelOverlayHooks()
+        hooks.onBreadcrumb = { kind, target, metadata in
+            XCLoomDeviceFlightRecorder.shared.recordBreadcrumb(
+                kind: kind,
+                target: target,
+                metadata: metadata
+            )
+        }
+        #if canImport(UIKit) && !os(watchOS)
+        hooks.onAgentStarted = {
+            if XCLoomHotAgent.isDevShellModeEnabled() {
+                XCLoomDevEdgeHandleController.shared.attachIfNeeded()
+            }
+        }
+        hooks.onBeforeBranchSwitch = { routeKey, previousBranchId in
+            XCLoomDevEdgeHandleController.shared.captureBeforeSwitchSnapshot(
+                routeKey: routeKey,
+                previousBranchId: previousBranchId
+            )
+        }
+        hooks.onDidSwitchBranch = { branchId, agentSessionId in
+            XCLoomDevEdgeHandleController.shared.didSwitchBranch(
+                branchId: branchId,
+                agentSessionId: agentSessionId
+            )
+        }
+        hooks.isOverlayWindow = { window in
+            window is XCLoomDevEdgeHandleWindow
+        }
+        #endif
+        XCLoomHotAgent.shared.registerOverlayHooks(hooks)
+    }
+}
+
+/// Outgoing `URLSession` API base rewriter (`XCLOOM_API_BASE_URL`) + opt-in 15s HTTP/SSE flight
+/// recorder injector for `URLSessionConfiguration.default` and `.ephemeral`. Lives ONLY in
+/// `libXCLoomDevOverlay.dylib` (never bundled under `--no-overlay`) and installs only when
+/// explicitly opted in.
+final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
+    static let handledMarkerKey = "XCLoomHotAgentHandledRequest"
+    private static let installLock = NSLock()
+    private nonisolated(unsafe) static var installed = false
+    private let forwardState = ForwardState()
+
+    private final class ForwardState: @unchecked Sendable {
+        let lock = NSRecursiveLock()
+        var stopped = false
+        weak var owner: XCLoomHotAgentApiRewriteProtocol?
+        var forwardTask: URLSessionDataTask?
+        var forwardSession: URLSession?
+        var emittedResponse = false
+        var statusCode: Int = 200
+        var responseHeaders: [String: String] = [:]
+        var capturedBody = Data()
+    }
+
+    static func installSessionHooksIfOptedIn() {
+        let shouldInstall = (XCLoomRuntimeConfigStore.shared.apiBaseUrl != nil)
+            || XCLoomDeviceFlightRecorder.shared.isRecordingEnabled
+        guard shouldInstall else { return }
+        installSessionHooksIfNeeded()
+    }
+
+    static func installSessionHooksIfNeeded() {
+        installLock.lock()
+        defer { installLock.unlock() }
+        if installed { return }
+        installed = true
+        _ = URLProtocol.registerClass(XCLoomHotAgentApiRewriteProtocol.self)
+        guard let meta = object_getClass(URLSessionConfiguration.self) else { return }
+        let pairs: [(Selector, Selector)] = [
+            (#selector(getter: URLSessionConfiguration.default), #selector(getter: URLSessionConfiguration.xcloom_hotAgentDefaultSessionConfig)),
+            (#selector(getter: URLSessionConfiguration.ephemeral), #selector(getter: URLSessionConfiguration.xcloom_hotAgentEphemeralSessionConfig))
+        ]
+        for (origSel, swizSel) in pairs {
+            if let m1 = class_getClassMethod(meta, origSel),
+               let m2 = class_getClassMethod(meta, swizSel) {
+                method_exchangeImplementations(m1, m2)
+            }
+        }
+    }
+
+    static func activeApiBaseUrl() -> String? {
+        XCLoomRuntimeConfigStore.shared.apiBaseUrl
+    }
+
+    static func isHostAllowedForApiRewrite(_ url: URL, apiBase: String) -> Bool {
+        guard let reqHost = url.host?.lowercased(), !reqHost.isEmpty else { return false }
+        let reqHostPort: String = {
+            if let p = url.port { return "\(reqHost):\(p)" }
+            return reqHost
+        }()
+        let entries = XCLoomRuntimeConfigStore.shared.apiRewriteHosts
+        if !entries.isEmpty {
+            for entry in entries {
+                if entry.hasPrefix("*.") {
+                    let suffix = String(entry.dropFirst(1))
+                    if reqHost.hasSuffix(suffix) && reqHost.count > suffix.count { return true }
+                } else if entry.hasPrefix(".") {
+                    if reqHost.hasSuffix(entry) && reqHost.count > entry.count { return true }
+                } else if reqHost == entry || reqHostPort == entry {
+                    return true
+                }
+            }
+            return false
+        }
+        guard let baseHost = URL(string: apiBase)?.host?.lowercased(), !baseHost.isEmpty else {
+            return false
+        }
+        return reqHost == baseHost
+    }
+
+    private static func isInternalTunnelOrAgentRequest(_ url: URL) -> Bool {
+        if url.path.hasPrefix("/v1/edge/rooms/") { return true }
+        if let tunnel = XCLoomRuntimeConfigStore.shared.tunnelUrl,
+           !tunnel.isEmpty,
+           url.absoluteString.hasPrefix(tunnel) {
+            return true
+        }
+        return false
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard URLProtocol.property(forKey: handledMarkerKey, in: request) == nil,
+              let url = request.url,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              !isInternalTunnelOrAgentRequest(url) else {
+            return false
+        }
+        let cRuntimeOwnsRewrite = (NSClassFromString("XCLoomBranchApiRewriteProtocol") != nil)
+        let shouldRewrite: Bool = {
+            guard !cRuntimeOwnsRewrite, let apiBase = activeApiBaseUrl() else { return false }
+            if url.absoluteString.hasPrefix(apiBase) { return false }
+            return isHostAllowedForApiRewrite(url, apiBase: apiBase)
+        }()
+        let shouldRecordBlackbox = XCLoomDeviceFlightRecorder.shared.isRecordingEnabled
+        return shouldRewrite || shouldRecordBlackbox
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else {
+            return
+        }
+        URLProtocol.setProperty(true, forKey: Self.handledMarkerKey, in: mutable)
+        let cRuntimeOwnsRewrite = (NSClassFromString("XCLoomBranchApiRewriteProtocol") != nil)
+        if !cRuntimeOwnsRewrite,
+           let apiBase = Self.activeApiBaseUrl(),
+           let origUrl = request.url,
+           !origUrl.absoluteString.hasPrefix(apiBase),
+           Self.isHostAllowedForApiRewrite(origUrl, apiBase: apiBase),
+           var targetComps = URLComponents(string: apiBase),
+           let origComps = URLComponents(url: origUrl, resolvingAgainstBaseURL: false) {
+            let prefixPath = targetComps.percentEncodedPath
+            targetComps.percentEncodedPath = prefixPath + origComps.percentEncodedPath
+            targetComps.percentEncodedQuery = origComps.percentEncodedQuery
+            if let rewritten = targetComps.url {
+                mutable.url = rewritten
+                if let host = origUrl.host {
+                    mutable.setValue(host, forHTTPHeaderField: "X-XCLoom-Original-Host")
+                }
+            }
+        }
+        let finalReq = mutable as URLRequest
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = (cfg.protocolClasses ?? []).filter { $0 != XCLoomHotAgentApiRewriteProtocol.self }
+        let delegate = ForwardAndRecordDelegate(state: forwardState, originalRequest: finalReq)
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: finalReq)
+        let alreadyStopped: Bool = forwardState.lock.withLock {
+            if forwardState.stopped {
+                return true
+            }
+            forwardState.owner = self
+            forwardState.forwardSession = session
+            forwardState.forwardTask = task
+            return false
+        }
+        if alreadyStopped {
+            task.cancel()
+            session.invalidateAndCancel()
+            return
+        }
+        task.resume()
+    }
+
+    override func stopLoading() {
+        let (task, session): (URLSessionDataTask?, URLSession?) = forwardState.lock.withLock {
+            forwardState.stopped = true
+            forwardState.owner = nil
+            let t = forwardState.forwardTask
+            let s = forwardState.forwardSession
+            forwardState.forwardTask = nil
+            forwardState.forwardSession = nil
+            return (t, s)
+        }
+        task?.cancel()
+        session?.invalidateAndCancel()
+    }
+
+    private final class ForwardAndRecordDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let state: ForwardState
+        let originalRequest: URLRequest
+        private static let maxRecordedBodyBytes = 512 * 1024
+
+        init(state: ForwardState, originalRequest: URLRequest) {
+            self.state = state
+            self.originalRequest = originalRequest
+        }
+
+        private func emitResponseIfNeededLocked(_ task: URLSessionTask) {
+            guard !state.stopped, !state.emittedResponse,
+                  let proto = state.owner,
+                  let resp = task.response else { return }
+            state.emittedResponse = true
+            if let http = resp as? HTTPURLResponse {
+                state.statusCode = http.statusCode
+                for (k, v) in http.allHeaderFields {
+                    state.responseHeaders[String(describing: k).lowercased()] = String(describing: v)
+                }
+            }
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            state.lock.withLock {
+                guard !state.stopped, let proto = state.owner else { return }
+                emitResponseIfNeededLocked(dataTask)
+                guard !state.stopped else { return }
+                if state.capturedBody.count < Self.maxRecordedBodyBytes {
+                    let rem = Self.maxRecordedBodyBytes - state.capturedBody.count
+                    state.capturedBody.append(data.prefix(rem))
+                }
+                proto.client?.urlProtocol(proto, didLoad: data)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let recordPayload: (Int, [String: String], Data)? = state.lock.withLock {
+                defer {
+                    state.owner = nil
+                    state.forwardTask = nil
+                    state.forwardSession = nil
+                }
+                guard !state.stopped, let proto = state.owner else { return nil }
+                if let err = error {
+                    proto.client?.urlProtocol(proto, didFailWithError: err)
+                    return nil
+                }
+                emitResponseIfNeededLocked(task)
+                guard !state.stopped else { return nil }
+                proto.client?.urlProtocolDidFinishLoading(proto)
+                return (state.statusCode, state.responseHeaders, state.capturedBody)
+            }
+            if let (status, headers, body) = recordPayload,
+               XCLoomDeviceFlightRecorder.shared.isRecordingEnabled {
+                XCLoomDeviceFlightRecorder.shared.recordCompletedHttpExchange(
+                    request: originalRequest,
+                    status: status,
+                    responseHeaders: headers,
+                    responseBody: body
+                )
+            }
+            session.finishTasksAndInvalidate()
+        }
+    }
+}
+
+extension URLSessionConfiguration {
+    @objc fileprivate class var xcloom_hotAgentDefaultSessionConfig: URLSessionConfiguration {
+        let cfg = self.xcloom_hotAgentDefaultSessionConfig
+        var classes = cfg.protocolClasses ?? []
+        if !classes.contains(where: { $0 == XCLoomHotAgentApiRewriteProtocol.self }) {
+            classes.insert(XCLoomHotAgentApiRewriteProtocol.self, at: 0)
+            cfg.protocolClasses = classes
+        }
+        return cfg
+    }
+
+    @objc fileprivate class var xcloom_hotAgentEphemeralSessionConfig: URLSessionConfiguration {
+        let cfg = self.xcloom_hotAgentEphemeralSessionConfig
+        var classes = cfg.protocolClasses ?? []
+        if !classes.contains(where: { $0 == XCLoomHotAgentApiRewriteProtocol.self }) {
+            classes.insert(XCLoomHotAgentApiRewriteProtocol.self, at: 0)
+            cfg.protocolClasses = classes
+        }
+        return cfg
+    }
+}
 
 public struct XCLoomNormalizedRect: Codable, Equatable, Sendable {
     public var x: Double
@@ -22,39 +366,6 @@ public struct XCLoomNormalizedRect: Codable, Equatable, Sendable {
         self.y = cy
         self.width = cw
         self.height = ch
-    }
-}
-
-/// Parsed `#fileID:#line` source-location tag (`xcloom.src:<file>:<line>:<viewType>`) stamped by
-/// `rewrite_swiftui_opaque_bodies_with_source_tags` / `XCLoomSourceTag`.
-public struct XCLoomResolvedSourceTag: Equatable, Sendable {
-    public static let prefix = "xcloom.src:"
-    public let file: String
-    public let line: UInt32
-    public let viewType: String
-
-    public init(file: String, line: UInt32, viewType: String) {
-        self.file = file
-        self.line = line
-        self.viewType = viewType
-    }
-
-    public static func parse(fromIdentifier raw: String?) -> XCLoomResolvedSourceTag? {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              raw.hasPrefix(prefix) else {
-            return nil
-        }
-        let rest = raw.dropFirst(prefix.count)
-        guard let lastColon = rest.lastIndex(of: ":") else { return nil }
-        let viewType = String(rest[rest.index(after: lastColon)...])
-        let beforeView = rest[..<lastColon]
-        guard let lineColon = beforeView.lastIndex(of: ":") else { return nil }
-        let lineStr = String(beforeView[beforeView.index(after: lineColon)...])
-        let file = String(beforeView[..<lineColon])
-        guard !file.isEmpty, !viewType.isEmpty, let line = UInt32(lineStr), line > 0 else {
-            return nil
-        }
-        return XCLoomResolvedSourceTag(file: file, line: line, viewType: viewType)
     }
 }
 

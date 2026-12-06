@@ -167,8 +167,15 @@ pub struct PreviewOptions {
     pub no_live: bool,
     #[serde(default)]
     pub no_runtime: bool,
+    /// `--no-overlay`: inject only the zero-UI `libXCLoomHotKernel.dylib` (omit `libXCLoomDevOverlay.dylib`).
+    /// Always explicit — never inferred from `--json`.
+    #[serde(default)]
+    pub no_overlay: bool,
     pub debounce_ms: u64,
     pub max_failures: usize,
+    /// `--manual-apply`: compile only when `xcloom hot apply` asks.
+    #[serde(default)]
+    pub manual_apply: bool,
     #[serde(default)]
     pub persist: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,8 +228,10 @@ impl Default for PreviewOptions {
             live: false,
             no_live: false,
             no_runtime: false,
+            no_overlay: false,
             debounce_ms: xcloom_pack::live_preview::DEFAULT_LIVE_DEBOUNCE_MS,
             max_failures: xcloom_pack::live_preview::DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            manual_apply: false,
             persist: false,
             passcode: None,
             build_id: None,
@@ -310,12 +319,18 @@ pub struct PreviewArgs {
     /// Skip compiling/injecting the `.dev` runtime `.dylib` and E2EE pairing plist keys (for static CI OTA signing on Linux and macOS)
     #[arg(long = "no-runtime", conflicts_with = "live")]
     pub no_runtime: bool,
+    /// Inject only the zero-UI `libXCLoomHotKernel.dylib` (omit `libXCLoomDevOverlay.dylib`, floating UI, URLSession swizzling, and mic/camera Info.plist descriptions)
+    #[arg(long = "no-overlay", conflicts_with = "no_runtime")]
+    pub no_overlay: bool,
     /// Quiet debounce window in milliseconds before dispatching a `--live` hot-reload batch
     #[arg(long = "debounce-ms", default_value_t = xcloom_pack::live_preview::DEFAULT_LIVE_DEBOUNCE_MS)]
     pub debounce_ms: u64,
     /// Consecutive `--live` hot-reload failures before marking the live session degraded
     #[arg(long = "max-failures", default_value_t = xcloom_pack::live_preview::DEFAULT_MAX_CONSECUTIVE_FAILURES)]
     pub max_failures: usize,
+    /// With `--live`: compile and push only when `xcloom hot apply` asks, never on a save alone
+    #[arg(long = "manual-apply", requires = "live")]
+    pub manual_apply: bool,
     /// Upload the preview `.ipa` to XCLoom Cloud for a persistent `/p/<id>` OTA install link & QR
     #[arg(long)]
     pub persist: bool,
@@ -375,8 +390,10 @@ impl From<&PreviewArgs> for PreviewOptions {
             live: a.live,
             no_live: a.no_live,
             no_runtime: a.no_runtime,
+            no_overlay: a.no_overlay,
             debounce_ms: a.debounce_ms,
             max_failures: a.max_failures,
+            manual_apply: a.manual_apply,
             persist: a.persist,
             passcode: a.passcode.clone(),
             build_id: a.build_id.clone(),
@@ -433,7 +450,8 @@ pub struct PreviewResignContext {
     pub entitlements_policy: EntitlementsPolicy,
     pub profile_path: PathBuf,
     pub extra_profile_paths: Vec<PathBuf>,
-    pub runtime_dylib_path: Option<PathBuf>,
+    pub runtime_dylibs: Vec<xcloom_pack::ota::RuntimeDylibInjection>,
+    pub include_overlay: bool,
     pub tunnel_pairing_plist: BTreeMap<String, String>,
     pub signing_material: SigningMaterial,
     pub keychain_plan: Option<LocalKeychainSigningPlan>,
@@ -672,7 +690,9 @@ pub async fn run_preview_cmd(mut args: PreviewArgs, out: Output) -> Result<()> {
     let rep = execute_preview(&opts, false).await?;
     let should_print_after = summary_printed_after(&opts, &rep);
     if opts.json {
-        if should_print_after || opts.live {
+        // A live session's stdout is its event stream, which ends with its own `summary` line;
+        // the report does not follow it.
+        if should_print_after && !opts.live {
             crate::emit_json_line(serde_json::to_string_pretty(&rep)?);
         }
     } else if should_print_after {

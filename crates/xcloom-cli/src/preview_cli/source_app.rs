@@ -196,7 +196,7 @@ pub(super) fn source_tags_mode(opts: &PreviewOptions) -> SourceTagsMode {
         SourceTagsMode::Off
     } else if opts.source_tags {
         SourceTagsMode::Forced
-    } else if opts.live && opts.target.is_none() {
+    } else if opts.live && !opts.no_overlay && opts.target.is_none() {
         SourceTagsMode::Default
     } else {
         SourceTagsMode::Off

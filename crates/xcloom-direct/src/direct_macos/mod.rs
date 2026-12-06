@@ -26,6 +26,7 @@ mod explicit_scan_cache;
 mod extra_compilers;
 mod host_macros;
 mod hot;
+pub mod hot_layout_binary;
 #[cfg(test)]
 mod hotpath_tests;
 mod hybrid_delegate;
@@ -68,7 +69,7 @@ pub use app_build::build_macos_direct;
 pub use host_macros::probe_host_macos_product_version;
 pub use hot::{
     build_direct_hot_dylib, commit_hot_index_additions, DirectHotIndex, DirectHotPatchOptions,
-    DirectHotPatchResult, DirectHotTargetEntry, HotIndexAddition, HotRunControl,
+    DirectHotPatchResult, DirectHotTargetEntry, HotIndexAddition, HotPatchStage, HotRunControl,
 };
 pub use keys::{
     compute_actool_cache_key, compute_link_cache_key, compute_swift_target_cache_key,

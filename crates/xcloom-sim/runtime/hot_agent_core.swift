@@ -12,9 +12,6 @@ import UIKit
 #if canImport(SwiftUI)
 import SwiftUI
 #endif
-#if canImport(AVFoundation)
-import AVFoundation
-#endif
 #if canImport(CryptoKit) && canImport(Compression)
 import CryptoKit
 import Compression
@@ -25,18 +22,18 @@ import Security
 /// runtime so non-finite `CGRect`/`Double` values never trigger an uncatchable Objective-C
 /// `NSInvalidArgumentException`.
 @inline(__always)
-func xcFinite(_ v: Double, fallback: Double = 0.0) -> Double {
+public func xcFinite(_ v: Double, fallback: Double = 0.0) -> Double {
     v.isFinite ? v : fallback
 }
 
 @inline(__always)
-func xcFinite(_ v: CGFloat, fallback: Double = 0.0) -> Double {
+public func xcFinite(_ v: CGFloat, fallback: Double = 0.0) -> Double {
     let d = Double(v)
     return d.isFinite ? d : fallback
 }
 
 @inline(__always)
-func xcIsFiniteRect(_ r: CGRect) -> Bool {
+public func xcIsFiniteRect(_ r: CGRect) -> Bool {
     !r.isNull && !r.isInfinite
         && r.origin.x.isFinite && r.origin.y.isFinite
         && r.size.width.isFinite && r.size.height.isFinite
@@ -45,16 +42,16 @@ func xcIsFiniteRect(_ r: CGRect) -> Bool {
 }
 
 @inline(__always)
-func xcFiniteRect(_ r: CGRect) -> CGRect {
+public func xcFiniteRect(_ r: CGRect) -> CGRect {
     xcIsFiniteRect(r) ? r : .zero
 }
 
-func xcSafeJSONData(_ obj: Any, options: JSONSerialization.WritingOptions = []) -> Data? {
+public func xcSafeJSONData(_ obj: Any, options: JSONSerialization.WritingOptions = []) -> Data? {
     guard JSONSerialization.isValidJSONObject(obj) else { return nil }
     return try? JSONSerialization.data(withJSONObject: obj, options: options)
 }
 
-func xcSafeJSONDataThrowing(_ obj: Any, options: JSONSerialization.WritingOptions = []) throws -> Data {
+public func xcSafeJSONDataThrowing(_ obj: Any, options: JSONSerialization.WritingOptions = []) throws -> Data {
     guard JSONSerialization.isValidJSONObject(obj) else {
         throw NSError(
             domain: "XCLoomJSON",
@@ -65,7 +62,7 @@ func xcSafeJSONDataThrowing(_ obj: Any, options: JSONSerialization.WritingOption
     return try JSONSerialization.data(withJSONObject: obj, options: options)
 }
 
-/// C entry point invoked by `libXCLoomRuntime.dylib`'s `__attribute__((constructor))`
+/// C entry point invoked by `libXCLoomHotKernel.dylib`'s `__attribute__((constructor))`
 /// bootstrapper so injected `.dev` apps auto-start `XCLoomHotAgent` with zero source edits.
 @_cdecl("xcloom_device_hot_agent_autostart")
 public func xcloomDeviceHotAgentAutostart() {
@@ -846,8 +843,8 @@ public final class XCLoomBranchTaskRegistry: @unchecked Sendable {
 
 /// Directory resolution helper for `Library/XCLoomBranches` (honoring `XCLOOM_BRANCHES_STATE_DIR`
 /// in isolated tests while defaulting to `<AppSandbox>/Library/XCLoomBranches` on physical devices).
-enum XCLoomBranchesPaths {
-    static var branchesStateDir: URL {
+public enum XCLoomBranchesPaths {
+    public static var branchesStateDir: URL {
         if let raw = ProcessInfo.processInfo.environment["XCLOOM_BRANCHES_STATE_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
@@ -858,19 +855,19 @@ enum XCLoomBranchesPaths {
         return lib.appendingPathComponent("XCLoomBranches", isDirectory: true)
     }
 
-    static var activeStateFileURL: URL {
+    public static var activeStateFileURL: URL {
         branchesStateDir.appendingPathComponent("active_state.json", isDirectory: false)
     }
 
-    static var pendingOtaStateFileURL: URL {
+    public static var pendingOtaStateFileURL: URL {
         branchesStateDir.appendingPathComponent("pending_ota_state.json", isDirectory: false)
     }
 
-    static var outboxDirURL: URL {
+    public static var outboxDirURL: URL {
         branchesStateDir.appendingPathComponent("outbox", isDirectory: true)
     }
 
-    static var chunkCacheDirURL: URL {
+    public static var chunkCacheDirURL: URL {
         if let raw = ProcessInfo.processInfo.environment["XCLOOM_CHUNK_CACHE_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
@@ -1157,8 +1154,8 @@ public struct XCLoomPendingOtaState: Codable, Equatable, Sendable {
 /// Seeded from launch environment once during startup hydration and updated atomically on
 /// branch switches so CFNetwork `URLProtocol` hooks and background workers never touch
 /// `getenv` or `ProcessInfo.processInfo.environment` concurrently with environment writes.
-final class XCLoomRuntimeConfigStore: @unchecked Sendable {
-    static let shared = XCLoomRuntimeConfigStore()
+public final class XCLoomRuntimeConfigStore: @unchecked Sendable {
+    public static let shared = XCLoomRuntimeConfigStore()
 
     private let lock = NSLock()
     private var seeded = false
@@ -1248,47 +1245,47 @@ final class XCLoomRuntimeConfigStore: @unchecked Sendable {
         }
     }
 
-    var apiBaseUrl: String? {
+    public var apiBaseUrl: String? {
         lock.withLock {
             seedIfNeededLocked()
             return _apiBaseUrl
         }
     }
 
-    var branchBackendUrl: String? {
+    public var branchBackendUrl: String? {
         lock.withLock {
             seedIfNeededLocked()
             return _branchBackendUrl
         }
     }
 
-    var apiRewriteHosts: [String] {
+    public var apiRewriteHosts: [String] {
         lock.withLock {
             seedIfNeededLocked()
             return _apiRewriteHosts
         }
     }
 
-    var apiRewriteHostsString: String? {
+    public var apiRewriteHostsString: String? {
         let hosts = apiRewriteHosts
         return hosts.isEmpty ? nil : hosts.joined(separator: ",")
     }
 
-    var activeBranchId: String? {
+    public var activeBranchId: String? {
         lock.withLock {
             seedIfNeededLocked()
             return _activeBranchId
         }
     }
 
-    var activeSandboxDir: String? {
+    public var activeSandboxDir: String? {
         lock.withLock {
             seedIfNeededLocked()
             return _activeSandboxDir
         }
     }
 
-    var tunnelUrl: String? {
+    public var tunnelUrl: String? {
         lock.withLock {
             seedIfNeededLocked()
             return _tunnelUrl
@@ -1388,260 +1385,9 @@ final class XCLoomRuntimeConfigStore: @unchecked Sendable {
     }
 }
 
-/// Outgoing `URLSession` API base rewriter (`XCLOOM_API_BASE_URL`) + passive 15s HTTP/SSE flight
-/// recorder injector for `URLSessionConfiguration.default` and `.ephemeral`.
-final class XCLoomHotAgentApiRewriteProtocol: URLProtocol, @unchecked Sendable {
-    static let handledMarkerKey = "XCLoomHotAgentHandledRequest"
-    private static let installLock = NSLock()
-    private nonisolated(unsafe) static var installed = false
-    private let forwardState = ForwardState()
-
-    private final class ForwardState: @unchecked Sendable {
-        /// Recursive lock serializing `stopLoading()` against `ForwardAndRecordDelegate` delivery so
-        /// zero `URLProtocolClient` callbacks can fire after `stopLoading()` returns while tolerating
-        /// same-thread re-entrant `stopLoading()` invoked synchronously by CFNetwork inside a client
-        /// callback. Flight-recorder writes run outside this lock to avoid lock-order inversions.
-        let lock = NSRecursiveLock()
-        var stopped = false
-        weak var owner: XCLoomHotAgentApiRewriteProtocol?
-        var forwardTask: URLSessionDataTask?
-        var forwardSession: URLSession?
-        var emittedResponse = false
-        var statusCode: Int = 200
-        var responseHeaders: [String: String] = [:]
-        var capturedBody = Data()
-    }
-
-    static func installSessionHooksIfNeeded() {
-        installLock.lock()
-        defer { installLock.unlock() }
-        if installed { return }
-        installed = true
-        _ = URLProtocol.registerClass(XCLoomHotAgentApiRewriteProtocol.self)
-        guard let meta = object_getClass(URLSessionConfiguration.self) else { return }
-        let pairs: [(Selector, Selector)] = [
-            (#selector(getter: URLSessionConfiguration.default), #selector(getter: URLSessionConfiguration.xcloom_hotAgentDefaultSessionConfig)),
-            (#selector(getter: URLSessionConfiguration.ephemeral), #selector(getter: URLSessionConfiguration.xcloom_hotAgentEphemeralSessionConfig))
-        ]
-        for (origSel, swizSel) in pairs {
-            if let m1 = class_getClassMethod(meta, origSel),
-               let m2 = class_getClassMethod(meta, swizSel) {
-                method_exchangeImplementations(m1, m2)
-            }
-        }
-    }
-
-    static func activeApiBaseUrl() -> String? {
-        XCLoomRuntimeConfigStore.shared.apiBaseUrl
-    }
-
-    static func isHostAllowedForApiRewrite(_ url: URL, apiBase: String) -> Bool {
-        guard let reqHost = url.host?.lowercased(), !reqHost.isEmpty else { return false }
-        let reqHostPort: String = {
-            if let p = url.port { return "\(reqHost):\(p)" }
-            return reqHost
-        }()
-        let entries = XCLoomRuntimeConfigStore.shared.apiRewriteHosts
-        if !entries.isEmpty {
-            for entry in entries {
-                if entry.hasPrefix("*.") {
-                    let suffix = String(entry.dropFirst(1))
-                    if reqHost.hasSuffix(suffix) && reqHost.count > suffix.count { return true }
-                } else if entry.hasPrefix(".") {
-                    if reqHost.hasSuffix(entry) && reqHost.count > entry.count { return true }
-                } else if reqHost == entry || reqHostPort == entry {
-                    return true
-                }
-            }
-            return false
-        }
-        guard let baseHost = URL(string: apiBase)?.host?.lowercased(), !baseHost.isEmpty else {
-            return false
-        }
-        return reqHost == baseHost
-    }
-
-    private static func isInternalTunnelOrAgentRequest(_ url: URL) -> Bool {
-        if url.path.hasPrefix("/v1/edge/rooms/") { return true }
-        if let tunnel = XCLoomRuntimeConfigStore.shared.tunnelUrl,
-           !tunnel.isEmpty,
-           url.absoluteString.hasPrefix(tunnel) {
-            return true
-        }
-        return false
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool {
-        guard URLProtocol.property(forKey: handledMarkerKey, in: request) == nil,
-              let url = request.url,
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              !isInternalTunnelOrAgentRequest(url) else {
-            return false
-        }
-        let cRuntimeOwnsRewrite = (NSClassFromString("XCLoomBranchApiRewriteProtocol") != nil)
-        let shouldRewrite: Bool = {
-            guard !cRuntimeOwnsRewrite, let apiBase = activeApiBaseUrl() else { return false }
-            if url.absoluteString.hasPrefix(apiBase) { return false }
-            return isHostAllowedForApiRewrite(url, apiBase: apiBase)
-        }()
-        let shouldRecordBlackbox = XCLoomDeviceFlightRecorder.shared.isRecordingEnabled
-        return shouldRewrite || shouldRecordBlackbox
-    }
-
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
-        request
-    }
-
-    override func startLoading() {
-        guard let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else {
-            return
-        }
-        URLProtocol.setProperty(true, forKey: Self.handledMarkerKey, in: mutable)
-        let cRuntimeOwnsRewrite = (NSClassFromString("XCLoomBranchApiRewriteProtocol") != nil)
-        if !cRuntimeOwnsRewrite,
-           let apiBase = Self.activeApiBaseUrl(),
-           let origUrl = request.url,
-           !origUrl.absoluteString.hasPrefix(apiBase),
-           Self.isHostAllowedForApiRewrite(origUrl, apiBase: apiBase),
-           var targetComps = URLComponents(string: apiBase),
-           let origComps = URLComponents(url: origUrl, resolvingAgainstBaseURL: false) {
-            let prefixPath = targetComps.percentEncodedPath
-            targetComps.percentEncodedPath = prefixPath + origComps.percentEncodedPath
-            targetComps.percentEncodedQuery = origComps.percentEncodedQuery
-            if let rewritten = targetComps.url {
-                mutable.url = rewritten
-                if let host = origUrl.host {
-                    mutable.setValue(host, forHTTPHeaderField: "X-XCLoom-Original-Host")
-                }
-            }
-        }
-        let finalReq = mutable as URLRequest
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = (cfg.protocolClasses ?? []).filter { $0 != XCLoomHotAgentApiRewriteProtocol.self }
-        let delegate = ForwardAndRecordDelegate(state: forwardState, originalRequest: finalReq)
-        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: finalReq)
-        let alreadyStopped: Bool = forwardState.lock.withLock {
-            if forwardState.stopped {
-                return true
-            }
-            forwardState.owner = self
-            forwardState.forwardSession = session
-            forwardState.forwardTask = task
-            return false
-        }
-        if alreadyStopped {
-            task.cancel()
-            session.invalidateAndCancel()
-            return
-        }
-        task.resume()
-    }
-
-    override func stopLoading() {
-        let (task, session): (URLSessionDataTask?, URLSession?) = forwardState.lock.withLock {
-            forwardState.stopped = true
-            forwardState.owner = nil
-            let t = forwardState.forwardTask
-            let s = forwardState.forwardSession
-            forwardState.forwardTask = nil
-            forwardState.forwardSession = nil
-            return (t, s)
-        }
-        task?.cancel()
-        session?.invalidateAndCancel()
-    }
-
-    private final class ForwardAndRecordDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-        let state: ForwardState
-        let originalRequest: URLRequest
-        private static let maxRecordedBodyBytes = 512 * 1024
-
-        init(state: ForwardState, originalRequest: URLRequest) {
-            self.state = state
-            self.originalRequest = originalRequest
-        }
-
-        private func emitResponseIfNeededLocked(_ task: URLSessionTask) {
-            guard !state.stopped, !state.emittedResponse,
-                  let proto = state.owner,
-                  let resp = task.response else { return }
-            state.emittedResponse = true
-            if let http = resp as? HTTPURLResponse {
-                state.statusCode = http.statusCode
-                for (k, v) in http.allHeaderFields {
-                    state.responseHeaders[String(describing: k).lowercased()] = String(describing: v)
-                }
-            }
-            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            state.lock.withLock {
-                guard !state.stopped, let proto = state.owner else { return }
-                emitResponseIfNeededLocked(dataTask)
-                guard !state.stopped else { return }
-                if state.capturedBody.count < Self.maxRecordedBodyBytes {
-                    let rem = Self.maxRecordedBodyBytes - state.capturedBody.count
-                    state.capturedBody.append(data.prefix(rem))
-                }
-                proto.client?.urlProtocol(proto, didLoad: data)
-            }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            let recordPayload: (Int, [String: String], Data)? = state.lock.withLock {
-                defer {
-                    state.owner = nil
-                    state.forwardTask = nil
-                    state.forwardSession = nil
-                }
-                guard !state.stopped, let proto = state.owner else { return nil }
-                if let err = error {
-                    proto.client?.urlProtocol(proto, didFailWithError: err)
-                    return nil
-                }
-                emitResponseIfNeededLocked(task)
-                guard !state.stopped else { return nil }
-                proto.client?.urlProtocolDidFinishLoading(proto)
-                return (state.statusCode, state.responseHeaders, state.capturedBody)
-            }
-            if let (status, headers, body) = recordPayload,
-               XCLoomDeviceFlightRecorder.shared.isRecordingEnabled {
-                XCLoomDeviceFlightRecorder.shared.recordCompletedHttpExchange(
-                    request: originalRequest,
-                    status: status,
-                    responseHeaders: headers,
-                    responseBody: body
-                )
-            }
-            session.finishTasksAndInvalidate()
-        }
-    }
-}
-
-extension URLSessionConfiguration {
-    @objc fileprivate class var xcloom_hotAgentDefaultSessionConfig: URLSessionConfiguration {
-        let cfg = self.xcloom_hotAgentDefaultSessionConfig
-        var classes = cfg.protocolClasses ?? []
-        if !classes.contains(where: { $0 == XCLoomHotAgentApiRewriteProtocol.self }) {
-            classes.insert(XCLoomHotAgentApiRewriteProtocol.self, at: 0)
-            cfg.protocolClasses = classes
-        }
-        return cfg
-    }
-
-    @objc fileprivate class var xcloom_hotAgentEphemeralSessionConfig: URLSessionConfiguration {
-        let cfg = self.xcloom_hotAgentEphemeralSessionConfig
-        var classes = cfg.protocolClasses ?? []
-        if !classes.contains(where: { $0 == XCLoomHotAgentApiRewriteProtocol.self }) {
-            classes.insert(XCLoomHotAgentApiRewriteProtocol.self, at: 0)
-            cfg.protocolClasses = classes
-        }
-        return cfg
-    }
-}
+// `XCLoomHotAgentApiRewriteProtocol` (optional `URLSession` swizzling for branch API rewriting
+// and opt-in network blackbox recording) lives in `libXCLoomDevOverlay.dylib`
+// (`hot_agent_edge_handle.swift`), never in `libXCLoomHotKernel.dylib`.
 
 public struct XCLoomBranchSwitchMetadata: Sendable, Equatable {
     /// Target branch; nil means "stay on the current branch" (a plain hot patch).
@@ -1968,14 +1714,19 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     private let stateLock = NSLock()
     private let branchSwitchSerialLock = NSLock()
     private let lanServerQueue = DispatchQueue(label: "dev.xcloom.hot-agent.lan-server", qos: .userInitiated)
+    private let patchLoadQueue = DispatchQueue(label: "dev.xcloom.hot-agent.patch-load", qos: .userInitiated)
     private var listener: NWListener?
     private var boundLanPort: UInt16 = 8790
-    #if canImport(UIKit)
-    private var displayLink: CADisplayLink?
-    #endif
-    private var lastFrameTimestamp: CFTimeInterval = 0
-    private var observedFps: Double?
-    private var observedFrameIntervals: Int = 0
+    private let processEpoch: String = UUID().uuidString.uppercased()
+    private let installId: String = XCLoomHotPatchChainStore.shared.loadOrCreateInstallId()
+    private let baselineUuid: String = XCLoomColdLaunchBranchConfig.currentHostMachOUUID() ?? "00000000-0000-0000-0000-000000000000"
+    private let bundleBuildId: String? = XCLoomHotAgent.resolveBundleBuildId()
+    private var appliedChainGen: UInt64 = 0
+    private var isForegroundActive: Bool = true
+    private var hasForeignPatches: Bool = false
+    private var agentHasStarted: Bool = false
+    private var overlayHooks: XCLoomHotKernelOverlayHooks?
+    private var coldReplayHealthyWorkItem: DispatchWorkItem?
     private var hotPatchGenCounter: UInt64 = 0
     private var lastCommittedSwitchGen: UInt64 = 0
     private var previousStagedDylibPath: String?
@@ -2005,13 +1756,81 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     #if canImport(SwiftUI) && canImport(UIKit)
     private weak var registeredBranchRootHost: XCLoomBranchRootHostingController?
     #endif
-    let pairingInbox = XCLoomPairingInbox()
+    public let pairingInbox = XCLoomPairingInbox()
     var branchRestoreFailure: String?
     /// Next room handed over the authenticated channel; the loop switches after the receipt.
     var pendingRoomRotation: XCLoomTunnelPairingConfig?
 
     private override init() {
         super.init()
+    }
+
+    public func registerOverlayHooks(_ hooks: XCLoomHotKernelOverlayHooks) {
+        let alreadyStarted: Bool = stateLock.withLock {
+            self.overlayHooks = hooks
+            return self.agentHasStarted
+        }
+        if alreadyStarted, let onStarted = hooks.onAgentStarted {
+            DispatchQueue.main.async {
+                onStarted()
+            }
+        }
+    }
+
+    public var hasRegisteredOverlay: Bool {
+        stateLock.withLock { overlayHooks != nil }
+    }
+
+    public var currentBaselineUuid: String {
+        baselineUuid
+    }
+
+    public var currentAppliedChainGen: UInt64 {
+        stateLock.withLock { appliedChainGen }
+    }
+
+    private static func resolveBundleBuildId() -> String? {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "XCLoomBundleBuildId") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let raw = (env["XCLOOM_BUNDLE_BUILD_ID"] ?? env["SIMCTL_CHILD_XCLOOM_BUNDLE_BUILD_ID"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    public func currentDeviceState() -> XCLoomDeviceState {
+        stateLock.withLock {
+            XCLoomDeviceState(
+                schemaVersion: 1,
+                installId: installId,
+                processEpoch: processEpoch,
+                baselineUuid: baselineUuid,
+                appliedGen: appliedChainGen,
+                foreground: isForegroundActive,
+                foreignPatches: hasForeignPatches,
+                bundleBuildId: bundleBuildId
+            )
+        }
+    }
+
+    public func currentDeviceStateDict() -> [String: Any] {
+        currentDeviceState().toDictionary()
+    }
+
+    func makeDeviceStateMessage(kind: String) -> [String: Any] {
+        [
+            "ok": true,
+            "ack_seq": UInt64(0),
+            "kind": kind,
+            "device_state": currentDeviceStateDict()
+        ]
     }
 
     public var activeBranchLifecycleToken: XCLoomBranchLifecycleToken {
@@ -2054,13 +1873,20 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
     #endif
 
-    public static func resolveConfigString(_ envKey: String, plistAliases: [String] = []) -> String? {
+    public static func resolveEnvString(_ envKey: String) -> String? {
         let env = ProcessInfo.processInfo.environment
         if let raw = env[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             return raw
         }
         if let simctl = env["SIMCTL_CHILD_\(envKey)"]?.trimmingCharacters(in: .whitespacesAndNewlines), !simctl.isEmpty {
             return simctl
+        }
+        return nil
+    }
+
+    public static func resolveConfigString(_ envKey: String, plistAliases: [String] = []) -> String? {
+        if let envVal = resolveEnvString(envKey) {
+            return envVal
         }
         if let info = Bundle.main.infoDictionary {
             for key in ([envKey] + plistAliases) {
@@ -2076,7 +1902,17 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return nil
     }
 
-    static func isTruthyFlag(_ val: String?) -> Bool {
+    /// Trust-root host P-256 public key signed into `Info.plist` (`XCLoomHostPubkey`), if any.
+    public static func pinnedInfoPlistHostPubkey() -> String? {
+        guard let info = Bundle.main.infoDictionary,
+              let raw = (info["XCLoomHostPubkey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    public static func isTruthyFlag(_ val: String?) -> Bool {
         guard let v = val?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
             return false
         }
@@ -2099,26 +1935,105 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return listener != nil
     }
 
-    #if canImport(UIKit)
-    @objc private func onDisplayLinkTick(_ link: CADisplayLink) {
-        let ts = link.timestamp
-        if lastFrameTimestamp > 0 {
-            let dt = ts - lastFrameTimestamp
-            if dt > 0.001 && dt < 2.0 {
-                let inst = 1.0 / dt
-                stateLock.lock()
-                if let prev = observedFps {
-                    observedFps = prev * 0.8 + inst * 0.2
-                } else {
-                    observedFps = inst
+    private static var mainRebindTimeoutSeconds: TimeInterval {
+        if let raw = resolveEnvString("XCLOOM_MAIN_REBIND_TIMEOUT_MS"),
+           let ms = Double(raw), ms >= 50.0, ms <= 120_000.0 {
+            return ms / 1000.0
+        }
+        return 10.0
+    }
+
+    private static var coldReplayHealthyDelaySeconds: TimeInterval {
+        if let raw = resolveEnvString("XCLOOM_REPLAY_HEALTHY_MS"),
+           let ms = Double(raw), ms >= 10.0, ms <= 60_000.0 {
+            return ms / 1000.0
+        }
+        return 5.0
+    }
+
+    /// Replays persisted hot-patch chain (`1..=k`) in strict order for `baselineUuid` on cold
+    /// launch, pruning stale baseline directories and rolling back to `applied_gen = 0` after 3
+    /// consecutive launch crashes (I3).
+    func replayPersistedHotPatchChainIfNeeded() {
+        let store = XCLoomHotPatchChainStore.shared
+        store.pruneOtherBaselines(keeping: baselineUuid)
+        let plan = store.beginColdLaunchReplay(baselineUuid: baselineUuid)
+        if plan.rolledBackDueToCrashes {
+            NSLog(
+                "[XCLoomHotKernel] rolled back persisted hot-patch chain for %@ after %d consecutive launch crashes; booting clean baseline",
+                baselineUuid,
+                plan.crashCount
+            )
+            stateLock.withLock {
+                appliedChainGen = 0
+            }
+            return
+        }
+        guard !plan.entriesToReplay.isEmpty else {
+            return
+        }
+        var lastGoodGen: UInt64 = 0
+        for entry in plan.entriesToReplay {
+            guard entry.parentGen == lastGoodGen else {
+                NSLog(
+                    "[XCLoomHotKernel] stopping cold replay at gen %llu: expected parent_gen %llu, got %llu",
+                    entry.gen, lastGoodGen, entry.parentGen
+                )
+                store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                break
+            }
+            let dylibURL = store.dylibURL(for: baselineUuid, fileName: entry.fileName)
+            guard let data = try? Data(contentsOf: dylibURL),
+                  let sha = xcloomSha256Hex(data),
+                  sha == entry.sha256.lowercased() else {
+                NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: missing file or sha256 mismatch", entry.gen)
+                store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                break
+            }
+            let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_GLOBAL)
+            guard handle != nil else {
+                let err = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
+                NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: dlopen failed: %@", entry.gen, err)
+                store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                break
+            }
+            let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+            if let hotPatchPtr = dlsym(rtldDefault, "xcloom_branch_apply_hot_patch") {
+                typealias ApplyHotPatchFn = @convention(c) (UnsafePointer<CChar>?) -> Int32
+                let rc = dylibURL.path.withCString { unsafeBitCast(hotPatchPtr, to: ApplyHotPatchFn.self)($0) }
+                if rc != 0 {
+                    NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: branch rebind rc=%d", entry.gen, rc)
+                    store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                    break
                 }
-                observedFrameIntervals += 1
-                stateLock.unlock()
+            }
+            lastGoodGen = entry.gen
+        }
+        stateLock.withLock {
+            appliedChainGen = lastGoodGen
+            if lastGoodGen > hotPatchGenCounter {
+                hotPatchGenCounter = lastGoodGen
             }
         }
-        lastFrameTimestamp = ts
+        if lastGoodGen > 0 {
+            if Thread.isMainThread {
+                _ = self.invalidateSwiftUIViewGraphsOnMain()
+            } else {
+                DispatchQueue.main.async {
+                    _ = self.invalidateSwiftUIViewGraphsOnMain()
+                }
+            }
+        }
+        let baseline = baselineUuid
+        let healthyWork = DispatchWorkItem {
+            store.markReplayHealthy(baselineUuid: baseline)
+        }
+        stateLock.withLock {
+            coldReplayHealthyWorkItem?.cancel()
+            coldReplayHealthyWorkItem = healthyWork
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.coldReplayHealthyDelaySeconds, execute: healthyWork)
     }
-    #endif
 
     private func hydrateColdLaunchAndPendingOtaIfNeeded() {
         stateLock.lock()
@@ -2130,7 +2045,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         stateLock.unlock()
 
         XCLoomRuntimeConfigStore.shared.seedFromLaunchEnvironment()
-        XCLoomHotAgentApiRewriteProtocol.installSessionHooksIfNeeded()
+        replayPersistedHotPatchChainIfNeeded()
         let pendingDecision = XCLoomPendingBranchTarget.resolveOnLaunch()
         let (coldCfg, restoreFailure) = XCLoomBranchRestore.restore(XCLoomColdLaunchBranchConfig.resolve())
         if let failure = restoreFailure {
@@ -2206,7 +2121,15 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     public func start(port: UInt16 = 0, token: String? = nil) {
         hydrateColdLaunchAndPendingOtaIfNeeded()
         XCLoomSceneURLHook.installSceneDelegateHook()
-        XCLoomDeviceFlightRecorder.shared.installObserversIfNeeded()
+        if !hasRegisteredOverlay,
+           let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "xcloom_dev_overlay_autostart") {
+            typealias OverlayInitFn = @convention(c) () -> Void
+            unsafeBitCast(sym, to: OverlayInitFn.self)()
+        }
+        let onStartedHook: (@MainActor () -> Void)? = stateLock.withLock {
+            agentHasStarted = true
+            return overlayHooks?.onAgentStarted
+        }
 
         let env = ProcessInfo.processInfo.environment
         let (tunnelConfig, tunnelConfigProblem) = Self.resolveTunnelPairingConfig()
@@ -2261,21 +2184,14 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let bindHost = rawBind.isEmpty ? "127.0.0.1" : rawBind
 
         let startBlock = { [self] in
-            #if canImport(UIKit)
-            if self.displayLink == nil {
-                let dl = CADisplayLink(target: self, selector: #selector(self.onDisplayLinkTick(_:)))
-                dl.add(to: .main, forMode: .common)
-                self.displayLink = dl
-            }
-            #if !os(watchOS)
+            #if canImport(UIKit) && !os(watchOS)
             XCLoomSceneURLHook.hookConnectedScenes()
-            if Self.isDevShellModeEnabled() {
+            #endif
+            if let hook = onStartedHook {
                 MainActor.assumeIsolated {
-                    XCLoomDevEdgeHandleController.shared.attachIfNeeded()
+                    hook()
                 }
             }
-            #endif
-            #endif
             guard shouldStartLanListener else { return }
             guard !trimmedToken.isEmpty else {
                 NSLog("[XCLoomHotAgent] refusing to bind LAN loopback listener without non-empty XCLOOM_RUNNER_TOKEN")
@@ -2467,21 +2383,35 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     #endif
 
     static func resolveTunnelPairingConfig() -> (XCLoomTunnelPairingConfig?, String?) {
-        let tunnelUrl = resolveConfigString("XCLOOM_TUNNEL_URL", plistAliases: ["XCLoomTunnelURL", "XCLoomTunnelUrl"])
-        let roomId = resolveConfigString("XCLOOM_ROOM_ID", plistAliases: ["XCLoomRoomID", "XCLoomRoomId"])
-        let roomToken = resolveConfigString("XCLOOM_ROOM_TOKEN", plistAliases: ["XCLoomRoomToken"])
-        let pairSecret = resolveConfigString("XCLOOM_PAIR_SECRET", plistAliases: ["XCLoomPairSecret"])
-        let hostPubkey = resolveConfigString("XCLOOM_HOST_PUBKEY", plistAliases: ["XCLoomHostPubkey"])
-        let provided = [tunnelUrl, roomId, roomToken, pairSecret].compactMap { $0 }
-        if provided.count == 4, let u = tunnelUrl, let r = roomId, let t = roomToken, let s = pairSecret {
+        // Security (P0-6): Pairing secrets (`XCLOOM_ROOM_TOKEN`, `XCLOOM_PAIR_SECRET`) are ONLY
+        // accepted from process launch environment variables (USB/simulator test launch), NEVER
+        // from `Info.plist` (which rides inside an `.ipa` downloaded over `itms-services://`).
+        if let info = Bundle.main.infoDictionary {
+            if info["XCLoomPairSecret"] != nil || info["XCLoomRoomToken"] != nil {
+                NSLog("[XCLoomHotKernel] ignoring forbidden pairing secret key in Info.plist; Info.plist is non-secret trust root only")
+            }
+        }
+        let envTunnelUrl = resolveEnvString("XCLOOM_TUNNEL_URL")
+        let envRoomId = resolveEnvString("XCLOOM_ROOM_ID")
+        let envRoomToken = resolveEnvString("XCLOOM_ROOM_TOKEN")
+        let envPairSecret = resolveEnvString("XCLOOM_PAIR_SECRET")
+        let hostPubkey = resolveEnvString("XCLOOM_HOST_PUBKEY") ?? pinnedInfoPlistHostPubkey()
+        let envProvided = [envTunnelUrl, envRoomId, envRoomToken, envPairSecret].compactMap { $0 }
+        if envProvided.count == 4, let u = envTunnelUrl, let r = envRoomId, let t = envRoomToken, let s = envPairSecret {
             let cfg = XCLoomTunnelPairingConfig(relayUrl: u, roomId: r, roomToken: t, pairSecret: s, hostPubkeyB64: hostPubkey)
             if let problem = cfg.validationError() {
                 return (nil, problem)
             }
-            XCLoomAgentStore.shared.savePairingConfig(cfg)
+            // Never clobber an existing persisted Keychain pairing (e.g. from a prior room
+            // rotation) unless Keychain is empty, matches the same room, or explicitly forced.
+            let stored = XCLoomAgentStore.shared.loadPairingConfig()
+            let forceEnv = isTruthyFlag(resolveEnvString("XCLOOM_FORCE_PAIRING_ENV"))
+            if stored == nil || stored?.roomId == cfg.roomId || forceEnv {
+                _ = XCLoomAgentStore.shared.savePairingConfig(cfg)
+            }
             return (cfg, nil)
         }
-        if !provided.isEmpty {
+        if !envProvided.isEmpty {
             return (nil, "incomplete tunnel configuration: XCLOOM_TUNNEL_URL, XCLOOM_ROOM_ID, XCLOOM_ROOM_TOKEN and XCLOOM_PAIR_SECRET are all required")
         }
         if let stored = XCLoomAgentStore.shared.loadPairingConfig(), stored.validationError() == nil {
@@ -2490,9 +2420,26 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return (nil, nil)
     }
 
-    /// Accept an `xcloom://edge-pair?...` link for user approval. Nothing is saved and the current
-    /// pairing keeps running until `approvePendingPairing()`; `.xcloomPairingRequested` is posted.
-    /// Returns false for links that are not pairing links or fail validation (`lastRejectedPairingLink`).
+    static func hostPubkeysMatch(_ lhsB64: String?, _ rhsB64: String?) -> Bool {
+        #if canImport(CryptoKit) && canImport(Compression)
+        guard let aStr = lhsB64, let bStr = rhsB64,
+              let aData = XCLoomEdgeTunnelClient.decodeBase64Flexible(aStr),
+              let bData = XCLoomEdgeTunnelClient.decodeBase64Flexible(bStr),
+              (try? XCLoomEdgeTunnelClient.parseP256X963(aData)) != nil,
+              (try? XCLoomEdgeTunnelClient.parseP256X963(bData)) != nil else {
+            return false
+        }
+        return aData == bData
+        #else
+        return false
+        #endif
+    }
+
+    /// Accept an `xcloom://edge-pair?...` link. When an overlay is present or the link's host key
+    /// does not match the build's Apple-signed `Info.plist` `XCLoomHostPubkey`, nothing is saved
+    /// until `approvePendingPairing()` (`.xcloomPairingRequested` is posted). In headless
+    /// `--no-overlay` mode, a link whose `host_pub` matches the build's signed `XCLoomHostPubkey`
+    /// connects directly after the user opens it via iOS Camera QR scan.
     @discardableResult
     public func handlePairingURL(_ url: URL) -> Bool {
         guard let cfg = XCLoomTunnelPairingConfig(pairingURL: url) else {
@@ -2502,6 +2449,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             pairingInbox.reject("invalid pairing link: \(problem)")
             NSLog("[XCLoomHotAgent] refused pairing link: %@", problem)
             return false
+        }
+        if !hasRegisteredOverlay,
+           let pinned = Self.pinnedInfoPlistHostPubkey(),
+           Self.hostPubkeysMatch(cfg.hostPubkeyB64, pinned) {
+            guard offerPairing(cfg) else { return false }
+            return approvePendingPairing()
         }
         return offerPairing(cfg)
     }
@@ -2567,6 +2520,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
     /// The app moved to the background: park the tunnel loops (see `XCLoomTunnelLifecycleGate`).
     func tunnelAppDidEnterBackground() {
+        stateLock.withLock { isForegroundActive = false }
         if tunnelLifecycle.enterBackground() {
             NSLog("[XCLoomHotAgent] tunnel parked while the app is in the background")
         }
@@ -2577,12 +2531,20 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     /// (401, 404 `edge_room_gone`, 409) stays failed.
     @discardableResult
     func tunnelAppWillEnterForeground() -> XCLoomTunnelForegroundAction {
+        stateLock.withLock { isForegroundActive = true }
         let wasInBackground = tunnelLifecycle.enterForeground()
         #if canImport(CryptoKit) && canImport(Compression)
         if wasInBackground {
             // A carrier NAT drops idle connections while the app is away; the first probe
             // goes out on a new connection instead of waiting on a dead one.
-            stateLock.withLock { activeTunnelClient }?.renewConnections(reason: "foreground")
+            let client = stateLock.withLock { activeTunnelClient }
+            client?.renewConnections(reason: "foreground")
+            if let client = client {
+                let hello = makeDeviceStateMessage(kind: "hello")
+                Task.detached(priority: .utility) {
+                    await Self.sendTunnelReceipt(hello, client: client)
+                }
+            }
         }
         #endif
         let (status, transient, started): (XCLoomTunnelStatus, Bool, Bool) = stateLock.withLock {
@@ -2782,10 +2744,17 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         }
         guard !Task.isCancelled && isCurrentTunnelGeneration(gen) else { return }
         setTunnelStatus(.paired(roomId: config.roomId), generation: gen)
+        await Self.sendTunnelReceipt(self.makeDeviceStateMessage(kind: "hello"), client: client)
+        var lastStateReportAt = CACurrentMediaTime()
         await flushOfflineOutbox(using: client)
 
         var afterSeq = progress.snapshot(for: config).afterRelaySeq
         var poll = XCLoomTunnelPollState()
+        var transientRetrySeq: UInt64 = 0
+        var transientRetryCount: Int = 0
+        let maxEnvelopeTransientRetries = 3
+        let heartbeatIntervalSeconds: CFTimeInterval = 15.0
+
         while !Task.isCancelled && isCurrentTunnelGeneration(gen) {
             if lifecycle.isInBackground {
                 await lifecycle.waitWhileInBackground()
@@ -2800,6 +2769,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 page = try await lifecycle.run { try await client.pollPage(afterSeq: after, waitMs: waitMs) }
                 if poll.pollReturned() {
                     setTunnelStatus(.paired(roomId: config.roomId), generation: gen)
+                    await Self.sendTunnelReceipt(self.makeDeviceStateMessage(kind: "hello"), client: client)
+                    lastStateReportAt = CACurrentMediaTime()
                     await flushOfflineOutbox(using: client)
                 }
             } catch {
@@ -2832,10 +2803,15 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 }
             }
             let pageStartSeq = afterSeq
+            var transientOpenAbortedPage = false
             for item in page.items {
                 guard !Task.isCancelled && isCurrentTunnelGeneration(gen) else { return }
                 do {
                     let opened = try await client.openEnvelopeVerified(item.envelope)
+                    if transientRetrySeq == item.relaySeq {
+                        transientRetrySeq = 0
+                        transientRetryCount = 0
+                    }
                     let ackObj = self.processOutboundTunnelPayload(
                         opened: opened,
                         config: config,
@@ -2859,6 +2835,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                                         "ack_seq": opened.seq,
                                         "kind": "room_rotated",
                                         "error": "could not save the next room's configuration",
+                                        "device_state": self.currentDeviceStateDict(),
                                     ],
                                     client: client
                                 )
@@ -2871,6 +2848,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                             )
                             _ = ordering.record(branch: "rotate_room", generation: nil)
                             await Self.sendTunnelReceipt(ackObj, client: client)
+                            lastStateReportAt = CACurrentMediaTime()
                             if item.relaySeq > afterSeq {
                                 progress.update(for: config, afterRelaySeq: item.relaySeq)
                             }
@@ -2883,19 +2861,48 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                                     "ack_seq": opened.seq,
                                     "kind": "room_rotated",
                                     "error": "could not pair next room \(next.roomId): \(reason)",
+                                    "device_state": self.currentDeviceStateDict(),
                                 ],
                                 client: client
                             )
+                            lastStateReportAt = CACurrentMediaTime()
                         }
                     } else {
                         await Self.sendTunnelReceipt(ackObj, client: client)
+                        lastStateReportAt = CACurrentMediaTime()
                     }
                 } catch let failure as XCLoomEnvelopeOpenFailure {
+                    if xcloomIsTransientOpenFailure(failure.underlying) {
+                        let attempt = (transientRetrySeq == item.relaySeq) ? (transientRetryCount + 1) : 1
+                        if attempt <= maxEnvelopeTransientRetries {
+                            // I2: Do NOT advance afterSeq on transient 5G chunk download failure;
+                            // retry this exact envelope after short backoff.
+                            transientRetrySeq = item.relaySeq
+                            transientRetryCount = attempt
+                            transientOpenAbortedPage = true
+                            NSLog(
+                                "[XCLoomHotKernel] transient open failure at relay seq %llu (attempt %d/%d); holding cursor: %@",
+                                item.relaySeq, attempt, maxEnvelopeTransientRetries, failure.description
+                            )
+                            await lifecycle.sleep(milliseconds: Self.backoffMilliseconds(attempt: attempt))
+                            break
+                        }
+                        transientRetrySeq = 0
+                        transientRetryCount = 0
+                    }
                     if let seq = failure.authenticatedSeq {
                         await Self.sendTunnelReceipt(
-                            ["ok": false, "ack_seq": seq, "kind": "error", "error": "\(failure.underlying)"],
+                            [
+                                "ok": false,
+                                "ack_seq": seq,
+                                "kind": "error",
+                                "phase": "delivery",
+                                "error": "\(failure.underlying)",
+                                "device_state": self.currentDeviceStateDict(),
+                            ],
                             client: client
                         )
+                        lastStateReportAt = CACurrentMediaTime()
                     } else if case XCLoomTunnelError.replayOrStale = failure.underlying {
                         // Already applied before a restart (persisted replay window): never re-apply or re-ack.
                     } else {
@@ -2903,6 +2910,22 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                         NSLog("[XCLoomHotAgent] dropped unauthenticated envelope at relay seq %llu: %@", item.relaySeq, failure.description)
                     }
                 } catch {
+                    if xcloomIsTransientOpenFailure(error) {
+                        let attempt = (transientRetrySeq == item.relaySeq) ? (transientRetryCount + 1) : 1
+                        if attempt <= maxEnvelopeTransientRetries {
+                            transientRetrySeq = item.relaySeq
+                            transientRetryCount = attempt
+                            transientOpenAbortedPage = true
+                            NSLog(
+                                "[XCLoomHotKernel] transient envelope failure at relay seq %llu (attempt %d/%d); holding cursor: %@",
+                                item.relaySeq, attempt, maxEnvelopeTransientRetries, "\(error)"
+                            )
+                            await lifecycle.sleep(milliseconds: Self.backoffMilliseconds(attempt: attempt))
+                            break
+                        }
+                        transientRetrySeq = 0
+                        transientRetryCount = 0
+                    }
                     NSLog("[XCLoomHotAgent] envelope at relay seq %llu failed: %@", item.relaySeq, "\(error)")
                 }
                 if item.relaySeq > afterSeq {
@@ -2910,10 +2933,20 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     progress.update(for: config, afterRelaySeq: afterSeq)
                 }
             }
+            if transientOpenAbortedPage {
+                // Retry immediately on the next loop iteration (we already slept backoff above)
+                // without skipping unread items in this page.
+                poll.pageHandled(nextWaitMs: 0)
+                continue
+            }
             let pageEnd = page.cursorAfterPage(afterSeq)
             if pageEnd > afterSeq {
                 afterSeq = pageEnd
                 progress.update(for: config, afterRelaySeq: afterSeq)
+            }
+            if page.items.isEmpty && (CACurrentMediaTime() - lastStateReportAt) >= heartbeatIntervalSeconds {
+                await Self.sendTunnelReceipt(self.makeDeviceStateMessage(kind: "heartbeat"), client: client)
+                lastStateReportAt = CACurrentMediaTime()
             }
             // More pages are waiting: ask for the next one without long-polling only when the
             // cursor actually advanced, so a stuck relay cannot spin this loop at 0 ms.
@@ -2980,10 +3013,59 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let envelopeSeq = opened.seq
         let plaintextSha256 = XCLoomEdgeTunnelClient.sha256HexString(payload)
         let ordering = XCLoomPatchOrdering(relayUrl: config.relayUrl, roomId: config.roomId, envelopeSeq: envelopeSeq)
-        func refused(_ kind: String, _ reason: String) -> [String: Any] {
-            ["ok": false, "ack_seq": envelopeSeq, "kind": kind, "error": reason, "plaintext_sha256": plaintextSha256]
+        func refused(_ kind: String, _ reason: String, phase: String? = nil) -> [String: Any] {
+            var out: [String: Any] = [
+                "ok": false,
+                "ack_seq": envelopeSeq,
+                "kind": kind,
+                "error": reason,
+                "plaintext_sha256": plaintextSha256,
+                "device_state": currentDeviceStateDict(),
+            ]
+            if let phase = phase {
+                out["phase"] = phase
+            }
+            return out
         }
         if Self.looksLikeMachODylib(payload) {
+            if let chain = opened.patchChain {
+                // I1: Authenticated level-triggered patch chain verification.
+                guard chain.patchSha256 == plaintextSha256 else {
+                    return refused("dylib_reloaded", "patch_sha256 mismatch", phase: "delivery")
+                }
+                let (curBaseline, curApplied): (String, UInt64) = stateLock.withLock {
+                    (baselineUuid, appliedChainGen)
+                }
+                if chain.baselineUuid != curBaseline || chain.parentGen != curApplied {
+                    // Out-of-order, already-applied, or wrong-baseline patch: no error, no mutation;
+                    // reply with current DeviceState so the host reconciler converges cleanly.
+                    return [
+                        "ok": true,
+                        "ack_seq": envelopeSeq,
+                        "kind": "state_sync",
+                        "raw_len": payload.count,
+                        "plaintext_sha256": plaintextSha256,
+                        "device_state": currentDeviceStateDict(),
+                    ]
+                }
+                let (_, resp) = stageAndReloadDylib(
+                    rawBody: payload,
+                    explicitGen: chain.gen,
+                    preferExactPatchName: true,
+                    chainMeta: chain
+                )
+                var ack = resp
+                ack["ack_seq"] = envelopeSeq
+                ack["kind"] = "dylib_reloaded"
+                ack["raw_len"] = payload.count
+                ack["plaintext_sha256"] = plaintextSha256
+                ack["device_state"] = currentDeviceStateDict()
+                return ack
+            }
+
+            // Legacy non-chain push (e.g. standalone `xcloom tunnel push-dylib`): apply in-process
+            // without polluting the persisted chain, and mark `foreign_patches = true` so an
+            // attached `preview --live` reconciler cleanly escalates to `needs_full_ota`.
             let branch = currentBranchId
             if let stale = ordering.staleReason(branch: branch, generation: opened.generation) {
                 return refused("dylib_reloaded", stale)
@@ -2999,8 +3081,10 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             ack["raw_len"] = payload.count
             ack["plaintext_sha256"] = plaintextSha256
             if resp["ok"] as? Bool == true {
+                stateLock.withLock { hasForeignPatches = true }
                 ack["order_persisted"] = ordering.record(branch: branch, generation: opened.generation)
             }
+            ack["device_state"] = currentDeviceStateDict()
             return ack
         }
         if let cmdJson = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
@@ -3012,18 +3096,21 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 ack["ack_seq"] = envelopeSeq
                 ack["kind"] = "tree"
                 ack["plaintext_sha256"] = plaintextSha256
+                ack["device_state"] = currentDeviceStateDict()
                 return ack
             case "screenshot":
                 var ack = captureForegroundSceneScreenshotOnMain().1
                 ack["ack_seq"] = envelopeSeq
                 ack["kind"] = "screenshot"
                 ack["plaintext_sha256"] = plaintextSha256
+                ack["device_state"] = currentDeviceStateDict()
                 return ack
             case "act":
                 var ack = performForegroundSceneActionOnMain(body: cmdJson).1
                 ack["ack_seq"] = envelopeSeq
                 ack["kind"] = "act"
                 ack["plaintext_sha256"] = plaintextSha256
+                ack["device_state"] = currentDeviceStateDict()
                 return ack
             #endif
             case "rotate_room":
@@ -3038,10 +3125,18 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     pairSecret: (cmdJson["pair_secret"] as? String) ?? "",
                     hostPubkeyB64: cmdJson["host_pubkey_x963_b64"] as? String
                 )
+                let pinnedRoot = Self.pinnedInfoPlistHostPubkey()
+                let rootMismatch: String? = {
+                    guard let root = pinnedRoot else { return nil }
+                    return Self.hostPubkeysMatch(next.hostPubkeyB64, root)
+                        ? nil
+                        : "rotate_room host_pubkey does not match build's signed XCLoomHostPubkey trust root"
+                }()
                 let problem = next.validationError()
                     ?? XCLoomTunnelPairingConfig.rotationRelayError(from: config, to: next)
                     ?? (next.hostPubkeyB64.flatMap(XCLoomPairingLink.fingerprint(hostPubB64:)) == nil
                         ? "rotate_room needs a valid host_pubkey_x963_b64" : nil)
+                    ?? rootMismatch
                     ?? (next.roomId == config.roomId ? "rotate_room names the current room" : nil)
                 if let problem = problem {
                     return refused("room_rotated", "invalid rotate_room: \(problem)")
@@ -3058,7 +3153,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     "ack_seq": envelopeSeq,
                     "kind": "room_rotated",
                     "room_id": next.roomId,
-                    "plaintext_sha256": plaintextSha256
+                    "plaintext_sha256": plaintextSha256,
+                    "device_state": currentDeviceStateDict(),
                 ]
             case "switch_branch":
                 let generation = (cmdJson["generation"] as? NSNumber)?.uint64Value ?? opened.generation
@@ -3076,6 +3172,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 if resp["ok"] as? Bool == true {
                     ack["order_persisted"] = ordering.record(branch: branch, generation: generation)
                 }
+                ack["device_state"] = currentDeviceStateDict()
                 return ack
             default:
                 break
@@ -3087,7 +3184,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             "kind": "payload_received",
             "raw_len": payload.count,
             "plaintext_sha256": plaintextSha256,
-            "phys_footprint_bytes": samplePhysFootprintBytes()
+            "phys_footprint_bytes": samplePhysFootprintBytes(),
+            "device_state": currentDeviceStateDict(),
         ]
     }
     #endif
@@ -3319,9 +3417,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
     }
 
-    func captureCurrentRouteStackOnMain() -> [String] {
+    public func captureCurrentRouteStackOnMain() -> [String] {
         #if canImport(UIKit)
-        return runOnMainSync {
+        return runOnMainBounded(timeoutSeconds: 2.0) { _ in
             let ctx = Self.resolveActiveWindowContext()
             var routes: [String] = []
             var seen = Set<ObjectIdentifier>()
@@ -3363,7 +3461,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 routes.append("/")
             }
             return routes
-        }
+        } ?? ["/"]
         #else
         return ["/"]
         #endif
@@ -3436,10 +3534,8 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
             #endif
         }
-        if Thread.isMainThread {
+        _ = runOnMainBounded(timeoutSeconds: 3.0) { _ in
             notifyAndOpenOnMain()
-        } else {
-            DispatchQueue.main.sync(execute: notifyAndOpenOnMain)
         }
         return (409, payload)
     }
@@ -3582,12 +3678,45 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return .success(Data())
     }
 
+    /// Runs `work` synchronously if already on the main thread, or via `DispatchQueue.main.async`
+    /// guarded by a bounded `DispatchSemaphore` timeout + atomic 3-state `XCLoomCancellableOnceFlag`
+    /// gate so a hung main thread never wedges the outbound tunnel loop and a slow commit never
+    /// split-brains against timeout cancellation (I5).
+    private func runOnMainBounded<T>(
+        timeoutSeconds: TimeInterval,
+        work: @escaping (XCLoomCancellableOnceFlag) -> T
+    ) -> T? {
+        let gate = XCLoomCancellableOnceFlag()
+        if Thread.isMainThread {
+            return work(gate)
+        }
+        let sem = DispatchSemaphore(value: 0)
+        let resultBox = XCLoomLockedResultBox<T>()
+        let box = XCLoomUncheckedBox(work)
+        DispatchQueue.main.async {
+            guard !gate.isCancelled else { return }
+            resultBox.set(box.value(gate))
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            if gate.tryCancel() {
+                return nil
+            }
+            // Main-thread block already won `tryCommit()`; wait briefly for its final reply
+            // so the host receives the truthful result instead of a phantom 504 timeout.
+            _ = sem.wait(timeout: .now() + 2.0)
+            return resultBox.get()
+        }
+        return resultBox.get()
+    }
+
     private func stageAndReloadDylib(
         rawBody: Data,
         explicitGen: UInt64?,
         preferExactPatchName: Bool,
         switchMetadata: XCLoomBranchSwitchMetadata = XCLoomBranchSwitchMetadata(),
-        explicitBranchSwitch: Bool = false
+        explicitBranchSwitch: Bool = false,
+        chainMeta: XCLoomPatchChainMeta? = nil
     ) -> (Int, [String: Any]) {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         let branchRuntimeAvailable = XCLoomBranchRuntimeCall.isAvailable
@@ -3604,39 +3733,57 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 return (400, ["ok": false, "error": "empty_dylib_payload"])
             }
 
-            stateLock.lock()
-            hotPatchGenCounter += 1
-            let gen: UInt64
-            if let exp = explicitGen, exp > 0 {
-                gen = exp
-                if exp > hotPatchGenCounter {
-                    hotPatchGenCounter = exp
+            if let chain = chainMeta {
+                guard let dst = XCLoomHotPatchChainStore.shared.stagePatchFile(
+                    baselineUuid: chain.baselineUuid,
+                    gen: chain.gen,
+                    data: rawBody
+                ) else {
+                    return (500, ["ok": false, "phase": "delivery", "error": "write_failed: could not stage persisted chain dylib"])
+                }
+                stagedGen = chain.gen
+                stagedUniqueFile = dst.lastPathComponent
+                stagedDylibPath = dst.path
+                stateLock.withLock {
+                    if chain.gen > hotPatchGenCounter {
+                        hotPatchGenCounter = chain.gen
+                    }
                 }
             } else {
-                gen = max(hotPatchGenCounter, lastCommittedSwitchGen + 1)
-                hotPatchGenCounter = gen
-            }
-            let exactFile = "patch_\(gen).dylib"
-            let exactPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(exactFile)
-            if isBaselineRevert {
-                stagedUniqueFile = "baseline"
-                stagedDylibPath = nil
-            } else if preferExactPatchName && !loadedExactPatchPaths.contains(exactPath) {
-                loadedExactPatchPaths.insert(exactPath)
-                stagedUniqueFile = exactFile
-                stagedDylibPath = exactPath
-            } else {
-                stagedUniqueFile = "patch_\(gen)_\(UUID().uuidString).dylib"
-                stagedDylibPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(stagedUniqueFile)
-            }
-            stagedGen = gen
-            stateLock.unlock()
+                stateLock.lock()
+                hotPatchGenCounter += 1
+                let gen: UInt64
+                if let exp = explicitGen, exp > 0 {
+                    gen = exp
+                    if exp > hotPatchGenCounter {
+                        hotPatchGenCounter = exp
+                    }
+                } else {
+                    gen = max(hotPatchGenCounter, lastCommittedSwitchGen + 1)
+                    hotPatchGenCounter = gen
+                }
+                let exactFile = "patch_\(gen).dylib"
+                let exactPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(exactFile)
+                if isBaselineRevert {
+                    stagedUniqueFile = "baseline"
+                    stagedDylibPath = nil
+                } else if preferExactPatchName && !loadedExactPatchPaths.contains(exactPath) {
+                    loadedExactPatchPaths.insert(exactPath)
+                    stagedUniqueFile = exactFile
+                    stagedDylibPath = exactPath
+                } else {
+                    stagedUniqueFile = "patch_\(gen)_\(UUID().uuidString).dylib"
+                    stagedDylibPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(stagedUniqueFile)
+                }
+                stagedGen = gen
+                stateLock.unlock()
 
-            if let stagePath = stagedDylibPath {
-                do {
-                    try rawBody.write(to: URL(fileURLWithPath: stagePath), options: .atomic)
-                } catch {
-                    return (500, ["ok": false, "error": "write_failed: \(error.localizedDescription)"])
+                if let stagePath = stagedDylibPath {
+                    do {
+                        try rawBody.write(to: URL(fileURLWithPath: stagePath), options: .atomic)
+                    } catch {
+                        return (500, ["ok": false, "phase": "delivery", "error": "write_failed: \(error.localizedDescription)"])
+                    }
                 }
             }
         }
@@ -3644,10 +3791,62 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let gen = stagedGen
         let uniqueFile = stagedUniqueFile
         let dylibPath = stagedDylibPath
+        let isBranchSwitchOuter = explicitBranchSwitch
+            || (switchMetadata.branchId != nil)
+            || (switchMetadata.sandboxDir != nil)
+            || (switchMetadata.apiBaseUrl != nil)
+
+        // I5: Perform disk I/O + dyld mapping + AMFI verification OFF the main thread on our
+        // dedicated serial `patchLoadQueue` for live hot patches ONLY when `branch_runtime.c`
+        // is linked (so `hot_rebind.c`'s constructor returns immediately and `_TX` slot mutation
+        // still happens atomically on the main thread via `xcloom_branch_apply_hot_patch`).
+        let t0 = CACurrentMediaTime()
+        var preloadedHandle: UnsafeMutableRawPointer? = nil
+        if !switchMetadata.needsFullOta && !isBranchSwitchOuter && branchRuntimeAvailable, let stagePath = dylibPath {
+            let loadResult: (UnsafeMutableRawPointer?, String?) = {
+                if Thread.isMainThread {
+                    if let h = dlopen(stagePath, RTLD_NOW | RTLD_GLOBAL) {
+                        return (h, nil)
+                    }
+                    return (nil, dlerror().map { String(cString: $0) } ?? "unknown dlopen error")
+                }
+                return patchLoadQueue.sync {
+                    if let h = dlopen(stagePath, RTLD_NOW | RTLD_GLOBAL) {
+                        return (h, nil)
+                    }
+                    return (nil, dlerror().map { String(cString: $0) } ?? "unknown dlopen error")
+                }
+            }()
+            if let errMsg = loadResult.1 {
+                try? FileManager.default.removeItem(atPath: stagePath)
+                if Self.requiresFullOtaForDlopenError(errMsg) {
+                    return self.triggerOtaFallbackAndPersistState(
+                        branchId: switchMetadata.branchId ?? self.currentBranchId,
+                        switchMetadata: switchMetadata,
+                        generation: gen,
+                        errorCode: errMsg,
+                        fallbackReasons: [errMsg]
+                    )
+                }
+                return (500, [
+                    "ok": false,
+                    "generation": gen,
+                    "phase": "dlopen",
+                    "branch_id": switchMetadata.branchId ?? self.currentBranchId,
+                    "needs_full_ota": false,
+                    "needs_cold_relaunch": false,
+                    "cancelled_tasks": 0,
+                    "removed_observers": 0,
+                    "teardown_hooks_ran": 0,
+                    "error": errMsg
+                ])
+            }
+            preloadedHandle = loadResult.0
+        }
 
         // Hop to the main thread BEFORE acquiring branchSwitchSerialLock so a background caller
-        // never holds branchSwitchSerialLock across DispatchQueue.main.sync (ABBA deadlock).
-        let loadOnMain = { () -> (Int, [String: Any]) in
+        // never holds branchSwitchSerialLock across main-thread dispatch (ABBA deadlock).
+        let loadOnMain = { (commitGate: XCLoomCancellableOnceFlag) -> (Int, [String: Any]) in
             self.branchSwitchSerialLock.lock()
             defer { self.branchSwitchSerialLock.unlock() }
 
@@ -3662,27 +3861,22 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
 
             #if canImport(UIKit) && !os(watchOS)
-            let preSwitchRouteKey = self.captureCurrentRouteStackOnMain().joined(separator: "/")
-            let prevBranch = self.currentBranchId
-            MainActor.assumeIsolated {
-                XCLoomDevEdgeHandleController.shared.captureBeforeSwitchSnapshot(
-                    routeKey: preSwitchRouteKey,
-                    previousBranchId: prevBranch
-                )
+            if let beforeHook = self.stateLock.withLock({ self.overlayHooks?.onBeforeBranchSwitch }) {
+                let preSwitchRouteKey = self.captureCurrentRouteStackOnMain().joined(separator: "/")
+                let prevBranch = self.currentBranchId
+                MainActor.assumeIsolated {
+                    beforeHook(preSwitchRouteKey, prevBranch)
+                }
             }
             #endif
 
-            let t0 = CACurrentMediaTime()
-            var loadedHandle: UnsafeMutableRawPointer? = nil
+            var loadedHandle: UnsafeMutableRawPointer? = preloadedHandle
             var switchErrorMsg: String? = nil
             var usedBranchRuntime = false
 
             let previousBranchName = self.currentBranchId
             let targetBranch = switchMetadata.branchId ?? previousBranchName
-            let isBranchSwitch = explicitBranchSwitch
-                || (switchMetadata.branchId != nil)
-                || (switchMetadata.sandboxDir != nil)
-                || (switchMetadata.apiBaseUrl != nil)
+            let isBranchSwitch = isBranchSwitchOuter
             if isBranchSwitch, let stagePath = dylibPath, !switchMetadata.isExplicitInProcessGear {
                 try? FileManager.default.removeItem(atPath: stagePath)
                 return (422, [
@@ -3697,6 +3891,24 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
 
             let hotPatchSym = dlsym(rtldDefault, "xcloom_branch_apply_hot_patch")
+
+            // Seal the commit gate strictly BEFORE mutating `_TX` slots, `dlopen`, or `chain.json`
+            // so a timeout waiter cannot race and split-brain against an in-flight apply.
+            guard commitGate.tryCommit() else {
+                if let stagePath = dylibPath {
+                    try? FileManager.default.removeItem(atPath: stagePath)
+                }
+                return (504, [
+                    "ok": false,
+                    "generation": gen,
+                    "phase": "timeout",
+                    "branch_id": targetBranch,
+                    "needs_full_ota": false,
+                    "needs_cold_relaunch": false,
+                    "error": "main_thread_rebind_timeout",
+                    "detail": "hot-reload rebind cancelled after timeout before commit"
+                ])
+            }
 
             // STRICT ORDERING: invoke xcloom_branch_apply_hot_patch (for live additive hot patches)
             // or xcloom_branch_switch (for reversible branch switches) BEFORE
@@ -3717,7 +3929,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     }
                 } else {
                     usedBranchRuntime = true
-                    loadedHandle = dlopen(stagePath, RTLD_NOW | RTLD_NOLOAD)
+                    loadedHandle = loadedHandle ?? dlopen(stagePath, RTLD_NOW | RTLD_NOLOAD)
                 }
             } else if isBranchSwitch, branchRuntimeAvailable {
                 typealias SnapshotBaselineFn = @convention(c) () -> Int32
@@ -3768,7 +3980,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     }
                 }
             } else if let stagePath = dylibPath {
-                if let h = dlopen(stagePath, RTLD_NOW) {
+                if let h = loadedHandle ?? dlopen(stagePath, RTLD_NOW) {
                     loadedHandle = h
                     let nextApi: String?? = (switchMetadata.apiBaseUrl?.isEmpty == false)
                         ? .some(switchMetadata.apiBaseUrl)
@@ -3837,9 +4049,11 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                         "error": errMsg
                     ])
                 }
+                let failurePhase = (!isBranchSwitch && hotPatchSym != nil) ? "rebind" : "dlopen"
                 return (500, [
                     "ok": false,
                     "generation": gen,
+                    "phase": failurePhase,
                     "branch_id": targetBranch,
                     "needs_full_ota": false,
                     "needs_cold_relaunch": false,
@@ -3872,7 +4086,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
             self.stateLock.lock()
             let prevPath = self.previousStagedDylibPath
-            if let stagePath = dylibPath {
+            if chainMeta == nil, let stagePath = dylibPath {
                 self.previousStagedDylibPath = stagePath
             }
             self.lastCommittedSwitchGen = max(self.lastCommittedSwitchGen, gen)
@@ -3885,14 +4099,28 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             #endif
             self.stateLock.unlock()
 
-            if (!isBranchSwitch || !branchRuntimeAvailable), let prev = prevPath, prev != dylibPath {
+            if chainMeta == nil, (!isBranchSwitch || !branchRuntimeAvailable), let prev = prevPath, prev != dylibPath {
                 try? FileManager.default.removeItem(atPath: prev)
             }
 
-            // Branch switches are stored under Library/XCLoomBranches/<id>/ and recorded in
-            // active_state.json; plain hot patches stay transient.
+            // Persist chain patches atomically under Application Support/XCLoomHotKernel/<baseline>/
+            // and advance `appliedChainGen` strictly AFTER `dlopen` + `rebind` succeed (I2/I3).
             var persistError: String? = nil
-            if isBranchSwitch {
+            if let chain = chainMeta {
+                let committed = XCLoomHotPatchChainStore.shared.commitEntry(
+                    baselineUuid: chain.baselineUuid,
+                    gen: chain.gen,
+                    parentGen: chain.parentGen,
+                    sha256: chain.patchSha256,
+                    fileName: uniqueFile
+                )
+                self.stateLock.withLock {
+                    self.appliedChainGen = chain.gen
+                }
+                if !committed {
+                    persistError = "could not persist chain.json for gen \(chain.gen)"
+                }
+            } else if isBranchSwitch {
                 persistError = self.persistBranchAfterSwitch(
                     branchId: targetBranch,
                     dylib: rawBody,
@@ -3942,11 +4170,10 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             let invalidatedHostingViews = self.invalidateSwiftUIViewGraphsOnMain()
 
             #if canImport(UIKit) && !os(watchOS)
-            MainActor.assumeIsolated {
-                XCLoomDevEdgeHandleController.shared.didSwitchBranch(
-                    branchId: targetBranch,
-                    agentSessionId: switchMetadata.agentSessionId
-                )
+            if let didSwitchHook = self.stateLock.withLock({ self.overlayHooks?.onDidSwitchBranch }) {
+                MainActor.assumeIsolated {
+                    didSwitchHook(targetBranch, switchMetadata.agentSessionId)
+                }
             }
             #endif
 
@@ -4006,7 +4233,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "needs_full_ota": false,
                 "needs_cold_relaunch": false,
                 "used_branch_runtime": usedBranchRuntime,
-                "persisted": isBranchSwitch && persistError == nil,
+                "persisted": (isBranchSwitch || chainMeta != nil) && persistError == nil,
                 "persist_error": persistError ?? NSNull(),
                 "detail": "reloaded \(uniqueFile)"
             ]
@@ -4015,11 +4242,19 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             return (200, reply)
         }
 
-        if Thread.isMainThread {
-            return loadOnMain()
-        } else {
-            return DispatchQueue.main.sync(execute: loadOnMain)
+        if let res = runOnMainBounded(timeoutSeconds: Self.mainRebindTimeoutSeconds, work: loadOnMain) {
+            return res
         }
+        return (504, [
+            "ok": false,
+            "generation": gen,
+            "phase": "timeout",
+            "branch_id": switchMetadata.branchId ?? self.currentBranchId,
+            "needs_full_ota": false,
+            "needs_cold_relaunch": false,
+            "error": "main_thread_rebind_timeout",
+            "detail": "main thread did not execute hot-reload rebind within \(Int(Self.mainRebindTimeoutSeconds * 1000))ms"
+        ])
     }
 
     /// Zero-boilerplate `@State`-preserving SwiftUI AttributeGraph invalidation across all
@@ -4045,7 +4280,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
     /// True only when `cls` or a superclass in its Objective-C hierarchy is Apple's real
     /// `SwiftUI._UIHostingView<...>` (never a user view whose name merely contains `"UIHostingView"`).
-    static func isSwiftUIHostingViewClass(_ cls: AnyClass) -> Bool {
+    public static func isSwiftUIHostingViewClass(_ cls: AnyClass) -> Bool {
         var cur: AnyClass? = cls
         var steps = 0
         while let c = cur, steps < 64 {
@@ -4292,21 +4527,21 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     #if canImport(UIKit)
-    struct ActiveWindowContext {
-        let scene: UIWindowScene?
-        let window: UIWindow?
-        let bounds: CGRect
-        let horizontalSizeClass: String?
-        let verticalSizeClass: String?
+    public struct ActiveWindowContext {
+        public let scene: UIWindowScene?
+        public let window: UIWindow?
+        public let bounds: CGRect
+        public let horizontalSizeClass: String?
+        public let verticalSizeClass: String?
     }
 
     private static func isInternalOverlayWindow(_ win: UIWindow) -> Bool {
-        #if !os(watchOS)
-        if win is XCLoomDevEdgeHandleWindow {
+        if let pred = XCLoomHotAgent.shared.stateLock.withLock({ XCLoomHotAgent.shared.overlayHooks?.isOverlayWindow }),
+           pred(win) {
             return true
         }
-        #endif
-        return false
+        let clsName = NSStringFromClass(type(of: win))
+        return clsName.contains("XCLoomDevEdgeHandleWindow")
     }
 
     private static func sceneActivationRank(_ state: UIScene.ActivationState) -> Int {
@@ -4319,7 +4554,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         }
     }
 
-    static func orderedWindowScenes() -> [UIWindowScene] {
+    public static func orderedWindowScenes() -> [UIWindowScene] {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         return scenes.sorted { sceneActivationRank($0.activationState) < sceneActivationRank($1.activationState) }
     }
@@ -4340,7 +4575,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     /// Resolve active foreground `UIWindowScene` key-window / `coordinateSpace` bounds dynamically on every
     /// query so live `iPhone Duo` fold/unfold transitions (`466x678` `.compact` <-> `951x669` `.regular`)
     /// never freeze on static screen bounds. Excludes `XCLoomDevEdgeHandleWindow`.
-    static func resolveActiveWindowContext() -> ActiveWindowContext {
+    public static func resolveActiveWindowContext() -> ActiveWindowContext {
         let scenes = orderedWindowScenes()
         let activeScene = scenes.first(where: { !$0.windows.isEmpty }) ?? scenes.first
         let activeWindow: UIWindow? = {
@@ -4426,7 +4661,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    static func extractAccessibilityIdentifier(_ obj: NSObject) -> String {
+    public static func extractAccessibilityIdentifier(_ obj: NSObject) -> String {
         if let ident = (obj as? UIAccessibilityIdentification)?.accessibilityIdentifier {
             let trimmed = ident.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
@@ -4442,7 +4677,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    static func enableSwiftUIAccessibilityIfNeeded(_ view: UIView) {
+    public static func enableSwiftUIAccessibilityIfNeeded(_ view: UIView) {
         guard Self.isSwiftUIHostingViewClass(type(of: view)) else { return }
         typealias EnableAxFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -4978,11 +5213,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                         "detail": "\(type(of: matched.axObject ?? targetView)) is not a UITextField or UITextView; nothing was typed"
                     ]))
                 }
-                XCLoomDeviceFlightRecorder.shared.recordBreadcrumb(
-                    kind: "type",
-                    target: breadcrumbTarget,
-                    metadata: ["length": "\(val.count)"]
-                )
+                if let onBreadcrumb = self.stateLock.withLock({ self.overlayHooks?.onBreadcrumb }) {
+                    onBreadcrumb("type", breadcrumbTarget, ["length": "\(val.count)"])
+                }
             case "tap", "press", "click":
                 var activated = false
                 if let axObj = matched.axObject {
@@ -5006,11 +5239,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                         "detail": "\(type(of: matched.axObject ?? targetView)) is not a UIControl and declined accessibilityActivate(); nothing was tapped"
                     ]))
                 }
-                XCLoomDeviceFlightRecorder.shared.recordBreadcrumb(
-                    kind: "tap",
-                    target: breadcrumbTarget,
-                    metadata: [:]
-                )
+                if let onBreadcrumb = self.stateLock.withLock({ self.overlayHooks?.onBreadcrumb }) {
+                    onBreadcrumb("tap", breadcrumbTarget, [:])
+                }
             case "swipe", "scroll":
                 let dir = ((body["direction"] as? String) ?? (body["dir"] as? String) ?? "up")
                     .trimmingCharacters(in: .whitespaces)
@@ -5079,11 +5310,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 if next.x.isFinite && next.y.isFinite {
                     sv.setContentOffset(next, animated: false)
                 }
-                XCLoomDeviceFlightRecorder.shared.recordBreadcrumb(
-                    kind: "swipe",
-                    target: target ?? (sv.accessibilityIdentifier ?? String(describing: type(of: sv))),
-                    metadata: ["direction": dir]
-                )
+                if let onBreadcrumb = self.stateLock.withLock({ self.overlayHooks?.onBreadcrumb }) {
+                    onBreadcrumb(
+                        "swipe",
+                        target ?? (sv.accessibilityIdentifier ?? String(describing: type(of: sv))),
+                        ["direction": dir]
+                    )
+                }
             case "tree":
                 break
             default:
@@ -5102,12 +5335,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             let layoutMs = xcFinite((CACurrentMediaTime() - t0) * 1000.0)
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.006))
             let refreshedCtx = Self.resolveActiveWindowContext()
-            let fpsVal: Any = stateLock.withLock { () -> Any in
-                if observedFrameIntervals >= 1, let fps = observedFps, fps.isFinite {
+            let fpsVal: Any = {
+                if let sample = stateLock.withLock({ overlayHooks?.sampleObservedFps }),
+                   let fps = sample(), fps.isFinite {
                     return fps
                 }
                 return NSNull()
-            }
+            }()
             let refreshedBounds = xcFiniteRect(refreshedCtx.bounds)
 
             var out: [String: Any] = [
@@ -5183,12 +5417,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     rawBody: parsed.rawBody
                 )
             } else if parsed.path == "/status" {
-                let fpsVal: Any = stateLock.withLock { () -> Any in
-                    if observedFrameIntervals >= 1, let fps = observedFps, fps.isFinite {
+                let fpsVal: Any = {
+                    if let sample = stateLock.withLock({ overlayHooks?.sampleObservedFps }),
+                       let fps = sample(), fps.isFinite {
                         return fps
                     }
                     return NSNull()
-                }
+                }()
                 var valObj: [String: Any] = [
                     "ready": true,
                     "runner": "xcloom-app-hot-agent",

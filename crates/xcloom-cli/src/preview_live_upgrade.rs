@@ -15,6 +15,7 @@ use xcloom_sim::{EdgeTunnelHostClient, TunnelPayloadKind};
 use xcloom_worker::{run_local_pipeline, LocalBuildEngine, LocalBuildOptions};
 
 use crate::preview_live::LiveDeviceGate;
+use xcloom_pack::live_preview::full_ota::OtaFailPhase;
 
 const MAX_UPGRADE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const FULL_OTA_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -514,6 +515,8 @@ pub(crate) struct FullOtaUpgradeReceipt {
     pub(crate) qr_png_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_host_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_bundle_build_id: Option<String>,
     pub(crate) device_notified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) device_notify_error: Option<String>,
@@ -691,6 +694,10 @@ pub(crate) async fn call_needs_full_ota_endpoint(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(String::from);
+    let target_bundle_build_id = body["target_bundle_build_id"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
     Ok(FullOtaUpgradeReceipt {
         trigger_reason: trigger_reason.to_string(),
         bundle_id,
@@ -701,18 +708,50 @@ pub(crate) async fn call_needs_full_ota_endpoint(
         qr_svg_path,
         qr_png_path,
         target_host_uuid,
+        target_bundle_build_id,
         device_notified: false,
         device_notify_error: None,
     })
 }
 
+/// The stage a full `.dev` upgrade failed at, attached to its error as context.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FullOtaStage(pub(crate) OtaFailPhase);
+
+impl std::fmt::Display for FullOtaStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            OtaFailPhase::Build => f.write_str("rebuilding the .dev app"),
+            OtaFailPhase::Publish => f.write_str("publishing the rebuilt .dev app"),
+            OtaFailPhase::Notify => f.write_str("prompting the device to install"),
+            OtaFailPhase::InstallTimeout => f.write_str("waiting for the install"),
+        }
+    }
+}
+
+/// The stage a [`rebuild_and_trigger_full_ota`] error happened in.
+pub(crate) fn failed_phase(err: &anyhow::Error) -> OtaFailPhase {
+    err.downcast_ref::<FullOtaStage>()
+        .map_or(OtaFailPhase::Build, |s| s.0)
+}
+
 /// Rebuild the iOS `.app` from source (if configured), refresh the registered target bundle, and
 /// re-sign and publish it: through the local hub's `POST /v1/preview/needs-full-ota` (a fresh
-/// single-claim OTA slot), or straight to the relay under a new OTA link.
+/// single-claim OTA slot), or straight to the relay under a new OTA link. Errors carry a
+/// [`FullOtaStage`].
 pub(crate) async fn rebuild_and_trigger_full_ota(
     cfg: &LiveFullOtaUpgradeConfig,
     trigger_reason: &str,
 ) -> Result<FullOtaUpgradeReceipt> {
+    rebuild_for_full_ota(cfg, trigger_reason)
+        .await
+        .context(FullOtaStage(OtaFailPhase::Build))?;
+    publish_full_ota(cfg, trigger_reason)
+        .await
+        .context(FullOtaStage(OtaFailPhase::Publish))
+}
+
+async fn rebuild_for_full_ota(cfg: &LiveFullOtaUpgradeConfig, trigger_reason: &str) -> Result<()> {
     if let Some(ref spec) = cfg.rebuild_spec {
         let build_repo = if let Some(ref staged_dir) = spec.staged_source_tags_dir {
             let staged = stage_repo_with_dev_source_tags(&spec.repo_dir, staged_dir)
@@ -747,10 +786,16 @@ pub(crate) async fn rebuild_and_trigger_full_ota(
         sync_rebuilt_app_bundle(&rebuilt_app, &cfg.registered_app_path)?;
     } else if !cfg.allow_repackage_without_rebuild {
         bail!(
-            "live preview was started from a prebuilt --target; cannot rebuild from source automatically ({trigger_reason}) — rerun `xcloom preview --live --repo <path>` without `--target`"
+            "live preview was started from a prebuilt --target; cannot rebuild from source automatically ({trigger_reason}); rerun `xcloom preview --live --repo <path>` without `--target`"
         );
     }
+    Ok(())
+}
 
+async fn publish_full_ota(
+    cfg: &LiveFullOtaUpgradeConfig,
+    trigger_reason: &str,
+) -> Result<FullOtaUpgradeReceipt> {
     let mut receipt = match &cfg.target {
         FullOtaTarget::LocalHub {
             upgrade_url,

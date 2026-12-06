@@ -250,7 +250,7 @@ non-benchmark design/test target to its exact source.
 | `23.3 s` | `docs/worktree-cache.md:213` | Measured `native` Scenario E build #2 in `scripts/bench/worktree-cache.sh` (§4.1). |
 | `23.9 s` | `docs/worktree-cache.md:214` | Measured `native` Scenario E combined wall (§4.1) and `xcloom` Scenario A (§7.4) in `scripts/bench/worktree-cache.sh`. |
 | `256 KiB` | `skills/verify/SKILL.md`, `skills/xcloom/references/ota-and-cloudflare-tunnel.md` | Implementation constant: max single `.xcconfig` file size / inline E2EE frame threshold (`crates/xcloom-core/src/edge_tunnel.rs`). |
-| `256 MiB` | `skills/xcloom/references/build-and-cluster.md` | Implementation constant: PNG decoded pixel buffer cap (`crates/xcloom-car/`) and OTA stream payload cap (`crates/xcloom-core/`). |
+| `256 MiB` | `skills/xcloom/references/build-and-cluster.md`, `skills/xcloom/references/ota-and-cloudflare-tunnel.md` | Implementation constant: PNG decoded pixel buffer cap (`crates/xcloom-car/`) and OTA stream payload cap (`crates/xcloom-core/`). |
 | `262 MB` | `docs/worktree-cache.md:246` | Measured L1 CAS size before `XCLOOM_CAS_MAX_GB=0.1` auto-GC (`scripts/bench/worktree-cache.sh` §4.1). |
 | `29.4s` / `36.9s` / `7.5s` | `docs/worktree-cache.md` §2.1 | Measured cold-build baseline vs former experimental `macro_norm` ablation (`29.4s -> 36.9s`, `+7.5s` overhead, abandoned and removed; `scripts/bench/worktree-cache.sh`). |
 | `3.0 s` | `docs/worktree-cache.md:209` | Measured `native` Scenario B in `scripts/bench/worktree-cache.sh` (§4.1). |

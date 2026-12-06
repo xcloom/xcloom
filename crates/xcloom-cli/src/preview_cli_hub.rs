@@ -252,6 +252,10 @@ pub(crate) fn build_live_ready_json_event(
 ) -> serde_json::Value {
     let mut ready = report.clone();
     if let Some(obj) = ready.as_object_mut() {
+        obj.insert(
+            "schema_version".to_string(),
+            serde_json::json!(xcloom_pack::live_preview::LIVE_EVENT_SCHEMA_VERSION),
+        );
         obj.insert("event".to_string(), serde_json::json!("ready"));
         if let Some(rid) = report["room_id"].as_str().filter(|r| !r.trim().is_empty()) {
             obj.insert(

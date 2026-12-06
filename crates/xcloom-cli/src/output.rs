@@ -219,13 +219,16 @@ pub(crate) fn error_code(err: &anyhow::Error) -> &str {
                 .any(|e| e.is::<xcloom_sim::lease::ForeignLeaseError>())
                 .then_some(xcloom_sim::lease::SIMULATOR_LEASED)
         })
+        .or_else(|| crate::hot_session_cli::HotWaitExitError::find(err).map(|e| e.error_code()))
         .unwrap_or("runtime_error")
 }
 
-/// Process exit code for a command error: `2` for `usage_error` and for `invalid_config` (a bad
-/// `.xcloom.json` value is the same mistake as a bad flag value, which clap reports with `2`),
-/// `1` otherwise.
+/// Process exit code for a command error: typed [`HotWaitExitError`] outcomes return `10`, `11`,
+/// `12`, `1`, or `2`; `2` for `usage_error` and `invalid_config`; `1` otherwise.
 pub(crate) fn error_exit_code(err: &anyhow::Error) -> i32 {
+    if let Some(hw) = crate::hot_session_cli::HotWaitExitError::find(err) {
+        return hw.outcome.exit_code();
+    }
     if matches!(error_code(err), "usage_error" | "invalid_config") {
         EXIT_USAGE
     } else {

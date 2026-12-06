@@ -11,8 +11,28 @@ use xcloom_core::edge_tunnel::{
     PairEdgeRoomRequest, TunnelKeyPair, TunnelRole,
 };
 use xcloom_core::plist_ext::{write_plist_with_format, PlistFormat};
+use xcloom_pack::live_preview::full_ota::{OtaFailPhase, OtaStateName};
 use xcloom_pack::ota::{EntitlementsPolicy, OtaArtifact};
 use xcloom_sign::der_cms::{build_self_signed_x509_cert_der, CodeSignPrivateKey};
+
+/// A live session whose backend compiles in a work dir under `dir` holding a direct build's
+/// `hot-index.json` (baseline `1A2B3C4D-0000-1111-2222-333344445555`), with its session
+/// directory there too.
+fn session_in(
+    dir: &Path,
+    cfg: LivePreviewConfig,
+    backend: PreviewHotTunnelBackend,
+) -> LivePreviewSession<PreviewHotTunnelBackend> {
+    let work = super::tests::fake_hot_work_dir(
+        &dir.join("hot-work"),
+        [
+            0x1a, 0x2b, 0x3c, 0x4d, 0, 0, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55,
+            0x55,
+        ],
+    );
+    let backend = backend.with_work_dir(work.clone());
+    LivePreviewSession::new(cfg, backend, LiveSessionPaths::for_work_dir(&work)).unwrap()
+}
 
 fn synth_test_macho_arm64_with_uuid(uuid_bytes: [u8; 16]) -> Vec<u8> {
     let mut bin = vec![0u8; 0x8000];
@@ -379,7 +399,7 @@ async fn live_preview_e2ee_relay_receives_persists_voice_pin_and_repro_blackbox(
     let mut cfg =
         LivePreviewConfig::new(&repo_dir, "iPhone Test", &relay_base, "com.acme.demo.dev");
     cfg.debounce_ms = 50;
-    let session = LivePreviewSession::new(cfg, backend).unwrap();
+    let session = session_in(td.path(), cfg, backend);
 
     let watch_artifacts_dir = artifacts_dir.clone();
     let summary = run_live_session_loop(
@@ -488,9 +508,7 @@ async fn live_preview_e2ee_relay_receives_persists_voice_pin_and_repro_blackbox(
             Some("App/CheckoutView.swift")
         );
         assert_eq!(*matched_source_line, Some(28));
-        let ndjson = artifacts::render_device_artifact_ndjson(voice_ev).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
-        assert_eq!(v["event"], json!("device_artifact_received"));
+        let v = serde_json::to_value(voice_ev).unwrap();
         assert_eq!(v["kind"], json!("voice_pin"));
     }
 
@@ -607,7 +625,11 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
         entitlements_policy: EntitlementsPolicy::Verify,
         profile_path: prof_path,
         extra_profile_paths: Vec::new(),
-        runtime_dylib_path: Some(rt_dylib),
+        runtime_dylibs: vec![xcloom_pack::ota::RuntimeDylibInjection {
+            source: rt_dylib,
+            bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
+        }],
+        include_overlay: true,
         tunnel_pairing_plist: BTreeMap::from([(
             "XCLoomTunnelURL".into(),
             "https://preview.xcloom.example.com".into(),
@@ -692,7 +714,7 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
         "com.acme.previewdemo.dev",
     );
     cfg.debounce_ms = 0;
-    let mut session = LivePreviewSession::new(cfg, backend).unwrap();
+    let mut session = session_in(td.path(), cfg, backend);
     // Start the full rebuild as soon as the edit lands instead of after the quiet period, and
     // isolate this debounce/OTA test from transient host compile load.
     session.scheduler_policy_mut().full_rebuild_quiet_ms = 0;
@@ -712,21 +734,42 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
     .await
     .unwrap();
 
-    assert_eq!(summary.receipts.len(), 1);
-    assert!(
-        summary.receipts[0].ok,
-        "non-Swift edit must succeed via /v1/preview/needs-full-ota rather than failing"
+    // Published is not installed: no device is paired, so the prompt fails and the session
+    // waits for the install instead of calling the rebuild a success.
+    let states: Vec<_> = summary
+        .outcomes
+        .iter()
+        .filter_map(|e| match &e.kind {
+            xcloom_pack::live_preview::LiveEventKind::OtaState(u) => Some(u.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states.iter().map(|u| u.state).collect::<Vec<_>>(),
+        vec![
+            OtaStateName::Building,
+            OtaStateName::Published,
+            OtaStateName::Failed
+        ],
+        "{states:?}"
     );
-    assert_eq!(summary.stats.failed, 0);
+    assert_eq!(
+        states[1].new_baseline_uuid.as_ref().map(|u| u.as_str()),
+        Some("1A2B3C4D-0000-1111-2222-333344445555")
+    );
+    assert_eq!(states[2].phase, Some(OtaFailPhase::Notify));
+    assert_eq!(summary.stats.full_installs, 0);
     assert!(!summary.stats.degraded);
 
-    let ota = summary.full_ota_upgrades[0]
-        .as_ref()
-        .expect("FullOtaUpgradeReceipt emitted");
+    let ota = &summary.full_ota_upgrades[0];
     assert!(ota
         .install_url
         .starts_with("https://preview.xcloom.example.com/install/"));
     assert!(ota.manifest_url.contains("/ota/claim/"));
+    assert_eq!(
+        states[1].manifest_url.as_deref(),
+        Some(ota.manifest_url.as_str())
+    );
     assert!(ota
         .itms_services_url
         .starts_with("itms-services://?action=download-manifest&url="));
@@ -740,27 +783,6 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
     let rotated_token = shared_slot.lock().unwrap().claim_token.clone();
     assert_ne!(rotated_token, "claim-initial-0001");
     assert!(ota.install_url.ends_with(&rotated_token));
-
-    // Confirm human status line NEVER claims "rebound 0 class" and NDJSON includes full_ota_upgrade.
-    let status_line = render_live_status_line_with_telemetry(
-        &summary.receipts[0],
-        &summary.stats,
-        None,
-        Some(ota),
-    );
-    assert!(
-        status_line.contains("full .dev OTA repackaged"),
-        "{status_line}"
-    );
-    assert!(!status_line.contains("rebound 0 class"), "{status_line}");
-    let ndjson =
-        render_live_receipt_ndjson_with_telemetry(&summary.receipts[0], None, Some(ota)).unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
-    assert_eq!(parsed["action"], json!("full_ota_repackaged"));
-    assert_eq!(
-        parsed["full_ota_upgrade"]["install_url"],
-        json!(ota.install_url)
-    );
 
     srv_handle.abort();
 }
@@ -844,7 +866,11 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
         entitlements_policy: EntitlementsPolicy::Verify,
         profile_path: prof_path,
         extra_profile_paths: Vec::new(),
-        runtime_dylib_path: Some(rt_dylib),
+        runtime_dylibs: vec![xcloom_pack::ota::RuntimeDylibInjection {
+            source: rt_dylib,
+            bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
+        }],
+        include_overlay: true,
         tunnel_pairing_plist: BTreeMap::from([(
             "XCLoomTunnelURL".into(),
             "https://preview.xcloom.example.com".into(),
@@ -1106,42 +1132,48 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
         "com.acme.previewdemo.dev",
     );
     cfg.debounce_ms = 0;
-    let mut session = LivePreviewSession::new(cfg, backend).unwrap();
+    let mut session = session_in(td.path(), cfg, backend);
     session.scheduler_policy_mut().full_rebuild_quiet_ms = 0;
     session.scheduler_policy_mut().max_load_1m = f64::INFINITY;
 
     fs::write(repo_dir.join("Legacy.m"), "// v2 paired structural edit\n").unwrap();
 
-    let (receipt, ota, disps, restored_ack_timeout) = tokio::task::spawn_blocking(move || {
+    let (states, ota, disps, restored_ack_timeout) = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let mut ota = None;
-        let receipt = loop {
-            let out = session
-                .pump(Duration::from_millis(100), &mut |_, backend| {
-                    ota = backend.take_last_full_ota_upgrade();
-                })
-                .unwrap();
-            if let Some(r) = out.receipts.into_iter().next() {
-                break r;
+        let mut states = Vec::new();
+        while !states.contains(&OtaStateName::Prompted) {
+            for e in session.pump(Duration::from_millis(100)).unwrap().events {
+                if let xcloom_pack::live_preview::LiveEventKind::OtaState(u) = e.kind {
+                    states.push(u.state);
+                }
             }
             assert!(
                 started.elapsed() < Duration::from_secs(5),
-                "timed out waiting for Legacy.m change"
+                "timed out waiting for the rebuild of Legacy.m: {states:?}"
             );
-        };
+        }
         let backend = session
             .backend_mut()
-            .expect("backend is home after a receipt");
+            .expect("backend is home after the rebuild");
+        let ota = backend.take_last_full_ota_upgrade();
         let disps = backend.poll_device_artifacts();
         let ack_to = backend.tunnel_client.ack_timeout();
-        (receipt, ota, disps, ack_to)
+        (states, ota, disps, ack_to)
     })
     .await
     .unwrap();
 
     dev_task.await.unwrap();
 
-    assert!(receipt.ok, "paired full-OTA receipt must succeed");
+    // The device took the install prompt; it is not installed until it reports the new build.
+    assert_eq!(
+        states,
+        vec![
+            OtaStateName::Building,
+            OtaStateName::Published,
+            OtaStateName::Prompted
+        ]
+    );
     let ota = ota.expect("FullOtaUpgradeReceipt emitted");
     assert!(
         ota.device_notified,
@@ -1344,7 +1376,7 @@ async fn sm4_p0_3_preview_live_rechecks_revocation_for_inbox_after_cached_approv
 
     // Poll #2 after revocation -> MUST reject and NOT accept pin_after_revoke.
     send_pin(&mut dev_sess, "pin_after_revoke").await;
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     let d2 = tokio::task::spawn_blocking(move || backend.poll_device_artifacts())
         .await
         .unwrap();
@@ -1587,7 +1619,7 @@ async fn sm4_p1_2_preview_live_and_device_ctl_share_d2h_inbox_without_stealing_a
         .status()
         .is_success());
 
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = backend.poll_device_artifacts();
         backend
@@ -1895,7 +1927,15 @@ async fn sm4_p1_5_preview_live_updates_room_id_after_post_rotation_502_and_follo
                             "ack_seq": e2.seq,
                             "kind": "dylib_reloaded",
                             "rebound_swift": 1,
-                            "rebound_objc": 0
+                            "rebound_objc": 0,
+                            "device_state": {
+                                "schema_version": 1,
+                                "install_id": "install-sm4",
+                                "process_epoch": "epoch-sm4",
+                                "baseline_uuid": "1A2B3C4D-0000-1111-2222-333344445555",
+                                "applied_gen": 1,
+                                "foreground": true
+                            }
                         }))
                         .unwrap();
                         let ack2_env = sess2.seal_payload(&ack2).unwrap().envelope;
@@ -1913,17 +1953,22 @@ async fn sm4_p1_5_preview_live_updates_room_id_after_post_rotation_502_and_follo
         }
     });
 
+    let link = PatchChainMeta {
+        baseline_uuid: BaselineUuid::parse("1A2B3C4D-0000-1111-2222-333344445555").unwrap(),
+        generation: 1,
+        parent_gen: 0,
+        patch_sha256: xcloom_pack::live_preview::chain_store::sha256_hex(&dylib_bytes),
+    };
     // Reload #1: rotation succeeds, then post-rotation push fails with injected 502!
-    let dylib_1 = dylib_bytes.clone();
+    let links_1 = vec![(link.clone(), dylib_bytes.clone())];
     let (mut backend, out1) = tokio::task::spawn_blocking(move || {
-        let o =
-            backend.push_compiled_dylib_bytes(&dylib_1, &[PathBuf::from("App.swift")], "App", 10);
+        let o = backend.deliver(&links_1);
         (backend, o)
     })
     .await
     .unwrap();
     assert!(
-        matches!(out1, LiveReloadStepOutcome::Failed { .. }),
+        out1.failure.is_some() && out1.acks.is_empty(),
         "reload #1 must fail on injected 502: {out1:?}"
     );
     assert_ne!(
@@ -1933,16 +1978,17 @@ async fn sm4_p1_5_preview_live_updates_room_id_after_post_rotation_502_and_follo
     assert_eq!(*active_tracker.lock().unwrap(), backend.device_gate.room_id);
 
     // Reload #2 with relay healthy MUST succeed on rm_new!
-    let dylib_2 = dylib_bytes.clone();
+    let links_2 = vec![(link, dylib_bytes.clone())];
     let (mut backend, out2) = tokio::task::spawn_blocking(move || {
-        let o =
-            backend.push_compiled_dylib_bytes(&dylib_2, &[PathBuf::from("App.swift")], "App", 10);
+        let o = backend.deliver(&links_2);
         (backend, o)
     })
     .await
     .unwrap();
     assert!(
-        matches!(out2, LiveReloadStepOutcome::Applied(_)),
+        out2.failure.is_none()
+            && out2.acks.len() == 1
+            && out2.device.as_ref().is_some_and(|d| d.applied_gen == 1),
         "SM4-P1-5: reload #2 must succeed on rm_new, got {out2:?}"
     );
 
@@ -2021,7 +2067,7 @@ async fn sm4_p1_5_preview_live_updates_room_id_after_post_rotation_502_and_follo
         .status()
         .is_success());
 
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     let (backend, disps3) = tokio::task::spawn_blocking(move || {
         let d = backend.poll_device_artifacts();
         (backend, d)
@@ -2193,7 +2239,7 @@ async fn sm4_p1_2_buffered_d2h_from_wait_for_pair_survives_prematched_inbox_and_
         .is_success());
 
     // `preview --live` polls and parks `ack_seq=1` in `<rid>.inbox.jsonl` (relay cursor -> 1).
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     let (mut backend, d0) = tokio::task::spawn_blocking(move || {
         let d = backend.poll_device_artifacts();
         (backend, d)
@@ -2284,7 +2330,7 @@ async fn sm4_p1_2_buffered_d2h_from_wait_for_pair_survives_prematched_inbox_and_
 
     // Verify `preview --live` receives `pin_wfp_prematched` from `<rid>.inbox.jsonl` (even though
     // `after_d2h_relay_seq` already advanced to 2 and trimmed relay seq 2)!
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     let (mut backend, d1) = tokio::task::spawn_blocking(move || {
         let d = backend.poll_device_artifacts();
         (backend, d)
@@ -2348,7 +2394,7 @@ async fn sm4_p1_2_buffered_d2h_from_wait_for_pair_survives_prematched_inbox_and_
             .is_file(),
         "SM4-P1-2: --no-wait-ack must persist buffered voice_pin to default preview-artifacts dir"
     );
-    backend.last_artifact_poll = None;
+    backend.last_inbox_poll = None;
     let (_backend, d2) = tokio::task::spawn_blocking(move || {
         let d = backend.poll_device_artifacts();
         (backend, d)

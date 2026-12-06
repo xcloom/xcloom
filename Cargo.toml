@@ -70,7 +70,7 @@ md-5 = "0.10"
 mime_guess = "2.0"
 nix = { version = "0.32", default-features = false, features = ["user"] }
 notify = "8.2"
-object = { version = "0.37", default-features = false, features = ["read_core", "macho", "archive", "std"] }
+object = { version = "0.37", default-features = false, features = ["read_core", "macho", "archive", "std", "unaligned"] }
 p12-keystore = "0.4"
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem", "pkcs8"] }
 percent-encoding = "2.3"

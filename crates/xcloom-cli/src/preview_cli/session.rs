@@ -1,7 +1,7 @@
 //! One `xcloom preview` run: prepare and sign the app, serve the hub and install link, keep the
 //! tunnel room and host key, and fold the live loop's summary into the report.
 
-use super::repackage::ensure_cached_ios_runtime_dylib;
+use super::repackage::ensure_cached_ios_hot_runtime_dylibs;
 use super::signing::{
     format_udid_unprovisioned_error, prepare_and_sign_preview_app, resolve_explicit_signing,
 };
@@ -166,23 +166,15 @@ pub(super) fn apply_live_summary_to_report(
     summary: &crate::preview_live::LivePreviewLoopSummary,
     once: bool,
 ) -> Result<()> {
-    let once_failed = once && summary.receipts.last().is_some_and(|r| !r.ok);
-    let live_ok = summary.stats.failed == 0 && !summary.stats.degraded && !once_failed;
-    let mut enriched_receipts: Vec<Value> = Vec::with_capacity(summary.receipts.len());
-    for (idx, receipt) in summary.receipts.iter().enumerate() {
-        let mut val = serde_json::to_value(receipt)?;
-        let rebind = summary.rebind_stats.get(idx).copied().flatten();
-        let full_ota = summary.full_ota_upgrades.get(idx).and_then(|o| o.as_ref());
-        crate::preview_live::enrich_live_receipt_json_with_ota(&mut val, rebind, full_ota);
-        enriched_receipts.push(val);
-    }
-    let full_ota_list: Vec<Value> = summary
-        .full_ota_upgrades
+    let last_outcome = summary
+        .outcomes
         .iter()
-        .flatten()
-        .map(serde_json::to_value)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let received_artifacts = serde_json::to_value(&summary.received_artifacts)?;
+        .rev()
+        .find_map(|e| xcloom_pack::live_preview::terminal_outcome(&e.kind));
+    let once_failed = once
+        && last_outcome
+            .is_some_and(|(_, o)| o != xcloom_pack::live_preview::HotWaitOutcome::Applied);
+    let live_ok = summary.stats.failed == 0 && !summary.stats.degraded && !once_failed;
     if let Some(obj) = report.as_object_mut() {
         obj.insert("ok".to_string(), json!(live_ok));
         obj.insert("live".to_string(), json!(true));
@@ -196,15 +188,49 @@ pub(super) fn apply_live_summary_to_report(
             "live_stats".to_string(),
             serde_json::to_value(&summary.stats)?,
         );
-        obj.insert("live_receipts".to_string(), Value::Array(enriched_receipts));
-        if !full_ota_list.is_empty() {
-            obj.insert("full_ota_upgrades".to_string(), Value::Array(full_ota_list));
+        obj.insert(
+            "live_outcomes".to_string(),
+            serde_json::to_value(&summary.outcomes)?,
+        );
+        if !summary.full_ota_upgrades.is_empty() {
+            obj.insert(
+                "full_ota_upgrades".to_string(),
+                serde_json::to_value(&summary.full_ota_upgrades)?,
+            );
         }
         if !summary.received_artifacts.is_empty() {
-            obj.insert("received_artifacts".to_string(), received_artifacts);
+            obj.insert(
+                "received_artifacts".to_string(),
+                serde_json::to_value(&summary.received_artifacts)?,
+            );
         }
     }
     Ok(())
+}
+
+/// The error text of the last settled attempt in `rep["live_outcomes"]`, if it failed.
+fn last_failure_detail(rep: &Value) -> Option<String> {
+    let last = rep["live_outcomes"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|e| e["gen"].is_u64() || e["event"] == json!("needs_full_ota"))?;
+    match last["event"].as_str()? {
+        "applied" => None,
+        "compile_failed" | "apply_failed" => last["error"].as_str().map(str::to_string),
+        "needs_full_ota" => Some(format!(
+            "needs a full .dev reinstall: {}",
+            last["reasons"]
+                .as_array()
+                .map(|r| r
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default()
+        )),
+        other => Some(format!("ended with {other}")),
+    }
 }
 
 pub(super) fn check_live_preview_exit_status(rep: &Value, once: bool) -> Result<()> {
@@ -212,29 +238,28 @@ pub(super) fn check_live_preview_exit_status(rep: &Value, once: bool) -> Result<
         return Ok(());
     }
     let degraded = rep["live_stats"]["degraded"].as_bool().unwrap_or(false);
-    let last_receipt = rep["live_receipts"].as_array().and_then(|arr| arr.last());
-    let once_failed = once && last_receipt.and_then(|r| r["ok"].as_bool()) == Some(false);
+    let detail = last_failure_detail(rep);
     if degraded {
         let consec = rep["live_stats"]["consecutive_failures"]
             .as_u64()
             .unwrap_or(0);
-        let detail = last_receipt
-            .and_then(|r| r["error"]["message"].as_str())
-            .unwrap_or("consecutive hot-reload failures exceeded --max-failures");
         return Err(CliError::err(
             "live_preview_degraded",
             format!(
-                "xcloom preview --live degraded after {consec} consecutive failure(s): {detail}"
+                "xcloom preview --live degraded after {consec} consecutive failure(s): {}",
+                detail
+                    .as_deref()
+                    .unwrap_or("consecutive hot-reload failures exceeded --max-failures")
             ),
         ));
     }
-    if once_failed || (once && rep["ok"] == json!(false)) {
-        let detail = last_receipt
-            .and_then(|r| r["error"]["message"].as_str())
-            .unwrap_or("hot-reload batch failed");
+    if once && (detail.is_some() || rep["ok"] == json!(false)) {
         return Err(CliError::err(
             "live_preview_failed",
-            format!("xcloom preview --live --once failed: {detail}"),
+            format!(
+                "xcloom preview --live --once failed: {}",
+                detail.as_deref().unwrap_or("hot-reload batch failed")
+            ),
         ));
     }
     Ok(())
@@ -377,24 +402,29 @@ fn spawn_mcp_live_session(
         None => crate::preview_live::default_artifacts_dir(&params.repo_dir)?,
     };
     create_private_dir_0700(&artifacts_dir)?;
-    let live_log = artifacts_dir.join("live.ndjson");
+    let session_paths = crate::preview_live::live_session_paths_for(&params)?;
+    // Refuse now, in the caller's answer, rather than in the background: two sessions on one
+    // project would share its hot index and patch chain.
+    if params.session_lock.is_none() {
+        session_paths.create()?;
+        params.session_lock =
+            Some(xcloom_pack::live_preview::session_ipc::SessionLock::acquire(&session_paths)?);
+    }
+    let live_log = session_paths.events.clone();
+    let live_session_dir = session_paths.dir.clone();
     params.artifacts_dir = Some(artifacts_dir.clone());
-    params.output = crate::preview_live::LiveOutput::NdjsonFile(live_log.clone());
+    params.output = crate::preview_live::LiveOutput::Quiet;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     params.stop_rx = Some(stop_rx);
     let room_id = params.device_gate.room_id.clone();
     let handle = tokio::runtime::Handle::current();
-    let log_for_task = live_log.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _keep = keep;
-        let ended = handle.block_on(crate::preview_live::run_live_preview_loop(params));
-        let last = match ended {
-            Ok(summary) => {
-                json!({"event": "live_session_ended", "interrupted": summary.interrupted})
-            }
-            Err(err) => json!({"event": "live_session_failed", "error": format!("{err:#}")}),
-        };
-        crate::preview_live::LiveOutput::NdjsonFile(log_for_task).emit_line(&last.to_string());
+        // A session that ran wrote its own closing `summary` line; one that failed to start or
+        // stopped on an error gets one here, so readers of `events.ndjson` always see the end.
+        if let Err(err) = handle.block_on(crate::preview_live::run_live_preview_loop(params)) {
+            crate::preview_live::append_failed_summary(&session_paths, &err);
+        }
         if let Some((tx, srv)) = hub {
             let _ = tx.send(());
             let _ = handle.block_on(srv);
@@ -415,6 +445,7 @@ fn spawn_mcp_live_session(
         obj.insert("artifacts_dir".into(), json!(artifacts_dir));
         obj.insert("events_file".into(), json!(events_file));
         obj.insert("live_log".into(), json!(live_log));
+        obj.insert("live_session_dir".into(), json!(live_session_dir));
         obj.insert(
             "feedback_wait_command".into(),
             json!(crate::preview_live::feedback_inbox::feedback_wait_command(
@@ -623,6 +654,21 @@ async fn execute_preview_internal_impl(
         }
     };
 
+    let mut eager_session_lock = if opts.live && opts.prepare_only.is_none() {
+        let watch_dir = live_watch_dir(opts);
+        if let Ok(canon) = fs::canonicalize(&watch_dir) {
+            let paths = crate::preview_live::live_session_paths_for_repo(
+                &crate::project_detect::rebase_to_native_ios_subdir(canon),
+            );
+            paths.create()?;
+            Some(xcloom_pack::live_preview::session_ipc::SessionLock::acquire(&paths)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let resolved_src = Box::pin(resolve_source_app(opts, &stage_root)).await?;
     let src_app = resolved_src.app_path;
     let source_tags_stage = resolved_src.source_tags_stage;
@@ -801,12 +847,11 @@ async fn execute_preview_internal_impl(
     }
 
     let effective_no_runtime = resolve_effective_no_runtime(opts);
-    let runtime_dylib_path = if effective_no_runtime {
-        None
+    let include_overlay = !effective_no_runtime && !opts.no_overlay;
+    let runtime_dylibs = if effective_no_runtime {
+        Vec::new()
     } else {
-        Some(ensure_cached_ios_runtime_dylib(
-            opts.runtime_dylib.as_deref(),
-        )?)
+        ensure_cached_ios_hot_runtime_dylibs(opts.runtime_dylib.as_deref(), include_overlay)?
     };
 
     let upgrade_token = generate_capability_token_hex();
@@ -1136,16 +1181,29 @@ async fn execute_preview_internal_impl(
         }
         _ => None,
     };
-    // Relay mode with `--live`: the app pairs by exchanging a 6-digit code for the pairing link at
-    // the relay. Each run builds a new app, so each run gets a new claim id (memory only).
-    let pair_claim_id = (is_external_relay_publish && opts.live && pairing.is_some())
-        .then(relay_pair::generate_pair_claim_id);
-    let tunnel_pairing_plist = preview_pairing_plist(
+    // Relay mode with `--live` and overlay enabled: the app pairs by exchanging a 6-digit code in
+    // the overlay's Pair with Mac sheet. Under `--no-overlay`, omit `XCLoomPairClaimId` and pair
+    // directly via the pinned `xcloom://edge-pair` URL.
+    let pair_claim_id =
+        (is_external_relay_publish && opts.live && include_overlay && pairing.is_some())
+            .then(relay_pair::generate_pair_claim_id);
+    let mut tunnel_pairing_plist = preview_pairing_plist(
         host_pubkey_b64.as_deref(),
         effective_no_runtime,
         is_external_relay_publish.then_some(public_base_url.as_str()),
         pair_claim_id.as_deref(),
     );
+    if !effective_no_runtime {
+        tunnel_pairing_plist.insert(
+            "XCLoomBundleBuildId".to_string(),
+            crate::ota_cli::random_hex(16),
+        );
+    }
+    let pairing_note = if include_overlay {
+        "Open the pairing link on the device after installing. The app shows an approval sheet with the host key fingerprint; it must equal host_fingerprint. Nothing secret is stored in the IPA."
+    } else {
+        "Zero-overlay mode (--no-overlay): open the pairing link (xcloom://edge-pair) on the device after installing; the kernel auto-connects only when host_pub matches the signed Info.plist XCLoomHostPubkey. Nothing secret is stored in the IPA."
+    };
     let pairing_report = pairing.as_ref().map(|(_, h)| {
         json!({
             "pair_link_file": h.pair_link_file,
@@ -1155,7 +1213,7 @@ async fn execute_preview_internal_impl(
             "host_fingerprint": host_pubkey_b64
                 .as_deref()
                 .and_then(|k| xcloom_core::edge_tunnel::tunnel_key_fingerprint(k).ok()),
-            "note": "Open the pairing link on the device after installing. The app shows an approval sheet with the host key fingerprint; it must equal host_fingerprint. Nothing secret is stored in the IPA.",
+            "note": pairing_note,
         })
     });
 
@@ -1177,12 +1235,11 @@ async fn execute_preview_internal_impl(
         profile_path: Some(prof_path.clone()),
         extra_profile_paths: extension_profiles.clone(),
         entitlements_policy,
-        inject_runtime_dylib: runtime_dylib_path.clone(),
+        inject_runtime_dylibs: runtime_dylibs.clone(),
         tunnel_pairing_plist: tunnel_pairing_plist.clone(),
         register_url_schemes: preview_url_schemes(effective_no_runtime),
-        inject_mic_usage_description: (!effective_no_runtime)
-            .then(|| DEFAULT_MIC_USAGE_DESC.to_string()),
-        inject_camera_usage_description: (!effective_no_runtime)
+        inject_mic_usage_description: include_overlay.then(|| DEFAULT_MIC_USAGE_DESC.to_string()),
+        inject_camera_usage_description: include_overlay
             .then(|| DEFAULT_CAMERA_USAGE_DESC.to_string()),
         ..SideBySideOptions::default()
     };
@@ -1250,6 +1307,8 @@ async fn execute_preview_internal_impl(
             "build_number": uploaded["build_number"],
             "team_id": effective_team_id,
             "injected_runtime_dylib": sbs_rep.injected_runtime_dylib,
+            "injected_runtime_dylibs": sbs_rep.injected_runtime_dylib_names,
+            "no_overlay": opts.no_overlay,
             "install_url": uploaded["url"],
             "manifest_url": uploaded["manifest_url"],
             "ipa_url": uploaded["ipa_url"],
@@ -1360,6 +1419,8 @@ async fn execute_preview_internal_impl(
             "version": orig_ver,
             "team_id": effective_team_id,
             "injected_runtime_dylib": sbs_rep.injected_runtime_dylib,
+            "injected_runtime_dylibs": sbs_rep.injected_runtime_dylib_names,
+            "no_overlay": opts.no_overlay,
             "dev_app_path": dst_app,
             "ipa_path": ipa_path,
             "host_room_key_path": host_room_key_path,
@@ -1456,7 +1517,8 @@ async fn execute_preview_internal_impl(
                             entitlements_policy,
                             profile_path: prof_path.clone(),
                             extra_profile_paths: extension_profiles.clone(),
-                            runtime_dylib_path: runtime_dylib_path.clone(),
+                            runtime_dylibs: runtime_dylibs.clone(),
+                            include_overlay,
                             tunnel_pairing_plist: tunnel_pairing_plist.clone(),
                             signing_material: match &signing_backend {
                                 PreviewSigningBackend::Pure(mat) => mat.clone(),
@@ -1536,9 +1598,11 @@ async fn execute_preview_internal_impl(
                 debounce_ms: opts.debounce_ms,
                 max_consecutive_failures: opts.max_failures,
                 once: opts.once,
+                manual_apply: opts.manual_apply,
                 output: crate::preview_live::LiveOutput::for_json(opts.json),
                 stop_rx: None,
                 on_feedback: opts.on_feedback.clone(),
+                session_lock: eager_session_lock.take(),
             };
             if background_for_mcp {
                 spawn_mcp_live_session(
@@ -1582,6 +1646,8 @@ async fn execute_preview_internal_impl(
             "version": orig_ver,
             "team_id": effective_team_id,
             "injected_runtime_dylib": sbs_rep.injected_runtime_dylib,
+            "injected_runtime_dylibs": sbs_rep.injected_runtime_dylib_names,
+            "no_overlay": opts.no_overlay,
             "dev_app_path": dst_app,
             "ipa_path": ipa_path,
             "host_room_key_path": host_room_key_path,
@@ -1631,6 +1697,8 @@ async fn execute_preview_internal_impl(
         "version": orig_ver,
         "team_id": effective_team_id,
         "injected_runtime_dylib": sbs_rep.injected_runtime_dylib,
+        "injected_runtime_dylibs": sbs_rep.injected_runtime_dylib_names,
+        "no_overlay": opts.no_overlay,
         "dev_app_path": dst_app,
         "ipa_path": ipa_path,
         "host_room_key_path": host_room_key_path,
@@ -1706,7 +1774,8 @@ async fn execute_preview_internal_impl(
         entitlements_policy,
         profile_path: prof_path,
         extra_profile_paths: extension_profiles.clone(),
-        runtime_dylib_path,
+        runtime_dylibs,
+        include_overlay,
         tunnel_pairing_plist,
         signing_material: resign_mat,
         keychain_plan: resign_kc,
@@ -1770,9 +1839,11 @@ async fn execute_preview_internal_impl(
                 debounce_ms: opts.debounce_ms,
                 max_consecutive_failures: opts.max_failures,
                 once: opts.once,
+                manual_apply: opts.manual_apply,
                 output: crate::preview_live::LiveOutput::for_json(opts.json),
                 stop_rx: None,
                 on_feedback: opts.on_feedback.clone(),
+                session_lock: eager_session_lock.take(),
             })
         }
         _ => None,

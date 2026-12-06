@@ -853,6 +853,21 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         .await
         .expect("relay --live preview publishes");
     let first_puts = mock.puts.lock().unwrap().clone();
+    let stop = |r: &Value| {
+        let token = r["stop"]["token"].as_str().unwrap().to_string();
+        async move {
+            let (n, ids) =
+                crate::ota_cli::stop_mcp_active_services("ota", Some(&token), None).await;
+            assert_eq!((n, ids), (1, vec![token]), "stop ends the session");
+        }
+    };
+    // The session ran without a direct-engine hot index (this fixture has none): it served the
+    // device until `stop` and wrote its closing line to its own event log.
+    stop(&rep).await;
+    let log = fs::read_to_string(rep["live_log"].as_str().unwrap()).expect("the session's log");
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], json!("summary"), "{log}");
+    assert_eq!(last["schema_version"], json!(1), "{log}");
     let again = crate::preview_cli::session::execute_preview_internal(&opts, true, Some(&origin))
         .await
         .expect("second run publishes");
@@ -885,21 +900,16 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         .as_str()
         .unwrap()
         .contains("--for feedback --since-seq 0 --json"));
-    for r in [&rep, &again] {
-        let token = r["stop"]["token"].as_str().unwrap().to_string();
-        let (n, ids) = crate::ota_cli::stop_mcp_active_services("ota", Some(&token), None).await;
-        assert_eq!((n, ids), (1, vec![token]), "stop ends the session");
-    }
-    srv.abort();
-    let log = fs::read_to_string(artifacts.join("live.ndjson")).expect("the session's log");
-    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    // One live session per project: a second one is refused in the answer, not in the background.
+    let busy = crate::preview_cli::session::execute_preview_internal(&opts, true, Some(&origin))
+        .await
+        .expect_err("a second live session on the same project");
     assert!(
-        matches!(
-            last["event"].as_str(),
-            Some("live_session_ended" | "live_session_failed")
-        ),
-        "{log}"
+        format!("{busy:#}").contains("another `xcloom preview --live` session"),
+        "{busy:#}"
     );
+    stop(&again).await;
+    srv.abort();
 
     let claim_id = rep["pair_claim_id"]
         .as_str()

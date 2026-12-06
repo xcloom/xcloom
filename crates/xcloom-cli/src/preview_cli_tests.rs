@@ -1,5 +1,5 @@
-use super::repackage::cached_ios_runtime_source_hash;
 use super::repackage::repackage_preview_for_needs_full_ota;
+use super::repackage::{cached_ios_dev_overlay_source_hash, cached_ios_hot_kernel_source_hash};
 use super::session::apply_live_summary_to_report;
 use super::session::execute_preview_internal;
 use super::session::relay_credentials_missing_error_for;
@@ -489,7 +489,11 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
         entitlements_policy: EntitlementsPolicy::Verify,
         profile_path: prof_path,
         extra_profile_paths: Vec::new(),
-        runtime_dylib_path: Some(rt_dylib),
+        runtime_dylibs: vec![xcloom_pack::ota::RuntimeDylibInjection {
+            source: rt_dylib,
+            bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
+        }],
+        include_overlay: true,
         tunnel_pairing_plist: BTreeMap::from([(
             "XCLoomTunnelURL".into(),
             "https://preview.xcloom.example.com".into(),
@@ -852,7 +856,8 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
             entitlements_policy: ctx.entitlements_policy,
             profile_path: ctx.profile_path.clone(),
             extra_profile_paths: Vec::new(),
-            runtime_dylib_path: ctx.runtime_dylib_path.clone(),
+            runtime_dylibs: ctx.runtime_dylibs.clone(),
+            include_overlay: ctx.include_overlay,
             tunnel_pairing_plist: ctx.tunnel_pairing_plist.clone(),
             signing_material: ctx.signing_material.clone(),
             keychain_plan: None,
@@ -1398,109 +1403,109 @@ async fn preview_rejects_live_combined_with_prepare_only() {
     );
 }
 
+fn live_event(
+    kind: xcloom_pack::live_preview::LiveEventKind,
+) -> xcloom_pack::live_preview::LiveEvent {
+    xcloom_pack::live_preview::LiveEvent::new(40, kind)
+}
+
+fn live_summary(
+    stats: xcloom_pack::live_preview::LivePreviewStats,
+    outcomes: Vec<xcloom_pack::live_preview::LiveEvent>,
+) -> crate::preview_live::LivePreviewLoopSummary {
+    crate::preview_live::LivePreviewLoopSummary {
+        stats,
+        outcomes,
+        full_ota_upgrades: Vec::new(),
+        received_artifacts: Vec::new(),
+        interrupted: false,
+    }
+}
+
 #[test]
 fn preview_live_report_marks_failure_and_exits_nonzero_when_once_fails_or_degraded() {
-    use xcloom_pack::live_preview::{
-        LivePreviewStats, LiveReloadError, LiveReloadErrorPhase, LiveReloadReceipt,
+    use xcloom_pack::live_preview::{ErrorPhase, LiveEventKind, LivePreviewStats};
+    let compile_failed = live_event(LiveEventKind::CompileFailed {
+        generation: 1,
+        phase: ErrorPhase::Compile,
+        error: "type mismatch".into(),
+        diagnostics: Vec::new(),
+    });
+    let failing = LivePreviewStats {
+        failed: 1,
+        consecutive_failures: 1,
+        ..LivePreviewStats::default()
     };
 
-    let failed_receipt = LiveReloadReceipt {
-        seq: 1,
-        timestamp_ms: 40,
-        changed_files: vec!["App/View.swift".into()],
-        ok: false,
-        compile_ms: 12,
-        push_ms: 0,
-        total_ms: 12,
-        rebound_classes: Vec::new(),
-        patch_bytes: 0,
-        device_ack_ok: false,
-        last_good_seq: None,
-        error: Some(LiveReloadError {
-            phase: LiveReloadErrorPhase::Compile,
-            message: "type mismatch".into(),
-            diagnostics_hint: None,
-        }),
-        cancels: 0,
-        deferrals: 0,
-    };
-
-    let once_summary = crate::preview_live::LivePreviewLoopSummary {
-        stats: LivePreviewStats {
-            total_reloads: 1,
-            succeeded: 0,
-            failed: 1,
-            consecutive_failures: 1,
-            degraded: false,
-            ..LivePreviewStats::default()
-        },
-        receipts: vec![failed_receipt.clone()],
-        rebind_stats: Vec::new(),
-        full_ota_upgrades: Vec::new(),
-        received_artifacts: Vec::new(),
-        interrupted: false,
-    };
     let mut rep_once = json!({ "ok": true, "status": "serving" });
-    apply_live_summary_to_report(&mut rep_once, &once_summary, true).unwrap();
+    apply_live_summary_to_report(
+        &mut rep_once,
+        &live_summary(failing.clone(), vec![compile_failed.clone()]),
+        true,
+    )
+    .unwrap();
     assert_eq!(rep_once["ok"], json!(false));
     assert_eq!(rep_once["status"], json!("failed"));
-    assert!(check_live_preview_exit_status(&rep_once, true).is_err());
+    assert_eq!(
+        rep_once["live_outcomes"][0]["event"],
+        json!("compile_failed")
+    );
+    let err = check_live_preview_exit_status(&rep_once, true).unwrap_err();
+    assert!(format!("{err:#}").contains("type mismatch"), "{err:#}");
 
-    let degraded_summary = crate::preview_live::LivePreviewLoopSummary {
-        stats: LivePreviewStats {
-            total_reloads: 3,
-            succeeded: 0,
-            failed: 3,
-            consecutive_failures: 3,
-            degraded: true,
-            ..LivePreviewStats::default()
-        },
-        receipts: vec![failed_receipt],
-        rebind_stats: Vec::new(),
-        full_ota_upgrades: Vec::new(),
-        received_artifacts: Vec::new(),
-        interrupted: false,
+    let degraded = LivePreviewStats {
+        failed: 3,
+        consecutive_failures: 3,
+        degraded: true,
+        ..LivePreviewStats::default()
     };
     let mut rep_deg = json!({ "ok": true, "status": "serving" });
-    apply_live_summary_to_report(&mut rep_deg, &degraded_summary, false).unwrap();
+    apply_live_summary_to_report(
+        &mut rep_deg,
+        &live_summary(degraded, vec![compile_failed]),
+        false,
+    )
+    .unwrap();
     assert_eq!(rep_deg["ok"], json!(false));
     assert_eq!(rep_deg["status"], json!("degraded"));
     assert!(check_live_preview_exit_status(&rep_deg, false).is_err());
 
-    let ok_summary = crate::preview_live::LivePreviewLoopSummary {
-        stats: LivePreviewStats {
-            total_reloads: 1,
-            succeeded: 1,
-            failed: 0,
-            consecutive_failures: 0,
-            degraded: false,
-            last_good_seq: Some(1),
-            ..LivePreviewStats::default()
-        },
-        receipts: vec![LiveReloadReceipt {
-            seq: 1,
-            timestamp_ms: 40,
-            changed_files: vec!["App/View.swift".into()],
-            ok: true,
-            compile_ms: 12,
-            push_ms: 8,
-            total_ms: 20,
-            rebound_classes: vec!["View".into()],
-            patch_bytes: 1024,
-            device_ack_ok: true,
-            last_good_seq: Some(1),
-            error: None,
-            cancels: 0,
-            deferrals: 0,
-        }],
-        rebind_stats: Vec::new(),
-        full_ota_upgrades: Vec::new(),
-        received_artifacts: Vec::new(),
-        interrupted: false,
+    // `--once` that ended needing a reinstall is not a success either.
+    let mut rep_ota = json!({ "ok": true, "status": "serving" });
+    apply_live_summary_to_report(
+        &mut rep_ota,
+        &live_summary(
+            LivePreviewStats::default(),
+            vec![live_event(LiveEventKind::NeedsFullOta {
+                generation: Some(2),
+                reasons: vec!["App/Info.plist".into()],
+                auto_rebuilding: false,
+            })],
+        ),
+        true,
+    )
+    .unwrap();
+    let err = check_live_preview_exit_status(&rep_ota, true).unwrap_err();
+    assert!(format!("{err:#}").contains("App/Info.plist"), "{err:#}");
+
+    let applied = live_event(LiveEventKind::Applied {
+        generation: 3,
+        baseline_uuid: xcloom_core::edge_tunnel::patch_chain::BaselineUuid::from_bytes([1; 16]),
+        rebound_swift: 2,
+        rebound_objc: 0,
+        compile_ms: 12,
+        roundtrip_ms: 8,
+    });
+    let ok_stats = LivePreviewStats {
+        applied: 1,
+        last_applied_gen: Some(3),
+        ..LivePreviewStats::default()
     };
     let mut rep_ok = json!({ "ok": true, "status": "serving" });
-    apply_live_summary_to_report(&mut rep_ok, &ok_summary, true).unwrap();
+    apply_live_summary_to_report(&mut rep_ok, &live_summary(ok_stats, vec![applied]), true)
+        .unwrap();
     assert_eq!(rep_ok["ok"], json!(true));
+    assert_eq!(rep_ok["live_stats"]["last_applied_gen"], json!(3));
     assert!(check_live_preview_exit_status(&rep_ok, true).is_ok());
 }
 
@@ -2009,10 +2014,16 @@ fn preview_live_build_options_inject_implicit_dynamic_and_interposable_and_help_
         "preview --help missing updated --no-runtime description:\n{help}"
     );
 
-    // Runtime cache key incorporates XCLoomHotAgent Swift + bootstrap C (not only pure-C branch stub).
+    // Runtime cache keys incorporate split XCLoomHotKernel + XCLoomDevOverlay Swift + bootstrap C.
     let stub_only_hash = sha256_hex(XCLOOM_BRANCH_RUNTIME_C.as_bytes());
-    let real_hash = cached_ios_runtime_source_hash();
-    assert_ne!(real_hash, stub_only_hash);
+    let kernel_hash = cached_ios_hot_kernel_source_hash();
+    let overlay_hash = cached_ios_dev_overlay_source_hash(&kernel_hash);
+    assert_ne!(kernel_hash, stub_only_hash);
+    assert_ne!(overlay_hash, kernel_hash);
+    assert!(
+        help.contains("--no-overlay"),
+        "preview --help missing explicit --no-overlay option:\n{help}"
+    );
 
     // Static `--persist` (without `--live`) skips runtime dylib injection automatically.
     assert!(resolve_effective_no_runtime(&PreviewOptions {
@@ -3149,55 +3160,24 @@ async fn local_install_page_takes_no_pairing_code() {
 }
 
 #[test]
-fn apply_live_summary_enriches_zero_rebind_receipt_and_marks_failure() {
-    use xcloom_pack::live_preview::{
-        LivePreviewStats, LiveReloadError, LiveReloadErrorPhase, LiveReloadReceipt,
-    };
-    let summary = crate::preview_live::LivePreviewLoopSummary {
-        stats: LivePreviewStats {
-            total_reloads: 1,
-            succeeded: 0,
+fn a_zero_rebind_load_is_reported_as_a_failed_apply() {
+    use xcloom_pack::live_preview::{ErrorPhase, LiveEventKind, LivePreviewStats};
+    let summary = live_summary(
+        LivePreviewStats {
             failed: 1,
             consecutive_failures: 1,
-            degraded: false,
             ..LivePreviewStats::default()
         },
-        receipts: vec![LiveReloadReceipt {
-            seq: 1,
-            timestamp_ms: 99,
-            changed_files: vec!["App/ContentView.swift".into()],
-            ok: false,
-            compile_ms: 15,
-            push_ms: 10,
-            total_ms: 25,
-            rebound_classes: Vec::new(),
-            patch_bytes: 2048,
-            device_ack_ok: false,
-            last_good_seq: None,
-            error: Some(LiveReloadError {
-                phase: LiveReloadErrorPhase::DeviceAck,
-                message: "0 symbols rebound on device".into(),
-                diagnostics_hint: None,
-            }),
-            cancels: 0,
-            deferrals: 0,
-        }],
-        rebind_stats: vec![Some(crate::preview_live::LiveRebindStats {
-            rebound_swift: 0,
-            rebound_objc: 0,
-            zero_rebind: true,
+        vec![live_event(LiveEventKind::ApplyFailed {
+            generation: 1,
+            phase: ErrorPhase::Rebind,
+            error: "the device loaded the patch but rebound 0 symbols".into(),
         })],
-        full_ota_upgrades: Vec::new(),
-        received_artifacts: Vec::new(),
-        interrupted: false,
-    };
+    );
     let mut rep = json!({ "ok": true, "status": "serving", "live": true });
     apply_live_summary_to_report(&mut rep, &summary, true).unwrap();
     assert_eq!(rep["ok"], json!(false));
-    assert_eq!(rep["live_receipts"][0]["rebound_swift"], json!(0));
-    assert_eq!(rep["live_receipts"][0]["rebound_objc"], json!(0));
-    assert_eq!(rep["live_receipts"][0]["zero_rebind"], json!(true));
-    assert_eq!(rep["live_receipts"][0]["rebound_classes"], json!([]));
+    assert_eq!(rep["live_outcomes"][0]["phase"], json!("rebind"));
     assert!(check_live_preview_exit_status(&rep, true).is_err());
 }
 
@@ -4156,4 +4136,41 @@ fn relay_upload_errors_never_show_the_capability_token() {
         super::redact_capability("no token here", ""),
         "no token here"
     );
+}
+
+#[test]
+fn preview_no_overlay_is_explicit_and_disables_default_source_tags() {
+    use super::source_app::{source_tags_mode, SourceTagsMode};
+    use clap::Parser;
+
+    let cli_json_only =
+        crate::Cli::try_parse_from(["xcloom", "preview", "--live", "--json"]).unwrap();
+    let crate::Commands::Preview(args_json_only) = cli_json_only.cmd else {
+        panic!("expected Preview command");
+    };
+    let opts_json_only = PreviewOptions::from(&*args_json_only);
+    assert!(
+        !opts_json_only.no_overlay,
+        "--no-overlay must NEVER be inferred from --json"
+    );
+    assert_eq!(source_tags_mode(&opts_json_only), SourceTagsMode::Default);
+
+    let cli_no_overlay =
+        crate::Cli::try_parse_from(["xcloom", "preview", "--live", "--no-overlay", "--json"])
+            .unwrap();
+    let crate::Commands::Preview(args_no_overlay) = cli_no_overlay.cmd else {
+        panic!("expected Preview command");
+    };
+    let opts_no_overlay = PreviewOptions::from(&*args_no_overlay);
+    assert!(opts_no_overlay.no_overlay);
+    assert_eq!(source_tags_mode(&opts_no_overlay), SourceTagsMode::Off);
+
+    // Explicit --source-tags still overrides default off when combined with --no-overlay.
+    let opts_forced = PreviewOptions {
+        live: true,
+        no_overlay: true,
+        source_tags: true,
+        ..PreviewOptions::default()
+    };
+    assert_eq!(source_tags_mode(&opts_forced), SourceTagsMode::Forced);
 }

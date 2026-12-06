@@ -1399,6 +1399,9 @@ pub(crate) async fn put_single_blob_with_policy(
 }
 
 pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> {
+    if let Some(ref sub) = args.action {
+        return crate::hot_session_cli::run_cli_hot_subcommand(sub, args, as_json).await;
+    }
     if args.reload || args.hook {
         let req = crate::hot_reload_cli::HotReloadRequest::from_hot_cmd_args(args);
         let resp = crate::hot_reload_cli::execute_hot_reload_once(&req).await?;

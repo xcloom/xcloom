@@ -49,18 +49,19 @@ pub(super) static XCLOOM_CATALOG: &[CatalogRule] = &[
     },
     CatalogRule {
         id: "HotReloadNeedsRebuild",
-        codes: &[],
+        codes: &["XCLOOM-HOT-ABI-CHANGED"],
         severity: Error,
         priority: 70,
         title: "Change Cannot Be Hot-Reloaded",
-        root_cause: "The edit changes the shape of compiled code (a stored property, a deleted Swift file, or another layout change), which a patch loaded into the running app cannot replace.",
+        root_cause: "The edit changes the compiled Swift ABI (stored-property fields, class vtable order, generic constraints, or reflection metadata) or deletes a Swift file, which an in-process hot-patch .dylib cannot replace safely.",
         commands: &["xcloom run", "xcloom hot --reload --fallback-rebuild true"],
         any_of: &[
+            &["xcloom-hot-abi-changed"],
             &["stored property layout changed"],
             &["swift source file deleted"],
             &["structural swift change requires full rebuild"],
         ],
-        example: "stored property layout changed in 'App/Model.swift' (target 'App')",
+        example: "XCLOOM-HOT-ABI-CHANGED: Swift ABI layout changed in compiled patch object (fields changed)",
     },
     CatalogRule {
         id: "CodeObjectNotSigned",

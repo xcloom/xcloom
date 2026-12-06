@@ -1891,12 +1891,13 @@ pub use parallel_matrix::{
 };
 pub use physical_device::{
     build_devicectl_launch_command, compile_and_sign_device_hot_patch,
-    compile_ios_device_hot_agent_dylib, compile_swift_primary_object_in_module,
-    device_hot_reload_host_flags, device_install_app, device_launch_app,
-    device_launch_app_with_env, device_pull_crashes, device_terminate_app, export_device_hot_agent,
-    export_xctest_runner_project, hot_reload_device_patch, list_physical_devices,
-    list_physical_devices_within, module_context_secondaries, render_wireframe_png,
-    resolve_physical_device_id, select_physical_device_id_from_list,
+    compile_ios_dev_overlay_dylib, compile_ios_device_hot_agent_dylib,
+    compile_ios_hot_kernel_dylib, compile_ios_hot_runtime_dylibs,
+    compile_swift_primary_object_in_module, device_hot_reload_host_flags, device_install_app,
+    device_launch_app, device_launch_app_with_env, device_pull_crashes, device_terminate_app,
+    export_device_hot_agent, export_xctest_runner_project, hot_reload_device_patch,
+    list_physical_devices, list_physical_devices_within, module_context_secondaries,
+    render_wireframe_png, resolve_physical_device_id, select_physical_device_id_from_list,
     split_swift_compile_and_link_flags, validate_device_hot_patch_swiftc_flags,
     write_device_app_hot_agent_swift, CompiledDeviceHotAgentDylib, DeviceActRequest,
     DeviceActResponse, DeviceHotPatchOptions, DeviceHotReloadReceipt, DeviceInstallReceipt,
@@ -1904,6 +1905,8 @@ pub use physical_device::{
     ExportedHotAgent, ExportedRunnerProject, PhysicalDevice, RunnerStatus, SignedDeviceHotPatch,
     SwiftPrimaryObjectCompile, XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT,
     XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C, XCLOOM_DEVICE_HOT_REBIND_C,
+    XCLOOM_DEV_OVERLAY_BOOTSTRAP_C, XCLOOM_DEV_OVERLAY_DYLIB_NAME, XCLOOM_DEV_OVERLAY_SWIFT,
+    XCLOOM_HOT_KERNEL_DYLIB_NAME, XCLOOM_HOT_KERNEL_SWIFT,
 };
 pub use posture::{
     build_devicectl_orientation_args, capture_duo_dual_screenshots_with_unfold,

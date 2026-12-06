@@ -15,7 +15,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Default Apple source extensions watched by [`SourceTreeWatcher`].
+/// Default Apple source extensions watched by [`SourceTreeWatcher`]. Every file inside an
+/// `*.xcassets` folder is watched as well, whatever its extension. Only `.swift` files (other
+/// than SwiftPM manifests) can be hot-patched; every other change needs a full `.dev` rebuild.
 pub const DEFAULT_LIVE_WATCH_EXTENSIONS: &[&str] = &[
     ".swift",
     ".m",
@@ -24,8 +26,12 @@ pub const DEFAULT_LIVE_WATCH_EXTENSIONS: &[&str] = &[
     ".c",
     ".metal",
     ".xcstrings",
+    ".strings",
     ".storyboard",
     ".xib",
+    ".plist",
+    ".entitlements",
+    ".resolved",
 ];
 
 /// Directory names skipped during recursive source watching.
@@ -76,14 +82,29 @@ pub struct ChangedFileEntry {
 }
 
 impl ChangedFileEntry {
-    /// Returns `true` when this entry is a `.swift` source file (case-insensitive).
-    pub fn is_swift(&self) -> bool {
-        self.abs_path
+    /// Whether a hot patch can carry this change: a `.swift` source (any case), except the
+    /// SwiftPM manifests `Package.swift` and `Package@swift-*.swift`, which change the build
+    /// itself.
+    pub fn is_hot_swift(&self) -> bool {
+        let path = if self.abs_path.as_os_str().is_empty() {
+            Path::new(&self.rel_path)
+        } else {
+            self.abs_path.as_path()
+        };
+        let is_swift = path
             .extension()
-            .or_else(|| Path::new(&self.rel_path).extension())
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("swift"));
+        is_swift && !is_swiftpm_manifest(path)
     }
+}
+
+fn is_swiftpm_manifest(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "package.swift" || (lower.starts_with("package@swift-") && lower.ends_with(".swift"))
 }
 
 /// Debounced batch of source file changes ready to trigger one hot-reload pass.
@@ -179,10 +200,22 @@ fn is_ignored_dir_name(name: &str) -> bool {
 }
 
 fn matches_watch_extension(path: &Path, normalized_exts: &BTreeSet<String>) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    normalized_exts.contains(&ext.to_ascii_lowercase())
+    let by_extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| normalized_exts.contains(&ext.to_ascii_lowercase()));
+    by_extension || is_inside_asset_catalog(path)
+}
+
+/// Whether `path` is a file inside an `*.xcassets` folder (images, colors, `Contents.json`).
+fn is_inside_asset_catalog(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| {
+        dir.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|n| {
+                n.len() > ".xcassets".len() && n.to_ascii_lowercase().ends_with(".xcassets")
+            })
+        })
+    })
 }
 
 fn rel_posix_path(root: &Path, path: &Path) -> Option<String> {
@@ -936,6 +969,13 @@ impl FsNotifyLiveWatcher {
         Ok((batch, woke))
     }
 
+    /// Synchronous filesystem scan used before handling an explicit `xcloom hot apply` trigger so
+    /// edits saved immediately prior are never missed due to OS FSEvents delivery latency.
+    pub fn poll_now(&mut self) -> Result<Option<ChangedFilesBatch>> {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.tree.poll_changes(now_ms, 0)
+    }
+
     /// Block on the OS notification channel (no polling or sleep loops) until a debounced
     /// [`ChangedFilesBatch`] is ready, `timeout` elapses, or a [`LiveWaker`] fires (`Ok(None)`).
     pub fn wait_for_batch(
@@ -1033,7 +1073,9 @@ pub(crate) fn merge_change_kind(
     }
 }
 
+pub mod full_ota;
 pub mod scheduler;
+pub mod sync;
 
 // ---------------------------------------------------------------------------
 // 2. Live Preview Session Orchestrator & Backend Trait
@@ -1052,6 +1094,9 @@ pub struct LivePreviewConfig {
     pub bundle_id: String,
     #[serde(default = "default_max_consecutive_failures")]
     pub max_consecutive_failures: usize,
+    /// Compile and rebuild only when asked (`xcloom hot apply`), never on file changes alone.
+    #[serde(default)]
+    pub manual_apply: bool,
     /// Optional cached watched file count populated by [`LivePreviewSession::new`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watched_file_count: Option<usize>,
@@ -1072,6 +1117,7 @@ impl LivePreviewConfig {
             tunnel_url: tunnel_url.into(),
             bundle_id: bundle_id.into(),
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            manual_apply: false,
             watched_file_count: None,
         }
     }
@@ -1105,149 +1151,22 @@ impl LivePreviewConfig {
     }
 }
 
-/// Stage where a live hot-reload pass failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LiveReloadErrorPhase {
-    Compile,
-    Sign,
-    Push,
-    DeviceAck,
-}
-
-impl LiveReloadErrorPhase {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Compile => "compile",
-            Self::Sign => "sign",
-            Self::Push => "push",
-            Self::DeviceAck => "device_ack",
-        }
-    }
-}
-
-/// Structured error emitted when compiling, signing, pushing, or acknowledging a live reload fails.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveReloadError {
-    pub phase: LiveReloadErrorPhase,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostics_hint: Option<String>,
-}
-
-/// Measured result of a completed hot-patch compile and device push step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveReloadStepSuccess {
-    pub compile_ms: u64,
-    pub push_ms: u64,
-    pub rebound_classes: Vec<String>,
-    pub patch_bytes: usize,
-    pub device_ack_ok: bool,
-}
-
-/// Outcome of a device push ([`LiveReloadBackend::push`]) or a full rebuild.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum LiveReloadStepOutcome {
-    Applied(LiveReloadStepSuccess),
-    Failed {
-        #[serde(default)]
-        compile_ms: u64,
-        #[serde(default)]
-        push_ms: u64,
-        error: LiveReloadError,
-    },
-}
-
-/// Rolling statistics tracked across a [`LivePreviewSession`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct LivePreviewStats {
-    pub total_reloads: u64,
-    pub succeeded: u64,
-    pub failed: u64,
-    pub consecutive_failures: usize,
-    pub avg_compile_ms: f64,
-    pub avg_push_ms: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_good_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_good_at_ms: Option<u64>,
-    pub degraded: bool,
-    /// Compiles stopped because a newer edit arrived.
-    #[serde(default)]
-    pub total_cancels: u64,
-    /// Times a compile waited for host load to drop.
-    #[serde(default)]
-    pub total_deferrals: u64,
-}
-
-/// Structured per-reload receipt emitted for sticky terminal status bars and `--json` / NDJSON.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LiveReloadReceipt {
-    pub seq: u64,
-    pub timestamp_ms: u64,
-    pub changed_files: Vec<String>,
-    pub ok: bool,
-    pub compile_ms: u64,
-    pub push_ms: u64,
-    pub total_ms: u64,
-    pub rebound_classes: Vec<String>,
-    pub patch_bytes: usize,
-    pub device_ack_ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_good_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<LiveReloadError>,
-    /// Compiles of these changes that were stopped because a newer edit arrived.
-    #[serde(default)]
-    pub cancels: u32,
-    /// Times these changes waited for host load to drop before compiling.
-    #[serde(default)]
-    pub deferrals: u32,
-}
-
+pub mod chain_store;
+pub mod events;
 mod session;
+pub mod session_ipc;
+pub use events::{
+    first_outcome_after, render_event_line, terminal_outcome, ErrorPhase, HotWaitOutcome,
+    LiveEvent, LiveEventKind, LiveSummary, LIVE_EVENT_SCHEMA_VERSION,
+};
 pub use session::{
-    LiveCompileOutcome, LivePreviewSession, LivePump, LiveReloadBackend, LiveSessionNotice,
+    ChainPatch, DeliveryReport, FullRebuildOutcome, LinkAck, LinkRejection, LiveCompileOutcome,
+    LivePreviewSession, LivePreviewStats, LivePump, LiveReloadBackend,
 };
 
 // ---------------------------------------------------------------------------
 // 3. Sticky Terminal Status Bar, Pairing Banner, and NDJSON Formatters
 // ---------------------------------------------------------------------------
-
-fn collapse_single_line(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            if !prev_ws && !out.is_empty() {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    out.trim_end().to_string()
-}
-
-fn summarize_changed_files(files: &[String]) -> String {
-    match files.first() {
-        None => "(no files)".to_string(),
-        Some(first) => {
-            let base = Path::new(first)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(first.as_str());
-            if files.len() == 1 {
-                base.to_string()
-            } else {
-                format!("{base} (+{} more)", files.len() - 1)
-            }
-        }
-    }
-}
 
 /// Render a concise plain-text pairing and watch banner for `xcloom preview --live`.
 pub fn render_live_preview_banner(cfg: &LivePreviewConfig) -> String {
@@ -1271,85 +1190,6 @@ pub fn render_live_preview_banner(cfg: &LivePreviewConfig) -> String {
         watched,
         cfg.debounce_ms
     )
-}
-
-/// Render a single-line sticky terminal status receipt for one reload pass.
-pub fn render_live_status_line(receipt: &LiveReloadReceipt, stats: &LivePreviewStats) -> String {
-    let file_summary = summarize_changed_files(&receipt.changed_files);
-    let line = if receipt.ok {
-        let count = receipt.rebound_classes.len();
-        let noun = if count == 1 { "class" } else { "classes" };
-        format!(
-            "[#{}] {} | compile {}ms | push {}ms | rebound {} {} | total {}ms",
-            receipt.seq,
-            file_summary,
-            receipt.compile_ms,
-            receipt.push_ms,
-            count,
-            noun,
-            receipt.total_ms
-        )
-    } else {
-        let (phase, msg) = match &receipt.error {
-            Some(err) => (err.phase.as_str(), collapse_single_line(&err.message)),
-            None => ("unknown", "reload failed".to_string()),
-        };
-        let last_good = match stats.last_good_seq {
-            Some(g) => format!("last good #{g}"),
-            None => "no good build yet".to_string(),
-        };
-        let degraded = if stats.degraded { " [DEGRADED]" } else { "" };
-        format!(
-            "[#{}] {} | FAILED ({}): {} | {}{}",
-            receipt.seq, file_summary, phase, msg, last_good, degraded
-        )
-    };
-    // Say why a reload took longer than its compile: newer edits stopped earlier compiles, or
-    // the host was busy.
-    match (receipt.cancels, receipt.deferrals) {
-        (0, 0) => line,
-        (c, 0) => format!("{line} | {c} canceled by newer edits"),
-        (0, d) => format!("{line} | waited {d}x for host load"),
-        (c, d) => format!("{line} | {c} canceled by newer edits, waited {d}x for host load"),
-    }
-}
-
-/// Render a [`LiveSessionNotice`] for the terminal.
-pub fn render_live_notice_line(notice: &LiveSessionNotice) -> String {
-    match notice {
-        LiveSessionNotice::FullRebuildPending {
-            reasons,
-            starts_after_ms,
-        } => {
-            // Reasons are repo-relative paths or a compiler's explanation; show the first whole.
-            let what = match reasons.as_slice() {
-                [] => "(no reason given)".to_string(),
-                [one] => collapse_single_line(one),
-                [first, rest @ ..] => {
-                    format!("{} (+{} more)", collapse_single_line(first), rest.len())
-                }
-            };
-            if let Some(ms) = starts_after_ms {
-                format!("full .dev rebuild pending ({what}); starts after {ms} ms without edits")
-            } else {
-                format!(
-                    "full .dev rebuild pending ({what}); hot reload cannot apply it, run `xcloom preview` to rebuild and reinstall"
-                )
-            }
-        }
-    }
-}
-
-/// Serialize a [`LiveSessionNotice`] as one NDJSON line (`{"event":"full_rebuild_pending",...}`).
-pub fn render_live_notice_ndjson(notice: &LiveSessionNotice) -> Result<String> {
-    serde_json::to_string(notice).context("serializing live session notice to NDJSON")
-}
-
-/// Serialize a [`LiveReloadReceipt`] as a single compact JSON line for NDJSON streaming.
-pub fn render_live_receipt_ndjson(receipt: &LiveReloadReceipt) -> Result<String> {
-    let line =
-        serde_json::to_string(receipt).context("serializing live reload receipt to NDJSON")?;
-    Ok(line)
 }
 
 #[cfg(test)]
@@ -1506,7 +1346,7 @@ mod tests {
             .unwrap()
             .expect("same-length same-mtime edit must be detected via content digest");
         assert_eq!(batch.rel_paths(), vec!["Sources/Home.swift".to_string()]);
-        assert!(batch.files[0].is_swift());
+        assert!(batch.files[0].is_hot_swift());
         assert_eq!(batch.files[0].kind, FileChangeKind::Modified);
 
         if !is_root {
@@ -1515,23 +1355,67 @@ mod tests {
     }
 
     #[test]
-    fn swift_entries_are_recognized_by_extension_case_insensitively() {
+    fn only_swift_sources_are_hot_and_manifests_and_resources_need_a_rebuild() {
         let entry = |rel: &str| ChangedFileEntry {
             rel_path: rel.into(),
             abs_path: PathBuf::from("/repo").join(rel),
             kind: FileChangeKind::Modified,
         };
-        assert!(entry("Sources/A.swift").is_swift());
-        assert!(entry("Sources/B.SWIFT").is_swift());
+        assert!(entry("Sources/A.swift").is_hot_swift());
+        assert!(entry("Sources/B.SWIFT").is_hot_swift());
         for other in [
             "Bridge.h",
             "Legacy.m",
             "Localizable.xcstrings",
             "Main.storyboard",
             "swift",
+            "Package.swift",
+            "Packages/Core/PACKAGE.SWIFT",
+            "Package@swift-5.9.swift",
+            "App/Info.plist",
+            "App/App.entitlements",
+            "App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
         ] {
-            assert!(!entry(other).is_swift(), "{other}");
+            assert!(!entry(other).is_hot_swift(), "{other}");
         }
+    }
+
+    #[test]
+    fn the_watcher_sees_plists_entitlements_resolved_and_every_asset_catalog_file() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        let files = [
+            "App/Info.plist",
+            "App/App.entitlements",
+            "Package.resolved",
+            "Package.swift",
+            "App/Assets.xcassets/AppIcon.appiconset/Contents.json",
+            "App/Assets.xcassets/Logo.imageset/logo.png",
+            "App/Assets.xcassets/Brand.colorset/Contents.json",
+        ];
+        for f in files {
+            fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+            fs::write(repo.join(f), "x").unwrap();
+        }
+        fs::create_dir_all(repo.join("App/Art")).unwrap();
+        fs::write(repo.join("App/Art/loose.png"), "x").unwrap();
+        let mut w = SourceTreeWatcher::new(repo).unwrap();
+        assert_eq!(
+            w.watched_file_count(),
+            files.len(),
+            "loose.png outside a catalog is not watched"
+        );
+        fs::write(
+            repo.join("App/Assets.xcassets/Logo.imageset/logo.png"),
+            "changed",
+        )
+        .unwrap();
+        let batch = w.poll_changes(1_000, 0).unwrap().expect("asset edit seen");
+        assert_eq!(
+            batch.rel_paths(),
+            vec!["App/Assets.xcassets/Logo.imageset/logo.png".to_string()]
+        );
+        assert!(!batch.files[0].is_hot_swift());
     }
 
     #[test]

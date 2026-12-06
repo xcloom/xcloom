@@ -8,7 +8,6 @@ use super::{
     PREVIEW_CLAIM_TTL,
 };
 
-use crate::branches_cli::execute_build_runtime;
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -23,7 +22,7 @@ use xcloom_branches::XCLOOM_BRANCH_RUNTIME_C;
 use xcloom_core::edge_tunnel::constant_time_eq_bytes;
 use xcloom_pack::ota::{
     check_device_installability, prepare_side_by_side_app, signing_leaf_certificate, OtaArtifact,
-    SideBySideOptions,
+    RuntimeDylibInjection, SideBySideOptions,
 };
 use xcloom_pack::zip_parallel::pack_directory_to_ipa_zip;
 
@@ -71,10 +70,10 @@ fn validate_branch_id(
     Ok(Some(trimmed.to_string()))
 }
 
-pub(super) fn cached_ios_runtime_source_hash() -> String {
+pub(super) fn cached_ios_hot_kernel_source_hash() -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-ios-hot-agent-runtime-v3\0");
-    hasher.update(xcloom_sim::XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT.as_bytes());
+    hasher.update(b"xcloom-ios-hot-kernel-v1\0");
+    hasher.update(xcloom_sim::XCLOOM_HOT_KERNEL_SWIFT.as_bytes());
     hasher.update(b"\0");
     hasher.update(xcloom_sim::XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C.as_bytes());
     hasher.update(b"\0");
@@ -98,27 +97,79 @@ pub(super) fn cached_ios_runtime_source_hash() -> String {
     hex::encode(hasher.finalize())
 }
 
-pub(super) fn ensure_cached_ios_runtime_dylib(explicit: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn cached_ios_dev_overlay_source_hash(kernel_hash: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xcloom-ios-dev-overlay-v1\0");
+    hasher.update(kernel_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(xcloom_sim::XCLOOM_DEV_OVERLAY_SWIFT.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(xcloom_sim::XCLOOM_DEV_OVERLAY_BOOTSTRAP_C.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn is_valid_cached_ios_arm64_dylib(path: &Path) -> bool {
+    path.is_file()
+        && xcloom_core::macho::macho_file_build_versions(path).is_ok_and(|bvs| {
+            bvs.iter()
+                .any(|bv| bv.platform_id == xcloom_core::macho::PLATFORM_IOS && bv.arch == "arm64")
+        })
+}
+
+/// Resolve and content-hash cache the split iOS `.dev` runtime dylibs:
+/// - `include_overlay == false` (`--no-overlay`): ONLY `[libXCLoomHotKernel.dylib]`
+/// - `include_overlay == true` (default): `[libXCLoomHotKernel.dylib, libXCLoomDevOverlay.dylib]`
+pub(super) fn ensure_cached_ios_hot_runtime_dylibs(
+    explicit: Option<&Path>,
+    include_overlay: bool,
+) -> Result<Vec<RuntimeDylibInjection>> {
     if let Some(p) = explicit {
         if !p.is_file() {
             bail!("--runtime-dylib does not exist: {}", p.display());
         }
-        return fs::canonicalize(p).with_context(|| format!("canonicalizing {}", p.display()));
+        let canon =
+            fs::canonicalize(p).with_context(|| format!("canonicalizing {}", p.display()))?;
+        let fname = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.ends_with(".dylib"))
+            .unwrap_or(xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME)
+            .to_string();
+        return Ok(vec![RuntimeDylibInjection {
+            source: canon,
+            bundle_filename: fname,
+        }]);
     }
     let cache_dir = xcloom_core::cache_root::local_state_dir().join("preview-runtime-ios");
     fs::create_dir_all(&cache_dir).with_context(|| format!("creating {}", cache_dir.display()))?;
-    let src_hash = cached_ios_runtime_source_hash();
-    let dylib_path = cache_dir.join(format!("libXCLoomRuntime-{}.dylib", &src_hash[..16]));
-    if dylib_path.is_file()
-        && let Ok(bvs) = xcloom_core::macho::macho_file_build_versions(&dylib_path)
-        && bvs
-            .iter()
-            .any(|bv| bv.platform_id == xcloom_core::macho::PLATFORM_IOS && bv.arch == "arm64")
-    {
-        return Ok(dylib_path);
+    let kernel_hash = cached_ios_hot_kernel_source_hash();
+    let kernel_path = cache_dir.join(format!("libXCLoomHotKernel-{}.dylib", &kernel_hash[..16]));
+    let overlay_hash = cached_ios_dev_overlay_source_hash(&kernel_hash);
+    let overlay_path = cache_dir.join(format!("libXCLoomDevOverlay-{}.dylib", &overlay_hash[..16]));
+
+    let kernel_cached = is_valid_cached_ios_arm64_dylib(&kernel_path);
+    let overlay_cached = !include_overlay || is_valid_cached_ios_arm64_dylib(&overlay_path);
+
+    if !(kernel_cached && overlay_cached) {
+        let extra_c = [("xcloom_branch_runtime.c", XCLOOM_BRANCH_RUNTIME_C)];
+        let _ = xcloom_sim::compile_ios_hot_runtime_dylibs(
+            &kernel_path,
+            include_overlay.then_some(overlay_path.as_path()),
+            &extra_c,
+        )?;
     }
-    let _ = execute_build_runtime(&dylib_path, "ios")?;
-    Ok(dylib_path)
+
+    let mut out = vec![RuntimeDylibInjection {
+        source: kernel_path,
+        bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
+    }];
+    if include_overlay {
+        out.push(RuntimeDylibInjection {
+            source: overlay_path,
+            bundle_filename: xcloom_sim::XCLOOM_DEV_OVERLAY_DYLIB_NAME.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// A `.dev` IPA re-signed from a registered target.
@@ -133,6 +184,7 @@ struct RepackagedIpa {
     display_name: String,
     injected_runtime_dylib: bool,
     target_host_uuid: Option<String>,
+    target_bundle_build_id: String,
 }
 
 /// Re-clone and re-sign `new_src_app` (which must be a registered target) into a new `.dev` IPA
@@ -172,25 +224,27 @@ fn repackage_dev_ipa(
     create_private_dir_0700(dst_app.parent().unwrap()).map_err(RepackageError::Internal)?;
 
     let mut pairing = ctx.tunnel_pairing_plist.clone();
+    let target_bundle_build_id = crate::ota_cli::random_hex(16);
+    pairing.insert(
+        "XCLoomBundleBuildId".to_string(),
+        target_bundle_build_id.clone(),
+    );
     if let Some(bid) = clean_branch {
         pairing.insert("XCLoomBranchId".to_string(), bid.to_string());
     }
+    let has_runtime = !ctx.runtime_dylibs.is_empty();
+    let include_overlay = has_runtime && ctx.include_overlay;
     let sbs_opts = SideBySideOptions {
         bundle_id_suffix: ctx.bundle_id_suffix.clone(),
         team_id: ctx.team_id.clone(),
         profile_path: Some(ctx.profile_path.clone()),
         extra_profile_paths: ctx.extra_profile_paths.clone(),
         entitlements_policy: ctx.entitlements_policy,
-        inject_runtime_dylib: ctx.runtime_dylib_path.clone(),
+        inject_runtime_dylibs: ctx.runtime_dylibs.clone(),
         tunnel_pairing_plist: pairing,
-        register_url_schemes: preview_url_schemes(ctx.runtime_dylib_path.is_none()),
-        inject_mic_usage_description: ctx
-            .runtime_dylib_path
-            .is_some()
-            .then(|| DEFAULT_MIC_USAGE_DESC.to_string()),
-        inject_camera_usage_description: ctx
-            .runtime_dylib_path
-            .is_some()
+        register_url_schemes: preview_url_schemes(!has_runtime),
+        inject_mic_usage_description: include_overlay.then(|| DEFAULT_MIC_USAGE_DESC.to_string()),
+        inject_camera_usage_description: include_overlay
             .then(|| DEFAULT_CAMERA_USAGE_DESC.to_string()),
         ..SideBySideOptions::default()
     };
@@ -244,6 +298,7 @@ fn repackage_dev_ipa(
         display_name: rep.display_name,
         injected_runtime_dylib: rep.injected_runtime_dylib,
         target_host_uuid: crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&dst_app),
+        target_bundle_build_id,
     })
 }
 
@@ -321,6 +376,7 @@ fn repackage_preview_inner(
         "branch_id": clean_branch,
         "bundle_id": rep.bundle_id,
         "target_host_uuid": target_host_uuid,
+        "target_bundle_build_id": rep.target_bundle_build_id,
         "injected_runtime_dylib": rep.injected_runtime_dylib,
         "install_url": install_url,
         "manifest_url": manifest_url,
@@ -448,6 +504,7 @@ pub(crate) async fn republish_full_ota_to_relay(
         qr_svg_path: Some(qr.svg_path),
         qr_png_path: Some(qr.png_path),
         target_host_uuid: rep.target_host_uuid,
+        target_bundle_build_id: Some(rep.target_bundle_build_id),
         device_notified: false,
         device_notify_error: None,
     })

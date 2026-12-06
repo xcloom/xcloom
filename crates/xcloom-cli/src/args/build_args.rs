@@ -330,6 +330,65 @@ pub(crate) struct HotCmdArgs {
     /// With `--reload --platform ios`, approve the paired device with this fingerprint when the room has no approval yet
     #[arg(long = "accept-device", value_name = "FINGERPRINT")]
     pub(crate) accept_device: Option<String>,
+    /// Live preview session subcommand (`apply`, `wait`, or `status`)
+    #[command(subcommand)]
+    pub(crate) action: Option<HotSubcommand>,
+}
+
+/// Live preview hot-reload session IPC subcommands under `xcloom hot`.
+#[derive(Subcommand, Clone)]
+pub(crate) enum HotSubcommand {
+    /// Flush pending edits on a running `xcloom preview --live` session (required under `--manual-apply`)
+    Apply(HotApplyArgs),
+    /// Wait for the next settled hot-reload outcome from a running `xcloom preview --live` session
+    Wait(HotWaitArgs),
+    /// Print the current state of a `xcloom preview --live` session
+    Status(HotStatusArgs),
+}
+
+/// Arguments for `xcloom hot apply`.
+#[derive(Args, Clone)]
+pub(crate) struct HotApplyArgs {
+    /// Live preview session directory or `session_id` (default: session for `--repo`)
+    #[arg(long, value_name = "DIR|ID")]
+    pub(crate) session: Option<String>,
+    /// Repository directory used when `--session` is omitted
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub(crate) repo: PathBuf,
+    /// Block until the triggered hot-reload attempt settles (exit codes: 0 applied, 1 error, 2 usage, 10 compile_failed, 11 needs_full_ota, 12 timeout)
+    #[arg(long)]
+    pub(crate) wait: bool,
+    /// Maximum milliseconds to wait when `--wait` is set (default: 60000)
+    #[arg(long = "timeout-ms", default_value_t = 60_000, value_name = "MS")]
+    pub(crate) timeout_ms: u64,
+}
+
+/// Arguments for `xcloom hot wait`.
+#[derive(Args, Clone)]
+pub(crate) struct HotWaitArgs {
+    /// Live preview session directory or `session_id` (default: session for `--repo`)
+    #[arg(long, value_name = "DIR|ID")]
+    pub(crate) session: Option<String>,
+    /// Repository directory used when `--session` is omitted
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub(crate) repo: PathBuf,
+    /// Wait for the first settled hot-reload generation strictly greater than N (default: current `settled_gen`)
+    #[arg(long = "after-gen", value_name = "N")]
+    pub(crate) after_gen: Option<u64>,
+    /// Maximum milliseconds to wait before exiting 12 (`timeout`; default: 60000)
+    #[arg(long = "timeout-ms", default_value_t = 60_000, value_name = "MS")]
+    pub(crate) timeout_ms: u64,
+}
+
+/// Arguments for `xcloom hot status`.
+#[derive(Args, Clone)]
+pub(crate) struct HotStatusArgs {
+    /// Live preview session directory or `session_id` (default: session for `--repo`)
+    #[arg(long, value_name = "DIR|ID")]
+    pub(crate) session: Option<String>,
+    /// Repository directory used when `--session` is omitted
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub(crate) repo: PathBuf,
 }
 
 /// Arguments for `xcloom archive`.

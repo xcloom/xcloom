@@ -37,12 +37,116 @@ public enum XCLoomTunnelError: Error, CustomStringConvertible {
     }
 }
 
+/// Authenticated patch-chain metadata carried inside `InlineMeta` or `ChunkedPayloadManifest`.
+/// Mirrors Rust `xcloom_core::edge_tunnel::patch_chain::PatchChainMeta`.
+public struct XCLoomPatchChainMeta: Codable, Equatable, Sendable {
+    public let baselineUuid: String
+    public let gen: UInt64
+    public let parentGen: UInt64
+    public let patchSha256: String
+
+    enum CodingKeys: String, CodingKey {
+        case baselineUuid = "baseline_uuid"
+        case gen
+        case parentGen = "parent_gen"
+        case patchSha256 = "patch_sha256"
+    }
+
+    public init(baselineUuid: String, gen: UInt64, parentGen: UInt64, patchSha256: String) {
+        self.baselineUuid = baselineUuid
+        self.gen = gen
+        self.parentGen = parentGen
+        self.patchSha256 = patchSha256
+    }
+
+    public static func isValidCanonicalUUID(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard bytes.count == 36 else { return false }
+        for (idx, b) in bytes.enumerated() {
+            if idx == 8 || idx == 13 || idx == 18 || idx == 23 {
+                if b != 0x2D { return false }
+            } else {
+                let isDigit = b >= 0x30 && b <= 0x39
+                let isUpperHex = b >= 0x41 && b <= 0x46
+                if !isDigit && !isUpperHex { return false }
+            }
+        }
+        return true
+    }
+
+    public static func isValidLowerHexSha256(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard bytes.count == 64 else { return false }
+        return bytes.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
+    public var isValid: Bool {
+        gen >= 1
+            && parentGen < gen
+            && Self.isValidCanonicalUUID(baselineUuid)
+            && Self.isValidLowerHexSha256(patchSha256)
+    }
+
+    public static func parse(from raw: Any?) throws -> XCLoomPatchChainMeta? {
+        guard let raw = raw, !(raw is NSNull) else { return nil }
+        guard let dict = raw as? [String: Any],
+              let uuid = dict["baseline_uuid"] as? String,
+              let genNum = dict["gen"] as? NSNumber,
+              let parentNum = dict["parent_gen"] as? NSNumber,
+              let sha = dict["patch_sha256"] as? String else {
+            throw XCLoomTunnelError.malformedEnvelope("invalid patch_chain object")
+        }
+        let meta = XCLoomPatchChainMeta(
+            baselineUuid: uuid,
+            gen: genNum.uint64Value,
+            parentGen: parentNum.uint64Value,
+            patchSha256: sha
+        )
+        guard meta.isValid else {
+            throw XCLoomTunnelError.malformedEnvelope("patch_chain failed validation")
+        }
+        return meta
+    }
+}
+
+/// True when opening an envelope failed because of a transient transport or relay error (e.g.
+/// flaky 5G chunk fetch timeout or HTTP 5xx/429) rather than a permanent auth/replay/format error.
+public func xcloomIsTransientOpenFailure(_ error: Error) -> Bool {
+    if let openErr = error as? XCLoomEnvelopeOpenFailure {
+        return xcloomIsTransientOpenFailure(openErr.underlying)
+    }
+    if error is URLError {
+        return true
+    }
+    let ns = error as NSError
+    if ns.domain == NSURLErrorDomain {
+        return true
+    }
+    if let te = error as? XCLoomTunnelError, case .httpError(let code, _) = te {
+        return code == 408 || code == 429 || code >= 500
+    }
+    return false
+}
+
 /// A host-to-device envelope that passed AEAD, with its authenticated sequence number and the
-/// optional `generation` carried inside the sealed metadata.
+/// optional `generation` and `patch_chain` carried inside the sealed metadata.
 public struct XCLoomOpenedEnvelope: Sendable {
     public let payload: Data
     public let seq: UInt64
     public let generation: UInt64?
+    public let patchChain: XCLoomPatchChainMeta?
+
+    public init(
+        payload: Data,
+        seq: UInt64,
+        generation: UInt64?,
+        patchChain: XCLoomPatchChainMeta? = nil
+    ) {
+        self.payload = payload
+        self.seq = seq
+        self.generation = generation
+        self.patchChain = patchChain
+    }
 }
 
 /// Why an envelope could not be opened. `authenticatedSeq` is set only when the outer frame passed
@@ -1289,12 +1393,18 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
                 encoding: encoding
             )
 
+            let patchChain = try XCLoomPatchChainMeta.parse(from: metaJson["patch_chain"])
             try commitReplaySeq(seq)
             lock.withLock {
                 lastDiskCacheHits = 0
                 lastDownloadedChunks = 0
             }
-            return XCLoomOpenedEnvelope(payload: raw, seq: seq, generation: (metaJson["generation"] as? NSNumber)?.uint64Value)
+            return XCLoomOpenedEnvelope(
+                payload: raw,
+                seq: seq,
+                generation: (metaJson["generation"] as? NSNumber)?.uint64Value,
+                patchChain: patchChain
+            )
         } else if frameKind == "chunked_manifest" {
             let manifestPlain = try decryptFrameNoCommit(
                 key: key,
@@ -1391,12 +1501,18 @@ public final class XCLoomEdgeTunnelClient: @unchecked Sendable {
                 encoding: encoding
             )
 
+            let patchChain = try XCLoomPatchChainMeta.parse(from: mJson["patch_chain"])
             try commitReplaySeq(seq)
             lock.withLock {
                 lastDiskCacheHits = cacheHits
                 lastDownloadedChunks = toDownload.count
             }
-            return XCLoomOpenedEnvelope(payload: raw, seq: seq, generation: (mJson["generation"] as? NSNumber)?.uint64Value)
+            return XCLoomOpenedEnvelope(
+                payload: raw,
+                seq: seq,
+                generation: (mJson["generation"] as? NSNumber)?.uint64Value,
+                patchChain: patchChain
+            )
         } else {
             throw XCLoomTunnelError.malformedEnvelope("unsupported outer frame_kind \(frameKind)")
         }

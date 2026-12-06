@@ -56,6 +56,7 @@ mod help_groups;
 #[cfg(test)]
 mod hot_bsp_cli_tests;
 mod hot_reload_cli;
+mod hot_session_cli;
 mod init_cli;
 mod init_render;
 #[cfg(test)]

@@ -28,6 +28,14 @@ use xcloom_sign::{
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
+/// One development runtime dylib to embed into `<App>.app/Frameworks/<bundle_filename>` and
+/// inject into the main executable via `LC_LOAD_DYLIB`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeDylibInjection {
+    pub source: PathBuf,
+    pub bundle_filename: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SideBySideOptions {
     pub bundle_id_suffix: String,
@@ -52,10 +60,16 @@ pub struct SideBySideOptions {
     /// URL schemes never to prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub url_scheme_exclude: Vec<String>,
-    /// Optional runtime dylib copied to `<App>.app/Frameworks/libXCLoomRuntime.dylib` and injected
-    /// via `LC_LOAD_DYLIB` (`@executable_path/Frameworks/libXCLoomRuntime.dylib`).
+    /// Optional legacy single runtime dylib copied to `<App>.app/Frameworks/libXCLoomRuntime.dylib`
+    /// and injected via `LC_LOAD_DYLIB` (`@executable_path/Frameworks/libXCLoomRuntime.dylib`).
+    /// Prefer [`Self::inject_runtime_dylibs`] for split kernel + optional overlay injection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject_runtime_dylib: Option<PathBuf>,
+    /// Ordered list of runtime dylibs copied into `<App>.app/Frameworks/<bundle_filename>` and
+    /// injected via `LC_LOAD_DYLIB` (e.g. `[libXCLoomHotKernel.dylib]` under `--no-overlay`, or
+    /// `[libXCLoomHotKernel.dylib, libXCLoomDevOverlay.dylib]` by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inject_runtime_dylibs: Vec<RuntimeDylibInjection>,
     /// String keys written into the `.dev` `Info.plist`. `xcloom preview` writes only non-secret
     /// keys: `XCLoomHostPubkey`, and in relay mode `XCLoomRelayUrl` and (with `--live`)
     /// `XCLoomPairClaimId`. `XCLoomRelayUrl` must be a device-reachable `https://` URL without a
@@ -113,6 +127,7 @@ impl Default for SideBySideOptions {
             url_scheme_include: Vec::new(),
             url_scheme_exclude: Vec::new(),
             inject_runtime_dylib: None,
+            inject_runtime_dylibs: Vec::new(),
             tunnel_pairing_plist: BTreeMap::new(),
             register_url_schemes: Vec::new(),
             inject_mic_usage_description: None,
@@ -130,9 +145,12 @@ pub struct SideBySideReport {
     pub nested_bundle_ids: BTreeMap<String, String>,
     pub badged_icons: usize,
     pub signed_items: usize,
-    /// `true` when `Frameworks/libXCLoomRuntime.dylib` was embedded and `LC_LOAD_DYLIB` injected.
+    /// `true` when at least one runtime dylib was embedded in `Frameworks/` and injected via `LC_LOAD_DYLIB`.
     #[serde(default)]
     pub injected_runtime_dylib: bool,
+    /// Bundle filenames of runtime dylibs embedded into `Frameworks/` (in injection order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injected_runtime_dylib_names: Vec<String>,
     /// URL schemes left unprefixed (third-party SDK callbacks or `url_scheme_exclude`).
     #[serde(default)]
     pub preserved_url_schemes: Vec<String>,
@@ -1092,17 +1110,33 @@ pub fn prepare_side_by_side_app(
             bail!("invalid {key} '{val}': {problem}");
         }
     }
-    if let Some(ref rt_src) = opts.inject_runtime_dylib {
-        let Some(rt_sm) = ensure_not_symlink(rt_src, "inject_runtime_dylib")? else {
+    let mut effective_runtime_dylibs: Vec<RuntimeDylibInjection> = Vec::new();
+    if !opts.inject_runtime_dylibs.is_empty() {
+        effective_runtime_dylibs.extend(opts.inject_runtime_dylibs.iter().cloned());
+    } else if let Some(ref rt_src) = opts.inject_runtime_dylib {
+        effective_runtime_dylibs.push(RuntimeDylibInjection {
+            source: rt_src.clone(),
+            bundle_filename: "libXCLoomRuntime.dylib".to_string(),
+        });
+    }
+    for inj in &effective_runtime_dylibs {
+        let fname = inj.bundle_filename.trim();
+        if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname.contains("..") {
+            bail!(
+                "invalid inject_runtime_dylibs bundle_filename '{}'",
+                inj.bundle_filename
+            );
+        }
+        let Some(rt_sm) = ensure_not_symlink(&inj.source, "inject_runtime_dylib")? else {
             bail!(
                 "inject_runtime_dylib file does not exist: {}",
-                rt_src.display()
+                inj.source.display()
             );
         };
         if !rt_sm.is_file() {
             bail!(
                 "inject_runtime_dylib path is not a regular file: {}",
-                rt_src.display()
+                inj.source.display()
             );
         }
     }
@@ -1317,7 +1351,8 @@ pub fn prepare_side_by_side_app(
     }
 
     let mut injected_runtime_dylib = false;
-    if let Some(ref rt_src) = opts.inject_runtime_dylib {
+    let mut injected_runtime_dylib_names: Vec<String> = Vec::new();
+    if !effective_runtime_dylibs.is_empty() {
         let exe_name = root_dict
             .get("CFBundleExecutable")
             .and_then(Value::as_string)
@@ -1334,36 +1369,22 @@ pub fn prepare_side_by_side_app(
         let macos_dir = dst_app.join("Contents").join("MacOS");
         let is_macos_bundle =
             ensure_not_symlink(&macos_dir, "Contents/MacOS")?.is_some_and(|sm| sm.is_dir());
-        let (fw_dir, main_exe, install_name) = if is_macos_bundle {
+        let (fw_dir, main_exe, install_prefix) = if is_macos_bundle {
             (
                 dst_app.join("Contents").join("Frameworks"),
                 macos_dir.join(&exe_name),
-                "@executable_path/../Frameworks/libXCLoomRuntime.dylib",
+                "@executable_path/../Frameworks",
             )
         } else {
             (
                 dst_app.join("Frameworks"),
                 dst_app.join(&exe_name),
-                "@executable_path/Frameworks/libXCLoomRuntime.dylib",
+                "@executable_path/Frameworks",
             )
         };
 
         let _ = ensure_not_symlink(&fw_dir, "Frameworks directory")?;
         fs::create_dir_all(&fw_dir).with_context(|| format!("creating {}", fw_dir.display()))?;
-        let dst_dylib = fw_dir.join("libXCLoomRuntime.dylib");
-        let _ = ensure_not_symlink(&dst_dylib, "embedded libXCLoomRuntime.dylib")?;
-        let rt_bytes = fs::read(rt_src)
-            .with_context(|| format!("reading runtime dylib {}", rt_src.display()))?;
-        let needs_copy = match fs::read(&dst_dylib) {
-            Ok(existing) => existing != rt_bytes,
-            Err(_) => true,
-        };
-        if needs_copy {
-            fs::write(&dst_dylib, &rt_bytes)
-                .with_context(|| format!("copying runtime dylib to {}", dst_dylib.display()))?;
-            any_mutated = true;
-        }
-
         let Some(exe_sm) = ensure_not_symlink(&main_exe, "main executable")? else {
             bail!("main executable does not exist: {}", main_exe.display());
         };
@@ -1373,10 +1394,29 @@ pub fn prepare_side_by_side_app(
                 main_exe.display()
             );
         }
-        if xcloom_core::macho::inject_lc_load_dylib_in_place(&main_exe, install_name)? {
-            any_mutated = true;
+
+        for inj in &effective_runtime_dylibs {
+            let fname = inj.bundle_filename.trim();
+            let dst_dylib = fw_dir.join(fname);
+            let _ = ensure_not_symlink(&dst_dylib, "embedded runtime dylib")?;
+            let rt_bytes = fs::read(&inj.source)
+                .with_context(|| format!("reading runtime dylib {}", inj.source.display()))?;
+            let needs_copy = match fs::read(&dst_dylib) {
+                Ok(existing) => existing != rt_bytes,
+                Err(_) => true,
+            };
+            if needs_copy {
+                fs::write(&dst_dylib, &rt_bytes)
+                    .with_context(|| format!("copying runtime dylib to {}", dst_dylib.display()))?;
+                any_mutated = true;
+            }
+            let install_name = format!("{install_prefix}/{fname}");
+            if xcloom_core::macho::inject_lc_load_dylib_in_place(&main_exe, &install_name)? {
+                any_mutated = true;
+            }
+            injected_runtime_dylib = true;
+            injected_runtime_dylib_names.push(fname.to_string());
         }
-        injected_runtime_dylib = true;
     }
 
     let mut nested_bundle_ids = BTreeMap::new();
@@ -1642,6 +1682,7 @@ pub fn prepare_side_by_side_app(
         badged_icons,
         signed_items,
         injected_runtime_dylib,
+        injected_runtime_dylib_names,
         preserved_url_schemes,
         entitlement_changes: all_entitlement_changes,
         warnings,

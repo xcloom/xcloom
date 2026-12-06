@@ -34,19 +34,19 @@ extension Notification.Name {
     public static let xcloomBranchesChanged = Notification.Name("XCLoomBranchesChanged")
 }
 
-func xcloomPostOnMainQueue(_ name: Notification.Name, object: AnyObject?, userInfo: [String: String] = [:]) {
+public func xcloomPostOnMainQueue(_ name: Notification.Name, object: AnyObject?, userInfo: [String: String] = [:]) {
     let box = XCLoomUncheckedBox(object)
     DispatchQueue.main.async {
         NotificationCenter.default.post(name: name, object: box.value, userInfo: userInfo)
     }
 }
 
-struct XCLoomUncheckedBox<T>: @unchecked Sendable {
-    let value: T
-    init(_ value: T) { self.value = value }
+public struct XCLoomUncheckedBox<T>: @unchecked Sendable {
+    public let value: T
+    public init(_ value: T) { self.value = value }
 }
 
-func xcloomSha256Hex(_ data: Data) -> String? {
+public func xcloomSha256Hex(_ data: Data) -> String? {
     #if canImport(CryptoKit)
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     #else
@@ -54,7 +54,7 @@ func xcloomSha256Hex(_ data: Data) -> String? {
     #endif
 }
 
-func xcloomWriteProtected(_ data: Data, to url: URL) -> Bool {
+public func xcloomWriteProtected(_ data: Data, to url: URL) -> Bool {
     do {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
@@ -72,10 +72,10 @@ func xcloomWriteProtected(_ data: Data, to url: URL) -> Bool {
 
 // MARK: - Pairing links
 
-enum XCLoomPairingLink {
+public enum XCLoomPairingLink {
     /// Problem with a deep-link pairing config, or nil when it may be offered for approval.
     /// Deep links must name an https relay and pin the host key (`host_pub`).
-    static func validationError(_ cfg: XCLoomTunnelPairingConfig) -> String? {
+    public static func validationError(_ cfg: XCLoomTunnelPairingConfig) -> String? {
         guard let url = URL(string: cfg.relayUrl),
               url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty else {
@@ -90,7 +90,7 @@ enum XCLoomPairingLink {
         return cfg.validationError()
     }
 
-    static func fingerprint(hostPubB64: String) -> String? {
+    public static func fingerprint(hostPubB64: String) -> String? {
         #if canImport(CryptoKit) && canImport(Compression)
         guard let raw = XCLoomEdgeTunnelClient.decodeBase64Flexible(hostPubB64),
               (try? XCLoomEdgeTunnelClient.parseP256X963(raw)) != nil else {
@@ -112,26 +112,28 @@ enum XCLoomPairingLink {
 }
 
 /// Holds at most one pairing link waiting for approval. Nothing is saved or started until approved.
-final class XCLoomPairingInbox: @unchecked Sendable {
+public final class XCLoomPairingInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: (request: XCLoomPairingRequest, config: XCLoomTunnelPairingConfig)?
     private var rejection: String?
 
-    var request: XCLoomPairingRequest? { lock.withLock { pending?.request } }
-    var lastRejection: String? { lock.withLock { rejection } }
+    public init() {}
 
-    func offer(_ request: XCLoomPairingRequest, config: XCLoomTunnelPairingConfig) {
+    public var request: XCLoomPairingRequest? { lock.withLock { pending?.request } }
+    public var lastRejection: String? { lock.withLock { rejection } }
+
+    public func offer(_ request: XCLoomPairingRequest, config: XCLoomTunnelPairingConfig) {
         lock.withLock {
             pending = (request, config)
             rejection = nil
         }
     }
 
-    func reject(_ reason: String) {
+    public func reject(_ reason: String) {
         lock.withLock { rejection = reason }
     }
 
-    func take() -> XCLoomTunnelPairingConfig? {
+    public func take() -> XCLoomTunnelPairingConfig? {
         lock.withLock {
             let cfg = pending?.config
             pending = nil
@@ -822,7 +824,7 @@ extension XCLoomHotAgent {
 
     /// Queue a validated pairing config for approval and tell the UI.
     @discardableResult
-    func offerPairing(_ cfg: XCLoomTunnelPairingConfig) -> Bool {
+    public func offerPairing(_ cfg: XCLoomTunnelPairingConfig) -> Bool {
         guard let req = pairingRequest(for: cfg) else {
             NSLog("[XCLoomHotAgent] refused pairing link: no usable relay host or host_pub")
             pairingInbox.reject("pairing link has no usable relay host or host_pub")
@@ -836,7 +838,7 @@ extension XCLoomHotAgent {
 
     /// What the confirmation shows for `cfg`: room, relay host and host-key fingerprint, or nil
     /// when the relay URL has no host or `host_pub` is not a P-256 key.
-    func pairingRequest(for cfg: XCLoomTunnelPairingConfig) -> XCLoomPairingRequest? {
+    public func pairingRequest(for cfg: XCLoomTunnelPairingConfig) -> XCLoomPairingRequest? {
         guard let host = URL(string: cfg.relayUrl)?.host, !host.isEmpty,
               let hostPub = cfg.hostPubkeyB64,
               let fp = XCLoomPairingLink.fingerprint(hostPubB64: hostPub) else {

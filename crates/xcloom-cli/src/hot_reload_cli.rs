@@ -2048,6 +2048,14 @@ pub(crate) fn hot_reload_request_from_mcp(args_obj: &Value) -> Result<HotReloadR
 
 /// MCP `xcloom_hot` tool handler.
 pub(crate) async fn run_mcp_hot(args_obj: &Value) -> Result<String> {
+    if let Some(action) = args_obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "reload")
+    {
+        return crate::hot_session_cli::run_mcp_hot_session(action, args_obj).await;
+    }
     let req = hot_reload_request_from_mcp(args_obj)?;
     let resp = execute_hot_reload_once(&req).await?;
     Ok(serde_json::to_string_pretty(&mcp_hot_document(&resp)?)?)

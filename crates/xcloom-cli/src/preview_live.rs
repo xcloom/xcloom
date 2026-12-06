@@ -1,28 +1,29 @@
 //! Live device preview & hot-reload session wiring for `xcloom preview --live`.
 //!
-//! Connects `xcloom_pack::live_preview::{LivePreviewSession, LivePreviewConfig, SourceTreeWatcher}`
-//! to `xcloom_direct::build_direct_hot_dylib` and `xcloom_sim::EdgeTunnelHostClient` over E2EE
-//! HTTPS/2 relay rooms.
+//! Connects `xcloom_pack::live_preview::LivePreviewSession` (scheduling, the patch chain, the
+//! device reconciler and the event stream) to `xcloom_direct::build_direct_hot_dylib` and
+//! `xcloom_sim::EdgeTunnelHostClient` over E2EE HTTPS/2 relay rooms.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use xcloom_core::edge_tunnel::patch_chain::{BaselineUuid, DeviceState, PatchChainMeta};
 use xcloom_core::process_guard::{CancelToken, Canceled};
 use xcloom_direct::{
-    build_direct_hot_dylib, commit_hot_index_additions, DirectHotPatchOptions, HotIndexAddition,
-    HotRunControl,
+    build_direct_hot_dylib, commit_hot_index_additions, DirectHotIndex, DirectHotPatchOptions,
+    HotIndexAddition, HotRunControl,
 };
+use xcloom_pack::live_preview::full_ota::OtaFailPhase;
+use xcloom_pack::live_preview::session_ipc::LiveSessionPaths;
 use xcloom_pack::live_preview::{
-    render_live_notice_line, render_live_notice_ndjson, render_live_preview_banner,
-    render_live_receipt_ndjson, render_live_status_line, ChangedFilesBatch, FileChangeKind,
-    LiveCompileOutcome, LivePreviewConfig, LivePreviewSession, LivePreviewStats, LivePump,
-    LiveReloadBackend, LiveReloadError, LiveReloadErrorPhase, LiveReloadReceipt,
-    LiveReloadStepOutcome, LiveReloadStepSuccess,
+    render_live_preview_banner, ChainPatch, ChangedFilesBatch, DeliveryReport, ErrorPhase,
+    FileChangeKind, FullRebuildOutcome, LinkAck, LinkRejection, LiveCompileOutcome, LiveEvent,
+    LiveEventKind, LivePreviewConfig, LivePreviewSession, LivePreviewStats, LiveReloadBackend,
 };
 use xcloom_sign::SigningMaterial;
-use xcloom_sim::tunnel_client::{ensure_ack_matches_payload_kind, DEFAULT_DEVICE_ACK_TIMEOUT};
+use xcloom_sim::tunnel_client::DEFAULT_DEVICE_ACK_TIMEOUT;
 use xcloom_sim::{EdgeTunnelHostClient, TunnelDeviceAck, TunnelPayloadKind};
 
 #[path = "preview_live_artifacts.rs"]
@@ -32,7 +33,7 @@ pub(crate) mod feedback_command;
 #[path = "preview_live_output.rs"]
 mod output;
 pub(crate) use output::LiveOutput;
-use output::{render_artifacts, render_pump, LoopRecord, Rendered};
+use output::{render_artifacts, render_events, LoopRecord, Rendered};
 #[path = "preview_live_feedback_inbox.rs"]
 pub(crate) mod feedback_inbox;
 use crate::tunnel_cli::status_wait;
@@ -40,30 +41,6 @@ use crate::tunnel_cli::status_wait;
 pub(crate) mod symbols;
 #[path = "preview_live_upgrade.rs"]
 pub(crate) mod upgrade;
-
-/// Exact symbol rebind counts reported by the iPhone runtime in [`TunnelDeviceAck`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LiveRebindStats {
-    pub(crate) rebound_swift: usize,
-    pub(crate) rebound_objc: usize,
-    pub(crate) zero_rebind: bool,
-}
-
-/// Optional per-reload telemetry, full-OTA upgrade receipt, and device-to-host artifact inbox
-/// read from a [`LiveReloadBackend`] inside `run_live_session_loop`.
-pub(crate) trait RebindTelemetrySource {
-    fn take_last_rebind_stats(&mut self) -> Option<LiveRebindStats> {
-        None
-    }
-
-    fn take_last_full_ota_upgrade(&mut self) -> Option<upgrade::FullOtaUpgradeReceipt> {
-        None
-    }
-
-    fn poll_device_artifacts(&mut self) -> Vec<artifacts::DevicePayloadDisposition> {
-        Vec::new()
-    }
-}
 
 /// Parameters passed from `xcloom preview` into the `--live` watch-and-hot-reload loop.
 pub(crate) struct LivePreviewSessionParams {
@@ -92,10 +69,15 @@ pub(crate) struct LivePreviewSessionParams {
     pub(crate) debounce_ms: u64,
     pub(crate) max_consecutive_failures: usize,
     pub(crate) once: bool,
-    /// Where status lines and NDJSON receipts go.
+    /// `--manual-apply`: compile only when `xcloom hot apply` asks.
+    pub(crate) manual_apply: bool,
+    /// Where status lines and NDJSON events go.
     pub(crate) output: LiveOutput,
     /// Stops the session like Ctrl-C (an MCP `xcloom_ota` `stop`).
     pub(crate) stop_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The session directory's lock, when the caller took it already (an MCP session checks
+    /// for a running one before it answers).
+    pub(crate) session_lock: Option<xcloom_pack::live_preview::session_ipc::SessionLock>,
     /// `--on-feedback <CMD>`: run for each new `events.jsonl` line, the line on stdin.
     pub(crate) on_feedback: Option<String>,
 }
@@ -112,19 +94,70 @@ pub(crate) struct LiveDeviceGate {
     pub(crate) active_room_id: Option<std::sync::Arc<std::sync::Mutex<String>>>,
 }
 
-fn resolve_direct_hot_work_dir(repo_real: &Path) -> PathBuf {
+/// The direct-engine work dir (holding `hot-index.json`) for a repository.
+pub(crate) fn resolve_direct_hot_work_dir(repo_real: &Path) -> PathBuf {
     let repo_id = xcloom_core::config::repo_id_for_dir(repo_real);
     let cache_base = xcloom_core::cache_root::cache_root();
     let dd_dir = std::env::var("XCLOOM_LOCAL_DERIVED_DATA_DIR")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| cache_base.join("derived-data").join(&repo_id));
     dd_dir.join("direct-build")
 }
 
-/// Classified plan for one scheduled [`ChangedFilesBatch`]. The scheduler only hands Swift files
-/// to the backend; non-Swift edits become a pending full rebuild there.
+/// The live session directory (`state.json`, `events.ndjson`, `apply.trigger`, the patch chain)
+/// for a repository, as `xcloom hot apply|wait|status` find it.
+pub(crate) fn live_session_paths_for_repo(repo_real: &Path) -> LiveSessionPaths {
+    LiveSessionPaths::for_work_dir(&resolve_direct_hot_work_dir(repo_real))
+}
+
+/// The session directory `run_live_preview_loop(params)` owns: always keyed off the watched
+/// repository root so `xcloom hot apply|wait|status` (and concurrent session locks) resolve to
+/// one canonical path regardless of `--source-tags` or `--no-overlay`.
+pub(crate) fn live_session_paths_for(
+    params: &LivePreviewSessionParams,
+) -> Result<LiveSessionPaths> {
+    let repo = fs::canonicalize(&params.repo_dir)
+        .with_context(|| format!("resolving repo {}", params.repo_dir.display()))?;
+    Ok(live_session_paths_for_repo(
+        &crate::project_detect::rebase_to_native_ios_subdir(repo),
+    ))
+}
+
+/// `LC_UUID` of the app executable a direct build recorded in `<work_dir>/hot-index.json`: the
+/// build hot patches are compiled against.
+pub(crate) fn hot_index_baseline_uuid(work_dir: &Path) -> Result<BaselineUuid> {
+    let index_path = work_dir.join("hot-index.json");
+    let index: DirectHotIndex = serde_json::from_str(
+        &fs::read_to_string(&index_path)
+            .with_context(|| format!("reading {}", index_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", index_path.display()))?;
+    let app = index
+        .targets
+        .iter()
+        .filter(|t| t.platform.eq_ignore_ascii_case("ios"))
+        .find(|t| !t.is_appex && !t.is_local_spm && !t.app_bundle_path.as_os_str().is_empty())
+        .with_context(|| {
+            format!(
+                "{} lists no iOS app target; run `xcloom preview --live` to build one",
+                index_path.display()
+            )
+        })?;
+    let uuids = xcloom_core::macho::parse_macho_uuids(&app.executable_path)
+        .with_context(|| format!("reading LC_UUID of {}", app.executable_path.display()))?;
+    let chosen = uuids
+        .iter()
+        .find(|u| u.arch == "arm64" || u.arch == "arm64e")
+        .or_else(|| uuids.first())
+        .with_context(|| format!("{} has no LC_UUID", app.executable_path.display()))?;
+    BaselineUuid::parse(&chosen.uuid).map_err(anyhow::Error::from)
+}
+
+/// Classified plan for one scheduled [`ChangedFilesBatch`]. The scheduler only hands hot Swift
+/// files to the backend; other edits become a pending full rebuild there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LiveReloadBatchPlan {
     /// One or more `.swift` files were deleted; pass the deleted path through to
@@ -140,7 +173,7 @@ pub(crate) enum LiveReloadBatchPlan {
 pub(crate) fn classify_live_reload_batch(batch: &ChangedFilesBatch) -> LiveReloadBatchPlan {
     let mut deleted_swift: Vec<(PathBuf, String)> = Vec::new();
     let mut active_swift = Vec::new();
-    for entry in batch.files.iter().filter(|e| e.is_swift()) {
+    for entry in batch.files.iter().filter(|e| e.is_hot_swift()) {
         if entry.kind == FileChangeKind::Deleted {
             deleted_swift.push((entry.abs_path.clone(), entry.rel_path.clone()));
         } else {
@@ -166,8 +199,52 @@ pub(crate) fn classify_live_reload_batch(batch: &ChangedFilesBatch) -> LiveReloa
     LiveReloadBatchPlan::CompileSwift { target_file }
 }
 
+/// The device's answer to one hot-patch envelope, read from the decrypted receipt: the
+/// [`TunnelDeviceAck`] fields, the state the device reports, and, on a refusal, the stage that
+/// refused (`dlopen` or `rebind`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeviceAnswer {
+    pub(crate) ack: TunnelDeviceAck,
+    pub(crate) device: Option<DeviceState>,
+    pub(crate) phase: Option<ErrorPhase>,
+}
+
+/// Parse a decrypted device receipt. A `device_state` that is present but malformed fails the
+/// answer (fail closed); one that is absent means the `.dev` app predates the patch chain.
+pub(crate) fn parse_device_answer(plain: &[u8]) -> Result<DeviceAnswer> {
+    let value: serde_json::Value =
+        serde_json::from_slice(plain).context("decoding device receipt")?;
+    let ack: TunnelDeviceAck =
+        serde_json::from_value(value.clone()).context("decoding device receipt")?;
+    let device = match value.get("device_state") {
+        Some(v) if !v.is_null() => Some(DeviceState::from_json(v)?),
+        _ => None,
+    };
+    let phase = match value.get("phase").and_then(|p| p.as_str()) {
+        Some("rebind") => Some(ErrorPhase::Rebind),
+        Some("dlopen") => Some(ErrorPhase::Dlopen),
+        Some("timeout") => Some(ErrorPhase::Timeout),
+        Some("delivery") => Some(ErrorPhase::Delivery),
+        _ if !ack.ok => Some(ErrorPhase::Dlopen),
+        _ => None,
+    };
+    Ok(DeviceAnswer { ack, device, phase })
+}
+
+/// A device state the `.dev` app sent on its own (a `hello`, `heartbeat` or `state_sync`
+/// message: a `device_state` object and no `ack_seq`, or `ack_seq` 0), or `None` for any other
+/// payload.
+pub(crate) fn parse_device_state_payload(plain: &[u8]) -> Option<Result<DeviceState>> {
+    let value: serde_json::Value = serde_json::from_slice(plain).ok()?;
+    let state = value.get("device_state").filter(|v| v.is_object())?;
+    if value.get("ack_seq").and_then(|s| s.as_u64()).unwrap_or(0) != 0 {
+        return None;
+    }
+    Some(DeviceState::from_json(state).map_err(anyhow::Error::from))
+}
+
 /// Production [`LiveReloadBackend`] compiling modified Swift files via `xcloom-direct` and
-/// pushing the signed `.dylib` over an authenticated E2EE `EdgeTunnelHostClient` session.
+/// delivering signed `.dylib` chain links over an authenticated E2EE `EdgeTunnelHostClient`.
 pub(crate) struct PreviewHotTunnelBackend {
     repo_real: PathBuf,
     source_tags_staged_repo: Option<PathBuf>,
@@ -184,17 +261,19 @@ pub(crate) struct PreviewHotTunnelBackend {
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     pair_timeout: Duration,
     ack_timeout: Duration,
-    last_rebind: Option<LiveRebindStats>,
     last_full_ota: Option<upgrade::FullOtaUpgradeReceipt>,
-    last_artifact_poll: Option<Instant>,
+    last_inbox_poll: Option<Instant>,
     device_approved_for_inbox: bool,
+    /// Device states and artifacts read from the inbox, until the session and the loop take them.
+    polled_states: Vec<DeviceState>,
+    polled_artifacts: Vec<artifacts::DevicePayloadDisposition>,
     /// Asks about a newly paired, unapproved device on this terminal without blocking the loop.
     approval_prompt: crate::tunnel_cli::pairing::DeviceApprovalPrompter,
     /// `--on-feedback`: handed each new `events.jsonl` line.
     feedback_command: Option<feedback_command::FeedbackCommand>,
 }
 
-const DEVICE_ARTIFACT_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const DEVICE_INBOX_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 impl PreviewHotTunnelBackend {
     #[allow(clippy::too_many_arguments)]
@@ -225,10 +304,11 @@ impl PreviewHotTunnelBackend {
             cancel_rx,
             pair_timeout: Duration::from_secs(60),
             ack_timeout: DEFAULT_DEVICE_ACK_TIMEOUT,
-            last_rebind: None,
             last_full_ota: None,
-            last_artifact_poll: None,
+            last_inbox_poll: None,
             device_approved_for_inbox: false,
+            polled_states: Vec::new(),
+            polled_artifacts: Vec::new(),
             approval_prompt: crate::tunnel_cli::pairing::DeviceApprovalPrompter::for_terminal(),
             feedback_command: None,
         }
@@ -262,6 +342,23 @@ impl PreviewHotTunnelBackend {
     ) -> Self {
         self.full_ota_upgrade = cfg;
         self
+    }
+
+    /// Compile in `dir` instead of the repository's cache work dir (tests).
+    #[cfg(test)]
+    pub(crate) fn with_work_dir(mut self, dir: PathBuf) -> Self {
+        self.work_dir = dir;
+        self
+    }
+
+    /// The receipt of the last published full `.dev` rebuild (install link and QR code).
+    pub(crate) fn take_last_full_ota_upgrade(&mut self) -> Option<upgrade::FullOtaUpgradeReceipt> {
+        self.last_full_ota.take()
+    }
+
+    /// Device artifacts (voice pins, repro capsules) read since the last call.
+    pub(crate) fn take_device_artifacts(&mut self) -> Vec<artifacts::DevicePayloadDisposition> {
+        std::mem::take(&mut self.polled_artifacts)
     }
 
     fn record_active_room_id(&mut self, new_room_id: String) {
@@ -361,29 +458,20 @@ impl PreviewHotTunnelBackend {
         true
     }
 
-    fn trigger_full_ota_upgrade(
-        &mut self,
-        reason: String,
-        fallback_hint: &str,
-    ) -> LiveReloadStepOutcome {
-        self.last_rebind = None;
+    /// Rebuild, publish, and offer the new `.dev` to the device. Published counts only as
+    /// published: the session marks the reinstall done when the device reports the new build.
+    fn rebuild_and_publish(&mut self, reason: String) -> FullRebuildOutcome {
         self.last_full_ota = None;
         let Some(cfg) = self.full_ota_upgrade.clone() else {
-            return LiveReloadStepOutcome::Failed {
-                compile_ms: 0,
-                push_ms: 0,
-                error: LiveReloadError {
-                    phase: LiveReloadErrorPhase::Compile,
-                    message: reason,
-                    diagnostics_hint: Some(fallback_hint.to_string()),
-                },
+            return FullRebuildOutcome::Failed {
+                phase: OtaFailPhase::Build,
+                reason: format!("{reason}; run `xcloom preview` to rebuild and reinstall"),
             };
         };
-
-        let t0 = Instant::now();
         let ack_timeout = self.ack_timeout;
         let mut cancel_rx = self.cancel_rx.clone();
-        let res = self.rt_handle.block_on(async {
+        let rt_handle = self.rt_handle.clone();
+        let res = rt_handle.block_on(async {
             let fut = async {
                 let mut ota = upgrade::rebuild_and_trigger_full_ota(&cfg, &reason).await?;
                 upgrade::notify_paired_device_full_ota(
@@ -398,56 +486,60 @@ impl PreviewHotTunnelBackend {
             tokio::select! {
                 r = fut => r,
                 _ = wait_for_cancel(&mut cancel_rx) => {
-                    Err(anyhow::anyhow!("full OTA rebuild canceled by shutdown signal"))
+                    Err(anyhow::anyhow!("full .dev rebuild canceled by shutdown"))
                 }
             }
         });
-        let total_upgrade_ms = t0.elapsed().as_millis() as u64;
         match res {
-            Ok(ota) => {
-                self.last_full_ota = Some(ota);
-                LiveReloadStepOutcome::Applied(LiveReloadStepSuccess {
-                    compile_ms: total_upgrade_ms,
-                    push_ms: 0,
-                    rebound_classes: Vec::new(),
-                    patch_bytes: 0,
-                    device_ack_ok: true,
-                })
-            }
-            Err(err) => LiveReloadStepOutcome::Failed {
-                compile_ms: total_upgrade_ms,
-                push_ms: 0,
-                error: LiveReloadError {
-                    phase: LiveReloadErrorPhase::Compile,
-                    message: format!("full .dev OTA upgrade failed ({reason}): {err:#}"),
-                    diagnostics_hint: Some(fallback_hint.to_string()),
-                },
+            Err(err) => FullRebuildOutcome::Failed {
+                phase: upgrade::failed_phase(&err),
+                reason: format!("full .dev rebuild failed ({reason}): {err:#}"),
             },
+            Ok(ota) => {
+                let Some(new_baseline) = ota
+                    .target_host_uuid
+                    .as_deref()
+                    .and_then(|u| BaselineUuid::parse(u).ok())
+                else {
+                    return FullRebuildOutcome::Failed {
+                        phase: OtaFailPhase::Publish,
+                        reason: "the rebuilt app has no readable LC_UUID, so its install cannot be confirmed".into(),
+                    };
+                };
+                let prompt = if ota.device_notified {
+                    Ok(())
+                } else {
+                    Err(ota
+                        .device_notify_error
+                        .clone()
+                        .unwrap_or_else(|| "the device was not reachable".into()))
+                };
+                let manifest_url = ota.manifest_url.clone();
+                let new_bundle_build_id = ota.target_bundle_build_id.clone();
+                self.last_full_ota = Some(ota);
+                FullRebuildOutcome::Published {
+                    new_baseline_uuid: new_baseline,
+                    new_bundle_build_id,
+                    manifest_url,
+                    prompt,
+                }
+            }
         }
     }
-}
 
-impl RebindTelemetrySource for PreviewHotTunnelBackend {
-    fn take_last_rebind_stats(&mut self) -> Option<LiveRebindStats> {
-        self.last_rebind.take()
-    }
-
-    fn take_last_full_ota_upgrade(&mut self) -> Option<upgrade::FullOtaUpgradeReceipt> {
-        self.last_full_ota.take()
-    }
-
-    fn poll_device_artifacts(&mut self) -> Vec<artifacts::DevicePayloadDisposition> {
+    /// Read the room's device-to-host inbox (at most every 300 ms unless payloads are buffered):
+    /// device states go to the session, artifacts are saved and kept for the loop to print.
+    fn drain_inbox(&mut self) {
         let now = Instant::now();
         let has_buffered = self.tunnel_client.has_buffered_d2h_payloads();
         if !has_buffered
-            && let Some(last) = self.last_artifact_poll
-            && now.saturating_duration_since(last) < DEVICE_ARTIFACT_POLL_INTERVAL
+            && let Some(last) = self.last_inbox_poll
+            && now.saturating_duration_since(last) < DEVICE_INBOX_POLL_INTERVAL
         {
-            return Vec::new();
+            return;
         }
-        self.last_artifact_poll = Some(now);
+        self.last_inbox_poll = Some(now);
 
-        let artifacts_dir = self.artifacts_dir.clone();
         let mut cancel_rx = self.cancel_rx.clone();
         let rt_handle = self.rt_handle.clone();
         let raw_payloads = rt_handle.block_on(async {
@@ -484,9 +576,9 @@ impl RebindTelemetrySource for PreviewHotTunnelBackend {
                     return Vec::new();
                 }
                 if !self.device_approved_for_inbox {
-                    // Never block background artifact polling: accept a device approved in room
-                    // state, the device registry, `--accept-device`, or by a `y` already typed at
-                    // the prompt; otherwise announce it once (and ask on a TTY) and poll again.
+                    // Never block background polling: accept a device approved in room state, the
+                    // device registry, `--accept-device`, or by a `y` already typed at the
+                    // prompt; otherwise announce it once (and ask on a TTY) and poll again.
                     let approved = self
                         .approval_prompt
                         .check(
@@ -515,211 +607,207 @@ impl RebindTelemetrySource for PreviewHotTunnelBackend {
                 _ = wait_for_cancel(&mut cancel_rx) => Vec::new(),
             }
         });
-        let mut dispositions = Vec::with_capacity(raw_payloads.len());
+        let mut persisted = false;
         for (seq, bytes) in raw_payloads {
-            let disp = artifacts::ingest_device_payload(&artifacts_dir, seq, &bytes);
+            match parse_device_state_payload(&bytes) {
+                Some(Ok(state)) => {
+                    self.polled_states.push(state);
+                    continue;
+                }
+                Some(Err(err)) => {
+                    self.polled_artifacts
+                        .push(artifacts::DevicePayloadDisposition::Rejected {
+                            seq,
+                            kind: "device_state".into(),
+                            error: format!("{err:#}"),
+                        });
+                    continue;
+                }
+                None => {}
+            }
+            let disp = artifacts::ingest_device_payload(&self.artifacts_dir, seq, &bytes);
+            persisted |= matches!(disp, artifacts::DevicePayloadDisposition::Persisted(_));
             if !matches!(disp, artifacts::DevicePayloadDisposition::IgnoredAck) {
-                dispositions.push(disp);
+                self.polled_artifacts.push(disp);
             }
         }
-        if let Some(bridge) = self.feedback_command.as_mut()
-            && dispositions
-                .iter()
-                .any(|d| matches!(d, artifacts::DevicePayloadDisposition::Persisted(_)))
-        {
+        if persisted && let Some(bridge) = self.feedback_command.as_mut() {
             // The worker runs the commands; the loop only queues them.
-            bridge.deliver_new(&artifacts_dir);
-        }
-        dispositions
-    }
-}
-
-/// Convert a device `TunnelDeviceAck` into an honest [`LiveReloadStepOutcome`] and exact rebind
-/// counts. When `ack.rebound_swift + ack.rebound_objc == 0`, NEVER claim `rebound N class(es)` or
-/// return a green `Applied` outcome.
-pub(crate) fn classify_device_ack_outcome(
-    ack: &TunnelDeviceAck,
-    compiled_files: &[PathBuf],
-    module_name: &str,
-    compile_ms: u64,
-    push_ms: u64,
-    patch_bytes: usize,
-) -> (LiveReloadStepOutcome, LiveRebindStats) {
-    let total_rebound = ack.rebound_swift.saturating_add(ack.rebound_objc);
-    let stats = LiveRebindStats {
-        rebound_swift: ack.rebound_swift,
-        rebound_objc: ack.rebound_objc,
-        zero_rebind: total_rebound == 0,
-    };
-
-    if !ack.ok {
-        let msg = ack
-            .error
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device rejected hot-patch dylib".to_string());
-        return (
-            LiveReloadStepOutcome::Failed {
-                compile_ms,
-                push_ms,
-                error: LiveReloadError {
-                    phase: LiveReloadErrorPhase::DeviceAck,
-                    message: msg,
-                    diagnostics_hint: Some(
-                        "verify the .dev app is in the foreground and signed with a matching team identity"
-                            .to_string(),
-                    ),
-                },
-            },
-            stats,
-        );
-    }
-
-    if total_rebound == 0 {
-        return (
-            LiveReloadStepOutcome::Failed {
-                compile_ms,
-                push_ms,
-                error: LiveReloadError {
-                    phase: LiveReloadErrorPhase::DeviceAck,
-                    message: format!(
-                        "0 symbols rebound on device (rebound_swift=0, rebound_objc=0) for module '{module_name}': host binary may have been built without -Xfrontend -enable-implicit-dynamic / -Wl,-interposable; rebuild with `xcloom preview --live --repo ...`"
-                    ),
-                    diagnostics_hint: Some(
-                        "rebuild from source with `xcloom preview --live --repo <path>` (without a prebuilt `--target`) so Swift emits dynamic-replacement TX slots and `-Wl,-interposable`"
-                            .to_string(),
-                    ),
-                },
-            },
-            stats,
-        );
-    }
-
-    let mut rebound_classes: Vec<String> = compiled_files
-        .iter()
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-        .collect();
-    if rebound_classes.is_empty() && !module_name.trim().is_empty() {
-        rebound_classes.push(module_name.to_string());
-    }
-    (
-        LiveReloadStepOutcome::Applied(LiveReloadStepSuccess {
-            compile_ms,
-            push_ms,
-            rebound_classes,
-            patch_bytes,
-            device_ack_ok: true,
-        }),
-        stats,
-    )
-}
-
-/// Attach exact `rebound_swift`, `rebound_objc`, `zero_rebind`, and optional full-OTA upgrade
-/// fields to a serialized [`LiveReloadReceipt`] JSON object.
-pub(crate) fn enrich_live_receipt_json_with_ota(
-    val: &mut serde_json::Value,
-    rebind: Option<LiveRebindStats>,
-    full_ota: Option<&upgrade::FullOtaUpgradeReceipt>,
-) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    if let Some(r) = rebind {
-        obj.insert(
-            "rebound_swift".to_string(),
-            serde_json::json!(r.rebound_swift),
-        );
-        obj.insert(
-            "rebound_objc".to_string(),
-            serde_json::json!(r.rebound_objc),
-        );
-        obj.insert("zero_rebind".to_string(), serde_json::json!(r.zero_rebind));
-        if r.zero_rebind {
-            obj.insert(
-                "warning".to_string(),
-                serde_json::json!(
-                    "0 symbols rebound on device: host binary may lack -Xfrontend -enable-implicit-dynamic / -Wl,-interposable"
-                ),
-            );
+            bridge.deliver_new(&self.artifacts_dir);
         }
     }
-    if let Some(ota) = full_ota {
-        obj.insert(
-            "action".to_string(),
-            serde_json::json!("full_ota_repackaged"),
-        );
-        if let Ok(v) = serde_json::to_value(ota) {
-            obj.insert("full_ota_upgrade".to_string(), v);
-        }
+
+    /// Device artifacts read now (tests and `xcloom tunnel wait` rigs drive the inbox directly).
+    #[cfg(test)]
+    pub(crate) fn poll_device_artifacts(&mut self) -> Vec<artifacts::DevicePayloadDisposition> {
+        self.last_inbox_poll = None;
+        self.drain_inbox();
+        self.take_device_artifacts()
     }
-}
 
-#[cfg(test)]
-pub(crate) fn render_live_status_line_with_rebind(
-    receipt: &LiveReloadReceipt,
-    stats: &LivePreviewStats,
-    rebind: Option<LiveRebindStats>,
-) -> String {
-    render_live_status_line_with_telemetry(receipt, stats, rebind, None)
-}
-
-pub(crate) fn render_live_status_line_with_telemetry(
-    receipt: &LiveReloadReceipt,
-    stats: &LivePreviewStats,
-    rebind: Option<LiveRebindStats>,
-    full_ota: Option<&upgrade::FullOtaUpgradeReceipt>,
-) -> String {
-    if receipt.ok
-        && let Some(ota) = full_ota
-    {
-        let files = if receipt.changed_files.is_empty() {
-            "(structural change)".to_string()
+    /// Push one chain link and wait for the device's answer to it.
+    async fn push_link(&mut self, meta: &PatchChainMeta, bytes: &[u8]) -> Result<DeviceAnswer> {
+        self.try_follow_sibling_rotation().await;
+        if !self.tunnel_client.is_paired() {
+            self.tunnel_client
+                .wait_for_pair(self.pair_timeout)
+                .await
+                .context("waiting for the device to pair")?;
         } else {
-            receipt.changed_files.join(", ")
-        };
-        let device_note = if ota.device_notified {
-            "device notified (itms-services:// opened)".to_string()
-        } else if let Some(ref err) = ota.device_notify_error {
-            format!("scan QR to install (device notify: {err})")
-        } else {
-            "scan new QR or open install_url on device".to_string()
-        };
-        return format!(
-            "[#{}] {} -> full .dev OTA repackaged in {}ms ({}) | install: {} | {}",
-            receipt.seq, files, receipt.total_ms, ota.trigger_reason, ota.install_url, device_note
-        );
+            // Refresh the live relay `device_cursor_seq` and room lifetime before rotation/sync
+            // so a push catches up if another host or process pushed in between.
+            let _ = self.tunnel_client.poll_room_status_once().await;
+        }
+        let device_pub = self
+            .tunnel_client
+            .device_pubkey_x963_b64()
+            .map(str::to_string)
+            .context("relay reported a pairing without a device key")?;
+        let cur_room_id = self.device_gate.room_id.clone();
+        // Ask on the terminal and wait for the answer (next to the shutdown signal) instead of
+        // failing the push while a question is open.
+        loop {
+            match self
+                .approval_prompt
+                .check(
+                    &self.device_gate.state_paths,
+                    &cur_room_id,
+                    &device_pub,
+                    self.device_gate.accept_device.as_deref(),
+                )
+                .await
+            {
+                Ok(_) => break,
+                Err(err) => {
+                    if self.approval_prompt.wait_for_answer().await {
+                        continue;
+                    }
+                    self.device_approved_for_inbox = false;
+                    return Err(err);
+                }
+            }
+        }
+        self.device_approved_for_inbox = true;
+        // A room about to end moves the device to its successor before sealing; update
+        // `device_gate.room_id` at once so a later transient failure never leaves it pointing
+        // at the old room (SM4-P1-5).
+        if let Some(rotated) = crate::tunnel_cli::rotation::rotate_room_if_due(
+            &self.device_gate.state_paths,
+            &cur_room_id,
+            &mut self.tunnel_client,
+        )
+        .await?
+        {
+            self.record_active_room_id(rotated.pair_payload.room_id);
+        }
+        let active_room_id = self.device_gate.room_id.clone();
+        // Synchronize with disk and the live relay cursor under the per-room advisory lock and
+        // reserve `(next_tx_seq, generation)` BEFORE sealing, so concurrent CLI processes never
+        // collide on a sequence number.
+        let generation = crate::tunnel_cli::sync_attached_tunnel_room_state_at(
+            &self.device_gate.state_paths.rooms_dir,
+            &self.device_gate.state_paths.active_file,
+            &active_room_id,
+            &mut self.tunnel_client,
+            true,
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no generation reserved for room {active_room_id}"))?;
+        if let Some(sess) = self.tunnel_client.session_mut() {
+            sess.set_tx_payload_generation(Some(generation));
+            sess.set_tx_patch_chain(Some(meta.clone()));
+        }
+        let pushed = self
+            .tunnel_client
+            .push_payload_bytes(TunnelPayloadKind::HotDylib, bytes)
+            .await;
+        if let Some(sess) = self.tunnel_client.session_mut() {
+            sess.set_tx_patch_chain(None);
+        }
+        let metrics = pushed?;
+        let _ = crate::tunnel_cli::sync_attached_tunnel_room_state_at(
+            &self.device_gate.state_paths.rooms_dir,
+            &self.device_gate.state_paths.active_file,
+            &active_room_id,
+            &mut self.tunnel_client,
+            false,
+        )
+        .await;
+        let ((_, plain), _) = artifacts::wait_for_shared_inbox_ack_payload(
+            &self.device_gate.state_paths,
+            &active_room_id,
+            &mut self.tunnel_client,
+            metrics.seq,
+            self.ack_timeout,
+            Some(&self.artifacts_dir),
+        )
+        .await?;
+        parse_device_answer(&plain)
     }
-    let base = render_live_status_line(receipt, stats);
-    if receipt.ok
-        && let Some(r) = rebind
-    {
-        return format!(
-            "{base} (swift={}, objc={})",
-            r.rebound_swift, r.rebound_objc
-        );
-    }
-    base
-}
 
-#[cfg(test)]
-pub(crate) fn render_live_receipt_ndjson_with_rebind(
-    receipt: &LiveReloadReceipt,
-    rebind: Option<LiveRebindStats>,
-) -> Result<String> {
-    render_live_receipt_ndjson_with_telemetry(receipt, rebind, None)
-}
-
-pub(crate) fn render_live_receipt_ndjson_with_telemetry(
-    receipt: &LiveReloadReceipt,
-    rebind: Option<LiveRebindStats>,
-    full_ota: Option<&upgrade::FullOtaUpgradeReceipt>,
-) -> Result<String> {
-    if rebind.is_none() && full_ota.is_none() {
-        return render_live_receipt_ndjson(receipt);
+    /// Deliver `links` in order; stop at the first that does not load or does not arrive.
+    async fn deliver_links(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+        let t0 = Instant::now();
+        let mut report = DeliveryReport::default();
+        for (meta, bytes) in links {
+            match self.push_link(meta, bytes).await {
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let err = crate::tunnel_cli::rotation::on_room_gone(
+                        &self.device_gate.state_paths,
+                        err,
+                    );
+                    let phase = if artifacts::is_ack_timeout(&err) {
+                        ErrorPhase::Timeout
+                    } else {
+                        ErrorPhase::Delivery
+                    };
+                    report.failure = Some((phase, msg));
+                    break;
+                }
+                Ok(answer) => {
+                    if answer.device.is_some() {
+                        report.device = answer.device.clone();
+                    } else {
+                        report.failure = Some((
+                            ErrorPhase::Delivery,
+                            "the .dev app on the device predates the patch chain (its receipt carries no device_state); reinstall it with `xcloom preview`".into(),
+                        ));
+                        break;
+                    }
+                    if !answer.ack.ok {
+                        report.rejected = Some(LinkRejection {
+                            generation: meta.generation,
+                            phase: answer.phase.unwrap_or(ErrorPhase::Dlopen),
+                            error: answer
+                                .ack
+                                .error
+                                .clone()
+                                .filter(|e| !e.trim().is_empty())
+                                .unwrap_or_else(|| "the device refused the patch".into()),
+                        });
+                        break;
+                    }
+                    let loaded = report
+                        .device
+                        .as_ref()
+                        .is_some_and(|d| d.applied_gen >= meta.generation);
+                    if !loaded {
+                        // Not applicable to what the device runs (another build, a gap): the
+                        // reported state tells the session what to send instead.
+                        break;
+                    }
+                    report.acks.push(LinkAck {
+                        generation: meta.generation,
+                        rebound_swift: answer.ack.rebound_swift,
+                        rebound_objc: answer.ack.rebound_objc,
+                    });
+                }
+            }
+        }
+        report.roundtrip_ms = t0.elapsed().as_millis() as u64;
+        report
     }
-    let mut val = serde_json::to_value(receipt).context("serializing live reload receipt")?;
-    enrich_live_receipt_json_with_ota(&mut val, rebind, full_ota);
-    serde_json::to_string(&val).context("encoding enriched live reload receipt NDJSON")
 }
 
 async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -730,12 +818,26 @@ async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// A signed hot-patch dylib waiting for the scheduler to push it.
+/// A signed hot-patch dylib and the Swift files it adds to `hot-index.json` once loaded.
 pub(crate) struct ReadyHotPatch {
     dylib_bytes: Vec<u8>,
-    compiled_files: Vec<PathBuf>,
-    module_name: String,
-    /// New Swift files to record in `hot-index.json` once the device has loaded this patch.
+    index_additions: Vec<HotIndexAddition>,
+}
+
+impl ChainPatch for ReadyHotPatch {
+    fn bytes(&self) -> &[u8] {
+        &self.dylib_bytes
+    }
+
+    fn sidecar(&self) -> serde_json::Value {
+        serde_json::json!({ "index_additions": self.index_additions })
+    }
+}
+
+/// What a link's sidecar asks for once the device has loaded it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PatchSidecar {
+    #[serde(default)]
     index_additions: Vec<HotIndexAddition>,
 }
 
@@ -743,16 +845,34 @@ pub(crate) struct ReadyHotPatch {
 /// builds and tests already running on the host.
 const LIVE_COMPILE_NICE: i32 = 5;
 
+fn compile_failed(
+    compile_ms: u64,
+    phase: ErrorPhase,
+    error: String,
+    repo: &Path,
+) -> LiveCompileOutcome<ReadyHotPatch> {
+    let diagnostics = xcloom_core::diagnostics::parse_xcode_diagnostics(&error, Some(repo), 25);
+    LiveCompileOutcome::Failed {
+        compile_ms,
+        phase,
+        error,
+        diagnostics,
+    }
+}
+
 impl LiveReloadBackend for PreviewHotTunnelBackend {
     type Patch = ReadyHotPatch;
 
+    fn baseline(&mut self) -> Result<BaselineUuid> {
+        hot_index_baseline_uuid(&self.work_dir)
+    }
+
     fn compile(
         &mut self,
+        _generation: u64,
         batch: &ChangedFilesBatch,
         cancel: &CancelToken,
     ) -> LiveCompileOutcome<ReadyHotPatch> {
-        self.last_rebind = None;
-        self.last_full_ota = None;
         let (mut target_file, deleted_rel_paths) = match classify_live_reload_batch(batch) {
             LiveReloadBatchPlan::DeletedSwift {
                 primary_abs_path,
@@ -760,55 +880,36 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
             } => (primary_abs_path, Some(rel_paths)),
             LiveReloadBatchPlan::CompileSwift { target_file } => (target_file, None),
         };
+        let repo = self.repo_real.clone();
 
         if let Some(ref staged_root) = self.source_tags_staged_repo
             && deleted_rel_paths.is_none()
         {
-            if !target_file.as_os_str().is_empty() {
-                match upgrade::stage_single_swift_file_for_live(
-                    &self.repo_real,
-                    staged_root,
-                    &target_file,
-                ) {
-                    Ok(staged_path) => target_file = staged_path,
-                    Err(err) => {
-                        return LiveCompileOutcome::Failed {
-                            compile_ms: 0,
-                            error: LiveReloadError {
-                                phase: LiveReloadErrorPhase::Compile,
-                                message: format!(
-                                    "staging --source-tags Swift edit failed: {err:#}"
-                                ),
-                                diagnostics_hint: None,
-                            },
-                        };
-                    }
-                }
+            let to_stage: Vec<PathBuf> = if target_file.as_os_str().is_empty() {
+                batch
+                    .files
+                    .iter()
+                    .filter(|e| e.kind != FileChangeKind::Deleted && e.is_hot_swift())
+                    .map(|e| e.abs_path.clone())
+                    .collect()
             } else {
-                for entry in &batch.files {
-                    if entry.kind != FileChangeKind::Deleted
-                        && entry
-                            .abs_path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
-                        && let Err(err) = upgrade::stage_single_swift_file_for_live(
-                            &self.repo_real,
-                            staged_root,
-                            &entry.abs_path,
-                        )
-                    {
-                        return LiveCompileOutcome::Failed {
-                            compile_ms: 0,
-                            error: LiveReloadError {
-                                phase: LiveReloadErrorPhase::Compile,
-                                message: format!(
-                                    "staging --source-tags Swift edit '{}' failed: {err:#}",
-                                    entry.rel_path
-                                ),
-                                diagnostics_hint: None,
-                            },
-                        };
+                vec![target_file.clone()]
+            };
+            for src in to_stage {
+                match upgrade::stage_single_swift_file_for_live(&self.repo_real, staged_root, &src)
+                {
+                    Ok(staged) if src == target_file => target_file = staged,
+                    Ok(_) => {}
+                    Err(err) => {
+                        return compile_failed(
+                            0,
+                            ErrorPhase::Compile,
+                            format!(
+                                "staging the --source-tags copy of {} failed: {err:#}",
+                                src.display()
+                            ),
+                            &repo,
+                        );
                     }
                 }
             }
@@ -819,7 +920,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
             run: HotRunControl {
                 cancel: Some(cancel.clone()),
                 nice: LIVE_COMPILE_NICE,
-                // New files are recorded only once the device has loaded the patch (see push).
+                // New files are recorded only once the device has loaded the patch.
                 defer_index_additions: true,
             },
             work_dir: self.work_dir.clone(),
@@ -847,19 +948,17 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                         ),
                     };
                 }
-                let phase = if msg.to_ascii_lowercase().contains("sign") {
-                    LiveReloadErrorPhase::Sign
-                } else {
-                    LiveReloadErrorPhase::Compile
+                let phase = match err
+                    .chain()
+                    .find_map(|e| e.downcast_ref::<xcloom_direct::HotPatchStage>())
+                {
+                    Some(xcloom_direct::HotPatchStage::Sign) => ErrorPhase::Sign,
+                    Some(
+                        xcloom_direct::HotPatchStage::Compile | xcloom_direct::HotPatchStage::Link,
+                    )
+                    | None => ErrorPhase::Compile,
                 };
-                return LiveCompileOutcome::Failed {
-                    compile_ms: elapsed_ms,
-                    error: LiveReloadError {
-                        phase,
-                        diagnostics_hint: crate::explain_cli::format_error_footer(&msg),
-                        message: msg,
-                    },
-                };
+                return compile_failed(elapsed_ms, phase, msg, &repo);
             }
         };
         let compile_ms = compile_t0.elapsed().as_millis() as u64;
@@ -894,33 +993,26 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                 match out {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
-                        return LiveCompileOutcome::Failed {
+                        return compile_failed(
                             compile_ms,
-                            error: LiveReloadError {
-                                phase: LiveReloadErrorPhase::Sign,
-                                message: format!(
-                                    "codesign failed re-signing hot-patch dylib with Keychain identity {sha1}: {}",
-                                    String::from_utf8_lossy(&o.stderr).trim()
-                                ),
-                                diagnostics_hint: Some(
-                                    "unlock login.keychain or run `xcloom sign import-keychain`"
-                                        .to_string(),
-                                ),
-                            },
-                        };
+                            ErrorPhase::Sign,
+                            format!(
+                                "codesign failed re-signing the hot patch with Keychain identity {sha1}: {}; unlock login.keychain or run `xcloom sign import-keychain`",
+                                String::from_utf8_lossy(&o.stderr).trim()
+                            ),
+                            &repo,
+                        );
                     }
                     Err(err) if Canceled::find(&err).is_some() => {
                         return LiveCompileOutcome::Canceled;
                     }
                     Err(err) => {
-                        return LiveCompileOutcome::Failed {
+                        return compile_failed(
                             compile_ms,
-                            error: LiveReloadError {
-                                phase: LiveReloadErrorPhase::Sign,
-                                message: format!("invoking /usr/bin/codesign failed: {err:#}"),
-                                diagnostics_hint: None,
-                            },
-                        };
+                            ErrorPhase::Sign,
+                            format!("running /usr/bin/codesign failed: {err:#}"),
+                            &repo,
+                        );
                     }
                 }
             }
@@ -931,34 +1023,30 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
         let dylib_bytes = match fs::read(&compiled.dylib_path) {
             Ok(b) if !b.is_empty() => b,
             Ok(_) => {
-                return LiveCompileOutcome::Failed {
+                return compile_failed(
                     compile_ms,
-                    error: LiveReloadError {
-                        phase: LiveReloadErrorPhase::Compile,
-                        message: format!(
-                            "compiled hot-patch dylib '{}' is empty",
-                            compiled.dylib_path.display()
-                        ),
-                        diagnostics_hint: None,
-                    },
-                };
+                    ErrorPhase::Compile,
+                    format!(
+                        "compiled hot patch '{}' is empty",
+                        compiled.dylib_path.display()
+                    ),
+                    &repo,
+                );
             }
             Err(err) => {
-                return LiveCompileOutcome::Failed {
+                return compile_failed(
                     compile_ms,
-                    error: LiveReloadError {
-                        phase: LiveReloadErrorPhase::Compile,
-                        message: format!(
-                            "failed reading compiled hot-patch dylib '{}': {err}",
-                            compiled.dylib_path.display()
-                        ),
-                        diagnostics_hint: None,
-                    },
-                };
+                    ErrorPhase::Compile,
+                    format!(
+                        "reading compiled hot patch '{}' failed: {err}",
+                        compiled.dylib_path.display()
+                    ),
+                    &repo,
+                );
             }
         };
 
-        // Cancellation point before the push: once the scheduler starts a push it runs to the end.
+        // Cancellation point before delivery: once the scheduler starts one it runs to the end.
         if cancel.is_canceled() {
             return LiveCompileOutcome::Canceled;
         }
@@ -966,204 +1054,44 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
             compile_ms,
             patch: ReadyHotPatch {
                 dylib_bytes,
-                compiled_files: compiled.compiled_files,
-                module_name: compiled.module_name,
                 index_additions: compiled.pending_index_additions,
             },
         }
     }
 
-    fn push(&mut self, patch: ReadyHotPatch) -> LiveReloadStepOutcome {
-        let outcome = self.push_compiled_dylib_bytes(
-            &patch.dylib_bytes,
-            &patch.compiled_files,
-            &patch.module_name,
-            0,
-        );
-        // Only a patch the device loaded makes its new files part of the baseline; otherwise
-        // the next patch compiles them again.
-        if matches!(&outcome, LiveReloadStepOutcome::Applied(step) if step.device_ack_ok)
-            && let Err(err) = commit_hot_index_additions(&self.work_dir, &patch.index_additions)
-        {
-            eprintln!(
-                "xcloom preview --live: warning: recording new Swift files in hot-index.json failed ({err:#}); the next patch compiles them again"
-            );
-        }
-        outcome
+    fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+        let mut cancel_rx = self.cancel_rx.clone();
+        let rt_handle = self.rt_handle.clone();
+        rt_handle.block_on(async {
+            tokio::select! {
+                report = self.deliver_links(links) => report,
+                _ = wait_for_cancel(&mut cancel_rx) => DeliveryReport {
+                    failure: Some((ErrorPhase::Delivery, "delivery stopped by shutdown".into())),
+                    ..DeliveryReport::default()
+                },
+            }
+        })
+    }
+
+    fn on_applied(&mut self, _generation: u64, sidecar: &serde_json::Value) -> Result<()> {
+        // Only a patch the device loaded makes its new files part of the baseline; otherwise the
+        // next patch compiles them again.
+        let sidecar: PatchSidecar =
+            serde_json::from_value(sidecar.clone()).context("reading the patch sidecar")?;
+        commit_hot_index_additions(&self.work_dir, &sidecar.index_additions)
     }
 
     fn supports_full_rebuild(&self) -> bool {
         self.full_ota_upgrade.is_some()
     }
 
-    fn full_rebuild(&mut self, reasons: &[String]) -> LiveReloadStepOutcome {
-        self.trigger_full_ota_upgrade(
-            format!("full .dev rebuild for: {}", reasons.join(", ")),
-            "hot reload cannot apply these changes; run `xcloom preview` for a full .dev rebuild",
-        )
+    fn full_rebuild(&mut self, reasons: &[String]) -> FullRebuildOutcome {
+        self.rebuild_and_publish(format!("full .dev rebuild for: {}", reasons.join(", ")))
     }
-}
 
-impl PreviewHotTunnelBackend {
-    pub(crate) fn push_compiled_dylib_bytes(
-        &mut self,
-        dylib_bytes: &[u8],
-        compiled_files: &[PathBuf],
-        module_name: &str,
-        compile_ms: u64,
-    ) -> LiveReloadStepOutcome {
-        let push_t0 = Instant::now();
-        let pair_timeout = self.pair_timeout;
-        let ack_timeout = self.ack_timeout;
-        let state_paths = self.device_gate.state_paths.clone();
-        let mut cancel_rx = self.cancel_rx.clone();
-        let rt_handle = self.rt_handle.clone();
-        let push_result = rt_handle.block_on(async {
-            let push_fut = async {
-                self.try_follow_sibling_rotation().await;
-                if !self.tunnel_client.is_paired() {
-                    self.tunnel_client
-                        .wait_for_pair(pair_timeout)
-                        .await
-                        .context("waiting for physical device to complete E2EE pairing")?;
-                } else {
-                    // Refresh live relay `device_cursor_seq` and room lifetime before rotation/sync
-                    // so reload #2+ catches up if another host or process pushed in between.
-                    let _ = self.tunnel_client.poll_room_status_once().await;
-                }
-                let device_pub = self
-                    .tunnel_client
-                    .device_pubkey_x963_b64()
-                    .map(str::to_string)
-                    .context("relay reported a pairing without a device key")?;
-                let cur_room_id = self.device_gate.room_id.clone();
-                // Ask on the terminal and wait for the answer (next to the shutdown signal, see
-                // the `select!` below) instead of failing the push while a question is open.
-                loop {
-                    match self
-                        .approval_prompt
-                        .check(
-                            &self.device_gate.state_paths,
-                            &cur_room_id,
-                            &device_pub,
-                            self.device_gate.accept_device.as_deref(),
-                        )
-                        .await
-                    {
-                        Ok(_) => break,
-                        Err(err) => {
-                            if self.approval_prompt.wait_for_answer().await {
-                                continue;
-                            }
-                            self.device_approved_for_inbox = false;
-                            return Err(err);
-                        }
-                    }
-                }
-                self.device_approved_for_inbox = true;
-                // A room about to end moves the device to its successor before sealing; update
-                // `self.device_gate.room_id` IMMEDIATELY upon rotation commit so a subsequent
-                // transient push failure never leaves `device_gate` pointing at `rm_old` (SM4-P1-5).
-                if let Some(rotated) = crate::tunnel_cli::rotation::rotate_room_if_due(
-                    &self.device_gate.state_paths,
-                    &cur_room_id,
-                    &mut self.tunnel_client,
-                )
-                .await?
-                {
-                    self.record_active_room_id(rotated.pair_payload.room_id);
-                }
-                let active_room_id = self.device_gate.room_id.clone();
-                // Synchronize with disk + live relay cursor under the per-room advisory lock and
-                // reserve `(next_tx_seq, generation)` BEFORE sealing so concurrent CLI processes
-                // (`device --room-id`, `branch switch-device`, `tunnel push-dylib`) never collide.
-                let generation = crate::tunnel_cli::sync_attached_tunnel_room_state_at(
-                    &self.device_gate.state_paths.rooms_dir,
-                    &self.device_gate.state_paths.active_file,
-                    &active_room_id,
-                    &mut self.tunnel_client,
-                    true,
-                )
-                .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("no generation reserved for live preview room {active_room_id}")
-                })?;
-                if let Some(sess) = self.tunnel_client.session_mut() {
-                    sess.set_tx_payload_generation(Some(generation));
-                }
-                let metrics = self
-                    .tunnel_client
-                    .push_payload_bytes(TunnelPayloadKind::HotDylib, dylib_bytes)
-                    .await?;
-                let _ = crate::tunnel_cli::sync_attached_tunnel_room_state_at(
-                    &self.device_gate.state_paths.rooms_dir,
-                    &self.device_gate.state_paths.active_file,
-                    &active_room_id,
-                    &mut self.tunnel_client,
-                    false,
-                )
-                .await;
-                let ack = artifacts::wait_for_shared_inbox_device_ack(
-                    &self.device_gate.state_paths,
-                    &active_room_id,
-                    &mut self.tunnel_client,
-                    metrics.seq,
-                    ack_timeout,
-                )
-                .await
-                .and_then(|a| {
-                    ensure_ack_matches_payload_kind(TunnelPayloadKind::HotDylib, metrics.seq, &a)?;
-                    Ok(a)
-                })?;
-                Ok::<_, anyhow::Error>((metrics, ack))
-            };
-            tokio::select! {
-                res = push_fut => res,
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    Err(anyhow::anyhow!("live preview push canceled by shutdown signal"))
-                }
-            }
-        });
-        let push_ms = push_t0.elapsed().as_millis() as u64;
-        let push_result =
-            push_result.map_err(|err| crate::tunnel_cli::rotation::on_room_gone(&state_paths, err));
-
-        self.last_rebind = None;
-        match push_result {
-            Ok((_metrics, ack)) => {
-                let (outcome, stats) = classify_device_ack_outcome(
-                    &ack,
-                    compiled_files,
-                    module_name,
-                    compile_ms,
-                    push_ms,
-                    dylib_bytes.len(),
-                );
-                self.last_rebind = Some(stats);
-                outcome
-            }
-            Err(err) => {
-                let msg = format!("{err:#}");
-                let low = msg.to_ascii_lowercase();
-                let phase = if low.contains("ack") || low.contains("dlopen") {
-                    LiveReloadErrorPhase::DeviceAck
-                } else {
-                    LiveReloadErrorPhase::Push
-                };
-                LiveReloadStepOutcome::Failed {
-                    compile_ms,
-                    push_ms,
-                    error: LiveReloadError {
-                        phase,
-                        message: msg,
-                        diagnostics_hint: Some(
-                            "keep the .dev app foregrounded on the paired device and verify tunnel connectivity"
-                                .to_string(),
-                        ),
-                    },
-                }
-            }
-        }
+    fn poll_device(&mut self) -> Vec<DeviceState> {
+        self.drain_inbox();
+        std::mem::take(&mut self.polled_states)
     }
 }
 
@@ -1177,15 +1105,16 @@ pub(crate) fn build_live_preview_config(params: &LivePreviewSessionParams) -> Li
     );
     cfg.debounce_ms = params.debounce_ms;
     cfg.max_consecutive_failures = params.max_consecutive_failures.max(1);
+    cfg.manual_apply = params.manual_apply;
     cfg
 }
 
-/// Summary returned when `run_live_preview_loop` terminates (Ctrl-C, failure limit, or `--once`).
+/// What `run_live_preview_loop` returns when it ends (Ctrl-C, failure limit, or `--once`).
 pub(crate) struct LivePreviewLoopSummary {
     pub(crate) stats: LivePreviewStats,
-    pub(crate) receipts: Vec<LiveReloadReceipt>,
-    pub(crate) rebind_stats: Vec<Option<LiveRebindStats>>,
-    pub(crate) full_ota_upgrades: Vec<Option<upgrade::FullOtaUpgradeReceipt>>,
+    /// Every event that settled a hot-reload attempt or a full reinstall, in order.
+    pub(crate) outcomes: Vec<LiveEvent>,
+    pub(crate) full_ota_upgrades: Vec<upgrade::FullOtaUpgradeReceipt>,
     pub(crate) received_artifacts: Vec<artifacts::ReceivedDeviceArtifactEvent>,
     pub(crate) interrupted: bool,
 }
@@ -1193,77 +1122,39 @@ pub(crate) struct LivePreviewLoopSummary {
 /// How long a stopping session waits for a canceled compile to be killed and reaped.
 const LIVE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Device artifacts and per-receipt telemetry gathered by one session pump.
+/// Events and device artifacts gathered by one session pump.
 struct PumpBatch {
-    pump: Result<LivePump>,
-    telemetry: Vec<(
-        Option<LiveRebindStats>,
-        Option<upgrade::FullOtaUpgradeReceipt>,
-    )>,
+    events: Result<Vec<LiveEvent>>,
     artifacts: Vec<artifacts::DevicePayloadDisposition>,
+    full_ota: Option<upgrade::FullOtaUpgradeReceipt>,
 }
 
-fn pump_session<B>(session: &mut LivePreviewSession<B>, wait: Duration) -> PumpBatch
-where
-    B: LiveReloadBackend + RebindTelemetrySource,
-{
-    let mut telemetry = Vec::new();
-    let pump = session.pump(wait, &mut |_receipt, backend: &mut B| {
-        telemetry.push((
-            backend.take_last_rebind_stats(),
-            backend.take_last_full_ota_upgrade(),
-        ));
-    });
-    // The device inbox is read only while no worker holds the backend.
-    let artifacts = session
+fn pump_session(
+    session: &mut LivePreviewSession<PreviewHotTunnelBackend>,
+    wait: Duration,
+) -> PumpBatch {
+    let events = session.pump(wait).map(|p| p.events);
+    let (artifacts, full_ota) = session
         .backend_mut()
-        .map(|b| b.poll_device_artifacts())
+        .map(|b| (b.take_device_artifacts(), b.take_last_full_ota_upgrade()))
         .unwrap_or_default();
     PumpBatch {
-        pump,
-        telemetry,
+        events,
         artifacts,
+        full_ota,
     }
 }
 
-/// Stop `session` on a blocking thread: cancel a compile in flight, kill and reap its children,
-/// and get the backend back. A push or full rebuild that finished meanwhile is returned as a
-/// pump result so its receipt is still shown.
-async fn stop_session<B>(
-    mut session: LivePreviewSession<B>,
-) -> Result<(LivePreviewSession<B>, PumpBatch)>
-where
-    B: LiveReloadBackend + RebindTelemetrySource,
-{
-    let (session, batch) = tokio::task::spawn_blocking(move || {
-        let mut telemetry = Vec::new();
-        let pump = session.shutdown(LIVE_SHUTDOWN_TIMEOUT, &mut |_receipt, backend: &mut B| {
-            telemetry.push((
-                backend.take_last_rebind_stats(),
-                backend.take_last_full_ota_upgrade(),
-            ));
-        });
-        let batch = PumpBatch {
-            pump,
-            telemetry,
-            artifacts: Vec::new(),
-        };
-        (session, batch)
-    })
-    .await
-    .context("joining live preview shutdown")?;
-    Ok((session, batch))
-}
-
-/// Run one live preview watch loop over an arbitrary [`LiveReloadBackend`] and shutdown future.
+/// Run one live preview watch loop until `shutdown` resolves, `--once` has its answer, or the
+/// failure limit is reached.
 ///
-/// Each tick pumps the session on a blocking thread for at most 200 ms; compiles and pushes run
-/// on the session's own worker thread, so a shutdown is noticed within one pump. On shutdown the
-/// loop signals `cancel_tx` (which stops a push or full rebuild in flight), then stops the
-/// session, which cancels a running compile and reaps its process group. Receipts produced on
-/// the way out are still printed.
-pub(crate) async fn run_live_session_loop<B, F>(
-    mut session: LivePreviewSession<B>,
+/// Each tick pumps the session on a blocking thread for at most 200 ms; compiles and deliveries
+/// run on the session's own worker thread, so a shutdown is noticed within one pump. On shutdown
+/// the loop signals `cancel_tx` (which stops a delivery or full rebuild in flight), then stops
+/// the session, which cancels a running compile and reaps its process group. Events produced on
+/// the way out are still printed, and the closing `summary` event is the last line.
+pub(crate) async fn run_live_session_loop<F>(
+    mut session: LivePreviewSession<PreviewHotTunnelBackend>,
     once: bool,
     output: LiveOutput,
     tick_interval: Duration,
@@ -1271,7 +1162,6 @@ pub(crate) async fn run_live_session_loop<B, F>(
     shutdown: F,
 ) -> Result<LivePreviewLoopSummary>
 where
-    B: LiveReloadBackend + RebindTelemetrySource,
     F: std::future::Future<Output = ()>,
 {
     let mut tick = tokio::time::interval(tick_interval);
@@ -1301,10 +1191,10 @@ where
             }
         };
         session = returned;
-        let step = render_artifacts(batch.artifacts, &output, &mut record.received_artifacts)
-            .and(batch.pump)
-            .and_then(|out| {
-                render_pump(&session, out, batch.telemetry, once, &output, &mut record)
+        let step = render_artifacts(&mut session, batch.artifacts, &output, &mut record)
+            .and(batch.events)
+            .and_then(|events| {
+                render_events(&session, events, batch.full_ota, once, &output, &mut record)
             });
         match step {
             Err(err) => break 'session Err(err),
@@ -1315,14 +1205,25 @@ where
     };
 
     let _ = cancel_tx.send(true);
-    let (session, last) = stop_session(session).await?;
+    let (mut session, last) = tokio::task::spawn_blocking(move || {
+        let events = session.shutdown(LIVE_SHUTDOWN_TIMEOUT).map(|p| p.events);
+        (session, events)
+    })
+    .await
+    .context("joining live preview shutdown")?;
+    let error = match (&ended, &last) {
+        (Err(e), _) | (_, Err(e)) => Some(format!("{e:#}")),
+        _ => None,
+    };
+    if let Ok(events) = last {
+        render_events(&session, events, None, false, &output, &mut record)?;
+    }
+    let summary = session.finish(*ended.as_ref().unwrap_or(&false), error)?;
+    output.emit_event(&summary)?;
     let interrupted = ended?;
-    let out = last.pump?;
-    render_pump(&session, out, last.telemetry, false, &output, &mut record)?;
     Ok(LivePreviewLoopSummary {
         stats: session.stats().clone(),
-        receipts: record.receipts,
-        rebind_stats: record.rebind_stats,
+        outcomes: record.outcomes,
         full_ota_upgrades: record.full_ota_upgrades,
         received_artifacts: record.received_artifacts,
         interrupted,
@@ -1339,8 +1240,39 @@ pub(crate) fn default_artifacts_dir(repo_dir: &Path) -> Result<PathBuf> {
         .join("preview-artifacts"))
 }
 
+/// Append a closing `summary` event for a session that ended on `err` to `events.ndjson`. A
+/// session that never started because another one owns the directory writes nothing there: the
+/// log belongs to the running one.
+pub(crate) fn append_failed_summary(paths: &LiveSessionPaths, err: &anyhow::Error) {
+    if err
+        .downcast_ref::<xcloom_pack::live_preview::session_ipc::SessionBusy>()
+        .is_some()
+    {
+        return;
+    }
+    let event = LiveEvent::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        LiveEventKind::Summary(xcloom_pack::live_preview::LiveSummary {
+            error: Some(format!("{err:#}")),
+            ..Default::default()
+        }),
+    );
+    let written = paths
+        .create()
+        .and_then(|()| xcloom_pack::live_preview::session_ipc::EventLog::open(paths))
+        .and_then(|mut log| log.append(&event));
+    if let Err(e) = written {
+        eprintln!(
+            "xcloom preview --live: cannot record the session's end in {}: {e:#}",
+            paths.events.display()
+        );
+    }
+}
+
 /// Run the live source-watching and E2EE hot-reload loop until Ctrl-C, failure-limit degradation,
-/// or 1 reload batch when `params.once == true`.
+/// or the first answer with `--once`.
 pub(crate) async fn run_live_preview_loop(
     params: LivePreviewSessionParams,
 ) -> Result<LivePreviewLoopSummary> {
@@ -1349,45 +1281,66 @@ pub(crate) async fn run_live_preview_loop(
     let repo_real = crate::project_detect::rebase_to_native_ios_subdir(repo_given);
     let mut cfg = build_live_preview_config(&params);
     cfg.repo_root = repo_real.clone();
+    let LivePreviewSessionParams {
+        scheme,
+        team_id,
+        signing_material,
+        keychain_identity_sha1,
+        tunnel_client,
+        device_gate,
+        cloudflared,
+        startup_warning,
+        artifacts_dir,
+        source_tags_staged_repo,
+        full_ota_upgrade,
+        once,
+        manual_apply,
+        output,
+        stop_rx,
+        on_feedback,
+        session_lock,
+        ..
+    } = params;
 
-    let rt_handle = tokio::runtime::Handle::current();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let artifacts_dir = params
-        .artifacts_dir
-        .unwrap_or_else(|| repo_real.join(".xcloom").join("preview-artifacts"));
-    artifacts::record_room_artifacts_dir_or_warn(&params.device_gate, &artifacts_dir).await;
+    let artifacts_dir =
+        artifacts_dir.unwrap_or_else(|| repo_real.join(".xcloom").join("preview-artifacts"));
+    artifacts::record_room_artifacts_dir_or_warn(&device_gate, &artifacts_dir).await;
+    let room_id = device_gate.room_id.clone();
     let backend = PreviewHotTunnelBackend::new(
         &repo_real,
-        params.scheme.clone(),
-        params.team_id.clone(),
-        params.signing_material.clone(),
-        params.keychain_identity_sha1.clone(),
-        params.tunnel_client,
-        params.device_gate.clone(),
-        rt_handle,
+        scheme,
+        team_id,
+        signing_material,
+        keychain_identity_sha1,
+        tunnel_client,
+        device_gate,
+        tokio::runtime::Handle::current(),
         cancel_rx,
     )
     .with_artifacts_dir(artifacts_dir)
-    .with_feedback_command(params.on_feedback)
-    .with_source_tags_staged_repo(params.source_tags_staged_repo)
-    .with_full_ota_upgrade(params.full_ota_upgrade);
-
-    let session = LivePreviewSession::with_fs_notify(cfg, backend)?;
-    if params.output == LiveOutput::Text {
+    .with_feedback_command(on_feedback)
+    .with_source_tags_staged_repo(source_tags_staged_repo)
+    .with_full_ota_upgrade(full_ota_upgrade);
+    let ipc = live_session_paths_for_repo(&repo_real);
+    let session = match session_lock {
+        Some(lock) => LivePreviewSession::with_fs_notify_holding(cfg, backend, ipc, lock)?,
+        None => LivePreviewSession::with_fs_notify(cfg, backend, ipc)?,
+    };
+    if output == LiveOutput::Text {
         print!("{}", render_live_preview_banner(session.config()));
-        print!(
-            "{}",
-            status_wait::render_live_room_lines(&params.device_gate.room_id)
-        );
-        if let Some(ref warning) = params.startup_warning {
+        print!("{}", status_wait::render_live_room_lines(&room_id));
+        if manual_apply {
+            println!("manual apply: edits wait for `xcloom hot apply`");
+        }
+        if let Some(ref warning) = startup_warning {
             eprintln!("xcloom preview --live: warning: {warning}");
         }
     }
 
-    let mut cloudflared = params.cloudflared;
+    let mut cloudflared = cloudflared;
     let cf_death: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let cf_death_w = cf_death.clone();
-    let stop_rx = params.stop_rx;
     let shutdown = async move {
         let stopped = async move {
             match stop_rx {
@@ -1409,8 +1362,8 @@ pub(crate) async fn run_live_preview_loop(
     };
     let summary = run_live_session_loop(
         session,
-        params.once,
-        params.output,
+        once,
+        output,
         Duration::from_millis(25),
         cancel_tx,
         shutdown,
@@ -1425,477 +1378,8 @@ pub(crate) async fn run_live_preview_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use xcloom_pack::live_preview::{DEFAULT_LIVE_DEBOUNCE_MS, DEFAULT_MAX_CONSECUTIVE_FAILURES};
-
-    struct RecordingBackend {
-        calls: usize,
-        fail_next: bool,
-    }
-
-    impl RebindTelemetrySource for RecordingBackend {}
-
-    impl LiveReloadBackend for RecordingBackend {
-        type Patch = Vec<String>;
-
-        fn compile(
-            &mut self,
-            batch: &ChangedFilesBatch,
-            _cancel: &CancelToken,
-        ) -> LiveCompileOutcome<Vec<String>> {
-            self.calls += 1;
-            if self.fail_next {
-                return LiveCompileOutcome::Failed {
-                    compile_ms: 14,
-                    error: LiveReloadError {
-                        phase: LiveReloadErrorPhase::Compile,
-                        message: "type error in ContentView.swift".to_string(),
-                        diagnostics_hint: None,
-                    },
-                };
-            }
-            LiveCompileOutcome::Ready {
-                compile_ms: 42,
-                patch: batch.rel_paths(),
-            }
-        }
-
-        fn push(&mut self, patch: Vec<String>) -> LiveReloadStepOutcome {
-            LiveReloadStepOutcome::Applied(LiveReloadStepSuccess {
-                compile_ms: 0,
-                push_ms: 18,
-                rebound_classes: patch,
-                patch_bytes: 8192,
-                device_ack_ok: true,
-            })
-        }
-    }
-
-    /// Pump `session` on the real clock until it produces a receipt; return it with the
-    /// telemetry read from the backend at that moment.
-    fn pump_until_receipt<B: LiveReloadBackend + RebindTelemetrySource>(
-        session: &mut LivePreviewSession<B>,
-    ) -> (LiveReloadReceipt, Option<LiveRebindStats>) {
-        let give_up = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < give_up {
-            let mut batch = pump_session(session, Duration::from_millis(50));
-            if let Some(r) = batch.pump.unwrap().receipts.pop() {
-                return (r, batch.telemetry.pop().and_then(|t| t.0));
-            }
-        }
-        panic!("no receipt within 10 s");
-    }
-
-    #[test]
-    fn live_preview_session_renders_banner_status_and_ndjson_with_last_good_preservation() {
-        let td = tempfile::tempdir().unwrap();
-        let src = td.path().join("ContentView.swift");
-        fs::write(&src, "struct ContentView {}\n").unwrap();
-
-        let mut cfg = LivePreviewConfig::new(
-            td.path(),
-            "iPhone 17 Pro",
-            "https://preview.example.com",
-            "com.acme.demo.dev",
-        );
-        assert_eq!(cfg.debounce_ms, DEFAULT_LIVE_DEBOUNCE_MS);
-        cfg.debounce_ms = 10;
-        cfg.max_consecutive_failures = DEFAULT_MAX_CONSECUTIVE_FAILURES;
-
-        let mut session = LivePreviewSession::new(
-            cfg,
-            RecordingBackend {
-                calls: 0,
-                fail_next: false,
-            },
-        )
-        .unwrap();
-
-        let banner = render_live_preview_banner(session.config());
-        assert!(banner.contains("com.acme.demo.dev"));
-        assert!(banner.contains("https://preview.example.com"));
-
-        fs::write(&src, "struct ContentView { let title = \"Updated\" }\n").unwrap();
-        let (ok_receipt, _) = pump_until_receipt(&mut session);
-        assert!(ok_receipt.ok);
-        assert_eq!(ok_receipt.seq, 1);
-        assert_eq!(ok_receipt.last_good_seq, Some(1));
-        let status = render_live_status_line(&ok_receipt, session.stats());
-        assert!(status.contains("[#1] ContentView.swift"));
-        let ndjson = render_live_receipt_ndjson(&ok_receipt).unwrap();
-        assert!(!ndjson.contains('\n'));
-
-        // Failure preserves last_good_seq = Some(1).
-        session.backend_mut().unwrap().fail_next = true;
-        fs::write(&src, "struct ContentView { invalid }\n").unwrap();
-        let (fail_receipt, _) = pump_until_receipt(&mut session);
-        assert!(!fail_receipt.ok);
-        assert_eq!(fail_receipt.last_good_seq, Some(1));
-    }
-
-    #[test]
-    fn classify_live_reload_batch_handles_deleted_and_modified_swift() {
-        // Non-Swift entries never reach the backend; if one did, it is ignored.
-        let non_swift = ChangedFilesBatch {
-            flushed_at_ms: 100,
-            files: vec![xcloom_pack::live_preview::ChangedFileEntry {
-                rel_path: "App/Legacy.m".to_string(),
-                abs_path: PathBuf::from("/repo/App/Legacy.m"),
-                kind: FileChangeKind::Modified,
-            }],
-        };
-        assert_eq!(
-            classify_live_reload_batch(&non_swift),
-            LiveReloadBatchPlan::CompileSwift {
-                target_file: PathBuf::new()
-            }
-        );
-
-        let deleted_swift = ChangedFilesBatch {
-            flushed_at_ms: 120,
-            files: vec![xcloom_pack::live_preview::ChangedFileEntry {
-                rel_path: "App/OldView.swift".to_string(),
-                abs_path: PathBuf::from("/repo/App/OldView.swift"),
-                kind: FileChangeKind::Deleted,
-            }],
-        };
-        assert_eq!(
-            classify_live_reload_batch(&deleted_swift),
-            LiveReloadBatchPlan::DeletedSwift {
-                primary_abs_path: PathBuf::from("/repo/App/OldView.swift"),
-                rel_paths: vec!["App/OldView.swift".to_string()],
-            }
-        );
-
-        let single_swift = ChangedFilesBatch {
-            flushed_at_ms: 140,
-            files: vec![xcloom_pack::live_preview::ChangedFileEntry {
-                rel_path: "App/Home.swift".to_string(),
-                abs_path: PathBuf::from("/repo/App/Home.swift"),
-                kind: FileChangeKind::Modified,
-            }],
-        };
-        assert_eq!(
-            classify_live_reload_batch(&single_swift),
-            LiveReloadBatchPlan::CompileSwift {
-                target_file: PathBuf::from("/repo/App/Home.swift"),
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn live_session_loop_stops_when_failure_limit_reached() {
-        let td = tempfile::tempdir().unwrap();
-        let src = td.path().join("View.swift");
-        fs::write(&src, "struct View0 {}\n").unwrap();
-
-        let mut cfg = LivePreviewConfig::new(
-            td.path(),
-            "iPhone",
-            "https://preview.example.com",
-            "com.acme.demo.dev",
-        );
-        cfg.debounce_ms = 0;
-        cfg.max_consecutive_failures = 1;
-
-        let session = LivePreviewSession::new(
-            cfg,
-            RecordingBackend {
-                calls: 0,
-                fail_next: true,
-            },
-        )
-        .unwrap();
-
-        // Trigger a change before starting the loop so the very first debounced batch fails and
-        // hits max_consecutive_failures=1 immediately.
-        fs::write(&src, "struct View1 { broken }\n").unwrap();
-
-        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
-        let summary = run_live_session_loop(
-            session,
-            false,
-            crate::preview_live::LiveOutput::Ndjson,
-            Duration::from_millis(1),
-            cancel_tx,
-            std::future::pending(),
-        )
-        .await
-        .unwrap();
-
-        assert!(!summary.interrupted);
-        assert!(summary.stats.degraded);
-        assert_eq!(summary.stats.consecutive_failures, 1);
-        assert_eq!(summary.receipts.len(), 1);
-        assert!(!summary.receipts[0].ok);
-    }
-
-    #[tokio::test]
-    async fn live_session_loop_cancels_promptly_while_backend_is_blocked() {
-        use std::sync::{Arc, Condvar, Mutex};
-
-        /// Compiles until canceled, like a real swift-frontend killed by the session.
-        struct BlockingBackend {
-            entered: Arc<(Mutex<bool>, Condvar)>,
-        }
-        impl RebindTelemetrySource for BlockingBackend {}
-        impl LiveReloadBackend for BlockingBackend {
-            type Patch = ();
-
-            fn compile(
-                &mut self,
-                _batch: &ChangedFilesBatch,
-                cancel: &CancelToken,
-            ) -> LiveCompileOutcome<()> {
-                {
-                    let (lock, cv) = &*self.entered;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                }
-                while !cancel.is_canceled() {
-                    std::thread::yield_now();
-                }
-                LiveCompileOutcome::Canceled
-            }
-
-            fn push(&mut self, _patch: ()) -> LiveReloadStepOutcome {
-                unreachable!("a canceled compile is never pushed")
-            }
-        }
-
-        let td = tempfile::tempdir().unwrap();
-        let src = td.path().join("View.swift");
-        fs::write(&src, "struct A {}\n").unwrap();
-
-        let mut cfg = LivePreviewConfig::new(
-            td.path(),
-            "iPhone",
-            "https://preview.example.com",
-            "com.acme.demo.dev",
-        );
-        cfg.debounce_ms = 0;
-        cfg.max_consecutive_failures = 3;
-
-        let entered = Arc::new((Mutex::new(false), Condvar::new()));
-        let session = LivePreviewSession::new(
-            cfg,
-            BlockingBackend {
-                entered: Arc::clone(&entered),
-            },
-        )
-        .unwrap();
-
-        fs::write(&src, "struct B {}\n").unwrap();
-
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
-        let loop_task = tokio::spawn(async move {
-            run_live_session_loop(
-                session,
-                false,
-                crate::preview_live::LiveOutput::Ndjson,
-                Duration::from_millis(1),
-                cancel_tx,
-                async move {
-                    let _ = shut_rx.await;
-                },
-            )
-            .await
-        });
-
-        // Wait deterministically until the blocking backend has entered `compile`.
-        let entered_clone = Arc::clone(&entered);
-        tokio::task::spawn_blocking(move || {
-            let (lock, cv) = &*entered_clone;
-            let mut g = lock.lock().unwrap();
-            while !*g {
-                g = cv.wait(g).unwrap();
-            }
-        })
-        .await
-        .unwrap();
-
-        // Shut down while the compile runs: the loop cancels it, gets the backend back, and
-        // returns without a receipt.
-        let _ = shut_tx.send(());
-        let summary = loop_task.await.unwrap().unwrap();
-        assert!(summary.interrupted);
-        assert!(summary.receipts.is_empty());
-        assert!(
-            *cancel_rx.borrow(),
-            "cancel_rx must be signaled on shutdown"
-        );
-    }
-
-    #[test]
-    fn zero_rebind_ack_never_claims_rebound_class_and_surfaces_warning() {
-        let ack = TunnelDeviceAck {
-            ok: true,
-            ack_seq: 1,
-            kind: "dylib_reloaded".to_string(),
-            rebound_swift: 0,
-            rebound_objc: 0,
-            ..TunnelDeviceAck::default()
-        };
-        let compiled_files = vec![PathBuf::from("/repo/ContentView.swift")];
-        let (outcome, rebind) =
-            classify_device_ack_outcome(&ack, &compiled_files, "XCLoomT3Demo", 45, 22, 16_384);
-
-        assert_eq!(rebind.rebound_swift, 0);
-        assert_eq!(rebind.rebound_objc, 0);
-        assert!(rebind.zero_rebind);
-        match &outcome {
-            LiveReloadStepOutcome::Failed { error, .. } => {
-                assert_eq!(error.phase, LiveReloadErrorPhase::DeviceAck);
-                assert!(
-                    error.message.contains("0 symbols rebound on device"),
-                    "{}",
-                    error.message
-                );
-                assert!(
-                    error.message.contains("-enable-implicit-dynamic")
-                        && error.message.contains("-Wl,-interposable"),
-                    "{}",
-                    error.message
-                );
-                assert!(error.diagnostics_hint.is_some());
-            }
-            LiveReloadStepOutcome::Applied(_) => {
-                panic!("zero-rebind ACK must never produce a green Applied outcome")
-            }
-        }
-
-        // Run through LivePreviewSession + human/NDJSON renderers to prove no fake green line.
-        struct ZeroRebindBackend {
-            last: Option<LiveRebindStats>,
-        }
-        impl RebindTelemetrySource for ZeroRebindBackend {
-            fn take_last_rebind_stats(&mut self) -> Option<LiveRebindStats> {
-                self.last.take()
-            }
-        }
-        impl LiveReloadBackend for ZeroRebindBackend {
-            type Patch = Vec<PathBuf>;
-
-            fn compile(
-                &mut self,
-                batch: &ChangedFilesBatch,
-                _cancel: &CancelToken,
-            ) -> LiveCompileOutcome<Vec<PathBuf>> {
-                LiveCompileOutcome::Ready {
-                    compile_ms: 40,
-                    patch: batch.files.iter().map(|f| f.abs_path.clone()).collect(),
-                }
-            }
-
-            fn push(&mut self, files: Vec<PathBuf>) -> LiveReloadStepOutcome {
-                let ack = TunnelDeviceAck {
-                    ok: true,
-                    ack_seq: 1,
-                    kind: "dylib_reloaded".to_string(),
-                    rebound_swift: 0,
-                    rebound_objc: 0,
-                    ..TunnelDeviceAck::default()
-                };
-                let (out, st) =
-                    classify_device_ack_outcome(&ack, &files, "XCLoomT3Demo", 40, 15, 8192);
-                self.last = Some(st);
-                out
-            }
-        }
-
-        let td = tempfile::tempdir().unwrap();
-        let src = td.path().join("ContentView.swift");
-        fs::write(&src, "struct ContentView {}\n").unwrap();
-        let mut cfg = LivePreviewConfig::new(
-            td.path(),
-            "iPhone 17 Pro Max",
-            "https://preview.example.com",
-            "dev.xcloom.t3demo.dev",
-        );
-        cfg.debounce_ms = 0;
-        let mut session = LivePreviewSession::new(cfg, ZeroRebindBackend { last: None }).unwrap();
-        fs::write(&src, "struct ContentView { let v = 2 }\n").unwrap();
-        let (receipt, taken) = pump_until_receipt(&mut session);
-        assert!(!receipt.ok, "zero-rebind receipt must not be ok=true");
-        assert!(receipt.rebound_classes.is_empty());
-        assert_eq!(session.stats().succeeded, 0);
-        assert_eq!(session.stats().failed, 1);
-
-        let status_line = render_live_status_line_with_rebind(&receipt, session.stats(), taken);
-        assert!(
-            !status_line.contains("rebound 1 class"),
-            "must never claim rebound 1 class: {status_line}"
-        );
-        assert!(
-            status_line.contains("0 symbols rebound on device"),
-            "{status_line}"
-        );
-
-        let ndjson = render_live_receipt_ndjson_with_rebind(&receipt, taken).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
-        assert_eq!(parsed["ok"], serde_json::json!(false));
-        assert_eq!(parsed["rebound_swift"], serde_json::json!(0));
-        assert_eq!(parsed["rebound_objc"], serde_json::json!(0));
-        assert_eq!(parsed["zero_rebind"], serde_json::json!(true));
-        assert!(parsed["warning"]
-            .as_str()
-            .is_some_and(|w| w.contains("0 symbols rebound")));
-    }
-
-    #[test]
-    fn nonzero_rebind_ack_records_exact_swift_and_objc_counts() {
-        let ack = TunnelDeviceAck {
-            ok: true,
-            ack_seq: 2,
-            kind: "dylib_reloaded".to_string(),
-            rebound_swift: 3,
-            rebound_objc: 1,
-            ..TunnelDeviceAck::default()
-        };
-        let compiled_files = vec![PathBuf::from("/repo/ContentView.swift")];
-        let (outcome, rebind) =
-            classify_device_ack_outcome(&ack, &compiled_files, "XCLoomT3Demo", 31, 19, 12_000);
-        assert_eq!(rebind.rebound_swift, 3);
-        assert_eq!(rebind.rebound_objc, 1);
-        assert!(!rebind.zero_rebind);
-        let LiveReloadStepOutcome::Applied(step) = outcome else {
-            panic!("expected Applied outcome");
-        };
-        assert_eq!(step.rebound_classes, vec!["ContentView"]);
-        let receipt = LiveReloadReceipt {
-            seq: 1,
-            timestamp_ms: 50,
-            changed_files: vec!["ContentView.swift".into()],
-            ok: true,
-            compile_ms: step.compile_ms,
-            push_ms: step.push_ms,
-            total_ms: step.compile_ms + step.push_ms,
-            rebound_classes: step.rebound_classes,
-            patch_bytes: step.patch_bytes,
-            device_ack_ok: true,
-            last_good_seq: Some(1),
-            error: None,
-            cancels: 0,
-            deferrals: 0,
-        };
-        let status = render_live_status_line_with_rebind(
-            &receipt,
-            &LivePreviewStats::default(),
-            Some(rebind),
-        );
-        assert!(
-            status.contains("rebound 1 class") && status.contains("(swift=3, objc=1)"),
-            "{status}"
-        );
-        let ndjson = render_live_receipt_ndjson_with_rebind(&receipt, Some(rebind)).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
-        assert_eq!(parsed["rebound_swift"], serde_json::json!(3));
-        assert_eq!(parsed["rebound_objc"], serde_json::json!(1));
-        assert_eq!(parsed["zero_rebind"], serde_json::json!(false));
-    }
-}
+#[path = "preview_live_unit_tests.rs"]
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "preview_live_tests.rs"]

@@ -38,6 +38,10 @@ pub struct TunnelPayloadMeta {
     /// Absent on payloads that carry no generation (control messages, device-to-host frames).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    /// The hot-patch chain link this payload is (see [`super::patch_chain`]), sealed with the
+    /// metadata. Absent on everything that is not a chain link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_chain: Option<super::patch_chain::PatchChainMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,7 @@ impl CompressedPayload {
             plaintext_sha256: self.plaintext_sha256.clone(),
             encoding: self.encoding,
             generation: None,
+            patch_chain: None,
         }
     }
 

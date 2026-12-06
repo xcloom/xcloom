@@ -600,15 +600,17 @@ struct HotAgentOracleMain {
 }
 
 #[test]
-fn device_hot_agent_supports_canonical_and_legacy_plist_keys_and_state_preserving_redraw() {
+fn device_hot_agent_enforces_non_secret_plist_trust_root_and_state_preserving_redraw() {
     let swift = XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT;
     assert!(
-        swift.contains("plistAliases: [\"XCLoomTunnelURL\", \"XCLoomTunnelUrl\"]"),
-        "hot_agent_core.swift must read XCLoomTunnelURL first with fallback to XCLoomTunnelUrl"
+        swift.contains("pinnedInfoPlistHostPubkey")
+            && swift.contains("ignoring forbidden pairing secret key in Info.plist"),
+        "hot_agent_core.swift must refuse pairing secrets from Info.plist and use XCLoomHostPubkey as trust root"
     );
     assert!(
-        swift.contains("plistAliases: [\"XCLoomRoomID\", \"XCLoomRoomId\"]"),
-        "hot_agent_core.swift must read XCLoomRoomID first with fallback to XCLoomRoomId"
+        !swift.contains("plistAliases: [\"XCLoomPairSecret\"]")
+            && !swift.contains("plistAliases: [\"XCLoomRoomToken\"]"),
+        "hot_agent_core.swift must never read XCLoomPairSecret or XCLoomRoomToken from Info.plist"
     );
     assert!(
         swift.contains("model.rootView.id(model.branchSwitchIdentity)"),
@@ -688,6 +690,305 @@ fn compile_ios_device_hot_agent_dylib_builds_valid_arm64_ios_dylib() {
             "compiled iphoneos libXCLoomRuntime.dylib missing `{required}`"
         );
     }
+}
+
+// T1: compiles the split `libXCLoomHotKernel.dylib` + `libXCLoomDevOverlay.dylib` pair with real
+// `xcrun --sdk iphoneos swiftc` + `clang` and proves with `nm` + `otool -L` that the kernel dylib
+// contains zero CADisplayLink, zero method_exchangeImplementations, zero AVFoundation linkage, and
+// zero overlay UI classes while the overlay dylib links `@executable_path/Frameworks/libXCLoomHotKernel.dylib`.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn compile_ios_hot_kernel_and_dev_overlay_split_enforces_zero_intrusion_boundary() {
+    let td = TempDir::new().unwrap();
+    let kernel_out = td.path().join(XCLOOM_HOT_KERNEL_DYLIB_NAME);
+    let overlay_out = td.path().join(XCLOOM_DEV_OVERLAY_DYLIB_NAME);
+    let extra_c = [(
+        "xcloom_branch_runtime.c",
+        include_str!("../../../xcloom-branches/runtime/branch_runtime.c"),
+    )];
+    let (kernel, overlay_opt) =
+        compile_ios_hot_runtime_dylibs(&kernel_out, Some(&overlay_out), &extra_c)
+            .expect("compile iphoneos HotKernel + DevOverlay split dylibs with branch_runtime.c");
+    let overlay = overlay_opt.expect("overlay dylib compiled");
+    assert!(kernel.path.is_file() && kernel.adhoc_signed && kernel.arch == "arm64");
+    assert!(overlay.path.is_file() && overlay.adhoc_signed && overlay.arch == "arm64");
+    assert!(kernel.bytes > 10_000);
+    assert!(overlay.bytes > 10_000);
+    eprintln!(
+        "measured iphoneos split dylib sizes: libXCLoomHotKernel.dylib={} bytes ({:.1} KiB), libXCLoomDevOverlay.dylib={} bytes ({:.1} KiB)",
+        kernel.bytes,
+        kernel.bytes as f64 / 1024.0,
+        overlay.bytes,
+        overlay.bytes as f64 / 1024.0,
+    );
+
+    let kernel_nm_all = std::process::Command::new("/usr/bin/nm")
+        .arg(&kernel_out)
+        .output()
+        .expect("nm libXCLoomHotKernel.dylib");
+    assert!(kernel_nm_all.status.success());
+    let k_syms = String::from_utf8_lossy(&kernel_nm_all.stdout);
+    for required in [
+        "xcloom_device_hot_agent_autostart",
+        "xcloom_swiftui_invalidate_hosting_view",
+        "XCLoomHotAgent",
+        "DeviceState",
+        "HotPatchChainStore",
+    ] {
+        assert!(
+            k_syms.contains(required),
+            "libXCLoomHotKernel.dylib missing `{required}`"
+        );
+    }
+    for forbidden in [
+        "CADisplayLink",
+        "method_exchangeImplementations",
+        "XCLoomDevEdgeHandleController",
+        "XCLoomDevEdgeHandleWindow",
+        "XCLoomHotAgentApiRewriteProtocol",
+        "XCLoomDevShakeMonitor",
+        "xcloom_dev_overlay_autostart",
+    ] {
+        assert!(
+            !k_syms.contains(forbidden),
+            "libXCLoomHotKernel.dylib MUST NOT contain forbidden overlay/swizzle symbol `{forbidden}`"
+        );
+    }
+
+    let kernel_otool = std::process::Command::new("/usr/bin/otool")
+        .args(["-L"])
+        .arg(&kernel_out)
+        .output()
+        .expect("otool -L libXCLoomHotKernel.dylib");
+    assert!(kernel_otool.status.success());
+    let k_deps = String::from_utf8_lossy(&kernel_otool.stdout);
+    assert!(
+        !k_deps.contains("AVFoundation"),
+        "libXCLoomHotKernel.dylib must not link AVFoundation:\n{k_deps}"
+    );
+    assert!(
+        k_deps.contains("@executable_path/Frameworks/libXCLoomHotKernel.dylib"),
+        "libXCLoomHotKernel.dylib install_name mismatch:\n{k_deps}"
+    );
+
+    let overlay_otool = std::process::Command::new("/usr/bin/otool")
+        .args(["-L"])
+        .arg(&overlay_out)
+        .output()
+        .expect("otool -L libXCLoomDevOverlay.dylib");
+    assert!(overlay_otool.status.success());
+    let ov_deps = String::from_utf8_lossy(&overlay_otool.stdout);
+    assert!(
+        ov_deps.contains("@executable_path/Frameworks/libXCLoomHotKernel.dylib"),
+        "libXCLoomDevOverlay.dylib must dynamically link libXCLoomHotKernel.dylib:\n{ov_deps}"
+    );
+    assert!(
+        ov_deps.contains("@executable_path/Frameworks/libXCLoomDevOverlay.dylib"),
+        "libXCLoomDevOverlay.dylib install_name mismatch:\n{ov_deps}"
+    );
+
+    let overlay_nm = std::process::Command::new("/usr/bin/nm")
+        .args(["-gU"])
+        .arg(&overlay_out)
+        .output()
+        .expect("nm -gU libXCLoomDevOverlay.dylib");
+    assert!(overlay_nm.status.success());
+    let ov_syms = String::from_utf8_lossy(&overlay_nm.stdout);
+    for required in [
+        "xcloom_dev_overlay_autostart",
+        "XCLoomDevEdgeHandleController",
+    ] {
+        assert!(
+            ov_syms.contains(required),
+            "libXCLoomDevOverlay.dylib missing `{required}`"
+        );
+    }
+}
+
+// T1: compiles and executes a real macOS Swift 6 harness against `XCLOOM_HOT_KERNEL_SWIFT` to
+// verify I1 (`PatchChainMeta` validation), I2 (`xcloomIsTransientOpenFailure`), I3 (persisted
+// ordered patch chain + 3-consecutive-crash rollback + stale baseline pruning), and P0-6
+// (`resolveTunnelPairingConfig` refuses to clobber a rotated Keychain room).
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn hot_kernel_swift_verifies_chain_store_3strike_rollback_and_pairing_guard() {
+    let td = TempDir::new().unwrap();
+    let kernel_swift = td.path().join("XCLoomHotKernel.swift");
+    let main_swift = td.path().join("main.swift");
+    let bin = td.path().join("kernel_check");
+    fs::write(&kernel_swift, XCLOOM_HOT_KERNEL_SWIFT).unwrap();
+
+    let driver = r#"
+import Foundation
+
+func expect(_ cond: Bool, _ msg: String) {
+    if !cond {
+        fputs("FAIL: \(msg)\n", stderr)
+        exit(1)
+    }
+}
+
+let tmpRoot = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEST_TMP_DIR"]!, isDirectory: true)
+let store = XCLoomHotPatchChainStore(rootURL: tmpRoot.appendingPathComponent("chain", isDirectory: true))
+
+// 1. Install ID persists across calls and is canonical uppercase UUID.
+let id1 = store.loadOrCreateInstallId()
+let id2 = store.loadOrCreateInstallId()
+expect(id1 == id2 && XCLoomPatchChainMeta.isValidCanonicalUUID(id1), "install_id must persist as canonical uppercase UUID: \(id1)")
+
+// 2. PatchChainMeta validation (strict uppercase UUID, 64 lowercase hex sha, gen >= 1, parent < gen).
+let validUuid = "11223344-5566-7788-99AA-BBCCDDEEFF00"
+let sha1 = String(repeating: "a", count: 64)
+let sha2 = String(repeating: "b", count: 64)
+expect(XCLoomPatchChainMeta(baselineUuid: validUuid, gen: 1, parentGen: 0, patchSha256: sha1).isValid, "valid meta")
+expect(!XCLoomPatchChainMeta(baselineUuid: validUuid.lowercased(), gen: 1, parentGen: 0, patchSha256: sha1).isValid, "lowercase uuid must fail")
+expect(!XCLoomPatchChainMeta(baselineUuid: validUuid, gen: 0, parentGen: 0, patchSha256: sha1).isValid, "gen 0 must fail")
+expect(!XCLoomPatchChainMeta(baselineUuid: validUuid, gen: 2, parentGen: 2, patchSha256: sha1).isValid, "parent == gen must fail")
+expect(!XCLoomPatchChainMeta(baselineUuid: validUuid, gen: 1, parentGen: 0, patchSha256: "ABC").isValid, "short sha must fail")
+
+// 3. Transient vs permanent open failure classification (I2).
+expect(xcloomIsTransientOpenFailure(URLError(.timedOut)), "URLError.timedOut must be transient")
+expect(xcloomIsTransientOpenFailure(XCLoomTunnelError.httpError(502, "bad gateway")), "HTTP 502 must be transient")
+expect(xcloomIsTransientOpenFailure(XCLoomTunnelError.httpError(429, "rate limited")), "HTTP 429 must be transient")
+expect(!xcloomIsTransientOpenFailure(XCLoomTunnelError.httpError(404, "not found")), "HTTP 404 must not be transient")
+expect(!xcloomIsTransientOpenFailure(XCLoomTunnelError.aeadAuthenticationFailed), "AEAD failure must not be transient")
+
+// 4. Persisted ordered chain + stale baseline cleanup + 3-strike crash rollback (I3).
+let oldUuid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+_ = store.stagePatchFile(baselineUuid: oldUuid, gen: 1, data: Data("old".utf8))
+_ = store.commitEntry(baselineUuid: oldUuid, gen: 1, parentGen: 0, sha256: sha1, fileName: "gen_1.dylib")
+
+let p1 = store.stagePatchFile(baselineUuid: validUuid, gen: 1, data: Data("patch1".utf8))
+let p2 = store.stagePatchFile(baselineUuid: validUuid, gen: 2, data: Data("patch2".utf8))
+expect(p1 != nil && p2 != nil, "staging chain patches")
+expect(store.commitEntry(baselineUuid: validUuid, gen: 1, parentGen: 0, sha256: sha1, fileName: "gen_1.dylib"), "commit gen 1")
+expect(store.commitEntry(baselineUuid: validUuid, gen: 2, parentGen: 1, sha256: sha2, fileName: "gen_2.dylib"), "commit gen 2")
+
+store.pruneOtherBaselines(keeping: validUuid)
+expect(!FileManager.default.fileExists(atPath: store.baselineDirURL(for: oldUuid).path), "stale baseline must be pruned")
+expect(FileManager.default.fileExists(atPath: store.baselineDirURL(for: validUuid).path), "active baseline must survive")
+
+// Simulate 3 consecutive crashes during cold-launch replay:
+// Launch 1: replayInProgress false -> true (crashCount = 0), returns [1, 2]
+let r1 = store.beginColdLaunchReplay(baselineUuid: validUuid)
+expect(!r1.rolledBackDueToCrashes && r1.entriesToReplay.map(\.gen) == [1, 2] && r1.crashCount == 0, "launch 1 replay")
+// Crash before markReplayHealthy! Launch 2 -> crashCount = 1
+let r2 = store.beginColdLaunchReplay(baselineUuid: validUuid)
+expect(!r2.rolledBackDueToCrashes && r2.crashCount == 1, "launch 2 replay")
+// Crash again! Launch 3 -> crashCount = 2
+let r3 = store.beginColdLaunchReplay(baselineUuid: validUuid)
+expect(!r3.rolledBackDueToCrashes && r3.crashCount == 2, "launch 3 replay")
+// Crash a 3rd time! Launch 4 -> consecutiveLaunchCrashes == 3 -> rollback & wipe!
+let r4 = store.beginColdLaunchReplay(baselineUuid: validUuid)
+expect(r4.rolledBackDueToCrashes && r4.entriesToReplay.isEmpty && r4.crashCount == 3, "launch 4 must roll back after 3 crashes")
+expect(store.readManifest(for: validUuid) == nil, "rolled-back manifest must be wiped")
+
+// 5. DeviceState contract check
+let ds = XCLoomHotAgent.shared.currentDeviceState()
+expect(ds.schemaVersion == 1, "schema_version == 1")
+expect(XCLoomPatchChainMeta.isValidCanonicalUUID(ds.baselineUuid), "baseline_uuid canonical uppercase")
+expect(XCLoomPatchChainMeta.isValidCanonicalUUID(ds.processEpoch), "process_epoch canonical uppercase")
+expect(ds.appliedGen == 0 && !ds.foreignPatches, "clean initial device state")
+
+// 6. P0-6: Keychain rotated room must NOT be clobbered by stale env on cold launch
+let rotatedSecret = (0..<16).map { String(format: "%02x", ($0 * 17 + 3) & 0xff) }.joined()
+let rotated = XCLoomTunnelPairingConfig(
+    relayUrl: "https://relay.example.com",
+    roomId: "rm_rotated_newer",
+    roomToken: "rtk_rotated",
+    pairSecret: rotatedSecret,
+    hostPubkeyB64: nil
+)
+expect(XCLoomAgentStore.shared.savePairingConfig(rotated), "save rotated room")
+let (resolved, problem) = XCLoomHotAgent.resolveTunnelPairingConfig()
+expect(problem == nil && resolved?.roomId == "rm_env_initial", "env config returned when explicit env set")
+let persistedAfter = XCLoomAgentStore.shared.loadPairingConfig()
+expect(persistedAfter?.roomId == "rm_rotated_newer", "Keychain rotated room must NOT be clobbered by env room")
+
+// 7. Zero-intrusion URLSession proof: even with branch_runtime.c linked into the hot kernel,
+//    normal launch (no XCLOOM_API_BASE_URL / XCLOOM_BRANCH_BACKEND_URL) MUST NOT register
+//    XCLoomBranchApiRewriteProtocol or swizzle NSURLSessionConfiguration.
+expect(objc_getClass("XCLoomBranchApiRewriteProtocol") == nil, "branch_runtime.c constructor must NOT register XCLoomBranchApiRewriteProtocol at normal launch")
+let defaultProtos = (URLSessionConfiguration.default.protocolClasses ?? []).map { NSStringFromClass($0) }
+expect(!defaultProtos.contains(where: { $0.contains("XCLoom") }), "URLSessionConfiguration.default must not be swizzled at launch: \(defaultProtos)")
+
+print("KERNEL_HARDENING_OK")
+"#;
+    fs::write(&main_swift, driver).unwrap();
+
+    let branch_c = td.path().join("xcloom_branch_runtime.c");
+    let branch_o = td.path().join("xcloom_branch_runtime.o");
+    fs::write(
+        &branch_c,
+        include_str!("../../../xcloom-branches/runtime/branch_runtime.c"),
+    )
+    .unwrap();
+    let cc = std::process::Command::new("/usr/bin/xcrun")
+        .args(["clang", "-c", "-O2", "-fno-objc-arc", "-x", "objective-c"])
+        .arg(&branch_c)
+        .arg("-o")
+        .arg(&branch_o)
+        .output()
+        .expect("compile branch_runtime.c for macos kernel test");
+    assert!(
+        cc.status.success(),
+        "compiling branch_runtime.c for macos kernel test failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let build = std::process::Command::new("/usr/bin/xcrun")
+        .args([
+            "swiftc",
+            "-swift-version",
+            "6",
+            "-DDEBUG",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "Security",
+            "-framework",
+            "Network",
+            "-framework",
+            "CryptoKit",
+            "-framework",
+            "QuartzCore",
+            "-lcompression",
+            "-lobjc",
+        ])
+        .arg(&kernel_swift)
+        .arg(&main_swift)
+        .arg(&branch_o)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile hot_kernel_swift test harness");
+    assert!(
+        build.status.success(),
+        "compiling hot_kernel_swift test harness failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let agent_state = td.path().join("agent_state");
+    fs::create_dir_all(&agent_state).unwrap();
+    let env_secret: String = (0u8..16)
+        .map(|i| format!("{:02x}", i.wrapping_mul(19).wrapping_add(7)))
+        .collect();
+    let run = std::process::Command::new(&bin)
+        .env("TEST_TMP_DIR", td.path())
+        .env("XCLOOM_AGENT_STATE_DIR", &agent_state)
+        .env("XCLOOM_TUNNEL_URL", "https://relay.example.com")
+        .env("XCLOOM_ROOM_ID", "rm_env_initial")
+        .env("XCLOOM_ROOM_TOKEN", "rtk_env")
+        .env("XCLOOM_PAIR_SECRET", &env_secret)
+        .output()
+        .expect("run hot_kernel_swift test harness");
+    assert!(
+        run.status.success(),
+        "hot_kernel_swift test harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("KERNEL_HARDENING_OK"));
 }
 
 #[test]
@@ -825,14 +1126,30 @@ fn hot_agent_swiftui_accessibility_tree_and_action_dispatch_contract() {
 
 /// Runtime files in `XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT` order. Every `.swift` file under
 /// `runtime/hot_agent_*` must be listed here and embedded, so a split file cannot drop out.
-const HOT_AGENT_PARTS: [(&str, &str); 14] = [
+const HOT_AGENT_PARTS: [(&str, &str); 15] = [
     (
         "hot_agent_core.swift",
         include_str!("../../runtime/hot_agent_core.swift"),
     ),
     (
+        "hot_agent_kernel_state.swift",
+        include_str!("../../runtime/hot_agent_kernel_state.swift"),
+    ),
+    (
         "hot_agent_branches.swift",
         include_str!("../../runtime/hot_agent_branches.swift"),
+    ),
+    (
+        "hot_agent_tunnel_lifecycle.swift",
+        include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
+    ),
+    (
+        "hot_agent_link.swift",
+        include_str!("../../runtime/hot_agent_link.swift"),
+    ),
+    (
+        "hot_agent_e2ee_client.swift",
+        include_str!("../../runtime/hot_agent_e2ee_client.swift"),
     ),
     (
         "hot_agent_edge_handle.swift",
@@ -870,18 +1187,6 @@ const HOT_AGENT_PARTS: [(&str, &str); 14] = [
         "hot_agent_pair_code.swift",
         include_str!("../../runtime/hot_agent_pair_code.swift"),
     ),
-    (
-        "hot_agent_tunnel_lifecycle.swift",
-        include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
-    ),
-    (
-        "hot_agent_link.swift",
-        include_str!("../../runtime/hot_agent_link.swift"),
-    ),
-    (
-        "hot_agent_e2ee_client.swift",
-        include_str!("../../runtime/hot_agent_e2ee_client.swift"),
-    ),
 ];
 
 #[test]
@@ -907,8 +1212,19 @@ fn hot_agent_swift_embeds_every_runtime_part_in_order() {
         "every runtime/hot_agent_*.swift file must be embedded"
     );
 
-    // The `.dev` UI parts sit inside the agent's `#if DEBUG` and each closes its own UIKit guard.
-    for (name, src) in &HOT_AGENT_PARTS[3..9] {
+    // The `.dev` UI parts sit inside the overlay's `#if DEBUG` and each closes its own UIKit guard.
+    for (name, src) in HOT_AGENT_PARTS.iter().filter(|(n, _)| {
+        matches!(
+            *n,
+            "hot_agent_dev_style.swift"
+                | "hot_agent_dev_overlay.swift"
+                | "hot_agent_dev_controller.swift"
+                | "hot_agent_dev_sheets.swift"
+                | "hot_agent_dev_pin.swift"
+                | "hot_agent_dev_pin_queue.swift"
+                | "hot_agent_bento_ui.swift"
+        )
+    }) {
         assert_eq!(
             src.matches("#if canImport(UIKit) && !os(watchOS)").count(),
             1,
@@ -926,9 +1242,26 @@ fn dev_overlay_motion_and_materials_go_through_the_style_module() {
     // Reduce Motion and Reduce Transparency are applied in hot_agent_dev_style.swift, so the other
     // `.dev` UI files must not start springs, blurs, glass or sheet animations of their own.
     let compact = |src: &str| src.split_whitespace().collect::<String>();
-    let style = compact(HOT_AGENT_PARTS[3].1);
+    let style = compact(
+        HOT_AGENT_PARTS
+            .iter()
+            .find(|(n, _)| *n == "hot_agent_dev_style.swift")
+            .expect("hot_agent_dev_style.swift present")
+            .1,
+    );
     assert!(style.contains("UIView.animate(springDuration:"));
-    for (name, src) in HOT_AGENT_PARTS[4..11].iter() {
+    for (name, src) in HOT_AGENT_PARTS.iter().filter(|(n, _)| {
+        matches!(
+            *n,
+            "hot_agent_dev_overlay.swift"
+                | "hot_agent_dev_controller.swift"
+                | "hot_agent_dev_sheets.swift"
+                | "hot_agent_dev_pin.swift"
+                | "hot_agent_dev_pin_queue.swift"
+                | "hot_agent_bento_ui.swift"
+                | "hot_agent_pair_code.swift"
+        )
+    }) {
         let src = compact(src);
         for raw in [
             "UIView.animate(springDuration:",
@@ -959,7 +1292,13 @@ fn dev_overlay_motion_and_materials_go_through_the_style_module() {
 
     // The pin composer is measured and placed in its pane (one side of a fold): it never rests
     // below the pane or the keyboard, and the placement math gets the pane, not the screen.
-    let pin = compact(HOT_AGENT_PARTS[7].1);
+    let pin = compact(
+        HOT_AGENT_PARTS
+            .iter()
+            .find(|(n, _)| *n == "hot_agent_dev_pin.swift")
+            .expect("hot_agent_dev_pin.swift present")
+            .1,
+    );
     for marker in [
         "composer.bottomAnchor.constraint(lessThanOrEqualTo:guide.bottomAnchor,constant:-8)",
         "composer.bottomAnchor.constraint(lessThanOrEqualTo:keyboardLayoutGuide.topAnchor,constant:-8)",
@@ -979,7 +1318,13 @@ fn dev_overlay_motion_and_materials_go_through_the_style_module() {
 
     // The fold card behaves like a form sheet: a modal card (pairing, busy send) ignores the
     // backdrop, and the card is placed again on every layout so a fold or rotation moves it.
-    let sheets = compact(HOT_AGENT_PARTS[6].1);
+    let sheets = compact(
+        HOT_AGENT_PARTS
+            .iter()
+            .find(|(n, _)| *n == "hot_agent_dev_sheets.swift")
+            .expect("hot_agent_dev_sheets.swift present")
+            .1,
+    );
     let tap_at = sheets
         .find("@objcprivatefunconBackdropTap(){")
         .expect("onBackdropTap");
