@@ -83,6 +83,15 @@ fn all_kinds() -> Vec<LiveEventKind> {
             saved: Some(serde_json::json!({"kind": "voice_pin"})),
             rejected: None,
         },
+        LiveEventKind::DeviceCrash {
+            crash_id: "4B1D3D1A-1F57-4C3B-9D6B-111111111111-1".into(),
+            verdict: "crashed".into(),
+            top_frame: Some("Demo.Card.body.getter (Card.swift:42)".into()),
+            top_frame_patch_gen: Some(3),
+            applied_gen: 3,
+            json_path: "/tmp/a/crashes/x.json".into(),
+            summary: "crash: SIGSEGV in patch 3".into(),
+        },
         LiveEventKind::Summary(LiveSummary {
             applied: 1,
             ..LiveSummary::default()
@@ -104,8 +113,10 @@ fn every_event_is_one_line_with_schema_version_and_name_and_round_trips() {
         "apply_failed",
         "apply_noop",
         "device_artifact",
+        "device_crash",
         "summary",
     ];
+    assert_eq!(all_kinds().len(), names.len());
     for (kind, name) in all_kinds().into_iter().zip(names) {
         let ev = LiveEvent::new(1_700_000_000_000, kind);
         let line = ev.to_line().unwrap();
@@ -195,4 +206,9 @@ fn terminal_lines_say_the_old_code_keeps_running_on_failures() {
         .unwrap()
         .starts_with("[ota] failed"));
     assert!(render_event_line(&kinds[0]).is_none());
+    let crash = render_event_line(&kinds[11]).unwrap();
+    assert_eq!(
+        crash,
+        "[device] crash: SIGSEGV in patch 3 | /tmp/a/crashes/x.json"
+    );
 }

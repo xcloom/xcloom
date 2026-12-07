@@ -17,6 +17,7 @@ fn ev(seq: u64) -> ArtifactEventLine {
         hit_label: None,
         voice_path: None,
         meta_path: None,
+        txt_path: None,
         key_file: None,
         source_tag: None,
         view_type: None,

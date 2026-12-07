@@ -101,6 +101,26 @@ pub struct LiveSessionState {
     /// right after it.
     pub events_offset: u64,
     pub updated_at_ms: u64,
+    /// The last crash the device reported in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_crash: Option<LastCrash>,
+}
+
+/// A crash report the device sent, as `state.json` and the `device_crash` event show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastCrash {
+    pub crash_id: String,
+    /// `crashed` or `foreground_termination`.
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_frame_patch_gen: Option<u64>,
+    pub applied_gen: u64,
+    pub json_path: String,
+    pub summary: String,
+    /// Unix milliseconds when this host saved the report.
+    pub at_ms: u64,
 }
 
 pub fn write_state(paths: &LiveSessionPaths, state: &LiveSessionState) -> Result<()> {

@@ -1602,6 +1602,7 @@ async fn execute_preview_internal_impl(
                 output: crate::preview_live::LiveOutput::for_json(opts.json),
                 stop_rx: None,
                 on_feedback: opts.on_feedback.clone(),
+                device_udid: opts.device_udid.clone(),
                 session_lock: eager_session_lock.take(),
             };
             if background_for_mcp {
@@ -1843,6 +1844,7 @@ async fn execute_preview_internal_impl(
                 output: crate::preview_live::LiveOutput::for_json(opts.json),
                 stop_rx: None,
                 on_feedback: opts.on_feedback.clone(),
+                device_udid: opts.device_udid.clone(),
                 session_lock: eager_session_lock.take(),
             })
         }

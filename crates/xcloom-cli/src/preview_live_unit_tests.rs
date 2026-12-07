@@ -114,7 +114,7 @@ fn device_answers_are_read_with_their_state_and_refusal_stage() {
 
 #[test]
 fn unsolicited_state_reports_are_told_apart_from_receipts_and_artifacts() {
-    for kind in ["hello", "heartbeat", "state_sync", "ota_prompted"] {
+    for kind in ["hello", "heartbeat", "state_sync", "custom_status"] {
         let msg = json!({"ok": true, "ack_seq": 0, "kind": kind, "device_state": state_json(3)});
         let parsed = parse_device_state_payload(msg.to_string().as_bytes());
         assert_eq!(parsed.unwrap().unwrap().applied_gen, 3, "{kind}");

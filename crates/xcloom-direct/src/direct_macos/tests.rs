@@ -5959,6 +5959,68 @@ fn deferred_index_additions_keep_a_new_file_in_every_patch_until_committed() {
         .contains("Sources/Other.swift"));
 }
 
+/// With `keep_objects` a patch's `.o` files outlive the link (the dylib's debug map points at
+/// them) and are listed in the result; without it none is left behind.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn kept_patch_objects_outlive_the_link_and_are_listed() {
+    let td = tempfile::tempdir().unwrap();
+    let (repo, work_dir, _cache) = build_cancel_hot_app(td.path());
+    let patch = |keep: bool, n: i32| {
+        fs::write(repo.join("Sources/App.swift"), cancel_hot_app_src(n)).unwrap();
+        build_direct_hot_dylib(&DirectHotPatchOptions {
+            run: HotRunControl {
+                keep_objects: keep,
+                ..Default::default()
+            },
+            work_dir: work_dir.clone(),
+            file_path: repo.join("Sources/App.swift"),
+            scheme_or_target: None,
+            platform: Some("ios-simulator".into()),
+            out_dylib: None,
+            developer_dir: None,
+            team_id: String::new(),
+            signing_material: SigningMaterial::AdHoc,
+        })
+        .expect("hot patch")
+    };
+    // Patch objects in `hot/`; the cached rebind constructor object is not one of them.
+    let patch_objects = || {
+        let mut v: Vec<PathBuf> = fs::read_dir(work_dir.join("hot"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|e| e == "o")
+                    && !p
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("xcloom_hot_rebind_")
+            })
+            .collect();
+        v.sort();
+        v
+    };
+
+    let plain = patch(false, 2);
+    assert!(plain.object_paths.is_empty());
+    assert!(patch_objects().is_empty());
+
+    let kept = patch(true, 3);
+    assert!(!kept.object_paths.is_empty());
+    // The work dir may be reached through a symlink (`/var` -> `/private/var`).
+    let canonical = |paths: Vec<PathBuf>| {
+        let mut v: Vec<PathBuf> = paths.iter().map(|p| fs::canonicalize(p).unwrap()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        canonical(patch_objects()),
+        canonical(kept.object_paths.clone())
+    );
+}
+
 #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
 #[test]
 fn direct_macos_prewarm_build_and_hot_swiftui_share_single_pcm_bucket_oracle() {

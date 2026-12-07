@@ -15,6 +15,7 @@ fn ev(seq: u64, summary: &str, note: Option<&str>, shot: Option<&str>) -> Artifa
         hit_label: None,
         voice_path: None,
         meta_path: None,
+        txt_path: None,
         key_file: None,
         source_tag: Some("Views/Cart.swift:42".into()),
         view_type: None,
@@ -249,4 +250,28 @@ fn a_capped_reply_moves_the_cursor_only_past_what_it_kept() {
     // An entry that lost all its events moves nothing.
     reply["device_feedback"][0]["events"] = json!([]);
     assert_eq!(delivered_through(&reply["device_feedback"][0]), None);
+}
+
+#[test]
+fn crash_events_render_with_crash_wording_report_path_and_crash_wait_command() {
+    let dir = PathBuf::from("/art");
+    let mut crash = ev(4, "crash (SIGSEGV) in patch 2", None, None);
+    crash.kind = ArtifactEventKind::Crash;
+    crash.artifact_kind = "crash_report".into();
+    crash.artifact_path = PathBuf::from("crashes/E-1.json");
+    crash.txt_path = Some(PathBuf::from("crashes/E-1.txt"));
+    let text = render_context(&[UnreadFeedback {
+        artifacts_dir: dir,
+        events: vec![crash],
+        not_shown: 0,
+        seen_through: 4,
+    }])
+    .unwrap();
+    assert!(text.contains("new crash report(s)"), "{text}");
+    assert!(!text.contains("circled these"), "{text}");
+    assert!(
+        text.contains("crash report: /art/crashes/E-1.txt"),
+        "{text}"
+    );
+    assert!(text.contains("--for crash --since-seq 4"), "{text}");
 }

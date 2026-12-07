@@ -880,7 +880,7 @@ fn mcp_tools_schema_edge_and_verify() -> Vec<Value> {
         },
         {
             "name": "xcloom_tunnel",
-            "description": "End-to-end encrypted tunnel between this machine and an app on a phone, through a relay, for pushing hot-reload code (`push_dylib`). `start` opens a room, `approve` saves an approved paired device key fingerprint for the room, `stop` closes it, `status` reports it, `wait` blocks until the device pairs, reaches a seq, or sends a Circle & Pin note or 15 s trace that `xcloom preview --live` saved. External: `start` opens a network endpoint and `push_dylib` loads new code into the running app.",
+            "description": "End-to-end encrypted tunnel between this machine and an app on a phone, through a relay, for pushing hot-reload code (`push_dylib`). `start` opens a room, `approve` saves an approved paired device key fingerprint for the room, `stop` closes it, `status` reports it, `wait` blocks until the device pairs, reaches a seq, or sends a Circle & Pin note, 15 s trace or crash report that `xcloom preview --live` saved. External: `start` opens a network endpoint and `push_dylib` loads new code into the running app.",
             "annotations": annotations("Device tunnel", false, true),
             "inputSchema": {
                 "type": "object",
@@ -904,8 +904,8 @@ fn mcp_tools_schema_edge_and_verify() -> Vec<Value> {
                     "wait": {"type": "boolean", "description": "Block until a device pairs with the room (and reaches `wait_seq` when given) before returning status (status)"},
                     "timeout": {"type": "integer", "description": "Maximum seconds to wait (status with `wait` or `wait_seq`, and action wait; default 300, 0 waits indefinitely)"},
                     "wait_seq": {"type": "integer", "description": "Block until room.device_cursor_seq >= N (status, implies `wait`; action wait with `for: ack`)"},
-                    "for": {"type": ["string", "array"], "items": {"type": "string", "enum": ["paired", "ack", "pin", "trace", "feedback", "any"]}, "description": "wait: events to wait for, an array or a comma-separated string: paired, ack (needs wait_seq), pin, trace, feedback (pin or trace), any (paired, pin or trace); default paired, or ack with wait_seq"},
-                    "since_seq": {"type": "integer", "description": "wait: only pin/trace events with a larger seq (default: the last event already saved, so each wait returns a new one)"},
+                    "for": {"type": ["string", "array"], "items": {"type": "string", "enum": ["paired", "ack", "pin", "trace", "crash", "feedback", "any"]}, "description": "wait: events to wait for, an array or a comma-separated string: paired, ack (needs wait_seq), pin, trace, crash (a crash report the .dev app sent), feedback (pin or trace), any (paired, pin, trace or crash); default paired, or ack with wait_seq"},
+                    "since_seq": {"type": "integer", "description": "wait: only pin/trace/crash events with a larger seq (default: the last event already saved, so each wait returns a new one)"},
                     "artifacts_dir": {"type": "string", "description": "wait: directory preview --live saves device artifacts and events.jsonl in (default: from the room state)"},
                     "dry_run": {"type": "boolean", "description": "Encrypt and measure without sending (push_dylib)"},
                     "no_wait_ack": {"type": "boolean", "description": "push_dylib: do not wait for the device's load receipt"},

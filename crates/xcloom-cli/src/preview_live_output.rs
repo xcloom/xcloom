@@ -55,6 +55,15 @@ pub(super) fn render_artifacts(
                 if *out == LiveOutput::Text {
                     println!("{}", artifacts::render_device_artifact_status_line(&event));
                 }
+                // A crash is its own event (`device_crash`), kept in `state.json` too.
+                if let Some(crash) = last_crash(&event) {
+                    let recorded = session.record_crash(crash)?;
+                    record.received_artifacts.push(*event);
+                    if *out == LiveOutput::Ndjson {
+                        out.emit_event(&recorded)?;
+                    }
+                    continue;
+                }
                 let saved = serde_json::to_value(&*event)?;
                 record.received_artifacts.push(*event);
                 LiveEventKind::DeviceArtifact {
@@ -78,6 +87,38 @@ pub(super) fn render_artifacts(
         }
     }
     Ok(())
+}
+
+/// The session's record of a saved crash report (`state.json` `last_crash`, `device_crash`);
+/// `None` for other artifacts.
+fn last_crash(
+    event: &artifacts::ReceivedDeviceArtifactEvent,
+) -> Option<xcloom_pack::live_preview::session_ipc::LastCrash> {
+    let artifacts::ReceivedDeviceArtifactEvent::Crash {
+        crash_id,
+        verdict,
+        json_path,
+        top_frame,
+        top_frame_patch_gen,
+        applied_gen,
+        summary,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(xcloom_pack::live_preview::session_ipc::LastCrash {
+        crash_id: crash_id.clone(),
+        verdict: artifacts::crash::verdict_name(verdict).to_string(),
+        top_frame: top_frame.clone(),
+        top_frame_patch_gen: *top_frame_patch_gen,
+        applied_gen: *applied_gen,
+        json_path: json_path.display().to_string(),
+        summary: summary.clone(),
+        at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+    })
 }
 
 /// Outcomes, install receipts and artifacts collected for [`LivePreviewLoopSummary`].

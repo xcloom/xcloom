@@ -56,3 +56,80 @@ fn a_chain_survives_a_restart_and_a_new_build_starts_over_without_reusing_genera
     assert_eq!(store.last_gen(), 9);
     assert_eq!(store.load(&uuid(2)).unwrap().1, 9);
 }
+
+/// Pruning a generation also deletes the object files its sidecar owns, and nothing else: not a
+/// directory, not a symlink's target, not another kind of file, not the files of a generation
+/// still in the chain.
+#[test]
+fn prune_deletes_the_regular_files_a_pruned_generation_owns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chain_dir = tmp.path().join("chain");
+    let objs = tmp.path().join("hot");
+    fs::create_dir_all(&objs).unwrap();
+    let store = ChainStore::new(&chain_dir);
+    let (mut chain, _) = store.load(&uuid(1)).unwrap();
+
+    let file = |name: &str| {
+        let p = objs.join(name);
+        fs::write(&p, name).unwrap();
+        p
+    };
+    let dropped_obj = file("a.o");
+    let kept_obj = file("b.o");
+    let target = file("target.o");
+    let link = objs.join("link.o");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let dir_entry = objs.join("dir.o");
+    fs::create_dir_all(&dir_entry).unwrap();
+    let missing = objs.join("gone.o");
+    let not_an_object = file("notes.txt");
+
+    let mut put = |generation: u64, owned: Vec<&Path>| {
+        let bytes = format!("patch {generation}").into_bytes();
+        let meta = chain
+            .plan_append(
+                generation,
+                &sha256_hex(&bytes),
+                bytes.len() as u64,
+                &SyncPolicy::default(),
+            )
+            .unwrap();
+        store
+            .put(
+                &meta,
+                &bytes,
+                &serde_json::json!({"index_additions": [], "owned_files": owned}),
+            )
+            .unwrap();
+        chain.append(&meta, bytes.len() as u64);
+    };
+    put(
+        1,
+        vec![
+            dropped_obj.as_path(),
+            link.as_path(),
+            dir_entry.as_path(),
+            missing.as_path(),
+            not_an_object.as_path(),
+        ],
+    );
+    put(2, vec![kept_obj.as_path()]);
+    store.save(Some(&chain), 2).unwrap();
+
+    // Keep only generation 2.
+    let mut keep = chain.clone();
+    keep.links.retain(|l| l.generation == 2);
+    store.prune(&keep).unwrap();
+
+    assert!(!dropped_obj.exists());
+    assert!(!chain_dir.join("1.dylib").exists());
+    assert!(!chain_dir.join("1.json").exists());
+    assert!(kept_obj.exists());
+    assert!(chain_dir.join("2.json").exists());
+    assert!(dir_entry.is_dir());
+    assert!(target.exists());
+    assert!(not_an_object.exists(), "only object files are deleted");
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(&link).is_ok());
+}

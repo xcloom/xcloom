@@ -132,6 +132,23 @@ pub enum LiveEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rejected: Option<serde_json::Value>,
     },
+    /// The `.dev` app reported that an earlier process of it crashed or was terminated in the
+    /// foreground; the report is saved at `json_path`.
+    DeviceCrash {
+        crash_id: String,
+        /// `crashed` or `foreground_termination`.
+        verdict: String,
+        /// The innermost frame, symbolicated; absent when nothing resolved it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_frame: Option<String>,
+        /// The hot patch generation the innermost frame is in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_frame_patch_gen: Option<u64>,
+        /// The newest patch the crashed process had loaded.
+        applied_gen: u64,
+        json_path: String,
+        summary: String,
+    },
     Summary(LiveSummary),
 }
 
@@ -337,6 +354,9 @@ pub fn render_event_line(kind: &LiveEventKind) -> Option<String> {
             one_line(error)
         ),
         K::ApplyNoop { request_id } => format!("apply {request_id}: nothing to apply"),
+        K::DeviceCrash {
+            summary, json_path, ..
+        } => format!("[device] {} | {json_path}", one_line(summary)),
     })
 }
 

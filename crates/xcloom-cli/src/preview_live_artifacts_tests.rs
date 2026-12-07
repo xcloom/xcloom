@@ -34,7 +34,7 @@ fn voice_pin_canonical_swift_payload_roundtrips_and_persists_safely() {
         "agent_session_id": "sess-99"
     });
     let raw = serde_json::to_vec(&wire).unwrap();
-    let disp = ingest_device_payload(td.path(), 7, &raw);
+    let disp = ingest_device_payload(td.path(), 7, &raw, &CrashContext::default());
     let DevicePayloadDisposition::Persisted(ev) = disp else {
         panic!("expected Persisted, got {disp:?}");
     };
@@ -146,7 +146,12 @@ fn voice_pin_batch_stores_every_comment_in_order() {
         "artifact",
         "batches go through the shared inbox like single pins"
     );
-    let disp = ingest_device_payload(td.path(), 11, &serde_json::to_vec(&wire).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        11,
+        &serde_json::to_vec(&wire).unwrap(),
+        &CrashContext::default(),
+    );
     let DevicePayloadDisposition::Persisted(ev) = disp else {
         panic!("expected Persisted, got {disp:?}");
     };
@@ -316,7 +321,12 @@ fn voice_pin_batch_refuses_bad_batches_and_writes_nothing() {
 
     for (name, wire, needle) in cases {
         let td = tempfile::tempdir().unwrap();
-        let disp = ingest_device_payload(td.path(), 3, &serde_json::to_vec(&wire).unwrap());
+        let disp = ingest_device_payload(
+            td.path(),
+            3,
+            &serde_json::to_vec(&wire).unwrap(),
+            &CrashContext::default(),
+        );
         let DevicePayloadDisposition::Rejected { kind, error, .. } = &disp else {
             panic!("{name}: expected Rejected, got {disp:?}");
         };
@@ -361,7 +371,12 @@ fn voice_pin_batch_cuts_long_routes_and_notes_and_keeps_every_comment() {
         "pin-batch-long",
         vec![long, batch_item("pin-short", 0.4, "Price wraps", None)],
     );
-    let disp = ingest_device_payload(td.path(), 21, &serde_json::to_vec(&wire).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        21,
+        &serde_json::to_vec(&wire).unwrap(),
+        &CrashContext::default(),
+    );
     let Some(ReceivedDeviceArtifactEvent::VoicePinBatch {
         json_path,
         count,
@@ -398,7 +413,12 @@ fn voice_pin_batch_cuts_long_routes_and_notes_and_keeps_every_comment() {
     single["kind"] = json!("voice_pin");
     single["branch_commit"] = json!("main");
     single["route"] = json!(route);
-    let disp = ingest_device_payload(td.path(), 22, &serde_json::to_vec(&single).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        22,
+        &serde_json::to_vec(&single).unwrap(),
+        &CrashContext::default(),
+    );
     let Some(ReceivedDeviceArtifactEvent::VoicePin {
         json_path,
         transcript,
@@ -431,7 +451,12 @@ fn voice_pin_batch_never_overwrites_or_removes_an_existing_memo() {
             batch_item("pin-old", 0.4, "reuses an id", Some(&m4a)),
         ],
     );
-    let disp = ingest_device_payload(td.path(), 31, &serde_json::to_vec(&wire).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        31,
+        &serde_json::to_vec(&wire).unwrap(),
+        &CrashContext::default(),
+    );
     let DevicePayloadDisposition::Rejected { kind, error, .. } = &disp else {
         panic!("expected Rejected, got {disp:?}");
     };
@@ -446,7 +471,12 @@ fn voice_pin_batch_never_overwrites_or_removes_an_existing_memo() {
         vec![batch_item("pin-1", 0.1, "one", None)],
     );
     assert!(matches!(
-        ingest_device_payload(td.path(), 32, &serde_json::to_vec(&first).unwrap()),
+        ingest_device_payload(
+            td.path(),
+            32,
+            &serde_json::to_vec(&first).unwrap(),
+            &CrashContext::default()
+        ),
         DevicePayloadDisposition::Persisted(_)
     ));
     let stored = fs::read(dir.join("pin-batch-once.json")).unwrap();
@@ -454,7 +484,12 @@ fn voice_pin_batch_never_overwrites_or_removes_an_existing_memo() {
         "pin-batch-once",
         vec![batch_item("pin-2", 0.2, "two", None)],
     );
-    let disp = ingest_device_payload(td.path(), 33, &serde_json::to_vec(&again).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        33,
+        &serde_json::to_vec(&again).unwrap(),
+        &CrashContext::default(),
+    );
     assert!(
         matches!(&disp, DevicePayloadDisposition::Rejected { error, .. } if error.contains("already stored")),
         "{disp:?}"
@@ -476,11 +511,11 @@ fn voice_pin_never_overwrites_a_stored_pin() {
         serde_json::to_vec(&v).unwrap()
     };
     assert!(matches!(
-        ingest_device_payload(td.path(), 1, &pin("first", false)),
+        ingest_device_payload(td.path(), 1, &pin("first", false), &CrashContext::default()),
         DevicePayloadDisposition::Persisted(_)
     ));
     let record = fs::read(dir.join("pin-once.json")).unwrap();
-    let disp = ingest_device_payload(td.path(), 2, &pin("second", true));
+    let disp = ingest_device_payload(td.path(), 2, &pin("second", true), &CrashContext::default());
     let DevicePayloadDisposition::Rejected { kind, error, .. } = &disp else {
         panic!("expected Rejected, got {disp:?}");
     };
@@ -499,7 +534,12 @@ fn voice_pin_never_overwrites_a_stored_pin() {
     let mut v = batch_item("pin-memo", 0.1, "n", Some(&m4a));
     v["kind"] = json!("voice_pin");
     v["branch_commit"] = json!("main");
-    let disp = ingest_device_payload(td.path(), 3, &serde_json::to_vec(&v).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        3,
+        &serde_json::to_vec(&v).unwrap(),
+        &CrashContext::default(),
+    );
     assert!(
         matches!(disp, DevicePayloadDisposition::Rejected { .. }),
         "{disp:?}"
@@ -535,7 +575,12 @@ fn voice_pin_stores_its_screenshot_and_hit_elements() {
     v["hit_element_id"] = json!("label:New Orders");
     v["hit_elements"] = hit_elements_wire();
     v["screenshot_jpeg_b64"] = json!(BASE64_STD.encode(&shot));
-    let disp = ingest_device_payload(td.path(), 4, &serde_json::to_vec(&v).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        4,
+        &serde_json::to_vec(&v).unwrap(),
+        &CrashContext::default(),
+    );
     let DevicePayloadDisposition::Persisted(ev) = &disp else {
         panic!("expected Persisted, got {disp:?}");
     };
@@ -594,7 +639,12 @@ fn voice_pin_batch_stores_one_screenshot_per_page() {
         {"route": "/Checkout", "indices": [1, 3], "jpeg_b64": BASE64_STD.encode(test_jpeg(1, 900))},
         {"route": "/Cart", "indices": [2], "jpeg_b64": BASE64_STD.encode(test_jpeg(2, 700))}
     ]);
-    let disp = ingest_device_payload(td.path(), 5, &serde_json::to_vec(&wire).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        5,
+        &serde_json::to_vec(&wire).unwrap(),
+        &CrashContext::default(),
+    );
     let Some(ReceivedDeviceArtifactEvent::VoicePinBatch {
         json_path,
         screenshot_paths,
@@ -684,7 +734,12 @@ fn pin_screenshots_are_refused_whole_and_rolled_back() {
     ];
     for (name, wire, needle) in cases {
         let td = tempfile::tempdir().unwrap();
-        let disp = ingest_device_payload(td.path(), 6, &serde_json::to_vec(&wire).unwrap());
+        let disp = ingest_device_payload(
+            td.path(),
+            6,
+            &serde_json::to_vec(&wire).unwrap(),
+            &CrashContext::default(),
+        );
         let DevicePayloadDisposition::Rejected { error, .. } = &disp else {
             panic!("{name}: expected Rejected, got {disp:?}");
         };
@@ -708,7 +763,12 @@ fn pin_screenshots_are_refused_whole_and_rolled_back() {
         {"indices": [1], "jpeg_b64": BASE64_STD.encode(test_jpeg(1, 50))},
         {"indices": [2], "jpeg_b64": BASE64_STD.encode(test_jpeg(2, 50))}
     ]));
-    let disp = ingest_device_payload(td.path(), 7, &serde_json::to_vec(&wire).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        7,
+        &serde_json::to_vec(&wire).unwrap(),
+        &CrashContext::default(),
+    );
     let DevicePayloadDisposition::Rejected { error, .. } = &disp else {
         panic!("expected Rejected, got {disp:?}");
     };
@@ -726,7 +786,12 @@ fn pin_screenshots_are_refused_whole_and_rolled_back() {
     create_private_dir_0700(&dir).unwrap();
     fs::write(dir.join("pin-bad.json"), b"{}").unwrap();
     let wire = single(BASE64_STD.encode(test_jpeg(1, 50)));
-    let disp = ingest_device_payload(td.path(), 8, &serde_json::to_vec(&wire).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        8,
+        &serde_json::to_vec(&wire).unwrap(),
+        &CrashContext::default(),
+    );
     assert!(
         matches!(disp, DevicePayloadDisposition::Rejected { .. }),
         "{disp:?}"
@@ -746,7 +811,12 @@ fn voice_pin_legacy_and_audioless_payloads_decode_and_reject_traversal() {
         "normalized_rect": {"x": 0.2, "y": 0.3, "width": 0.2, "height": 0.2},
         "note": "Make button larger"
     });
-    let disp = ingest_device_payload(td.path(), 2, &serde_json::to_vec(&legacy).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        2,
+        &serde_json::to_vec(&legacy).unwrap(),
+        &CrashContext::default(),
+    );
     assert!(matches!(
         persisted(&disp),
         Some(ReceivedDeviceArtifactEvent::VoicePin {
@@ -764,7 +834,12 @@ fn voice_pin_legacy_and_audioless_payloads_decode_and_reject_traversal() {
         "circle_norm_rect": {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2},
         "hit_element_id": "btn"
     });
-    let rej = ingest_device_payload(td.path(), 3, &serde_json::to_vec(&evil).unwrap());
+    let rej = ingest_device_payload(
+        td.path(),
+        3,
+        &serde_json::to_vec(&evil).unwrap(),
+        &CrashContext::default(),
+    );
     assert!(
         matches!(rej, DevicePayloadDisposition::Rejected { ref error, .. } if error.contains("traversal")),
         "expected traversal rejection, got {rej:?}"
@@ -821,7 +896,12 @@ fn repro_blackbox_xclr_canonical_swift_payload_seals_into_valid_unsealable_xclr_
         "capsule_payload_b64": BASE64_STD.encode(serde_json::to_vec(&inner_capsule).unwrap())
     });
 
-    let disp = ingest_device_payload(td.path(), 11, &serde_json::to_vec(&envelope).unwrap());
+    let disp = ingest_device_payload(
+        td.path(),
+        11,
+        &serde_json::to_vec(&envelope).unwrap(),
+        &CrashContext::default(),
+    );
     let Some(ReceivedDeviceArtifactEvent::ReproBlackboxXclr {
         capsule_id,
         capsule_path,
@@ -868,11 +948,16 @@ fn repro_blackbox_rejects_traversal_and_oversized_payloads() {
         "capsule_id": "../escape",
         "capsule_payload_b64": BASE64_STD.encode(b"{}")
     });
-    let rej = ingest_device_payload(td.path(), 4, &serde_json::to_vec(&evil).unwrap());
+    let rej = ingest_device_payload(
+        td.path(),
+        4,
+        &serde_json::to_vec(&evil).unwrap(),
+        &CrashContext::default(),
+    );
     assert!(matches!(rej, DevicePayloadDisposition::Rejected { .. }));
 
     let huge = vec![b'a'; MAX_DEVICE_ARTIFACT_ENVELOPE_BYTES + 1];
-    let rej2 = ingest_device_payload(td.path(), 5, &huge);
+    let rej2 = ingest_device_payload(td.path(), 5, &huge, &CrashContext::default());
     assert!(matches!(
         rej2,
         DevicePayloadDisposition::Rejected { ref kind, .. } if kind == "oversized"

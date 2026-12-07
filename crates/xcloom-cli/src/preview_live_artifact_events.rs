@@ -1,11 +1,12 @@
 //! `events.jsonl`: an append-only index of the device artifacts persisted in one artifacts
-//! directory, so `xcloom tunnel wait --for pin|trace|feedback` can wait for the next one without
-//! touching the relay or the E2EE session.
+//! directory, so `xcloom tunnel wait --for pin|trace|crash|feedback` can wait for the next one
+//! without touching the relay or the E2EE session.
 //!
 //! - One JSON line per persisted `voice_pin` or `voice_pin_batch` (`kind: "pin"`; a batch's line
-//!   carries `item_count`) or `repro_blackbox_xclr` (`kind: "trace"`), appended by [`append_artifact_event`] only after the artifact files are on
-//!   disk. Lines hold paths, ids, the source tag, the note text and a summary; never key material,
-//!   room tokens or pair secrets.
+//!   carries `item_count`), `repro_blackbox_xclr` (`kind: "trace"`) or `crash_report`
+//!   (`kind: "crash"`), appended by [`append_artifact_event`] only after the artifact files are
+//!   on disk. Lines hold paths, ids, the source tag, the note text and a summary; never key
+//!   material, room tokens or pair secrets.
 //! - `seq` is the line's position in this log (1, 2, ...), assigned under an exclusive `flock`
 //!   on the log, so it grows even when several rooms or host tools write the same directory.
 //!   `tunnel_seq` is the relay sequence the payload arrived with.
@@ -33,6 +34,8 @@ pub(crate) enum ArtifactEventKind {
     Pin,
     /// Capture 15s Trace (`repro_blackbox_xclr`).
     Trace,
+    /// An earlier process of the `.dev` app crashed (`crash_report`).
+    Crash,
 }
 
 /// One line of `events.jsonl`.
@@ -61,6 +64,9 @@ pub(crate) struct ArtifactEventLine {
     pub(crate) voice_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) meta_path: Option<PathBuf>,
+    /// A crash's short text summary (`crashes/<id>.txt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) txt_path: Option<PathBuf>,
     /// Path of the session key that opens a host-sealed trace capsule (the path, not the key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key_file: Option<PathBuf>,
@@ -146,6 +152,7 @@ pub(crate) fn artifact_event_line(ev: &ReceivedDeviceArtifactEvent) -> ArtifactE
                 hit_label: hit_label.clone(),
                 voice_path: audio_path.clone(),
                 meta_path: None,
+                txt_path: None,
                 key_file: None,
                 source_tag,
                 view_type: matched_view_type.clone(),
@@ -200,6 +207,7 @@ pub(crate) fn artifact_event_line(ev: &ReceivedDeviceArtifactEvent) -> ArtifactE
                 // The memos are listed per comment in the batch file.
                 voice_path: None,
                 meta_path: None,
+                txt_path: None,
                 key_file: None,
                 source_tag: source_tag.clone(),
                 view_type: view_type.clone(),
@@ -232,6 +240,7 @@ pub(crate) fn artifact_event_line(ev: &ReceivedDeviceArtifactEvent) -> ArtifactE
             hit_label: None,
             voice_path: None,
             meta_path: Some(meta_path.clone()),
+            txt_path: None,
             key_file: key_file.clone(),
             source_tag: None,
             view_type: None,
@@ -246,6 +255,34 @@ pub(crate) fn artifact_event_line(ev: &ReceivedDeviceArtifactEvent) -> ArtifactE
                 ),
                 count_of(*redacted_count, "value redacted", "values redacted"),
             ),
+            persisted_at_ms: 0,
+        },
+        ReceivedDeviceArtifactEvent::Crash {
+            seq,
+            crash_id,
+            json_path,
+            txt_path,
+            summary,
+            ..
+        } => ArtifactEventLine {
+            seq: 0,
+            kind: ArtifactEventKind::Crash,
+            artifact_kind: "crash_report".to_string(),
+            tunnel_seq: *seq,
+            id: crash_id.clone(),
+            artifact_path: json_path.clone(),
+            item_count: None,
+            screenshot_path: None,
+            screenshot_paths: Vec::new(),
+            hit_label: None,
+            voice_path: None,
+            meta_path: None,
+            txt_path: Some(txt_path.clone()),
+            key_file: None,
+            source_tag: None,
+            view_type: None,
+            note: None,
+            summary: summary.chars().take(MAX_NOTE_CHARS).collect(),
             persisted_at_ms: 0,
         },
     }
@@ -271,20 +308,15 @@ pub(crate) fn artifact_event_baseline(events: &[ArtifactEventLine]) -> u64 {
     events.iter().map(|e| e.seq).max().unwrap_or(0)
 }
 
-/// The first event (lowest `seq`) after `since_seq` whose kind is wanted.
-pub(crate) fn match_next_artifact_event(
-    events: &[ArtifactEventLine],
-    want_pin: bool,
-    want_trace: bool,
+/// The first event (lowest `seq`) after `since_seq` whose kind is in `wanted`.
+pub(crate) fn match_next_artifact_event<'a>(
+    events: &'a [ArtifactEventLine],
+    wanted: &[ArtifactEventKind],
     since_seq: u64,
-) -> Option<&ArtifactEventLine> {
+) -> Option<&'a ArtifactEventLine> {
     events
         .iter()
-        .filter(|e| e.seq > since_seq)
-        .filter(|e| match e.kind {
-            ArtifactEventKind::Pin => want_pin,
-            ArtifactEventKind::Trace => want_trace,
-        })
+        .filter(|e| e.seq > since_seq && wanted.contains(&e.kind))
         .min_by_key(|e| e.seq)
 }
 

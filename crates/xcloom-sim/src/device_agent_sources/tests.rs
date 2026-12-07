@@ -1126,7 +1126,7 @@ fn hot_agent_swiftui_accessibility_tree_and_action_dispatch_contract() {
 
 /// Runtime files in `XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT` order. Every `.swift` file under
 /// `runtime/hot_agent_*` must be listed here and embedded, so a split file cannot drop out.
-const HOT_AGENT_PARTS: [(&str, &str); 15] = [
+const HOT_AGENT_PARTS: [(&str, &str); 16] = [
     (
         "hot_agent_core.swift",
         include_str!("../../runtime/hot_agent_core.swift"),
@@ -1134,6 +1134,10 @@ const HOT_AGENT_PARTS: [(&str, &str); 15] = [
     (
         "hot_agent_kernel_state.swift",
         include_str!("../../runtime/hot_agent_kernel_state.swift"),
+    ),
+    (
+        "hot_agent_crash_recorder.swift",
+        include_str!("../../runtime/hot_agent_crash_recorder.swift"),
     ),
     (
         "hot_agent_branches.swift",

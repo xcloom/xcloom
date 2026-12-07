@@ -1069,3 +1069,32 @@ fn timeout_rejections_retain_chain_link_and_report_timeout_phase_on_exhaustion()
         "expected timeout detail, got: {error}"
     );
 }
+
+/// A crash the caller saved reaches `events.ndjson` as `device_crash` and stays in `state.json`
+/// as `last_crash`.
+#[test]
+fn a_recorded_crash_is_logged_and_kept_in_the_session_state() {
+    let mut h = harness(World::default());
+    let crash = session_ipc::LastCrash {
+        crash_id: "E-1".into(),
+        verdict: "crashed".into(),
+        top_frame: Some("V.body.getter (V.swift:3)".into()),
+        top_frame_patch_gen: Some(2),
+        applied_gen: 2,
+        json_path: "/a/crashes/E-1.json".into(),
+        summary: "crash: SIGSEGV in patch 2".into(),
+        at_ms: 7,
+    };
+    let ev = h.session.record_crash(crash.clone()).unwrap();
+    assert!(matches!(
+        &ev.kind,
+        LiveEventKind::DeviceCrash { crash_id, top_frame_patch_gen: Some(2), .. } if crash_id == "E-1"
+    ));
+    let paths = LiveSessionPaths::in_dir(h.session_dir.clone());
+    let (logged, _) = session_ipc::read_events_from(&paths.events, 0).unwrap();
+    assert_eq!(logged.last(), Some(&ev));
+    assert_eq!(
+        session_ipc::read_state(&paths).unwrap().last_crash,
+        Some(crash)
+    );
+}

@@ -16,26 +16,33 @@ fn targets(argv: &[&str]) -> std::result::Result<WaitTargets, String> {
 
 #[test]
 fn for_flag_defaults_aliases_and_repeats() {
-    let t = |paired, ack_seq, pin, trace| WaitTargets {
+    let t = |paired, ack_seq, pin, trace, crash| WaitTargets {
         paired,
         ack_seq,
         pin,
         trace,
+        crash,
     };
-    let cases: [(&[&str], WaitTargets); 8] = [
-        (&[], t(true, None, false, false)),
-        (&["--wait-seq", "7"], t(false, Some(7), false, false)),
-        (&["--for", "pin"], t(false, None, true, false)),
-        (&["--for", "feedback"], t(false, None, true, true)),
-        (&["--for", "any"], t(true, None, true, true)),
-        (&["--for", "pin,trace"], t(false, None, true, true)),
+    let cases: [(&[&str], WaitTargets); 10] = [
+        (&[], t(true, None, false, false, false)),
+        (&["--wait-seq", "7"], t(false, Some(7), false, false, false)),
+        (&["--for", "pin"], t(false, None, true, false, false)),
+        // `feedback` is what a person sends; a crash is not part of it.
+        (&["--for", "feedback"], t(false, None, true, true, false)),
+        (&["--for", "any"], t(true, None, true, true, true)),
+        (&["--for", "crash"], t(false, None, false, false, true)),
+        (
+            &["--for", "crash", "--since-seq", "3"],
+            t(false, None, false, false, true),
+        ),
+        (&["--for", "pin,trace"], t(false, None, true, true, false)),
         (
             &["--for", "paired", "--for", "trace"],
-            t(true, None, false, true),
+            t(true, None, false, true, false),
         ),
         (
             &["--for", "ack,pin", "--wait-seq", "3", "--since-seq", "2"],
-            t(false, Some(3), true, false),
+            t(false, Some(3), true, false, false),
         ),
     ];
     for (argv, want) in cases {
@@ -83,6 +90,7 @@ fn tunnel_help_lists_wait_and_the_full_cli_parses_it() {
                 "--timeout",
                 "--json",
                 "feedback",
+                "crash",
             ] {
                 assert!(help.contains(flag), "{flag} missing from:\n{help}");
             }
@@ -125,6 +133,8 @@ fn mcp_options_parse_like_the_cli() {
     let o: TunnelWaitOptions =
         serde_json::from_value(json!({"for": ["feedback", "paired"]})).unwrap();
     assert_eq!(o.for_events, [WaitFor::Feedback, WaitFor::Paired]);
+    let o: TunnelWaitOptions = serde_json::from_value(json!({"for": "crash"})).unwrap();
+    assert_eq!(o.for_events, [WaitFor::Crash]);
     let o: TunnelWaitOptions = serde_json::from_value(json!({})).unwrap();
     assert!(o.for_events.is_empty());
     assert_eq!(o.timeout_secs, DEFAULT_STATUS_WAIT_TIMEOUT_SECS);

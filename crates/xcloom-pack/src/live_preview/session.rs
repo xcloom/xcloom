@@ -21,7 +21,7 @@ use super::scheduler::{
     self, CompileResult, Phase, SchedAction, SchedEvent, SchedulerPolicy, SchedulerState,
 };
 use super::session_ipc::{
-    self, EventLog, LiveSessionPaths, LiveSessionState, SessionLock,
+    self, EventLog, LastCrash, LiveSessionPaths, LiveSessionState, SessionLock,
     LIVE_SESSION_STATE_SCHEMA_VERSION,
 };
 use super::sync::{reconcile, DeliveryAttempts, DesiredChain, SyncAction, SyncPolicy};
@@ -314,6 +314,8 @@ pub struct LivePreviewSession<B: LiveReloadBackend> {
     settled_gen: u64,
     _lock: SessionLock,
     session_id: String,
+    /// The last crash the device reported, kept in `state.json`.
+    last_crash: Option<LastCrash>,
     out: Vec<LiveEvent>,
     state_dirty: bool,
 }
@@ -457,6 +459,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             settled_gen: last_gen,
             _lock: lock,
             session_id: uuid::Uuid::new_v4().to_string(),
+            last_crash: None,
             out: Vec::new(),
             state_dirty: true,
         };
@@ -696,6 +699,23 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         Ok(self.out.pop().expect("emit pushed the event"))
     }
 
+    /// Add a crash report the caller saved as a `device_crash` event, and keep it as
+    /// `last_crash` in `state.json`.
+    pub fn record_crash(&mut self, crash: LastCrash) -> Result<LiveEvent> {
+        self.emit(LiveEventKind::DeviceCrash {
+            crash_id: crash.crash_id.clone(),
+            verdict: crash.verdict.clone(),
+            top_frame: crash.top_frame.clone(),
+            top_frame_patch_gen: crash.top_frame_patch_gen,
+            applied_gen: crash.applied_gen,
+            json_path: crash.json_path.clone(),
+            summary: crash.summary.clone(),
+        })?;
+        self.last_crash = Some(crash);
+        self.write_state()?;
+        Ok(self.out.pop().expect("emit pushed the event"))
+    }
+
     /// The closing `summary` event (also appended to `events.ndjson`).
     pub fn finish(&mut self, interrupted: bool, error: Option<String>) -> Result<LiveEvent> {
         let s = &self.stats;
@@ -761,6 +781,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 session_start_offset: self.session_start_offset,
                 events_offset: self.log.len(),
                 updated_at_ms: unix_ms(),
+                last_crash: self.last_crash.clone(),
             },
         )?;
         self.state_dirty = false;
@@ -1109,7 +1130,9 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
 
     fn on_delivered(&mut self, report: DeliveryReport) -> Result<()> {
         for ack in report.acks {
-            self.sync.acks.insert(ack.generation, ack);
+            if ack.generation > self.sync.handled_through {
+                self.sync.acks.insert(ack.generation, ack);
+            }
         }
         if let Some(device) = report.device {
             self.record_device_state(device)?;
@@ -1220,6 +1243,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 roundtrip_ms,
             })?;
         }
+        self.sync.acks.retain(|&g, _| g > self.sync.handled_through);
         Ok(())
     }
 

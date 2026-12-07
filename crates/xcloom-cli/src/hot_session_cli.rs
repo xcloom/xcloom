@@ -778,6 +778,7 @@ mod tests {
             session_start_offset: 0,
             events_offset,
             updated_at_ms: 1_700_000_000_000,
+            last_crash: None,
         }
     }
 

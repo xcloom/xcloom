@@ -16,6 +16,9 @@ import SwiftUI
 import CryptoKit
 import Compression
 #endif
+#if canImport(MetricKit) && os(iOS)
+import MetricKit
+#endif
 import Security
 
 /// Finite floating-point & safe `JSONSerialization` helpers shared across the assembled hot-agent
@@ -1825,12 +1828,16 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     func makeDeviceStateMessage(kind: String) -> [String: Any] {
-        [
+        var msg: [String: Any] = [
             "ok": true,
             "ack_seq": UInt64(0),
             "kind": kind,
             "device_state": currentDeviceStateDict()
         ]
+        if kind == "hello", let prev = XCLoomCrashRecorder.shared.previousSessionFacts {
+            msg["previous_session"] = prev
+        }
+        return msg
     }
 
     public var activeBranchLifecycleToken: XCLoomBranchLifecycleToken {
@@ -1958,20 +1965,41 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let store = XCLoomHotPatchChainStore.shared
         store.pruneOtherBaselines(keeping: baselineUuid)
         let plan = store.beginColdLaunchReplay(baselineUuid: baselineUuid)
+        _ = XCLoomCrashRecorder.shared.finalizeAndQueuePendingCrashIfNeeded(
+            consecutiveLaunchCrashes: plan.crashCount,
+            rolledBack: plan.rolledBackDueToCrashes
+        )
         if plan.rolledBackDueToCrashes {
             NSLog(
                 "[XCLoomHotKernel] rolled back persisted hot-patch chain for %@ after %d consecutive launch crashes; booting clean baseline",
                 baselineUuid,
                 plan.crashCount
             )
+            XCLoomCrashRecorder.shared.updatePatchState(
+                appliedGen: 0,
+                replayInProgress: false,
+                consecutiveCrashes: plan.crashCount
+            )
+            XCLoomCrashRecorder.shared.appendKernelLog("chain_rollback crashes=\(plan.crashCount)")
             stateLock.withLock {
                 appliedChainGen = 0
             }
             return
         }
         guard !plan.entriesToReplay.isEmpty else {
+            XCLoomCrashRecorder.shared.updatePatchState(
+                appliedGen: 0,
+                replayInProgress: false,
+                consecutiveCrashes: plan.crashCount
+            )
             return
         }
+        XCLoomCrashRecorder.shared.updatePatchState(
+            appliedGen: 0,
+            replayInProgress: true,
+            consecutiveCrashes: plan.crashCount
+        )
+        XCLoomCrashRecorder.shared.appendKernelLog("replay_start count=\(plan.entriesToReplay.count)")
         var lastGoodGen: UInt64 = 0
         for entry in plan.entriesToReplay {
             guard entry.parentGen == lastGoodGen else {
@@ -2008,6 +2036,11 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 }
             }
             lastGoodGen = entry.gen
+            XCLoomCrashRecorder.shared.updatePatchState(
+                appliedGen: lastGoodGen,
+                replayInProgress: true,
+                consecutiveCrashes: plan.crashCount
+            )
         }
         stateLock.withLock {
             appliedChainGen = lastGoodGen
@@ -2016,6 +2049,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
         }
         if lastGoodGen > 0 {
+            XCLoomCrashRecorder.shared.appendKernelLog("replay_done gen=\(lastGoodGen)")
             if Thread.isMainThread {
                 _ = self.invalidateSwiftUIViewGraphsOnMain()
             } else {
@@ -2027,6 +2061,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         let baseline = baselineUuid
         let healthyWork = DispatchWorkItem {
             store.markReplayHealthy(baselineUuid: baseline)
+            XCLoomCrashRecorder.shared.updatePatchState(
+                appliedGen: XCLoomHotAgent.shared.currentAppliedChainGen,
+                replayInProgress: false,
+                consecutiveCrashes: 0
+            )
+            XCLoomCrashRecorder.shared.appendKernelLog("replay_healthy gen=\(XCLoomHotAgent.shared.currentAppliedChainGen)")
         }
         stateLock.withLock {
             coldReplayHealthyWorkItem?.cancel()
@@ -2045,6 +2085,14 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         stateLock.unlock()
 
         XCLoomRuntimeConfigStore.shared.seedFromLaunchEnvironment()
+        // Strict startup order: install crash recorder & harvest previous launch BEFORE
+        // 3-strike check and persisted patch-chain replay so replay-time crashes are captured.
+        XCLoomCrashRecorder.shared.installAndHarvestPreviousSession(
+            processEpoch: processEpoch,
+            installId: installId,
+            baselineUuid: baselineUuid,
+            bundleBuildId: bundleBuildId
+        )
         replayPersistedHotPatchChainIfNeeded()
         let pendingDecision = XCLoomPendingBranchTarget.resolveOnLaunch()
         let (coldCfg, restoreFailure) = XCLoomBranchRestore.restore(XCLoomColdLaunchBranchConfig.resolve())
@@ -3684,6 +3732,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     /// split-brains against timeout cancellation (I5).
     private func runOnMainBounded<T>(
         timeoutSeconds: TimeInterval,
+        onCancelled: (() -> Void)? = nil,
         work: @escaping (XCLoomCancellableOnceFlag) -> T
     ) -> T? {
         let gate = XCLoomCancellableOnceFlag()
@@ -3700,6 +3749,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         }
         if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
             if gate.tryCancel() {
+                onCancelled?()
                 return nil
             }
             // Main-thread block already won `tryCommit()`; wait briefly for its final reply
@@ -4117,6 +4167,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 self.stateLock.withLock {
                     self.appliedChainGen = chain.gen
                 }
+                XCLoomCrashRecorder.shared.updatePatchState(
+                    appliedGen: chain.gen,
+                    replayInProgress: false,
+                    consecutiveCrashes: 0
+                )
+                XCLoomCrashRecorder.shared.appendKernelLog("patch_applied gen=\(chain.gen)")
                 if !committed {
                     persistError = "could not persist chain.json for gen \(chain.gen)"
                 }
@@ -4242,7 +4298,15 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             return (200, reply)
         }
 
-        if let res = runOnMainBounded(timeoutSeconds: Self.mainRebindTimeoutSeconds, work: loadOnMain) {
+        if let res = runOnMainBounded(
+            timeoutSeconds: Self.mainRebindTimeoutSeconds,
+            onCancelled: {
+                if let stagePath = dylibPath {
+                    try? FileManager.default.removeItem(atPath: stagePath)
+                }
+            },
+            work: loadOnMain
+        ) {
             return res
         }
         return (504, [
@@ -4619,14 +4683,6 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         )
     }
 
-    func runOnMainSync<T>(_ block: () -> T) -> T {
-        if Thread.isMainThread {
-            return block()
-        } else {
-            return DispatchQueue.main.sync(execute: block)
-        }
-    }
-
     private static func isSensitiveTextInput(_ traits: UITextInputTraits) -> Bool {
         if traits.isSecureTextEntry == true {
             return true
@@ -4947,7 +5003,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     }
 
     private func snapshotForegroundSceneTreeOnMain() -> [String: Any] {
-        runOnMainSync {
+        runOnMainBounded(timeoutSeconds: Self.mainRebindTimeoutSeconds) { _ in
             let ctx = Self.resolveActiveWindowContext()
             let safeBounds = xcFiniteRect(ctx.bounds)
             let w = xcFinite(safeBounds.width)
@@ -4974,7 +5030,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 out["verticalSizeClass"] = vClass
             }
             if let win = ctx.window, w > 0, h > 0 {
-                let (flat, nested) = collectForegroundViews(in: win)
+                let (flat, nested) = self.collectForegroundViews(in: win)
                 out["elements"] = flat.map { $0.dict }
                 out["children"] = nested
             } else {
@@ -4982,11 +5038,16 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 out["error"] = "no_active_window_scene"
             }
             return out
-        }
+        } ?? [
+            "ok": false,
+            "phase": "timeout",
+            "error": "main_thread_timeout",
+            "detail": "main thread did not respond to tree snapshot within \(Int(Self.mainRebindTimeoutSeconds * 1000))ms"
+        ]
     }
 
     private func captureForegroundSceneScreenshotOnMain() -> (Int, [String: Any]) {
-        runOnMainSync {
+        runOnMainBounded(timeoutSeconds: Self.mainRebindTimeoutSeconds) { _ in
             let ctx = Self.resolveActiveWindowContext()
             guard let win = ctx.window else {
                 return (503, [
@@ -5025,7 +5086,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 resp["verticalSizeClass"] = vClass
             }
             return (200, resp)
-        }
+        } ?? (504, [
+            "ok": false,
+            "phase": "timeout",
+            "error": "main_thread_timeout",
+            "detail": "main thread did not respond to screenshot capture within \(Int(Self.mainRebindTimeoutSeconds * 1000))ms"
+        ])
     }
 
     private static func parseCoordinateTarget(_ rawTarget: String?) -> (Double, Double)? {
@@ -5165,7 +5231,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
     private func performForegroundSceneActionOnMain(body: [String: Any]) -> (Int, [String: Any]) {
         let bodyBox = UncheckedBox(value: body)
-        let resBox: UncheckedBox<(Int, [String: Any])> = runOnMainSync {
+        let resBox: UncheckedBox<(Int, [String: Any])> = runOnMainBounded(timeoutSeconds: Self.mainRebindTimeoutSeconds) { _ in
             MainActor.assumeIsolated {
             let body = bodyBox.value
             let t0 = CACurrentMediaTime()
@@ -5178,7 +5244,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
             let op = ((body["op"] as? String) ?? "tap").trimmingCharacters(in: .whitespaces).lowercased()
             let target = body["target"] as? String
-            let (flat, _) = collectForegroundViews(in: win)
+            let (flat, _) = self.collectForegroundViews(in: win)
 
             guard let matched = Self.resolveActionTarget(body: body, flat: flat, win: win) else {
                 return UncheckedBox(value: (404, ["ok": false, "error": "target_not_found", "target": target ?? ""]))
@@ -5336,7 +5402,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.006))
             let refreshedCtx = Self.resolveActiveWindowContext()
             let fpsVal: Any = {
-                if let sample = stateLock.withLock({ overlayHooks?.sampleObservedFps }),
+                if let sample = self.stateLock.withLock({ self.overlayHooks?.sampleObservedFps }),
                    let fps = sample(), fps.isFinite {
                     return fps
                 }
@@ -5348,7 +5414,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "ok": true,
                 "detail": "executed \(op) via XCLoomHotAgent",
                 "layout_ms": layoutMs,
-                "phys_footprint_bytes": samplePhysFootprintBytes(),
+                "phys_footprint_bytes": self.samplePhysFootprintBytes(),
                 "fps": fpsVal,
                 "viewport": [
                     "width": xcFinite(refreshedBounds.width),
@@ -5359,17 +5425,22 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 out["horizontalSizeClass"] = hClass
             }
             if (body["returnTree"] as? Bool) != false {
-                out["tree"] = snapshotForegroundSceneTreeOnMain()
+                out["tree"] = self.snapshotForegroundSceneTreeOnMain()
             }
             if (body["includeScreenshot"] as? Bool) == true {
-                let (_, shotObj) = captureForegroundSceneScreenshotOnMain()
+                let (_, shotObj) = self.captureForegroundSceneScreenshotOnMain()
                 if let b64 = shotObj["value"] as? String {
                     out["screenshot_png_base64"] = b64
                 }
             }
             return UncheckedBox(value: (200, out))
             }
-        }
+        } ?? UncheckedBox(value: (504, [
+            "ok": false,
+            "phase": "timeout",
+            "error": "main_thread_timeout",
+            "detail": "main thread did not respond to UI action within \(Int(Self.mainRebindTimeoutSeconds * 1000))ms"
+        ]))
         return resBox.value
     }
     #endif
@@ -5434,16 +5505,17 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     "os": currentOsMetadata()
                 ]
                 #if canImport(UIKit)
-                let ctx = runOnMainSync { Self.resolveActiveWindowContext() }
-                let stBounds = xcFiniteRect(ctx.bounds)
-                if stBounds.width > 0 && stBounds.height > 0 {
-                    valObj["viewport"] = [
-                        "width": xcFinite(stBounds.width),
-                        "height": xcFinite(stBounds.height)
-                    ]
-                }
-                if let hClass = ctx.horizontalSizeClass {
-                    valObj["horizontalSizeClass"] = hClass
+                if let ctx = runOnMainBounded(timeoutSeconds: 2.0, work: { _ in Self.resolveActiveWindowContext() }) {
+                    let stBounds = xcFiniteRect(ctx.bounds)
+                    if stBounds.width > 0 && stBounds.height > 0 {
+                        valObj["viewport"] = [
+                            "width": xcFinite(stBounds.width),
+                            "height": xcFinite(stBounds.height)
+                        ]
+                    }
+                    if let hClass = ctx.horizontalSizeClass {
+                        valObj["horizontalSizeClass"] = hClass
+                    }
                 }
                 #endif
                 (status, respObj) = (200, [
@@ -5453,7 +5525,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             } else if parsed.path == "/xcloom/tree" || parsed.path == "/tree" || parsed.path == "/inspector/tree" || parsed.path.hasPrefix("/source") {
                 #if canImport(UIKit)
                 let treeObj = snapshotForegroundSceneTreeOnMain()
-                (status, respObj) = ((treeObj["ok"] as? Bool) == false ? 503 : 200, treeObj)
+                let treeStatus: Int = {
+                    if (treeObj["ok"] as? Bool) == false {
+                        return (treeObj["error"] as? String) == "main_thread_timeout" ? 504 : 503
+                    }
+                    return 200
+                }()
+                (status, respObj) = (treeStatus, treeObj)
                 #else
                 (status, respObj) = (501, ["ok": false, "error": "uikit_unavailable"])
                 #endif

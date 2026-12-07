@@ -12,7 +12,7 @@
 //! its final text carries ([`mark_delivered`]).
 
 use crate::preview_live::artifacts::events::{
-    lock_exclusive, read_artifact_events, ArtifactEventLine,
+    lock_exclusive, read_artifact_events, ArtifactEventKind, ArtifactEventLine,
 };
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -199,14 +199,35 @@ pub(crate) fn render_context(unread: &[UnreadFeedback]) -> Option<String> {
     if total == 0 {
         return None;
     }
-    let mut out = format!(
-        "xcloom: new feedback from the .dev app on the iPhone ({total}). The user circled these on the device:"
-    );
+    let all_crashes = unread
+        .iter()
+        .all(|u| u.events.iter().all(|e| e.kind == ArtifactEventKind::Crash));
+    let any_crashes = unread
+        .iter()
+        .any(|u| u.events.iter().any(|e| e.kind == ArtifactEventKind::Crash));
+    let mut out = if all_crashes {
+        format!("xcloom: new crash report(s) from the .dev app on the iPhone ({total}):")
+    } else if any_crashes {
+        format!(
+            "xcloom: new feedback and crash report(s) from the .dev app on the iPhone ({total}):"
+        )
+    } else {
+        format!(
+            "xcloom: new feedback from the .dev app on the iPhone ({total}). The user circled these on the device:"
+        )
+    };
     for u in unread {
         for e in &u.events {
             out.push_str(&format!("\n#{} {}", e.seq, cut(&e.summary, MAX_NOTE_CHARS)));
             if let Some(note) = e.note.as_deref().filter(|n| !e.summary.contains(n.trim())) {
                 out.push_str(&format!(" note: \"{}\"", cut(note, MAX_NOTE_CHARS)));
+            }
+            if e.kind == ArtifactEventKind::Crash {
+                let report_path = e.txt_path.as_ref().unwrap_or(&e.artifact_path);
+                out.push_str(&format!(
+                    "\n   crash report: {}",
+                    u.artifacts_dir.join(report_path).display()
+                ));
             }
             let shots: Vec<&PathBuf> = if e.screenshot_paths.is_empty() {
                 e.screenshot_path.iter().collect()
@@ -224,10 +245,19 @@ pub(crate) fn render_context(unread: &[UnreadFeedback]) -> Option<String> {
             out.push_str(&format!("\n({} older unread not shown)", u.not_shown));
         }
         if let Some(last) = u.events.last() {
-            out.push_str(&format!(
-                "\nnext: look at each screenshot and make the change; wait for more with: {}",
-                feedback_wait_command(&u.artifacts_dir, last.seq)
-            ));
+            if all_crashes {
+                let d = u.artifacts_dir.display().to_string();
+                let d = shlex::try_quote(&d).map_or(d.clone(), |q| q.into_owned());
+                out.push_str(&format!(
+                    "\nnext: inspect the crash report above; wait for more with: xcloom tunnel wait --artifacts-dir {d} --for crash --since-seq {} --json",
+                    last.seq
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nnext: look at each screenshot and make the change; wait for more with: {}",
+                    feedback_wait_command(&u.artifacts_dir, last.seq)
+                ));
+            }
         }
     }
     Some(out)

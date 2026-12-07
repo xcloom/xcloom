@@ -179,12 +179,15 @@ fn a_batch_is_indexed_once_and_matched_as_a_pin() {
     );
     let events = read_artifact_events(dir).unwrap();
     assert_eq!(events.len(), 2);
-    let hit = match_next_artifact_event(&events, true, false, 0).unwrap();
+    let hit = match_next_artifact_event(&events, &[ArtifactEventKind::Pin], 0).unwrap();
     assert_eq!(
         (hit.seq, hit.artifact_kind.as_str(), hit.item_count),
         (2, "voice_pin_batch", Some(3))
     );
-    assert_eq!(match_next_artifact_event(&events, false, true, 1), None);
+    assert_eq!(
+        match_next_artifact_event(&events, &[ArtifactEventKind::Trace], 1),
+        None
+    );
 }
 
 #[test]
@@ -203,22 +206,32 @@ fn parser_skips_a_torn_last_line_and_lines_that_do_not_parse() {
 
 #[test]
 fn matcher_returns_the_first_wanted_event_after_the_baseline() {
+    use ArtifactEventKind::{Crash, Pin, Trace};
     let events = vec![
-        line(1, ArtifactEventKind::Pin),
-        line(2, ArtifactEventKind::Trace),
-        line(3, ArtifactEventKind::Pin),
-        line(4, ArtifactEventKind::Trace),
+        line(1, Pin),
+        line(2, Trace),
+        line(3, Pin),
+        line(4, Trace),
+        line(5, Crash),
     ];
-    assert_eq!(artifact_event_baseline(&events), 4);
+    assert_eq!(artifact_event_baseline(&events), 5);
     assert_eq!(artifact_event_baseline(&[]), 0);
-    let seq =
-        |pin, trace, since| match_next_artifact_event(&events, pin, trace, since).map(|e| e.seq);
-    assert_eq!(seq(true, true, 0), Some(1));
-    assert_eq!(seq(true, true, 1), Some(2));
-    assert_eq!(seq(true, false, 1), Some(3));
-    assert_eq!(seq(false, true, 2), Some(4));
-    assert_eq!(seq(true, true, 4), None, "nothing after the baseline");
-    assert_eq!(seq(false, false, 0), None);
+    let seq = |wanted: &[ArtifactEventKind], since| {
+        match_next_artifact_event(&events, wanted, since).map(|e| e.seq)
+    };
+    let table: [(&[ArtifactEventKind], u64, Option<u64>); 8] = [
+        (&[Pin, Trace], 0, Some(1)),
+        (&[Pin, Trace], 1, Some(2)),
+        (&[Pin], 1, Some(3)),
+        (&[Trace], 2, Some(4)),
+        (&[Pin, Trace], 4, None),
+        (&[Crash], 0, Some(5)),
+        (&[Pin, Trace, Crash], 4, Some(5)),
+        (&[], 0, None),
+    ];
+    for (wanted, since, want) in table {
+        assert_eq!(seq(wanted, since), want, "{wanted:?} after {since}");
+    }
 }
 
 #[test]

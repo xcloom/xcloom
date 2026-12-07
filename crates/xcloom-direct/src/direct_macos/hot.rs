@@ -167,6 +167,11 @@ pub struct HotRunControl {
     /// patch is applied. A file recorded but never applied (a patch dropped after a newer edit,
     /// a failed push) would count as unchanged and be left out of later patches.
     pub defer_index_additions: bool,
+    /// Keep the compiled `.o` files of a successful patch and list them in
+    /// [`DirectHotPatchResult::object_paths`]. The patch dylib's debug map points at them, so
+    /// `dsymutil` needs them to give a crash in the patch line numbers. The caller owns and
+    /// deletes them. A failed patch deletes them either way.
+    pub keep_objects: bool,
     /// Test hook called at each cancellation point with its stage name.
     #[cfg(test)]
     pub(crate) on_stage: Option<fn(&str, &CancelToken)>,
@@ -270,6 +275,24 @@ impl HotRunControl {
     }
 }
 
+/// The compiled objects of a patch being linked: deleted when dropped, unless [`Self::keep`]
+/// hands them to the caller.
+struct PatchObjects(Vec<PathBuf>);
+
+impl PatchObjects {
+    fn keep(mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PatchObjects {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Structured result of `build_direct_hot_dylib`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectHotPatchResult {
@@ -295,6 +318,10 @@ pub struct DirectHotPatchResult {
     /// [`HotRunControl::defer_index_additions`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_index_additions: Vec<HotIndexAddition>,
+    /// The compiled `.o` files the patch was linked from (only with
+    /// [`HotRunControl::keep_objects`]); the caller deletes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_paths: Vec<PathBuf>,
     #[serde(default)]
     pub install_name: String,
     pub dylib_path: PathBuf,
@@ -685,6 +712,7 @@ fn make_requires_full_rebuild_result(
         hot_ready: entry.hot_ready,
         patch_sha12: String::new(),
         pending_index_additions: Vec::new(),
+        object_paths: Vec::new(),
         install_name: String::new(),
         dylib_path: PathBuf::new(),
         dylib_bytes: 0,
@@ -1756,9 +1784,14 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         &child_limits,
     )
     .map(|_| ());
-    for obj_p in &compiled_obj_paths {
-        let _ = fs::remove_file(obj_p);
-    }
+    let objects = PatchObjects(compiled_obj_paths);
+    // Kept objects are deleted by the guard on every error return below.
+    let objects = if opts.run.keep_objects && link_res.is_ok() {
+        Some(objects)
+    } else {
+        drop(objects);
+        None
+    };
     if let Err(err) = link_res {
         let _ = fs::remove_file(&staged_dylib);
         return Err(err.context(HotPatchStage::Link));
@@ -1859,6 +1892,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         hot_ready: all_targets_hot_ready,
         patch_sha12,
         pending_index_additions,
+        object_paths: objects.map(PatchObjects::keep).unwrap_or_default(),
         install_name,
         dylib_path: out_dylib,
         dylib_bytes,

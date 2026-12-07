@@ -1,6 +1,6 @@
 //! Host-side receiver, validator, and persister for device-originated E2EE tunnel artifacts
-//! (`voice_pin`, `voice_pin_batch` and `repro_blackbox_xclr`) uploaded by the in-app `.dev` Edge
-//! Handle.
+//! (`voice_pin`, `voice_pin_batch`, `repro_blackbox_xclr` and `crash_report`) uploaded by the
+//! in-app `.dev` Edge Handle. Crash reports are handled in [`crash`].
 //!
 //! Security & honesty invariants:
 //! - Every envelope, decoded audio buffer, and blackbox payload is strictly size-bounded.
@@ -44,10 +44,13 @@ const MAX_VOICE_PIN_ROUTE_BYTES: usize = 512;
 const MAX_ARTIFACT_ID_LEN: usize = 96;
 const REPRO_KEY_ENV: &str = "XCLOOM_REPRO_KEY_HEX";
 
+#[path = "preview_live_crash.rs"]
+pub(crate) mod crash;
 #[path = "preview_live_artifact_events.rs"]
 pub(crate) mod events;
 #[path = "preview_live_pin_context.rs"]
 pub(crate) mod pin_context;
+pub(crate) use crash::CrashContext;
 
 /// Structured host event emitted when a device-originated artifact is validated and persisted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +124,26 @@ pub(crate) enum ReceivedDeviceArtifactEvent {
         redacted_count: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_session_id: Option<String>,
+    },
+    /// A `crash_report` the `.dev` app sent about an earlier process of it, saved as
+    /// `crashes/<crash_id>.json` and `.txt`.
+    Crash {
+        seq: u64,
+        crash_id: String,
+        verdict: xcloom_pack::live_preview::crash_classify::PreviousSession,
+        source: xcloom_core::edge_tunnel::crash_report::CrashSource,
+        json_path: PathBuf,
+        txt_path: PathBuf,
+        /// The innermost frame, symbolicated; absent when nothing resolved it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_frame: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_frame_patch_gen: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patch_gens_in_stack: Vec<u64>,
+        /// The newest patch the crashed process had loaded.
+        applied_gen: u64,
+        summary: String,
     },
 }
 
@@ -1029,13 +1052,15 @@ fn persist_repro_blackbox(
 }
 
 /// Inspect, validate, and persist one decrypted `device_to_host` tunnel payload. A persisted
-/// artifact is then indexed in `<artifacts_dir>/events.jsonl` for `xcloom tunnel wait`.
+/// artifact is then indexed in `<artifacts_dir>/events.jsonl` for `xcloom tunnel wait`. `crash`
+/// is what this caller knows for reading a `crash_report` (nothing, outside a live session).
 pub(crate) fn ingest_device_payload(
     artifacts_dir: &Path,
     seq: u64,
     raw_payload: &[u8],
+    crash: &CrashContext,
 ) -> DevicePayloadDisposition {
-    let disposition = persist_device_payload(artifacts_dir, seq, raw_payload);
+    let disposition = persist_device_payload(artifacts_dir, seq, raw_payload, crash);
     if let DevicePayloadDisposition::Persisted(ref ev) = disposition
         && let Err(err) = events::append_artifact_event(artifacts_dir, ev)
     {
@@ -1052,6 +1077,7 @@ fn persist_device_payload(
     artifacts_dir: &Path,
     seq: u64,
     raw_payload: &[u8],
+    crash: &CrashContext,
 ) -> DevicePayloadDisposition {
     if raw_payload.len() > MAX_DEVICE_ARTIFACT_ENVELOPE_BYTES {
         return DevicePayloadDisposition::Rejected {
@@ -1114,6 +1140,7 @@ fn persist_device_payload(
                 error: format!("{err:#}"),
             },
         },
+        "crash_report" => crash::persist_crash_report(artifacts_dir, seq, raw_payload, crash),
         _ => {
             if obj.get("ack_seq").is_some() {
                 DevicePayloadDisposition::IgnoredAck
@@ -1182,6 +1209,15 @@ pub(crate) fn render_device_artifact_status_line(event: &ReceivedDeviceArtifactE
         } => format!(
             "[device] repro_blackbox_xclr {capsule_id} ({breadcrumb_count} breadcrumbs, {network_exchange_count} exchanges, {redacted_count} redacted) -> {}",
             capsule_path.display()
+        ),
+        ReceivedDeviceArtifactEvent::Crash {
+            crash_id,
+            summary,
+            txt_path,
+            ..
+        } => format!(
+            "[device] crash_report {crash_id}: {summary} -> {}",
+            txt_path.display()
         ),
     }
 }
@@ -1274,7 +1310,9 @@ fn classify_d2h_payload(raw: &[u8]) -> (&'static str, Option<u64>) {
         return ("other", None);
     };
     match obj.get("kind").and_then(Value::as_str).unwrap_or("") {
-        "voice_pin" | "voice_pin_batch" | "repro_blackbox_xclr" => ("artifact", None),
+        "voice_pin" | "voice_pin_batch" | "repro_blackbox_xclr" | "crash_report" => {
+            ("artifact", None)
+        }
         _ => match obj.get("ack_seq").and_then(Value::as_u64) {
             // A state report the app sends on its own (hello, heartbeat) answers no payload:
             // it goes to the live session, not to a waiter.
@@ -1413,7 +1451,20 @@ pub(crate) async fn record_room_artifacts_dir_or_warn(
     }
 }
 
+fn is_crash_report_payload(raw: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(|k| k.as_str())
+                .map(|s| s == "crash_report")
+        })
+        .unwrap_or(false)
+}
+
 /// Persist flushed artifact payloads into the room's default `preview-artifacts/<rid>/` directory.
+/// Crash reports stay parked in `<safe_rid>.inbox.jsonl` so `preview --live` ingests them once
+/// with its full [`CrashContext`] (patch attribution, symbolication, `DeviceCrash`, `last_crash`).
 pub(crate) fn ingest_buffered_artifacts_for_room(
     rooms_dir: &Path,
     active_file: &Path,
@@ -1425,7 +1476,10 @@ pub(crate) fn ingest_buffered_artifacts_for_room(
     }
     let dir = default_room_preview_artifacts_dir_at(rooms_dir, active_file, room_id);
     for (seq, bytes) in artifacts {
-        let _ = ingest_device_payload(&dir, seq, &bytes);
+        if is_crash_report_payload(&bytes) {
+            continue;
+        }
+        let _ = ingest_device_payload(&dir, seq, &bytes, &CrashContext::default());
     }
 }
 
@@ -1593,8 +1647,14 @@ pub(crate) async fn wait_for_shared_inbox_ack_payload(
         }
 
         for (seq, bytes) in fresh_artifacts {
+            // Crash reports stay parked in `<safe_rid>.inbox.jsonl` for the live session's
+            // `drain_inbox()` so they are ingested once with full `CrashContext` (patch
+            // attribution, symbolication, `dsymutil`, `devicectl`, `DeviceCrash`, `last_crash`).
+            if is_crash_report_payload(&bytes) {
+                continue;
+            }
             if let DevicePayloadDisposition::Persisted(ev) =
-                ingest_device_payload(artifacts_dir, seq, &bytes)
+                ingest_device_payload(artifacts_dir, seq, &bytes, &CrashContext::default())
             {
                 persisted_artifacts.push(*ev);
             }

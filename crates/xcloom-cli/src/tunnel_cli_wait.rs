@@ -1,20 +1,20 @@
 //! Blocking waits on a tunnel room: `xcloom tunnel status --wait` / `--wait-seq` and
-//! `xcloom tunnel wait --for paired|ack|pin|trace|feedback|any`.
+//! `xcloom tunnel wait --for paired|ack|pin|trace|crash|feedback|any`.
 //!
 //! Both go through [`wait_until`]: check, then sleep with backoff (cut short by a file-change
 //! wake-up), until the condition holds, the timeout passes (`XCLOOM-TUNNEL-WAIT-TIMEOUT`), or the
 //! shutdown signal arrives (`interrupted`).
 //!
 //! `paired` and `ack` read the room status from the relay the way `tunnel status` does
-//! (`host-poll?after_seq=0&wait_ms=0`, which removes nothing and decrypts nothing). `pin` and
-//! `trace` never talk to the relay: `xcloom preview --live` owns the encrypted device channel and
+//! (`host-poll?after_seq=0&wait_ms=0`, which removes nothing and decrypts nothing). `pin`,
+//! `trace` and `crash` never talk to the relay: `xcloom preview --live` owns the encrypted device channel and
 //! indexes every artifact it persists in `<artifacts_dir>/events.jsonl`; the wait only reads that
 //! file, so it cannot steal a payload or move the session's replay cursor.
 
 use crate::output::CliError;
 use crate::preview_live::artifacts::events::{
-    artifact_event_baseline, match_next_artifact_event, read_artifact_events, ArtifactEventLine,
-    ARTIFACT_EVENTS_FILE,
+    artifact_event_baseline, match_next_artifact_event, read_artifact_events, ArtifactEventKind,
+    ArtifactEventLine, ARTIFACT_EVENTS_FILE,
 };
 use crate::tunnel_cli::{TunnelStatePaths, TunnelStatusOptions};
 use anyhow::Result;
@@ -292,15 +292,19 @@ pub enum WaitFor {
     Pin,
     /// The device sent a Capture 15s Trace
     Trace,
+    /// The .dev app reported that an earlier process of it crashed
+    Crash,
     /// `pin` or `trace`
     Feedback,
-    /// `paired`, `pin` or `trace`
+    /// `paired`, `pin`, `trace` or `crash`
     Any,
 }
 
 fn parse_wait_for(raw: &str) -> std::result::Result<WaitFor, String> {
     <WaitFor as ValueEnum>::from_str(raw.trim(), true).map_err(|_| {
-        format!("unknown wait event '{raw}' (expected paired, ack, pin, trace, feedback or any)")
+        format!(
+            "unknown wait event '{raw}' (expected paired, ack, pin, trace, crash, feedback or any)"
+        )
     })
 }
 
@@ -332,11 +336,24 @@ pub(crate) struct WaitTargets {
     pub(crate) ack_seq: Option<u64>,
     pub(crate) pin: bool,
     pub(crate) trace: bool,
+    pub(crate) crash: bool,
 }
 
 impl WaitTargets {
     pub(crate) fn wants_artifacts(&self) -> bool {
-        self.pin || self.trace
+        !self.artifact_kinds().is_empty()
+    }
+
+    /// The `events.jsonl` kinds this wait answers with.
+    pub(crate) fn artifact_kinds(&self) -> Vec<ArtifactEventKind> {
+        [
+            (self.pin, ArtifactEventKind::Pin),
+            (self.trace, ArtifactEventKind::Trace),
+            (self.crash, ArtifactEventKind::Crash),
+        ]
+        .into_iter()
+        .filter_map(|(on, kind)| on.then_some(kind))
+        .collect()
     }
 
     pub(crate) fn wants_status(&self) -> bool {
@@ -356,6 +373,9 @@ impl WaitTargets {
         }
         if self.trace {
             parts.push("a 15 s trace".to_string());
+        }
+        if self.crash {
+            parts.push("a crash report".to_string());
         }
         parts.join(" or ")
     }
@@ -386,8 +406,9 @@ pub(crate) fn resolve_wait_targets(
             WaitFor::Ack => ack = true,
             WaitFor::Pin => t.pin = true,
             WaitFor::Trace => t.trace = true,
+            WaitFor::Crash => t.crash = true,
             WaitFor::Feedback => (t.pin, t.trace) = (true, true),
-            WaitFor::Any => (t.paired, t.pin, t.trace) = (true, true, true),
+            WaitFor::Any => (t.paired, t.pin, t.trace, t.crash) = (true, true, true, true),
         }
     }
     match (ack, wait_seq) {
@@ -400,7 +421,8 @@ pub(crate) fn resolve_wait_targets(
     }
     if since_seq.is_some() && !t.wants_artifacts() {
         return Err(
-            "`--since-seq` only applies to `--for pin`, `trace`, `feedback` or `any`".to_string(),
+            "`--since-seq` only applies to `--for pin`, `trace`, `crash`, `feedback` or `any`"
+                .to_string(),
         );
     }
     Ok(t)
@@ -417,7 +439,7 @@ pub struct TunnelWaitArgs {
     /// For `ack`: wait until the device cursor seq reaches N
     #[arg(long = "wait-seq", value_name = "N")]
     wait_seq: Option<u64>,
-    /// For pin/trace: only events after this seq [default: the last event already saved]
+    /// For pin/trace/crash: only events after this seq [default: the last event already saved]
     #[arg(long = "since-seq", value_name = "N")]
     since_seq: Option<u64>,
     /// Directory `xcloom preview --live` saves device artifacts in [default: from the room state]
@@ -857,7 +879,7 @@ impl WaitCheck for TunnelWaitCheck {
             }
             let events = read_artifact_events(dir)?;
             if let Some(line) =
-                match_next_artifact_event(&events, self.targets.pin, self.targets.trace, *since)
+                match_next_artifact_event(&events, &self.targets.artifact_kinds(), *since)
             {
                 return Ok(Some(artifact_event_json(
                     line,
@@ -940,8 +962,12 @@ pub(crate) fn render_wait_event_line(v: &Value) -> String {
             if let Some(p) = v["voice_path"].as_str() {
                 line.push_str(&format!("\n  voice: {p}"));
             }
+            if let Some(p) = v["txt_path"].as_str() {
+                line.push_str(&format!("\n  text : {p}"));
+            }
+            let next = if kind == "crash" { "crash" } else { "feedback" };
             line.push_str(&format!(
-                "\n  next : xcloom tunnel wait --room-id {room} --for feedback --since-seq {}",
+                "\n  next : xcloom tunnel wait --room-id {room} --for {next} --since-seq {}",
                 v["seq"]
             ));
             line

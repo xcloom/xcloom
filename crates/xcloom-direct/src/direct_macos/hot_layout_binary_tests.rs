@@ -529,4 +529,34 @@ mod unit_tests {
             "both sides disabling reflection must fail closed: {d_both_disabled:?}"
         );
     }
+
+    #[test]
+    fn chained_fixups_multi_start_overflow_expands_and_bounds_cleanly() {
+        // Synthetic `dyld_chained_starts_in_segment`: 22-byte header + 2 page_starts + 3 overflow starts.
+        let mut blob = vec![0u8; 22];
+        // page_start[0] = 0x0010 (single start), page_start[1] = 0x8000 | 2 (multi-start at index 2)
+        blob.extend_from_slice(&0x0010u16.to_le_bytes());
+        blob.extend_from_slice(&(0x8000u16 | 2).to_le_bytes());
+        // overflow list starting at page_start[2]: 0x0020, 0x1040, 0x8000 | 0x2080 (LAST)
+        blob.extend_from_slice(&0x0020u16.to_le_bytes());
+        blob.extend_from_slice(&0x1040u16.to_le_bytes());
+        blob.extend_from_slice(&(0x8000u16 | 0x2080).to_le_bytes());
+        let seg_end = blob.len();
+
+        assert!(collect_chained_page_starts(&blob, 0, seg_end, 0xFFFF).is_empty());
+        assert_eq!(
+            collect_chained_page_starts(&blob, 0, seg_end, 0x0010),
+            vec![0x0010]
+        );
+        assert_eq!(
+            collect_chained_page_starts(&blob, 0, seg_end, 0x8000 | 2),
+            vec![0x0020, 0x1040, 0x2080]
+        );
+        // Hostile truncated overflow (no START_LAST bit within seg_end) terminates cleanly without OOB.
+        assert_eq!(
+            collect_chained_page_starts(&blob, 0, seg_end - 2, 0x8000 | 2),
+            vec![0x0020, 0x1040]
+        );
+        assert!(collect_chained_page_starts(&blob, 0, seg_end, 0x8000 | 999).is_empty());
+    }
 }

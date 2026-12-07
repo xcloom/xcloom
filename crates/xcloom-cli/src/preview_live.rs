@@ -80,6 +80,8 @@ pub(crate) struct LivePreviewSessionParams {
     pub(crate) session_lock: Option<xcloom_pack::live_preview::session_ipc::SessionLock>,
     /// `--on-feedback <CMD>`: run for each new `events.jsonl` line, the line on stdin.
     pub(crate) on_feedback: Option<String>,
+    /// `--device-udid`: the device whose system crash reports are matched to a `.dev` crash.
+    pub(crate) device_udid: Option<String>,
 }
 
 /// Approval gate for the device paired with the preview room: a patch is pushed only after the
@@ -126,33 +128,39 @@ pub(crate) fn live_session_paths_for(
     ))
 }
 
-/// `LC_UUID` of the app executable a direct build recorded in `<work_dir>/hot-index.json`: the
-/// build hot patches are compiled against.
-pub(crate) fn hot_index_baseline_uuid(work_dir: &Path) -> Result<BaselineUuid> {
+/// The iOS app executable a direct build recorded in `<work_dir>/hot-index.json`.
+pub(crate) fn hot_index_app_executable(work_dir: &Path) -> Result<PathBuf> {
     let index_path = work_dir.join("hot-index.json");
     let index: DirectHotIndex = serde_json::from_str(
         &fs::read_to_string(&index_path)
             .with_context(|| format!("reading {}", index_path.display()))?,
     )
     .with_context(|| format!("parsing {}", index_path.display()))?;
-    let app = index
+    index
         .targets
         .iter()
         .filter(|t| t.platform.eq_ignore_ascii_case("ios"))
         .find(|t| !t.is_appex && !t.is_local_spm && !t.app_bundle_path.as_os_str().is_empty())
+        .map(|t| t.executable_path.clone())
         .with_context(|| {
             format!(
                 "{} lists no iOS app target; run `xcloom preview --live` to build one",
                 index_path.display()
             )
-        })?;
-    let uuids = xcloom_core::macho::parse_macho_uuids(&app.executable_path)
-        .with_context(|| format!("reading LC_UUID of {}", app.executable_path.display()))?;
+        })
+}
+
+/// `LC_UUID` of the app executable a direct build recorded in `<work_dir>/hot-index.json`: the
+/// build hot patches are compiled against.
+pub(crate) fn hot_index_baseline_uuid(work_dir: &Path) -> Result<BaselineUuid> {
+    let exe = hot_index_app_executable(work_dir)?;
+    let uuids = xcloom_core::macho::parse_macho_uuids(&exe)
+        .with_context(|| format!("reading LC_UUID of {}", exe.display()))?;
     let chosen = uuids
         .iter()
         .find(|u| u.arch == "arm64" || u.arch == "arm64e")
         .or_else(|| uuids.first())
-        .with_context(|| format!("{} has no LC_UUID", app.executable_path.display()))?;
+        .with_context(|| format!("{} has no LC_UUID", exe.display()))?;
     BaselineUuid::parse(&chosen.uuid).map_err(anyhow::Error::from)
 }
 
@@ -271,6 +279,9 @@ pub(crate) struct PreviewHotTunnelBackend {
     approval_prompt: crate::tunnel_cli::pairing::DeviceApprovalPrompter,
     /// `--on-feedback`: handed each new `events.jsonl` line.
     feedback_command: Option<feedback_command::FeedbackCommand>,
+    /// Where crash reports find the device's system crash reports.
+    device_udid: Option<String>,
+    bundle_id: Option<String>,
 }
 
 const DEVICE_INBOX_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -311,6 +322,30 @@ impl PreviewHotTunnelBackend {
             polled_artifacts: Vec::new(),
             approval_prompt: crate::tunnel_cli::pairing::DeviceApprovalPrompter::for_terminal(),
             feedback_command: None,
+            device_udid: None,
+            bundle_id: None,
+        }
+    }
+
+    /// The device and app a crash report's system crash report is looked up for.
+    pub(crate) fn with_crash_device(
+        mut self,
+        device_udid: Option<String>,
+        bundle_id: Option<String>,
+    ) -> Self {
+        self.device_udid = device_udid.filter(|u| !u.trim().is_empty());
+        self.bundle_id = bundle_id.filter(|b| !b.trim().is_empty());
+        self
+    }
+
+    /// What a `crash_report` payload is symbolicated and matched with.
+    fn crash_context(&self) -> artifacts::CrashContext {
+        artifacts::CrashContext {
+            work_dir: Some(self.work_dir.clone()),
+            chain_dir: Some(live_session_paths_for_repo(&self.repo_real).chain_dir),
+            device_udid: self.device_udid.clone(),
+            bundle_id: self.bundle_id.clone(),
+            make_dsyms: true,
         }
     }
 
@@ -608,6 +643,7 @@ impl PreviewHotTunnelBackend {
             }
         });
         let mut persisted = false;
+        let crash_ctx = self.crash_context();
         for (seq, bytes) in raw_payloads {
             match parse_device_state_payload(&bytes) {
                 Some(Ok(state)) => {
@@ -625,7 +661,8 @@ impl PreviewHotTunnelBackend {
                 }
                 None => {}
             }
-            let disp = artifacts::ingest_device_payload(&self.artifacts_dir, seq, &bytes);
+            let disp =
+                artifacts::ingest_device_payload(&self.artifacts_dir, seq, &bytes, &crash_ctx);
             persisted |= matches!(disp, artifacts::DevicePayloadDisposition::Persisted(_));
             if !matches!(disp, artifacts::DevicePayloadDisposition::IgnoredAck) {
                 self.polled_artifacts.push(disp);
@@ -818,10 +855,12 @@ async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// A signed hot-patch dylib and the Swift files it adds to `hot-index.json` once loaded.
+/// A signed hot-patch dylib, the Swift files it adds to `hot-index.json` once loaded, and the
+/// objects it was linked from.
 pub(crate) struct ReadyHotPatch {
     dylib_bytes: Vec<u8>,
     index_additions: Vec<HotIndexAddition>,
+    objects: PatchObjectFiles,
 }
 
 impl ChainPatch for ReadyHotPatch {
@@ -829,16 +868,56 @@ impl ChainPatch for ReadyHotPatch {
         &self.dylib_bytes
     }
 
+    /// The session writes the sidecar only when the patch joins the chain; from then on the
+    /// chain store owns the objects it lists and deletes them when it prunes the generation.
     fn sidecar(&self) -> serde_json::Value {
-        serde_json::json!({ "index_additions": self.index_additions })
+        self.objects
+            .handed_over
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        serde_json::to_value(PatchSidecar {
+            index_additions: self.index_additions.clone(),
+            owned_files: self.objects.paths.clone(),
+        })
+        .unwrap_or(serde_json::Value::Null)
     }
 }
 
-/// What a link's sidecar asks for once the device has loaded it.
+/// The `.o` files a hot patch was linked from. Its debug map points at them, so `dsymutil` needs
+/// them to give a crash in the patch line numbers. Deleted when dropped, unless the patch's
+/// sidecar was written (a patch dropped before it joined the chain leaves nothing behind).
+struct PatchObjectFiles {
+    paths: Vec<PathBuf>,
+    handed_over: std::sync::atomic::AtomicBool,
+}
+
+impl PatchObjectFiles {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            handed_over: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Drop for PatchObjectFiles {
+    fn drop(&mut self) {
+        if self.handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// What a link's sidecar asks for once the device has loaded it, and the files it owns.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PatchSidecar {
     #[serde(default)]
     index_additions: Vec<HotIndexAddition>,
+    /// Deleted with the generation ([`xcloom_pack::live_preview::chain_store::ChainStore::prune`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owned_files: Vec<PathBuf>,
 }
 
 /// Scheduling priority increment for live hot-patch compiler children, so a save loop yields to
@@ -922,6 +1001,8 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                 nice: LIVE_COMPILE_NICE,
                 // New files are recorded only once the device has loaded the patch.
                 defer_index_additions: true,
+                // A crash in the patch gets line numbers from them.
+                keep_objects: true,
             },
             work_dir: self.work_dir.clone(),
             file_path: target_file,
@@ -962,6 +1043,8 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
             }
         };
         let compile_ms = compile_t0.elapsed().as_millis() as u64;
+        // Deleted on every return below that drops the patch.
+        let objects = PatchObjectFiles::new(compiled.object_paths.clone());
 
         if compiled.requires_full_rebuild {
             return LiveCompileOutcome::NeedsFullRebuild {
@@ -1055,6 +1138,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
             patch: ReadyHotPatch {
                 dylib_bytes,
                 index_additions: compiled.pending_index_additions,
+                objects,
             },
         }
     }
@@ -1299,6 +1383,8 @@ pub(crate) async fn run_live_preview_loop(
         stop_rx,
         on_feedback,
         session_lock,
+        device_udid,
+        bundle_id,
         ..
     } = params;
 
@@ -1321,7 +1407,8 @@ pub(crate) async fn run_live_preview_loop(
     .with_artifacts_dir(artifacts_dir)
     .with_feedback_command(on_feedback)
     .with_source_tags_staged_repo(source_tags_staged_repo)
-    .with_full_ota_upgrade(full_ota_upgrade);
+    .with_full_ota_upgrade(full_ota_upgrade)
+    .with_crash_device(device_udid, Some(bundle_id));
     let ipc = live_session_paths_for_repo(&repo_real);
     let session = match session_lock {
         Some(lock) => LivePreviewSession::with_fs_notify_holding(cfg, backend, ipc, lock)?,

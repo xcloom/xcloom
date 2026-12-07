@@ -28,6 +28,7 @@ pub use identity::{
 };
 
 mod cloudflared;
+pub mod crash_report;
 mod frame;
 mod host_pair_slot;
 mod keys;

@@ -11,6 +11,11 @@ use std::process::Command;
 /// linked into every physical-device hot-patch `.dylib` (shared from `xcloom_core::macho::XCLOOM_HOT_REBIND_C`).
 pub const XCLOOM_DEVICE_HOT_REBIND_C: &str = xcloom_core::macho::XCLOOM_HOT_REBIND_C;
 
+/// Pure-C async-signal-safe crash recorder, lock-free `64 KiB` seqlock mmap flight ring,
+/// `__DATA,__crash_info` reader, and foreground termination sentinel compiled into
+/// `libXCLoomHotKernel.dylib`.
+pub const XCLOOM_CRASH_RECORDER_C: &str = include_str!("../../runtime/xcloom_crash_recorder.c");
+
 /// Embedded C `__attribute__((constructor))` bootstrapper + verified Apple SwiftUI/AttributeGraph
 /// `swiftcall` invalidation bridge linked into `libXCLoomRuntime.dylib` (for physical devices and
 /// `xcloom preview --live`). Starts `XCLoomHotAgent` on the main queue after host launch with zero
@@ -307,11 +312,12 @@ pub fn compile_ios_hot_kernel_dylib(
     }
     let td =
         tempfile::tempdir().context("creating temp dir for ios XCLoomHotKernel dylib build")?;
-    let mut c_list = Vec::with_capacity(1 + extra_c_sources.len());
+    let mut c_list = Vec::with_capacity(2 + extra_c_sources.len());
     c_list.push((
         "xcloom_device_hot_agent_bootstrap.c",
         XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
     ));
+    c_list.push(("xcloom_crash_recorder.c", XCLOOM_CRASH_RECORDER_C));
     c_list.extend_from_slice(extra_c_sources);
     let obj_paths = compile_ios_c_objects(td.path(), &c_list, true)?;
 
@@ -522,11 +528,12 @@ pub fn compile_ios_device_hot_agent_dylib(
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let td = tempfile::tempdir().context("creating temp dir for ios XCLoomHotAgent dylib build")?;
-    let mut c_list = Vec::with_capacity(1 + extra_c_sources.len());
+    let mut c_list = Vec::with_capacity(2 + extra_c_sources.len());
     c_list.push((
         "xcloom_device_hot_agent_bootstrap.c",
         XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
     ));
+    c_list.push(("xcloom_crash_recorder.c", XCLOOM_CRASH_RECORDER_C));
     c_list.extend_from_slice(extra_c_sources);
     let obj_paths = compile_ios_c_objects(td.path(), &c_list, true)?;
 
@@ -862,6 +869,8 @@ pub const XCLOOM_HOT_KERNEL_SWIFT: &str = concat!(
     "\n",
     include_str!("../../runtime/hot_agent_kernel_state.swift"),
     "\n",
+    include_str!("../../runtime/hot_agent_crash_recorder.swift"),
+    "\n",
     include_str!("../../runtime/hot_agent_branches.swift"),
     "\n",
     include_str!("../../runtime/hot_agent_tunnel_lifecycle.swift"),
@@ -900,6 +909,8 @@ pub const XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT: &str = concat!(
     include_str!("../../runtime/hot_agent_core.swift"),
     "\n",
     include_str!("../../runtime/hot_agent_kernel_state.swift"),
+    "\n",
+    include_str!("../../runtime/hot_agent_crash_recorder.swift"),
     "\n",
     include_str!("../../runtime/hot_agent_branches.swift"),
     "\n",

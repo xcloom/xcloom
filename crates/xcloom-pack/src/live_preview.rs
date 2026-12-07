@@ -1152,6 +1152,7 @@ impl LivePreviewConfig {
 }
 
 pub mod chain_store;
+pub mod crash_classify;
 pub mod events;
 mod session;
 pub mod session_ipc;

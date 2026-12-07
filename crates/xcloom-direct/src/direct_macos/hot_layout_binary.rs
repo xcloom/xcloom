@@ -417,6 +417,12 @@ fn parse_chained_fixups(
         if seg_off.checked_add(22).is_none_or(|end| end > blob.len()) {
             continue;
         }
+        let seg_size = read_u32_le(blob, seg_off).unwrap_or(0) as usize;
+        let seg_end = if seg_size >= 22 {
+            seg_off.saturating_add(seg_size).min(blob.len())
+        } else {
+            blob.len()
+        };
         let page_size = read_u16_le(blob, seg_off + 4).unwrap_or(0) as u64;
         let ptr_fmt = read_u16_le(blob, seg_off + 6).unwrap_or(0);
         let Ok(seg_file_off) = read_u64_le(blob, seg_off + 8) else {
@@ -433,75 +439,127 @@ fn parse_chained_fixups(
             else {
                 break;
             };
+            if p_off + 2 > seg_end {
+                break;
+            }
             let Ok(page_start) = read_u16_le(blob, p_off) else {
                 break;
             };
-            if page_start == 0xFFFF || (page_start & 0x8000) != 0 {
-                continue;
-            }
-            let mut cur_file_off = seg_file_off
-                .saturating_add((p as u64).saturating_mul(page_size))
-                .saturating_add(page_start as u64);
-            let mut steps = 0usize;
-            while steps < 65_536 {
-                let Ok(cur_usize) = usize::try_from(cur_file_off) else {
-                    break;
-                };
-                let Ok(raw) = read_u64_le(slice, cur_usize) else {
-                    break;
-                };
-                steps += 1;
-                let (is_bind, ordinal, rebase_target, next_bytes): (bool, usize, u64, u64) =
-                    match ptr_fmt {
-                        // DYLD_CHAINED_PTR_64 (2): target is absolute 36-bit vmaddr
-                        2 => (
-                            (raw >> 63) != 0,
-                            (raw & 0x00FF_FFFF) as usize,
-                            raw & 0xF_FFFF_FFFF,
-                            ((raw >> 51) & 0xFFF) * 4,
-                        ),
-                        // DYLD_CHAINED_PTR_64_OFFSET (6): target is 36-bit offset from __TEXT
-                        6 => (
-                            (raw >> 63) != 0,
-                            (raw & 0x00FF_FFFF) as usize,
-                            text_base_vmaddr.saturating_add(raw & 0xF_FFFF_FFFF),
-                            ((raw >> 51) & 0xFFF) * 4,
-                        ),
-                        // DYLD_CHAINED_PTR_ARM64E (1) / USERLAND (7) / USERLAND24 (12)
-                        1 | 7 | 12 => {
-                            let is_auth = (raw >> 63) != 0;
-                            let is_bind = ((raw >> 62) & 1) != 0;
-                            let stride = if ptr_fmt == 1 { 8 } else { 4 };
-                            let next = ((raw >> 51) & 0x7FF) * stride;
-                            let ord_mask: u64 = if ptr_fmt == 12 { 0x00FF_FFFF } else { 0xFFFF };
-                            let target = if is_auth {
-                                text_base_vmaddr.saturating_add(raw & 0xFFFF_FFFF)
-                            } else if ptr_fmt == 1 {
-                                raw & 0x7FF_FFFF_FFFF
-                            } else {
-                                text_base_vmaddr.saturating_add(raw & 0x7FF_FFFF_FFFF)
-                            };
-                            (is_bind, (raw & ord_mask) as usize, target, next)
-                        }
-                        _ => break,
+            let starts = collect_chained_page_starts(blob, seg_off, seg_end, page_start);
+            for start_offset in starts {
+                let mut cur_file_off = seg_file_off
+                    .saturating_add((p as u64).saturating_mul(page_size))
+                    .saturating_add(start_offset as u64);
+                let mut steps = 0usize;
+                while steps < 65_536 {
+                    let Ok(cur_usize) = usize::try_from(cur_file_off) else {
+                        break;
                     };
-                if let Some(vmaddr) = fileoff_to_vmaddr(cur_file_off) {
-                    if is_bind {
-                        if let Some(sym_name) = import_names.get(ordinal) {
-                            binds.insert(vmaddr, sym_name.clone());
+                    let Ok(raw) = read_u64_le(slice, cur_usize) else {
+                        break;
+                    };
+                    steps += 1;
+                    let (is_bind, ordinal, rebase_target, next_bytes): (bool, usize, u64, u64) =
+                        match ptr_fmt {
+                            // DYLD_CHAINED_PTR_64 (2): target is absolute 36-bit vmaddr
+                            2 => (
+                                (raw >> 63) != 0,
+                                (raw & 0x00FF_FFFF) as usize,
+                                raw & 0xF_FFFF_FFFF,
+                                ((raw >> 51) & 0xFFF) * 4,
+                            ),
+                            // DYLD_CHAINED_PTR_64_OFFSET (6): target is 36-bit offset from __TEXT
+                            6 => (
+                                (raw >> 63) != 0,
+                                (raw & 0x00FF_FFFF) as usize,
+                                text_base_vmaddr.saturating_add(raw & 0xF_FFFF_FFFF),
+                                ((raw >> 51) & 0xFFF) * 4,
+                            ),
+                            // DYLD_CHAINED_PTR_ARM64E (1, stride 8, unauth vmaddr)
+                            // DYLD_CHAINED_PTR_ARM64E_OFFSET/KERNEL (7, stride 4, unauth vm offset)
+                            // DYLD_CHAINED_PTR_ARM64E_USERLAND (9, stride 8, unauth vm offset)
+                            // DYLD_CHAINED_PTR_ARM64E_USERLAND24 (12, stride 8, unauth vm offset, 24-bit bind)
+                            1 | 7 | 9 | 12 => {
+                                let is_auth = (raw >> 63) != 0;
+                                let is_bind = ((raw >> 62) & 1) != 0;
+                                let stride = if ptr_fmt == 7 { 4 } else { 8 };
+                                let next = ((raw >> 51) & 0x7FF) * stride;
+                                let ord_mask: u64 =
+                                    if ptr_fmt == 12 { 0x00FF_FFFF } else { 0xFFFF };
+                                let target = if is_auth {
+                                    text_base_vmaddr.saturating_add(raw & 0xFFFF_FFFF)
+                                } else if ptr_fmt == 1 {
+                                    raw & 0x7FF_FFFF_FFFF
+                                } else {
+                                    text_base_vmaddr.saturating_add(raw & 0x7FF_FFFF_FFFF)
+                                };
+                                (is_bind, (raw & ord_mask) as usize, target, next)
+                            }
+                            _ => break,
+                        };
+                    if let Some(vmaddr) = fileoff_to_vmaddr(cur_file_off) {
+                        if is_bind {
+                            if let Some(sym_name) = import_names.get(ordinal) {
+                                binds.insert(vmaddr, sym_name.clone());
+                            }
+                        } else if rebase_target != 0 {
+                            rebases.insert(vmaddr, rebase_target);
                         }
-                    } else if rebase_target != 0 {
-                        rebases.insert(vmaddr, rebase_target);
                     }
+                    if next_bytes == 0 {
+                        break;
+                    }
+                    cur_file_off = cur_file_off.saturating_add(next_bytes);
                 }
-                if next_bytes == 0 {
-                    break;
-                }
-                cur_file_off = cur_file_off.saturating_add(next_bytes);
             }
         }
     }
     (binds, rebases)
+}
+
+/// Expand one `dyld_chained_starts_in_segment.page_start[p]` entry into concrete byte offsets
+/// within that page, supporting both single-start entries and `DYLD_CHAINED_PTR_START_MULTI`
+/// (`0x8000`) overflow start lists terminated by `DYLD_CHAINED_PTR_START_LAST` (`0x8000`).
+pub(crate) fn collect_chained_page_starts(
+    blob: &[u8],
+    seg_off: usize,
+    seg_end: usize,
+    page_start: u16,
+) -> Vec<u16> {
+    const START_NONE: u16 = 0xFFFF;
+    const START_MULTI: u16 = 0x8000;
+    const START_LAST: u16 = 0x8000;
+    const MAX_OVERFLOW_STARTS_PER_PAGE: usize = 4_096;
+
+    if page_start == START_NONE {
+        return Vec::new();
+    }
+    if (page_start & START_MULTI) == 0 {
+        return vec![page_start];
+    }
+    let mut overflow_idx = (page_start & !START_MULTI) as usize;
+    let mut out = Vec::new();
+    let cap = seg_end.min(blob.len());
+    for _ in 0..MAX_OVERFLOW_STARTS_PER_PAGE {
+        let Some(entry_off) = overflow_idx
+            .checked_mul(2)
+            .and_then(|d| seg_off.checked_add(22)?.checked_add(d))
+        else {
+            break;
+        };
+        if entry_off + 2 > cap {
+            break;
+        }
+        let Ok(entry) = read_u16_le(blob, entry_off) else {
+            break;
+        };
+        out.push(entry & !START_LAST);
+        if (entry & START_LAST) != 0 {
+            break;
+        }
+        overflow_idx = overflow_idx.saturating_add(1);
+    }
+    out
 }
 
 impl<'a> MachoAbiView<'a> {

@@ -502,6 +502,7 @@ public final class XCLoomDeviceFlightRecorder: @unchecked Sendable {
         metadata: [String: String] = [:],
         timestampUnixMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
     ) {
+        XCLoomCrashRecorder.shared.appendBreadcrumb("\(kind) \(target)")
         guard isRecordingEnabled else { return }
         lock.lock()
         let floorTs = timestampUnixMs - Self.windowMs

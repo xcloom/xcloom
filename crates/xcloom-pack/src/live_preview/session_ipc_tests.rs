@@ -101,9 +101,29 @@ fn state_round_trips_and_one_session_holds_the_directory() {
         session_start_offset: 0,
         events_offset: 0,
         updated_at_ms: 5,
+        last_crash: None,
     };
     write_state(&p, &st).unwrap();
     assert_eq!(read_state(&p).unwrap(), st);
+    // A crash round-trips; a state file from before crashes were recorded still reads.
+    let crashed = LiveSessionState {
+        last_crash: Some(LastCrash {
+            crash_id: "E-1".into(),
+            verdict: "crashed".into(),
+            top_frame: None,
+            top_frame_patch_gen: Some(2),
+            applied_gen: 2,
+            json_path: "/a/crashes/E-1.json".into(),
+            summary: "crash".into(),
+            at_ms: 9,
+        }),
+        ..st.clone()
+    };
+    write_state(&p, &crashed).unwrap();
+    assert_eq!(read_state(&p).unwrap(), crashed);
+    let raw = serde_json::to_value(&st).unwrap();
+    assert!(raw.get("last_crash").is_none());
+    write_state(&p, &st).unwrap();
 
     assert!(!is_session_running(&p));
     let held = SessionLock::acquire(&p).unwrap();

@@ -116,23 +116,68 @@ impl ChainStore {
         serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))
     }
 
-    /// Remove patch files of generations not in `chain`.
+    /// Remove patch files of generations not in `chain`, and the files their sidecars list under
+    /// `owned_files` (the objects a patch was linked from, kept for crash symbolication).
     pub fn prune(&self, chain: &DesiredChain) -> Result<()> {
         let keep: std::collections::BTreeSet<u64> =
             chain.links.iter().map(|l| l.generation).collect();
         let Ok(rd) = fs::read_dir(&self.dir) else {
             return Ok(());
         };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if let Some(g) = stored_generation(&path)
-                && !keep.contains(&g)
-            {
-                fs::remove_file(&path)
-                    .with_context(|| format!("removing stale patch {}", path.display()))?;
+        let stale: Vec<(u64, PathBuf)> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter_map(|p| stored_generation(&p).map(|g| (g, p)))
+            .filter(|(g, _)| !keep.contains(g))
+            .collect();
+        // Sidecars name the owned files, so they are read before anything is removed.
+        let stale_gens: std::collections::BTreeSet<u64> = stale.iter().map(|(g, _)| *g).collect();
+        for g in stale_gens {
+            for owned in owned_files(&self.sidecar_path(g)) {
+                remove_regular_file(&owned)?;
             }
         }
+        for (_, path) in stale {
+            fs::remove_file(&path)
+                .with_context(|| format!("removing stale patch {}", path.display()))?;
+        }
         Ok(())
+    }
+}
+
+/// The paths a sidecar lists under `owned_files`; none when it is missing or unreadable.
+fn owned_files(sidecar: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = fs::read(sidecar) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    value
+        .get("owned_files")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Remove `path` when it is a regular object file (`*.o`). Anything else a sidecar might name (a
+/// missing file, a directory, a symlink, a file of another kind) is left alone.
+fn remove_regular_file(path: &Path) -> Result<()> {
+    if path.extension().and_then(|e| e.to_str()) != Some("o") {
+        return Ok(());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
     }
 }
 
