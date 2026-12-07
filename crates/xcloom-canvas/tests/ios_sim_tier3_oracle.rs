@@ -465,7 +465,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             g_res.text().await
         );
         let g_json: Value = g_res.json().await.unwrap();
-        assert_eq!(g_json["driver"], json!("simulator_axe_hid"));
+        assert_eq!(g_json["driver"], json!("simulator_session_axe"));
         assert_eq!(g_json["dispatched"], json!(true));
     }
     tokio::time::sleep(Duration::from_millis(350)).await;

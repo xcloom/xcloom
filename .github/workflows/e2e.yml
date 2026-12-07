@@ -22,22 +22,44 @@ permissions:
 jobs:
   t1-macos-oracles:
     runs-on: ${{ vars.XCLOOM_MACOS_DOGFOOD_RUNNER || 'macos-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      XCLOOM_E2E_WORK: ${{ runner.temp }}/xcloom-e2e
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@v2
+      - name: Ensure T1 Oracle Tools (xcodegen, axe)
+        run: |
+          missing=()
+          command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
+          command -v axe >/dev/null 2>&1 || missing+=(cameroncooke/axe/axe)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${missing[@]}"
+          fi
+          xcodegen --version
+          axe --version
       - name: Run iOS Device Hot-Agent Dylib Oracle
         run: |
           cargo test -p xcloom-sim --features oracle-tests -- compile_ios_device_hot_agent_dylib
       - name: Run T1 Workspace Oracle Suite
         run: |
           scripts/test-tier.sh T1 --oracle-only
+      - name: Upload T1 Oracle Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-t1-oracle-logs
+          path: ${{ runner.temp }}/xcloom-e2e/*.log
+          if-no-files-found: ignore
+          retention-days: 14
 
   real-app-ladder:
     if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, macOS]
     timeout-minutes: 120
+    env:
+      XCLOOM_E2E_WORK: ${{ runner.temp }}/xcloom-e2e
     steps:
       - uses: actions/checkout@v4
       - name: Run tier
@@ -47,4 +69,15 @@ jobs:
           scripts/test-tier.sh "$TIER"
       - name: Run differential suite against Apple's tools
         run: |
-          tests/differential/run-all.sh
+          tests/differential/run-all.sh --out "${{ runner.temp }}/xcloom-differential"
+      - name: Upload App Ladder Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-app-ladder-logs
+          path: |
+            ${{ runner.temp }}/xcloom-e2e/*.log
+            ${{ runner.temp }}/xcloom-e2e/runs
+            ${{ runner.temp }}/xcloom-differential/logs
+          if-no-files-found: ignore
+          retention-days: 14

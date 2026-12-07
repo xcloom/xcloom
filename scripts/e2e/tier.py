@@ -94,7 +94,48 @@ def run_t0(args) -> int:
     return 0 if ok else 1
 
 
-ORACLE_TESTS_CMD = ["cargo", "test", "--workspace", "--features", "oracle-tests"]
+ORACLE_TESTS_CMD = ["cargo", "test", "--workspace", "--features", "oracle-tests", "--no-fail-fast"]
+
+
+def _extract_failure_blocks(
+    output: str, max_lines: int = 200, per_block_head: int = 10, per_block_tail: int = 30
+) -> list[str]:
+    """Return bounded libtest `---- <test> stdout|stderr ----` blocks so each failing crate keeps its panic tail."""
+    blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for line in output.splitlines():
+        if line.startswith("---- ") and line.endswith((" stdout ----", " stderr ----")):
+            if current is not None:
+                blocks.append(current)
+            current = [line]
+            continue
+        if current is not None:
+            if line == "failures:" or line.startswith(("test result:", "running ")):
+                blocks.append(current)
+                current = None
+                continue
+            current.append(line)
+    if current is not None:
+        blocks.append(current)
+
+    collected: list[str] = []
+    for block in blocks:
+        header, body = block[0], block[1:]
+        collected.append(header)
+        if len(body) > per_block_head + per_block_tail:
+            omitted = len(body) - (per_block_head + per_block_tail)
+            collected.extend(body[:per_block_head])
+            collected.append(f"... ({omitted} middle lines omitted; inspect full log file)")
+            collected.extend(body[-per_block_tail:])
+        else:
+            collected.extend(body)
+        collected.append("")
+    if len(collected) > max_lines:
+        omitted = len(collected) - max_lines
+        return collected[:max_lines] + [
+            f"... ({omitted} more failure lines truncated; inspect full log file)"
+        ]
+    return collected
 
 
 def run_oracle_tests(args) -> bool:
@@ -115,8 +156,19 @@ def run_oracle_tests(args) -> bool:
     cmd = " ".join(ORACLE_TESTS_CMD)
     if not ok:
         print(f"ERROR T1 oracle-tests: `{cmd}` exit {p.returncode}, {failed} failed (log: {log})")
-        for line in _grep(out, r"(?m)^test \S+ \.\.\. FAILED$")[:10]:
+        for line in _grep(out, r"(?m)^test \S+ \.\.\. FAILED$")[:25]:
             print(f"ERROR T1 oracle-tests: {line}")
+        details = _extract_failure_blocks(out)
+        if details:
+            print("--- T1 oracle-tests failure details ---")
+            for line in details:
+                print(line)
+        if not details or failed == 0:
+            tail = [line for line in out.splitlines() if line.strip()][-60:]
+            if tail:
+                print("--- T1 oracle-tests output tail ---")
+                for line in tail:
+                    print(line)
     print(f"TOTAL T1 {cmd}: passed={passed} failed={failed} time={secs:.1f}s | RESULT={'PASS' if ok else 'FAIL'}")
     print(f"logs: {log}")
     return ok
