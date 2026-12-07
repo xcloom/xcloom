@@ -1334,3 +1334,198 @@ struct E2ECrashDriver {{
     assert_eq!(waited_b["event"], json!("crash"));
     assert_eq!(waited_b["id"], json!("EPOCH-E2E-KILL-1"));
 }
+
+/// A process that vanished in the foreground at the fixture's launch time, reported by a
+/// process launched 20 s later.
+fn vanished_report() -> Value {
+    let mut v = report();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("termination");
+    obj.remove("registers");
+    obj.insert("frames".into(), json!([]));
+    v["current_session"]["launched_at_ms"] = json!(1_796_560_020_000u64);
+    v
+}
+
+#[test]
+fn a_process_the_host_killed_is_not_reported() {
+    const HW: &str = "00008110-001A2B3C4D5E801E";
+    const HW_OTHER: &str = "00008120-000C11D22E33F401";
+    const CORE: &str = "4B1D3D1A-1F57-4C3B-9D6B-333333333333";
+    let kill = |udid: &str, bundle_id: &str, at_ms: u64| device_kill_ledger::KillEntry {
+        udid: udid.to_string(),
+        bundle_id: bundle_id.to_string(),
+        at_ms,
+    };
+    let inside = 1_796_560_010_000u64;
+    // (case, ledger entry, whether the report is suppressed)
+    let cases = [
+        (
+            "killed by the host",
+            Some(kill(HW, "com.acme.App", inside)),
+            true,
+        ),
+        (
+            "the device named in another form",
+            Some(kill(CORE, "com.acme.App", inside)),
+            true,
+        ),
+        (
+            "another bundle",
+            Some(kill(HW, "com.acme.Other", inside)),
+            false,
+        ),
+        (
+            "another device",
+            Some(kill(HW_OTHER, "com.acme.App", inside)),
+            false,
+        ),
+        (
+            "before the process launched",
+            Some(kill(HW, "com.acme.App", 1_796_559_990_000)),
+            false,
+        ),
+        (
+            "after the next launch",
+            Some(kill(HW, "com.acme.App", 1_796_560_030_000)),
+            false,
+        ),
+        ("no ledger", None, false),
+    ];
+    let raw = serde_json::to_vec(&vanished_report()).unwrap();
+    for (name, entry, suppressed) in cases {
+        let mut f = fixture();
+        let ledger = f._tmp.path().join("device-kills.jsonl");
+        f.ctx.bundle_id = Some("com.acme.App".into());
+        f.ctx.device_udid = Some(HW.into());
+        f.ctx.kill_ledger = Some(ledger.clone());
+        if let Some(e) = entry {
+            device_kill_ledger::record_at(&ledger, &e, inside).unwrap();
+        }
+        // `save_crash_report` starts no follow-up, so the device UDID reaches no devicectl.
+        match save_crash_report(&f.artifacts, 1, &raw, &f.ctx) {
+            CrashSave::Ignored => {
+                assert!(suppressed, "{name}: reported nothing");
+                assert!(!f.artifacts.exists(), "{name}: nothing may be written");
+            }
+            CrashSave::Saved(event, _) => {
+                assert!(!suppressed, "{name}: was reported");
+                let ReceivedDeviceArtifactEvent::Crash { verdict, .. } = *event else {
+                    panic!("{name}: not a crash event");
+                };
+                assert_eq!(verdict_name(&verdict), "foreground_termination", "{name}");
+            }
+            CrashSave::Rejected(e) => panic!("{name}: rejected: {e}"),
+        }
+    }
+
+    // Without a bundle id the ledger cannot be matched, and nothing is suppressed.
+    let mut f = fixture();
+    let ledger = f._tmp.path().join("device-kills.jsonl");
+    device_kill_ledger::record_at(&ledger, &kill(HW, "com.acme.App", inside), inside).unwrap();
+    f.ctx.kill_ledger = Some(ledger);
+    assert!(matches!(
+        save_crash_report(&f.artifacts, 1, &raw, &f.ctx),
+        CrashSave::Saved(..)
+    ));
+}
+
+#[test]
+fn a_host_kill_does_not_hide_a_recorded_signal() {
+    let mut f = fixture();
+    let ledger = f._tmp.path().join("device-kills.jsonl");
+    let at = 1_796_560_010_000u64;
+    device_kill_ledger::record_at(
+        &ledger,
+        &device_kill_ledger::KillEntry {
+            udid: String::new(),
+            bundle_id: "com.acme.App".into(),
+            at_ms: at,
+        },
+        at,
+    )
+    .unwrap();
+    f.ctx.bundle_id = Some("com.acme.App".into());
+    f.ctx.kill_ledger = Some(ledger);
+    let mut v = report();
+    v["current_session"]["launched_at_ms"] = json!(1_796_560_020_000u64);
+    let disp = ingest(&f, 1, &v);
+    let ReceivedDeviceArtifactEvent::Crash { verdict, .. } = crash_event(&disp) else {
+        panic!("{disp:?}");
+    };
+    assert_eq!(verdict_name(verdict), "crashed");
+}
+
+#[test]
+fn a_host_kill_matches_active_heartbeats_and_clock_skew_boundaries() {
+    const HW: &str = "00008110-001A2B3C4D5E801E";
+    const LAUNCH: u64 = 1_796_560_000_000;
+    const SEEN: u64 = LAUNCH + 10_000;
+
+    let mut active_report = vanished_report();
+    active_report["previous_session"]["last_main_heartbeat_ms"] = json!(SEEN - 500);
+    active_report["previous_session"]["last_alive_ms"] = json!(SEEN);
+    active_report["current_session"]["launched_at_ms"] = json!(LAUNCH + 60_000);
+    let active_raw = serde_json::to_vec(&active_report).unwrap();
+
+    // Active process with heartbeats: window is [seen - 5_000, seen + 6_000].
+    let active_cases = [
+        ("lower bound inclusive", SEEN - 5_000, true),
+        ("1 ms before lower bound", SEEN - 5_001, false),
+        ("upper bound inclusive", SEEN + 6_000, true),
+        ("1 ms after upper bound", SEEN + 6_001, false),
+    ];
+    for (name, at_ms, suppressed) in active_cases {
+        let mut f = fixture();
+        let ledger = f._tmp.path().join("device-kills.jsonl");
+        f.ctx.bundle_id = Some("com.acme.App".into());
+        f.ctx.device_udid = Some(HW.into());
+        f.ctx.kill_ledger = Some(ledger.clone());
+        device_kill_ledger::record_at(
+            &ledger,
+            &device_kill_ledger::KillEntry {
+                udid: HW.into(),
+                bundle_id: "com.acme.App".into(),
+                at_ms,
+            },
+            at_ms,
+        )
+        .unwrap();
+        let saved = save_crash_report(&f.artifacts, 1, &active_raw, &f.ctx);
+        assert_eq!(
+            matches!(saved, CrashSave::Ignored),
+            suppressed,
+            "{name} (at_ms={at_ms})"
+        );
+    }
+
+    // Host clock 3 s behind device during the first second of app life: kill timestamp is earlier
+    // than `prev.launched_at_ms` yet still within `KILL_SKEW_MS` of `last_alive_ms`.
+    let mut early_report = vanished_report();
+    early_report["previous_session"]["last_main_heartbeat_ms"] = json!(LAUNCH + 500);
+    early_report["previous_session"]["last_alive_ms"] = json!(LAUNCH + 1_000);
+    early_report["current_session"]["launched_at_ms"] = json!(LAUNCH + 20_000);
+    let early_raw = serde_json::to_vec(&early_report).unwrap();
+    let mut f = fixture();
+    let ledger = f._tmp.path().join("device-kills.jsonl");
+    f.ctx.bundle_id = Some("com.acme.App".into());
+    f.ctx.device_udid = Some(HW.into());
+    f.ctx.kill_ledger = Some(ledger.clone());
+    device_kill_ledger::record_at(
+        &ledger,
+        &device_kill_ledger::KillEntry {
+            udid: HW.into(),
+            bundle_id: "com.acme.App".into(),
+            at_ms: LAUNCH - 2_000,
+        },
+        LAUNCH,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            save_crash_report(&f.artifacts, 1, &early_raw, &f.ctx),
+            CrashSave::Ignored
+        ),
+        "kill with host clock behind device must not be filtered out before classify"
+    );
+}

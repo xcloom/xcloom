@@ -93,6 +93,9 @@ pub struct DeviceRunnerClient {
     conn: Mutex<Option<TcpStream>>,
     session_id: Mutex<Option<String>>,
     reuse_count: AtomicU64,
+    /// The device kill ledger and the device's identifier: an app launch through the runner
+    /// (`XCUIApplication.launch()`) ends a running instance first, and is recorded there.
+    kill_ledger: Option<(std::path::PathBuf, String)>,
 }
 
 fn sanitize_runner_token(raw: &str) -> Option<String> {
@@ -118,6 +121,7 @@ impl DeviceRunnerClient {
             conn: Mutex::new(None),
             session_id: Mutex::new(None),
             reuse_count: AtomicU64::new(0),
+            kill_ledger: None,
         }
     }
 
@@ -142,6 +146,17 @@ impl DeviceRunnerClient {
     pub fn with_host_header(mut self, value: impl Into<String>) -> Self {
         let v: String = value.into();
         self.host_header = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        self
+    }
+
+    /// Record each app launch in the device kill ledger at `path` for device `udid` (empty when
+    /// the device is not known).
+    pub fn with_kill_ledger(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+        udid: impl Into<String>,
+    ) -> Self {
+        self.kill_ledger = Some((path.into(), udid.into()));
         self
     }
 
@@ -532,7 +547,26 @@ impl DeviceRunnerClient {
         Ok(true)
     }
 
+    /// `POST /wda/apps/launch`. The runner calls `XCUIApplication.launch()`, which terminates a
+    /// running instance of the app first; whether one runs is not checked, so every launch is
+    /// recorded in the kill ledger before the request is sent (while the runner blocks waiting
+    /// for the relaunched app to settle, the new process may already be reporting the end of the
+    /// previous one).
     pub fn launch_app(&self, bundle_id: &str, arguments: &[String]) -> Result<String> {
+        if let Some((path, udid)) = &self.kill_ledger
+            && !bundle_id.trim().is_empty()
+        {
+            xcloom_core::device_kill_ledger::record_or_warn(
+                path,
+                udid,
+                bundle_id,
+                xcloom_core::device_kill_ledger::now_ms(),
+            );
+        }
+        self.launch_app_unrecorded(bundle_id, arguments)
+    }
+
+    fn launch_app_unrecorded(&self, bundle_id: &str, arguments: &[String]) -> Result<String> {
         let body = json!({
             "bundleId": bundle_id,
             "arguments": arguments,

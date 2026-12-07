@@ -19,8 +19,15 @@ pub const HANG_GAP_MS: u64 = 5_000;
 /// Below this much memory left at the last sample, a vanished foreground process is suspected
 /// of a memory kill.
 pub const LOW_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+/// How far the host's and the device's clocks may disagree when a host kill is matched to the
+/// moment a process stopped.
+pub const KILL_SKEW_MS: u64 = 5_000;
+/// The sentinel's heartbeat period while active: a process killed just before its next tick was
+/// last seen up to this long before the kill.
+pub const HEARTBEAT_MS: u64 = 1_000;
 
-/// A kill this host caused (`devicectl` terminate, a reinstall it pushed), with when it asked.
+/// A kill this host caused (`devicectl` terminate, a `--terminate-existing` launch, or a
+/// device-runner launch), with when it happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostKill {
     pub at_ms: u64,
@@ -87,6 +94,20 @@ fn not(reason: NotReported) -> PreviousSession {
     PreviousSession::NotReported { reason }
 }
 
+fn last_seen_ms(prev: &SessionFacts) -> Option<u64> {
+    prev.last_alive_ms
+        .into_iter()
+        .chain(prev.last_main_heartbeat_ms)
+        .max()
+}
+
+/// Earliest host-kill timestamp that [`classify_previous_session`] can match to `prev`.
+pub fn kill_lookup_since_ms(prev: &SessionFacts) -> u64 {
+    last_seen_ms(prev)
+        .unwrap_or(prev.launched_at_ms)
+        .saturating_sub(KILL_SKEW_MS)
+}
+
 /// The verdict on `prev`, as seen from `curr` (the process reporting it) and `host`.
 pub fn classify_previous_session(
     prev: &SessionFacts,
@@ -116,11 +137,19 @@ pub fn classify_previous_session(
     if prev.boottime_sec != curr.boottime_sec {
         return not(NotReported::Rebooted);
     }
-    // Host and device clocks agree to within seconds; the window is the whole previous life.
+    // A host kill explains the end only when it lands where the process was last seen alive:
+    // a process that had already vanished (its heartbeats stopped long before) and was then
+    // relaunched with `--terminate-existing` is still reported. Without heartbeats (killed
+    // while launching) the whole launch window counts, with clock-skew slack on both ends.
+    let min_at_ms = kill_lookup_since_ms(prev);
+    let max_at_ms = match last_seen_ms(prev) {
+        Some(seen) => seen.saturating_add(HEARTBEAT_MS + KILL_SKEW_MS),
+        None => curr.launched_at_ms.saturating_add(KILL_SKEW_MS),
+    };
     if host
         .kills
         .iter()
-        .any(|k| k.at_ms >= prev.launched_at_ms && k.at_ms <= curr.launched_at_ms)
+        .any(|k| k.at_ms >= min_at_ms && k.at_ms <= max_at_ms)
     {
         return not(NotReported::HostKilled);
     }

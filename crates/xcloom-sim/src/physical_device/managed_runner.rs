@@ -175,19 +175,47 @@ impl RunnerReport {
     }
 }
 
-/// Where runner state, logs, the default project and its build products live.
+/// Where runner state, logs, the default project and its build products live, and the device
+/// kill ledger app launches through the runner are recorded in (none: not recorded).
 pub struct RunnerStore {
     dir: PathBuf,
+    kill_ledger: Option<PathBuf>,
 }
 
 impl RunnerStore {
-    /// `<XCLoom state dir>/device-runner`.
+    /// `<XCLoom state dir>/device-runner`, recording app launches in the default kill ledger.
     pub fn default_location() -> Self {
-        Self::at(xcloom_core::cache_root::local_state_dir().join("device-runner"))
+        let store = Self::at(xcloom_core::cache_root::local_state_dir().join("device-runner"));
+        match xcloom_core::device_kill_ledger::default_path_if_enabled() {
+            Some(path) => store.with_kill_ledger(path),
+            None => store,
+        }
     }
 
+    /// A store at `dir` that records no app launches.
     pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            kill_ledger: None,
+        }
+    }
+
+    pub fn with_kill_ledger(mut self, path: impl Into<PathBuf>) -> Self {
+        self.kill_ledger = Some(path.into());
+        self
+    }
+
+    pub fn kill_ledger(&self) -> Option<&Path> {
+        self.kill_ledger.as_deref()
+    }
+
+    /// A client for the runner in `st` that records its app launches in this store's ledger.
+    fn client_for(&self, st: &ManagedRunnerState) -> DeviceRunnerClient {
+        let client = st.client();
+        match &self.kill_ledger {
+            Some(path) => client.with_kill_ledger(path, &st.udid),
+            None => client,
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -878,7 +906,7 @@ pub fn running_runner_client(
     store: &RunnerStore,
     device: &str,
 ) -> Result<Option<DeviceRunnerClient>> {
-    Ok(reusable(store, device)?.map(|(st, _)| st.client()))
+    Ok(reusable(store, device)?.map(|(st, _)| store.client_for(&st)))
 }
 
 /// Starts the managed runner for `opts.device`, or reports the one already running.
@@ -897,7 +925,7 @@ pub fn start_runner(
                 .and_then(|r| r.active_bundle_id.as_deref())
                 == Some(bid);
             if !already_active {
-                st.client().launch_app(bid, &[])?;
+                store.client_for(&st).launch_app(bid, &[])?;
                 if let Some(ref mut r) = report.runner {
                     r.active_bundle_id = Some(bid.to_string());
                 }
@@ -951,7 +979,7 @@ pub fn start_runner(
             if let Some(bid) = target_bundle
                 && status.active_bundle_id.as_deref() != Some(bid)
             {
-                state.client().launch_app(bid, &[])?;
+                store.client_for(&state).launch_app(bid, &[])?;
                 status.active_bundle_id = Some(bid.to_string());
             }
             Ok(RunnerReport::with_state(
@@ -1013,7 +1041,7 @@ pub fn ensure_runner_client(
 ) -> Result<DeviceRunnerClient> {
     let target_bundle = normalize_optional_bundle_id(opts.bundle_id.as_deref())?;
     if let Some((st, report)) = reusable(store, &opts.device)? {
-        let client = st.client();
+        let client = store.client_for(&st);
         if let Some(bid) = target_bundle {
             let already_active = report
                 .runner
@@ -1033,7 +1061,7 @@ pub fn ensure_runner_client(
     let st = store
         .load(&udid)?
         .ok_or_else(|| anyhow::anyhow!("runner state for {udid} vanished after start"))?;
-    Ok(st.client())
+    Ok(store.client_for(&st))
 }
 
 /// Body of the supervisor process: forwards the local port to the runner port on the phone and

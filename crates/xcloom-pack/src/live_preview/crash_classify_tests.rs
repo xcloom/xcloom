@@ -186,6 +186,95 @@ fn classification_table() {
             fg(Suspected::Unknown, false, Some(400)),
         ),
         (
+            "relaunch after a silent death",
+            p.clone(),
+            None,
+            HostContext {
+                kills: vec![HostKill {
+                    at_ms: T0 + 9_400 + 60_000,
+                }],
+            },
+            fg(Suspected::Unknown, false, Some(400)),
+        ),
+        (
+            "kill while launching",
+            SessionFacts {
+                lifecycle: Lifecycle::Launching,
+                last_main_heartbeat_ms: None,
+                last_alive_ms: None,
+                ..p.clone()
+            },
+            None,
+            HostContext {
+                kills: vec![HostKill { at_ms: T0 + 2_000 }],
+            },
+            not(NotReported::HostKilled),
+        ),
+        (
+            "kill while launching with host clock behind device within skew",
+            SessionFacts {
+                lifecycle: Lifecycle::Launching,
+                last_main_heartbeat_ms: None,
+                last_alive_ms: None,
+                ..p.clone()
+            },
+            None,
+            HostContext {
+                kills: vec![HostKill {
+                    at_ms: T0 - KILL_SKEW_MS,
+                }],
+            },
+            not(NotReported::HostKilled),
+        ),
+        (
+            "kill before launching beyond skew",
+            SessionFacts {
+                lifecycle: Lifecycle::Launching,
+                last_main_heartbeat_ms: None,
+                last_alive_ms: None,
+                ..p.clone()
+            },
+            None,
+            HostContext {
+                kills: vec![HostKill {
+                    at_ms: T0 - KILL_SKEW_MS - 1,
+                }],
+            },
+            fg(Suspected::Unknown, true, None),
+        ),
+        (
+            "kill while launching with host clock ahead of next launch within skew",
+            SessionFacts {
+                lifecycle: Lifecycle::Launching,
+                last_main_heartbeat_ms: None,
+                last_alive_ms: None,
+                ..p.clone()
+            },
+            None,
+            HostContext {
+                kills: vec![HostKill {
+                    at_ms: T0 + 60_000 + KILL_SKEW_MS,
+                }],
+            },
+            not(NotReported::HostKilled),
+        ),
+        (
+            "kill after next launch beyond skew",
+            SessionFacts {
+                lifecycle: Lifecycle::Launching,
+                last_main_heartbeat_ms: None,
+                last_alive_ms: None,
+                ..p.clone()
+            },
+            None,
+            HostContext {
+                kills: vec![HostKill {
+                    at_ms: T0 + 60_000 + KILL_SKEW_MS + 1,
+                }],
+            },
+            fg(Suspected::Unknown, true, None),
+        ),
+        (
             "suspended in background",
             SessionFacts {
                 lifecycle: Lifecycle::Background,
@@ -312,7 +401,8 @@ proptest! {
             last_main_heartbeat_ms: Some(T0 + 1_000),
             ..facts("prev")
         };
-        let host = HostContext { kills: if host_kill { vec![HostKill { at_ms: T0 + 5 }] } else { vec![] } };
+        // The host kill lands just after the last sign of life.
+        let host = HostContext { kills: if host_kill { vec![HostKill { at_ms: T0 + 1_000 + alive_gap + 500 }] } else { vec![] } };
         let term = recorded.then_some(Termination::Signal { signal: 6, code: 0, addr: 0 });
         let v = verdict(prev, term, &host);
         if recorded {

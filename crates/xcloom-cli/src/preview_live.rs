@@ -346,6 +346,7 @@ impl PreviewHotTunnelBackend {
             device_udid: self.device_udid.clone(),
             bundle_id: self.bundle_id.clone(),
             make_dsyms: true,
+            kill_ledger: xcloom_core::device_kill_ledger::default_path_if_enabled(),
         }
     }
 

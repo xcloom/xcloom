@@ -5,6 +5,7 @@ pub mod cas_entry;
 pub mod ci_lint;
 pub mod cms_ber;
 pub mod config;
+pub mod device_kill_ledger;
 pub mod diagnostics;
 pub mod disk;
 pub mod edge_tunnel;

@@ -528,21 +528,27 @@ fn start_runner_ensure_client_and_running_client_attach_target_bundle_id() {
     use std::sync::{Arc, Mutex};
 
     let tmp = TempDir::new().unwrap();
-    let store = RunnerStore::at(tmp.path());
+    let ledger = tmp.path().join("state").join("device-kills.jsonl");
+    let store = RunnerStore::at(tmp.path().join("device-runner")).with_kill_ledger(&ledger);
     assert!(running_runner_client(&store, "auto").unwrap().is_none());
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let active_bundle = Arc::new(Mutex::new("com.apple.springboard".to_string()));
     let launches = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let ledger_counts_at_launch = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
     let active_srv = Arc::clone(&active_bundle);
     let launches_srv = Arc::clone(&launches);
+    let counts_srv = Arc::clone(&ledger_counts_at_launch);
+    let ledger_srv = ledger.clone();
 
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut stream) = conn else { return };
             let active_conn = Arc::clone(&active_srv);
             let launches_conn = Arc::clone(&launches_srv);
+            let counts_conn = Arc::clone(&counts_srv);
+            let ledger_conn = ledger_srv.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 loop {
@@ -587,6 +593,19 @@ fn start_runner_ensure_client_and_running_client_attach_target_bundle_id() {
                         ("POST", "/wda/apps/launch") => {
                             let v: serde_json::Value = serde_json::from_slice(&req_body).unwrap();
                             let bid = v["bundleId"].as_str().unwrap().to_string();
+                            // The kill must already be recorded before the request blocks waiting
+                            // for the relaunched app to settle.
+                            let seen_before_reply = xcloom_core::device_kill_ledger::kills_for(
+                                &ledger_conn,
+                                &bid,
+                                Some("UDID-ATTACH"),
+                                0,
+                            )
+                            .len();
+                            counts_conn
+                                .lock()
+                                .unwrap()
+                                .push((bid.clone(), seen_before_reply));
                             *active_conn.lock().unwrap() = bid.clone();
                             launches_conn.lock().unwrap().push(v);
                             serde_json::json!({"sessionId": "xcloom-1", "value": {"bundleId": bid}})
@@ -680,4 +699,29 @@ fn start_runner_ensure_client_and_running_client_attach_target_bundle_id() {
     assert_eq!(recorded.len(), 2, "expected 2 launches, got: {recorded:?}");
     assert_eq!(recorded[0]["bundleId"], "com.acme.Shop");
     assert_eq!(recorded[1]["bundleId"], "com.acme.Settings");
+
+    // `XCUIApplication.launch()` ends a running instance, so each launch is recorded BEFORE the
+    // blocking HTTP request reaches the runner.
+    let seen_counts = ledger_counts_at_launch.lock().unwrap().clone();
+    assert_eq!(
+        seen_counts,
+        vec![
+            ("com.acme.Shop".to_string(), 1),
+            ("com.acme.Settings".to_string(), 1),
+        ],
+        "kill ledger must already hold the entry when POST /wda/apps/launch arrives"
+    );
+    use xcloom_core::device_kill_ledger::kills_for;
+    for bid in ["com.acme.Shop", "com.acme.Settings"] {
+        assert_eq!(
+            kills_for(&ledger, bid, Some("UDID-ATTACH"), 0).len(),
+            1,
+            "{bid}"
+        );
+    }
+    let raw = fs::read_to_string(&ledger).unwrap();
+    assert!(
+        raw.lines().all(|l| l.contains(r#""udid":"UDID-ATTACH""#)),
+        "{raw}"
+    );
 }

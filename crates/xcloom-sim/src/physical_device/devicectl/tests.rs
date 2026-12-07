@@ -113,3 +113,125 @@ fn process_match_ignores_other_apps_with_the_same_executable_name() {
     );
     assert!(find_matching_device_pids(procs, None, "com.acme.Demo") == vec![4]);
 }
+
+const PROCS_AND_APPS: &str = r#"  "device info processes") echo '{"result":{"runningProcesses":[{"processIdentifier":11,"executable":"file:///b/U1/Demo.app/Demo"},{"processIdentifier":33,"executable":"file:///usr/libexec/Demo"}]}}' ;;
+  "device info apps") echo '{"result":{"apps":[{"bundleIdentifier":"com.acme.Demo","url":"file:///b/U1/Demo.app/"}]}}' ;;"#;
+
+fn ledger_kills(ledger: &Path, bundle_id: &str) -> Vec<u64> {
+    xcloom_core::device_kill_ledger::kills_for(ledger, bundle_id, None, 0)
+}
+
+#[test]
+fn terminations_are_recorded_in_the_kill_ledger() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("device-kills.jsonl");
+    let xcrun = stub_xcrun(
+        tmp.path(),
+        &format!("{PROCS_AND_APPS}\n  \"device process terminate\") echo '{{\"result\":{{}}}}' ;;"),
+    );
+    let dc = Devicectl::with_program(&xcrun, Duration::from_secs(20)).with_kill_ledger(&ledger);
+    let before = xcloom_core::device_kill_ledger::now_ms();
+
+    terminate_with(&dc, "auto", "com.acme.Demo").unwrap();
+    let kills = ledger_kills(&ledger, "com.acme.Demo");
+    assert_eq!(kills.len(), 1);
+    assert!(kills[0] >= before);
+    let line = fs::read_to_string(&ledger).unwrap();
+    assert!(line.contains(r#""udid":"UDID-STUB""#), "{line}");
+
+    // By PID: the bundle is named from the process and app listings before the kill.
+    terminate_with(&dc, "auto", "11").unwrap();
+    assert_eq!(ledger_kills(&ledger, "com.acme.Demo").len(), 2);
+
+    // A PID that belongs to no installed app is terminated but not recorded.
+    terminate_with(&dc, "auto", "33").unwrap();
+    assert_eq!(fs::read_to_string(&ledger).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn a_failed_termination_and_a_test_devicectl_record_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("device-kills.jsonl");
+    let xcrun = stub_xcrun(
+        tmp.path(),
+        &format!("{PROCS_AND_APPS}\n  \"device process terminate\") echo 'denied' >&2; exit 1 ;;"),
+    );
+    let dc = Devicectl::with_program(&xcrun, Duration::from_secs(20)).with_kill_ledger(&ledger);
+    assert!(terminate_with(&dc, "auto", "com.acme.Demo").is_err());
+    assert!(terminate_with(&dc, "auto", "11").is_err());
+    assert!(!ledger.exists());
+    assert!(Devicectl::with_program(&xcrun, Duration::from_secs(20))
+        .kill_ledger
+        .is_none());
+}
+
+#[test]
+fn a_terminate_existing_launch_is_recorded_before_it_runs() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("device-kills.jsonl");
+    let seen = tmp.path().join("seen");
+    // The stub copies the ledger when the launch runs, to show the entry was already there.
+    let xcrun = stub_xcrun(
+        tmp.path(),
+        &format!(
+            r#"  "device process launch") cp '{}' '{}'; echo '{{"result":{{"process":{{"processIdentifier":77}}}}}}' ;;"#,
+            ledger.display(),
+            seen.display()
+        ),
+    );
+    let dc = Devicectl::with_program(&xcrun, Duration::from_secs(20)).with_kill_ledger(&ledger);
+    let rec = launch_with(&dc, "auto", "com.acme.Demo", &[], &[]).unwrap();
+    assert_eq!(rec.pid, Some(77));
+    assert_eq!(ledger_kills(&seen, "com.acme.Demo").len(), 1);
+}
+
+#[test]
+fn a_pid_is_named_by_its_reported_bundle_or_its_bundle_directory() {
+    let apps = r#"{"result":{"apps":[
+        {"bundleIdentifier":"com.acme.Demo","url":"file:///b/U1/Demo.app/"},
+        {"bundleIdentifier":"com.acme.Demo.Widget","url":"file:///b/U1/Demo.app/PlugIns/Widget.appex/"}
+    ]}}"#;
+    let procs = r#"{"result":{"runningProcesses":[
+        {"processIdentifier":1,"executable":"file:///b/U1/Demo.app/Demo"},
+        {"processIdentifier":2,"executable":"file:///usr/bin/x","bundleIdentifier":"com.acme.Other"},
+        {"processIdentifier":3,"executable":"file:///b/U9/Demo.app/Demo"},
+        {"processIdentifier":5,"executable":"file:///b/U1/Demo.app/PlugIns/Widget.appex/Widget"},
+        {"processIdentifier":6,"executable":"file:///b/U1/Demo.app/Demo","bundleIdentifier":"   "}
+    ]}}"#;
+    let cases: [(u32, Option<&str>, Option<&str>); 7] = [
+        (1, Some(apps), Some("com.acme.Demo")),
+        (2, Some(apps), Some("com.acme.Other")),
+        (3, Some(apps), None),
+        (4, Some(apps), None),
+        (1, None, None),
+        (5, Some(apps), Some("com.acme.Demo.Widget")),
+        (6, Some(apps), Some("com.acme.Demo")),
+    ];
+    for (pid, apps_json, want) in cases {
+        assert_eq!(
+            device_pid_bundle_id(procs, apps_json, pid).as_deref(),
+            want,
+            "pid {pid}"
+        );
+    }
+    assert_eq!(device_pid_bundle_id("not json", Some(apps), 1), None);
+}
+
+#[test]
+fn pid_termination_uses_process_bundle_id_without_needing_apps_list() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("device-kills.jsonl");
+    // `device info apps` fails, yet PID 22 already carries `bundleIdentifier` in processes output.
+    let xcrun = stub_xcrun(
+        tmp.path(),
+        r#"  "device info processes") echo '{"result":{"runningProcesses":[{"processIdentifier":22,"executable":"file:///usr/bin/x","bundleIdentifier":"com.acme.Direct"}]}}' ;;
+  "device info apps") echo 'apps-list-should-not-be-required' >&2; exit 1 ;;
+  "device process terminate") echo '{"result":{}}' ;;"#,
+    );
+    let dc = Devicectl::with_program(&xcrun, Duration::from_secs(20)).with_kill_ledger(&ledger);
+    let before = xcloom_core::device_kill_ledger::now_ms();
+    terminate_with(&dc, "auto", "22").unwrap();
+    let kills = ledger_kills(&ledger, "com.acme.Direct");
+    assert_eq!(kills.len(), 1);
+    assert!(kills[0] >= before);
+}

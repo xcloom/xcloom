@@ -5,8 +5,9 @@
 //! image `LC_UUID`), symbolicated against the session's chain dylibs and the app executable, and
 //! saved owner-only as `crashes/<crash_id>.json` and `crashes/<crash_id>.txt`.
 //!
-//! - A verdict that is not reported (a clean exit, the background, a reinstall, ...) writes
-//!   nothing, and a resend of a saved `crash_id` is ignored.
+//! - A verdict that is not reported (a clean exit, the background, a reinstall, a kill this
+//!   host asked for, ...) writes nothing, and a resend of a saved `crash_id` is ignored. Host
+//!   kills come from the device kill ledger ([`xcloom_core::device_kill_ledger`]).
 //! - Ring lines, `__crash_info` messages, the stdio tail and an exception's reason go through the
 //!   repro scrubber before anything is written.
 //! - The report is saved at once from what is on disk: a dSYM made earlier for the image's UUID
@@ -30,10 +31,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use xcloom_core::device_kill_ledger;
+use xcloom_core::edge_tunnel::crash_report::SessionFacts;
 use xcloom_core::edge_tunnel::crash_report::{CrashReport, CrashSource, Termination};
 use xcloom_core::edge_tunnel::patch_chain::BaselineUuid;
 use xcloom_pack::live_preview::crash_classify::{
-    classify_previous_session, HostContext, PreviousSession, Suspected,
+    classify_previous_session, kill_lookup_since_ms, HostContext, HostKill, PreviousSession,
+    Suspected,
 };
 use xcloom_pack::live_preview::session_ipc::LiveSessionPaths;
 use xcloom_repro::{ScrubContext, REDACTED_PREFIX};
@@ -68,9 +72,34 @@ pub(crate) struct CrashContext {
     /// Make missing dSYMs with `xcrun dsymutil` in the background for line numbers; when off,
     /// only dSYMs made earlier are used.
     pub(crate) make_dsyms: bool,
+    /// The device kill ledger: a process this host terminated is not reported. `None` (or no
+    /// `bundle_id`) knows of no kills.
+    pub(crate) kill_ledger: Option<PathBuf>,
 }
 
 impl CrashContext {
+    /// The kills of this app the ledger holds since `prev` launched.
+    ///
+    /// Commands that kill an app name the device as `devicectl list devices` resolved it (a
+    /// hardware UDID, else an ECID or CoreDevice identifier, or what the user typed), while this
+    /// session knows the `--device-udid` it was given. The device is compared only when both are
+    /// identifiers of the same form (see [`device_kill_ledger::may_be_same_device`]); otherwise
+    /// a kill of this bundle id on any device counts.
+    fn host_context(&self, prev: &SessionFacts) -> HostContext {
+        let (Some(ledger), Some(bundle_id)) = (&self.kill_ledger, &self.bundle_id) else {
+            return HostContext::default();
+        };
+        let kills = device_kill_ledger::kills_for(
+            ledger,
+            bundle_id,
+            self.device_udid.as_deref(),
+            kill_lookup_since_ms(prev),
+        );
+        HostContext {
+            kills: kills.into_iter().map(|at_ms| HostKill { at_ms }).collect(),
+        }
+    }
+
     fn chain_dir(&self) -> Option<PathBuf> {
         self.chain_dir.clone().or_else(|| {
             self.work_dir
@@ -145,7 +174,7 @@ pub(crate) fn save_crash_report(
         &report.previous_session,
         &report.current_session,
         report.termination.as_ref(),
-        &HostContext::default(),
+        &ctx.host_context(&report.previous_session),
     );
     if !verdict.is_reported() {
         return CrashSave::Ignored;

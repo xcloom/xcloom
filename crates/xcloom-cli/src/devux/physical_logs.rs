@@ -99,6 +99,31 @@ pub(crate) fn launch_physical_device_with_console_logs(
     let dev_id = xcloom_sim::resolve_physical_device_id(device).with_context(|| {
         format!("xcloom run --device physical --logs: resolving physical device '{device}'")
     })?;
+    // Both ends of the capture kill the app, and both go to the device kill ledger so its next
+    // launch does not report them: `--terminate-existing` ends a running instance first (recorded
+    // every time, as `xcloom_sim::device_launch_app` does), and stopping `devicectl --console`
+    // ends the app too, because devicectl forwards catchable signals to it.
+    let ledger = xcloom_core::device_kill_ledger::default_path_if_enabled();
+    let record_kill = || {
+        if let Some(ref path) = ledger {
+            xcloom_core::device_kill_ledger::record_or_warn(
+                path,
+                &dev_id,
+                bundle_id,
+                xcloom_core::device_kill_ledger::now_ms(),
+            );
+        }
+    };
+    let started = Instant::now();
+    record_kill();
+    let mut on_launch_confirmed = || {
+        // CoreDevice tunnel setup can take several seconds before `--terminate-existing` fires;
+        // record the post-tunnel launch confirmation time too so it stays inside the window.
+        if started.elapsed() >= Duration::from_secs(2) {
+            record_kill();
+        }
+    };
+    let mut on_stop = || record_kill();
     let mut cmd = build_devicectl_console_launch_command(&dev_id, bundle_id);
     let duration = Duration::from_secs(duration_secs.clamp(1, 10));
     let lines = capture_bounded_console_command_with(
@@ -106,6 +131,8 @@ pub(crate) fn launch_physical_device_with_console_logs(
         duration,
         DEFAULT_LAUNCH_WAIT_TIMEOUT,
         DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        &mut on_launch_confirmed,
+        &mut on_stop,
     )
     .with_context(|| {
         format!("xcloom run --device physical --logs: devicectl --console failed for '{bundle_id}' on {dev_id}")
@@ -120,17 +147,28 @@ pub(crate) fn capture_bounded_console_command(
     cmd: &mut Command,
     duration: Duration,
 ) -> Result<Vec<String>> {
-    capture_bounded_console_command_with(cmd, duration, duration, DEFAULT_GRACEFUL_DRAIN_TIMEOUT)
+    capture_bounded_console_command_with(
+        cmd,
+        duration,
+        duration,
+        DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        &mut || {},
+        &mut || {},
+    )
 }
 
 /// Spawn `cmd`, wait up to `launch_wait_timeout` for launch confirmation (or the first non-status
 /// output line) before counting the `duration` capture window, then send `SIGINT` -> `SIGTERM`
-/// with a bounded `drain_timeout` before escalating to `SIGKILL`.
+/// with a bounded `drain_timeout` before escalating to `SIGKILL`. `on_launch_confirmed` runs once
+/// when launch confirmation arrives; `on_stop` runs just before the first signal, and only when
+/// the command is still running.
 pub(crate) fn capture_bounded_console_command_with(
     cmd: &mut Command,
     duration: Duration,
     launch_wait_timeout: Duration,
     drain_timeout: Duration,
+    on_launch_confirmed: &mut dyn FnMut(),
+    on_stop: &mut dyn FnMut(),
 ) -> Result<Vec<String>> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -197,6 +235,7 @@ pub(crate) fn capture_bounded_console_command_with(
     let spawned_at = Instant::now();
     let hard_deadline = spawned_at + launch_wait_timeout.saturating_add(duration);
     let mut early_status = None;
+    let mut launch_notified = false;
     loop {
         if let Some(status) = child
             .try_wait()
@@ -207,6 +246,10 @@ pub(crate) fn capture_bounded_console_command_with(
         }
         let now = Instant::now();
         let confirmed = launch_confirmed_at.lock().ok().and_then(|g| *g);
+        if confirmed.is_some() && !launch_notified {
+            launch_notified = true;
+            on_launch_confirmed();
+        }
         let done = match confirmed {
             Some(c_at) => now.saturating_duration_since(c_at) >= duration,
             None => now.saturating_duration_since(spawned_at) >= launch_wait_timeout,
@@ -223,6 +266,7 @@ pub(crate) fn capture_bounded_console_command_with(
     }
 
     if early_status.is_none() {
+        on_stop();
         terminate_console_child_with_drain(&mut child, drain_timeout);
     }
 
@@ -275,13 +319,19 @@ mod tests {
              echo 'runtime-line-1'; \
              sleep 10 & spid=$!; wait \"$spid\"",
         ]);
+        let mut launches = 0;
+        let mut stops = 0;
         let lines = capture_bounded_console_command_with(
             &mut cmd,
             Duration::from_millis(50),
             Duration::from_secs(2),
             Duration::from_millis(600),
+            &mut || launches += 1,
+            &mut || stops += 1,
         )
         .unwrap();
+        assert_eq!(launches, 1, "launch confirmation is reported once");
+        assert_eq!(stops, 1, "stopping the console is reported once");
         assert!(
             lines.iter().any(|l| l.contains("runtime-line-1")),
             "expected post-launch line, got: {lines:?}"

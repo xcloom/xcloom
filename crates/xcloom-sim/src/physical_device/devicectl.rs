@@ -3,6 +3,10 @@
 //! Every `devicectl` run goes through [`Devicectl`], which runs it in its own process group with
 //! a time limit ([`xcloom_core::process_guard::output_within`]): a device that stops answering
 //! fails the call instead of hanging it, and the whole `devicectl` process tree is killed.
+//!
+//! Every app process this host ends on a device (`device process terminate`, and a launch with
+//! `--terminate-existing`) is written to the device kill ledger
+//! ([`xcloom_core::device_kill_ledger`]), so the app's next launch does not report it as a crash.
 
 use super::{DeviceInstallReceipt, DeviceLaunchReceipt, PhysicalDevice};
 use anyhow::{bail, Context, Result};
@@ -10,7 +14,8 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use xcloom_core::device_kill_ledger;
 use xcloom_core::process_guard::output_within;
 
 /// Limit for `devicectl` queries (list devices, processes, apps, files) and process control.
@@ -20,10 +25,12 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Limit for one `devicectl device copy from`.
 const COPY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How `devicectl` is run: the `xcrun` binary and an optional cap on every time limit.
+/// How `devicectl` is run: the `xcrun` binary, an optional cap on every time limit, and the
+/// device kill ledger app terminations are written to (none: not recorded).
 pub(crate) struct Devicectl {
     xcrun: PathBuf,
     cap: Option<Duration>,
+    kill_ledger: Option<PathBuf>,
 }
 
 impl Devicectl {
@@ -37,15 +44,31 @@ impl Devicectl {
         Ok(Self {
             xcrun: PathBuf::from("/usr/bin/xcrun"),
             cap: None,
+            kill_ledger: device_kill_ledger::default_path_if_enabled(),
         })
     }
 
-    /// A stand-in `xcrun` and a cap on every limit (tests).
+    /// A stand-in `xcrun` and a cap on every limit, recording no kills (tests).
     #[cfg(test)]
     pub(crate) fn with_program(xcrun: impl Into<PathBuf>, cap: Duration) -> Self {
         Self {
             xcrun: xcrun.into(),
             cap: Some(cap),
+            kill_ledger: None,
+        }
+    }
+
+    /// Record app terminations in the ledger at `path` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_kill_ledger(mut self, path: impl Into<PathBuf>) -> Self {
+        self.kill_ledger = Some(path.into());
+        self
+    }
+
+    /// Note that this host ended `bundle_id` on `dev_id` at `at_ms`; never fails.
+    fn record_kill(&self, dev_id: &str, bundle_id: &str, at_ms: u64) {
+        if let Some(path) = &self.kill_ledger {
+            device_kill_ledger::record_or_warn(path, dev_id, bundle_id, at_ms);
         }
     }
 
@@ -407,8 +430,24 @@ pub fn device_launch_app_with_env(
     args: &[String],
     env: &[(String, String)],
 ) -> Result<DeviceLaunchReceipt> {
-    let dc = Devicectl::system()?;
+    launch_with(&Devicectl::system()?, device, bundle_id, args, env)
+}
+
+pub(crate) fn launch_with(
+    dc: &Devicectl,
+    device: &str,
+    bundle_id: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<DeviceLaunchReceipt> {
     let dev_id = dc.resolve_device(device)?;
+    // `--terminate-existing` ends a running instance first. Whether one runs is not checked (that
+    // would cost two more devicectl round trips per launch), so the kill is recorded every time.
+    // Because the classifier matches a kill only near the previous process's last heartbeat (or
+    // across the launch window if it never became active), a relaunch after an older silent exit
+    // still reports that exit; only one that died right before this launch is suppressed.
+    let started = Instant::now();
+    dc.record_kill(&dev_id, bundle_id, device_kill_ledger::now_ms());
     let mut cmd = Command::new(&dc.xcrun);
     add_launch_args(&mut cmd, &dev_id, bundle_id, args, env);
     let out = dc.run(cmd, QUERY_TIMEOUT, "xcrun devicectl device process launch")?;
@@ -417,6 +456,11 @@ pub fn device_launch_app_with_env(
             "devicectl launch {bundle_id} on {dev_id} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
+    }
+    if started.elapsed() >= Duration::from_secs(2) {
+        // CoreDevice tunnel setup can take several seconds while the old instance keeps ticking;
+        // record the post-tunnel completion time too so it stays inside the classifier window.
+        dc.record_kill(&dev_id, bundle_id, device_kill_ledger::now_ms());
     }
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let proc_obj = v.pointer("/result/process").unwrap_or(&Value::Null);
@@ -434,6 +478,64 @@ fn file_url_path(raw: &str) -> &str {
     raw.strip_prefix("file://").unwrap_or(raw)
 }
 
+/// `(bundle identifier, bundle directory with a trailing '/')` of each installed app in
+/// `devicectl device info apps` output.
+fn installed_app_dirs(apps_json: Option<&str>) -> Vec<(String, String)> {
+    let Some(av) = apps_json.and_then(|aj| serde_json::from_str::<Value>(aj).ok()) else {
+        return Vec::new();
+    };
+    av.pointer("/result/apps")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|app| {
+            let bid = app["bundleIdentifier"].as_str()?.trim();
+            let dir = file_url_path(app["url"].as_str()?).trim_end_matches('/');
+            (!bid.is_empty() && !dir.is_empty()).then(|| (bid.to_string(), format!("{dir}/")))
+        })
+        .collect()
+}
+
+/// A running process in `devicectl device info processes` output.
+struct DeviceProcess<'a> {
+    pid: u32,
+    bundle_id: Option<&'a str>,
+    executable: &'a str,
+}
+
+fn running_processes(pv: &Value) -> Vec<DeviceProcess<'_>> {
+    pv.pointer("/result/runningProcesses")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            Some(DeviceProcess {
+                pid: u32::try_from(p["processIdentifier"].as_u64()?).ok()?,
+                bundle_id: p["bundleIdentifier"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                executable: p["executable"].as_str().map(file_url_path).unwrap_or(""),
+            })
+        })
+        .collect()
+}
+
+/// The bundle identifier of `p`: the one devicectl reports, else the installed app whose bundle
+/// directory holds its executable (longest matching prefix, so nested extensions beat host apps).
+fn process_bundle_id<'a>(p: &DeviceProcess<'a>, apps: &'a [(String, String)]) -> Option<&'a str> {
+    p.bundle_id.or_else(|| {
+        (!p.executable.is_empty())
+            .then(|| {
+                apps.iter()
+                    .filter(|(_, dir)| p.executable.starts_with(dir.as_str()))
+                    .max_by_key(|(_, dir)| dir.len())
+                    .map(|(bid, _)| bid.as_str())
+            })
+            .flatten()
+    })
+}
+
 /// Running device PIDs of the app whose bundle identifier is exactly `bundle_id`.
 ///
 /// A process matches when devicectl reports that bundle identifier for it, or when its
@@ -445,47 +547,39 @@ pub fn find_matching_device_pids(
     apps_json: Option<&str>,
     bundle_id: &str,
 ) -> Vec<u32> {
-    let mut bundle_dirs: Vec<String> = Vec::new();
-    if let Some(av) = apps_json.and_then(|aj| serde_json::from_str::<Value>(aj).ok()) {
-        for app in av
-            .pointer("/result/apps")
-            .and_then(|a| a.as_array())
-            .into_iter()
-            .flatten()
-        {
-            if app["bundleIdentifier"].as_str() != Some(bundle_id) {
-                continue;
-            }
-            if let Some(url) = app["url"].as_str() {
-                let dir = file_url_path(url).trim_end_matches('/');
-                if !dir.is_empty() {
-                    bundle_dirs.push(format!("{dir}/"));
-                }
-            }
-        }
-    }
-
+    let mut apps = installed_app_dirs(apps_json);
+    apps.retain(|(bid, _)| bid == bundle_id);
     let Ok(pv) = serde_json::from_str::<Value>(processes_json) else {
         return Vec::new();
     };
     let mut pids = Vec::new();
-    for p in pv
-        .pointer("/result/runningProcesses")
-        .and_then(|p| p.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let Some(pid) = p["processIdentifier"].as_u64().map(|n| n as u32) else {
-            continue;
-        };
-        let exe = p["executable"].as_str().map(file_url_path).unwrap_or("");
-        let matched = p["bundleIdentifier"].as_str() == Some(bundle_id)
-            || (!exe.is_empty() && bundle_dirs.iter().any(|dir| exe.starts_with(dir.as_str())));
-        if matched && !pids.contains(&pid) {
-            pids.push(pid);
+    for p in running_processes(&pv) {
+        let matched = p.bundle_id == Some(bundle_id)
+            || (!p.executable.is_empty()
+                && apps
+                    .iter()
+                    .any(|(_, dir)| p.executable.starts_with(dir.as_str())));
+        if matched && !pids.contains(&p.pid) {
+            pids.push(p.pid);
         }
     }
     pids
+}
+
+/// The bundle identifier of device process `pid`, matched the same way as
+/// [`find_matching_device_pids`]; `None` when the process is not listed or belongs to no
+/// installed app.
+#[cfg(test)]
+pub(crate) fn device_pid_bundle_id(
+    processes_json: &str,
+    apps_json: Option<&str>,
+    pid: u32,
+) -> Option<String> {
+    let apps = installed_app_dirs(apps_json);
+    let pv = serde_json::from_str::<Value>(processes_json).ok()?;
+    let procs = running_processes(&pv);
+    let p = procs.iter().find(|p| p.pid == pid)?;
+    process_bundle_id(p, &apps).map(str::to_string)
 }
 
 pub fn device_terminate_app(device: &str, bundle_id_or_pid: &str) -> Result<String> {
@@ -517,7 +611,35 @@ pub(crate) fn terminate_with(
     };
     let wanted = bundle_id_or_pid.trim();
     if let Ok(pid) = wanted.parse::<u32>() {
+        // The ledger is keyed by bundle id, which has to be read before the process is gone.
+        let lookup = dc
+            .kill_ledger
+            .is_some()
+            .then(|| pid_bundle_id_best_effort(dc, &dev_id, pid));
         kill_pid(pid)?;
+        // Capture the timestamp after `kill_pid` finishes: acquiring a Wi-Fi tunnel can take
+        // several seconds while the app is still alive and sending heartbeats.
+        if let Some(lookup) = lookup {
+            match lookup {
+                PidBundleLookup::Found(bid) => {
+                    dc.record_kill(&dev_id, &bid, device_kill_ledger::now_ms());
+                }
+                PidBundleLookup::NotAnApp => {
+                    eprintln!(
+                        "xcloom: warning: PID {pid} on {dev_id} belongs to no installed app this \
+                         host can name; its termination is not recorded, so a .dev app may report \
+                         it as a crash"
+                    );
+                }
+                PidBundleLookup::Failed(e) => {
+                    eprintln!(
+                        "xcloom: warning: could not identify the app of PID {pid} on {dev_id}: \
+                         {e:#}; its termination is not recorded, so a .dev app may report it as \
+                         a crash"
+                    );
+                }
+            }
+        }
         return Ok(format!("terminated PID {pid} on {dev_id}"));
     }
 
@@ -536,8 +658,22 @@ pub(crate) fn terminate_with(
     if pids.is_empty() {
         bail!("no running process of the app with bundle identifier '{wanted}' found on device {dev_id}");
     }
+    let mut last_killed_at = None;
+    let mut failed = None;
     for &pid in &pids {
-        kill_pid(pid)?;
+        match kill_pid(pid) {
+            Ok(()) => last_killed_at = Some(device_kill_ledger::now_ms()),
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(at_ms) = last_killed_at {
+        dc.record_kill(&dev_id, wanted, at_ms);
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
     Ok(format!(
         "terminated {} process(es) {:?} for {} on {}",
@@ -546,6 +682,46 @@ pub(crate) fn terminate_with(
         wanted,
         dev_id
     ))
+}
+
+enum PidBundleLookup {
+    Found(String),
+    NotAnApp,
+    Failed(anyhow::Error),
+}
+
+/// The bundle id of `pid` on `dev_id`, for the kill ledger. A listing that fails only costs the
+/// ledger entry (warned once after the kill succeeds); the termination itself goes ahead.
+fn pid_bundle_id_best_effort(dc: &Devicectl, dev_id: &str, pid: u32) -> PidBundleLookup {
+    let procs_val = match dc.json(
+        &["device", "info", "processes", "--device", dev_id],
+        QUERY_TIMEOUT,
+    ) {
+        Ok(v) => v,
+        Err(e) => return PidBundleLookup::Failed(e),
+    };
+    let procs = running_processes(&procs_val);
+    let Some(proc_entry) = procs.iter().find(|p| p.pid == pid) else {
+        return PidBundleLookup::NotAnApp;
+    };
+    if let Some(bid) = proc_entry.bundle_id {
+        return PidBundleLookup::Found(bid.to_string());
+    }
+    if proc_entry.executable.is_empty() {
+        return PidBundleLookup::NotAnApp;
+    }
+    let apps_val = match dc.json(
+        &["device", "info", "apps", "--device", dev_id],
+        QUERY_TIMEOUT,
+    ) {
+        Ok(v) => v,
+        Err(e) => return PidBundleLookup::Failed(e),
+    };
+    let apps = installed_app_dirs(Some(&apps_val.to_string()));
+    match process_bundle_id(proc_entry, &apps) {
+        Some(bid) => PidBundleLookup::Found(bid.to_string()),
+        None => PidBundleLookup::NotAnApp,
+    }
 }
 
 pub fn device_pull_crashes(device: &str, out_dir: &Path) -> Result<Vec<PathBuf>> {

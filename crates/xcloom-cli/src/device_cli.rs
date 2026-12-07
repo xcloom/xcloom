@@ -559,7 +559,12 @@ pub(crate) fn runner_client_in_store(
 ) -> Result<DeviceRunnerClient> {
     if let Some(port) = args.port {
         let host = args.host.as_deref().unwrap_or("127.0.0.1");
-        let client = DeviceRunnerClient::new(host, port);
+        let mut client = DeviceRunnerClient::new(host, port);
+        if let Some(ledger) = store.kill_ledger() {
+            // A runner the user started: which device it drives is not known here, so its app
+            // launches are recorded without a device and match any device.
+            client = client.with_kill_ledger(ledger, "");
+        }
         if let Some(raw_bid) = args.bundle_id.as_deref() {
             client.ensure_app_attached(raw_bid)?;
         }
