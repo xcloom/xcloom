@@ -38,6 +38,20 @@ jobs:
           python3 -I scripts/test_render_homebrew_formula.py
           python3 -I tests/differential/test_car_check.py
           bash deploy/github-actions/xcloom/test-action.sh
+      - name: Lint GitHub Actions Workflows (actionlint)
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            ver="1.7.12"
+            tgz="$RUNNER_TEMP/actionlint_${ver}_linux_amd64.tar.gz"
+            curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz" -o "$tgz"
+            echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tgz" | sha256sum -c -
+            tar -xzf "$tgz" -C "$RUNNER_TEMP" actionlint
+            actionlint_bin="$RUNNER_TEMP/actionlint"
+          else
+            actionlint_bin="$(command -v actionlint)"
+          fi
+          "$actionlint_bin" -version
+          "$actionlint_bin" .github/workflows/*.yml
 
   rust-and-e2e:
     strategy:

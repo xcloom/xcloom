@@ -23,9 +23,10 @@ jobs:
   t1-macos-oracles:
     runs-on: ${{ vars.XCLOOM_MACOS_DOGFOOD_RUNNER || 'macos-latest' }}
     timeout-minutes: 90
-    env:
-      XCLOOM_E2E_WORK: ${{ runner.temp }}/xcloom-e2e
     steps:
+      # The runner context is not available in job-level env, so the path is set from a step.
+      - name: Set E2E work dir
+        run: echo "XCLOOM_E2E_WORK=$RUNNER_TEMP/xcloom-e2e" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@v2
@@ -58,9 +59,10 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, macOS]
     timeout-minutes: 120
-    env:
-      XCLOOM_E2E_WORK: ${{ runner.temp }}/xcloom-e2e
     steps:
+      # The runner context is not available in job-level env, so the path is set from a step.
+      - name: Set E2E work dir
+        run: echo "XCLOOM_E2E_WORK=$RUNNER_TEMP/xcloom-e2e" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: Run tier
         env:
