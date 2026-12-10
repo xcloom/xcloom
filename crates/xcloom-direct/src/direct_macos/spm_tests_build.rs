@@ -10,8 +10,8 @@ use super::tests_build::{
 use super::*;
 use crate::pbxproj_build::{
     build_resolved_xctest_info_plist_with_manifest, c99_ext_identifier,
-    compute_object_cache_toolchain_digest, LinuxProjectKind, PbxResourceItem, PbxSourceFile,
-    ResolvedPbxTarget, SourceLanguage,
+    compute_object_cache_toolchain_digest, LinuxProjectKind, PbxSourceFile, ResolvedPbxTarget,
+    SourceLanguage,
 };
 use crate::spm_graph::{
     load_full_spm_graph_with_root_tests, FullSpmGraph, ResolvedSpmTarget, SpmTargetType,
@@ -128,123 +128,24 @@ fn stage_spm_test_resource_bundle(
     if bdir.exists() {
         let _ = fs::remove_dir_all(&bdir);
     }
-    fs::create_dir_all(&bdir)?;
-    let mut xcassets = Vec::new();
-    let mut metal_sources = Vec::new();
-    let ib_entries = super::spm_target::collect_confined_spm_ib_entries(spec, &spec.package_root)?;
-    super::spm_target::validate_spm_bundle_resource_destinations(spec, &ib_entries)?;
-    for r in &spec.resources {
-        match r {
-            PbxResourceItem::XcAssets(p) => xcassets.push(p.clone()),
-            PbxResourceItem::XcStrings(p) => {
-                let xc_ctx = spm_test_ctx.with_cache_dir(effective_cache_dir);
-                let _ = compile_xcstrings_cached(p, pkg_root, &bdir, &xc_ctx)?;
-            }
-            PbxResourceItem::LocalizedFile { lang, path } => {
-                if super::spm_target::is_spm_ib_file(path) {
-                    continue;
-                }
-                if path.exists() {
-                    let lp = bdir.join(format!("{lang}.lproj"));
-                    fs::create_dir_all(&lp)?;
-                    if let Some(fname) = path.file_name() {
-                        super::spm_target::copy_spm_resource_dereferencing_symlinks(
-                            path,
-                            &lp.join(fname),
-                            pkg_root,
-                        )?;
-                    }
-                }
-            }
-            PbxResourceItem::BundleFile(path) => {
-                if super::spm_target::is_spm_ib_file(path) {
-                    continue;
-                }
-                if path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("metal"))
-                {
-                    if !metal_sources.contains(path) {
-                        metal_sources.push(path.clone());
-                    }
-                } else if path.exists()
-                    && let Some(fname) = path.file_name()
-                {
-                    super::spm_target::copy_spm_resource_dereferencing_symlinks(
-                        path,
-                        &bdir.join(fname),
-                        pkg_root,
-                    )?;
-                }
-            }
-        }
-    }
-    for cp in &spec.copy_resources {
-        if cp.exists()
-            && let Some(fname) = cp.file_name()
-        {
-            super::spm_target::copy_spm_resource_dereferencing_symlinks(
-                cp,
-                &bdir.join(fname),
-                pkg_root,
-            )?;
-        }
-    }
-    if !xcassets.is_empty() {
-        let act = compile_xcassets_actool_cached(
-            &ActoolRequest {
-                catalogs: &xcassets,
-                source_root: pkg_root,
-                dest_bundle_dir: Some(&bdir),
-                min_os,
-                app_icon_name: None,
-                accent_color_name: None,
-                widget_bg_color_name: None,
-                device_families,
-                dev_lang: "en",
-                generate_swift_asset_symbols: false,
-                generate_swift_asset_symbol_extensions: false,
-                asset_optimization: None,
-            },
-            &spm_test_ctx.with_cache_dir(effective_cache_dir),
-        )?;
-        if let Some(sym) = act.generated_symbols_swift {
-            extra_generated_swift.push(sym);
-        }
-    }
-    if !ib_entries.is_empty() {
-        let ib_module_name = super::spm_target::spm_resource_bundle_stem(spec);
-        let _ = compile_ibtool_entries_cached(
-            &ib_entries,
-            pkg_root,
-            &bdir,
-            &ib_module_name,
+    let eff_ctx = spm_test_ctx.with_cache_dir(effective_cache_dir);
+    let expected_name = Some(bname.clone());
+    let (_, gen_sym) = super::spm_target::build_spm_resource_bundle(
+        &super::spm_target::SpmResourceBundleSpec {
+            spec,
+            source_root: pkg_root,
+            out_dir: target_work_dir,
+            expected_resource_bundle_name: &expected_name,
             min_os,
             device_families,
-            &spm_test_ctx.with_cache_dir(effective_cache_dir),
-        )?;
-    }
-    if !metal_sources.is_empty() {
-        let _ = compile_metal_cached(
-            &metal_sources,
-            pkg_root,
-            &bdir,
-            min_os,
-            &spm_test_ctx.with_cache_dir(effective_cache_dir),
-        )?;
+            has_swift_sources: false,
+        },
+        &eff_ctx,
+    )?;
+    if let Some(sym) = gen_sym {
+        extra_generated_swift.push(sym);
     }
     if !spec.core_data_models.is_empty() {
-        let eff_ctx = spm_test_ctx.with_cache_dir(effective_cache_dir);
-        let _ = compile_momc_cached(
-            &spec.core_data_models,
-            pkg_root,
-            &bdir,
-            &spec.module_name,
-            min_os,
-            &eff_ctx,
-        )?;
         let cd_gen = generate_momc_sources_cached(
             &spec.core_data_models,
             pkg_root,
@@ -266,28 +167,6 @@ fn stage_spm_test_resource_bundle(
         }
         extra_generated_objc.extend(objc_srcs);
     }
-    if !spec.core_data_mapping_models.is_empty() {
-        compile_mapc_cached(
-            &spec.core_data_mapping_models,
-            pkg_root,
-            &bdir,
-            &spm_test_ctx.with_cache_dir(effective_cache_dir),
-        )?;
-    }
-
-    let binfo = build_spm_resource_bundle_info_plist(
-        &spec.package_name,
-        &spec.name,
-        min_os,
-        device_families,
-        spm_test_ctx.tc,
-    );
-    write_bundle_info_plist_file(
-        &bdir.join("Info.plist"),
-        &binfo,
-        spm_test_ctx.tc.platform,
-        None,
-    )?;
 
     let mut bh = Sha256::new();
     let mut bentries = Vec::new();
@@ -358,6 +237,7 @@ fn build_spm_test_pbx_target(
         generate_infoplist: true,
         sources: spec.sources.clone(),
         system_frameworks: spec.linker_frameworks.clone(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: spec.linker_libraries.clone(),
         build_settings,
         ..Default::default()
@@ -1163,6 +1043,7 @@ pub(super) fn build_standalone_spm_direct_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pbxproj_build::PbxResourceItem;
 
     fn fake_spm_target(key: &str, dt: Option<&str>, deps: &[&str]) -> ResolvedSpmTarget {
         ResolvedSpmTarget {

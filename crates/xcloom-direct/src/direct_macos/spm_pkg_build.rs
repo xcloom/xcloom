@@ -189,6 +189,7 @@ fn build_spm_executable_pbx_target(
         sources: spec.sources.clone(),
         header_search_dirs: spec.header_search_dirs.clone(),
         system_frameworks: spec.linker_frameworks.clone(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: spec.linker_libraries.clone(),
         build_settings,
         ..Default::default()

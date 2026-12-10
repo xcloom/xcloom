@@ -189,10 +189,14 @@ fn walk_load_commands(
                 let vm = cmd
                     .data::<macho::VersionMinCommand<Endianness>>()
                     .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_VERSION_MIN: {e}"))?;
+                let is_x86_sim = matches!(arch, "x86_64" | "i386");
                 let platform_id = match raw_cmd {
                     macho::LC_VERSION_MIN_MACOSX => PLATFORM_MACOS,
+                    macho::LC_VERSION_MIN_IPHONEOS if is_x86_sim => PLATFORM_IOSSIMULATOR,
                     macho::LC_VERSION_MIN_IPHONEOS => PLATFORM_IOS,
+                    macho::LC_VERSION_MIN_TVOS if is_x86_sim => PLATFORM_TVOSSIMULATOR,
                     macho::LC_VERSION_MIN_TVOS => PLATFORM_TVOS,
+                    macho::LC_VERSION_MIN_WATCHOS if is_x86_sim => PLATFORM_WATCHOSSIMULATOR,
                     macho::LC_VERSION_MIN_WATCHOS => PLATFORM_WATCHOS,
                     _ => unreachable!(),
                 };
@@ -1170,4 +1174,495 @@ pub fn scan_macho_archive_or_object_symbols_file(
     };
     scan_macho_archive_or_object_symbols(&bytes, filter_defined, filter_undefined)
         .with_context(|| format!("scanning Mach-O/archive symbols in {}", path.display()))
+}
+
+pub const MH_EXECUTE: u32 = macho::MH_EXECUTE;
+pub const MH_DYLIB: u32 = macho::MH_DYLIB;
+pub const MH_BUNDLE: u32 = macho::MH_BUNDLE;
+pub const MH_APP_EXTENSION_SAFE: u32 = macho::MH_APP_EXTENSION_SAFE;
+
+const MAX_ENTITLEMENTS_SECTION_BYTES: u64 = 1024 * 1024;
+
+/// Exact Mach-O dylib load command kind preserved by [`parse_macho_structural_summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachoDylibLoadKind {
+    Load,
+    LoadWeak,
+    Reexport,
+    LazyLoad,
+    LoadUpward,
+}
+
+impl MachoDylibLoadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Load => "LC_LOAD_DYLIB",
+            Self::LoadWeak => "LC_LOAD_WEAK_DYLIB",
+            Self::Reexport => "LC_REEXPORT_DYLIB",
+            Self::LazyLoad => "LC_LAZY_LOAD_DYLIB",
+            Self::LoadUpward => "LC_LOAD_UPWARD_DYLIB",
+        }
+    }
+}
+
+/// One ordered Mach-O dylib load entry preserving its exact load command kind and install name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MachoOrderedDylibLoad {
+    pub kind: MachoDylibLoadKind,
+    pub path: String,
+}
+
+/// Segment/section identity and flags (addresses and sizes intentionally omitted so layout shifts
+/// do not create false structural diffs).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MachoSectionDescriptor {
+    pub segment: String,
+    pub section: String,
+    pub flags: u32,
+}
+
+/// Structural load-command and header summary for one thin Mach-O slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachoSliceStructure {
+    pub arch: String,
+    pub filetype: u32,
+    pub flags: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_dylib: Option<String>,
+    pub dylib_loads: Vec<MachoOrderedDylibLoad>,
+    pub rpaths: Vec<String>,
+    pub has_lc_main: bool,
+    pub has_code_signature: bool,
+    pub sections: Vec<MachoSectionDescriptor>,
+}
+
+impl MachoSliceStructure {
+    pub fn has_section(&self, segment: &str, section: &str) -> bool {
+        self.sections
+            .iter()
+            .any(|s| s.segment == segment && s.section == section)
+    }
+
+    pub fn is_app_extension_safe(&self) -> bool {
+        (self.flags & MH_APP_EXTENSION_SAFE) != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SectionFileSpan {
+    offset: u64,
+    size: u64,
+}
+
+fn read_lc_string(
+    cmd: &object::read::macho::LoadCommandData<'_, Endianness>,
+    endian: Endianness,
+    lc_str: macho::LcStr<Endianness>,
+    min_offset: usize,
+) -> Result<String> {
+    let name_off = lc_str.offset.get(endian) as usize;
+    let raw = cmd.raw_data();
+    if name_off < min_offset || name_off >= raw.len() {
+        bail!(
+            "invalid Mach-O load-command string offset {name_off} in cmdsize {}",
+            raw.len()
+        );
+    }
+    Ok(match cmd.string(endian, lc_str) {
+        Ok(s) => cstr_nul_trimmed(s),
+        Err(_) => cstr_nul_trimmed(&raw[name_off..]),
+    })
+}
+
+fn parse_thin_macho_structure_and_ent_spans(
+    slice: &[u8],
+) -> Result<(
+    MachoSliceStructure,
+    Option<SectionFileSpan>,
+    Option<SectionFileSpan>,
+)> {
+    use object::read::macho::{Section as _, Segment as _};
+
+    if slice.len() < 28 {
+        bail!("file too small to be Mach-O ({} bytes)", slice.len());
+    }
+    let raw_be = u32::from_be_bytes(slice[0..4].try_into().unwrap());
+    let Some((is_64, _)) = is_thin_macho_magic(raw_be) else {
+        bail!("unrecognized Mach-O magic {raw_be:#x}");
+    };
+
+    let (arch, filetype, flags, endian, mut cmds) = if is_64 {
+        let header = MachHeader64::<Endianness>::parse(slice, 0)
+            .map_err(|e| anyhow::anyhow!("truncated or invalid 64-bit Mach-O header: {e}"))?;
+        let endian = header
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O endianness: {e}"))?;
+        let arch = arch_name(header.cputype(endian), header.cpusubtype(endian));
+        let filetype = header.filetype(endian);
+        let flags = header.flags(endian);
+        let cmds = header
+            .load_commands(endian, slice, 0)
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O load commands: {e}"))?;
+        (arch, filetype, flags, endian, cmds)
+    } else {
+        let header = MachHeader32::<Endianness>::parse(slice, 0)
+            .map_err(|e| anyhow::anyhow!("truncated or invalid 32-bit Mach-O header: {e}"))?;
+        let endian = header
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O endianness: {e}"))?;
+        let arch = arch_name(header.cputype(endian), header.cpusubtype(endian));
+        let filetype = header.filetype(endian);
+        let flags = header.flags(endian);
+        let cmds = header
+            .load_commands(endian, slice, 0)
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O load commands: {e}"))?;
+        (arch, filetype, flags, endian, cmds)
+    };
+
+    let mut id_dylib: Option<String> = None;
+    let mut dylib_loads: Vec<MachoOrderedDylibLoad> = Vec::new();
+    let mut rpaths: Vec<String> = Vec::new();
+    let mut has_lc_main = false;
+    let mut has_code_signature = false;
+    let mut sections: BTreeSet<MachoSectionDescriptor> = BTreeSet::new();
+    let mut xml_ent_span: Option<SectionFileSpan> = None;
+    let mut der_ent_span: Option<SectionFileSpan> = None;
+
+    while let Some(cmd) = cmds
+        .next()
+        .map_err(|e| anyhow::anyhow!("invalid Mach-O load command: {e}"))?
+    {
+        let raw_cmd = cmd.cmd();
+        match raw_cmd {
+            macho::LC_ID_DYLIB => {
+                let dylib_cmd = cmd
+                    .data::<macho::DylibCommand<Endianness>>()
+                    .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_ID_DYLIB: {e}"))?;
+                let path = read_lc_string(&cmd, endian, dylib_cmd.dylib.name, 24)?;
+                if !path.is_empty() {
+                    id_dylib = Some(path);
+                }
+            }
+            macho::LC_LOAD_DYLIB
+            | macho::LC_LOAD_WEAK_DYLIB
+            | macho::LC_REEXPORT_DYLIB
+            | macho::LC_LAZY_LOAD_DYLIB
+            | macho::LC_LOAD_UPWARD_DYLIB => {
+                let kind = match raw_cmd {
+                    macho::LC_LOAD_DYLIB => MachoDylibLoadKind::Load,
+                    macho::LC_LOAD_WEAK_DYLIB => MachoDylibLoadKind::LoadWeak,
+                    macho::LC_REEXPORT_DYLIB => MachoDylibLoadKind::Reexport,
+                    macho::LC_LAZY_LOAD_DYLIB => MachoDylibLoadKind::LazyLoad,
+                    macho::LC_LOAD_UPWARD_DYLIB => MachoDylibLoadKind::LoadUpward,
+                    _ => unreachable!(),
+                };
+                let dylib_cmd = cmd
+                    .data::<macho::DylibCommand<Endianness>>()
+                    .map_err(|e| anyhow::anyhow!("invalid Mach-O dylib load command: {e}"))?;
+                let path = read_lc_string(&cmd, endian, dylib_cmd.dylib.name, 24)?;
+                if !path.is_empty() {
+                    dylib_loads.push(MachoOrderedDylibLoad { kind, path });
+                }
+            }
+            macho::LC_RPATH => {
+                let rpath_cmd = cmd
+                    .data::<macho::RpathCommand<Endianness>>()
+                    .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_RPATH: {e}"))?;
+                let path = read_lc_string(&cmd, endian, rpath_cmd.path, 12)?;
+                if !path.is_empty() {
+                    rpaths.push(path);
+                }
+            }
+            macho::LC_MAIN | macho::LC_UNIXTHREAD => {
+                has_lc_main = true;
+            }
+            macho::LC_CODE_SIGNATURE => {
+                has_code_signature = true;
+            }
+            _ => {}
+        }
+
+        match cmd.variant() {
+            Ok(LoadCommandVariant::Segment64(seg, data)) => {
+                let n =
+                    checked_segment_nsects(seg.nsects.get(endian), cmd.cmdsize() as usize, true)
+                        .ok_or_else(|| anyhow::anyhow!("corrupt LC_SEGMENT_64 nsects"))?;
+                if n > 0 {
+                    let parsed_sects = seg
+                        .sections(endian, data)
+                        .map_err(|e| anyhow::anyhow!("invalid LC_SEGMENT_64 sections: {e}"))?;
+                    for s in parsed_sects {
+                        let segname = cstr_nul_trimmed(s.segname());
+                        let sectname = cstr_nul_trimmed(s.sectname());
+                        let sflags = s.flags(endian);
+                        if segname == "__TEXT" && sectname == "__entitlements" {
+                            xml_ent_span = Some(SectionFileSpan {
+                                offset: u64::from(s.offset(endian)),
+                                size: s.size(endian),
+                            });
+                        } else if segname == "__TEXT" && sectname == "__ents_der" {
+                            der_ent_span = Some(SectionFileSpan {
+                                offset: u64::from(s.offset(endian)),
+                                size: s.size(endian),
+                            });
+                        }
+                        sections.insert(MachoSectionDescriptor {
+                            segment: segname,
+                            section: sectname,
+                            flags: sflags,
+                        });
+                    }
+                }
+            }
+            Ok(LoadCommandVariant::Segment32(seg, data)) => {
+                let n =
+                    checked_segment_nsects(seg.nsects.get(endian), cmd.cmdsize() as usize, false)
+                        .ok_or_else(|| anyhow::anyhow!("corrupt LC_SEGMENT nsects"))?;
+                if n > 0 {
+                    let parsed_sects = seg
+                        .sections(endian, data)
+                        .map_err(|e| anyhow::anyhow!("invalid LC_SEGMENT sections: {e}"))?;
+                    for s in parsed_sects {
+                        let segname = cstr_nul_trimmed(s.segname());
+                        let sectname = cstr_nul_trimmed(s.sectname());
+                        let sflags = s.flags(endian);
+                        if segname == "__TEXT" && sectname == "__entitlements" {
+                            xml_ent_span = Some(SectionFileSpan {
+                                offset: u64::from(s.offset(endian)),
+                                size: u64::from(s.size(endian)),
+                            });
+                        } else if segname == "__TEXT" && sectname == "__ents_der" {
+                            der_ent_span = Some(SectionFileSpan {
+                                offset: u64::from(s.offset(endian)),
+                                size: u64::from(s.size(endian)),
+                            });
+                        }
+                        sections.insert(MachoSectionDescriptor {
+                            segment: segname,
+                            section: sectname,
+                            flags: sflags,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((
+        MachoSliceStructure {
+            arch,
+            filetype,
+            flags,
+            id_dylib,
+            dylib_loads,
+            rpaths,
+            has_lc_main,
+            has_code_signature,
+            sections: sections.into_iter().collect(),
+        },
+        xml_ent_span,
+        der_ent_span,
+    ))
+}
+
+fn read_thin_header_and_cmds<R: Read + Seek>(
+    r: &mut R,
+    slice_offset: u64,
+    slice_size: u64,
+) -> Result<Vec<u8>> {
+    r.seek(SeekFrom::Start(slice_offset))?;
+    let mut hdr = [0u8; 32];
+    r.read_exact(&mut hdr[..28])?;
+    let raw_be = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let Some((is_64, _)) = is_thin_macho_magic(raw_be) else {
+        bail!("unrecognized Mach-O magic {raw_be:#x}");
+    };
+    let (hdr_size, sizeofcmds) = if is_64 {
+        r.read_exact(&mut hdr[28..32])?;
+        let parsed = MachHeader64::<Endianness>::parse(&hdr[..32], 0)
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O header: {e}"))?;
+        let endian = parsed
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O endianness: {e}"))?;
+        (32usize, parsed.sizeofcmds(endian) as usize)
+    } else {
+        let parsed = MachHeader32::<Endianness>::parse(&hdr[..28], 0)
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O header: {e}"))?;
+        let endian = parsed
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O endianness: {e}"))?;
+        (28usize, parsed.sizeofcmds(endian) as usize)
+    };
+    if sizeofcmds > MAX_MACHO_SIZEOFCMDS {
+        bail!("unreasonable Mach-O sizeofcmds {sizeofcmds}");
+    }
+    let total = hdr_size
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| anyhow::anyhow!("Mach-O sizeofcmds overflow"))?;
+    if (total as u64) > slice_size {
+        bail!("Mach-O sizeofcmds ({sizeofcmds}) exceeds slice length ({slice_size})");
+    }
+    let mut buf = vec![0u8; total];
+    buf[..hdr_size].copy_from_slice(&hdr[..hdr_size]);
+    r.read_exact(&mut buf[hdr_size..])?;
+    Ok(buf)
+}
+
+/// Parse structural Mach-O metadata (header flags, `LC_ID_DYLIB`, ordered dylib loads with kinds,
+/// ordered `LC_RPATH`, `LC_MAIN`, `LC_CODE_SIGNATURE`, and segment/section descriptors) from an
+/// in-memory Thin or Universal FAT Mach-O buffer.
+pub fn parse_macho_structural_summary_bytes(buf: &[u8]) -> Result<Vec<MachoSliceStructure>> {
+    let mut out = Vec::new();
+    for slice in extract_in_memory_slices(buf)? {
+        let (summary, _, _) = parse_thin_macho_structure_and_ent_spans(slice)?;
+        out.push(summary);
+    }
+    Ok(out)
+}
+
+/// Read ONLY header + load commands (`O(sizeofcmds)` via `File` + `Seek`) from a Mach-O file on
+/// disk and return its per-slice [`MachoSliceStructure`].
+pub fn parse_macho_structural_summary(path: &Path) -> Result<Vec<MachoSliceStructure>> {
+    let mut f = File::open(path).with_context(|| format!("opening Mach-O {}", path.display()))?;
+    let slices = enumerate_macho_file_slices(&mut f)?;
+    let mut out = Vec::with_capacity(slices.len());
+    for (slice_off, slice_sz) in slices {
+        let header_and_cmds = read_thin_header_and_cmds(&mut f, slice_off, slice_sz)?;
+        let (summary, _, _) = parse_thin_macho_structure_and_ent_spans(&header_and_cmds)?;
+        out.push(summary);
+    }
+    Ok(out)
+}
+
+fn read_bounded_section_bytes(
+    f: &mut File,
+    slice_off: u64,
+    slice_sz: u64,
+    span: SectionFileSpan,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if span.size == 0 {
+        bail!("empty Mach-O {label} section");
+    }
+    if span.size > MAX_ENTITLEMENTS_SECTION_BYTES {
+        bail!(
+            "Mach-O {label} section ({} bytes) exceeds safety cap ({MAX_ENTITLEMENTS_SECTION_BYTES})",
+            span.size
+        );
+    }
+    let end_in_slice = span
+        .offset
+        .checked_add(span.size)
+        .ok_or_else(|| anyhow::anyhow!("Mach-O {label} section offset+size overflow"))?;
+    if end_in_slice > slice_sz {
+        bail!("Mach-O {label} section ({end_in_slice}) exceeds slice length ({slice_sz})");
+    }
+    let abs_off = slice_off
+        .checked_add(span.offset)
+        .ok_or_else(|| anyhow::anyhow!("Mach-O {label} section file offset overflow"))?;
+    f.seek(SeekFrom::Start(abs_off))?;
+    let mut buf = vec![0u8; span.size as usize];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Extract simulator-embedded Mach-O entitlements from `__TEXT,__entitlements` (XML plist) or
+/// `__TEXT,__ents_der` (CoreEntitlements DER) across all slices of a Thin or Universal FAT binary.
+///
+/// Returns `Ok(None)` when neither section exists in any slice; fails closed if a section is
+/// corrupt or if slices in a Universal binary carry conflicting entitlement dictionaries.
+pub fn extract_macho_entitlements_section(path: &Path) -> Result<Option<plist::Dictionary>> {
+    let mut f = File::open(path).with_context(|| format!("opening Mach-O {}", path.display()))?;
+    let slices = enumerate_macho_file_slices(&mut f)?;
+    let mut first: Option<Option<plist::Dictionary>> = None;
+
+    for (slice_off, slice_sz) in slices {
+        let header_and_cmds = read_thin_header_and_cmds(&mut f, slice_off, slice_sz)?;
+        let (summary, xml_span, der_span) =
+            parse_thin_macho_structure_and_ent_spans(&header_and_cmds)?;
+
+        let xml_dict = match xml_span {
+            Some(span) => {
+                let raw = read_bounded_section_bytes(
+                    &mut f,
+                    slice_off,
+                    slice_sz,
+                    span,
+                    "__TEXT,__entitlements",
+                )?;
+                let trimmed = raw
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .map(|idx| &raw[..=idx])
+                    .unwrap_or(&raw);
+                let val = plist::Value::from_reader(std::io::Cursor::new(trimmed)).with_context(
+                    || {
+                        format!(
+                            "parsing __TEXT,__entitlements XML plist in {} ({})",
+                            path.display(),
+                            summary.arch
+                        )
+                    },
+                )?;
+                let plist::Value::Dictionary(dict) = val else {
+                    bail!(
+                        "__TEXT,__entitlements in {} ({}) is not a plist dictionary",
+                        path.display(),
+                        summary.arch
+                    );
+                };
+                Some(dict)
+            }
+            None => None,
+        };
+
+        let der_dict = match der_span {
+            Some(span) => {
+                let raw = read_bounded_section_bytes(
+                    &mut f,
+                    slice_off,
+                    slice_sz,
+                    span,
+                    "__TEXT,__ents_der",
+                )?;
+                Some(
+                    super::decode_der_entitlements_to_plist(&raw).with_context(|| {
+                        format!(
+                            "decoding __TEXT,__ents_der in {} ({})",
+                            path.display(),
+                            summary.arch
+                        )
+                    })?,
+                )
+            }
+            None => None,
+        };
+
+        if let (Some(xd), Some(dd)) = (&xml_dict, &der_dict)
+            && xd != dd
+        {
+            bail!(
+                "__TEXT,__entitlements and __TEXT,__ents_der disagree in {} ({})",
+                path.display(),
+                summary.arch
+            );
+        }
+
+        let slice_dict = xml_dict.or(der_dict);
+        match &first {
+            None => first = Some(slice_dict),
+            Some(prev) if prev != &slice_dict => {
+                bail!(
+                    "Universal Mach-O {} has conflicting __TEXT,__entitlements across slices (mismatch at {})",
+                    path.display(),
+                    summary.arch
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    Ok(first.flatten())
 }

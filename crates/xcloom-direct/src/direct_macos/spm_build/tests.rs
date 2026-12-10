@@ -43,6 +43,7 @@ fn bare_pbx_target(id: &str, product_type: &str) -> ResolvedPbxTarget {
         legacy_target: None,
         header_search_dirs: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         xcframeworks: Vec::new(),
         dependency_target_ids: Vec::new(),
@@ -2859,4 +2860,195 @@ final class HostAppTests: XCTestCase {
             "SharedDyn.framework/Info.plist key '{key}' mismatch vs xcodebuild"
         );
     }
+}
+
+#[test]
+fn spm_target_cache_key_includes_package_identity_and_transitive_static_closure_catches_duplicates()
+{
+    use crate::direct_macos::spm_target::{compute_spm_target_cache_key, SpmTargetKeyInputs};
+    use crate::pbxproj_build::{PbxSwiftPackageProductDep, ResolvedPbxTarget};
+    use crate::spm_graph::{
+        detect_same_process_duplicate_static_spm_product, FullSpmGraph, ResolvedSpmTarget,
+        SpmProductKind, SpmScopedProduct, SpmTargetType, StatHashCache,
+    };
+
+    // 1. `compute_spm_target_cache_key` must change when `package_identity` changes (even with
+    //    identical `package_name` / `package_c99` / `name` / `module_name`), since resource bundle
+    //    `CFBundleIdentifier` derives from `package_identity`.
+    let td = tempfile::tempdir().unwrap();
+    let stat_cache = StatHashCache::load(td.path());
+    let hdr_cache = Mutex::new(BTreeMap::new());
+    let tc_domain = [0x11u8; 32];
+    let tuning = SpmBuildTuning::from_build_settings(&BTreeMap::new(), true, "arm64");
+    let mk_spec = |ident: &str| ResolvedSpmTarget {
+        key: format!("{ident}::Core"),
+        package_identity: ident.into(),
+        package_name: "Lottie".into(),
+        package_root: td.path().to_path_buf(),
+        name: "Core".into(),
+        module_name: "Core".into(),
+        target_type: SpmTargetType::Regular,
+        target_dir: td.path().to_path_buf(),
+        public_headers_dir: None,
+        sources: Vec::new(),
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "5".into(),
+        deployment_target: Some("17.0".into()),
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+    let spec_a = mk_spec("lottie-ios");
+    let spec_b = mk_spec("lottie-spm");
+    let compute_key = |spec: &ResolvedSpmTarget| {
+        compute_spm_target_cache_key(
+            &SpmTargetKeyInputs {
+                tc_domain: &tc_domain,
+                xcode_product_build: "27B52",
+                spec,
+                repo_root: Some(td.path()),
+                package_c99: "Lottie",
+                is_debug: true,
+                enable_spm_testing: false,
+                enable_spm_hot_ready: false,
+                uses_testing_frameworks: false,
+                use_single_fe_wmo: false,
+                tuning: &tuning,
+                swift_xcc_flags: &[],
+                target_macros: &[],
+                target_xcframeworks: &[],
+                dep_arts: &[],
+                hdr_dirs: &[],
+                sorted_sources: &[],
+                plugin_generated_swift: &[],
+                has_declared_resources: true,
+            },
+            None,
+            &stat_cache,
+            &hdr_cache,
+        )
+        .unwrap()
+    };
+    let (key_a, _) = compute_key(&spec_a);
+    let (key_b, _) = compute_key(&spec_b);
+    assert_ne!(
+        key_a, key_b,
+        "different package_identity must yield distinct spm-mod cache keys"
+    );
+
+    // 2. Execution-side `collect_static_target_closure_from_graph` catches transitive duplicate
+    //    static SwiftPM targets across different product names (`App -> Extra -> Core` +
+    //    `Kit.framework -> Core`) while allowing explicit `type: .dynamic` `Core`.
+    let mut g = FullSpmGraph::default();
+    let mut core_t = mk_spec("sharedpkg");
+    core_t.key = "sharedpkg::Core".into();
+    core_t.name = "Core".into();
+    let mut extra_t = mk_spec("sharedpkg");
+    extra_t.key = "sharedpkg::Extra".into();
+    extra_t.name = "Extra".into();
+    extra_t.dependency_keys = vec!["sharedpkg::Core".into()];
+    g.targets.insert(core_t.key.clone(), core_t);
+    g.targets.insert(extra_t.key.clone(), extra_t);
+    g.scoped_products.insert(
+        ("sharedpkg".into(), "Core".into()),
+        SpmScopedProduct {
+            package_identity: "sharedpkg".into(),
+            name: "Core".into(),
+            kind: SpmProductKind::Automatic,
+            target_keys: vec!["sharedpkg::Core".into()],
+        },
+    );
+    g.scoped_products.insert(
+        ("sharedpkg".into(), "Extra".into()),
+        SpmScopedProduct {
+            package_identity: "sharedpkg".into(),
+            name: "Extra".into(),
+            kind: SpmProductKind::Automatic,
+            target_keys: vec!["sharedpkg::Extra".into()],
+        },
+    );
+    let kit_pbx = ResolvedPbxTarget {
+        id: "KIT".into(),
+        name: "Kit".into(),
+        product_name: "Kit".into(),
+        product_type: "com.apple.product-type.framework".into(),
+        swift_package_products: vec![PbxSwiftPackageProductDep {
+            product_name: "Core".into(),
+            package_identity: Some("sharedpkg".into()),
+            package_dir: None,
+            remote_url: None,
+        }],
+        ..Default::default()
+    };
+    let app_pbx = ResolvedPbxTarget {
+        id: "APP".into(),
+        name: "DemoApp".into(),
+        product_name: "DemoApp".into(),
+        product_type: "com.apple.product-type.application".into(),
+        dependency_target_ids: vec!["KIT".into()],
+        swift_package_products: vec![PbxSwiftPackageProductDep {
+            product_name: "Extra".into(),
+            package_identity: Some("sharedpkg".into()),
+            package_dir: None,
+            remote_url: None,
+        }],
+        ..Default::default()
+    };
+    let dup = detect_same_process_duplicate_static_spm_product(&[&kit_pbx, &app_pbx], |req| {
+        super::collect_static_target_closure_from_graph(&g, req)
+    })
+    .expect("App->Extra->Core + Kit->Core must be caught in FullSpmGraph");
+    assert!(
+        dup.contains("sharedpkg::Core") && dup.contains("DemoApp") && dup.contains("Kit"),
+        "unexpected duplicate message: {dup}"
+    );
+
+    // Turning `Extra` into `.dynamic` while `Core` stays static STILL duplicates `Core` between
+    // `Extra.framework` and `Kit` (and between `Extra.framework` and `DemoApp` if App links both).
+    g.scoped_products
+        .get_mut(&("sharedpkg".into(), "Extra".into()))
+        .unwrap()
+        .kind = SpmProductKind::Dynamic;
+    let dyn_dup = detect_same_process_duplicate_static_spm_product(&[&kit_pbx, &app_pbx], |req| {
+        super::collect_static_target_closure_from_graph(&g, req)
+    })
+    .expect("dynamic Extra absorbing static Core + Kit->Core must be caught in FullSpmGraph");
+    assert!(
+        dyn_dup.contains("sharedpkg::Core")
+            && dyn_dup.contains("Extra.framework")
+            && dyn_dup.contains("Kit"),
+        "unexpected dynamic-product duplicate message: {dyn_dup}"
+    );
+
+    // Turning `Core` into an explicit dynamic product stops static propagation across that boundary
+    // so both `Extra.framework` and `Kit` share the single `Core.framework` image cleanly.
+    g.scoped_products
+        .get_mut(&("sharedpkg".into(), "Core".into()))
+        .unwrap()
+        .kind = SpmProductKind::Dynamic;
+    g.target_dynamic_product_deps.insert(
+        "sharedpkg::Extra".into(),
+        vec![("sharedpkg".into(), "Core".into())],
+    );
+    assert_eq!(
+        detect_same_process_duplicate_static_spm_product(&[&kit_pbx, &app_pbx], |req| {
+            super::collect_static_target_closure_from_graph(&g, req)
+        }),
+        None,
+        "explicit dynamic Core boundary must not be flagged as duplicate static linking"
+    );
 }

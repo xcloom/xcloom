@@ -376,6 +376,7 @@ mod tests {
             legacy_target: None,
             header_search_dirs: Vec::new(),
             system_frameworks: Vec::new(),
+            weak_system_frameworks: Vec::new(),
             system_libraries: Vec::new(),
             xcframeworks: Vec::new(),
             dependency_target_ids: deps.iter().map(|s| (*s).to_string()).collect(),

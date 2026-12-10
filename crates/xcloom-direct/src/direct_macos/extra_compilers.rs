@@ -117,6 +117,7 @@ pub(super) fn copy_compiled_outputs_into_bundle(
                 .to_str()
                 .is_some_and(|n| n.ends_with(".lproj") && n.len() > ".lproj".len());
         if is_lproj_dir && dst.is_dir() {
+            ensure_tree_owner_writable(&dst);
             copy_compiled_outputs_into_bundle(&src, &dst)?;
             continue;
         }
@@ -159,6 +160,75 @@ fn load_generated_sources_dir(dir: &Path) -> Result<GeneratedModelSources> {
     Ok(out)
 }
 
+fn hash_cas_inputs(
+    parts: &[&str],
+    inputs: &[PathBuf],
+    source_root: &Path,
+    stat_cache: &StatHashCache,
+) -> Result<(String, Vec<PathBuf>)> {
+    let mut hasher = Sha256::new();
+    hash_nul_parts(&mut hasher, parts);
+    let mut sorted = inputs.to_vec();
+    sorted.sort();
+    for p in &sorted {
+        hash_nul_parts(&mut hasher, &[&display_rel(p, source_root)]);
+        if p.is_dir() {
+            let mut entries = Vec::new();
+            collect_dir_files_sorted(p, "", &mut entries)?;
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (sub_rel, sub_p) in entries {
+                hash_nul_parts(&mut hasher, &[&sub_rel]);
+                let (len, dig) = stat_cache.hash_file(&sub_p)?;
+                hasher.update(len.to_le_bytes());
+                hasher.update(dig);
+            }
+        } else {
+            let (len, dig) = stat_cache.hash_file(p)?;
+            hasher.update(len.to_le_bytes());
+            hasher.update(dig);
+        }
+    }
+    Ok((hex::encode(hasher.finalize()), sorted))
+}
+
+fn run_done_cas_dir(
+    ctx: &DirectBuildCtx<'_>,
+    bucket: &str,
+    key: &str,
+    miss_label: &str,
+    create_gen: bool,
+    build: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<PathBuf> {
+    ensure_cas_dir_entry(
+        ctx,
+        bucket,
+        key,
+        miss_label,
+        |d| d.join(".done").is_file(),
+        |stage| {
+            let stage_gen = stage.join("gen");
+            let stage_compiled = stage.join("compiled");
+            if create_gen {
+                fs::create_dir_all(&stage_gen)?;
+            }
+            fs::create_dir_all(&stage_compiled)?;
+            build(&stage_compiled, &stage_gen)?;
+            fs::write(stage.join(".done"), b"ok\n")?;
+            Ok(())
+        },
+    )
+}
+
+fn run_c_slot_tool(
+    bin: &Path,
+    args: &[String],
+    ctx: &DirectBuildCtx<'_>,
+    label: &str,
+) -> Result<()> {
+    let _permit = ctx.budget.map(|b| b.acquire_c_slot());
+    run_direct_tool_ctx(bin, args, None, ctx, label)
+}
+
 /// Compile and generate sources for SiriKit `.intentdefinition` files via `intentbuilderc`,
 /// content-addressed under `<cache_dir>/intentbuilderc/<sha256>/`, returning generated sources
 /// plus the compiled CAS directory ready to be materialized into a bundle.
@@ -178,7 +248,6 @@ pub(super) fn compile_intentdefinitions_to_cas(
             ctx.tc.developer_dir.display()
         );
     };
-
     let mode = codegen_mode(target, "INTENTS_CODEGEN_LANGUAGE").map_err(|v| {
         anyhow::anyhow!("target '{}': INTENTS_CODEGEN_LANGUAGE = {v} is not Swift, Objective-C, None or Automatic", target.name)
     })?;
@@ -196,122 +265,90 @@ pub(super) fn compile_intentdefinitions_to_cas(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-intentbuilderc-v3\0");
-    hasher.update(ctx.tc.xcode_product_build.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(ctx.tc.platform.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(min_os.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(target.module_name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(lang.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(sw_ver.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(class_prefix.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(visibility.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-
-    let mut sorted_defs = target.intent_definitions.clone();
-    sorted_defs.sort();
-    for def in &sorted_defs {
-        let rel = display_rel(def, source_root);
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let (len, dig) = ctx.stat_cache.hash_file(def)?;
-        hasher.update(len.to_le_bytes());
-        hasher.update(dig);
-    }
-
-    let key = hex::encode(hasher.finalize());
-    let cas_entry = ctx.cache_dir.join("intentbuilderc").join(&key);
-    let done_marker = cas_entry.join(".done");
-    if done_marker.is_file() {
-        ctx.counters.hit();
-        let generated = load_generated_sources_dir(&cas_entry.join("gen"))?;
-        return Ok((generated, Some(cas_entry.join("compiled"))));
-    }
-
-    ctx.counters.miss_resource("Siri Intents codegen");
-    let stage = tempfile::Builder::new()
-        .prefix("xcloom-intents-")
-        .tempdir_in(ctx.cache_dir)?;
-    let stage_gen = stage.path().join("gen");
-    let stage_compiled = stage.path().join("compiled");
-    fs::create_dir_all(&stage_gen)?;
-    fs::create_dir_all(&stage_compiled)?;
-
-    for def in &sorted_defs {
-        let Some(leaf) = def.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let compiled_out_dir = if let Some(lproj) = def
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .filter(|n| n.ends_with(".lproj") && n.len() > ".lproj".len())
-        {
-            let lproj_dir = stage_compiled.join(lproj);
-            fs::create_dir_all(&lproj_dir)?;
-            lproj_dir
-        } else {
-            stage_compiled.clone()
-        };
-        let compiled_out = compiled_out_dir.join(leaf);
-        let comp_args = build_intentbuilderc_compile_args(def, &compiled_out_dir, class_prefix);
-        {
-            let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-            run_direct_tool_ctx(bin, &comp_args, None, ctx, "intentbuilderc compile")?;
-        }
-        if !compiled_out.is_file() {
-            bail!(
-                "intentbuilderc compile succeeded for {} but did not produce {}",
-                def.display(),
-                compiled_out.display()
-            );
-        }
-
-        if mode == CodegenMode::None {
-            continue;
-        }
-        let mut gen_args = vec![
-            "generate".to_string(),
-            "-input".to_string(),
-            def.display().to_string(),
-            "-output".to_string(),
-            stage_gen.display().to_string(),
-            "-language".to_string(),
-            lang.to_string(),
-            "-moduleName".to_string(),
-            target.module_name.clone(),
-        ];
-        if lang == "Swift"
-            && let Some(ref sv) = sw_ver
-        {
-            gen_args.push("-swiftVersion".to_string());
-            gen_args.push(sv.clone());
-        }
-        if let Some(pfx) = class_prefix {
-            gen_args.push("-classPrefix".to_string());
-            gen_args.push(pfx.to_string());
-        }
-        if let Some(vis) = visibility {
-            gen_args.push("-visibility".to_string());
-            gen_args.push(vis.to_string());
-        }
-        {
-            let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-            run_direct_tool_ctx(bin, &gen_args, None, ctx, "intentbuilderc generate")?;
-        }
-    }
-
-    fs::write(stage.path().join(".done"), b"ok\n")?;
-    atomic_commit_dir_to_cas(stage.path(), &cas_entry, PublishMeta::default())?;
-    let generated = load_generated_sources_dir(&cas_entry.join("gen"))?;
-    Ok((generated, Some(cas_entry.join("compiled"))))
+    let (key, sorted_defs) = hash_cas_inputs(
+        &[
+            "xcloom-intentbuilderc-v3",
+            &ctx.tc.xcode_product_build,
+            ctx.tc.platform.as_str(),
+            min_os,
+            &target.module_name,
+            lang,
+            sw_ver.as_deref().unwrap_or(""),
+            class_prefix.unwrap_or(""),
+            visibility.unwrap_or(""),
+        ],
+        &target.intent_definitions,
+        source_root,
+        ctx.stat_cache,
+    )?;
+    let cas_entry = run_done_cas_dir(
+        ctx,
+        "intentbuilderc",
+        &key,
+        "Siri Intents codegen",
+        true,
+        |stage_compiled, stage_gen| {
+            for def in &sorted_defs {
+                let Some(leaf) = def.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let compiled_out_dir = if let Some(lproj) = def
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|n| n.ends_with(".lproj") && n.len() > ".lproj".len())
+                {
+                    let lproj_dir = stage_compiled.join(lproj);
+                    fs::create_dir_all(&lproj_dir)?;
+                    lproj_dir
+                } else {
+                    stage_compiled.to_path_buf()
+                };
+                let compiled_out = compiled_out_dir.join(leaf);
+                let comp_args =
+                    build_intentbuilderc_compile_args(def, &compiled_out_dir, class_prefix);
+                run_c_slot_tool(bin, &comp_args, ctx, "intentbuilderc compile")?;
+                if !compiled_out.is_file() {
+                    bail!(
+                        "intentbuilderc compile succeeded for {} but did not produce {}",
+                        def.display(),
+                        compiled_out.display()
+                    );
+                }
+                if mode == CodegenMode::None {
+                    continue;
+                }
+                let mut gen_args = vec![
+                    "generate".to_string(),
+                    "-input".to_string(),
+                    def.display().to_string(),
+                    "-output".to_string(),
+                    stage_gen.display().to_string(),
+                    "-language".to_string(),
+                    lang.to_string(),
+                    "-moduleName".to_string(),
+                    target.module_name.clone(),
+                ];
+                if lang == "Swift"
+                    && let Some(ref sv) = sw_ver
+                {
+                    gen_args.extend(["-swiftVersion".into(), sv.clone()]);
+                }
+                if let Some(pfx) = class_prefix {
+                    gen_args.extend(["-classPrefix".into(), pfx.to_string()]);
+                }
+                if let Some(vis) = visibility {
+                    gen_args.extend(["-visibility".into(), vis.to_string()]);
+                }
+                run_c_slot_tool(bin, &gen_args, ctx, "intentbuilderc generate")?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok((
+        load_generated_sources_dir(&cas_entry.join("gen"))?,
+        Some(cas_entry.join("compiled")),
+    ))
 }
 
 /// Compile and generate sources for SiriKit `.intentdefinition` files via `intentbuilderc`,
@@ -352,7 +389,6 @@ pub(super) fn compile_coreml_models_to_cas(
             ctx.tc.developer_dir.display()
         );
     };
-
     let codegen_mode = codegen_mode(target, "COREML_CODEGEN_LANGUAGE").map_err(|v| {
         anyhow::anyhow!("target '{}': COREML_CODEGEN_LANGUAGE = {v} is not Swift, Objective-C, None or Automatic", target.name)
     })?;
@@ -362,103 +398,56 @@ pub(super) fn compile_coreml_models_to_cas(
         .flatten();
     let plat_str = coremlc_platform_name(ctx.tc.platform);
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-coremlc-v1\0");
-    hasher.update(ctx.tc.xcode_product_build.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(plat_str.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(min_os.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(lang.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(sw_ver.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-
-    let mut sorted_models = target.ml_models.clone();
-    sorted_models.sort();
-    for m in &sorted_models {
-        let rel = display_rel(m, source_root);
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        if m.is_dir() {
-            let mut entries = Vec::new();
-            collect_dir_files_sorted(m, "", &mut entries)?;
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (sub_rel, sub_p) in entries {
-                hasher.update(sub_rel.as_bytes());
-                hasher.update(b"\0");
-                let (len, dig) = ctx.stat_cache.hash_file(&sub_p)?;
-                hasher.update(len.to_le_bytes());
-                hasher.update(dig);
+    let (key, sorted_models) = hash_cas_inputs(
+        &[
+            "xcloom-coremlc-v1",
+            &ctx.tc.xcode_product_build,
+            plat_str,
+            min_os,
+            lang,
+            sw_ver.as_deref().unwrap_or(""),
+        ],
+        &target.ml_models,
+        source_root,
+        ctx.stat_cache,
+    )?;
+    let cas_entry = run_done_cas_dir(
+        ctx,
+        "coremlc",
+        &key,
+        "CoreML model compile",
+        true,
+        |stage_compiled, stage_gen| {
+            for m in &sorted_models {
+                let comp_args = vec![
+                    "compile".into(),
+                    m.display().to_string(),
+                    stage_compiled.display().to_string(),
+                    "--platform".into(),
+                    plat_str.into(),
+                    "--deployment-target".into(),
+                    min_os.into(),
+                ];
+                run_c_slot_tool(bin, &comp_args, ctx, "coremlc compile")?;
+                if codegen_mode != CodegenMode::None {
+                    let mut gen_args = vec![
+                        "generate".into(),
+                        m.display().to_string(),
+                        stage_gen.display().to_string(),
+                        "--language".into(),
+                        lang.into(),
+                    ];
+                    if codegen_mode == CodegenMode::Swift
+                        && let Some(ref sv) = sw_ver
+                    {
+                        gen_args.extend(["--swift-version".into(), sv.clone()]);
+                    }
+                    run_c_slot_tool(bin, &gen_args, ctx, "coremlc generate")?;
+                }
             }
-        } else {
-            let (len, dig) = ctx.stat_cache.hash_file(m)?;
-            hasher.update(len.to_le_bytes());
-            hasher.update(dig);
-        }
-    }
-
-    let key = hex::encode(hasher.finalize());
-    let cas_entry = ctx.cache_dir.join("coremlc").join(&key);
-    let done_marker = cas_entry.join(".done");
-    if done_marker.is_file() {
-        ctx.counters.hit();
-        let generated = if codegen_mode == CodegenMode::None {
-            GeneratedModelSources::default()
-        } else {
-            load_generated_sources_dir(&cas_entry.join("gen"))?
-        };
-        return Ok((generated, Some(cas_entry.join("compiled"))));
-    }
-
-    ctx.counters.miss_resource("CoreML model compile");
-    let stage = tempfile::Builder::new()
-        .prefix("xcloom-coreml-")
-        .tempdir_in(ctx.cache_dir)?;
-    let stage_gen = stage.path().join("gen");
-    let stage_compiled = stage.path().join("compiled");
-    fs::create_dir_all(&stage_gen)?;
-    fs::create_dir_all(&stage_compiled)?;
-
-    for m in &sorted_models {
-        let comp_args = vec![
-            "compile".to_string(),
-            m.display().to_string(),
-            stage_compiled.display().to_string(),
-            "--platform".to_string(),
-            plat_str.to_string(),
-            "--deployment-target".to_string(),
-            min_os.to_string(),
-        ];
-        {
-            let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-            run_direct_tool_ctx(bin, &comp_args, None, ctx, "coremlc compile")?;
-        }
-
-        if codegen_mode != CodegenMode::None {
-            let mut gen_args = vec![
-                "generate".to_string(),
-                m.display().to_string(),
-                stage_gen.display().to_string(),
-                "--language".to_string(),
-                lang.to_string(),
-            ];
-            if codegen_mode == CodegenMode::Swift
-                && let Some(ref sv) = sw_ver
-            {
-                gen_args.push("--swift-version".to_string());
-                gen_args.push(sv.clone());
-            }
-            {
-                let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-                run_direct_tool_ctx(bin, &gen_args, None, ctx, "coremlc generate")?;
-            }
-        }
-    }
-
-    fs::write(stage.path().join(".done"), b"ok\n")?;
-    atomic_commit_dir_to_cas(stage.path(), &cas_entry, PublishMeta::default())?;
+            Ok(())
+        },
+    )?;
     let generated = if codegen_mode == CodegenMode::None {
         GeneratedModelSources::default()
     } else {
@@ -500,96 +489,68 @@ pub(super) fn compile_scnassets_to_cas(
             ctx.tc.developer_dir.display()
         );
     };
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-scntool-v1\0");
-    hasher.update(ctx.tc.xcode_product_build.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(ctx.tc.platform.as_str().as_bytes());
-    hasher.update(b"\0");
-
-    let mut sorted = scn_assets.to_vec();
-    sorted.sort();
-    for dir in &sorted {
-        let rel = display_rel(dir, source_root);
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let mut entries = Vec::new();
-        collect_dir_files_sorted(dir, "", &mut entries)?;
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (sub_rel, sub_p) in entries {
-            hasher.update(sub_rel.as_bytes());
-            hasher.update(b"\0");
-            let (len, dig) = ctx.stat_cache.hash_file(&sub_p)?;
-            hasher.update(len.to_le_bytes());
-            hasher.update(dig);
-        }
-    }
-
-    let key = hex::encode(hasher.finalize());
-    let cas_entry = ctx.cache_dir.join("scntool").join(&key);
-    let done_marker = cas_entry.join(".done");
-    if done_marker.is_file() {
-        ctx.counters.hit();
-        return Ok(Some(cas_entry.join("compiled")));
-    }
-
-    ctx.counters.miss_resource("SceneKit asset compile");
-    let stage = tempfile::Builder::new()
-        .prefix("xcloom-scn-")
-        .tempdir_in(ctx.cache_dir)?;
-    let stage_compiled = stage.path().join("compiled");
-    fs::create_dir_all(&stage_compiled)?;
-
-    for dir in &sorted {
-        let Some(leaf) = dir.file_name() else {
-            continue;
-        };
-        let dst_dir = stage_compiled.join(leaf);
-        clone_or_copy_entry(dir, &dst_dir)?;
-        ensure_tree_owner_writable(&dst_dir);
-        let mut files = Vec::new();
-        collect_dir_files_sorted(&dst_dir, "", &mut files)?;
-        for (_, fpath) in files {
-            let ext = fpath
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "dae" | "scn") {
-                let tmp_out = unique_scntool_tmp_path(&fpath);
-                let args = vec![
-                    "--convert".to_string(),
-                    fpath.display().to_string(),
-                    "--format".to_string(),
-                    "c3d".to_string(),
-                    "--output".to_string(),
-                    tmp_out.display().to_string(),
-                ];
-                let convert_res = {
-                    let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-                    run_direct_tool_ctx(bin, &args, None, ctx, "scntool --convert")
+    let (key, sorted) = hash_cas_inputs(
+        &[
+            "xcloom-scntool-v1",
+            &ctx.tc.xcode_product_build,
+            ctx.tc.platform.as_str(),
+        ],
+        scn_assets,
+        source_root,
+        ctx.stat_cache,
+    )?;
+    let cas_entry = run_done_cas_dir(
+        ctx,
+        "scntool",
+        &key,
+        "SceneKit asset compile",
+        false,
+        |stage_compiled, _| {
+            for dir in &sorted {
+                let Some(leaf) = dir.file_name() else {
+                    continue;
                 };
-                if let Err(err) = convert_res {
-                    let _ = fs::remove_file(&tmp_out);
-                    return Err(err);
-                }
-                let final_out = if ext == "dae" {
-                    let _ = fs::remove_file(&fpath);
-                    fpath.with_extension("scn")
-                } else {
-                    fpath.clone()
-                };
-                if let Err(err) = fs::rename(&tmp_out, &final_out) {
-                    let _ = fs::remove_file(&tmp_out);
-                    return Err(err.into());
+                let dst_dir = stage_compiled.join(leaf);
+                clone_or_copy_entry(dir, &dst_dir)?;
+                ensure_tree_owner_writable(&dst_dir);
+                let mut files = Vec::new();
+                collect_dir_files_sorted(&dst_dir, "", &mut files)?;
+                for (_, fpath) in files {
+                    let ext = fpath
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(ext.as_str(), "dae" | "scn") {
+                        let tmp_out = unique_scntool_tmp_path(&fpath);
+                        let args = vec![
+                            "--convert".into(),
+                            fpath.display().to_string(),
+                            "--format".into(),
+                            "c3d".into(),
+                            "--output".into(),
+                            tmp_out.display().to_string(),
+                        ];
+                        if let Err(err) = run_c_slot_tool(bin, &args, ctx, "scntool --convert") {
+                            let _ = fs::remove_file(&tmp_out);
+                            return Err(err);
+                        }
+                        let final_out = if ext == "dae" {
+                            let _ = fs::remove_file(&fpath);
+                            fpath.with_extension("scn")
+                        } else {
+                            fpath.clone()
+                        };
+                        if let Err(err) = fs::rename(&tmp_out, &final_out) {
+                            let _ = fs::remove_file(&tmp_out);
+                            return Err(err.into());
+                        }
+                    }
                 }
             }
-        }
-    }
-
-    fs::write(stage.path().join(".done"), b"ok\n")?;
-    atomic_commit_dir_to_cas(stage.path(), &cas_entry, PublishMeta::default())?;
+            Ok(())
+        },
+    )?;
     Ok(Some(cas_entry.join("compiled")))
 }
 
@@ -608,67 +569,53 @@ struct CachedRuleStamp {
 
 fn build_base_rule_vars(env: &ScriptPhaseEnv<'_>) -> BTreeMap<String, String> {
     let mut vars = env.target.build_settings.clone();
-    let derived_file_dir = env.target_work_dir.join("derived");
-    let target_temp_dir = env.target_work_dir.join("tmp");
     let plat_name = env.tc.sdk_target().sdk_platform_name();
     let effective_plat = if env.tc.platform == ApplePlatform::MacOs {
         String::new()
     } else {
         format!("-{plat_name}")
     };
-    vars.insert("SRCROOT".into(), env.source_root.display().to_string());
-    vars.insert("PROJECT_DIR".into(), env.source_root.display().to_string());
-    vars.insert("SOURCE_ROOT".into(), env.source_root.display().to_string());
-    vars.insert("CONFIGURATION".into(), env.configuration.to_string());
-    vars.insert(
-        "ACTION".into(),
-        if env.is_archive { "install" } else { "build" }.into(),
-    );
-    vars.insert("PLATFORM_NAME".into(), plat_name.to_string());
-    vars.insert("EFFECTIVE_PLATFORM_NAME".into(), effective_plat);
-    vars.insert("SDKROOT".into(), env.tc.sdk_path.display().to_string());
-    vars.insert(
-        "DEVELOPER_DIR".into(),
-        env.tc.developer_dir.display().to_string(),
-    );
-    vars.insert(
-        "BUILT_PRODUCTS_DIR".into(),
-        env.products_dir.display().to_string(),
-    );
-    vars.insert(
-        "TARGET_BUILD_DIR".into(),
-        env.products_dir.display().to_string(),
-    );
-    vars.insert(
-        "CONFIGURATION_BUILD_DIR".into(),
-        env.products_dir.display().to_string(),
-    );
-    vars.insert(
-        "DERIVED_FILE_DIR".into(),
-        derived_file_dir.display().to_string(),
-    );
-    vars.insert(
-        "TARGET_TEMP_DIR".into(),
-        target_temp_dir.display().to_string(),
-    );
-    vars.insert("TARGET_NAME".into(), env.target.name.clone());
-    vars.insert("PRODUCT_NAME".into(), env.target.product_name.clone());
-    vars.insert("PRODUCT_MODULE_NAME".into(), env.target.module_name.clone());
-    vars.insert(
-        "PRODUCT_BUNDLE_IDENTIFIER".into(),
-        env.bundle_id.to_string(),
-    );
-    vars.insert(
-        "ARCHS".into(),
-        macos_direct_target_arch(env.tc.platform, &env.target.build_settings),
-    );
-    vars.insert(
-        "CURRENT_ARCH".into(),
-        macos_direct_target_arch(env.tc.platform, &env.target.build_settings),
-    );
-    for (k, v) in env.script_env {
-        vars.insert(k.clone(), v.clone());
-    }
+    let src_s = env.source_root.display().to_string();
+    let prod_s = env.products_dir.display().to_string();
+    let arch = macos_direct_target_arch(env.tc.platform, &env.target.build_settings);
+    vars.extend([
+        ("SRCROOT".into(), src_s.clone()),
+        ("PROJECT_DIR".into(), src_s.clone()),
+        ("SOURCE_ROOT".into(), src_s),
+        ("CONFIGURATION".into(), env.configuration.to_string()),
+        (
+            "ACTION".into(),
+            if env.is_archive { "install" } else { "build" }.into(),
+        ),
+        ("PLATFORM_NAME".into(), plat_name.to_string()),
+        ("EFFECTIVE_PLATFORM_NAME".into(), effective_plat),
+        ("SDKROOT".into(), env.tc.sdk_path.display().to_string()),
+        (
+            "DEVELOPER_DIR".into(),
+            env.tc.developer_dir.display().to_string(),
+        ),
+        ("BUILT_PRODUCTS_DIR".into(), prod_s.clone()),
+        ("TARGET_BUILD_DIR".into(), prod_s.clone()),
+        ("CONFIGURATION_BUILD_DIR".into(), prod_s),
+        (
+            "DERIVED_FILE_DIR".into(),
+            env.target_work_dir.join("derived").display().to_string(),
+        ),
+        (
+            "TARGET_TEMP_DIR".into(),
+            env.target_work_dir.join("tmp").display().to_string(),
+        ),
+        ("TARGET_NAME".into(), env.target.name.clone()),
+        ("PRODUCT_NAME".into(), env.target.product_name.clone()),
+        ("PRODUCT_MODULE_NAME".into(), env.target.module_name.clone()),
+        (
+            "PRODUCT_BUNDLE_IDENTIFIER".into(),
+            env.bundle_id.to_string(),
+        ),
+        ("ARCHS".into(), arch.clone()),
+        ("CURRENT_ARCH".into(), arch),
+    ]);
+    vars.extend(env.script_env.iter().map(|(k, v)| (k.clone(), v.clone())));
     vars
 }
 
@@ -714,82 +661,84 @@ pub(super) fn run_custom_pbx_build_rules_cached(
             continue;
         }
         let mut vars = base_vars.clone();
-        let input_dir = input_path
-            .parent()
-            .unwrap_or(env.source_root)
-            .display()
-            .to_string();
-        let input_name = input_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let input_base = input_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let input_suffix = input_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
-        vars.insert("INPUT_FILE_PATH".into(), input_path.display().to_string());
-        vars.insert("INPUT_FILE_DIR".into(), input_dir);
-        vars.insert("INPUT_FILE_NAME".into(), input_name);
-        vars.insert("INPUT_FILE_BASE".into(), input_base);
-        vars.insert("INPUT_FILE_SUFFIX".into(), input_suffix);
-
+        vars.extend([
+            ("INPUT_FILE_PATH".into(), input_path.display().to_string()),
+            (
+                "INPUT_FILE_DIR".into(),
+                input_path
+                    .parent()
+                    .unwrap_or(env.source_root)
+                    .display()
+                    .to_string(),
+            ),
+            (
+                "INPUT_FILE_NAME".into(),
+                input_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .into(),
+            ),
+            (
+                "INPUT_FILE_BASE".into(),
+                input_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .into(),
+            ),
+            (
+                "INPUT_FILE_SUFFIX".into(),
+                input_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| format!(".{e}"))
+                    .unwrap_or_default(),
+            ),
+        ]);
         let expanded_extra_inputs: Vec<PathBuf> = rule
             .input_files
             .iter()
-            .map(|raw| expand_rule_path(raw, &vars, env.source_root))
+            .map(|r| expand_rule_path(r, &vars, env.source_root))
             .collect();
         let expanded_outputs: Vec<PathBuf> = rule
             .output_files
             .iter()
-            .map(|raw| expand_rule_path(raw, &vars, env.source_root))
+            .map(|r| expand_rule_path(r, &vars, env.source_root))
             .collect();
-
-        vars.insert(
-            "SCRIPT_INPUT_FILE_COUNT".into(),
-            expanded_extra_inputs.len().to_string(),
-        );
-        for (idx, p) in expanded_extra_inputs.iter().enumerate() {
-            vars.insert(format!("SCRIPT_INPUT_FILE_{idx}"), p.display().to_string());
-        }
-        vars.insert(
-            "SCRIPT_OUTPUT_FILE_COUNT".into(),
-            expanded_outputs.len().to_string(),
-        );
-        for (idx, p) in expanded_outputs.iter().enumerate() {
-            vars.insert(format!("SCRIPT_OUTPUT_FILE_{idx}"), p.display().to_string());
+        for (prefix, list) in [
+            ("SCRIPT_INPUT_FILE", &expanded_extra_inputs),
+            ("SCRIPT_OUTPUT_FILE", &expanded_outputs),
+        ] {
+            vars.insert(format!("{prefix}_COUNT"), list.len().to_string());
+            vars.extend(
+                list.iter()
+                    .enumerate()
+                    .map(|(i, p)| (format!("{prefix}_{i}"), p.display().to_string())),
+            );
         }
 
         let rule_arch = macos_direct_target_arch(env.tc.platform, &env.target.build_settings);
         let mut sig_h = Sha256::new();
-        sig_h.update(b"xcloom-pbx-build-rule-v2\0");
-        sig_h.update(env.configuration.as_bytes());
-        sig_h.update(b"\0");
+        hash_nul_parts(&mut sig_h, &["xcloom-pbx-build-rule-v2", env.configuration]);
         sig_h.update([u8::from(env.is_archive)]);
-        sig_h.update(env.tc.platform.as_str().as_bytes());
-        sig_h.update(b"\0");
-        sig_h.update(rule_arch.as_bytes());
-        sig_h.update(b"\0");
-        sig_h.update(rule.name.as_bytes());
-        sig_h.update(b"\0");
-        sig_h.update(rule.script.as_bytes());
-        sig_h.update(b"\0");
-        sig_h.update(display_rel(input_path, env.source_root).as_bytes());
-        sig_h.update(b"\0");
+        hash_nul_parts(
+            &mut sig_h,
+            &[
+                env.tc.platform.as_str(),
+                &rule_arch,
+                &rule.name,
+                &rule.script,
+                &display_rel(input_path, env.source_root),
+            ],
+        );
         if input_path.is_file() {
             let (len, dig) = ctx.stat_cache.hash_file(input_path)?;
             sig_h.update(len.to_le_bytes());
             sig_h.update(dig);
         }
         for ep in &expanded_extra_inputs {
-            sig_h.update(ep.display().to_string().as_bytes());
-            sig_h.update(b"\0");
+            hash_nul_parts(&mut sig_h, &[&ep.display().to_string()]);
             if ep.is_file() {
                 let (len, dig) = ctx.stat_cache.hash_file(ep)?;
                 sig_h.update(len.to_le_bytes());
@@ -798,22 +747,19 @@ pub(super) fn run_custom_pbx_build_rules_cached(
         }
         sig_h.update(b"OUTS\0");
         for op in &expanded_outputs {
-            sig_h.update(op.display().to_string().as_bytes());
-            sig_h.update(b"\0");
+            hash_nul_parts(&mut sig_h, &[&op.display().to_string()]);
         }
-        sig_h.update(b"SETTINGS\0");
-        for (k, v) in &env.target.build_settings {
-            sig_h.update(k.as_bytes());
-            sig_h.update(b"=");
-            sig_h.update(v.as_bytes());
-            sig_h.update(b"\0");
-        }
-        sig_h.update(b"SCRIPT_ENV\0");
-        for (k, v) in env.script_env {
-            sig_h.update(k.as_bytes());
-            sig_h.update(b"=");
-            sig_h.update(v.as_bytes());
-            sig_h.update(b"\0");
+        for (tag, map) in [
+            ("SETTINGS", &env.target.build_settings),
+            ("SCRIPT_ENV", env.script_env),
+        ] {
+            hash_nul_parts(&mut sig_h, &[tag]);
+            for (k, v) in map {
+                sig_h.update(k.as_bytes());
+                sig_h.update(b"=");
+                sig_h.update(v.as_bytes());
+                sig_h.update(b"\0");
+            }
         }
         let sig_hex = hex::encode(sig_h.finalize());
         let stamp_path = stamp_dir.join(format!("{sig_hex}.json"));
@@ -986,12 +932,7 @@ pub(super) fn build_legacy_target_direct(
         let cwd = if cwd_raw.trim().is_empty() {
             proj.source_root.clone()
         } else {
-            let cand = Path::new(cwd_raw.trim());
-            let resolved = if cand.is_absolute() {
-                cand.to_path_buf()
-            } else {
-                proj.source_root.join(cand)
-            };
+            let resolved = expand_rule_path(&cwd_raw, &vars, &proj.source_root);
             ensure_path_confined_to_source_root(
                 &resolved,
                 &proj.source_root,
@@ -1026,28 +967,7 @@ pub(super) fn build_legacy_target_direct(
             bundle_id: target.bundle_id.clone(),
             short_version: target.marketing_version.clone(),
             product_type: target.product_type.clone(),
-            link_path: None,
-            unstripped_macho_path: None,
-            swiftmodule_dir: None,
-            swiftmodule_abi_digest: None,
-            swiftmodule_abi_pruned: false,
-            swift_recompiled_this_build: false,
-            dynamic_export_digest: None,
-            is_mergeable: false,
-            public_header_dirs: Vec::new(),
-            compile_framework_dir: None,
-            modulemap_path: None,
-            framework_bundle: None,
-            appex_bundle: None,
-            resource_bundle: None,
-            bundle_digest: String::new(),
-            explicit_entitlements: None,
-            resolved_xcframeworks: Vec::new(),
-            has_cxx: false,
-            pre_signed: false,
-            embedded_profile_bundle_id: None,
-            embedded_dynamic_spm_frameworks: Vec::new(),
-            hot_entry: None,
+            ..Default::default()
         },
         timings,
     ))
@@ -1130,6 +1050,7 @@ mod extra_compilers_tmp_tests {
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
             system_frameworks: Vec::new(),
+            weak_system_frameworks: Vec::new(),
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),

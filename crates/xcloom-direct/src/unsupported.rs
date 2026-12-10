@@ -223,6 +223,22 @@ pub const UNSUPPORTED_CATEGORIES: &[UnsupportedCategory] = &[
         owner_action: "inject App Clip device default entitlements in xcloom-direct signing",
     },
     UnsupportedCategory {
+        name: "unsupported-platform-product",
+        allowable: true,
+        what: "product type not yet proved on the requested Apple platform",
+        remedy: "build with `--engine xcodebuild`",
+        attribution: FallbackAttribution::XcloomPr,
+        owner_action: "prove the (platform, ProductKind) cell with a real xcodebuild parity fixture before allowing it in eligibility",
+    },
+    UnsupportedCategory {
+        name: "spm-duplicate-static-product",
+        allowable: false,
+        what: "non-dynamic SwiftPM library product linked statically by multiple dynamic Mach-O images in the same process",
+        remedy: "build with `--engine xcodebuild` or declare the shared SwiftPM library product `type: .dynamic`",
+        attribution: FallbackAttribution::XcloomPr,
+        owner_action: "synthesize dynamic PackageFrameworks promotion for multi-image automatic SwiftPM products in xcloom-direct",
+    },
+    UnsupportedCategory {
         name: "copy-files",
         allowable: true,
         what: "Copy Files build phase item the engine does not place (a prebuilt framework or library, a helper, a plain file, or a custom destination)",
@@ -466,6 +482,12 @@ pub const EXTRA_FALLBACK_RULES: &[FallbackRuleSpec] = &[
         category: "project-parse",
         attribution: FallbackAttribution::XcloomPr,
         owner_action: "file an XCLoom issue with the project/workspace/project.yml parser failure",
+    },
+    FallbackRuleSpec {
+        code: "bundle-invariant-failed",
+        category: "bundle-invariant",
+        attribution: FallbackAttribution::XcloomPr,
+        owner_action: "fix the Direct Engine bundle invariant violation reported by `xcloom verify bundle-invariants`",
     },
     FallbackRuleSpec {
         code: "unclassified-fallback",
@@ -719,6 +741,10 @@ pub fn structured_fallbacks_from_reason(reason: &str) -> Vec<StructuredFallback>
         "custom-xcodebuild-override"
     } else if low.contains("--untrusted-pr") {
         "untrusted-pr-script"
+    } else if low.contains("same-process duplicate static swiftpm") {
+        "spm-duplicate-static-product"
+    } else if low.contains("direct post-build invariant") {
+        "bundle-invariant-failed"
     } else if low.contains("no supported direct-engine project detected") {
         "project-not-detected"
     } else {

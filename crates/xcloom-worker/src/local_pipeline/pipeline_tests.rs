@@ -390,3 +390,261 @@ fn worker_implicit_dynamic_flag_isolates_variant_without_enabling_direct_resourc
     );
     assert!(explicit_direct_opts.hot_ready);
 }
+
+#[test]
+fn post_build_bundle_invariants_guard_falls_back_in_auto_and_fails_nonzero_in_direct() {
+    use super::super::archive_check::{
+        check_direct_app_invariants_pre_publish, PrePublishInvariantsOutcome,
+    };
+    use super::{evaluate_direct_post_build_invariants, DirectInvariantFallbackError};
+    use crate::LocalBuildEngine;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    let td = tempfile::tempdir().unwrap();
+
+    let minimal_macho = || {
+        let mut buf = Vec::with_capacity(32);
+        buf.extend_from_slice(&0xfeedfacfu32.to_le_bytes()); // MH_MAGIC_64
+        buf.extend_from_slice(&0x0100000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        buf.extend_from_slice(&[0u8; 16]);
+        buf
+    };
+
+    // Helper to build a minimal valid or broken `.app` bundle on disk.
+    let write_app = |dir: &Path, unexpanded_macro: bool, broken_watch: bool| {
+        fs::create_dir_all(dir).unwrap();
+        let bid = if unexpanded_macro {
+            "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        } else {
+            "com.example.demo"
+        };
+        let mut info = plist::Dictionary::new();
+        info.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(bid.into()),
+        );
+        info.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String("Demo".into()),
+        );
+        info.insert(
+            "CFBundleSupportedPlatforms".into(),
+            plist::Value::Array(vec![plist::Value::String("iPhoneSimulator".into())]),
+        );
+        plist::Value::Dictionary(info)
+            .to_file_xml(dir.join("Info.plist"))
+            .unwrap();
+        fs::write(dir.join("Demo"), minimal_macho()).unwrap();
+        if broken_watch {
+            let watch_dir = dir.join("Watch/DemoWatch.app");
+            fs::create_dir_all(&watch_dir).unwrap();
+            let mut winfo = plist::Dictionary::new();
+            winfo.insert(
+                "CFBundleIdentifier".into(),
+                plist::Value::String("com.example.demo.watchkitapp".into()),
+            );
+            winfo.insert(
+                "CFBundleExecutable".into(),
+                plist::Value::String("DemoWatch".into()),
+            );
+            winfo.insert(
+                "WKCompanionAppBundleIdentifier".into(),
+                plist::Value::String("com.other.wrong".into()),
+            );
+            plist::Value::Dictionary(winfo)
+                .to_file_xml(watch_dir.join("Info.plist"))
+                .unwrap();
+            fs::write(watch_dir.join("DemoWatch"), minimal_macho()).unwrap();
+        }
+    };
+
+    // 1. Healthy bundle passes cleanly under Auto and attaches `bundle_invariants.ok == true`.
+    let good_app = td.path().join("Good.app");
+    write_app(&good_app, false, false);
+    let mut good_val = json!({
+        "status": "succeeded",
+        "app_path": good_app.to_string_lossy(),
+        "warnings": [],
+    });
+    assert_eq!(
+        evaluate_direct_post_build_invariants(
+            LocalBuildEngine::Auto,
+            "build",
+            false,
+            &mut good_val
+        ),
+        None
+    );
+    assert_eq!(good_val["bundle_invariants"]["ok"], json!(true));
+    assert!(good_app.is_dir(), "healthy .app must be preserved");
+
+    // 2. Broken bundle under `--engine auto`: discards the broken `.app` and returns fallback reason.
+    let bad_auto_app = td.path().join("BadAuto.app");
+    write_app(&bad_auto_app, true, true);
+    let mut bad_auto_val = json!({
+        "status": "succeeded",
+        "app_path": bad_auto_app.to_string_lossy(),
+        "warnings": [],
+    });
+    let reason = evaluate_direct_post_build_invariants(
+        LocalBuildEngine::Auto,
+        "build",
+        false,
+        &mut bad_auto_val,
+    )
+    .expect("broken .app under Auto must trigger xcodebuild fallback");
+    assert!(
+        reason.contains("direct post-build invariant failed:") && reason.contains("INV-"),
+        "unexpected fallback reason: {reason}"
+    );
+    assert!(
+        !bad_auto_app.exists(),
+        "broken Direct .app must be removed before falling back to xcodebuild"
+    );
+
+    // 3. Broken bundle under explicit `--engine direct`: preserves `.app` AND fails non-zero
+    //    (`ok: false`, `status: "failed"`, `error.code == "bundle_invariant_failed"`).
+    let bad_direct_app = td.path().join("BadDirect.app");
+    write_app(&bad_direct_app, true, true);
+    let mut bad_direct_val = json!({
+        "status": "succeeded",
+        "app_path": bad_direct_app.to_string_lossy(),
+        "warnings": [],
+    });
+    assert_eq!(
+        evaluate_direct_post_build_invariants(
+            LocalBuildEngine::Direct,
+            "build",
+            false,
+            &mut bad_direct_val
+        ),
+        None
+    );
+    assert_eq!(bad_direct_val["ok"], json!(false));
+    assert_eq!(bad_direct_val["status"], json!("failed"));
+    assert_eq!(
+        bad_direct_val["error"]["code"],
+        json!("bundle_invariant_failed")
+    );
+    assert_eq!(bad_direct_val["bundle_invariants"]["ok"], json!(false));
+    assert!(
+        bad_direct_app.is_dir(),
+        "explicit direct build preserves .app for diagnosis"
+    );
+    let warnings = bad_direct_val["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("INV-007")),
+        "expected INV-007 unexpanded macro warning, got {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("INV-003")),
+        "expected INV-003 watch companion mismatch warning, got {warnings:?}"
+    );
+
+    // 4. Fail-closed on missing `.app` path when `status == "succeeded"` in build mode.
+    let missing_app = td.path().join("Missing.app");
+    let mut missing_auto = json!({
+        "status": "succeeded",
+        "app_path": missing_app.to_string_lossy(),
+        "warnings": [],
+    });
+    let missing_reason = evaluate_direct_post_build_invariants(
+        LocalBuildEngine::Auto,
+        "build",
+        false,
+        &mut missing_auto,
+    )
+    .expect("missing .app under Auto must fail closed into fallback");
+    assert!(missing_reason.contains("expected .app bundle directory missing"));
+
+    let mut missing_direct = json!({
+        "status": "succeeded",
+        "app_path": missing_app.to_string_lossy(),
+        "warnings": [],
+    });
+    assert_eq!(
+        evaluate_direct_post_build_invariants(
+            LocalBuildEngine::Direct,
+            "build",
+            false,
+            &mut missing_direct
+        ),
+        None
+    );
+    assert_eq!(missing_direct["status"], json!("failed"));
+    assert_eq!(
+        missing_direct["error"]["code"],
+        json!("bundle_invariant_failed")
+    );
+
+    // 5. Archive mode is validated pre-commit inside `direct.rs` (via `check_direct_app_invariants_pre_publish`),
+    //    never post-commit by `pipeline.rs` (so `--archive-out` is never half-deleted).
+    let staged_archive = td.path().join("Demo.staged.xcarchive");
+    let staged_app = staged_archive.join("Products/Applications/Demo.app");
+    write_app(&staged_app, true, false);
+    let archive_out_sentinel = td.path().join("Out.xcarchive");
+    fs::create_dir_all(&archive_out_sentinel).unwrap();
+    fs::write(archive_out_sentinel.join("sentinel.txt"), b"keep-existing").unwrap();
+    let err = check_direct_app_invariants_pre_publish(
+        &staged_app,
+        LocalBuildEngine::Auto,
+        Some(&staged_archive),
+    )
+    .err()
+    .expect("broken staged archive under Auto must return DirectInvariantFallbackError");
+    assert!(
+        DirectInvariantFallbackError::find(&err).is_some(),
+        "expected typed DirectInvariantFallbackError, got {err:#}"
+    );
+    assert!(
+        !staged_archive.exists(),
+        "failed staged archive must be removed before xcodebuild fallback"
+    );
+    assert_eq!(
+        fs::read(archive_out_sentinel.join("sentinel.txt")).unwrap(),
+        b"keep-existing",
+        "existing --archive-out must stay intact before fallback"
+    );
+
+    // Under explicit Direct, broken staged archive reports DirectFailed without panicking.
+    write_app(&staged_app, true, false);
+    match check_direct_app_invariants_pre_publish(
+        &staged_app,
+        LocalBuildEngine::Direct,
+        Some(&staged_archive),
+    )
+    .unwrap()
+    {
+        PrePublishInvariantsOutcome::DirectFailed { report, message } => {
+            assert!(report.is_some_and(|r| !r.ok));
+            assert!(message.contains("INV-007"));
+        }
+        _ => panic!("expected DirectFailed for broken staged archive under Direct"),
+    }
+
+    // Archive-mode `evaluate_direct_post_build_invariants` in pipeline.rs is a no-op so it never
+    // deletes an already-committed archive's `.app`.
+    let mut committed_archive_val = json!({
+        "status": "succeeded",
+        "app_path": staged_app.to_string_lossy(),
+        "warnings": [],
+    });
+    assert_eq!(
+        evaluate_direct_post_build_invariants(
+            LocalBuildEngine::Auto,
+            "archive",
+            false,
+            &mut committed_archive_val
+        ),
+        None
+    );
+    assert!(staged_app.is_dir());
+}

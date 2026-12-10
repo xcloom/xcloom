@@ -818,29 +818,18 @@ fn materialize_delegated_from_cas(
         link_path: resolve_opt(&manifest.link_rel),
         unstripped_macho_path: resolve_opt(&manifest.link_rel),
         swiftmodule_dir: resolve_opt(&manifest.swiftmodule_dir_rel),
-        swiftmodule_abi_digest: None,
-        swiftmodule_abi_pruned: false,
         swift_recompiled_this_build: true,
-        dynamic_export_digest: None,
-        is_mergeable: false,
         public_header_dirs: manifest
             .public_header_dir_rels
             .iter()
             .map(|r| dst_artifacts.join(r))
             .collect(),
         compile_framework_dir: resolve_opt(&manifest.compile_framework_dir_rel),
-        modulemap_path: None,
         framework_bundle: resolve_opt(&manifest.framework_bundle_rel),
         appex_bundle: resolve_opt(&manifest.appex_bundle_rel),
         resource_bundle: resolve_opt(&manifest.resource_bundle_rel),
         bundle_digest: manifest.bundle_digest.clone(),
-        explicit_entitlements: None,
-        resolved_xcframeworks: Vec::new(),
-        has_cxx: false,
-        pre_signed: false,
-        embedded_profile_bundle_id: None,
-        embedded_dynamic_spm_frameworks: Vec::new(),
-        hot_entry: None,
+        ..Default::default()
     })
 }
 

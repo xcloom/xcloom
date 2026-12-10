@@ -421,6 +421,7 @@ fn static_and_spm_host_attribution_follows_link_graph_and_preserves_target_sort_
             legacy_target: None,
             header_search_dirs: Vec::new(),
             system_frameworks: Vec::new(),
+            weak_system_frameworks: Vec::new(),
             system_libraries: Vec::new(),
             xcframeworks: Vec::new(),
             dependency_target_ids: deps.into_iter().map(Into::into).collect(),

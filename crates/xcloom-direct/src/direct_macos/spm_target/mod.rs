@@ -15,11 +15,11 @@ pub(super) use clang::build_spm_c_source_compile_args;
 #[cfg(test)]
 pub(super) use clang::render_objc_spm_resource_bundle_accessor;
 use clang::{compile_spm_c_objects, SpmClangCompileSpec};
-use resources::{build_spm_resource_bundle, SpmResourceBundleSpec};
+#[cfg(test)]
+pub(in crate::direct_macos) use resources::copy_spm_resource_dereferencing_symlinks;
 pub(in crate::direct_macos) use resources::{
-    collect_confined_spm_ib_entries, collect_spm_xcassets,
-    copy_spm_resource_dereferencing_symlinks, is_spm_ib_file, spm_resource_bundle_name,
-    spm_resource_bundle_stem, validate_spm_bundle_resource_destinations,
+    build_spm_resource_bundle, collect_spm_xcassets, spm_resource_bundle_name,
+    spm_resource_bundle_stem, SpmResourceBundleSpec,
 };
 use swift_two_pass::compile_spm_swift_two_pass;
 #[cfg(test)]
@@ -335,7 +335,7 @@ where
                 plugin_generated_swift.push(sym_swift);
             }
         }
-        let spm_bundle_id = spm_resource_bundle_id(&spec.package_name, &spec.name);
+        let spm_bundle_id = spm_resource_bundle_id(&spec.package_identity, &spec.name);
         let spm_swift_paths: Vec<PathBuf> = spec
             .sources
             .iter()
@@ -890,6 +890,7 @@ where
         let res_handle = has_resource_bundle.then(|| {
             let res_spec = SpmResourceBundleSpec {
                 spec,
+                source_root: &spec.package_root,
                 out_dir: &out_dir,
                 expected_resource_bundle_name: &expected_resource_bundle_name,
                 min_os,

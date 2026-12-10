@@ -99,6 +99,7 @@ fn minimal_pbx_target(
         legacy_target: None,
         header_search_dirs: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         xcframeworks: Vec::new(),
         dependency_target_ids: Vec::new(),
@@ -1145,6 +1146,7 @@ fn link_dep_matches_name_parity_case_sensitive_module_stripped_and_app_targets()
             framework_bundle: None,
             is_mergeable: false,
             has_cxx: false,
+            has_swift: false,
             is_appex_or_app: false,
             dynamic_export_digest: None,
         },
@@ -1157,6 +1159,7 @@ fn link_dep_matches_name_parity_case_sensitive_module_stripped_and_app_targets()
             framework_bundle: None,
             is_mergeable: false,
             has_cxx: false,
+            has_swift: false,
             is_appex_or_app: false,
             dynamic_export_digest: None,
         },
@@ -1170,6 +1173,7 @@ fn link_dep_matches_name_parity_case_sensitive_module_stripped_and_app_targets()
             framework_bundle: None,
             is_mergeable: false,
             has_cxx: false,
+            has_swift: false,
             is_appex_or_app: true,
             dynamic_export_digest: None,
         },
@@ -1841,5 +1845,232 @@ fn watch_simulator_toolchain_facts_emit_watchsimulator_swift_lib_and_appex_defau
             .windows(2)
             .any(|w| w[0] == "-target-sdk-name" && w[1] == "watchsimulator11.2"),
         "watchOS Simulator swift-frontend flags must emit -target-sdk-name watchsimulator11.2: {watch_fe:?}"
+    );
+}
+
+#[test]
+fn link_flags_cover_dynamic_spm_syslibroot_pure_objc_rpath_and_weak_frameworks() {
+    let mut tc = recorded_toolchain_facts();
+    tc.swift_concurrency_min_target = Some("26.0".to_string());
+
+    // 1. Dynamic SwiftPM framework uses `-Xlinker -syslibroot` (not `-isysroot`) so `clang` emits
+    //    `LC_BUILD_VERSION.sdk == minos`, matching Xcode 27.2 `swiftc -emit-library`.
+    let mut dyn_fw = minimal_pbx_target("DynKit", "com.apple.product-type.framework", &[]);
+    dyn_fw.id = "SPM_DYN_demo_DynKit".into();
+    let (dyn_flags, _, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &dyn_fw,
+            is_dylib: true,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: Some("@rpath/DynKit.framework/DynKit"),
+            triple: "arm64-apple-ios17.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: &[],
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(
+        !dyn_flags.iter().any(|f| f == "-isysroot"),
+        "dynamic SPM framework must not pass -isysroot: {dyn_flags:?}"
+    );
+    assert!(
+        dyn_flags
+            .windows(4)
+            .any(|w| w[0] == "-Xlinker" && w[1] == "-syslibroot" && w[2] == "-Xlinker"),
+        "dynamic SPM framework must pass -Xlinker -syslibroot: {dyn_flags:?}"
+    );
+    assert!(
+        dyn_flags
+            .windows(4)
+            .any(|w| w[1] == "-rpath" && w[3] == "/usr/lib/swift"),
+        "dynamic SPM framework below Swift compat cutoff must still emit /usr/lib/swift: {dyn_flags:?}"
+    );
+
+    // 2. Pure Objective-C extension omits `/usr/lib/swift`, and emits `-weak_framework` for
+    //    weak-linked frameworks unless strongly linked.
+    let mut objc_ext = minimal_pbx_target("ObjCExt", "com.apple.product-type.app-extension", &[]);
+    objc_ext.sources.push(crate::pbxproj_build::PbxSourceFile {
+        path: PathBuf::from("IntentHandler.m"),
+        language: crate::pbxproj_build::SourceLanguage::ObjC,
+        compiler_flags: Vec::new(),
+    });
+    objc_ext.system_frameworks = vec!["Foundation".into()];
+    objc_ext.weak_system_frameworks = vec!["VisionKit".into(), "Foundation".into()];
+    let (ext_flags, dep_flags, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &objc_ext,
+            is_dylib: false,
+            is_appex: true,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: None,
+            triple: "arm64-apple-ios15.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: &[],
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(
+        !ext_flags
+            .windows(4)
+            .any(|w| w[1] == "-rpath" && w[3] == "/usr/lib/swift"),
+        "pure Objective-C target must omit /usr/lib/swift rpath: {ext_flags:?}"
+    );
+    assert!(
+        dep_flags
+            .windows(2)
+            .any(|w| w[0] == "-weak_framework" && w[1] == "VisionKit"),
+        "weak system framework must emit -weak_framework VisionKit: {dep_flags:?}"
+    );
+    assert!(
+        !dep_flags
+            .windows(2)
+            .any(|w| w[0] == "-weak_framework" && w[1] == "Foundation")
+            && dep_flags
+                .windows(2)
+                .any(|w| w[0] == "-framework" && w[1] == "Foundation"),
+        "strongly linked framework must not also be emitted weak: {dep_flags:?}"
+    );
+
+    // 3. Objective-C target linking a Swift static library dependency STILL emits `/usr/lib/swift`.
+    let swift_dep = LinkDepFact {
+        module_name: "SwiftHelper".to_string(),
+        product_name: "SwiftHelper".to_string(),
+        product_type: "com.apple.product-type.library.static".to_string(),
+        link_path: None,
+        framework_bundle: None,
+        is_mergeable: false,
+        has_cxx: false,
+        has_swift: true,
+        is_appex_or_app: false,
+        dynamic_export_digest: None,
+    };
+    let (mixed_flags, _, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &objc_ext,
+            is_dylib: false,
+            is_appex: true,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: None,
+            triple: "arm64-apple-ios15.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[swift_dep],
+            spm_deps: &[],
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(
+        mixed_flags
+            .windows(4)
+            .any(|w| w[1] == "-rpath" && w[3] == "/usr/lib/swift"),
+        "ObjC target linking a Swift dep must keep /usr/lib/swift rpath: {mixed_flags:?}"
+    );
+}
+
+#[test]
+fn toolchain_facts_derives_max_swift_compat_cutoff_and_sandbox_cmd_scrubs_sdkroot() {
+    use crate::direct_macos::toolchain::{direct_command_with_sandbox, MacosDirectToolchain};
+    use xcloom_core::toolchain::SdkManifest;
+
+    let mut compat = BTreeMap::new();
+    compat.insert("5.5".to_string(), "15.0".to_string());
+    compat.insert("6.0".to_string(), "26.0".to_string());
+    let tc = MacosDirectToolchain {
+        developer_dir: PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+        toolchain_usr_dir: PathBuf::from("/usr"),
+        platform: ApplePlatform::IosSimulator,
+        sdk_path: PathBuf::from("/SDK"),
+        sdk_version: "27.2".into(),
+        sdk_build_version: "27B52".into(),
+        xcode_product_build: "27B52".into(),
+        host_os_build: "26A000".into(),
+        sdk_manifest: SdkManifest {
+            platform: "iphonesimulator".into(),
+            canonical_name: "iphonesimulator27.2".into(),
+            sdk_version: "27.2".into(),
+            sdk_build_version: "27B52".into(),
+            dt_xcode: None,
+            dt_xcode_build: None,
+            xcode_is_beta: false,
+            default_deployment_target: "27.2".into(),
+            min_deployment_target: Some("15.0".into()),
+            max_deployment_target: Some("27.2".into()),
+            build_version_platform_id: 7,
+            swift_interface_compiler_version: None,
+            swift_concurrency_min_target: Some("15.0".into()),
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: compat,
+        },
+        swiftc_bin: PathBuf::from("/usr/bin/swiftc"),
+        swift_frontend_bin: None,
+        swift_bin: PathBuf::from("/usr/bin/swift"),
+        clang_bin: PathBuf::from("/usr/bin/clang"),
+        ld_bin: PathBuf::from("/usr/bin/ld"),
+        ar_bin: PathBuf::from("/usr/bin/ar"),
+        actool_bin: PathBuf::from("/usr/bin/actool"),
+        ibtool_bin: None,
+        metal_bin: None,
+        metallib_bin: None,
+        xcstringstool_bin: None,
+        momc_bin: None,
+        mapc_bin: None,
+        intentbuilderc_bin: None,
+        coremlc_bin: None,
+        scntool_bin: None,
+        dsymutil_bin: None,
+        lipo_bin: None,
+        strip_bin: None,
+        appintents_processor_bin: None,
+        appintents_nl_processor_bin: None,
+        platform_dev_dir: PathBuf::from("/PlatformDev"),
+        xctest_agent_bin: None,
+        testing_plugin_dir: None,
+        swift_version: "Apple Swift version 6.3".into(),
+        clang_version: "Apple clang version 17.0".into(),
+        frontend_plugin_args: Vec::new(),
+    };
+
+    // 1. `ToolchainFacts::from_toolchain` derives max across `swift_compat_not_needed_starting_in`
+    //    and `swift_concurrency_min_target` (yielding `26.0`, not `15.0`).
+    let facts = ToolchainFacts::from_toolchain(&tc, [0u8; 32], None);
+    assert_eq!(facts.swift_concurrency_min_target.as_deref(), Some("26.0"));
+
+    // 2. `direct_command_with_sandbox` explicitly removes inherited `SDKROOT` so dynamic SwiftPM
+    //    link commands using `-Xlinker -syslibroot` never inherit an ambient host SDKROOT.
+    let cmd = direct_command_with_sandbox(Path::new("/usr/bin/env"), &[], None, &tc, None);
+    let envs: Vec<_> = cmd.get_envs().collect();
+    assert!(
+        envs.iter()
+            .any(|(k, v)| *k == std::ffi::OsStr::new("SDKROOT") && v.is_none()),
+        "direct_command_with_sandbox must explicitly env_remove SDKROOT, got {envs:?}"
     );
 }

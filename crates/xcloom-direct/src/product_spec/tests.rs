@@ -538,7 +538,9 @@ fn spec_root_prefers_swiftbuild_ideplugin_then_xcbuild_then_swiftbuild_root() {
 
 #[test]
 fn capability_table_replaces_the_two_hand_written_lists() {
-    use super::capability::{supports_identifier, Engine};
+    use super::capability::{capability_for_platform, supports_identifier, Capability, Engine};
+    use super::ProductKind;
+    use xcloom_core::config::ApplePlatform;
     for id in [
         "com.apple.product-type.application",
         "com.apple.product-type.app-extension",
@@ -554,21 +556,56 @@ fn capability_table_replaces_the_two_hand_written_lists() {
     for id in [
         "com.apple.product-type.bundle",
         "com.apple.product-type.application.watchapp2",
-        "com.apple.product-type.watchkit2-extension",
         "com.apple.product-type.application.on-demand-install-capable",
         "com.apple.product-type.application.messages",
-        "com.apple.product-type.xpc-service",
+        "com.apple.product-type.app-extension.messages",
+        "com.apple.product-type.app-extension.intents-service",
+        "com.apple.product-type.framework.static",
+        "com.apple.product-type.bundle.unit-test",
         "com.apple.product-type.bundle.ui-testing",
+        "com.apple.product-type.tool",
     ] {
         assert!(supports_identifier(id, Engine::Direct), "{id}");
         assert!(!supports_identifier(id, Engine::Linux), "{id}");
     }
-    // Delegated or unknown on both.
-    assert!(!supports_identifier(
-        "com.apple.product-type.app-extension.messages",
-        Engine::Direct
-    ));
-    assert!(!supports_identifier("com.example.custom", Engine::Direct));
+    // Unproved product types stay unsupported on Direct across all platforms.
+    for id in [
+        "com.apple.product-type.watchkit2-extension",
+        "com.apple.product-type.xpc-service",
+        "com.apple.product-type.system-extension",
+        "com.example.custom",
+    ] {
+        assert!(!supports_identifier(id, Engine::Direct), "{id}");
+    }
+    // Platform-specific cells match eligibility.
+    assert_eq!(
+        capability_for_platform(ProductKind::Tool, ApplePlatform::MacOs, Engine::Direct),
+        Capability::Supported
+    );
+    assert_eq!(
+        capability_for_platform(
+            ProductKind::Tool,
+            ApplePlatform::IosSimulator,
+            Engine::Direct
+        ),
+        Capability::Unsupported
+    );
+    assert_eq!(
+        capability_for_platform(ProductKind::Framework, ApplePlatform::MacOs, Engine::Direct),
+        Capability::Unsupported
+    );
+    assert_eq!(
+        capability_for_platform(
+            ProductKind::AppClip,
+            ApplePlatform::IosSimulator,
+            Engine::Direct
+        ),
+        Capability::Supported
+    );
+    assert_eq!(
+        capability_for_platform(ProductKind::AppClip, ApplePlatform::Ios, Engine::Direct),
+        Capability::Unsupported
+    );
 }
 
 #[test]

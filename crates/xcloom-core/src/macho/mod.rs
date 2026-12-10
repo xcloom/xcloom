@@ -25,12 +25,15 @@ pub use inject::{
     SliceInjectionHeadroom, LC_CODE_SIGNATURE_CMD_RESERVE,
 };
 pub use parse::{
-    checked_segment_nsects, is_macho_magic, is_macho_or_fat_file, macho_archs, macho_file_archs,
-    macho_file_build_versions, macho_platform_name, parse_macho_archive_or_object_summary,
-    parse_macho_build_versions, parse_macho_bytes, parse_macho_dylib_loads,
-    parse_macho_dylib_loads_bytes, parse_macho_uuids, scan_macho_archive_or_object_symbols,
-    scan_macho_archive_or_object_symbols_file, MachoArchiveOrObjectSummary, MachoContainerKind,
-    MachoObjectSliceSummary, MachoSymbolScan,
+    checked_segment_nsects, extract_macho_entitlements_section, is_macho_magic,
+    is_macho_or_fat_file, macho_archs, macho_file_archs, macho_file_build_versions,
+    macho_platform_name, parse_macho_archive_or_object_summary, parse_macho_build_versions,
+    parse_macho_bytes, parse_macho_dylib_loads, parse_macho_dylib_loads_bytes,
+    parse_macho_structural_summary, parse_macho_structural_summary_bytes, parse_macho_uuids,
+    scan_macho_archive_or_object_symbols, scan_macho_archive_or_object_symbols_file,
+    MachoArchiveOrObjectSummary, MachoContainerKind, MachoDylibLoadKind, MachoObjectSliceSummary,
+    MachoOrderedDylibLoad, MachoSectionDescriptor, MachoSliceStructure, MachoSymbolScan,
+    MH_APP_EXTENSION_SAFE, MH_BUNDLE, MH_DYLIB, MH_EXECUTE,
 };
 
 pub(crate) const MH_MAGIC: u32 = 0xfeedface;

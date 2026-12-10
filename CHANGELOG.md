@@ -4,6 +4,19 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-10
+
+### Added
+
+- **Single-Sided Bundle Invariant Verifier (`xcloom verify bundle-invariants`)**: Added a reference-free `.app` bundle checker (`INV-001` through `INV-010`) covering `CFBundleExecutable` Mach-O architecture and platform validity, `CFBundleIdentifier` / `CFBundleVersion` / `CFBundleShortVersionString` presence, nested `.appex` and Watch companion bundle ID prefixing, embedded `.framework` Mach-O and `Info.plist` layout, and `@rpath` / `@executable_path` / `@loader_path` resolution against declaring-image rpaths (with `LC_RPATH` inheritance across enclosing frameworks and host executables). Wired as a default post-build gate in Direct Engine (`XCLOOM-BUNDLE-INVARIANT` / `bundle-invariant-failed`), falling back cleanly to `xcodebuild` under `--engine auto` (removing any stale `--out` artifact before fallback) and failing closed under `--engine direct`.
+
+### Fixed
+
+- **Same-Process Duplicate Static SwiftPM Guard (`spm-duplicate-static-product`)**: Modeled Xcode dynamic targets and explicit `type: .dynamic` SwiftPM `.framework` products together as first-class dynamic Mach-O images within each OS process (excluding separate-process `.appex` and Watch companions), walking transitive static target closures across packages and failing closed to `xcodebuild` whenever two dynamic images in the same process absorb the same static SwiftPM target. Also bumped the SwiftPM module cache key to `spm-mod-v23` and included `package_identity` in the digest.
+- **Direct Platform Product Compatibility Guard (`unsupported-platform-product`)**: Checked scheme target `SUPPORTED_PLATFORMS` and `SDKROOT` against the requested build platform before Direct planning so macOS-only or platform-mismatched targets fail closed to `xcodebuild` instead of producing wrong-SDK builds, and gated non-app-bundle `PBXCopyFilesBuildPhase` and `PBXBuildFile` platform filters cleanly.
+- **`xcloom-car` Colorset Platform Parity**: Matched `xcrun actool` colorset filtering by filtering on `entry.idiom` rather than `color.platform` so `"idiom": "universal"` entries referencing `"platform": "osx"` shared system colors (such as `systemBlueColor`) compile with target-platform components on iOS while macOS-only references (such as `windowBackgroundColor`) fail closed via `XCLOOM-CAR-UNSUPPORTED` instead of silently dropping entries.
+- **Semantic Diff Oracle (`xcloom-pack::diff_oracle`)**: Extended bundle comparison beyond raw path sets with `Info.plist` key semantics, Mach-O load-command / rpath / arch / platform comparison, `Assets.car` entry comparison, and `bundle_invariants` reporting.
+
 ## [0.12.1] - 2026-12-10
 
 ### Fixed

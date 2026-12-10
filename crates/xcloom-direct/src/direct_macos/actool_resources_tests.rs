@@ -8,6 +8,45 @@ use xcloom_car::catalog_contains_named_set;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::plist_ext::read_plist_preserving_format;
 
+fn build_actool_compile_args(
+    req: &ActoolRequest<'_>,
+    platform: ApplePlatform,
+    stage_out: &Path,
+    stage_partial: &Path,
+    include_all_app_icons: bool,
+    effective_alt_icons: &[String],
+    standalone_icon_behavior: Option<&str>,
+) -> Vec<String> {
+    let opts = TargetActoolIconOptions {
+        include_all_app_icons,
+        alternate_app_icon_names: effective_alt_icons.to_vec(),
+        standalone_icon_behavior: standalone_icon_behavior.map(str::to_string),
+        extra_flags: Vec::new(),
+    };
+    build_actool_compile_args_for_options(
+        req,
+        xcloom_core::config::SdkTarget::from_platform(platform),
+        stage_out,
+        stage_partial,
+        &opts,
+    )
+}
+
+fn build_actool_symbols_args(
+    req: &ActoolRequest<'_>,
+    platform: ApplePlatform,
+    stage_sym_out: &Path,
+    stage_symbols: &Path,
+) -> Vec<String> {
+    build_actool_symbols_args_with_extra(
+        req,
+        xcloom_core::config::SdkTarget::from_platform(platform),
+        stage_sym_out,
+        stage_symbols,
+        &[],
+    )
+}
+
 const TINY_1X1_RGBA_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
@@ -91,6 +130,7 @@ fn minimal_app_target(build_settings: BTreeMap<String, String>) -> ResolvedPbxTa
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -393,6 +433,82 @@ fn actool_argv_matches_xcspec_flags_trimmed_values_and_symbol_extensions() {
             .get("NSWidgetBackgroundColorName")
             .and_then(PlistValue::as_string),
         Some("WidgetBackground")
+    );
+}
+
+#[test]
+fn rust_car_omits_empty_accent_color_and_ipad_icon_name_on_iphone_only() {
+    let td = tempfile::tempdir().unwrap();
+    let catalog = td.path().join("Assets.xcassets");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::write(
+        catalog.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    write_icon_set(&catalog, "AppIcon");
+    let empty_accent = catalog.join("AccentColor.colorset");
+    fs::create_dir_all(&empty_accent).unwrap();
+    fs::write(
+        empty_accent.join("Contents.json"),
+        r#"{"colors":[{"idiom":"universal"}],"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+
+    let catalogs = vec![catalog];
+    let iphone_only = vec!["iphone".to_string()];
+    let out_dir = td.path().join("out");
+    let partial_path = td.path().join("partial.plist");
+    fs::create_dir_all(&out_dir).unwrap();
+    let req = ActoolRequest {
+        catalogs: &catalogs,
+        source_root: td.path(),
+        dest_bundle_dir: None,
+        min_os: "18.0",
+        app_icon_name: Some("AppIcon"),
+        accent_color_name: Some("AccentColor"),
+        widget_bg_color_name: None,
+        device_families: &iphone_only,
+        dev_lang: "en",
+        generate_swift_asset_symbols: false,
+        generate_swift_asset_symbol_extensions: false,
+        asset_optimization: None,
+    };
+    assert!(try_compile_xcassets_with_rust_car(
+        &req,
+        false,
+        &[],
+        None,
+        &out_dir,
+        &partial_path,
+        ApplePlatform::IosSimulator,
+    ));
+    let (partial, _) = read_plist_preserving_format(&partial_path).unwrap();
+    assert!(
+        !partial.contains_key("NSAccentColorName"),
+        "empty Xcode template AccentColor.colorset must not emit NSAccentColorName: {partial:?}"
+    );
+    let ipad_primary = partial
+        .get("CFBundleIcons~ipad")
+        .and_then(PlistValue::as_dictionary)
+        .and_then(|d| d.get("CFBundlePrimaryIcon"))
+        .and_then(PlistValue::as_dictionary)
+        .expect("CFBundleIcons~ipad.CFBundlePrimaryIcon");
+    assert!(
+        !ipad_primary.contains_key("CFBundleIconName"),
+        "iPhone-only actool omits CFBundleIcons~ipad.CFBundlePrimaryIcon.CFBundleIconName: {ipad_primary:?}"
+    );
+    let phone_primary = partial
+        .get("CFBundleIcons")
+        .and_then(PlistValue::as_dictionary)
+        .and_then(|d| d.get("CFBundlePrimaryIcon"))
+        .and_then(PlistValue::as_dictionary)
+        .expect("CFBundleIcons.CFBundlePrimaryIcon");
+    assert_eq!(
+        phone_primary
+            .get("CFBundleIconName")
+            .and_then(PlistValue::as_string),
+        Some("AppIcon")
     );
 }
 

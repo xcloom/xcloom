@@ -1533,7 +1533,8 @@ struct CachedPbxPlanEntry {
 /// 21: target-level missing `baseConfigurationReference` `.xcconfig` emits non-allowable `missing-xcconfig` (`app_repo_docs`) instead of `unmodeled-setting`.
 /// 22: `ResolvedPbxTarget::embedded_spm_products` records SwiftPM product names explicitly listed in `Embed Frameworks` (`PBXCopyFilesBuildPhase`, `dstSubfolderSpec = 10`) phases.
 /// 23: `ResolvedPbxTarget::embedded_xcframeworks` records `.xcframework` paths explicitly listed in `Embed Frameworks` (`PBXCopyFilesBuildPhase`, `dstSubfolderSpec = 10`) phases.
-const CACHED_PBX_PLAN_SCHEMA_VERSION: u32 = 23;
+/// 24: `ResolvedPbxTarget::weak_system_frameworks` records `ATTRIBUTES = (Weak,)` framework links and `PBXFileSystemSynchronizedRootGroup` prunes `.docc` documentation catalogs.
+const CACHED_PBX_PLAN_SCHEMA_VERSION: u32 = 24;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_or_parse_xcodeproj_cached_confined(

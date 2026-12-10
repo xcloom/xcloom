@@ -293,6 +293,116 @@ pub(super) fn catalogs_contain_any_app_icon(
     })
 }
 
+pub(super) fn hash_nul_parts(h: &mut Sha256, parts: &[&str]) {
+    for part in parts {
+        h.update(part.as_bytes());
+        h.update(b"\0");
+    }
+}
+
+pub(super) fn ensure_cas_dir_entry(
+    ctx: &DirectBuildCtx<'_>,
+    bucket: &str,
+    key: &str,
+    miss_label: &str,
+    is_hit: impl FnOnce(&Path) -> bool,
+    build: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let cas_entry = ctx.cache_dir.join(bucket).join(key);
+    if is_hit(&cas_entry) {
+        ctx.counters.hit();
+        if ctx.global_cache_dir == Some(ctx.cache_dir) {
+            ctx.counters.record_global_use(bucket, key);
+        }
+    } else {
+        ctx.counters.miss_resource(miss_label);
+        commit_cas_dir_from_stage(
+            ctx.cache_dir,
+            bucket,
+            &cas_entry,
+            PublishMeta::default(),
+            build,
+        )?;
+    }
+    Ok(cas_entry)
+}
+
+fn make_cas_stage_dir(cache_dir: &Path, bucket: &str) -> Result<PathBuf> {
+    let dir = cache_dir.join(bucket).join(format!(
+        ".work-{}-{}",
+        std::process::id(),
+        NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn commit_cas_dir_from_stage(
+    cache_dir: &Path,
+    bucket: &str,
+    cas_entry: &Path,
+    meta: PublishMeta,
+    f: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let stage = make_cas_stage_dir(cache_dir, bucket)?;
+    let res = f(&stage).and_then(|()| atomic_commit_dir_to_cas(&stage, cas_entry, meta));
+    let _ = fs::remove_dir_all(&stage);
+    res
+}
+
+fn ibtool_common_args(module_name: &str, min_os: &str, device_families: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "--errors".into(),
+        "--warnings".into(),
+        "--notices".into(),
+        "--module".into(),
+        module_name.to_string(),
+        "--minimum-deployment-target".into(),
+        min_os.to_string(),
+        "--auto-activate-custom-fonts".into(),
+    ];
+    for dev in device_families {
+        args.extend(["--target-device".into(), dev.clone()]);
+    }
+    args
+}
+
+fn run_c_tool_ctx(
+    bin: &Path,
+    args: &[String],
+    ctx: &DirectBuildCtx<'_>,
+    label: &str,
+) -> Result<()> {
+    let _permit = ctx.budget.map(|b| b.acquire_c_slot());
+    run_direct_tool_ctx(bin, args, None, ctx, label)
+}
+
+fn hash_path_tree_into(
+    h: &mut Sha256,
+    root: &Path,
+    rel: &str,
+    stat_cache: &StatHashCache,
+    label: &str,
+) -> Result<()> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    if root.is_dir() {
+        collect_dir_files_sorted(root, rel, &mut files)?;
+    } else {
+        files.push((rel.to_string(), root.to_path_buf()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (f_rel, f_path) in &files {
+        let (len, dig) = stat_cache
+            .hash_file(f_path)
+            .with_context(|| format!("reading {label} {}", f_path.display()))?;
+        h.update(f_rel.as_bytes());
+        h.update(b"\0");
+        h.update(len.to_le_bytes());
+        h.update(dig);
+    }
+    Ok(())
+}
+
 fn resolve_catalog_color<'a>(catalogs: &[PathBuf], raw_name: Option<&'a str>) -> Option<&'a str> {
     resolve_catalog_named_set(catalogs, raw_name, "colorset")
 }
@@ -376,17 +486,34 @@ fn try_compile_xcassets_with_rust_car_selected(
                 );
             }
             let mut partial = compiled.partial_info_plist;
-            if let Some(accent) = resolve_catalog_color(catalogs, req.accent_color_name) {
-                partial.insert(
-                    "NSAccentColorName".to_string(),
-                    PlistValue::String(accent.to_string()),
-                );
+            // Apple `actool` omits `CFBundleIcons~ipad.CFBundlePrimaryIcon.CFBundleIconName` when
+            // `--target-device ipad` is not passed (iPhone-only targets).
+            if !req
+                .device_families
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("ipad"))
+                && let Some(PlistValue::Dictionary(ipad_icons)) =
+                    partial.get_mut("CFBundleIcons~ipad")
+            {
+                ipad_icons.remove("CFBundleAlternateIcons");
+                if let Some(PlistValue::Dictionary(primary)) =
+                    ipad_icons.get_mut("CFBundlePrimaryIcon")
+                {
+                    primary.remove("CFBundleIconName");
+                }
             }
-            if let Some(wbg) = resolve_catalog_color(catalogs, req.widget_bg_color_name) {
-                partial.insert(
-                    "NSWidgetBackgroundColorName".to_string(),
-                    PlistValue::String(wbg.to_string()),
-                );
+            // Apple `actool` emits `NSAccentColorName` / `NSWidgetBackgroundColorName` only when
+            // the colorset defines at least one color entry (skipping empty template colorsets,
+            // which `xcloom-car` omits from `compiled.facet_names`).
+            for (plist_key, raw_color) in [
+                ("NSAccentColorName", req.accent_color_name),
+                ("NSWidgetBackgroundColorName", req.widget_bg_color_name),
+            ] {
+                if let Some(color) = resolve_catalog_color(catalogs, raw_color)
+                    && compiled.facet_names.iter().any(|n| n == color)
+                {
+                    partial.insert(plist_key.to_string(), PlistValue::String(color.to_string()));
+                }
             }
             if write_entitlements_plist_file(stage_partial, &partial).is_ok() {
                 true
@@ -497,31 +624,6 @@ pub(super) fn fold_alternate_icons_into_actool_key(
         h.update(name.as_bytes());
     }
     hex::encode(h.finalize())
-}
-
-#[cfg(test)]
-pub(super) fn build_actool_compile_args(
-    req: &ActoolRequest<'_>,
-    platform: ApplePlatform,
-    stage_out: &Path,
-    stage_partial: &Path,
-    include_all_app_icons: bool,
-    effective_alt_icons: &[String],
-    standalone_icon_behavior: Option<&str>,
-) -> Vec<String> {
-    let opts = TargetActoolIconOptions {
-        include_all_app_icons,
-        alternate_app_icon_names: effective_alt_icons.to_vec(),
-        standalone_icon_behavior: standalone_icon_behavior.map(str::to_string),
-        extra_flags: Vec::new(),
-    };
-    build_actool_compile_args_for_options(
-        req,
-        xcloom_core::config::SdkTarget::from_platform(platform),
-        stage_out,
-        stage_partial,
-        &opts,
-    )
 }
 
 pub(super) fn build_actool_compile_args_for_options(
@@ -637,22 +739,6 @@ pub fn oracle_build_actool_compile_args(
         Path::new("/tmp/out"),
         Path::new("/tmp/partial.plist"),
         &icon_opts,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn build_actool_symbols_args(
-    req: &ActoolRequest<'_>,
-    platform: ApplePlatform,
-    stage_sym_out: &Path,
-    stage_symbols: &Path,
-) -> Vec<String> {
-    build_actool_symbols_args_with_extra(
-        req,
-        xcloom_core::config::SdkTarget::from_platform(platform),
-        stage_sym_out,
-        stage_symbols,
-        &[],
     )
 }
 
@@ -906,11 +992,7 @@ fn compile_xcassets_actool_cached_with_options(
     } else {
         counters.record_actool(&key, false);
         let t_produce = std::time::Instant::now();
-        let stage_root = cache_dir.join("actool").join(format!(
-            ".work-{}-{}",
-            std::process::id(),
-            NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let stage_root = make_cas_stage_dir(cache_dir, "actool")?;
         let stage_out = stage_root.join("outputs");
         let stage_sym_out = stage_root.join(".sym-out");
         let stage_partial = stage_root.join("partial-info.plist");
@@ -1108,7 +1190,6 @@ where
 }
 
 pub(super) struct CompiledIbtoolCas {
-    pub(super) keys: Vec<String>,
     /// `(lproj_opt, cas_entry)` entries to copy into `dest_bundle_dir` in deterministic order.
     staged_copies: Vec<(Option<String>, PathBuf)>,
 }
@@ -1192,11 +1273,8 @@ pub(super) fn compile_ibtool_entries_to_cas(
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<CompiledIbtoolCas> {
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     if ib_entries.is_empty() {
         return Ok(CompiledIbtoolCas {
-            keys: Vec::new(),
             staged_copies: Vec::new(),
         });
     }
@@ -1231,21 +1309,18 @@ pub(super) fn compile_ibtool_entries_to_cas(
                 .hash_file(ib)
                 .with_context(|| format!("hashing {}", ib.display()))?;
             let mut h = Sha256::new();
-            h.update(b"xcloom-direct-ibtool-v4\0");
-            h.update(rel.as_bytes());
-            h.update(b"\0");
-            if let Some(lp) = lproj_opt.as_deref() {
-                h.update(lp.as_bytes());
-            }
-            h.update(b"\0");
-            h.update(module_name.as_bytes());
-            h.update(b"\0");
-            h.update(tc.sdk_target().sdk_platform_name().as_bytes());
-            h.update(b"\0");
-            h.update(min_os.as_bytes());
-            h.update(b"\0");
-            h.update(tc.xcode_product_build.as_bytes());
-            h.update(b"\0");
+            hash_nul_parts(
+                &mut h,
+                &[
+                    "xcloom-direct-ibtool-v4",
+                    &rel,
+                    lproj_opt.as_deref().unwrap_or(""),
+                    module_name,
+                    tc.sdk_target().sdk_platform_name(),
+                    min_os,
+                    &tc.xcode_product_build,
+                ],
+            );
             for dev in device_families {
                 h.update(dev.as_bytes());
                 h.update(b",");
@@ -1253,52 +1328,23 @@ pub(super) fn compile_ibtool_entries_to_cas(
             h.update(ib_len.to_le_bytes());
             h.update(ib_sha);
             let key = hex::encode(h.finalize());
-            let cas_entry = cache_dir.join("ibtool").join(&key);
-
-            if cas_hit_dir(&cas_entry) {
-                counters.hit();
-            } else {
-                counters.miss_resource("Interface Builder (ibtool)");
-                let stage = cache_dir.join("ibtool").join(format!(
-                    ".work-{}-{}",
-                    std::process::id(),
-                    NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::create_dir_all(&stage)?;
-                let mut args = vec![
-                    "--errors".into(),
-                    "--warnings".into(),
-                    "--notices".into(),
-                    "--module".into(),
-                    module_name.to_string(),
-                    "--minimum-deployment-target".into(),
-                    min_os.to_string(),
-                    "--auto-activate-custom-fonts".into(),
-                    "--compilation-directory".into(),
-                    stage.display().to_string(),
-                ];
-                for dev in device_families {
-                    args.push("--target-device".into());
-                    args.push(dev.clone());
-                }
-                args.push(ib.display().to_string());
-                let res = {
-                    let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-                    run_direct_tool_ctx(ibtool, &args, None, ctx, "ibtool --compile")
-                };
-                if let Err(err) = res {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(err);
-                }
-                if let Err(err) = validate_ibtool_output_dir(&stage, ib, is_storyboard) {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(err);
-                }
-                let commit_res =
-                    atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-                let _ = fs::remove_dir_all(&stage);
-                commit_res?;
-            }
+            let cas_entry = ensure_cas_dir_entry(
+                ctx,
+                "ibtool",
+                &key,
+                "Interface Builder (ibtool)",
+                cas_hit_dir,
+                |stage| {
+                    let mut args = ibtool_common_args(module_name, min_os, device_families);
+                    args.extend([
+                        "--compilation-directory".into(),
+                        stage.display().to_string(),
+                        ib.display().to_string(),
+                    ]);
+                    run_c_tool_ctx(ibtool, &args, ctx, "ibtool --compile")?;
+                    validate_ibtool_output_dir(stage, ib, is_storyboard).map(|_| ())
+                },
+            )?;
 
             let storyboards = validate_ibtool_output_dir(&cas_entry, ib, is_storyboard)?;
             Ok(CompiledIbOne {
@@ -1311,7 +1357,6 @@ pub(super) fn compile_ibtool_entries_to_cas(
         },
     )?;
 
-    let mut keys = Vec::new();
     let mut staged_copies: Vec<(Option<String>, PathBuf)> = Vec::new();
     let mut compiled_storyboards_by_lproj: BTreeMap<Option<String>, Vec<(String, PathBuf)>> =
         BTreeMap::new();
@@ -1327,7 +1372,6 @@ pub(super) fn compile_ibtool_entries_to_cas(
         } else {
             staged_copies.push((item.lproj_opt, item.cas_entry));
         }
-        keys.push(item.key);
     }
 
     type IbLinkGroup = (Option<String>, Vec<(String, PathBuf)>);
@@ -1342,26 +1386,24 @@ pub(super) fn compile_ibtool_entries_to_cas(
     let linked = run_resource_items_parallel(
         &link_groups,
         ctx,
-        |(lproj_opt, items)| -> Result<(String, Option<String>, PathBuf)> {
+        |(lproj_opt, items)| -> Result<(Option<String>, PathBuf)> {
             let mut lh = Sha256::new();
-            lh.update(b"xcloom-direct-ibtool-link-v1\0");
-            lh.update(module_name.as_bytes());
-            lh.update(b"\0");
-            lh.update(tc.sdk_target().sdk_platform_name().as_bytes());
-            lh.update(b"\0");
-            lh.update(min_os.as_bytes());
-            lh.update(b"\0");
-            lh.update(tc.xcode_product_build.as_bytes());
-            lh.update(b"\0");
+            hash_nul_parts(
+                &mut lh,
+                &[
+                    "xcloom-direct-ibtool-link-v1",
+                    module_name,
+                    tc.sdk_target().sdk_platform_name(),
+                    min_os,
+                    &tc.xcode_product_build,
+                ],
+            );
             for dev in device_families {
                 lh.update(dev.as_bytes());
                 lh.update(b",");
             }
             lh.update(b"\0");
-            if let Some(lp) = lproj_opt {
-                lh.update(lp.as_bytes());
-            }
-            lh.update(b"\0");
+            hash_nul_parts(&mut lh, &[lproj_opt.as_deref().unwrap_or("")]);
             for (ckey, sbc_path) in items {
                 lh.update(ckey.as_bytes());
                 lh.update(b":");
@@ -1371,63 +1413,28 @@ pub(super) fn compile_ibtool_entries_to_cas(
                 lh.update(b"\0");
             }
             let link_key = hex::encode(lh.finalize());
-            let link_cas_entry = cache_dir.join("ibtool-link").join(&link_key);
-
-            if cas_hit_dir(&link_cas_entry) {
-                counters.hit();
-            } else {
-                counters.miss_resource("Interface Builder link (ibtool)");
-                let stage = cache_dir.join("ibtool-link").join(format!(
-                    ".work-{}-{}",
-                    std::process::id(),
-                    NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::create_dir_all(&stage)?;
-                let mut args = vec![
-                    "--errors".into(),
-                    "--warnings".into(),
-                    "--notices".into(),
-                    "--module".into(),
-                    module_name.to_string(),
-                    "--minimum-deployment-target".into(),
-                    min_os.to_string(),
-                    "--auto-activate-custom-fonts".into(),
-                ];
-                for dev in device_families {
-                    args.push("--target-device".into());
-                    args.push(dev.clone());
-                }
-                args.push("--link".into());
-                args.push(stage.display().to_string());
-                for (_, sbc_path) in items {
-                    args.push(sbc_path.display().to_string());
-                }
-                let res = {
-                    let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-                    run_direct_tool_ctx(ibtool, &args, None, ctx, "ibtool --link")
-                };
-                if let Err(err) = res {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(err);
-                }
-                let commit_res =
-                    atomic_commit_dir_to_cas(&stage, &link_cas_entry, PublishMeta::default());
-                let _ = fs::remove_dir_all(&stage);
-                commit_res?;
-            }
-            Ok((link_key, lproj_opt.clone(), link_cas_entry))
+            let link_cas_entry = ensure_cas_dir_entry(
+                ctx,
+                "ibtool-link",
+                &link_key,
+                "Interface Builder link (ibtool)",
+                cas_hit_dir,
+                |stage| {
+                    let mut args = ibtool_common_args(module_name, min_os, device_families);
+                    args.extend(["--link".into(), stage.display().to_string()]);
+                    args.extend(items.iter().map(|(_, p)| p.display().to_string()));
+                    run_c_tool_ctx(ibtool, &args, ctx, "ibtool --link")
+                },
+            )?;
+            Ok((lproj_opt.clone(), link_cas_entry))
         },
     )?;
 
-    for (link_key, lproj_opt, link_cas_entry) in linked {
+    for (lproj_opt, link_cas_entry) in linked {
         staged_copies.push((lproj_opt, link_cas_entry));
-        keys.push(link_key);
     }
 
-    Ok(CompiledIbtoolCas {
-        keys,
-        staged_copies,
-    })
+    Ok(CompiledIbtoolCas { staged_copies })
 }
 
 pub(super) fn materialize_ibtool_cas(
@@ -1455,48 +1462,6 @@ pub(super) fn materialize_ibtool_cas(
         }
     }
     Ok(())
-}
-
-pub(super) fn compile_ibtool_cached(
-    ib_files: &[PathBuf],
-    source_root: &Path,
-    dest_bundle_dir: &Path,
-    module_name: &str,
-    min_os: &str,
-    device_families: &[String],
-    ctx: &DirectBuildCtx<'_>,
-) -> Result<Vec<String>> {
-    let compiled = compile_ibtool_to_cas(
-        ib_files,
-        source_root,
-        module_name,
-        min_os,
-        device_families,
-        ctx,
-    )?;
-    materialize_ibtool_cas(&compiled, dest_bundle_dir)?;
-    Ok(compiled.keys)
-}
-
-pub(super) fn compile_ibtool_entries_cached(
-    ib_entries: &[(Option<String>, PathBuf)],
-    source_root: &Path,
-    dest_bundle_dir: &Path,
-    module_name: &str,
-    min_os: &str,
-    device_families: &[String],
-    ctx: &DirectBuildCtx<'_>,
-) -> Result<Vec<String>> {
-    let compiled = compile_ibtool_entries_to_cas(
-        ib_entries,
-        source_root,
-        module_name,
-        min_os,
-        device_families,
-        ctx,
-    )?;
-    materialize_ibtool_cas(&compiled, dest_bundle_dir)?;
-    Ok(compiled.keys)
 }
 
 fn metal_min_os_flag_for_toolchain(tc: &MacosDirectToolchain, min_os: &str) -> Option<String> {
@@ -1583,13 +1548,19 @@ pub(super) fn sanitize_spm_bundle_id_component(raw: &str) -> String {
     }
 }
 
-pub(super) fn spm_resource_bundle_id(package_name: &str, target_name: &str) -> String {
-    let pkg_id = sanitize_spm_bundle_id_component(&package_name.to_ascii_lowercase());
+pub(super) fn spm_resource_bundle_id(package_identity: &str, target_name: &str) -> String {
+    let pkg_id = sanitize_spm_bundle_id_component(&package_identity.to_ascii_lowercase());
     let tgt_id = sanitize_spm_bundle_id_component(target_name);
     format!("{pkg_id}.{tgt_id}.resources")
 }
 
+/// Build an Xcode-parity `Info.plist` dictionary for a SwiftPM resource bundle
+/// (`<Package>_<Target>.bundle/Info.plist`), matching Xcode's `CFBundleIdentifier`
+/// (`<package_identity>.<Target>.resources`), `CFBundleSupportedPlatforms`, `UIDeviceFamily`,
+/// `MinimumOSVersion`, `BuildMachineOSBuild`, and `DT*` SDK metadata.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
+    package_identity: &str,
     package_name: &str,
     target_name: &str,
     min_os: &str,
@@ -1606,26 +1577,17 @@ pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
             PlistValue::String(trimmed_build_os.into()),
         );
     }
-    binfo.insert(
-        "CFBundleDevelopmentRegion".into(),
-        PlistValue::String("en".into()),
-    );
-    binfo.insert(
-        "CFBundleIdentifier".into(),
-        PlistValue::String(spm_resource_bundle_id(package_name, target_name)),
-    );
-    binfo.insert(
-        "CFBundleInfoDictionaryVersion".into(),
-        PlistValue::String("6.0".into()),
-    );
-    binfo.insert(
-        "CFBundleName".into(),
-        PlistValue::String(format!("{package_name}_{target_name}")),
-    );
-    binfo.insert(
-        "CFBundlePackageType".into(),
-        PlistValue::String("BNDL".into()),
-    );
+    let bundle_name = format!("{package_name}_{target_name}");
+    let bundle_id = spm_resource_bundle_id(package_identity, target_name);
+    for (k, v) in [
+        ("CFBundleDevelopmentRegion", "en"),
+        ("CFBundleIdentifier", bundle_id.as_str()),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundleName", bundle_name.as_str()),
+        ("CFBundlePackageType", "BNDL"),
+    ] {
+        binfo.insert(k.into(), PlistValue::String(v.into()));
+    }
     let sdk_target = xcloom_core::config::SdkTarget::from_platform_and_sdk_name(
         platform,
         &sdk_manifest.platform,
@@ -1639,48 +1601,36 @@ pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
     for (dt_k, dt_v) in sdk_manifest.dt_info_plist_entries(min_os) {
         binfo.insert(dt_k, PlistValue::String(dt_v));
     }
-    if matches!(platform, ApplePlatform::Ios | ApplePlatform::IosSimulator) {
-        let mut fam_vals: Vec<PlistValue> = Vec::new();
-        for f in device_families {
-            match f.trim().to_ascii_lowercase().as_str() {
-                "iphone" | "1" if !fam_vals.contains(&PlistValue::Integer(1.into())) => {
-                    fam_vals.push(PlistValue::Integer(1.into()));
+    let fam_vals: Vec<PlistValue> = match platform {
+        ApplePlatform::Ios | ApplePlatform::IosSimulator => {
+            let mut v = Vec::new();
+            for f in device_families {
+                let code = match f.trim().to_ascii_lowercase().as_str() {
+                    "iphone" | "1" => Some(1i64),
+                    "ipad" | "2" => Some(2i64),
+                    _ => None,
+                };
+                if let Some(n) = code.map(|n| PlistValue::Integer(n.into()))
+                    && !v.contains(&n)
+                {
+                    v.push(n);
                 }
-                "ipad" | "2" if !fam_vals.contains(&PlistValue::Integer(2.into())) => {
-                    fam_vals.push(PlistValue::Integer(2.into()));
-                }
-                _ => {}
+            }
+            if v.is_empty() {
+                vec![PlistValue::Integer(1.into()), PlistValue::Integer(2.into())]
+            } else {
+                v
             }
         }
-        if fam_vals.is_empty() {
-            fam_vals.push(PlistValue::Integer(1.into()));
-            fam_vals.push(PlistValue::Integer(2.into()));
-        }
+        ApplePlatform::WatchOs => vec![PlistValue::Integer(4.into())],
+        ApplePlatform::TvOs => vec![PlistValue::Integer(3.into())],
+        ApplePlatform::VisionOs => vec![PlistValue::Integer(7.into())],
+        ApplePlatform::MacOs => Vec::new(),
+    };
+    if !fam_vals.is_empty() {
         binfo.insert("UIDeviceFamily".into(), PlistValue::Array(fam_vals));
     }
     binfo
-}
-
-/// Build an Xcode-parity `Info.plist` dictionary for a SwiftPM resource bundle
-/// (`<Package>_<Target>.bundle/Info.plist`), matching Xcode's `CFBundleIdentifier`
-/// (`<lower_package>.<Target>.resources`), `CFBundleSupportedPlatforms`, `UIDeviceFamily`,
-/// `MinimumOSVersion`, `BuildMachineOSBuild`, and `DT*` SDK metadata.
-pub(super) fn build_spm_resource_bundle_info_plist(
-    package_name: &str,
-    target_name: &str,
-    min_os: &str,
-    device_families: &[String],
-    tc: &MacosDirectToolchain,
-) -> Dictionary {
-    build_spm_resource_bundle_info_plist_from_manifest(
-        package_name,
-        target_name,
-        min_os,
-        device_families,
-        tc.platform,
-        &tc.host_os_build,
-        &tc.sdk_manifest,
-    )
 }
 
 /// Serialize a bundle `Info.plist` honoring Xcode's platform default (`binary` on iOS, watchOS,
@@ -1765,12 +1715,14 @@ pub(super) fn compile_metal_to_cas(
         h.update(crate::pbxproj_build::normalize_cache_key_arg(a, source_root).as_bytes());
         h.update(b"\0");
     }
-    h.update(tc.sdk_target().sdk_platform_name().as_bytes());
-    h.update(b"\0");
-    h.update(min_os.as_bytes());
-    h.update(b"\0");
-    h.update(tc.xcode_product_build.as_bytes());
-    h.update(b"\0");
+    for part in [
+        tc.sdk_target().sdk_platform_name(),
+        min_os,
+        &tc.xcode_product_build,
+    ] {
+        h.update(part.as_bytes());
+        h.update(b"\0");
+    }
     let mut sorted: Vec<(String, PathBuf)> = metal_files
         .iter()
         .map(|p| (display_rel(p, source_root), p.clone()))
@@ -1812,12 +1764,7 @@ pub(super) fn compile_metal_to_cas(
     } else {
         counters.miss_resource("Metal shader library");
         let t_produce = std::time::Instant::now();
-        let stage = cache_dir.join("metal").join(format!(
-            ".work-{}-{}",
-            std::process::id(),
-            NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&stage)?;
+        let stage = make_cas_stage_dir(cache_dir, "metal")?;
         let out_lib = stage.join("default.metallib");
         let mut args = vec!["-isysroot".into(), tc.sdk_path.display().to_string()];
         if let Some(min_flag) = metal_min_os_flag_for_toolchain(tc, min_os) {
@@ -1825,29 +1772,20 @@ pub(super) fn compile_metal_to_cas(
         }
         args.extend(setting_args.iter().cloned());
         for inc in &include_dirs {
-            args.push("-I".into());
-            args.push(inc.display().to_string());
+            args.extend(["-I".into(), inc.display().to_string()]);
         }
-        for (_, p) in &sorted {
-            args.push(p.display().to_string());
-        }
-        args.push("-o".into());
-        args.push(out_lib.display().to_string());
-        let res = {
-            let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-            run_direct_tool_ctx(&metal, &args, None, ctx, "metal")
-        };
-        if let Err(err) = res {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(err);
-        }
-        let commit_res = atomic_commit_file_to_cas(
-            &out_lib,
-            &cas_lib,
-            PublishMeta::measured(t_produce.elapsed().as_millis() as u64, 1),
-        );
+        args.extend(sorted.iter().map(|(_, p)| p.display().to_string()));
+        args.extend(["-o".into(), out_lib.display().to_string()]);
+        let res = run_c_tool_ctx(&metal, &args, ctx, "metal").and_then(|()| {
+            atomic_commit_file_to_cas(
+                &out_lib,
+                &cas_lib,
+                PublishMeta::measured(t_produce.elapsed().as_millis() as u64, 1),
+            )
+            .map(|_| ())
+        });
         let _ = fs::remove_dir_all(&stage);
-        commit_res?;
+        res?;
     }
 
     Ok(Some((key, cas_lib)))
@@ -1858,156 +1796,22 @@ pub(super) fn materialize_metal_cas(cas_lib: &Path, dest_bundle_dir: &Path) -> R
     clone_or_copy_entry(cas_lib, &dest_bundle_dir.join("default.metallib"))
 }
 
-pub(super) fn compile_metal_cached(
-    metal_files: &[PathBuf],
-    source_root: &Path,
-    dest_bundle_dir: &Path,
-    min_os: &str,
-    ctx: &DirectBuildCtx<'_>,
-) -> Result<Option<String>> {
-    let no_settings = BTreeMap::new();
-    let Some((key, cas_lib)) =
-        compile_metal_to_cas(metal_files, &no_settings, source_root, min_os, ctx)?
-    else {
-        return Ok(None);
-    };
-    materialize_metal_cas(&cas_lib, dest_bundle_dir)?;
-    Ok(Some(key))
-}
-
-#[cfg(test)]
-mod resource_parity_tests {
-    use super::*;
-
-    use xcloom_core::toolchain::SdkManifest;
-
-    fn test_manifest(platform: ApplePlatform) -> SdkManifest {
-        SdkManifest {
-            platform: metal_sdk_name(platform).to_string(),
-            canonical_name: format!("{}27.2", metal_sdk_name(platform)),
-            sdk_version: "27.2".to_string(),
-            sdk_build_version: "24B8118".to_string(),
-            dt_xcode: Some("2720".to_string()),
-            dt_xcode_build: Some("27B52".to_string()),
-            xcode_is_beta: false,
-            default_deployment_target: "18.0".to_string(),
-            min_deployment_target: Some("18.0".to_string()),
-            max_deployment_target: Some("27.2".to_string()),
-            build_version_platform_id: 7,
-            swift_interface_compiler_version: None,
-            swift_concurrency_min_target: None,
-            swift_os_runtime_min_target: None,
-            swift_compat_not_needed_starting_in: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn spm_resource_bundle_info_plist_matches_xcode_keys_and_binary_format() {
-        let manifest = test_manifest(ApplePlatform::IosSimulator);
-        let dict = build_spm_resource_bundle_info_plist_from_manifest(
-            "FactoryCore",
-            "FactoryCore",
-            "18.0",
-            &["iphone".into(), "ipad".into()],
-            ApplePlatform::IosSimulator,
-            "25G83",
-            &manifest,
-        );
-        assert_eq!(
-            dict.get("BuildMachineOSBuild").and_then(|v| v.as_string()),
-            Some("25G83")
-        );
-        assert_eq!(
-            dict.get("CFBundleIdentifier").and_then(|v| v.as_string()),
-            Some("factorycore.FactoryCore.resources")
-        );
-        assert_eq!(
-            dict.get("CFBundleName").and_then(|v| v.as_string()),
-            Some("FactoryCore_FactoryCore")
-        );
-        assert_eq!(
-            dict.get("MinimumOSVersion").and_then(|v| v.as_string()),
-            Some("18.0")
-        );
-        assert_eq!(
-            dict.get("DTPlatformName").and_then(|v| v.as_string()),
-            Some("iphonesimulator")
-        );
-        assert_eq!(
-            dict.get("CFBundleSupportedPlatforms")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_string()),
-            Some("iPhoneSimulator")
-        );
-        assert_eq!(
-            dict.get("UIDeviceFamily")
-                .and_then(|v| v.as_array())
-                .map(Vec::len),
-            Some(2)
-        );
-
-        let td = tempfile::tempdir().unwrap();
-        let ios_plist = td.path().join("ios-Info.plist");
-        write_bundle_info_plist_file(&ios_plist, &dict, ApplePlatform::IosSimulator, None).unwrap();
-        let raw = fs::read(&ios_plist).unwrap();
-        assert!(
-            raw.starts_with(b"bplist00"),
-            "iOS bundle Info.plist must default to Apple binary plist"
-        );
-
-        let xml_override = td.path().join("xml-Info.plist");
-        write_bundle_info_plist_file(
-            &xml_override,
-            &dict,
-            ApplePlatform::IosSimulator,
-            Some("xml"),
-        )
-        .unwrap();
-        assert!(fs::read(&xml_override).unwrap().starts_with(b"<?xml"));
-
-        let mac_plist = td.path().join("mac-Info.plist");
-        write_bundle_info_plist_file(&mac_plist, &dict, ApplePlatform::MacOs, None).unwrap();
-        assert!(fs::read(&mac_plist).unwrap().starts_with(b"<?xml"));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let ro_bin = td.path().join("ro-bin-Info.plist");
-            fs::write(&ro_bin, b"stale").unwrap();
-            fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o444)).unwrap();
-            write_bundle_info_plist_file(&ro_bin, &dict, ApplePlatform::IosSimulator, None)
-                .unwrap();
-            assert!(fs::read(&ro_bin).unwrap().starts_with(b"bplist00"));
-
-            let ro_xml = td.path().join("ro-xml-Info.plist");
-            fs::write(&ro_xml, b"stale").unwrap();
-            fs::set_permissions(&ro_xml, fs::Permissions::from_mode(0o444)).unwrap();
-            write_bundle_info_plist_file(&ro_xml, &dict, ApplePlatform::MacOs, None).unwrap();
-            assert!(fs::read(&ro_xml).unwrap().starts_with(b"<?xml"));
-        }
-    }
-}
-
 pub(super) fn compile_xcstrings_to_cas_entry(
     xcstrings_path: &Path,
     source_root: &Path,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<(String, PathBuf)> {
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     let rel = display_rel(xcstrings_path, source_root);
     let (len, dig) = ctx
         .stat_cache
         .hash_file(xcstrings_path)
         .with_context(|| format!("reading {}", xcstrings_path.display()))?;
     let mut h = Sha256::new();
-    h.update(b"xcloom-direct-xcstrings-v3\0");
-    h.update(rel.as_bytes());
-    h.update(b"\0");
-    h.update(tc.xcode_product_build.as_bytes());
-    h.update(b"\0");
+    hash_nul_parts(
+        &mut h,
+        &["xcloom-direct-xcstrings-v3", &rel, &tc.xcode_product_build],
+    );
     h.update(len.to_le_bytes());
     h.update(dig);
     // The two compilers produce different `.strings` output; never share an entry between them.
@@ -2017,22 +1821,13 @@ pub(super) fn compile_xcstrings_to_cas_entry(
         b"\0backend=xcloom-xcstrings".as_slice()
     });
     let key = hex::encode(h.finalize());
-    let cas_entry = cache_dir.join("xcstrings").join(&key);
-
-    if cas_hit_dir(&cas_entry) {
-        counters.hit();
-        if ctx.global_cache_dir == Some(cache_dir) {
-            counters.record_global_use("xcstrings", &key);
-        }
-    } else {
-        counters.miss_resource("String Catalog (.xcstrings)");
-        let stage = cache_dir.join("xcstrings").join(format!(
-            ".work-{}-{}",
-            std::process::id(),
-            NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&stage)?;
-        {
+    let cas_entry = ensure_cas_dir_entry(
+        ctx,
+        "xcstrings",
+        &key,
+        "String Catalog (.xcstrings)",
+        cas_hit_dir,
+        |stage| {
             let _permit = ctx.budget.map(|b| b.acquire_c_slot());
             if let Some(ref tool) = tc.xcstringstool_bin {
                 let args = vec![
@@ -2043,24 +1838,17 @@ pub(super) fn compile_xcstrings_to_cas_entry(
                     "binary".into(),
                     xcstrings_path.display().to_string(),
                 ];
-                // Xcode fails the build when `xcstringstool compile` rejects a catalog; so do
-                // we, instead of quietly compiling it another way under the same key.
-                if let Err(err) = run_direct_tool_ctx(tool, &args, None, ctx, "xcstringstool") {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(err.context(format!(
+                run_direct_tool_ctx(tool, &args, None, ctx, "xcstringstool").with_context(|| {
+                    format!(
                         "xcstringstool compile failed for {}",
                         xcstrings_path.display()
-                    )));
-                }
+                    )
+                })
             } else {
-                let _ = compile_xcstrings_to_lproj(xcstrings_path, &stage)?;
+                compile_xcstrings_to_lproj(xcstrings_path, stage).map(|_| ())
             }
-        }
-        let commit_res = atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-        let _ = fs::remove_dir_all(&stage);
-        commit_res?;
-    }
-
+        },
+    )?;
     Ok((key, cas_entry))
 }
 
@@ -2068,36 +1856,7 @@ pub(super) fn materialize_xcstrings_cas_entry(
     cas_entry: &Path,
     dest_bundle_dir: &Path,
 ) -> Result<()> {
-    fs::create_dir_all(dest_bundle_dir)?;
-    let mut entries: Vec<PathBuf> = fs::read_dir(cas_entry)?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for src in entries {
-        let Some(fname) = src.file_name() else {
-            continue;
-        };
-        let is_lproj_dir = src.is_dir() && fname.to_str().is_some_and(|n| n.ends_with(".lproj"));
-        if is_lproj_dir {
-            // Merge compiled `.strings`/`.stringsdict` inside `<lang>.lproj` without removing
-            // sibling localized files (e.g. `InfoPlist.strings`, `Localizable.strings`, `.nib`).
-            let dst_lproj = dest_bundle_dir.join(fname);
-            fs::create_dir_all(&dst_lproj)?;
-            ensure_tree_owner_writable(&dst_lproj);
-            let mut children: Vec<PathBuf> =
-                fs::read_dir(&src)?.flatten().map(|e| e.path()).collect();
-            children.sort();
-            for child in children {
-                if let Some(cfname) = child.file_name() {
-                    clone_or_copy_entry(&child, &dst_lproj.join(cfname))?;
-                }
-            }
-        } else {
-            clone_or_copy_entry(&src, &dest_bundle_dir.join(fname))?;
-        }
-    }
-    Ok(())
+    super::extra_compilers::copy_compiled_outputs_into_bundle(cas_entry, dest_bundle_dir)
 }
 
 pub(super) fn compile_xcstrings_cached(
@@ -2167,8 +1926,6 @@ pub(super) fn generate_xcstrings_swift_symbols_cached(
         return Ok(Vec::new());
     }
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     let per_catalog: Vec<Vec<PathBuf>> = run_resource_items_parallel(
         xcstrings_paths,
         ctx,
@@ -2183,28 +1940,19 @@ pub(super) fn generate_xcstrings_swift_symbols_cached(
                 true,
                 Some(ctx.stat_cache),
             )?;
-            let cas_entry = cache_dir.join("xcstrings-symbols").join(&key);
-            if cas_hit_dir(&cas_entry) {
-                counters.hit();
-                if ctx.global_cache_dir == Some(cache_dir) {
-                    counters.record_global_use("xcstrings-symbols", &key);
-                }
-            } else {
-                let Some(ref tool) = tc.xcstringstool_bin else {
-                    bail!(
-                        "STRING_CATALOG_GENERATE_SYMBOLS=YES requires xcstringstool under {}",
-                        tc.developer_dir.display()
-                    );
-                };
-                counters.miss_resource("String Catalog symbols (.xcstrings)");
-                let stage = cache_dir.join("xcstrings-symbols").join(format!(
-                    ".work-{}-{}",
-                    std::process::id(),
-                    NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::create_dir_all(&stage)?;
-                let run_res = {
-                    let _permit = ctx.budget.map(|b| b.acquire_c_slot());
+            let cas_entry = ensure_cas_dir_entry(
+                ctx,
+                "xcstrings-symbols",
+                &key,
+                "String Catalog symbols (.xcstrings)",
+                cas_hit_dir,
+                |stage| {
+                    let Some(ref tool) = tc.xcstringstool_bin else {
+                        bail!(
+                            "STRING_CATALOG_GENERATE_SYMBOLS=YES requires xcstringstool under {}",
+                            tc.developer_dir.display()
+                        );
+                    };
                     let args = vec![
                         "generate-symbols".to_string(),
                         xcstrings_path.display().to_string(),
@@ -2213,17 +1961,9 @@ pub(super) fn generate_xcstrings_swift_symbols_cached(
                         "--language".to_string(),
                         "swift".to_string(),
                     ];
-                    run_direct_tool_ctx(tool, &args, None, ctx, "xcstringstool generate-symbols")
-                };
-                if let Err(err) = run_res {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(err);
-                }
-                let commit_res =
-                    atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-                let _ = fs::remove_dir_all(&stage);
-                commit_res?;
-            }
+                    run_c_tool_ctx(tool, &args, ctx, "xcstringstool generate-symbols")
+                },
+            )?;
             let mut swift_files: Vec<PathBuf> = fs::read_dir(&cas_entry)?
                 .flatten()
                 .map(|e| e.path())
@@ -2276,8 +2016,6 @@ pub(super) fn compile_momc_to_cas(
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<Vec<(String, PathBuf, String)>> {
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     if models.is_empty() {
         return Ok(Vec::new());
     }
@@ -2306,82 +2044,51 @@ pub(super) fn compile_momc_to_cas(
         };
 
         let rel = display_rel(model, source_root);
-        let mut model_files: Vec<(String, PathBuf)> = Vec::new();
-        if model.is_dir() {
-            collect_dir_files_sorted(model, &rel, &mut model_files)?;
-        } else {
-            model_files.push((rel.clone(), model.clone()));
-        }
-        model_files.sort_by(|a, b| a.0.cmp(&b.0));
-
         let mut h = Sha256::new();
-        h.update(b"xcloom-direct-momc-v2\0");
-        h.update(rel.as_bytes());
-        h.update(b"\0");
-        h.update(module_name.as_bytes());
-        h.update(b"\0");
-        h.update(tc.sdk_target().sdk_platform_name().as_bytes());
-        h.update(b"\0");
-        h.update(min_os.as_bytes());
-        h.update(b"\0");
-        h.update(tc.xcode_product_build.as_bytes());
-        h.update(b"\0");
-        for (f_rel, f_path) in &model_files {
-            let (len, dig) = ctx
-                .stat_cache
-                .hash_file(f_path)
-                .with_context(|| format!("reading Core Data model file {}", f_path.display()))?;
-            h.update(f_rel.as_bytes());
-            h.update(b"\0");
-            h.update(len.to_le_bytes());
-            h.update(dig);
-        }
+        hash_nul_parts(
+            &mut h,
+            &[
+                "xcloom-direct-momc-v2",
+                &rel,
+                module_name,
+                tc.sdk_target().sdk_platform_name(),
+                min_os,
+                &tc.xcode_product_build,
+            ],
+        );
+        hash_path_tree_into(&mut h, model, &rel, ctx.stat_cache, "Core Data model file")?;
         let key = hex::encode(h.finalize());
-        let cas_entry = cache_dir.join("momc").join(&key);
-
-        if cas_entry.join(&out_name).exists() {
-            counters.hit();
-        } else {
-            counters.miss_resource("CoreData model (momc)");
-            let stage = cache_dir.join("momc").join(format!(
-                ".work-{}-{}",
-                std::process::id(),
-                NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&stage)?;
-            let out_target = stage.join(&out_name);
-            let [dt_flag, dt_ver] = momc_deployment_target_args(tc.platform, min_os);
-            let args = vec![
-                format!("--sdkroot={}", tc.sdk_path.display()),
-                dt_flag,
-                dt_ver,
-                "--action".into(),
-                "compile".into(),
-                "--module".into(),
-                module_name.to_string(),
-                model.display().to_string(),
-                out_target.display().to_string(),
-            ];
-            let res = {
-                let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-                run_direct_tool_ctx(momc, &args, None, ctx, &format!("momc ({stem})"))
-            };
-            if let Err(err) = res {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(err);
-            }
-            if !out_target.exists() {
-                let _ = fs::remove_dir_all(&stage);
-                bail!(
-                    "momc succeeded for {} but did not produce {}",
-                    model.display(),
-                    out_target.display()
-                );
-            }
-            let commit_res = atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-            let _ = fs::remove_dir_all(&stage);
-            commit_res?;
-        }
+        let cas_entry = ensure_cas_dir_entry(
+            ctx,
+            "momc",
+            &key,
+            "CoreData model (momc)",
+            |d| d.join(&out_name).exists(),
+            |stage| {
+                let out_target = stage.join(&out_name);
+                let [dt_flag, dt_ver] = momc_deployment_target_args(tc.platform, min_os);
+                let args = vec![
+                    format!("--sdkroot={}", tc.sdk_path.display()),
+                    dt_flag,
+                    dt_ver,
+                    "--action".into(),
+                    "compile".into(),
+                    "--module".into(),
+                    module_name.to_string(),
+                    model.display().to_string(),
+                    out_target.display().to_string(),
+                ];
+                run_c_tool_ctx(momc, &args, ctx, &format!("momc ({stem})"))?;
+                if !out_target.exists() {
+                    bail!(
+                        "momc succeeded for {} but did not produce {}",
+                        model.display(),
+                        out_target.display()
+                    );
+                }
+                Ok(())
+            },
+        )?;
 
         Ok((key, cas_entry, out_name))
     })
@@ -2439,19 +2146,15 @@ impl GeneratedModelSources {
     }
 
     pub(super) fn extend(&mut self, other: Self) {
-        for sf in other.swift_files {
-            if !self.swift_files.contains(&sf) {
-                self.swift_files.push(sf);
-            }
-        }
-        for mf in other.objc_m_files {
-            if !self.objc_m_files.contains(&mf) {
-                self.objc_m_files.push(mf);
-            }
-        }
-        for hd in other.objc_header_dirs {
-            if !self.objc_header_dirs.contains(&hd) {
-                self.objc_header_dirs.push(hd);
+        for (dst, src) in [
+            (&mut self.swift_files, other.swift_files),
+            (&mut self.objc_m_files, other.objc_m_files),
+            (&mut self.objc_header_dirs, other.objc_header_dirs),
+        ] {
+            for p in src {
+                if !dst.contains(&p) {
+                    dst.push(p);
+                }
             }
         }
     }
@@ -2471,22 +2174,26 @@ impl GeneratedModelSources {
     }
 }
 
+fn normalize_codegen_swift_version(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        let norm = normalize_xcode_swift_language_mode(s);
+        if norm.contains('.') {
+            norm
+        } else {
+            format!("{norm}.0")
+        }
+    })
+}
+
 pub(super) fn target_effective_swift_version_for_codegen(
     target: &crate::pbxproj_build::ResolvedPbxTarget,
 ) -> Option<String> {
-    target
-        .build_settings
-        .get("SWIFT_VERSION")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let norm = normalize_xcode_swift_language_mode(raw);
-            if norm.contains('.') {
-                norm
-            } else {
-                format!("{norm}.0")
-            }
-        })
+    normalize_codegen_swift_version(
+        target
+            .build_settings
+            .get("SWIFT_VERSION")
+            .map(String::as_str),
+    )
 }
 
 pub(super) fn collect_generated_sources_from_dir(
@@ -2499,38 +2206,27 @@ pub(super) fn collect_generated_sources_from_dir(
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect_dir_files_sorted(dir, "", &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut header_dirs: Vec<PathBuf> = Vec::new();
     for (_, p) in files {
         let ext = p
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        match ext.as_str() {
-            "swift" => {
-                if !out.swift_files.contains(&p) {
-                    out.swift_files.push(p);
-                }
-            }
-            "m" | "mm" | "c" | "cpp" | "cc" | "cxx" => {
-                if !out.objc_m_files.contains(&p) {
-                    out.objc_m_files.push(p);
-                }
-            }
+        let target_vec = match ext.as_str() {
+            "swift" => &mut out.swift_files,
+            "m" | "mm" | "c" | "cpp" | "cc" | "cxx" => &mut out.objc_m_files,
             "h" | "hh" | "hpp" | "hxx" => {
-                if let Some(parent) = p.parent() {
-                    let pb = parent.to_path_buf();
-                    if !header_dirs.contains(&pb) {
-                        header_dirs.push(pb);
-                    }
+                if let Some(pb) = p.parent().map(Path::to_path_buf)
+                    && !out.objc_header_dirs.contains(&pb)
+                {
+                    out.objc_header_dirs.push(pb);
                 }
+                continue;
             }
-            _ => {}
-        }
-    }
-    for hd in header_dirs {
-        if !out.objc_header_dirs.contains(&hd) {
-            out.objc_header_dirs.push(hd);
+            _ => continue,
+        };
+        if !target_vec.contains(&p) {
+            target_vec.push(p);
         }
     }
     Ok(())
@@ -2552,24 +2248,12 @@ pub(super) fn generate_momc_sources_cached(
         return Ok(out);
     }
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     let momc = tc
         .momc_bin
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("momc not found in Xcode DEVELOPER_DIR"))?;
 
-    let swift_ver_flag = swift_version
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let norm = normalize_xcode_swift_language_mode(s);
-            if norm.contains('.') {
-                norm
-            } else {
-                format!("{norm}.0")
-            }
-        });
+    let swift_ver_flag = normalize_codegen_swift_version(swift_version);
 
     for model in models {
         if !model.exists() {
@@ -2581,86 +2265,53 @@ pub(super) fn generate_momc_sources_cached(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("invalid Core Data model name: {}", model.display()))?;
         let rel = display_rel(model, source_root);
-        let mut model_files: Vec<(String, PathBuf)> = Vec::new();
-        if model.is_dir() {
-            collect_dir_files_sorted(model, &rel, &mut model_files)?;
-        } else {
-            model_files.push((rel.clone(), model.clone()));
-        }
-        model_files.sort_by(|a, b| a.0.cmp(&b.0));
-
         let mut h = Sha256::new();
-        h.update(b"xcloom-direct-momc-gen-v2\0");
-        h.update(rel.as_bytes());
-        h.update(b"\0");
-        h.update(module_name.as_bytes());
-        h.update(b"\0");
-        h.update(tc.sdk_target().sdk_platform_name().as_bytes());
-        h.update(b"\0");
-        h.update(min_os.as_bytes());
-        h.update(b"\0");
-        h.update(swift_ver_flag.as_deref().unwrap_or("").as_bytes());
-        h.update(b"\0");
-        h.update(tc.xcode_product_build.as_bytes());
-        h.update(b"\0");
-        for (f_rel, f_path) in &model_files {
-            let (len, dig) = ctx
-                .stat_cache
-                .hash_file(f_path)
-                .with_context(|| format!("reading Core Data model file {}", f_path.display()))?;
-            h.update(f_rel.as_bytes());
-            h.update(b"\0");
-            h.update(len.to_le_bytes());
-            h.update(dig);
-        }
+        hash_nul_parts(
+            &mut h,
+            &[
+                "xcloom-direct-momc-gen-v2",
+                &rel,
+                module_name,
+                tc.sdk_target().sdk_platform_name(),
+                min_os,
+                swift_ver_flag.as_deref().unwrap_or(""),
+                &tc.xcode_product_build,
+            ],
+        );
+        hash_path_tree_into(&mut h, model, &rel, ctx.stat_cache, "Core Data model file")?;
         let key = hex::encode(h.finalize());
-        let cas_entry = cache_dir.join("momc-gen").join(&key);
-
-        if cas_entry.join(".done").is_file() {
-            counters.hit();
-            if ctx.global_cache_dir == Some(cache_dir) {
-                counters.record_global_use("momc-gen", &key);
-            }
-        } else {
-            counters.miss_resource("CoreData codegen (momc)");
-            let stage = cache_dir.join("momc-gen").join(format!(
-                ".work-{}-{}",
-                std::process::id(),
-                NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&stage)?;
-            let [dt_flag, dt_ver] = momc_deployment_target_args(tc.platform, min_os);
-            let mut args = vec![
-                format!("--sdkroot={}", tc.sdk_path.display()),
-                dt_flag,
-                dt_ver,
-                "--action".into(),
-                "generate".into(),
-                "--module".into(),
-                module_name.to_string(),
-            ];
-            if let Some(ref sv) = swift_ver_flag {
-                args.push("--swift-version".into());
-                args.push(sv.clone());
-            }
-            args.push(model.display().to_string());
-            args.push(stage.display().to_string());
-            let res = run_direct_tool_ctx(
-                momc,
-                &args,
-                None,
-                ctx,
-                &format!("momc --action generate ({stem})"),
-            );
-            if let Err(err) = res {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(err);
-            }
-            fs::write(stage.join(".done"), b"ok")?;
-            let commit_res = atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-            let _ = fs::remove_dir_all(&stage);
-            commit_res?;
-        }
+        let cas_entry = ensure_cas_dir_entry(
+            ctx,
+            "momc-gen",
+            &key,
+            "CoreData codegen (momc)",
+            |d| d.join(".done").is_file(),
+            |stage| {
+                let [dt_flag, dt_ver] = momc_deployment_target_args(tc.platform, min_os);
+                let mut args = vec![
+                    format!("--sdkroot={}", tc.sdk_path.display()),
+                    dt_flag,
+                    dt_ver,
+                    "--action".into(),
+                    "generate".into(),
+                    "--module".into(),
+                    module_name.to_string(),
+                ];
+                if let Some(ref sv) = swift_ver_flag {
+                    args.extend(["--swift-version".into(), sv.clone()]);
+                }
+                args.extend([model.display().to_string(), stage.display().to_string()]);
+                run_direct_tool_ctx(
+                    momc,
+                    &args,
+                    None,
+                    ctx,
+                    &format!("momc --action generate ({stem})"),
+                )?;
+                fs::write(stage.join(".done"), b"ok")?;
+                Ok(())
+            },
+        )?;
 
         collect_generated_sources_from_dir(&cas_entry, &mut out)?;
     }
@@ -2679,8 +2330,6 @@ pub(super) fn compile_mapc_to_cas(
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<Vec<(PathBuf, String)>> {
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     if mapping_models.is_empty() {
         return Ok(Vec::new());
     }
@@ -2706,73 +2355,48 @@ pub(super) fn compile_mapc_to_cas(
         let out_name = format!("{stem}.cdm");
 
         let rel = display_rel(model, source_root);
-        let mut model_files: Vec<(String, PathBuf)> = Vec::new();
-        if model.is_dir() {
-            collect_dir_files_sorted(model, &rel, &mut model_files)?;
-        } else {
-            model_files.push((rel.clone(), model.clone()));
-        }
-        model_files.sort_by(|a, b| a.0.cmp(&b.0));
-
         let mut h = Sha256::new();
-        h.update(b"xcloom-direct-mapc-v1\0");
-        h.update(rel.as_bytes());
-        h.update(b"\0");
-        h.update(tc.sdk_target().sdk_platform_name().as_bytes());
-        h.update(b"\0");
-        h.update(tc.xcode_product_build.as_bytes());
-        h.update(b"\0");
-        for (f_rel, f_path) in &model_files {
-            let (len, dig) = ctx.stat_cache.hash_file(f_path).with_context(|| {
-                format!("hashing Core Data mapping model file {}", f_path.display())
-            })?;
-            h.update(f_rel.as_bytes());
-            h.update(b"\0");
-            h.update(len.to_le_bytes());
-            h.update(dig);
-        }
+        hash_nul_parts(
+            &mut h,
+            &[
+                "xcloom-direct-mapc-v1",
+                &rel,
+                tc.sdk_target().sdk_platform_name(),
+                &tc.xcode_product_build,
+            ],
+        );
+        hash_path_tree_into(
+            &mut h,
+            model,
+            &rel,
+            ctx.stat_cache,
+            "Core Data mapping model file",
+        )?;
         let key = hex::encode(h.finalize());
-        let cas_entry = cache_dir.join("mapc").join(&key);
-
-        if cas_entry.join(&out_name).exists() {
-            counters.hit();
-            if ctx.global_cache_dir == Some(cache_dir) {
-                counters.record_global_use("mapc", &key);
-            }
-        } else {
-            counters.miss_resource("CoreData mapping model (mapc)");
-            let stage = cache_dir.join("mapc").join(format!(
-                ".work-{}-{}",
-                std::process::id(),
-                NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&stage)?;
-            let out_target = stage.join(&out_name);
-            let args = vec![
-                model.display().to_string(),
-                out_target.display().to_string(),
-                "--mapc-no-warnings".into(),
-            ];
-            let res = {
-                let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-                run_direct_tool_ctx(mapc, &args, None, ctx, &format!("mapc ({stem})"))
-            };
-            if let Err(err) = res {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(err);
-            }
-            if !out_target.exists() {
-                let _ = fs::remove_dir_all(&stage);
-                bail!(
-                    "mapc succeeded for {} but did not produce {}",
-                    model.display(),
-                    out_target.display()
-                );
-            }
-            let commit_res = atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-            let _ = fs::remove_dir_all(&stage);
-            commit_res?;
-        }
+        let cas_entry = ensure_cas_dir_entry(
+            ctx,
+            "mapc",
+            &key,
+            "CoreData mapping model (mapc)",
+            |d| d.join(&out_name).exists(),
+            |stage| {
+                let out_target = stage.join(&out_name);
+                let args = vec![
+                    model.display().to_string(),
+                    out_target.display().to_string(),
+                    "--mapc-no-warnings".into(),
+                ];
+                run_c_tool_ctx(mapc, &args, ctx, &format!("mapc ({stem})"))?;
+                if !out_target.exists() {
+                    bail!(
+                        "mapc succeeded for {} but did not produce {}",
+                        model.display(),
+                        out_target.display()
+                    );
+                }
+                Ok(())
+            },
+        )?;
 
         Ok((cas_entry, out_name))
     })
@@ -2822,8 +2446,6 @@ pub(super) fn generate_dsym_cached(
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<PathBuf> {
     let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
     let dsymutil = tc
         .dsymutil_bin
         .as_ref()
@@ -2846,95 +2468,81 @@ pub(super) fn generate_dsym_cached(
     };
 
     let mut h = Sha256::new();
-    h.update(b"xcloom-direct-dsym-v2\0");
-    h.update(tc.xcode_product_build.as_bytes());
-    h.update(b"\0");
-    h.update(dsym_leaf.as_bytes());
-    h.update(b"\0");
-    h.update(safe_exec_name.as_bytes());
-    h.update(b"\0");
-    h.update(job.bundle_id.as_bytes());
-    h.update(b"\0");
-    h.update(job.short_version.as_bytes());
-    h.update(b"\0");
+    hash_nul_parts(
+        &mut h,
+        &[
+            "xcloom-direct-dsym-v2",
+            &tc.xcode_product_build,
+            &dsym_leaf,
+            &safe_exec_name,
+            &job.bundle_id,
+            &job.short_version,
+        ],
+    );
     h.update(macho_sha256);
     let key = hex::encode(h.finalize());
 
-    let cas_entry = cache_dir.join("dsym").join(&key);
-    let cas_dsym = cas_entry.join(&dsym_leaf);
-    if cas_dsym.join("Contents/Resources/DWARF").is_dir() {
-        counters.hit();
-        if ctx.global_cache_dir == Some(cache_dir) {
-            counters.record_global_use("dsym", &key);
-        }
-    } else {
-        counters.miss();
-        counters.record_miss_example("dSYM generation (dsymutil)");
-        let stage = cache_dir.join("dsym").join(format!(
-            ".work-{}-{}",
-            std::process::id(),
-            NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let stage_in_dir = stage.join(".in");
-        fs::create_dir_all(&stage_in_dir)?;
-        // Clone the unstripped binary under its real executable leaf name so `dsymutil` emits
-        // `Contents/Resources/DWARF/<exec_name>` and `Relocations/<arch>/<exec_name>.yml` instead of `bin`.
-        let staged_in_bin = stage_in_dir.join(&safe_exec_name);
-        clone_or_copy_entry(&job.macho_path, &staged_in_bin)?;
-        let staged_dsym = stage.join(&dsym_leaf);
-        let args = vec![
-            staged_in_bin.display().to_string(),
-            "-o".into(),
-            staged_dsym.display().to_string(),
-        ];
-        let res = run_direct_tool_ctx(
-            dsymutil,
-            &args,
-            None,
-            ctx,
-            &format!("dsymutil ({})", job.bundle_name),
-        );
-        let _ = fs::remove_dir_all(&stage_in_dir);
-        if let Err(err) = res {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(err);
-        }
-        if !staged_dsym.join("Contents/Resources/DWARF").is_dir() {
-            let _ = fs::remove_dir_all(&stage);
-            bail!(
-                "dsymutil completed for {} without emitting DWARF payload in {}",
-                job.macho_path.display(),
-                staged_dsym.display()
+    let cas_entry = ensure_cas_dir_entry(
+        ctx,
+        "dsym",
+        &key,
+        "dSYM generation (dsymutil)",
+        |d| d.join(&dsym_leaf).join("Contents/Resources/DWARF").is_dir(),
+        |stage| {
+            let stage_in_dir = stage.join(".in");
+            fs::create_dir_all(&stage_in_dir)?;
+            let staged_in_bin = stage_in_dir.join(&safe_exec_name);
+            clone_or_copy_entry(&job.macho_path, &staged_in_bin)?;
+            let staged_dsym = stage.join(&dsym_leaf);
+            let args = vec![
+                staged_in_bin.display().to_string(),
+                "-o".into(),
+                staged_dsym.display().to_string(),
+            ];
+            let res = run_direct_tool_ctx(
+                dsymutil,
+                &args,
+                None,
+                ctx,
+                &format!("dsymutil ({})", job.bundle_name),
             );
-        }
-        // Align `Contents/Info.plist` `CFBundleIdentifier` and `CFBundleShortVersionString` with Xcode.
-        let dsym_plist = staged_dsym.join("Contents/Info.plist");
-        if dsym_plist.is_file()
-            && let Ok((mut dict, fmt)) = read_plist_preserving_format(&dsym_plist)
-        {
-            let mut changed = false;
-            if !job.bundle_id.is_empty() {
-                dict.insert(
-                    "CFBundleIdentifier".into(),
-                    PlistValue::String(format!("com.apple.xcode.dsym.{}", job.bundle_id)),
+            let _ = fs::remove_dir_all(&stage_in_dir);
+            res?;
+            if !staged_dsym.join("Contents/Resources/DWARF").is_dir() {
+                bail!(
+                    "dsymutil completed for {} without emitting DWARF payload in {}",
+                    job.macho_path.display(),
+                    staged_dsym.display()
                 );
-                changed = true;
             }
-            if !job.short_version.is_empty() {
-                dict.insert(
-                    "CFBundleShortVersionString".into(),
-                    PlistValue::String(job.short_version.clone()),
-                );
-                changed = true;
+            let dsym_plist = staged_dsym.join("Contents/Info.plist");
+            if dsym_plist.is_file()
+                && let Ok((mut dict, fmt)) = read_plist_preserving_format(&dsym_plist)
+            {
+                let mut changed = false;
+                if !job.bundle_id.is_empty() {
+                    dict.insert(
+                        "CFBundleIdentifier".into(),
+                        PlistValue::String(format!("com.apple.xcode.dsym.{}", job.bundle_id)),
+                    );
+                    changed = true;
+                }
+                if !job.short_version.is_empty() {
+                    dict.insert(
+                        "CFBundleShortVersionString".into(),
+                        PlistValue::String(job.short_version.clone()),
+                    );
+                    changed = true;
+                }
+                if changed {
+                    let _ =
+                        xcloom_core::plist_ext::write_plist_with_format(&dsym_plist, &dict, fmt);
+                }
             }
-            if changed {
-                let _ = xcloom_core::plist_ext::write_plist_with_format(&dsym_plist, &dict, fmt);
-            }
-        }
-        let commit_res = atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
-        let _ = fs::remove_dir_all(&stage);
-        commit_res?;
-    }
+            Ok(())
+        },
+    )?;
+    let cas_dsym = cas_entry.join(&dsym_leaf);
 
     fs::create_dir_all(dest_products_dir)?;
     let dst_dsym = dest_products_dir.join(&dsym_leaf);
@@ -3013,4 +2621,119 @@ pub(super) fn lipo_universal_cached(
     clone_or_copy_entry(&cas_bin, out_path)?;
     set_exec_permissions(out_path)?;
     Ok((key, cas_bin))
+}
+
+#[cfg(test)]
+mod resource_parity_tests {
+    use super::*;
+
+    use xcloom_core::toolchain::SdkManifest;
+
+    fn test_manifest(platform: ApplePlatform) -> SdkManifest {
+        SdkManifest {
+            platform: metal_sdk_name(platform).to_string(),
+            canonical_name: format!("{}27.2", metal_sdk_name(platform)),
+            sdk_version: "27.2".to_string(),
+            sdk_build_version: "24B8118".to_string(),
+            dt_xcode: Some("2720".to_string()),
+            dt_xcode_build: Some("27B52".to_string()),
+            xcode_is_beta: false,
+            default_deployment_target: "18.0".to_string(),
+            min_deployment_target: Some("18.0".to_string()),
+            max_deployment_target: Some("27.2".to_string()),
+            build_version_platform_id: 7,
+            swift_interface_compiler_version: None,
+            swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn spm_resource_bundle_info_plist_matches_xcode_keys_and_binary_format() {
+        let manifest = test_manifest(ApplePlatform::IosSimulator);
+        let dict = build_spm_resource_bundle_info_plist_from_manifest(
+            "factory-core",
+            "FactoryCore",
+            "FactoryCore",
+            "18.0",
+            &["iphone".into(), "ipad".into()],
+            ApplePlatform::IosSimulator,
+            "25G83",
+            &manifest,
+        );
+        assert_eq!(
+            dict.get("BuildMachineOSBuild").and_then(|v| v.as_string()),
+            Some("25G83")
+        );
+        assert_eq!(
+            dict.get("CFBundleIdentifier").and_then(|v| v.as_string()),
+            Some("factory-core.FactoryCore.resources")
+        );
+        assert_eq!(
+            dict.get("CFBundleName").and_then(|v| v.as_string()),
+            Some("FactoryCore_FactoryCore")
+        );
+        assert_eq!(
+            dict.get("MinimumOSVersion").and_then(|v| v.as_string()),
+            Some("18.0")
+        );
+        assert_eq!(
+            dict.get("DTPlatformName").and_then(|v| v.as_string()),
+            Some("iphonesimulator")
+        );
+        assert_eq!(
+            dict.get("CFBundleSupportedPlatforms")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_string()),
+            Some("iPhoneSimulator")
+        );
+        assert_eq!(
+            dict.get("UIDeviceFamily")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(2)
+        );
+
+        let td = tempfile::tempdir().unwrap();
+        let ios_plist = td.path().join("ios-Info.plist");
+        write_bundle_info_plist_file(&ios_plist, &dict, ApplePlatform::IosSimulator, None).unwrap();
+        let raw = fs::read(&ios_plist).unwrap();
+        assert!(
+            raw.starts_with(b"bplist00"),
+            "iOS bundle Info.plist must default to Apple binary plist"
+        );
+
+        let xml_override = td.path().join("xml-Info.plist");
+        write_bundle_info_plist_file(
+            &xml_override,
+            &dict,
+            ApplePlatform::IosSimulator,
+            Some("xml"),
+        )
+        .unwrap();
+        assert!(fs::read(&xml_override).unwrap().starts_with(b"<?xml"));
+
+        let mac_plist = td.path().join("mac-Info.plist");
+        write_bundle_info_plist_file(&mac_plist, &dict, ApplePlatform::MacOs, None).unwrap();
+        assert!(fs::read(&mac_plist).unwrap().starts_with(b"<?xml"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_bin = td.path().join("ro-bin-Info.plist");
+            fs::write(&ro_bin, b"stale").unwrap();
+            fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o444)).unwrap();
+            write_bundle_info_plist_file(&ro_bin, &dict, ApplePlatform::IosSimulator, None)
+                .unwrap();
+            assert!(fs::read(&ro_bin).unwrap().starts_with(b"bplist00"));
+
+            let ro_xml = td.path().join("ro-xml-Info.plist");
+            fs::write(&ro_xml, b"stale").unwrap();
+            fs::set_permissions(&ro_xml, fs::Permissions::from_mode(0o444)).unwrap();
+            write_bundle_info_plist_file(&ro_xml, &dict, ApplePlatform::MacOs, None).unwrap();
+            assert!(fs::read(&ro_xml).unwrap().starts_with(b"<?xml"));
+        }
+    }
 }

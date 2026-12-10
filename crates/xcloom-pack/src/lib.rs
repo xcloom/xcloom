@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod archive_parity;
+pub mod bundle_invariants;
 pub mod diff_oracle;
 pub mod generation_store;
 pub mod ipa;
@@ -24,6 +25,10 @@ pub use archive_parity::{
     symbol_frames_match, ArchiveSelfDiffBaseline, AssetsCarParityReport, BinarySymbolicationCheck,
     SymbolProbeResult, SymbolicationFrame, SymbolicationParityOptions, SymbolicationParityReport,
     MAX_ASSETS_CAR_COMPARE_BYTES,
+};
+pub use bundle_invariants::{
+    check_bundle_invariants, evaluate_bundle_invariants, BundleInvariantViolation,
+    BundleInvariantsReport, BundleKind, BundleTreeSnapshot, InspectedBundle,
 };
 pub use diff_oracle::{
     diff_ipas, diff_xcarchives, unpack_ipa_confined, unpack_ipa_confined_with_limits,

@@ -1285,7 +1285,8 @@ pub(super) fn direct_command_with_sandbox(
         }
         c
     };
-    cmd.env("DEVELOPER_DIR", &tc.developer_dir);
+    cmd.env("DEVELOPER_DIR", &tc.developer_dir)
+        .env_remove("SDKROOT");
     cmd
 }
 

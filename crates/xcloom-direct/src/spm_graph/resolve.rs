@@ -175,6 +175,7 @@ pub(super) struct ParsedManifestGraph {
     pub(super) local_deps: BTreeMap<String, PathBuf>,
     pub(super) remote_deps: BTreeMap<String, String>,
     pub(super) products: BTreeMap<String, Vec<String>>,
+    pub(super) dynamic_products: BTreeSet<String>,
     pub(super) targets: BTreeMap<String, ManifestTargetInfo>,
 }
 
@@ -681,6 +682,15 @@ fn parse_declarative_json_to_graph_for_platform(
                         .collect()
                 })
                 .unwrap_or_default();
+            if p.get("type")
+                .and_then(|t| t.get("library"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                == Some("dynamic")
+            {
+                graph.dynamic_products.insert(pname.to_string());
+            }
             graph
                 .products
                 .entry(pname.to_string())
@@ -1380,6 +1390,7 @@ fn parse_structural_products_from_array(
     arr_inner: &str,
     vars: &BTreeMap<String, String>,
     out: &mut BTreeMap<String, Vec<String>>,
+    dynamic_out: &mut BTreeSet<String>,
 ) {
     for item in split_top_level_commas(arr_inner) {
         let t = trim_leading_swift_directives(item.trim());
@@ -1399,6 +1410,12 @@ fn parse_structural_products_from_array(
         let Some(pname) = extract_named_string_arg(body, "name") else {
             continue;
         };
+        if kind == "library"
+            && find_top_level_named_arg(body, "type")
+                .is_some_and(|v| v.trim().ends_with(".dynamic"))
+        {
+            dynamic_out.insert(pname.clone());
+        }
         let tlist = find_top_level_named_arg(body, "targets")
             .and_then(|tr| resolve_structural_array_inner(tr, vars))
             .map(|inner| extract_string_literals(&inner))
@@ -1616,7 +1633,12 @@ fn parse_manifest_graph_structural_for_platform(
         if let Some(prods_raw) = find_top_level_named_arg(pkg_body, "products")
             && let Some(inner) = resolve_structural_array_inner(prods_raw, &vars)
         {
-            parse_structural_products_from_array(&inner, &vars, &mut graph.products);
+            parse_structural_products_from_array(
+                &inner,
+                &vars,
+                &mut graph.products,
+                &mut graph.dynamic_products,
+            );
         }
         if let Some(tgts_raw) = find_top_level_named_arg(pkg_body, "targets") {
             if let Some(inner) = resolve_structural_array_inner(tgts_raw, &vars) {
@@ -1632,9 +1654,19 @@ fn parse_manifest_graph_structural_for_platform(
 
     for body in extract_balanced_calls(&clean, "package.products.append(") {
         if let Some(inner) = resolve_structural_array_inner(body, &vars) {
-            parse_structural_products_from_array(&inner, &vars, &mut graph.products);
+            parse_structural_products_from_array(
+                &inner,
+                &vars,
+                &mut graph.products,
+                &mut graph.dynamic_products,
+            );
         } else {
-            parse_structural_products_from_array(body, &vars, &mut graph.products);
+            parse_structural_products_from_array(
+                body,
+                &vars,
+                &mut graph.products,
+                &mut graph.dynamic_products,
+            );
         }
     }
     for body in extract_balanced_calls(&clean, "package.targets.append(") {
@@ -1796,6 +1828,35 @@ pub fn verify_pbx_spm_products_for_platform(
     let mut seen_missing_norm: BTreeSet<String> = BTreeSet::new();
     let mut seed_wanted_by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
 
+    let try_seed_fallback = |catalog: &mut PackageProductCatalog,
+                             product_name: &str,
+                             seed_wanted: &mut BTreeMap<PathBuf, BTreeSet<String>>|
+     -> bool {
+        let Some(fb) = catalog.find_fallback_provider(proj, product_name) else {
+            return false;
+        };
+        let dir_opt = match fb {
+            FallbackProvider::Local { dir, .. } => Some(dir),
+            FallbackProvider::Remote { identity } => catalog.checkouts.get(&identity).cloned(),
+        };
+        if let Some(dir) = dir_opt {
+            seed_wanted
+                .entry(dir)
+                .or_default()
+                .insert(product_name.to_string());
+        }
+        true
+    };
+    let resolve_or_defer = |catalog: &mut PackageProductCatalog,
+                            product_name: &str,
+                            seed_wanted: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+                            seen_missing: &mut BTreeSet<String>,
+                            missing_out: &mut Vec<String>|
+     -> bool {
+        try_seed_fallback(catalog, product_name, seed_wanted)
+            || catalog.collect_missing_project_remotes(proj, seen_missing, missing_out)
+    };
+
     for t in targets {
         for dep in &t.swift_package_products {
             if let Some(ref pkg_dir) = dep.package_dir {
@@ -1825,27 +1886,10 @@ pub fn verify_pbx_spm_products_for_platform(
                         .insert(dep.product_name.clone());
                     continue;
                 }
-                if let Some(fb) = catalog.find_fallback_provider(proj, &dep.product_name) {
-                    match fb {
-                        FallbackProvider::Local { dir, .. } => {
-                            seed_wanted_by_dir
-                                .entry(dir)
-                                .or_default()
-                                .insert(dep.product_name.clone());
-                        }
-                        FallbackProvider::Remote { identity } => {
-                            if let Some(chk) = catalog.checkouts.get(&identity).cloned() {
-                                seed_wanted_by_dir
-                                    .entry(chk)
-                                    .or_default()
-                                    .insert(dep.product_name.clone());
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if catalog.collect_missing_project_remotes(
-                    proj,
+                if resolve_or_defer(
+                    &mut catalog,
+                    &dep.product_name,
+                    &mut seed_wanted_by_dir,
                     &mut seen_missing_norm,
                     &mut missing_remote_identities,
                 ) {
@@ -1864,26 +1908,9 @@ pub fn verify_pbx_spm_products_for_platform(
             {
                 let ident = normalize_spm_identity(raw_ref);
                 let Some(chk_dir) = catalog.checkouts.get(&ident).cloned() else {
-                    if let Some(fb) = catalog.find_fallback_provider(proj, &dep.product_name) {
-                        match fb {
-                            FallbackProvider::Local { dir, .. } => {
-                                seed_wanted_by_dir
-                                    .entry(dir)
-                                    .or_default()
-                                    .insert(dep.product_name.clone());
-                            }
-                            FallbackProvider::Remote { identity } => {
-                                if let Some(chk) = catalog.checkouts.get(&identity).cloned() {
-                                    seed_wanted_by_dir
-                                        .entry(chk)
-                                        .or_default()
-                                        .insert(dep.product_name.clone());
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if seen_missing_norm.insert(ident) {
+                    if !try_seed_fallback(&mut catalog, &dep.product_name, &mut seed_wanted_by_dir)
+                        && seen_missing_norm.insert(ident)
+                    {
                         missing_remote_identities.push(raw_ref.to_string());
                     }
                     continue;
@@ -1897,27 +1924,10 @@ pub fn verify_pbx_spm_products_for_platform(
                         .insert(dep.product_name.clone());
                     continue;
                 }
-                if let Some(fb) = catalog.find_fallback_provider(proj, &dep.product_name) {
-                    match fb {
-                        FallbackProvider::Local { dir, .. } => {
-                            seed_wanted_by_dir
-                                .entry(dir)
-                                .or_default()
-                                .insert(dep.product_name.clone());
-                        }
-                        FallbackProvider::Remote { identity } => {
-                            if let Some(chk) = catalog.checkouts.get(&identity).cloned() {
-                                seed_wanted_by_dir
-                                    .entry(chk)
-                                    .or_default()
-                                    .insert(dep.product_name.clone());
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if catalog.collect_missing_project_remotes(
-                    proj,
+                if resolve_or_defer(
+                    &mut catalog,
+                    &dep.product_name,
+                    &mut seed_wanted_by_dir,
                     &mut seen_missing_norm,
                     &mut missing_remote_identities,
                 ) {
@@ -1931,27 +1941,10 @@ pub fn verify_pbx_spm_products_for_platform(
                 // Package-less `XCSwiftPackageProductDependency` (`package = None`): search all
                 // in-scope local packages AND all pre-seeded checkouts of project-level
                 // `XCRemoteSwiftPackageReference` packages.
-                if let Some(fb) = catalog.find_fallback_provider(proj, &dep.product_name) {
-                    match fb {
-                        FallbackProvider::Local { dir, .. } => {
-                            seed_wanted_by_dir
-                                .entry(dir)
-                                .or_default()
-                                .insert(dep.product_name.clone());
-                        }
-                        FallbackProvider::Remote { identity } => {
-                            if let Some(chk) = catalog.checkouts.get(&identity).cloned() {
-                                seed_wanted_by_dir
-                                    .entry(chk)
-                                    .or_default()
-                                    .insert(dep.product_name.clone());
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if catalog.collect_missing_project_remotes(
-                    proj,
+                if resolve_or_defer(
+                    &mut catalog,
+                    &dep.product_name,
+                    &mut seed_wanted_by_dir,
                     &mut seen_missing_norm,
                     &mut missing_remote_identities,
                 ) {
@@ -1974,16 +1967,340 @@ pub fn verify_pbx_spm_products_for_platform(
         .map(|(dir, prods)| (dir, Some(prods)))
         .collect();
 
-    run_spm_product_bfs_closure(
+    let mut manifest_graph_cache: BTreeMap<PathBuf, Option<ParsedManifestGraph>> = BTreeMap::new();
+    let outcome = run_spm_product_bfs_closure(
         &proj.source_root,
         None,
         &mut catalog,
         bfs,
-        BTreeMap::new(),
+        &mut manifest_graph_cache,
         seen_missing_norm,
         missing_remote_identities,
         opts,
-    )
+    );
+    if outcome != SpmProductCheckOutcome::Ok {
+        return outcome;
+    }
+    if let Some(reason) = detect_same_process_duplicate_static_spm_product(targets, |req| {
+        collect_static_target_closure_from_manifest_cache(req, &catalog, &manifest_graph_cache)
+    }) {
+        return SpmProductCheckOutcome::Fallback(reason);
+    }
+    SpmProductCheckOutcome::Ok
+}
+
+fn lookup_cached_graph<'a>(
+    dir: &Path,
+    cache: &'a BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
+) -> Option<(PathBuf, &'a ParsedManifestGraph)> {
+    let c = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    cache.get(&c).and_then(|g| g.as_ref()).map(|g| (c, g))
+}
+
+fn resolve_dep_pkg_dir_for_closure(
+    cur_g: &ParsedManifestGraph,
+    package_ref: &str,
+    catalog: &PackageProductCatalog,
+) -> Option<PathBuf> {
+    let norm = normalize_spm_identity(package_ref);
+    let lookup_cat = |k: &str| {
+        catalog
+            .checkouts
+            .get(k)
+            .or_else(|| catalog.local_by_ident.get(k))
+    };
+    let raw = cur_g
+        .local_deps
+        .get(&norm)
+        .or_else(|| cur_g.remote_deps.get(&norm).and_then(|r| lookup_cat(r)))
+        .or_else(|| lookup_cat(&norm))?;
+    Some(fs::canonicalize(raw).unwrap_or_else(|_| raw.clone()))
+}
+
+/// Static SwiftPM target contents contributed by one `XCSwiftPackageProductDependency` to a
+/// process: targets statically linked into the requesting Mach-O image itself, plus any explicit
+/// `type: .dynamic` SwiftPM framework images reached from it (each mapped to the static SwiftPM
+/// targets statically absorbed inside that dynamic framework).
+#[derive(Debug, Default)]
+pub struct SpmProductStaticImageMap {
+    pub direct_static_targets: BTreeSet<String>,
+    pub dynamic_product_images: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn manifest_product_seeds(
+    dir: &Path,
+    g: &ParsedManifestGraph,
+    pname: &str,
+) -> Option<Vec<(PathBuf, String)>> {
+    if let Some(ts) = g.products.get(pname) {
+        Some(
+            ts.iter()
+                .map(|tn| (dir.to_path_buf(), tn.clone()))
+                .collect(),
+        )
+    } else if g.targets.contains_key(pname) {
+        Some(vec![(dir.to_path_buf(), pname.to_string())])
+    } else {
+        None
+    }
+}
+
+fn walk_manifest_static_targets(
+    seeds: Vec<(PathBuf, String)>,
+    catalog: &PackageProductCatalog,
+    cache: &BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
+    dyn_queue: &mut Vec<(PathBuf, String)>,
+) -> BTreeSet<String> {
+    let mut stack = seeds;
+    let mut seen: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    while let Some((pkg_dir, tn)) = stack.pop() {
+        if !seen.insert((pkg_dir.clone(), tn.clone())) {
+            continue;
+        }
+        let Some(cur_g) = cache.get(&pkg_dir).and_then(|g| g.as_ref()) else {
+            continue;
+        };
+        let Some(ti) = cur_g
+            .targets
+            .get(&tn)
+            .filter(|t| t.kind == ManifestTargetKind::Regular)
+        else {
+            continue;
+        };
+        let pkg_id = pkg_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(normalize_spm_identity)
+            .or_else(|| cur_g.package_name_ident.clone())
+            .unwrap_or_else(|| "package".into());
+        out.insert(format!("{pkg_id}::{tn}"));
+        let push_prod = |dep_dir: PathBuf,
+                         pname: &str,
+                         stk: &mut Vec<(PathBuf, String)>,
+                         dq: &mut Vec<(PathBuf, String)>| {
+            let Some(dg) = cache.get(&dep_dir).and_then(|g| g.as_ref()) else {
+                return;
+            };
+            if dg.dynamic_products.contains(pname) {
+                dq.push((dep_dir, pname.into()));
+            } else if let Some(s) = manifest_product_seeds(&dep_dir, dg, pname) {
+                stk.extend(s);
+            }
+        };
+        for dep in &ti.deps {
+            match dep {
+                ManifestTargetDep::Target(dtn) => stack.push((pkg_dir.clone(), dtn.clone())),
+                ManifestTargetDep::Product {
+                    product_name,
+                    package_ref,
+                } => {
+                    if let Some(d) = resolve_dep_pkg_dir_for_closure(cur_g, package_ref, catalog) {
+                        push_prod(d, product_name, &mut stack, dyn_queue);
+                    }
+                }
+                ManifestTargetDep::ByName(bn) => {
+                    if cur_g.targets.contains_key(bn) {
+                        stack.push((pkg_dir.clone(), bn.clone()));
+                    } else if let Some(d) = resolve_dep_pkg_dir_for_closure(cur_g, bn, catalog)
+                        .or_else(|| {
+                            cache.iter().find_map(|(c, g)| {
+                                g.as_ref()?.products.contains_key(bn).then(|| c.clone())
+                            })
+                        })
+                    {
+                        push_prod(d, bn, &mut stack, dyn_queue);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_static_target_closure_from_manifest_cache(
+    req: &crate::pbxproj_build::PbxSwiftPackageProductDep,
+    catalog: &PackageProductCatalog,
+    cache: &BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
+) -> SpmProductStaticImageMap {
+    let root_entry = req
+        .package_dir
+        .as_deref()
+        .and_then(|d| lookup_cached_graph(d, cache))
+        .or_else(|| {
+            let h = normalize_spm_identity(
+                req.package_identity
+                    .as_deref()
+                    .or(req.remote_url.as_deref())?,
+            );
+            let d = catalog
+                .checkouts
+                .get(&h)
+                .or_else(|| catalog.local_by_ident.get(&h))?;
+            lookup_cached_graph(d, cache)
+        })
+        .or_else(|| {
+            cache.iter().find_map(|(c, g)| {
+                let g = g.as_ref()?;
+                (g.products.contains_key(&req.product_name)
+                    || g.targets.contains_key(&req.product_name))
+                .then_some((c.clone(), g))
+            })
+        });
+    let mut map = SpmProductStaticImageMap::default();
+    let Some((root_dir, root_g)) = root_entry else {
+        map.direct_static_targets.insert(req.product_name.clone());
+        return map;
+    };
+    let mut dyn_queue: Vec<(PathBuf, String)> = Vec::new();
+    if root_g.dynamic_products.contains(&req.product_name) {
+        dyn_queue.push((root_dir, req.product_name.clone()));
+    } else if let Some(seeds) = manifest_product_seeds(&root_dir, root_g, &req.product_name) {
+        map.direct_static_targets =
+            walk_manifest_static_targets(seeds, catalog, cache, &mut dyn_queue);
+    } else {
+        map.direct_static_targets.insert(req.product_name.clone());
+        return map;
+    }
+    let mut seen_dyn: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    while let Some((d_dir, d_pname)) = dyn_queue.pop() {
+        if !seen_dyn.insert((d_dir.clone(), d_pname.clone())) {
+            continue;
+        }
+        let Some(seeds) = cache
+            .get(&d_dir)
+            .and_then(|g| g.as_ref())
+            .and_then(|dg| manifest_product_seeds(&d_dir, dg, &d_pname))
+        else {
+            continue;
+        };
+        let targets = walk_manifest_static_targets(seeds, catalog, cache, &mut dyn_queue);
+        if !targets.is_empty() {
+            map.dynamic_product_images
+                .insert(format!("{d_pname}.framework"), targets);
+        }
+    }
+    map
+}
+
+/// Detect when a statically compiled SwiftPM target is linked (directly, transitively through
+/// different product names, or statically absorbed inside an explicit `type: .dynamic` SwiftPM
+/// framework) into 2+ distinct dynamic Mach-O images loaded into the SAME OS process. Separate OS
+/// processes (such as an App and its `.appex` extension) and a single shared `type: .dynamic`
+/// product with non-overlapping static contents are not flagged.
+pub fn detect_same_process_duplicate_static_spm_product<F>(
+    targets: &[&ResolvedPbxTarget],
+    mut inspect_spm_product: F,
+) -> Option<String>
+where
+    F: FnMut(&crate::pbxproj_build::PbxSwiftPackageProductDep) -> SpmProductStaticImageMap,
+{
+    let by_id: BTreeMap<&str, &ResolvedPbxTarget> =
+        targets.iter().map(|t| (t.id.as_str(), *t)).collect();
+    let is_static_lib = |t: &ResolvedPbxTarget| {
+        t.product_type == "com.apple.product-type.library.static"
+            || (t.product_type == "com.apple.product-type.framework"
+                && t.build_settings
+                    .get("MACH_O_TYPE")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("staticlib")))
+    };
+    let is_dyn_lib = |t: &ResolvedPbxTarget| {
+        !is_static_lib(t)
+            && matches!(
+                t.product_type.as_str(),
+                "com.apple.product-type.framework" | "com.apple.product-type.library.dynamic"
+            )
+    };
+    let is_process_root = |t: &ResolvedPbxTarget| {
+        !is_dyn_lib(t)
+            && !is_static_lib(t)
+            && t.product_type != crate::pbxproj_build::PRODUCT_TYPE_RESOURCE_BUNDLE
+            && !t.is_aggregate()
+    };
+
+    for &root in targets.iter().filter(|t| is_process_root(t)) {
+        let mut images: Vec<&ResolvedPbxTarget> = vec![root];
+        let mut seen_walk: BTreeSet<&str> = BTreeSet::from([root.id.as_str()]);
+        let mut stack: Vec<&ResolvedPbxTarget> = vec![root];
+        while let Some(cur) = stack.pop() {
+            for dep_id in &cur.dependency_target_ids {
+                let Some(&dep) = by_id.get(dep_id.as_str()) else {
+                    continue;
+                };
+                if !is_dyn_lib(dep) && !is_static_lib(dep) {
+                    continue;
+                }
+                if seen_walk.insert(dep.id.as_str()) {
+                    if is_dyn_lib(dep) {
+                        images.push(dep);
+                    }
+                    stack.push(dep);
+                }
+            }
+        }
+        let mut consumers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for img in &images {
+            let mut static_stack: Vec<&ResolvedPbxTarget> = vec![img];
+            let mut seen_static: BTreeSet<&str> = BTreeSet::from([img.id.as_str()]);
+            while let Some(cur) = static_stack.pop() {
+                for req in &cur.swift_package_products {
+                    let spm_map = inspect_spm_product(req);
+                    for tk in spm_map.direct_static_targets {
+                        consumers.entry(tk).or_default().insert(img.name.clone());
+                    }
+                    for (dyn_img, dyn_targets) in spm_map.dynamic_product_images {
+                        for tk in dyn_targets {
+                            consumers.entry(tk).or_default().insert(dyn_img.clone());
+                        }
+                    }
+                }
+                for dep_id in &cur.dependency_target_ids {
+                    if let Some(&dep) = by_id.get(dep_id.as_str())
+                        && is_static_lib(dep)
+                        && seen_static.insert(dep.id.as_str())
+                    {
+                        static_stack.push(dep);
+                    }
+                }
+            }
+        }
+        if let Some((target_key, imgs)) = consumers.into_iter().find(|(_, imgs)| imgs.len() >= 2) {
+            let names: Vec<String> = imgs.into_iter().collect();
+            return Some(format!(
+                "same-process duplicate static SwiftPM target '{target_key}' linked by multiple dynamic images in '{}' ({})",
+                root.name,
+                names.join(", ")
+            ));
+        }
+    }
+    None
+}
+
+fn preload_manifest_graphs(
+    dirs: &[(PathBuf, PathBuf)],
+    allow_untrusted_plugins: bool,
+    opts: PbxSpmVerifyOptions<'_>,
+    cache: &mut BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
+) {
+    let loaded: Vec<(PathBuf, Option<ParsedManifestGraph>)> = dirs
+        .par_iter()
+        .map(|(canon, dir)| {
+            (
+                canon.clone(),
+                load_manifest_graph_with_options(
+                    dir,
+                    allow_untrusted_plugins,
+                    opts.swift_version_hint,
+                    opts.cache_dir,
+                    opts.developer_dir,
+                    opts.platform,
+                ),
+            )
+        })
+        .collect();
+    for (canon, g) in loaded {
+        cache.insert(canon, g);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1992,7 +2309,7 @@ fn run_spm_product_bfs_closure(
     confine_root: Option<&Path>,
     catalog: &mut PackageProductCatalog,
     bfs: VecDeque<(PathBuf, Option<BTreeSet<String>>)>,
-    mut manifest_graph_cache: BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
+    manifest_graph_cache: &mut BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
     mut seen_missing_norm: BTreeSet<String>,
     mut missing_remote_identities: Vec<String>,
     opts: PbxSpmVerifyOptions<'_>,
@@ -2052,25 +2369,12 @@ fn run_spm_product_bfs_closure(
             }
         }
         if !pre_dirs.is_empty() {
-            let loaded: Vec<(PathBuf, Option<ParsedManifestGraph>)> = pre_dirs
-                .par_iter()
-                .map(|(canon, dir)| {
-                    (
-                        canon.clone(),
-                        load_manifest_graph_with_options(
-                            dir,
-                            catalog.allow_untrusted_plugins,
-                            swift_version_hint,
-                            cache_dir,
-                            developer_dir,
-                            platform,
-                        ),
-                    )
-                })
-                .collect();
-            for (canon, g) in loaded {
-                manifest_graph_cache.insert(canon, g);
-            }
+            preload_manifest_graphs(
+                &pre_dirs,
+                catalog.allow_untrusted_plugins,
+                opts,
+                manifest_graph_cache,
+            );
         }
     }
 
@@ -2093,25 +2397,12 @@ fn run_spm_product_bfs_closure(
             {
                 let _ = detect_host_swift_version_for_preflight();
             }
-            let loaded: Vec<(PathBuf, Option<ParsedManifestGraph>)> = wave_uncached
-                .par_iter()
-                .map(|(canon, dir)| {
-                    (
-                        canon.clone(),
-                        load_manifest_graph_with_options(
-                            dir,
-                            catalog.allow_untrusted_plugins,
-                            swift_version_hint,
-                            cache_dir,
-                            developer_dir,
-                            platform,
-                        ),
-                    )
-                })
-                .collect();
-            for (canon, g) in loaded {
-                manifest_graph_cache.insert(canon, g);
-            }
+            preload_manifest_graphs(
+                &wave_uncached,
+                catalog.allow_untrusted_plugins,
+                opts,
+                manifest_graph_cache,
+            );
         }
 
         let wave_len = bfs.len();
@@ -2409,18 +2700,10 @@ fn run_spm_product_bfs_closure(
                         }
                         None
                     };
-                    if let (Some(xcf_path), Some(plat)) = (resolved_xcf.as_deref(), platform) {
-                        let arch = target_arch.unwrap_or_else(|| {
-                            crate::direct_macos::default_arch_for_platform(plat)
-                        });
-                        if let Err(e) = crate::xcframework::preflight_check_xcframework_slice(
-                            xcf_path, plat, arch,
-                        ) {
-                            return SpmProductCheckOutcome::Fallback(format!(
-                                "SwiftPM binary target '{}' in package '{}' has incompatible .xcframework for direct engine: {e:#}",
-                                tinfo.name, pkg_ident
-                            ));
-                        }
+                    if let Some(fail) = resolved_xcf.as_deref().and_then(|p| {
+                        check_binary_xcf_slice(p, &tinfo.name, &pkg_ident, platform, target_arch)
+                    }) {
+                        return fail;
                     }
                 }
 
@@ -2469,43 +2752,37 @@ fn run_spm_product_bfs_closure(
                             }
                             // Search declared local & already-checked-out remote dependencies for the
                             // package exporting product `bn`.
-                            let mut matched_dep_dir: Option<PathBuf> = None;
-                            for lp in graph.local_deps.values() {
-                                if let Some(cr) = confine_root
-                                    && ensure_path_confined_to_source_root(
-                                        lp,
-                                        cr,
-                                        "local SwiftPM package",
-                                    )
-                                    .is_err()
-                                {
-                                    continue;
-                                }
-                                if catalog.manifest_provides(lp, bn).1 {
-                                    matched_dep_dir = Some(lp.clone());
-                                    break;
-                                }
-                            }
-                            if matched_dep_dir.is_none() {
-                                for rid in graph.remote_deps.values() {
-                                    if let Some(chk) = catalog.checkouts.get(rid).cloned() {
-                                        if catalog.manifest_provides(&chk, bn).1 {
-                                            matched_dep_dir = Some(chk);
-                                            break;
-                                        }
-                                    } else if let Some(loc) =
-                                        catalog.local_by_ident.get(rid).cloned()
-                                        && catalog.manifest_provides(&loc, bn).1
-                                    {
-                                        matched_dep_dir = Some(loc);
-                                        break;
-                                    }
-                                }
-                            }
+                            let cand_dirs: Vec<PathBuf> = graph
+                                .local_deps
+                                .values()
+                                .filter(|lp| {
+                                    confine_root.is_none_or(|cr| {
+                                        ensure_path_confined_to_source_root(
+                                            lp,
+                                            cr,
+                                            "local SwiftPM package",
+                                        )
+                                        .is_ok()
+                                    })
+                                })
+                                .cloned()
+                                .chain(graph.remote_deps.values().filter_map(|rid| {
+                                    catalog
+                                        .checkouts
+                                        .get(rid)
+                                        .or_else(|| catalog.local_by_ident.get(rid))
+                                        .cloned()
+                                }))
+                                .collect();
+                            let matched_dep_dir = cand_dirs
+                                .into_iter()
+                                .find(|cand| catalog.manifest_provides(cand, bn).1);
                             if let Some(dep_dir) = matched_dep_dir {
-                                let mut wanted = BTreeSet::new();
-                                wanted.insert(bn.clone());
-                                bfs.push_back((dep_dir, Some(wanted), dep_from_plugin));
+                                bfs.push_back((
+                                    dep_dir,
+                                    Some(BTreeSet::from([bn.clone()])),
+                                    dep_from_plugin,
+                                ));
                             } else if dep_from_plugin
                                 && let Some(ab_path) = catalog.artifact_bundle_path(
                                     &pkg_ident,
@@ -2524,19 +2801,14 @@ fn run_spm_product_bfs_closure(
                                 graph.package_name_ident.as_deref(),
                                 bn,
                             ) {
-                                if let Some(plat) = platform {
-                                    let arch = target_arch.unwrap_or_else(|| {
-                                        crate::direct_macos::default_arch_for_platform(plat)
-                                    });
-                                    if let Err(e) =
-                                        crate::xcframework::preflight_check_xcframework_slice(
-                                            art_xcf, plat, arch,
-                                        )
-                                    {
-                                        return SpmProductCheckOutcome::Fallback(format!(
-                                            "SwiftPM binary target '{bn}' in package '{pkg_ident}' has incompatible .xcframework for direct engine: {e:#}"
-                                        ));
-                                    }
+                                if let Some(fail) = check_binary_xcf_slice(
+                                    art_xcf,
+                                    bn,
+                                    &pkg_ident,
+                                    platform,
+                                    target_arch,
+                                ) {
+                                    return fail;
                                 }
                                 continue;
                             } else {
@@ -2587,6 +2859,39 @@ fn run_spm_product_bfs_closure(
     }
 
     SpmProductCheckOutcome::Ok
+}
+
+fn check_binary_xcf_slice(
+    xcf_path: &Path,
+    target_name: &str,
+    pkg_ident: &str,
+    platform: Option<ApplePlatform>,
+    target_arch: Option<&str>,
+) -> Option<SpmProductCheckOutcome> {
+    let plat = platform?;
+    let arch = target_arch.unwrap_or_else(|| crate::direct_macos::default_arch_for_platform(plat));
+    crate::xcframework::preflight_check_xcframework_slice(xcf_path, plat, arch)
+        .err()
+        .map(|e| {
+            SpmProductCheckOutcome::Fallback(format!(
+                "SwiftPM binary target '{target_name}' in package '{pkg_ident}' has incompatible .xcframework for direct engine: {e:#}"
+            ))
+        })
+}
+
+pub fn pbx_spm_dep_pkg_hint(
+    req: &crate::pbxproj_build::PbxSwiftPackageProductDep,
+) -> Option<String> {
+    req.package_identity
+        .as_deref()
+        .or_else(|| {
+            req.package_dir
+                .as_ref()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str())
+        })
+        .or(req.remote_url.as_deref())
+        .map(normalize_spm_identity)
 }
 
 /// Verify a standalone SwiftPM `Package.swift` for Direct Engine `build` or `test` eligibility:
@@ -2742,7 +3047,7 @@ pub fn verify_standalone_spm_package_with_options(
         Some(&confine_canon),
         &mut catalog,
         bfs,
-        preseeded_cache,
+        &mut preseeded_cache,
         BTreeSet::new(),
         Vec::new(),
         PbxSpmVerifyOptions {
@@ -2770,51 +3075,36 @@ pub fn collect_pbx_spm_seeds(proj: &PbxProject, targets: &[&ResolvedPbxTarget]) 
     let mut products: Vec<(Option<String>, String)> = Vec::new();
     let mut any_packageless_dep = false;
 
+    let push_uniq = |v: &mut Vec<PathBuf>, p: &PathBuf| {
+        if !v.contains(p) {
+            v.push(p.clone());
+        }
+    };
+    let push_remote = |v: &mut Vec<String>, raw: &str| {
+        let norm = normalize_spm_identity(raw);
+        if !v.contains(&norm) {
+            v.push(norm);
+        }
+    };
     for t in targets {
         for pd in &t.swift_package_products {
-            let pkg_hint = pd
-                .package_identity
-                .as_deref()
-                .or_else(|| {
-                    pd.package_dir
-                        .as_ref()
-                        .and_then(|d| d.file_name())
-                        .and_then(|s| s.to_str())
-                })
-                .or(pd.remote_url.as_deref())
-                .map(normalize_spm_identity);
-            products.push((pkg_hint, pd.product_name.clone()));
+            products.push((pbx_spm_dep_pkg_hint(pd), pd.product_name.clone()));
             if let Some(ref d) = pd.package_dir {
-                if !locals.contains(d) {
-                    locals.push(d.clone());
-                }
+                push_uniq(&mut locals, d);
             } else if pd.package_identity.is_none() && pd.remote_url.is_none() {
                 any_packageless_dep = true;
             }
-            if let Some(ref id) = pd.package_identity {
-                let norm = normalize_spm_identity(id);
-                if !remotes.contains(&norm) {
-                    remotes.push(norm);
-                }
-            } else if let Some(ref url) = pd.remote_url {
-                let norm = normalize_spm_identity(url);
-                if !remotes.contains(&norm) {
-                    remotes.push(norm);
-                }
+            if let Some(id) = pd.package_identity.as_deref().or(pd.remote_url.as_deref()) {
+                push_remote(&mut remotes, id);
             }
         }
     }
     if any_packageless_dep || (locals.is_empty() && remotes.is_empty()) {
         for d in &proj.local_spm_packages {
-            if !locals.contains(d) {
-                locals.push(d.clone());
-            }
+            push_uniq(&mut locals, d);
         }
         for r in &proj.remote_spm_packages {
-            let norm = normalize_spm_identity(&r.identity);
-            if !remotes.contains(&norm) {
-                remotes.push(norm);
-            }
+            push_remote(&mut remotes, &r.identity);
         }
     }
     SpmProductSeeds {

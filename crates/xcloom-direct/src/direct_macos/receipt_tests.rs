@@ -176,6 +176,7 @@ fn make_synthetic_fixture(
         shell_script_phases: script_phases,
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),

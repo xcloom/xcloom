@@ -581,13 +581,14 @@ fn collect_synchronized_entry(
             return Ok(());
         }
         if !fname.ends_with(".bundle") {
-            // Xcode 16+ synchronized root groups do not descend into nested local SwiftPM
-            // package directories containing `Package.swift` (resolved separately as SwiftPM
-            // packages via `discover_local_spm_packages_in_sync_root`). Verified on Xcode 27.2:
-            // only `Package.swift` triggers package pruning (not `Package@swift-*.swift` alone),
-            // while an explicit file-level inverse `membershipExceptions` entry pointing inside a
-            // package directory still passes through because `p.is_dir()` is false for files.
-            if p.join("Package.swift").is_file() {
+            // Xcode 16+ synchronized root groups do not descend into `.docc` documentation
+            // catalogs or nested local SwiftPM package directories containing `Package.swift`
+            // (resolved separately via `discover_local_spm_packages_in_sync_root`). Verified on
+            // Xcode 27.2: only `Package.swift` triggers package pruning (not
+            // `Package@swift-*.swift` alone), while an explicit file-level inverse
+            // `membershipExceptions` entry pointing inside a package directory still passes
+            // through because `p.is_dir()` is false for files.
+            if fname.ends_with(".docc") || p.join("Package.swift").is_file() {
                 return Ok(());
             }
             let mut entries: Vec<PathBuf> = fs::read_dir(p)?.flatten().map(|e| e.path()).collect();

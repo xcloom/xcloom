@@ -340,6 +340,8 @@ pub struct ResolvedPbxTarget {
     pub shell_script_phases: Vec<PbxShellScriptPhase>,
     pub xcframeworks: Vec<PathBuf>,
     pub system_frameworks: Vec<String>,
+    #[serde(default)]
+    pub weak_system_frameworks: Vec<String>,
     pub system_libraries: Vec<String>,
     pub dependency_target_ids: Vec<String>,
     /// Explicit `.appex` embed subdirectories recorded from `PBXCopyFilesBuildPhase` entries
@@ -412,7 +414,7 @@ impl ResolvedPbxTarget {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PbxProject {
     pub source_root: PathBuf,
     pub pbxproj_path: PathBuf,

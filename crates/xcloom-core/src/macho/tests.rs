@@ -222,15 +222,28 @@ fn parses_fat32_and_fat64_universal_build_versions() {
 
 #[test]
 fn parses_legacy_lc_version_min_iphoneos_macosx_tvos_watchos() {
-    for (cmd, expected_plat) in [
-        (LC_VERSION_MIN_MACOSX, PLATFORM_MACOS),
-        (LC_VERSION_MIN_IPHONEOS, PLATFORM_IOS),
-        (LC_VERSION_MIN_TVOS, PLATFORM_TVOS),
-        (LC_VERSION_MIN_WATCHOS, PLATFORM_WATCHOS),
+    for (cputype, cmd, expected_plat) in [
+        (0x0100_000cu32, LC_VERSION_MIN_MACOSX, PLATFORM_MACOS),
+        (0x0100_000cu32, LC_VERSION_MIN_IPHONEOS, PLATFORM_IOS),
+        (0x0100_000cu32, LC_VERSION_MIN_TVOS, PLATFORM_TVOS),
+        (0x0100_000cu32, LC_VERSION_MIN_WATCHOS, PLATFORM_WATCHOS),
+        // Legacy pre-iOS-12 x86_64 slices have no simulator bit on LC_VERSION_MIN_*.
+        (0x0100_0007u32, LC_VERSION_MIN_MACOSX, PLATFORM_MACOS),
+        (
+            0x0100_0007u32,
+            LC_VERSION_MIN_IPHONEOS,
+            PLATFORM_IOSSIMULATOR,
+        ),
+        (0x0100_0007u32, LC_VERSION_MIN_TVOS, PLATFORM_TVOSSIMULATOR),
+        (
+            0x0100_0007u32,
+            LC_VERSION_MIN_WATCHOS,
+            PLATFORM_WATCHOSSIMULATOR,
+        ),
     ] {
         let mut s = Vec::new();
         s.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
-        s.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        s.extend_from_slice(&cputype.to_le_bytes());
         s.extend_from_slice(&0u32.to_le_bytes());
         s.extend_from_slice(&2u32.to_le_bytes());
         s.extend_from_slice(&1u32.to_le_bytes());
@@ -3916,4 +3929,184 @@ proptest! {
         prop_assert_eq!(s_truncated, o_truncated);
         prop_assert_eq!(s_reason.is_some(), o_truncated);
     }
+}
+
+#[test]
+fn parse_macho_structural_summary_and_entitlements_section() {
+    fn lc_dylib_cmd(cmd: u32, path: &str) -> Vec<u8> {
+        let mut s = path.as_bytes().to_vec();
+        s.push(0);
+        let raw_len = 24 + s.len();
+        let cmdsize = (raw_len + 7) & !7;
+        let mut out = Vec::with_capacity(cmdsize);
+        out.extend_from_slice(&cmd.to_le_bytes());
+        out.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+        out.extend_from_slice(&24u32.to_le_bytes()); // name offset
+        out.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // current_version
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // compat_version
+        out.extend_from_slice(&s);
+        out.resize(cmdsize, 0);
+        out
+    }
+
+    fn lc_rpath_cmd(path: &str) -> Vec<u8> {
+        let mut s = path.as_bytes().to_vec();
+        s.push(0);
+        let raw_len = 12 + s.len();
+        let cmdsize = (raw_len + 7) & !7;
+        let mut out = Vec::with_capacity(cmdsize);
+        out.extend_from_slice(&0x8000_001cu32.to_le_bytes()); // LC_RPATH
+        out.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&s);
+        out.resize(cmdsize, 0);
+        out
+    }
+
+    fn build_struct_macho64(
+        filetype: u32,
+        flags: u32,
+        ent_xml: Option<&[u8]>,
+        include_main: bool,
+    ) -> Vec<u8> {
+        let mut cmds: Vec<Vec<u8>> = vec![
+            lc_dylib_cmd(0x0d, "@rpath/Demo.framework/Demo"), // LC_ID_DYLIB
+            lc_dylib_cmd(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib"),
+            lc_dylib_cmd(LC_LOAD_WEAK_DYLIB, "@rpath/Optional.framework/Optional"),
+            lc_dylib_cmd(LC_REEXPORT_DYLIB, "@rpath/Core.framework/Core"),
+            lc_rpath_cmd("@executable_path/Frameworks"),
+            lc_rpath_cmd("@loader_path/Frameworks"),
+        ];
+        if include_main {
+            let mut lc_main = vec![0u8; 24];
+            lc_main[0..4].copy_from_slice(&0x8000_0028u32.to_le_bytes()); // LC_MAIN
+            lc_main[4..8].copy_from_slice(&24u32.to_le_bytes());
+            cmds.push(lc_main);
+        }
+
+        // Compute header + cmds + optional LC_SEGMENT_64 (72 + 80 = 152 bytes) size.
+        let seg_cmdsize = if ent_xml.is_some() { 152u32 } else { 0u32 };
+        let base_cmds_len: usize = cmds.iter().map(Vec::len).sum();
+        let sizeofcmds = base_cmds_len + seg_cmdsize as usize;
+        let payload_off = 32 + sizeofcmds;
+
+        if let Some(xml) = ent_xml {
+            let mut seg = vec![0u8; seg_cmdsize as usize];
+            seg[0..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+            seg[4..8].copy_from_slice(&seg_cmdsize.to_le_bytes());
+            seg[8..14].copy_from_slice(b"__TEXT");
+            seg[32..40].copy_from_slice(&((payload_off + xml.len()) as u64).to_le_bytes()); // vmsize
+            seg[48..56].copy_from_slice(&((payload_off + xml.len()) as u64).to_le_bytes()); // filesize
+            seg[64..68].copy_from_slice(&1u32.to_le_bytes()); // nsects
+                                                              // Section64 at byte 72
+            let s = &mut seg[72..152];
+            s[0..14].copy_from_slice(b"__entitlements");
+            s[16..22].copy_from_slice(b"__TEXT");
+            s[40..48].copy_from_slice(&(xml.len() as u64).to_le_bytes()); // size
+            s[48..52].copy_from_slice(&(payload_off as u32).to_le_bytes()); // offset
+            cmds.push(seg);
+        }
+
+        let mut bin = Vec::with_capacity(payload_off + ent_xml.map_or(0, |b| b.len()));
+        bin.extend_from_slice(&MH_MAGIC_64.to_be_bytes());
+        // MH_MAGIC_64 is 0xfeedfacf big-endian; write little-endian 0xcffaedfe (MH_CIGAM_64 in BE)
+        bin.clear();
+        bin.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bin.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&filetype.to_le_bytes());
+        bin.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+        bin.extend_from_slice(&(sizeofcmds as u32).to_le_bytes());
+        bin.extend_from_slice(&flags.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        for c in cmds {
+            bin.extend_from_slice(&c);
+        }
+        if let Some(xml) = ent_xml {
+            bin.extend_from_slice(xml);
+        }
+        bin
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let ent_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.example.demo</string></array></dict></plist>"#;
+    let good_path = td.path().join("Demo");
+    fs::write(
+        &good_path,
+        build_struct_macho64(MH_DYLIB, MH_APP_EXTENSION_SAFE, Some(ent_xml), true),
+    )
+    .unwrap();
+
+    let slices = parse_macho_structural_summary(&good_path).unwrap();
+    assert_eq!(slices.len(), 1);
+    let s = &slices[0];
+    assert_eq!(s.arch, "arm64");
+    assert_eq!(s.filetype, MH_DYLIB);
+    assert!(s.is_app_extension_safe());
+    assert!(s.has_lc_main);
+    assert!(!s.has_code_signature);
+    assert_eq!(s.id_dylib.as_deref(), Some("@rpath/Demo.framework/Demo"));
+    assert_eq!(
+        s.rpaths,
+        vec![
+            "@executable_path/Frameworks".to_string(),
+            "@loader_path/Frameworks".to_string(),
+        ]
+    );
+    assert_eq!(
+        s.dylib_loads,
+        vec![
+            MachoOrderedDylibLoad {
+                kind: MachoDylibLoadKind::Load,
+                path: "/usr/lib/libSystem.B.dylib".into(),
+            },
+            MachoOrderedDylibLoad {
+                kind: MachoDylibLoadKind::LoadWeak,
+                path: "@rpath/Optional.framework/Optional".into(),
+            },
+            MachoOrderedDylibLoad {
+                kind: MachoDylibLoadKind::Reexport,
+                path: "@rpath/Core.framework/Core".into(),
+            },
+        ]
+    );
+    assert!(s.has_section("__TEXT", "__entitlements"));
+
+    let ent = extract_macho_entitlements_section(&good_path)
+        .unwrap()
+        .expect("expected __TEXT,__entitlements dictionary");
+    assert_eq!(
+        ent.get("com.apple.security.application-groups")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_string()),
+        Some("group.example.demo")
+    );
+
+    // No __TEXT,__entitlements section returns Ok(None).
+    let no_ent_path = td.path().join("NoEnt");
+    fs::write(
+        &no_ent_path,
+        build_struct_macho64(MH_EXECUTE, 0, None, false),
+    )
+    .unwrap();
+    assert_eq!(
+        extract_macho_entitlements_section(&no_ent_path).unwrap(),
+        None
+    );
+    let no_ent_slices = parse_macho_structural_summary(&no_ent_path).unwrap();
+    assert!(!no_ent_slices[0].is_app_extension_safe());
+    assert!(!no_ent_slices[0].has_lc_main);
+
+    // Negative fixture: corrupt XML inside __TEXT,__entitlements fails closed.
+    let bad_ent_path = td.path().join("BadEnt");
+    fs::write(
+        &bad_ent_path,
+        build_struct_macho64(MH_EXECUTE, 0, Some(b"<not-a-plist"), true),
+    )
+    .unwrap();
+    assert!(extract_macho_entitlements_section(&bad_ent_path).is_err());
 }

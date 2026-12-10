@@ -734,6 +734,8 @@ fn link_cross_project_dependency(
     if up.product_type == "com.apple.product-type.framework" {
         t.system_frameworks
             .retain(|fw| fw != &up.product_name && fw != &up.name);
+        t.weak_system_frameworks
+            .retain(|fw| fw != &up.product_name && fw != &up.name);
     } else if matches!(
         up.product_type.as_str(),
         "com.apple.product-type.library.static" | "com.apple.product-type.library.dynamic"

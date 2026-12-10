@@ -10,6 +10,8 @@ mod trace;
 
 pub(super) use artifacts::*;
 use pbx_overlap::{compile_overlapped_pbx_target, OverlappedPbxShared, PbxCompileInterface};
+#[cfg(test)]
+pub(super) use plan::resolve_spm_target_min_os_with_sdk_floor;
 use plan::{
     augment_implicit_sibling_spm_import_deps, collect_needed_spm_targets,
     compute_effective_spm_min_os_map,
@@ -101,19 +103,18 @@ pub(super) fn compile_full_spm_graph_direct(
     let tc = ctx.tc;
     let counters = ctx.counters;
     let mut roots: Vec<String> = extra_spm_roots.to_vec();
+    if let Some(reason) =
+        crate::spm_graph::detect_same_process_duplicate_static_spm_product(pbx_targets, |req| {
+            collect_static_target_closure_from_graph(&graph, req)
+        })
+    {
+        return Err(anyhow::Error::new(
+            crate::unsupported::DirectUnsupportedError::prefixed(reason),
+        ));
+    }
     for pt in pbx_targets {
         for req in &pt.swift_package_products {
-            let pkg_hint = req
-                .package_identity
-                .as_deref()
-                .or_else(|| {
-                    req.package_dir
-                        .as_ref()
-                        .and_then(|d| d.file_name())
-                        .and_then(|s| s.to_str())
-                })
-                .or(req.remote_url.as_deref())
-                .map(normalize_spm_identity);
+            let pkg_hint = crate::spm_graph::pbx_spm_dep_pkg_hint(req);
             if let Some(tkeys) =
                 graph.resolve_product_targets(&req.product_name, pkg_hint.as_deref())
             {
@@ -208,8 +209,14 @@ pub(super) fn compile_full_spm_graph_direct(
     let budget = CoreBudget::new_with_e_bonus(p_jobs, e_bonus);
     let canon_source_root =
         fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
-    let effective_min_os_by_target =
-        compute_effective_spm_min_os_map(&needed, &graph, &canon_source_root, min_os, tc.platform);
+    let effective_min_os_by_target = compute_effective_spm_min_os_map(
+        &needed,
+        &graph,
+        &canon_source_root,
+        min_os,
+        tc.platform,
+        tc.sdk_manifest.min_deployment_target.as_deref(),
+    );
 
     // Identify SwiftPM targets that have downstream dependents (another SPM target, a non-app
     // Xcode library such as `SignalServiceKit`/`WMF`, or a heavy >=40-file target depended on by
@@ -854,4 +861,86 @@ pub(super) fn compile_full_spm_graph_direct(
         trace_spans,
         phase2_intervals: phase2_intervals.into_inner().unwrap(),
     })
+}
+
+fn walk_graph_static_targets<'a>(
+    graph: &'a FullSpmGraph,
+    seeds: Vec<&'a str>,
+    dyn_queue: &mut Vec<(String, String)>,
+) -> BTreeSet<String> {
+    let mut stack = seeds;
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    while let Some(tk) = stack.pop() {
+        if !seen.insert(tk) {
+            continue;
+        }
+        let Some(t) = graph
+            .targets
+            .get(tk)
+            .filter(|t| t.target_type == SpmTargetType::Regular)
+        else {
+            continue;
+        };
+        out.insert(tk.to_string());
+        let mut dyn_members: BTreeSet<&str> = BTreeSet::new();
+        if let Some(dp_list) = graph.target_dynamic_product_deps.get(tk) {
+            for dp_id in dp_list {
+                dyn_queue.push(dp_id.clone());
+                if let Some(dp) = graph.scoped_products.get(dp_id) {
+                    dyn_members.extend(dp.target_keys.iter().map(String::as_str));
+                }
+            }
+        }
+        for dk in &t.dependency_keys {
+            if !dyn_members.contains(dk.as_str()) {
+                stack.push(dk.as_str());
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn collect_static_target_closure_from_graph(
+    graph: &FullSpmGraph,
+    req: &crate::pbxproj_build::PbxSwiftPackageProductDep,
+) -> crate::spm_graph::SpmProductStaticImageMap {
+    let hint = crate::spm_graph::pbx_spm_dep_pkg_hint(req);
+    let mut map = crate::spm_graph::SpmProductStaticImageMap::default();
+    let mut dyn_queue: Vec<(String, String)> = Vec::new();
+    match graph.resolve_product(&req.product_name, hint.as_deref()) {
+        Some(p) if p.kind == crate::spm_graph::SpmProductKind::Dynamic => {
+            dyn_queue.push((p.package_identity.to_ascii_lowercase(), p.name.clone()));
+        }
+        Some(p) => {
+            let seeds: Vec<&str> = p.target_keys.iter().map(String::as_str).collect();
+            map.direct_static_targets = walk_graph_static_targets(graph, seeds, &mut dyn_queue);
+        }
+        None => match graph.resolve_product_targets(&req.product_name, hint.as_deref()) {
+            Some(tkeys) => {
+                let seeds: Vec<&str> = tkeys.iter().map(String::as_str).collect();
+                map.direct_static_targets = walk_graph_static_targets(graph, seeds, &mut dyn_queue);
+            }
+            None => {
+                map.direct_static_targets.insert(req.product_name.clone());
+                return map;
+            }
+        },
+    }
+    let mut seen_dyn: BTreeSet<(String, String)> = BTreeSet::new();
+    while let Some(dp_id) = dyn_queue.pop() {
+        if !seen_dyn.insert(dp_id.clone()) {
+            continue;
+        }
+        let Some(dp) = graph.scoped_products.get(&dp_id) else {
+            continue;
+        };
+        let seeds: Vec<&str> = dp.target_keys.iter().map(String::as_str).collect();
+        let targets = walk_graph_static_targets(graph, seeds, &mut dyn_queue);
+        if !targets.is_empty() {
+            map.dynamic_product_images
+                .insert(format!("{}.framework", dp.name), targets);
+        }
+    }
+    map
 }

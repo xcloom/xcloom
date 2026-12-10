@@ -1388,6 +1388,7 @@ fn parse_xcodegen_str_with_installed_xcodegen_version(
             shell_script_phases,
             xcframeworks,
             system_frameworks,
+            weak_system_frameworks: Vec::new(),
             system_libraries,
             dependency_target_ids,
             dep_embed_subdirs: BTreeMap::new(),

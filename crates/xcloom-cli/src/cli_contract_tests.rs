@@ -442,6 +442,7 @@ fn representative_subcommand_help_flags_and_aliases_do_not_drift() {
             &["verify", "diff-ipa"][..],
             &["ignore-plist-key", "no-codesign", "verify-codesign", "json"][..],
         ),
+        (&["verify", "bundle-invariants"][..], &["json"][..]),
         (&["device", "install"][..], &["device", "json"][..]),
         (&["device", "act"][..], &["host", "port", "json"][..]),
         (&["sim", "launch"][..], &["udid", "json"][..]),

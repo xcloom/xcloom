@@ -1437,7 +1437,7 @@ pub(super) fn compute_actool_cache_key_for_inputs(
         backend_tag,
     } = *inp;
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-direct-actool-v10\0");
+    hasher.update(b"xcloom-direct-actool-v11\0");
     hasher.update(backend_tag.as_bytes());
     hasher.update(b"\0");
     hasher.update([

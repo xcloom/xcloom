@@ -32,23 +32,37 @@ pub(in crate::direct_macos) fn resolve_spm_target_min_os(
     platform: ApplePlatform,
     is_external_pkg: bool,
 ) -> String {
-    let floor = spm_platform_min_floor(platform);
-    let Some(raw) = spec
+    resolve_spm_target_min_os_with_sdk_floor(spec, fallback_min_os, platform, is_external_pkg, None)
+}
+
+pub(in crate::direct_macos) fn resolve_spm_target_min_os_with_sdk_floor(
+    spec: &ResolvedSpmTarget,
+    fallback_min_os: &str,
+    platform: ApplePlatform,
+    is_external_pkg: bool,
+    sdk_min_os: Option<&str>,
+) -> String {
+    let builtin_floor = spm_platform_min_floor(platform);
+    let floor = sdk_min_os
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && parse_os_version_tuple(s) > parse_os_version_tuple(builtin_floor)
+        })
+        .unwrap_or(builtin_floor);
+    let cand = spec
         .deployment_target
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return if is_external_pkg {
-            floor.to_string()
+        .unwrap_or(if is_external_pkg {
+            floor
         } else {
-            fallback_min_os.to_string()
-        };
-    };
-    if parse_os_version_tuple(raw) < parse_os_version_tuple(floor) {
+            fallback_min_os
+        });
+    if parse_os_version_tuple(cand) < parse_os_version_tuple(floor) {
         floor.to_string()
     } else {
-        raw.to_string()
+        cand.to_string()
     }
 }
 
@@ -58,6 +72,7 @@ pub(super) fn compute_effective_spm_min_os_map(
     canon_source_root: &Path,
     fallback_min_os: &str,
     platform: ApplePlatform,
+    sdk_min_os: Option<&str>,
 ) -> BTreeMap<String, String> {
     struct MinOsCtx<'a> {
         needed: &'a BTreeSet<String>,
@@ -65,6 +80,7 @@ pub(super) fn compute_effective_spm_min_os_map(
         canon_source_root: &'a Path,
         fallback_min_os: &'a str,
         platform: ApplePlatform,
+        sdk_min_os: Option<&'a str>,
     }
     fn visit(
         tk: &str,
@@ -79,7 +95,13 @@ pub(super) fn compute_effective_spm_min_os_map(
             return ctx.fallback_min_os.to_string();
         };
         let is_ext = !spec.package_root.starts_with(ctx.canon_source_root);
-        let mut best = resolve_spm_target_min_os(spec, ctx.fallback_min_os, ctx.platform, is_ext);
+        let mut best = resolve_spm_target_min_os_with_sdk_floor(
+            spec,
+            ctx.fallback_min_os,
+            ctx.platform,
+            is_ext,
+            ctx.sdk_min_os,
+        );
         if visiting.insert(tk.to_string()) {
             for dk in ctx.graph.compile_dep_keys(tk) {
                 if ctx.needed.contains(dk) {
@@ -100,6 +122,7 @@ pub(super) fn compute_effective_spm_min_os_map(
         canon_source_root,
         fallback_min_os,
         platform,
+        sdk_min_os,
     };
     let mut memo: BTreeMap<String, String> = BTreeMap::new();
     let mut visiting = BTreeSet::new();

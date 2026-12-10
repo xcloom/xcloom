@@ -1312,15 +1312,15 @@ fn copy_loose_cocoapods_resources_from_script(
                 .map(String::as_str),
         );
         if !uncompiled_ib.is_empty() {
-            compile_ibtool_cached(
+            let compiled = compile_ibtool_to_cas(
                 &uncompiled_ib,
                 source_root,
-                &res_dest_dir,
                 &target.module_name,
                 &min_os,
                 &device_families,
                 ctx,
             )?;
+            materialize_ibtool_cas(&compiled, &res_dest_dir)?;
             mutated = true;
         }
         if !uncompiled_xcassets.is_empty() {

@@ -46,6 +46,7 @@ pub(crate) fn target(pairs: &[(&str, &str)]) -> ResolvedPbxTarget {
         legacy_target: None,
         header_search_dirs: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         xcframeworks: Vec::new(),
         dependency_target_ids: Vec::new(),
@@ -410,6 +411,9 @@ fn structural_shapes_the_engine_does_not_lay_out_fall_back() {
     let mut watch_bundle = target(&[("SDKROOT", "watchos")]);
     watch_bundle.product_type = "com.apple.product-type.bundle".into();
     assert!(categories(&watch_bundle, IosSimulator)[0].starts_with("watch-target"));
+    let mut watch_bundle_sp = target(&[("SUPPORTED_PLATFORMS", "watchos watchsimulator")]);
+    watch_bundle_sp.product_type = "com.apple.product-type.bundle".into();
+    assert!(categories(&watch_bundle_sp, IosSimulator)[0].starts_with("watch-target"));
     let mut ios_bundle = target(&[("SDKROOT", "iphoneos")]);
     ios_bundle.product_type = "com.apple.product-type.bundle".into();
     assert!(categories(&ios_bundle, IosSimulator).is_empty());
@@ -458,6 +462,18 @@ fn structural_shapes_the_engine_does_not_lay_out_fall_back() {
     clip.product_type = "com.apple.product-type.application.on-demand-install-capable".into();
     assert!(categories(&clip, IosSimulator).is_empty());
     assert!(categories(&clip, Ios)[0].starts_with("app-clip-device"));
+    assert!(
+        categories(&clip, ApplePlatform::WatchOs)[0].starts_with("unsupported-platform-product")
+    );
+
+    let mut xpc = target(&[]);
+    xpc.product_type = "com.apple.product-type.xpc-service".into();
+    assert!(categories(&xpc, MacOs)[0].starts_with("macos-bundle-layout"));
+    assert!(categories(&xpc, IosSimulator)[0].starts_with("unsupported-platform-product"));
+
+    let mut mac_bundle = target(&[]);
+    mac_bundle.product_type = "com.apple.product-type.bundle".into();
+    assert!(categories(&mac_bundle, MacOs)[0].starts_with("macos-bundle-layout"));
 }
 
 #[test]

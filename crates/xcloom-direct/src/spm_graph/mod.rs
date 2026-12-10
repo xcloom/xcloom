@@ -26,9 +26,11 @@ pub use graph::{
 };
 pub use plugins::run_spm_build_tool_plugins_cached;
 pub use resolve::{
-    collect_and_reconcile_pbx_spm_seeds, collect_pbx_spm_seeds, reconcile_stale_pbx_spm_seeds,
-    verify_pbx_spm_products_for_platform, verify_standalone_spm_package_with_options,
-    PbxSpmVerifyOptions, SpmProductCheckOutcome, SpmProductSeeds, StandaloneSpmVerifyOutcome,
+    collect_and_reconcile_pbx_spm_seeds, collect_pbx_spm_seeds,
+    detect_same_process_duplicate_static_spm_product, pbx_spm_dep_pkg_hint,
+    reconcile_stale_pbx_spm_seeds, verify_pbx_spm_products_for_platform,
+    verify_standalone_spm_package_with_options, PbxSpmVerifyOptions, SpmProductCheckOutcome,
+    SpmProductSeeds, SpmProductStaticImageMap, StandaloneSpmVerifyOutcome,
     StandaloneSpmVerifyRequest,
 };
 

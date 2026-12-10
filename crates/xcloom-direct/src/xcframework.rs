@@ -1065,7 +1065,9 @@ pub fn stage_dynamic_xcframework_into_app(
     }
     let (dst_fw, staged_bin) = stage_framework_xcf_base(slice, app_dir)?;
     if staged_bin.is_file() {
-        thin_fat_macho_if_needed(&staged_bin, desired_arch)?;
+        if slice.info.supported_platform_variant.as_deref() != Some("simulator") {
+            thin_fat_macho_if_needed(&staged_bin, desired_arch)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

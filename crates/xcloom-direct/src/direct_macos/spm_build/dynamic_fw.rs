@@ -272,16 +272,16 @@ pub(super) fn topo_sort_closures(
     Ok(order)
 }
 
-fn max_os_version<'a>(base: &'a str, others: impl Iterator<Item = &'a str>) -> &'a str {
-    let (mut best, mut best_ver) = (base, parse_os_version_strict(base));
+fn max_os_version<'a>(fallback: &'a str, others: impl Iterator<Item = &'a str>) -> &'a str {
+    let (mut best, mut best_ver): (Option<&'a str>, Option<(u32, u32, u32)>) = (None, None);
     for cand in others {
         if let Some(cv) = parse_os_version_strict(cand)
             && best_ver.is_none_or(|bv| cv > bv)
         {
-            (best, best_ver) = (cand, Some(cv));
+            (best, best_ver) = (Some(cand), Some(cv));
         }
     }
-    best
+    best.unwrap_or(fallback)
 }
 
 pub(super) fn dynamic_spm_link_target(
@@ -295,10 +295,7 @@ pub(super) fn dynamic_spm_link_target(
 ) -> ResolvedPbxTarget {
     let (pkg_ident, prod_name) = prod_id;
     let mut build_settings = BTreeMap::from([
-        (
-            "LD_RUNPATH_SEARCH_PATHS".into(),
-            "@loader_path/Frameworks @loader_path".into(),
-        ),
+        ("LD_RUNPATH_SEARCH_PATHS".into(), "@loader_path".into()),
         (
             "DEAD_CODE_STRIPPING".into(),
             if dead_code_stripping { "YES" } else { "NO" }.into(),
@@ -322,6 +319,7 @@ pub(super) fn dynamic_spm_link_target(
         deployment_target: min_os.to_string(),
         explicit_deployment_target: Some(min_os.to_string()),
         system_frameworks: linker_frameworks.iter().cloned().collect(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: linker_libraries.iter().cloned().collect(),
         build_settings,
         ..Default::default()
@@ -517,6 +515,13 @@ fn build_dynamic_spm_framework_info_plist(
     tc: &MacosDirectToolchain,
 ) -> Dictionary {
     let mut dict = Dictionary::new();
+    let trimmed_build_os = tc.host_os_build.trim();
+    if !trimmed_build_os.is_empty() {
+        dict.insert(
+            "BuildMachineOSBuild".into(),
+            PlistValue::String(trimmed_build_os.into()),
+        );
+    }
     for (k, v) in [
         ("CFBundleDevelopmentRegion", dev_lang),
         ("CFBundleExecutable", prod_name),

@@ -1005,9 +1005,10 @@ pub fn product_link_flags(
     };
     let linked = |name: &str| {
         target.system_frameworks.iter().any(|f| f == name)
+            || target.weak_system_frameworks.iter().any(|f| f == name)
             || other_ldflags
                 .windows(2)
-                .any(|w| w[0] == "-framework" && w[1] == name)
+                .any(|w| (w[0] == "-framework" || w[0] == "-weak_framework") && w[1] == name)
     };
     let mut libs: Vec<String> = Vec::new();
     let words = spec.product_ldflags();

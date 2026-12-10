@@ -724,7 +724,7 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
         );
     }
     let effective_engine = engine_decision.engine;
-    let engine_fallback_reason = engine_decision.fallback_reason;
+    let mut engine_fallback_reason = engine_decision.fallback_reason;
     if let Some(err) = engine_decision.invalid_input_error {
         if !opts.dry_run {
             let resolved_scheme = if !scheme_early.trim().is_empty() {
@@ -808,78 +808,95 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
             },
         ))
         .await;
-        return match res {
+        match res {
             Ok(mut val) => {
-                if let (Some(rcfg), Some((rp, xb, sv, false))) = (&cli_spm_cfg, &cli_spm_ctx) {
-                    let outcome = remote_spm_cache::save_bare_spm_cache_best_effort(
-                        &cache_base,
-                        &dd_dir,
-                        Some(rp.as_path()),
-                        xb,
-                        sv,
-                        &remote_spm_cache::SpmCacheTrustLevel::LocalDev,
-                        Some(rcfg),
-                        false,
-                    )
-                    .await;
-                    record_save_outcome(&mut cli_spm_report, outcome);
+                if let Some(inv_fallback_reason) = evaluate_direct_post_build_invariants(
+                    opts.engine,
+                    &opts.mode,
+                    opts.dry_run,
+                    &mut val,
+                ) {
+                    engine_fallback_reason = Some(inv_fallback_reason);
+                } else {
+                    if val["status"].as_str() == Some("succeeded")
+                        && let (Some(rcfg), Some((rp, xb, sv, false))) =
+                            (&cli_spm_cfg, &cli_spm_ctx)
+                    {
+                        let outcome = remote_spm_cache::save_bare_spm_cache_best_effort(
+                            &cache_base,
+                            &dd_dir,
+                            Some(rp.as_path()),
+                            xb,
+                            sv,
+                            &remote_spm_cache::SpmCacheTrustLevel::LocalDev,
+                            Some(rcfg),
+                            false,
+                        )
+                        .await;
+                        record_save_outcome(&mut cli_spm_report, outcome);
+                    }
+                    attach_cli_spm_report(&mut val, &cli_spm_report);
+                    attach_prereq_warnings(&mut val, &prereq_warnings);
+                    return Ok(val);
                 }
-                attach_cli_spm_report(&mut val, &cli_spm_report);
-                attach_prereq_warnings(&mut val, &prereq_warnings);
-                Ok(val)
             }
             Err(err) => {
-                let msg = format!("{err:#}");
-                let effective_direct_scheme =
-                    failed_direct_build_scheme(&effective_direct_scheme, &err);
-                if !opts.dry_run {
-                    let failed_cw = json!({
-                        "status": "failed",
-                        "engine": "direct",
-                        "scheme": effective_direct_scheme,
-                        "worktree": repo_real,
-                        "cache_base": cache_base,
-                        "error": msg,
-                        "recorded_at_unix": chrono::Utc::now().timestamp(),
-                    });
-                    let _ = crate::cache_explain::write_cache_why_record(&work_dir, &failed_cw);
-                }
-                if xcloom_asc::KeychainExportError::find(&err).is_some()
-                    || xcloom_direct::DirectInvalidInputError::find(&err).is_some()
-                    || super::RemoteCacheUnreachable::find(&err).is_some()
-                {
-                    return Err(err);
-                }
-                let is_prebuild_policy_err = msg.contains("XCLOOM-DIRECT-SIGNING")
-                    || msg.contains("XCLOOM-DIRECT-UNSUPPORTED");
-                if is_prebuild_policy_err {
-                    Err(anyhow::Error::new(LocalPipelineEngineError::new(
-                        LocalBuildEngine::Direct,
-                        None,
-                        err,
-                    )))
+                if let Some(inv_fb) = DirectInvariantFallbackError::find(&err) {
+                    engine_fallback_reason = Some(inv_fb.reason.clone());
                 } else {
-                    let diagnostics = extract_direct_engine_diagnostics(&msg, Some(&repo_real), 50);
-                    let mut out = json!({
-                        "ok": false,
-                        "build_id": "local_direct",
-                        "status": "failed",
-                        "mode": opts.mode,
-                        "engine": "direct",
-                        "engine_requested": opts.engine.as_str(),
-                        "engine_fallback_reason": Value::Null,
-                        "scheme": effective_direct_scheme,
-                        "platform": platform_early.as_str(),
-                        "total_seconds": t_start.elapsed().as_secs_f64(),
-                        "diagnostics": diagnostics,
-                        "warnings": [],
-                        "error": msg,
-                    });
-                    attach_prereq_warnings(&mut out, &prereq_warnings);
-                    Ok(out)
+                    let msg = format!("{err:#}");
+                    let effective_direct_scheme =
+                        failed_direct_build_scheme(&effective_direct_scheme, &err);
+                    if !opts.dry_run {
+                        let failed_cw = json!({
+                            "status": "failed",
+                            "engine": "direct",
+                            "scheme": effective_direct_scheme,
+                            "worktree": repo_real,
+                            "cache_base": cache_base,
+                            "error": msg,
+                            "recorded_at_unix": chrono::Utc::now().timestamp(),
+                        });
+                        let _ = crate::cache_explain::write_cache_why_record(&work_dir, &failed_cw);
+                    }
+                    if xcloom_asc::KeychainExportError::find(&err).is_some()
+                        || xcloom_direct::DirectInvalidInputError::find(&err).is_some()
+                        || super::RemoteCacheUnreachable::find(&err).is_some()
+                    {
+                        return Err(err);
+                    }
+                    let is_prebuild_policy_err = msg.contains("XCLOOM-DIRECT-SIGNING")
+                        || msg.contains("XCLOOM-DIRECT-UNSUPPORTED");
+                    if is_prebuild_policy_err {
+                        return Err(anyhow::Error::new(LocalPipelineEngineError::new(
+                            LocalBuildEngine::Direct,
+                            None,
+                            err,
+                        )));
+                    } else {
+                        let diagnostics =
+                            extract_direct_engine_diagnostics(&msg, Some(&repo_real), 50);
+                        let mut out = json!({
+                            "ok": false,
+                            "build_id": "local_direct",
+                            "status": "failed",
+                            "mode": opts.mode,
+                            "engine": "direct",
+                            "engine_requested": opts.engine.as_str(),
+                            "engine_fallback_reason": Value::Null,
+                            "scheme": effective_direct_scheme,
+                            "platform": platform_early.as_str(),
+                            "total_seconds": t_start.elapsed().as_secs_f64(),
+                            "diagnostics": diagnostics,
+                            "warnings": [],
+                            "error": msg,
+                        });
+                        attach_prereq_warnings(&mut out, &prereq_warnings);
+                        return Ok(out);
+                    }
                 }
             }
-        };
+        }
     }
 
     if reuse_request.is_none() {
@@ -980,6 +997,175 @@ fn failed_direct_build_scheme(scheme: &str, err: &anyhow::Error) -> String {
     xcloom_direct::DirectBuildTarget::find(err)
         .map(|t| t.name.clone())
         .unwrap_or_default()
+}
+
+/// Typed error returned by `direct.rs` when single-sided bundle invariants fail under
+/// `--engine auto` BEFORE CAS publishing, `cache_why` recording, `--archive-out` commit, or IPA
+/// export, so `run_local_pipeline_inner` falls back cleanly to `xcodebuild`.
+#[derive(Debug)]
+pub(super) struct DirectInvariantFallbackError {
+    pub(super) reason: String,
+}
+
+impl std::fmt::Display for DirectInvariantFallbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for DirectInvariantFallbackError {}
+
+impl DirectInvariantFallbackError {
+    pub(super) fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    pub(super) fn find(err: &anyhow::Error) -> Option<&Self> {
+        err.chain().find_map(|c| c.downcast_ref::<Self>())
+    }
+}
+
+/// Mark a Direct Engine build JSON report failed with `bundle_invariant_failed` while preserving
+/// the `.app` path on disk for inspection under explicit `--engine direct`.
+pub(super) fn mark_direct_report_invariant_failed(
+    val: &mut Value,
+    report: Option<&xcloom_pack::BundleInvariantsReport>,
+    message: &str,
+) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert("ok".into(), json!(false));
+    obj.insert("status".into(), json!("failed"));
+    obj.insert(
+        "error".into(),
+        json!({
+            "code": "bundle_invariant_failed",
+            "message": message,
+            "exit_code": 1,
+        }),
+    );
+    if let Some(rep) = report {
+        obj.insert(
+            "bundle_invariants".into(),
+            serde_json::to_value(rep).unwrap_or(Value::Null),
+        );
+    }
+    let warnings = obj
+        .entry("warnings".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = warnings.as_array_mut() {
+        if let Some(rep) = report {
+            for v in &rep.violations {
+                arr.push(Value::String(format!(
+                    "bundle invariant {} ({}): {}",
+                    v.rule_id, v.bundle, v.detail
+                )));
+            }
+        } else {
+            arr.push(Value::String(message.to_string()));
+        }
+    }
+}
+
+/// Run single-sided bundle invariants (`INV-001`..`INV-011`) on a Direct Engine `.app` bundle
+/// in `build` mode (`archive` mode validates inside `direct.rs` while the archive is still staged,
+/// before committing `--archive-out` or exporting an `.ipa`).
+///
+/// - Under `--engine auto`: any violation, missing `.app`, or unreadable bundle removes the broken
+///   `.app` (when present) and returns `Some(reason)` so the pipeline falls back cleanly to
+///   `xcodebuild`.
+/// - Under `--engine direct`: preserves the `.app` on disk for diagnosis, attaches
+///   `bundle_invariants`, and marks the report failed (`ok: false`, `status: "failed"`,
+///   `error.code: "bundle_invariant_failed"`).
+pub(super) fn evaluate_direct_post_build_invariants(
+    engine_requested: LocalBuildEngine,
+    mode: &str,
+    dry_run: bool,
+    val: &mut Value,
+) -> Option<String> {
+    if dry_run || mode == "archive" || val["status"].as_str() != Some("succeeded") {
+        return None;
+    }
+    // Already verified pre-publish inside `direct.rs` when `bundle_invariants` is populated.
+    if val
+        .get("bundle_invariants")
+        .and_then(|v| v.get("ok"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
+    let Some(app_path_str) = val["app_path"].as_str().filter(|s| !s.trim().is_empty()) else {
+        let msg = "direct post-build invariant failed: Direct build succeeded without an app_path"
+            .to_string();
+        if engine_requested == LocalBuildEngine::Auto {
+            return Some(msg);
+        }
+        mark_direct_report_invariant_failed(val, None, &msg);
+        return None;
+    };
+    let app_path = PathBuf::from(app_path_str);
+    let expects_app_bundle = app_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    if !expects_app_bundle {
+        if app_path.exists() {
+            return None;
+        }
+        let msg = format!(
+            "direct post-build invariant failed: Direct build output missing at {}",
+            app_path.display()
+        );
+        if engine_requested == LocalBuildEngine::Auto {
+            return Some(msg);
+        }
+        mark_direct_report_invariant_failed(val, None, &msg);
+        return None;
+    }
+    if !app_path.is_dir() {
+        let msg = format!(
+            "direct post-build invariant failed: expected .app bundle directory missing at {}",
+            app_path.display()
+        );
+        if engine_requested == LocalBuildEngine::Auto {
+            return Some(msg);
+        }
+        mark_direct_report_invariant_failed(val, None, &msg);
+        return None;
+    }
+    match xcloom_pack::check_bundle_invariants(&app_path) {
+        Ok(rep) if rep.ok => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "bundle_invariants".into(),
+                    serde_json::to_value(&rep).unwrap_or(Value::Null),
+                );
+            }
+            None
+        }
+        Ok(rep) => {
+            let msg = format!("direct post-build invariant failed: {}", rep.summary_line());
+            if engine_requested == LocalBuildEngine::Auto {
+                let _ = std::fs::remove_dir_all(&app_path);
+                return Some(msg);
+            }
+            mark_direct_report_invariant_failed(val, Some(&rep), &msg);
+            None
+        }
+        Err(err) => {
+            let msg = format!("direct post-build invariant check error: {err:#}");
+            if engine_requested == LocalBuildEngine::Auto {
+                let _ = std::fs::remove_dir_all(&app_path);
+                return Some(msg);
+            }
+            mark_direct_report_invariant_failed(val, None, &msg);
+            None
+        }
+    }
 }
 
 #[cfg(test)]

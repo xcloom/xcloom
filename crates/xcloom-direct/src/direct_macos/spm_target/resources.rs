@@ -278,21 +278,23 @@ pub(in crate::direct_macos) fn validate_spm_bundle_resource_destinations(
     Ok(())
 }
 
-pub(super) struct SpmResourceBundleSpec<'a> {
-    pub(super) spec: &'a ResolvedSpmTarget,
-    pub(super) out_dir: &'a Path,
-    pub(super) expected_resource_bundle_name: &'a Option<String>,
-    pub(super) min_os: &'a str,
-    pub(super) device_families: &'a [String],
-    pub(super) has_swift_sources: bool,
+pub(in crate::direct_macos) struct SpmResourceBundleSpec<'a> {
+    pub(in crate::direct_macos) spec: &'a ResolvedSpmTarget,
+    pub(in crate::direct_macos) source_root: &'a Path,
+    pub(in crate::direct_macos) out_dir: &'a Path,
+    pub(in crate::direct_macos) expected_resource_bundle_name: &'a Option<String>,
+    pub(in crate::direct_macos) min_os: &'a str,
+    pub(in crate::direct_macos) device_families: &'a [String],
+    pub(in crate::direct_macos) has_swift_sources: bool,
 }
 
-pub(super) fn build_spm_resource_bundle(
+pub(in crate::direct_macos) fn build_spm_resource_bundle(
     bundle: &SpmResourceBundleSpec<'_>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<(Option<String>, Option<PathBuf>)> {
     let SpmResourceBundleSpec {
         spec,
+        source_root,
         out_dir,
         expected_resource_bundle_name,
         min_os,
@@ -314,7 +316,7 @@ pub(super) fn build_spm_resource_bundle(
             PbxResourceItem::XcAssets(_) => {}
             PbxResourceItem::XcStrings(p) => {
                 if p.is_file() {
-                    let _ = compile_xcstrings_cached(p, &spec.package_root, &bdir, ctx)?;
+                    let _ = compile_xcstrings_cached(p, source_root, &bdir, ctx)?;
                 }
             }
             PbxResourceItem::LocalizedFile { lang, path } => {
@@ -328,7 +330,7 @@ pub(super) fn build_spm_resource_bundle(
                         copy_spm_resource_dereferencing_symlinks(
                             path,
                             &lproj.join(fname),
-                            &spec.package_root,
+                            source_root,
                         )?;
                     }
                 }
@@ -349,11 +351,7 @@ pub(super) fn build_spm_resource_bundle(
                 } else if path.exists()
                     && let Some(fname) = path.file_name()
                 {
-                    copy_spm_resource_dereferencing_symlinks(
-                        path,
-                        &bdir.join(fname),
-                        &spec.package_root,
-                    )?;
+                    copy_spm_resource_dereferencing_symlinks(path, &bdir.join(fname), source_root)?;
                 }
             }
         }
@@ -362,7 +360,7 @@ pub(super) fn build_spm_resource_bundle(
         if cp.exists()
             && let Some(fname) = cp.file_name()
         {
-            copy_spm_resource_dereferencing_symlinks(cp, &bdir.join(fname), &spec.package_root)?;
+            copy_spm_resource_dereferencing_symlinks(cp, &bdir.join(fname), source_root)?;
         }
     }
     let mut gen_sym: Option<PathBuf> = None;
@@ -370,7 +368,7 @@ pub(super) fn build_spm_resource_bundle(
         let act = compile_xcassets_actool_cached(
             &ActoolRequest {
                 catalogs: &xcassets,
-                source_root: &spec.package_root,
+                source_root,
                 dest_bundle_dir: Some(&bdir),
                 min_os,
                 app_icon_name: None,
@@ -388,23 +386,25 @@ pub(super) fn build_spm_resource_bundle(
     }
     if !ib_entries.is_empty() {
         let ib_module_name = spm_resource_bundle_stem(spec);
-        let _ = compile_ibtool_entries_cached(
+        let compiled = compile_ibtool_entries_to_cas(
             &ib_entries,
-            &spec.package_root,
-            &bdir,
+            source_root,
             &ib_module_name,
             min_os,
             device_families,
             ctx,
         )?;
+        materialize_ibtool_cas(&compiled, &bdir)?;
     }
-    if !metal_sources.is_empty() {
-        let _ = compile_metal_cached(&metal_sources, &spec.package_root, &bdir, min_os, ctx)?;
+    if let Some((_, cas_lib)) =
+        compile_metal_to_cas(&metal_sources, &BTreeMap::new(), source_root, min_os, ctx)?
+    {
+        materialize_metal_cas(&cas_lib, &bdir)?;
     }
     if !spec.core_data_models.is_empty() {
         let _ = compile_momc_cached(
             &spec.core_data_models,
-            &spec.package_root,
+            source_root,
             &bdir,
             &spec.module_name,
             min_os,
@@ -412,19 +412,17 @@ pub(super) fn build_spm_resource_bundle(
         )?;
     }
     if !spec.core_data_mapping_models.is_empty() {
-        compile_mapc_cached(
-            &spec.core_data_mapping_models,
-            &spec.package_root,
-            &bdir,
-            ctx,
-        )?;
+        compile_mapc_cached(&spec.core_data_mapping_models, source_root, &bdir, ctx)?;
     }
-    let binfo = build_spm_resource_bundle_info_plist(
+    let binfo = build_spm_resource_bundle_info_plist_from_manifest(
+        &spec.package_identity,
         &spec.package_name,
         &spec.name,
         min_os,
         device_families,
-        tc,
+        tc.platform,
+        &tc.host_os_build,
+        &tc.sdk_manifest,
     );
     write_bundle_info_plist_file(&bdir.join("Info.plist"), &binfo, tc.platform, None)?;
     Ok((Some(bname.clone()), gen_sym))
@@ -530,6 +528,7 @@ mod tests {
         let err_missing = build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_xib,
+                source_root: &pkg_root,
                 out_dir: &out_dir,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -623,6 +622,7 @@ fi
         let (built_name, gen_sym) = build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_full,
+                source_root: &pkg_root,
                 out_dir: &out_dir,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -676,6 +676,7 @@ fi
         build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_full,
+                source_root: &pkg_root,
                 out_dir: &out_dir_2,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -711,6 +712,7 @@ fi
         build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_other_mod,
+                source_root: &pkg_root,
                 out_dir: &out_dir_mod,
                 expected_resource_bundle_name: &hy_bname,
                 min_os: "17.0",
@@ -738,6 +740,7 @@ fi
         build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_xib,
+                source_root: &pkg_root,
                 out_dir: &out_dir_os,
                 expected_resource_bundle_name: &bname,
                 min_os: "18.0",
@@ -767,6 +770,7 @@ fi
         build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_xib,
+                source_root: &pkg_root,
                 out_dir: &out_dir_dev,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -808,6 +812,7 @@ fi
         let err_fail = build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_xib,
+                source_root: &pkg_root,
                 out_dir: &out_dir_3,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -837,6 +842,7 @@ fi
         let err_empty = build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_xib,
+                source_root: &pkg_root,
                 out_dir: &out_dir_3,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -860,6 +866,7 @@ fi
         build_spm_resource_bundle(
             &SpmResourceBundleSpec {
                 spec: &spec_xib,
+                source_root: &pkg_root,
                 out_dir: &out_dir_3,
                 expected_resource_bundle_name: &bname,
                 min_os: "17.0",
@@ -887,6 +894,7 @@ fi
             let err_esc = build_spm_resource_bundle(
                 &SpmResourceBundleSpec {
                     spec: &spec_esc,
+                    source_root: &pkg_root,
                     out_dir: &out_dir_3,
                     expected_resource_bundle_name: &bname,
                     min_os: "17.0",

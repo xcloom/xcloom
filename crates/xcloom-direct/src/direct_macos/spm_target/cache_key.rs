@@ -32,9 +32,11 @@ pub(in crate::direct_macos) fn compute_spm_target_cache_key(
 ) -> Result<(String, [u8; 32])> {
     let spec = inputs.spec;
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-direct-spm-mod-v22\0");
+    hasher.update(b"xcloom-direct-spm-mod-v23\0");
     hasher.update(inputs.tc_domain);
     hasher.update(inputs.xcode_product_build.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(spec.package_identity.as_bytes());
     hasher.update(b"\0");
     hasher.update(spec.package_name.as_bytes());
     hasher.update(b"\0");

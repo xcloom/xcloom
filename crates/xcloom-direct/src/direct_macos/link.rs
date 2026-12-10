@@ -973,6 +973,7 @@ pub(super) fn link_target_cached_direct_with_two_layer(
                 framework_bundle: dep_art.framework_bundle.clone(),
                 is_mergeable: dep_art.is_mergeable,
                 has_cxx: dep_art.has_cxx,
+                has_swift: dep_art.swiftmodule_dir.is_some(),
                 is_appex_or_app,
                 dynamic_export_digest: dep_art.dynamic_export_digest,
             });
@@ -1994,6 +1995,7 @@ mod tests {
             legacy_target: None,
             header_search_dirs: Vec::new(),
             system_frameworks: Vec::new(),
+            weak_system_frameworks: Vec::new(),
             system_libraries: Vec::new(),
             xcframeworks: Vec::new(),
             dependency_target_ids: Vec::new(),
@@ -2633,6 +2635,7 @@ mod tests {
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
             system_frameworks: Vec::new(),
+            weak_system_frameworks: Vec::new(),
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
@@ -2678,6 +2681,7 @@ mod tests {
                     framework_bundle: None,
                     is_mergeable: false,
                     has_cxx: true,
+                    has_swift: false,
                     is_appex_or_app: false,
                     dynamic_export_digest: None,
                 }]

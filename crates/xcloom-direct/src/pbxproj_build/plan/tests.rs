@@ -828,6 +828,66 @@ fn synchronized_root_group_prunes_nested_local_swiftpm_package_dirs() {
 }
 
 #[test]
+fn sync_group_prunes_docc_and_frameworks_phase_parses_weak_attribute() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("App/Documentation.docc")).unwrap();
+    fs::write(root.join("App/App.swift"), "struct App {}\n").unwrap();
+    fs::write(root.join("App/Documentation.docc/Guide.md"), "# Guide\n").unwrap();
+    let xp_dir = root.join("Demo.xcodeproj");
+    fs::create_dir_all(&xp_dir).unwrap();
+    let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+		ROOT = { isa = PBXProject; buildConfigurationList = P_CL; mainGroup = G_MAIN; targets = ( T_APP ); };
+		G_MAIN = { isa = PBXGroup; children = ( SG_APP, F_VK, F_UI ); sourceTree = "<group>"; };
+		SG_APP = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		F_VK = { isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VisionKit.framework; path = System/Library/Frameworks/VisionKit.framework; sourceTree = SDKROOT; };
+		F_UI = { isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		BF_VK = { isa = PBXBuildFile; fileRef = F_VK; settings = { ATTRIBUTES = ( Weak, ); }; };
+		BF_UI = { isa = PBXBuildFile; fileRef = F_UI; };
+		PH_SRC = { isa = PBXSourcesBuildPhase; files = (); };
+		PH_FW = { isa = PBXFrameworksBuildPhase; files = ( BF_VK, BF_UI ); };
+		T_APP = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = P_CL;
+			buildPhases = ( PH_SRC, PH_FW );
+			dependencies = ();
+			fileSystemSynchronizedGroups = ( SG_APP );
+			name = Demo;
+			productName = Demo;
+			productType = "com.apple.product-type.application";
+		};
+		P_CFG = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = Demo; PRODUCT_BUNDLE_IDENTIFIER = com.example.demo; TARGETED_DEVICE_FAMILY = "1,2,6,7"; }; name = Debug; };
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    fs::write(xp_dir.join("project.pbxproj"), pbx).unwrap();
+
+    let proj = PbxProject::parse_xcodeproj_for_platform(
+        &xp_dir,
+        "Debug",
+        ApplePlatform::IosSimulator,
+        Some("27.2"),
+    )
+    .unwrap();
+    let app = &proj.targets[0];
+    assert_eq!(app.system_frameworks, vec!["UIKit".to_string()]);
+    assert_eq!(app.weak_system_frameworks, vec!["VisionKit".to_string()]);
+    assert!(
+        !app.resources
+            .iter()
+            .any(|r| format!("{r:?}").contains("Guide.md")),
+        ".docc documentation catalog must be pruned from synchronized group resources: {:?}",
+        app.resources
+    );
+}
+
+#[test]
 fn derived_source_packages_header_search_paths_remap_confined_and_reject_escapes() {
     let td = tempfile::tempdir().unwrap();
     let src_root = td.path().join("repo");
@@ -984,6 +1044,7 @@ fn partition_header_search_dirs_uses_target_srcroot_for_workspace_subprojects() 
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),

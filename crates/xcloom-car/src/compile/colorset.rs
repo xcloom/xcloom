@@ -4,9 +4,9 @@ use std::path::Path;
 
 use super::read_contents_json_if_regular;
 use super::rendition::{
-    build_istc_block, describe_appearances, entry_platform_matches, macos_idiom_priority,
-    parse_appearance_id, parse_size_class_id, resolve_entry_idiom, write_tlv, AppearanceSpec,
-    BuiltRendition, PlatformIdiom, RenditionKey, PART_COLOR,
+    build_istc_block, describe_appearances, macos_idiom_priority, parse_appearance_id,
+    parse_size_class_id, resolve_entry_idiom, write_tlv, AppearanceSpec, BuiltRendition,
+    PlatformIdiom, RenditionKey, PART_COLOR,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -35,8 +35,6 @@ struct ColorSpec {
     color_space: Option<String>,
     #[serde(default)]
     components: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default)]
-    platform: Option<String>,
     #[serde(default)]
     reference: Option<String>,
 }
@@ -137,9 +135,12 @@ pub(super) fn compile_colorset(
         let Some(ref spec) = entry.color else {
             continue;
         };
-        if !entry_platform_matches(spec.platform.as_deref(), canonical_platform) {
-            continue;
-        }
+        // Note: Xcode's `actool` filters colorset entries by `entry.idiom` (above), NOT by
+        // `color.platform`: `"idiom": "universal"` with `"color": {"platform": "osx", "reference":
+        // "systemBlueColor"}` is compiled into iOS `Assets.car` using the target platform's system
+        // color table, while genuinely unsupported cross-platform references (e.g. macOS-only
+        // `windowBackgroundColor` on iOS) return `None` from `resolve_system_color` below and fail
+        // closed via `unsupported` rather than being silently dropped.
         let Some(appearance) = parse_appearance_id(&entry.appearances, canonical_platform) else {
             unsupported.push(format!(
                 "{logical_name}: appearance variant [{}] is not supported; left out",

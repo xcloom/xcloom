@@ -45,28 +45,17 @@ pub(super) struct SimulatorEmbeddedEntitlements {
     pub(super) der_sha256: [u8; 32],
 }
 
-fn expand_team_identifier_prefix_value(val: &PlistValue, team_prefix: &str) -> PlistValue {
+fn map_plist_strings(val: &PlistValue, f: &impl Fn(&str) -> String) -> PlistValue {
     match val {
-        PlistValue::String(s) => PlistValue::String(
-            s.replace("$(TeamIdentifierPrefix)", team_prefix)
-                .replace("${TeamIdentifierPrefix}", team_prefix),
-        ),
-        PlistValue::Array(items) => PlistValue::Array(
-            items
-                .iter()
-                .map(|v| expand_team_identifier_prefix_value(v, team_prefix))
+        PlistValue::String(s) => PlistValue::String(f(s)),
+        PlistValue::Array(items) => {
+            PlistValue::Array(items.iter().map(|v| map_plist_strings(v, f)).collect())
+        }
+        PlistValue::Dictionary(dict) => PlistValue::Dictionary(
+            dict.iter()
+                .map(|(k, v)| (k.clone(), map_plist_strings(v, f)))
                 .collect(),
         ),
-        PlistValue::Dictionary(dict) => {
-            let mut out = Dictionary::new();
-            for (k, v) in dict {
-                out.insert(
-                    k.clone(),
-                    expand_team_identifier_prefix_value(v, team_prefix),
-                );
-            }
-            PlistValue::Dictionary(out)
-        }
         other => other.clone(),
     }
 }
@@ -146,8 +135,30 @@ pub(super) fn resolve_host_simulator_keychain_team() -> Option<String> {
     None
 }
 
+fn is_macos_only_security_entitlement(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("com.apple.security.") else {
+        return false;
+    };
+    matches!(rest, "app-sandbox" | "print")
+        || [
+            "assets.",
+            "automation.",
+            "cs.",
+            "device.",
+            "files.",
+            "network.",
+            "personal-information.",
+            "temporary-exception.",
+        ]
+        .iter()
+        .any(|p| rest.starts_with(p))
+}
+
 /// Resolve expanded XML + DER Mach-O entitlements for an `ApplePlatform::IosSimulator` executable
-/// target whenever `CODE_SIGN_ENTITLEMENTS` (or inline entitlements) are configured.
+/// target. Real `xcodebuild` embeds `__TEXT,__entitlements` + `__TEXT,__ents_der` containing at
+/// least `application-identifier` on every linked simulator app/watch-app/appex even when
+/// `CODE_SIGN_ENTITLEMENTS` is unset, while stripping macOS-only App Sandbox / Hardened Runtime
+/// `com.apple.security.*` keys from shared multiplatform `.entitlements` files.
 pub(super) fn resolve_simulator_embedded_entitlements(
     target: &ResolvedPbxTarget,
     effective_team: &str,
@@ -157,10 +168,8 @@ pub(super) fn resolve_simulator_embedded_entitlements(
     if platform != ApplePlatform::IosSimulator {
         return Ok(None);
     }
-    let Some(explicit) = resolve_target_explicit_entitlements(target)? else {
-        return Ok(None);
-    };
-    if explicit.is_empty() {
+    let explicit = resolve_target_explicit_entitlements(target)?.unwrap_or_default();
+    if explicit.is_empty() && bundle_id.trim().is_empty() {
         return Ok(None);
     }
     let eff_team = if !effective_team.trim().is_empty() {
@@ -178,9 +187,15 @@ pub(super) fn resolve_simulator_embedded_entitlements(
     let team_prefix = format!("{eff_team}.");
     let mut with_team = Dictionary::new();
     for (k, v) in &expanded {
+        if is_macos_only_security_entitlement(k) {
+            continue;
+        }
         with_team.insert(
             k.clone(),
-            expand_team_identifier_prefix_value(v, &team_prefix),
+            map_plist_strings(v, &|s| {
+                s.replace("$(TeamIdentifierPrefix)", &team_prefix)
+                    .replace("${TeamIdentifierPrefix}", &team_prefix)
+            }),
         );
     }
     expanded = with_team;
@@ -275,59 +290,38 @@ pub(super) fn collect_candidate_profiles(
     Ok(out)
 }
 
-fn expand_product_bundle_id_value(val: &PlistValue, bundle_id: &str) -> PlistValue {
-    match val {
-        PlistValue::String(s) => PlistValue::String(
-            s.replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle_id)
-                .replace("${PRODUCT_BUNDLE_IDENTIFIER}", bundle_id),
-        ),
-        PlistValue::Array(items) => PlistValue::Array(
-            items
-                .iter()
-                .map(|v| expand_product_bundle_id_value(v, bundle_id))
-                .collect(),
-        ),
-        PlistValue::Dictionary(dict) => {
-            let mut out = Dictionary::new();
-            for (k, v) in dict {
-                out.insert(k.clone(), expand_product_bundle_id_value(v, bundle_id));
-            }
-            PlistValue::Dictionary(out)
-        }
-        other => other.clone(),
-    }
-}
-
 fn expand_explicit_entitlements_dict(
     explicit: &Dictionary,
     profile: Option<&ProvisioningProfileMeta>,
     eff_team: &str,
     bundle_id: &str,
 ) -> Dictionary {
-    let mut with_bid = Dictionary::new();
-    for (k, v) in explicit {
-        with_bid.insert(k.clone(), expand_product_bundle_id_value(v, bundle_id));
-    }
+    let prefix = if !eff_team.is_empty() && profile.is_none() {
+        Some(format!("{eff_team}."))
+    } else {
+        None
+    };
+    let with_bid: Dictionary = explicit
+        .iter()
+        .map(|(k, v)| {
+            let mapped = map_plist_strings(v, &|s| {
+                let mut out = s
+                    .replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle_id)
+                    .replace("${PRODUCT_BUNDLE_IDENTIFIER}", bundle_id)
+                    .replace("$(CFBundleIdentifier)", bundle_id)
+                    .replace("${CFBundleIdentifier}", bundle_id);
+                if let Some(ref p) = prefix {
+                    out = out
+                        .replace("$(AppIdentifierPrefix)", p)
+                        .replace("${AppIdentifierPrefix}", p);
+                }
+                out
+            });
+            (k.clone(), mapped)
+        })
+        .collect();
     if let Some(pm) = profile {
         expand_entitlements_app_identifier_prefix(&with_bid, pm)
-    } else if !eff_team.is_empty() {
-        let fallback_pm = ProvisioningProfileMeta {
-            raw_bytes: Vec::new(),
-            uuid: String::new(),
-            name: String::new(),
-            team_id: eff_team.to_string(),
-            app_id_prefix: eff_team.to_string(),
-            app_id_pattern: String::new(),
-            bundle_id_pattern: String::new(),
-            creation_unix: None,
-            expiration_unix: 0,
-            cert_sha256s: Vec::new(),
-            provisioned_udids: Vec::new(),
-            provisions_all_devices: false,
-            profile_channel: ProfileChannel::Development,
-            entitlements: Dictionary::new(),
-        };
-        expand_entitlements_app_identifier_prefix(&with_bid, &fallback_pm)
     } else {
         with_bid
     }

@@ -717,6 +717,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
                 }
             } else if rest == "UISupportedInterfaceOrientations"
                 || rest.starts_with("UISupportedInterfaceOrientations_")
+                || rest == "UIRequiredDeviceCapabilities"
             {
                 // Xcode maps `INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad` and `_iPhone`
                 // to the device-modifier Info.plist keys `~ipad` and `~iphone`.
@@ -913,7 +914,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
                 "watchos" | "watchsimulator" => (&[4], 4),
                 "appletvos" | "appletvsimulator" => (&[3], 3),
                 "xros" | "xrsimulator" => (&[7], 7),
-                _ => (&[1, 2, 6], 1),
+                _ => (&[1, 2], 1),
             };
         match family_setting {
             Some(raw) => {

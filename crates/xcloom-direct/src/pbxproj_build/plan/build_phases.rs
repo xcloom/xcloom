@@ -25,6 +25,7 @@ pub(super) struct TargetPhaseInputs {
     pub(super) shell_script_phases: Vec<PbxShellScriptPhase>,
     pub(super) xcframeworks: Vec<PathBuf>,
     pub(super) system_frameworks: Vec<String>,
+    pub(super) weak_system_frameworks: Vec<String>,
     pub(super) system_libraries: Vec<String>,
     pub(super) dep_embed_subdirs: BTreeMap<String, AppexEmbedSubdir>,
     pub(super) dep_keep_headers: Vec<String>,
@@ -279,6 +280,7 @@ impl ProjectIndex<'_> {
         let mut shell_script_phases = Vec::new();
         let mut xcframeworks = Vec::new();
         let mut system_frameworks = Vec::new();
+        let mut weak_system_frameworks = Vec::new();
         let mut system_libraries = Vec::new();
         let mut dep_embed_subdirs: BTreeMap<String, AppexEmbedSubdir> = BTreeMap::new();
         let mut dep_keep_headers: Vec<String> = Vec::new();
@@ -779,8 +781,14 @@ impl ProjectIndex<'_> {
                                         xcframeworks.push(fpath.clone());
                                     }
                                 } else if ext == "framework" && !stem.is_empty() {
-                                    if !system_frameworks.iter().any(|f| f == stem) {
-                                        system_frameworks.push(stem.to_string());
+                                    let is_weak = bf_has_attribute(bf_obj, "Weak");
+                                    let dest = if is_weak {
+                                        &mut weak_system_frameworks
+                                    } else {
+                                        &mut system_frameworks
+                                    };
+                                    if !dest.iter().any(|f| f == stem) {
+                                        dest.push(stem.to_string());
                                     }
                                 } else if matches!(ext, "tbd" | "dylib" | "a") {
                                     let lib = stem.strip_prefix("lib").unwrap_or(stem);
@@ -868,16 +876,9 @@ impl ProjectIndex<'_> {
                                     } else if copy_dest
                                         == Some(CopyFilesEmbedDestination::Frameworks)
                                     {
-                                        let removes_headers = bf_obj
-                                            .as_dict()
-                                            .and_then(|d| d.get("settings"))
-                                            .and_then(|s| s.get_array("ATTRIBUTES"))
-                                            .is_some_and(|a| {
-                                                a.iter().any(|v| {
-                                                    v.as_str() == Some("RemoveHeadersOnCopy")
-                                                })
-                                            });
-                                        if !removes_headers && !dep_keep_headers.contains(dep_tid) {
+                                        if !bf_has_attribute(bf_obj, "RemoveHeadersOnCopy")
+                                            && !dep_keep_headers.contains(dep_tid)
+                                        {
                                             dep_keep_headers.push(dep_tid.clone());
                                         }
                                     } else if copy_dest
@@ -1027,6 +1028,7 @@ impl ProjectIndex<'_> {
                 shell_script_phases,
                 xcframeworks,
                 system_frameworks,
+                weak_system_frameworks,
                 system_libraries,
                 dep_embed_subdirs,
                 dep_keep_headers,
@@ -1036,6 +1038,14 @@ impl ProjectIndex<'_> {
             phase_header_dirs,
         ))
     }
+}
+
+fn bf_has_attribute(bf_obj: &PbxValueRef<'_>, attr: &str) -> bool {
+    bf_obj
+        .as_dict()
+        .and_then(|d| d.get("settings"))
+        .and_then(|s| s.get_array("ATTRIBUTES"))
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(attr)))
 }
 
 /// Standard bundle embed destination recognized from a `PBXCopyFilesBuildPhase`.

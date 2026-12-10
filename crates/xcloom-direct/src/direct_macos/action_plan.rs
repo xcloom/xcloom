@@ -549,7 +549,13 @@ impl ToolchainFacts {
             swift_version: tc.swift_version.clone(),
             clang_version: tc.clang_version.clone(),
             tc_domain,
-            swift_concurrency_min_target: tc.sdk_manifest.swift_concurrency_min_target.clone(),
+            swift_concurrency_min_target: tc
+                .sdk_manifest
+                .swift_compat_not_needed_starting_in
+                .values()
+                .chain(tc.sdk_manifest.swift_concurrency_min_target.iter())
+                .max_by_key(|v| super::parse_os_version_strict(v).unwrap_or((0, 0, 0)))
+                .cloned(),
             frontend_plugin_args: tc.frontend_plugin_args.clone(),
             session_file: session_file.filter(|p| p.is_file()).map(Path::to_path_buf),
             has_swift_frontend: tc.swift_frontend_bin.is_some(),

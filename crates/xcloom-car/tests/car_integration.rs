@@ -3145,7 +3145,10 @@ fn colorset_known_system_colors_compile_and_unknown_deduplicates_with_structured
         .expect("label dark rendition");
     assert_eq!(label_dark.color_components, Some([1.0, 1.0, 1.0, 1.0]));
 
-    // 2. Known macOS system color (`controlAccentColor`) compiles on macOS and is filtered on iOS.
+    // 2. macOS-idiom (`"idiom": "mac"`) system color entries are filtered out on iOS; `"idiom":
+    //    "universal"` with `"color.platform": "osx"` matches real `actool` (compiles when the
+    //    system color name exists on the target platform, and fails closed as unsupported when
+    //    it is macOS-only like `windowBackgroundColor` rather than silently dropping it).
     let mac_only = tmp.path().join("MacOnly.xcassets");
     let mac_col = mac_only.join("macAccent.colorset");
     fs::create_dir_all(&mac_col).unwrap();
@@ -3158,8 +3161,7 @@ fn colorset_known_system_colors_compile_and_unknown_deduplicates_with_structured
         mac_col.join("Contents.json"),
         r#"{
           "colors": [
-            {"idiom": "mac", "color": {"platform": "osx", "reference": "controlAccentColor"}},
-            {"idiom": "universal", "color": {"platform": "osx", "reference": "windowBackgroundColor"}}
+            {"idiom": "mac", "color": {"platform": "osx", "reference": "controlAccentColor"}}
           ],
           "info": {"author": "xcode", "version": 1}
         }"#,
@@ -3170,12 +3172,12 @@ fn colorset_known_system_colors_compile_and_unknown_deduplicates_with_structured
         tmp.path().join("mac_filtered"),
         &CompileXcassetsOptions::ios("17.0"),
     )
-    .expect("macOS-only system color references must be filtered on iOS");
+    .expect("macOS-idiom system color references must be filtered on iOS");
     assert_eq!(filtered.rendition_count, 0);
     assert!(filtered.unsupported_assets.is_empty());
     assert!(
         !filtered.car_path.exists(),
-        "platform-filtered 0-rendition catalog must not write Assets.car"
+        "idiom-filtered 0-rendition catalog must not write Assets.car"
     );
 
     let mac_compiled = compile_xcassets(
@@ -3186,6 +3188,72 @@ fn colorset_known_system_colors_compile_and_unknown_deduplicates_with_structured
     .expect("macOS system colors must compile on macOS");
     assert_eq!(mac_compiled.rendition_count, 1);
     assert!(mac_compiled.car_path.exists());
+
+    // Universal idiom with `color.platform = "osx"` and a shared system color (`systemBlueColor`,
+    // as in Pulse Demo's AccentColor.colorset) compiles on iOS just like `actool`.
+    let osx_shared = tmp.path().join("OsxShared.xcassets");
+    let osx_shared_col = osx_shared.join("AccentColor.colorset");
+    fs::create_dir_all(&osx_shared_col).unwrap();
+    fs::write(
+        osx_shared.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    fs::write(
+        osx_shared_col.join("Contents.json"),
+        r#"{
+          "colors": [
+            {"idiom": "universal", "color": {"platform": "osx", "reference": "systemBlueColor"}},
+            {
+              "idiom": "universal",
+              "appearances": [{"appearance": "luminosity", "value": "dark"}],
+              "color": {"platform": "osx", "reference": "systemBlueColor"}
+            }
+          ],
+          "info": {"author": "xcode", "version": 1}
+        }"#,
+    )
+    .unwrap();
+    let osx_shared_out = compile_xcassets(
+        &osx_shared,
+        tmp.path().join("osx_shared_ios"),
+        &CompileXcassetsOptions::ios("17.0"),
+    )
+    .expect("universal idiom osx-tagged systemBlueColor must compile on iOS");
+    assert_eq!(osx_shared_out.rendition_count, 2);
+    assert!(osx_shared_out.unsupported_assets.is_empty());
+    assert!(osx_shared_out.car_path.exists());
+
+    // Universal idiom with a macOS-only system color (`windowBackgroundColor`) must fail closed on
+    // iOS so the direct engine falls back to `actool` instead of silently dropping the color.
+    let osx_only_uni = tmp.path().join("OsxOnlyUni.xcassets");
+    let osx_only_uni_col = osx_only_uni.join("WindowBg.colorset");
+    fs::create_dir_all(&osx_only_uni_col).unwrap();
+    fs::write(
+        osx_only_uni.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    fs::write(
+        osx_only_uni_col.join("Contents.json"),
+        r#"{
+          "colors": [
+            {"idiom": "universal", "color": {"platform": "osx", "reference": "windowBackgroundColor"}}
+          ],
+          "info": {"author": "xcode", "version": 1}
+        }"#,
+    )
+    .unwrap();
+    let osx_only_err = compile_xcassets(
+        &osx_only_uni,
+        tmp.path().join("osx_only_uni_ios"),
+        &CompileXcassetsOptions::ios("17.0"),
+    )
+    .expect_err("universal idiom macOS-only windowBackgroundColor must fail closed on iOS");
+    assert!(
+        is_unsupported_car_error(&osx_only_err),
+        "expected structured unsupported error, got: {osx_only_err:#}"
+    );
 
     // 3. Genuinely unknown system color reference across multiple appearances MUST:
     //    - fail closed with structured `UnsupportedAssetCatalogError` (`is_unsupported_car_error`, `car_error_code`),

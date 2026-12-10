@@ -1538,3 +1538,39 @@ live hot-reload loops, and the device-side `XCLoomResourceRouter` compiled into
     Xcode 26.x installations compare cleanly and fail closed via `BlockDrift::Removed` on the
     `darwin` Libtool block rather than failing as `Unreadable`, while a broken Xcode 27+
     installation missing `DarwinLibtool.xcspec` still fails closed as `Unreadable`.
+
+## Bundle Invariants, Duplicate Static SwiftPM Guard, and Platform Compatibility
+
+- **Single-sided bundle invariant gate (`crates/xcloom-pack/src/bundle_invariants.rs`,
+  `crates/xcloom-worker/src/local_pipeline/direct.rs`, `xcloom verify bundle-invariants`)**:
+  - Runs ten structural checks (`INV-001` through `INV-010`) on every Direct `.app` bundle without
+    requiring an `xcodebuild` reference: `CFBundleExecutable` Mach-O architecture/platform validity
+    (allowing macOS `Contents/MacOS/` shebang launchers while rejecting flat iOS scripts), required
+    `Info.plist` keys, nested `.appex` and Watch companion bundle ID prefixes, embedded
+    `.framework` Mach-O/plist layout, and `@rpath`/`@executable_path`/`@loader_path` resolution
+    using `(rpath, declaring_loader_dir)` pairs inherited from enclosing frameworks and the host
+    executable.
+  - Any violation fails Direct builds with `XCLOOM-BUNDLE-INVARIANT` (`bundle-invariant-failed`).
+    Under `--engine auto`, the worker removes stale `--out` / `.ipa` outputs and falls back to
+    `xcodebuild`; under `--engine direct`, it fails closed.
+- **Same-process duplicate static SwiftPM guard (`crates/xcloom-direct/src/spm_graph/resolve.rs`,
+  `crates/xcloom-direct/src/direct_macos/spm_build/mod.rs`)**:
+  - Builds a `SpmProductStaticImageMap` per dynamic consumer, treating both Xcode dynamic targets
+    (app, `.framework`, `.dylib`) and reached explicit `type: .dynamic` SwiftPM products
+    (`<Product>.framework`) as separate dynamic Mach-O images within each OS process while keeping
+    separate-process `.appex` and Watch companions in their own process scopes.
+  - Whenever two dynamic images in the same process absorb the same static SwiftPM target across
+    direct, transitive, or cross-package edges, Direct fails closed with
+    `spm-duplicate-static-product` so `--engine auto` falls back to `xcodebuild` (which lifts
+    shared static targets into dynamic products). Shared `.dynamic` products deduplicate to one
+    image and remain on Direct. SwiftPM module cache keys (`spm-mod-v23`) include
+    `package_identity`.
+- **Platform compatibility & `xcloom-car` colorset parity (`crates/xcloom-direct/src/direct_macos/eligibility.rs`,
+  `crates/xcloom-car/src/compile/colorset.rs`)**:
+  - Scheme targets whose `SUPPORTED_PLATFORMS` / `SDKROOT` exclude the requested build platform
+    emit `unsupported-platform-product` so `--engine auto` falls back cleanly instead of invoking
+    the wrong SDK.
+  - `xcloom-car` filters colorset entries by `entry.idiom` rather than `color.platform`, matching
+    `xcrun actool`: `"idiom": "universal"` entries with `"color": {"platform": "osx", ...}` resolve
+    shared system colors on iOS and fail closed via `XCLOOM-CAR-UNSUPPORTED` on macOS-only colors
+    such as `windowBackgroundColor`.

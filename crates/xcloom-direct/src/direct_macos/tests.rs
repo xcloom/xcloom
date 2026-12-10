@@ -463,6 +463,7 @@ fn simulator_embedded_entitlements_expands_cloudkit_xml_and_der_without_touching
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -522,6 +523,77 @@ fn simulator_embedded_entitlements_expands_cloudkit_xml_and_der_without_touching
     );
     // Matches Apple CoreEntitlements DER tag 0x70 + version 1 + context [16] 0xb0.
     assert_eq!(sim_ent.der_bytes[0], 0x70);
+
+    // Simulator target without CODE_SIGN_ENTITLEMENTS still emits minimal application-identifier;
+    // $(CFBundleIdentifier) expands, and macOS-only com.apple.security.* sandbox keys are stripped
+    // while com.apple.security.application-groups is preserved.
+    let ent_mp = td.path().join("Multi.entitlements");
+    fs::write(
+        &ent_mp,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.developer.ubiquity-kvstore-identifier</key><string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.files.user-selected.read-only</key><true/>
+  <key>com.apple.security.network.client</key><true/>
+  <key>com.apple.security.application-groups</key><array><string>group.$(CFBundleIdentifier)</string></array>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let mut mp_target = target.clone();
+    mp_target.code_sign_entitlements = Some(ent_mp.clone());
+    mp_target.build_settings.insert(
+        "CODE_SIGN_ENTITLEMENTS".into(),
+        ent_mp.display().to_string(),
+    );
+    let mp_ent = resolve_simulator_embedded_entitlements(
+        &mp_target,
+        "TEAM012345",
+        "app.sample.ios",
+        ApplePlatform::IosSimulator,
+    )
+    .unwrap()
+    .expect("multiplatform simulator target must produce embedded entitlements");
+    let mp_parsed: plist::Dictionary = plist::from_bytes(&mp_ent.xml_bytes).unwrap();
+    assert_eq!(
+        mp_parsed
+            .get("com.apple.developer.ubiquity-kvstore-identifier")
+            .and_then(|v| v.as_string()),
+        Some("TEAM012345.app.sample.ios")
+    );
+    assert!(!mp_parsed.contains_key("com.apple.security.app-sandbox"));
+    assert!(!mp_parsed.contains_key("com.apple.security.files.user-selected.read-only"));
+    assert!(!mp_parsed.contains_key("com.apple.security.network.client"));
+    assert_eq!(
+        mp_parsed
+            .get("com.apple.security.application-groups")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_string()),
+        Some("group.app.sample.ios")
+    );
+
+    let mut no_ent_target = target.clone();
+    no_ent_target.code_sign_entitlements = None;
+    no_ent_target
+        .build_settings
+        .remove("CODE_SIGN_ENTITLEMENTS");
+    let min_ent = resolve_simulator_embedded_entitlements(
+        &no_ent_target,
+        "TEAM012345",
+        "app.sample.watch",
+        ApplePlatform::IosSimulator,
+    )
+    .unwrap()
+    .expect("simulator executable without CODE_SIGN_ENTITLEMENTS must emit application-identifier");
+    let min_parsed: plist::Dictionary = plist::from_bytes(&min_ent.xml_bytes).unwrap();
+    assert_eq!(
+        min_parsed
+            .get("application-identifier")
+            .and_then(|v| v.as_string()),
+        Some("TEAM012345.app.sample.watch")
+    );
 }
 
 #[test]
@@ -573,6 +645,7 @@ fn target_supports_platform_filters_watchos_on_ios_simulator() {
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -4777,6 +4850,7 @@ fn run_script_cache_signature_invalidates_when_exported_build_settings_change() 
         shell_script_phases: vec![phase.clone()],
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -8267,6 +8341,7 @@ fn staged_framework_underlying_and_export_and_c_flags_respect_modules_and_pch() 
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -10866,6 +10941,7 @@ fn application_extension_api_only_sets_flags_and_separates_swift_and_c_cas_keys(
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -11598,6 +11674,18 @@ fn spm_target_deployment_target_honors_package_platforms_and_clamps_floor() {
         spm_build::resolve_spm_target_min_os(&spec, "17.0", ApplePlatform::IosSimulator, false),
         "17.0"
     );
+    // SDK ValidDeploymentTargets[0] (e.g. iOS 15.0 on Xcode 27) clamps older package floors.
+    spec.deployment_target = Some("13.0".into());
+    assert_eq!(
+        spm_build::resolve_spm_target_min_os_with_sdk_floor(
+            &spec,
+            "17.0",
+            ApplePlatform::IosSimulator,
+            true,
+            Some("15.0")
+        ),
+        "15.0"
+    );
 }
 
 #[cfg(unix)]
@@ -12164,7 +12252,7 @@ fn layer1_native_rules_subproject_merge_and_layer2_hybrid_delegation_preflight()
     assert!(is_direct_macos_supported_dep_product_type(
         "com.apple.product-type.application.on-demand-install-capable"
     ));
-    assert!(is_direct_macos_supported_dep_product_type(
+    assert!(!is_direct_macos_supported_dep_product_type(
         "com.apple.product-type.xpc-service"
     ));
     assert!(is_direct_macos_supported_dep_product_type(
@@ -12173,7 +12261,7 @@ fn layer1_native_rules_subproject_merge_and_layer2_hybrid_delegation_preflight()
     assert!(is_direct_macos_supported_dep_product_type(
         "com.apple.product-type.application.watchapp2"
     ));
-    assert!(is_direct_macos_supported_dep_product_type(
+    assert!(!is_direct_macos_supported_dep_product_type(
         "com.apple.product-type.watchkit2-extension"
     ));
     assert!(is_direct_macos_supported_dep_product_type(
@@ -12483,6 +12571,7 @@ fn product_types_app_clip_messages_xpc_and_ui_test_info_plist_and_layout_rules()
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -13240,6 +13329,7 @@ fn strip_style_and_deployment_postprocessing_semantics() {
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -13394,6 +13484,7 @@ fn app_info_plist_ls_requires_iphoneos_follows_xcode_27_generated_plists() {
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -13821,6 +13912,7 @@ fn asset_optimization_icon_resolution_and_bundle_resource_presence_checks() {
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -13924,6 +14016,7 @@ fn simulator_embedded_entitlements_uses_faketeamid_when_team_unset_and_reads_tar
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -15260,6 +15353,7 @@ fn apply_extra_build_settings_expands_inherited_without_clobbering_existing_flag
             shell_script_phases: Vec::new(),
             xcframeworks: Vec::new(),
             system_frameworks: Vec::new(),
+            weak_system_frameworks: Vec::new(),
             system_libraries: Vec::new(),
             dependency_target_ids: Vec::new(),
             dep_embed_subdirs: Default::default(),
@@ -15431,6 +15525,7 @@ fn string_catalog_generate_symbols_setting_cache_key_and_cas_execution() {
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -16041,6 +16136,7 @@ done
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),
@@ -16825,6 +16921,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: vec!["FW1".into(), "FW2".into(), "EXT1".into()],
         dep_embed_subdirs: Default::default(),
@@ -17277,6 +17374,7 @@ fn perf_test_empty_target(id: &str, name: &str, ptype: &str) -> ResolvedPbxTarge
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),

@@ -31,6 +31,7 @@ pub struct LinkDepFact {
     pub framework_bundle: Option<PathBuf>,
     pub is_mergeable: bool,
     pub has_cxx: bool,
+    pub has_swift: bool,
     pub is_appex_or_app: bool,
     pub dynamic_export_digest: Option<[u8; 32]>,
 }
@@ -95,107 +96,115 @@ pub fn build_link_flags_and_key_flags_pure(
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let target = inp.target;
     let plat_subdir = tc.sdk_target.sdk_platform_name();
-    let mut link_flags: Vec<String> = vec![
-        "-target".into(),
-        inp.triple.to_string(),
-        "-isysroot".into(),
-        tc.sdk_path.display().to_string(),
+    let is_dynamic_spm_fw = target.id.starts_with("SPM_DYN_");
+    let mut link_flags: Vec<String> = vec!["-target".into(), inp.triple.to_string()];
+    // Xcode links dynamic SwiftPM products via `swiftc -emit-library -sdk <sdk>`, which passes
+    // `-Xlinker -syslibroot -Xlinker <sdk>` to `clang` without `-isysroot` so `LC_BUILD_VERSION`
+    // records `sdk == minos` (matching Xcode 27.2's PackageFrameworks binaries).
+    if is_dynamic_spm_fw {
+        link_flags.extend([
+            "-Xlinker".into(),
+            "-syslibroot".into(),
+            "-Xlinker".into(),
+            tc.sdk_path.display().to_string(),
+        ]);
+    } else {
+        link_flags.extend(["-isysroot".into(), tc.sdk_path.display().to_string()]);
+    }
+    link_flags.extend([
         "-L".into(),
         tc.sdk_path.join("usr/lib/swift").display().to_string(),
-    ];
-    if needs_swift_backdeploy_rpath(inp.triple, tc.swift_concurrency_min_target.as_deref()) {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("/usr/lib/swift".into());
+    ]);
+    let push_rpath = |flags: &mut Vec<String>, path: String| {
+        flags.extend(["-Xlinker".into(), "-rpath".into(), "-Xlinker".into(), path]);
+    };
+    let target_uses_swift = is_dynamic_spm_fw
+        || inp.is_unit_test
+        || !inp.spm_deps.is_empty()
+        || inp.linked_deps.iter().any(|d| d.has_swift)
+        || target
+            .sources
+            .iter()
+            .any(|s| s.language == SourceLanguage::Swift)
+        || target
+            .build_settings
+            .get("SWIFT_VERSION")
+            .is_some_and(|v| !v.trim().is_empty())
+        || target
+            .build_settings
+            .get("ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("YES"));
+    if target_uses_swift
+        && needs_swift_backdeploy_rpath(inp.triple, tc.swift_concurrency_min_target.as_deref())
+    {
+        push_rpath(&mut link_flags, "/usr/lib/swift".into());
+    }
+    if !inp.spm_deps.is_empty() {
+        push_rpath(&mut link_flags, "@loader_path".into());
     }
     let explicit_rpaths = target_runpath_search_paths(target);
     if explicit_rpaths.is_empty() {
         if tc.platform == ApplePlatform::MacOs {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("@executable_path/../Frameworks".into());
+            push_rpath(&mut link_flags, "@executable_path/../Frameworks".into());
         }
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("@executable_path/Frameworks".into());
+        push_rpath(&mut link_flags, "@executable_path/Frameworks".into());
         if inp.is_appex {
             if tc.platform == ApplePlatform::MacOs {
-                link_flags.push("-Xlinker".into());
-                link_flags.push("-rpath".into());
-                link_flags.push("-Xlinker".into());
-                link_flags.push("@executable_path/../../../../Frameworks".into());
+                push_rpath(
+                    &mut link_flags,
+                    "@executable_path/../../../../Frameworks".into(),
+                );
             }
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("@executable_path/../../Frameworks".into());
+            push_rpath(&mut link_flags, "@executable_path/../../Frameworks".into());
         }
     }
     let tc_swift_plat_lib = tc.toolchain_usr_dir.join("lib/swift").join(plat_subdir);
     if tc.has_tc_swift_plat_lib {
-        link_flags.push("-L".into());
-        link_flags.push(tc_swift_plat_lib.display().to_string());
+        link_flags.extend(["-L".into(), tc_swift_plat_lib.display().to_string()]);
     }
     if inp.is_dylib {
         link_flags.push("-dynamiclib".into());
         if let Some(iname) = inp.install_name {
-            link_flags.push("-install_name".into());
-            link_flags.push(iname.to_string());
+            link_flags.extend(["-install_name".into(), iname.to_string()]);
         }
         if target_is_mergeable_library(target) {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-make_mergeable".into());
+            link_flags.extend(["-Xlinker".into(), "-make_mergeable".into()]);
         }
     }
     if inp.is_unit_test {
         link_flags.push("-bundle".into());
         for fw in &tc.test_framework_search_dirs {
-            link_flags.push("-F".into());
-            link_flags.push(fw.display().to_string());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(fw.display().to_string());
+            let s = fw.display().to_string();
+            link_flags.extend(["-F".into(), s.clone()]);
+            push_rpath(&mut link_flags, s);
         }
         let plat_pfw = tc.platform_dev_dir.join("Library/PrivateFrameworks");
         if tc.has_plat_private_frameworks {
-            link_flags.push("-F".into());
-            link_flags.push(plat_pfw.display().to_string());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(plat_pfw.display().to_string());
+            let s = plat_pfw.display().to_string();
+            link_flags.extend(["-F".into(), s.clone()]);
+            push_rpath(&mut link_flags, s);
         }
         let plat_usr_lib = tc.platform_dev_dir.join("usr/lib");
         if tc.has_plat_usr_lib {
-            link_flags.push("-L".into());
-            link_flags.push(plat_usr_lib.display().to_string());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(plat_usr_lib.display().to_string());
+            let s = plat_usr_lib.display().to_string();
+            link_flags.extend(["-L".into(), s.clone()]);
+            push_rpath(&mut link_flags, s);
         }
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("@loader_path/Frameworks".into());
-        link_flags.push("-framework".into());
-        link_flags.push("XCTest".into());
+        push_rpath(&mut link_flags, "@loader_path/Frameworks".into());
+        link_flags.extend(["-framework".into(), "XCTest".into()]);
         if tc.has_xctest_swift_support {
             link_flags.push("-lXCTestSwiftSupport".into());
         }
         if tc.has_swift_testing_framework {
-            link_flags.push("-framework".into());
-            link_flags.push("Testing".into());
+            link_flags.extend(["-framework".into(), "Testing".into()]);
         }
         if let Some(loader) = inp.bundle_loader {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-bundle_loader".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(loader.display().to_string());
+            link_flags.extend([
+                "-Xlinker".into(),
+                "-bundle_loader".into(),
+                "-Xlinker".into(),
+                loader.display().to_string(),
+            ]);
         }
     }
     let app_ext_api_only = target_application_extension_api_only(target, inp.is_appex);
@@ -222,30 +231,25 @@ pub fn build_link_flags_and_key_flags_pure(
     if target
         .build_settings
         .get("DEAD_CODE_STRIPPING")
-        .map(|v| {
-            let t = v.trim();
-            !t.eq_ignore_ascii_case("NO") && t != "0" && !t.eq_ignore_ascii_case("false")
-        })
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "no" | "0" | "false"))
         .unwrap_or(true)
     {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-dead_strip".into());
+        link_flags.extend(["-Xlinker".into(), "-dead_strip".into()]);
     }
     if inp.export_dynamic {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-export_dynamic".into());
+        link_flags.extend(["-Xlinker".into(), "-export_dynamic".into()]);
     }
     link_flags.extend(inp.ld_setting_flags.iter().cloned());
     if let Some(entry) = inp.product_entry_point {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-e".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push(entry.to_string());
+        link_flags.extend([
+            "-Xlinker".into(),
+            "-e".into(),
+            "-Xlinker".into(),
+            entry.into(),
+        ]);
     }
     link_flags.extend(inp.product_libs.iter().cloned());
-    for flag in inp.filtered_other_ldflags {
-        link_flags.push(flag.clone());
-    }
+    link_flags.extend(inp.filtered_other_ldflags.iter().cloned());
     let target_hot_ready = !inp.is_unit_test
         && target
             .build_settings
@@ -261,8 +265,7 @@ pub fn build_link_flags_and_key_flags_pure(
             .iter()
             .any(|f| f == "-interposable" || f == "-Wl,-interposable")
     {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-interposable".into());
+        link_flags.extend(["-Xlinker".into(), "-interposable".into()]);
     }
 
     let mut dep_link_flags: Vec<String> = Vec::new();
@@ -271,39 +274,38 @@ pub fn build_link_flags_and_key_flags_pure(
         if dep.is_appex_or_app {
             continue;
         }
-        if dep.has_cxx {
-            dep_needs_cxx = true;
-        }
+        dep_needs_cxx |= dep.has_cxx;
         let Some(ref dep_link_path) = dep.link_path else {
             continue;
         };
         if let Some(ref fwb) = dep.framework_bundle {
             if let Some(parent) = fwb.parent() {
-                dep_link_flags.push("-F".into());
-                dep_link_flags.push(parent.display().to_string());
+                dep_link_flags.extend(["-F".into(), parent.display().to_string()]);
             }
             let fw_name = fwb
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Framework");
-            let merge_this_fw = dep.is_mergeable && target_merges_frameworks(target, inp.is_debug);
-            if merge_this_fw {
-                dep_link_flags.push("-Xlinker".into());
-                dep_link_flags.push("-merge_framework".into());
-                dep_link_flags.push("-Xlinker".into());
-                dep_link_flags.push(fw_name.to_string());
+            if dep.is_mergeable && target_merges_frameworks(target, inp.is_debug) {
+                dep_link_flags.extend([
+                    "-Xlinker".into(),
+                    "-merge_framework".into(),
+                    "-Xlinker".into(),
+                    fw_name.into(),
+                ]);
             } else {
-                dep_link_flags.push("-framework".into());
-                dep_link_flags.push(fw_name.to_string());
+                dep_link_flags.extend(["-framework".into(), fw_name.into()]);
             }
         } else if dep.product_type == "com.apple.product-type.library.dynamic"
             && dep.is_mergeable
             && target_merges_frameworks(target, inp.is_debug)
         {
-            dep_link_flags.push("-Xlinker".into());
-            dep_link_flags.push("-merge_library".into());
-            dep_link_flags.push("-Xlinker".into());
-            dep_link_flags.push(dep_link_path.display().to_string());
+            dep_link_flags.extend([
+                "-Xlinker".into(),
+                "-merge_library".into(),
+                "-Xlinker".into(),
+                dep_link_path.display().to_string(),
+            ]);
         }
     }
 
@@ -317,20 +319,30 @@ pub fn build_link_flags_and_key_flags_pure(
         all_fws.extend(spm.linker_frameworks.iter().cloned());
         all_libs.extend(spm.linker_libraries.iter().cloned());
     }
-    for fw in &all_fws {
-        if inp
-            .linked_deps
+    let is_local_fw = |fw: &str| {
+        inp.linked_deps
             .iter()
             .any(|d| dep_matches_link_name(&d.product_name, &d.module_name, fw))
             || inp
                 .all_linked_xcfs
                 .iter()
                 .any(|x| xcframework_matches_link_name(x, fw))
-        {
-            continue;
+    };
+    for fw in &all_fws {
+        if !is_local_fw(fw) {
+            dep_link_flags.extend(["-framework".into(), fw.clone()]);
         }
-        dep_link_flags.push("-framework".into());
-        dep_link_flags.push(fw.clone());
+    }
+    let weak_fws: BTreeSet<&str> = target
+        .weak_system_frameworks
+        .iter()
+        .map(String::as_str)
+        .filter(|fw| !all_fws.contains(*fw))
+        .collect();
+    for fw in weak_fws {
+        if !is_local_fw(fw) {
+            dep_link_flags.extend(["-weak_framework".into(), fw.to_string()]);
+        }
     }
     for lib in &all_libs {
         if inp

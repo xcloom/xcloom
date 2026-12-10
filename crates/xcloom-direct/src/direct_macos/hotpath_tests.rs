@@ -138,6 +138,7 @@ fn hotpath_empty_target(id: &str, name: &str, ptype: &str) -> ResolvedPbxTarget 
         shell_script_phases: Vec::new(),
         xcframeworks: Vec::new(),
         system_frameworks: Vec::new(),
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         dependency_target_ids: Vec::new(),
         dep_embed_subdirs: Default::default(),

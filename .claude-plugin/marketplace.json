@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "XCLoom Apple-platform build, simulator, signing, TestFlight, and App Store review plugin marketplace (Apache-2.0 skills and manifests; Fair Source FSL-1.1-ALv2 xcloom CLI converting to Apache-2.0 after 2 years).",
-    "version": "0.12.1"
+    "version": "0.12.2"
   },
   "plugins": [
     {
       "name": "xcloom",
       "source": "./",
       "description": "Apple-platform build, preview, hot-reload, merge, profiling, signing, TestFlight, UI QA, binary audit, and App Store submission review plugin bundling Apache-2.0 companion skills and the xcloom mcp stdio server (69 public CLI subcommands, 37 MCP tools; xcloom CLI binary is Fair Source FSL-1.1-ALv2, converting to Apache-2.0 after 2 years).",
-      "version": "0.12.1",
+      "version": "0.12.2",
       "author": {
         "name": "Jin Li",
         "email": "maintainers@xcloom.dev"

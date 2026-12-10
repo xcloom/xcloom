@@ -611,6 +611,8 @@ pub(super) fn resolve_cocoapods_workspace_wiring(
                                 }
                                 t.system_frameworks
                                     .retain(|f| f != fw_name && f != &up.product_name);
+                                t.weak_system_frameworks
+                                    .retain(|f| f != fw_name && f != &up.product_name);
                             } else if let Some(xcfs) =
                                 xcf_index.by_name.get(&fw_name.to_ascii_lowercase())
                             {
@@ -618,6 +620,7 @@ pub(super) fn resolve_cocoapods_workspace_wiring(
                                     push_confined_xcframework(t, xcf, confine_root);
                                 }
                                 t.system_frameworks.retain(|f| f != fw_name);
+                                t.weak_system_frameworks.retain(|f| f != fw_name);
                             }
                         } else if let Some(xcfs) =
                             xcf_index.by_name.get(&fw_name.to_ascii_lowercase())
@@ -626,6 +629,7 @@ pub(super) fn resolve_cocoapods_workspace_wiring(
                                 push_confined_xcframework(t, xcf, confine_root);
                             }
                             t.system_frameworks.retain(|f| f != fw_name);
+                            t.weak_system_frameworks.retain(|f| f != fw_name);
                         }
                     }
                     ld_i += 2;

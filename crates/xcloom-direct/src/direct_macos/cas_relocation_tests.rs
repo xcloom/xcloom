@@ -1012,6 +1012,7 @@ fn build_production_actions_at(wt_root: &Path) -> Vec<RelocatedActionSample> {
         legacy_target: None,
         header_search_dirs: Vec::new(),
         system_frameworks: vec!["Foundation".to_string()],
+        weak_system_frameworks: Vec::new(),
         system_libraries: Vec::new(),
         xcframeworks: Vec::new(),
         dependency_target_ids: Vec::new(),

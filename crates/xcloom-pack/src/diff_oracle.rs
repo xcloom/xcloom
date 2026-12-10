@@ -9,7 +9,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use xcloom_core::macho::{
-    is_macho_or_fat_file, macho_file_archs, macho_file_build_versions, parse_macho_uuids, MachoUuid,
+    extract_macho_entitlements_section, is_macho_or_fat_file, macho_file_archs,
+    macho_file_build_versions, parse_macho_structural_summary, parse_macho_uuids,
+    MachoOrderedDylibLoad, MachoSliceStructure, MachoUuid, MH_BUNDLE, MH_DYLIB,
 };
 use xcloom_core::plist_ext::{extract_cms_plist, read_plist_preserving_format};
 use xcloom_core::zip_read::ZipArchiveReader;
@@ -86,6 +88,14 @@ pub const NORMALIZATION_RULES: &[(&str, &str)] = &[
         "xcodebuild_self_diff_nondeterminism",
         "content or plist differences bounded strictly by a two-run consecutive native xcodebuild self-diff baseline",
     ),
+    (
+        "xcode_build_dir_rpath",
+        "host-specific absolute Xcode Debug/Release PackageFrameworks build-directory LC_RPATH entries excluded from runtime rpath comparison",
+    ),
+    (
+        "macho_dylib_load_order",
+        "identical Mach-O dylib load sets whose two-level namespace load-command ordering differs",
+    ),
 ];
 
 /// How each kind of file is compared, printed in every report.
@@ -101,7 +111,7 @@ pub const COMPARISON_METHODS: &[(&str, &str)] = &[
     ),
     (
         "Mach-O",
-        "architectures, LC_BUILD_VERSION and a per-slice hash without signature and LC_UUID",
+        "architectures, LC_BUILD_VERSION, load commands (filetype, MH_APP_EXTENSION_SAFE, LC_ID_DYLIB, LC_RPATH, dylib loads, LC_MAIN, __TEXT,__entitlements), embedded entitlements section payload, and a per-slice hash without signature and LC_UUID",
     ),
     (
         "Assets.car",
@@ -722,8 +732,21 @@ fn verify_and_extract_bundle_codesign(
     Ok(read_archived_entitlements(bundle_path))
 }
 
+fn is_signable_bundle_dir(p: &Path) -> bool {
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    matches!(
+        ext,
+        "app" | "appex" | "xpc" | "framework" | "systemextension"
+    ) && (p.join("Info.plist").is_file()
+        || p.join("Contents/Info.plist").is_file()
+        || p.join("Resources/Info.plist").is_file())
+}
+
 fn discover_all_apps_and_extensions_under(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    if root.is_dir() && is_signable_bundle_dir(root) {
+        found.push(root.to_path_buf());
+    }
     fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(cur) else {
             return;
@@ -741,10 +764,7 @@ fn discover_all_apps_and_extensions_under(root: &Path) -> Vec<PathBuf> {
             if fname == "_CodeSignature" || fname == "SC_Info" || fname.ends_with(".dSYM") {
                 continue;
             }
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(ext, "app" | "appex" | "xpc")
-                && (p.join("Info.plist").is_file() || p.join("Contents/Info.plist").is_file())
-            {
+            if is_signable_bundle_dir(&p) {
                 out.push(p.clone());
             }
             walk(&p, out);
@@ -752,6 +772,149 @@ fn discover_all_apps_and_extensions_under(root: &Path) -> Vec<PathBuf> {
     }
     walk(root, &mut found);
     found
+}
+
+fn is_host_build_dir_package_frameworks_rpath(rpath: &str) -> bool {
+    rpath.starts_with('/') && rpath.ends_with("/PackageFrameworks")
+}
+
+fn compare_macho_structural_summaries(
+    rel: &str,
+    lhs_slices: &[MachoSliceStructure],
+    rhs_slices: &[MachoSliceStructure],
+    mismatches: &mut Vec<ArchiveDiffMismatch>,
+    normalized: &mut Vec<NormalizedDifference>,
+) {
+    let l_by_arch: BTreeMap<&str, &MachoSliceStructure> =
+        lhs_slices.iter().map(|s| (s.arch.as_str(), s)).collect();
+    let r_by_arch: BTreeMap<&str, &MachoSliceStructure> =
+        rhs_slices.iter().map(|s| (s.arch.as_str(), s)).collect();
+
+    for (arch, ls) in &l_by_arch {
+        let Some(rs) = r_by_arch.get(arch) else {
+            continue; // arch difference is already reported under `macho_arch`
+        };
+        if ls.filetype != rs.filetype {
+            mismatches.push(ArchiveDiffMismatch {
+                category: "macho_load_commands".to_string(),
+                path: rel.to_string(),
+                detail: format!(
+                    "{arch}: Mach-O filetype differs: lhs={} vs rhs={}",
+                    ls.filetype, rs.filetype
+                ),
+            });
+        }
+        if (matches!(ls.filetype, MH_DYLIB | MH_BUNDLE) || rel.contains(".appex/"))
+            && ls.is_app_extension_safe() != rs.is_app_extension_safe()
+        {
+            mismatches.push(ArchiveDiffMismatch {
+                category: "macho_load_commands".to_string(),
+                path: rel.to_string(),
+                detail: format!(
+                    "{arch}: MH_APP_EXTENSION_SAFE differs: lhs={} vs rhs={}",
+                    ls.is_app_extension_safe(),
+                    rs.is_app_extension_safe()
+                ),
+            });
+        }
+        if ls.id_dylib != rs.id_dylib {
+            mismatches.push(ArchiveDiffMismatch {
+                category: "macho_load_commands".to_string(),
+                path: rel.to_string(),
+                detail: format!(
+                    "{arch}: LC_ID_DYLIB differs: lhs={:?} vs rhs={:?}",
+                    ls.id_dylib, rs.id_dylib
+                ),
+            });
+        }
+        if ls.has_lc_main != rs.has_lc_main {
+            mismatches.push(ArchiveDiffMismatch {
+                category: "macho_load_commands".to_string(),
+                path: rel.to_string(),
+                detail: format!(
+                    "{arch}: LC_MAIN presence differs: lhs={} vs rhs={}",
+                    ls.has_lc_main, rs.has_lc_main
+                ),
+            });
+        }
+
+        let mut l_rpaths = Vec::new();
+        for rp in &ls.rpaths {
+            if is_host_build_dir_package_frameworks_rpath(rp) {
+                normalized.push(NormalizedDifference {
+                    kind: "xcode_build_dir_rpath".into(),
+                    path: rel.to_string(),
+                    detail: format!("{arch}: lhs ignored host PackageFrameworks rpath '{rp}'"),
+                });
+            } else {
+                l_rpaths.push(rp.as_str());
+            }
+        }
+        let mut r_rpaths = Vec::new();
+        for rp in &rs.rpaths {
+            if is_host_build_dir_package_frameworks_rpath(rp) {
+                normalized.push(NormalizedDifference {
+                    kind: "xcode_build_dir_rpath".into(),
+                    path: rel.to_string(),
+                    detail: format!("{arch}: rhs ignored host PackageFrameworks rpath '{rp}'"),
+                });
+            } else {
+                r_rpaths.push(rp.as_str());
+            }
+        }
+        if l_rpaths != r_rpaths {
+            mismatches.push(ArchiveDiffMismatch {
+                category: "macho_load_commands".to_string(),
+                path: rel.to_string(),
+                detail: format!("{arch}: LC_RPATH differs: lhs={l_rpaths:?} vs rhs={r_rpaths:?}"),
+            });
+        }
+
+        if ls.dylib_loads != rs.dylib_loads {
+            let l_set: BTreeSet<&MachoOrderedDylibLoad> = ls.dylib_loads.iter().collect();
+            let r_set: BTreeSet<&MachoOrderedDylibLoad> = rs.dylib_loads.iter().collect();
+            if l_set == r_set {
+                normalized.push(NormalizedDifference {
+                    kind: "macho_dylib_load_order".into(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "{arch}: identical set of {} dylib load(s), different load-command order",
+                        l_set.len()
+                    ),
+                });
+            } else {
+                let only_l: Vec<String> = l_set
+                    .difference(&r_set)
+                    .map(|d| format!("{}:{}", d.kind.as_str(), d.path))
+                    .collect();
+                let only_r: Vec<String> = r_set
+                    .difference(&l_set)
+                    .map(|d| format!("{}:{}", d.kind.as_str(), d.path))
+                    .collect();
+                mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_load_commands".to_string(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "{arch}: dylib loads differ: only_lhs={only_l:?} only_rhs={only_r:?}"
+                    ),
+                });
+            }
+        }
+
+        for sect in ["__entitlements", "__ents_der"] {
+            let l_has = ls.has_section("__TEXT", sect);
+            let r_has = rs.has_section("__TEXT", sect);
+            if l_has != r_has {
+                mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_load_commands".to_string(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "{arch}: __TEXT,{sect} section presence differs: lhs={l_has} vs rhs={r_has}"
+                    ),
+                });
+            }
+        }
+    }
 }
 
 struct CompareCounters {
@@ -896,34 +1059,157 @@ fn compare_regular_files(
     let r_macho = is_macho_or_fat_file(&re.abs_path);
     if l_macho && r_macho {
         counters.machos_compared += 1;
-        if !is_inside_dsym_bundle(rel) {
-            let l_archs = macho_file_archs(&le.abs_path).unwrap_or_default();
-            let r_archs = macho_file_archs(&re.abs_path).unwrap_or_default();
-            if l_archs != r_archs {
-                mismatches.push(ArchiveDiffMismatch {
-                    category: "macho_arch".to_string(),
-                    path: rel.to_string(),
-                    detail: format!(
-                        "Mach-O architectures differ: lhs={l_archs:?} vs rhs={r_archs:?}"
-                    ),
-                });
-            }
-            let l_bvs = macho_file_build_versions(&le.abs_path).unwrap_or_default();
-            let r_bvs = macho_file_build_versions(&re.abs_path).unwrap_or_default();
-            if l_bvs != r_bvs {
-                mismatches.push(ArchiveDiffMismatch {
-                    category: "macho_build_version".to_string(),
-                    path: rel.to_string(),
-                    detail: format!(
-                        "Mach-O LC_BUILD_VERSION differs: lhs={l_bvs:?} vs rhs={r_bvs:?}"
-                    ),
-                });
-            }
-        }
         let l_raw = sha256_file(&le.abs_path)?;
         let r_raw = sha256_file(&re.abs_path)?;
         if l_raw == r_raw {
             return Ok(());
+        }
+        if !is_inside_dsym_bundle(rel) {
+            match (
+                macho_file_archs(&le.abs_path),
+                macho_file_archs(&re.abs_path),
+            ) {
+                (Ok(l_archs), Ok(r_archs)) => {
+                    if l_archs != r_archs {
+                        mismatches.push(ArchiveDiffMismatch {
+                            category: "macho_arch".to_string(),
+                            path: rel.to_string(),
+                            detail: format!(
+                                "Mach-O architectures differ: lhs={l_archs:?} vs rhs={r_archs:?}"
+                            ),
+                        });
+                    }
+                }
+                (Err(e), Ok(_)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_arch".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing lhs Mach-O architectures: {e:#}"),
+                }),
+                (Ok(_), Err(e)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_arch".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing rhs Mach-O architectures: {e:#}"),
+                }),
+                (Err(le_err), Err(re_err)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_arch".to_string(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "both lhs and rhs failed Mach-O architecture parsing: lhs={le_err:#}; rhs={re_err:#}"
+                    ),
+                }),
+            }
+            match (
+                macho_file_build_versions(&le.abs_path),
+                macho_file_build_versions(&re.abs_path),
+            ) {
+                (Ok(l_bvs), Ok(r_bvs)) => {
+                    if l_bvs != r_bvs {
+                        mismatches.push(ArchiveDiffMismatch {
+                            category: "macho_build_version".to_string(),
+                            path: rel.to_string(),
+                            detail: format!(
+                                "Mach-O LC_BUILD_VERSION differs: lhs={l_bvs:?} vs rhs={r_bvs:?}"
+                            ),
+                        });
+                    }
+                }
+                (Err(e), Ok(_)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_build_version".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing lhs Mach-O LC_BUILD_VERSION: {e:#}"),
+                }),
+                (Ok(_), Err(e)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_build_version".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing rhs Mach-O LC_BUILD_VERSION: {e:#}"),
+                }),
+                (Err(le_err), Err(re_err)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_build_version".to_string(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "both lhs and rhs failed Mach-O LC_BUILD_VERSION parsing: lhs={le_err:#}; rhs={re_err:#}"
+                    ),
+                }),
+            }
+            match (
+                parse_macho_structural_summary(&le.abs_path),
+                parse_macho_structural_summary(&re.abs_path),
+            ) {
+                (Ok(l_struct), Ok(r_struct)) => compare_macho_structural_summaries(
+                    rel,
+                    &l_struct,
+                    &r_struct,
+                    mismatches,
+                    normalized,
+                ),
+                (Err(e), Ok(_)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_load_commands".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing lhs Mach-O load commands: {e:#}"),
+                }),
+                (Ok(_), Err(e)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_load_commands".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing rhs Mach-O load commands: {e:#}"),
+                }),
+                (Err(le_err), Err(re_err)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "macho_load_commands".to_string(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "both lhs and rhs failed Mach-O load-command parsing: lhs={le_err:#}; rhs={re_err:#}"
+                    ),
+                }),
+            }
+            match (
+                extract_macho_entitlements_section(&le.abs_path),
+                extract_macho_entitlements_section(&re.abs_path),
+            ) {
+                (Ok(None), Ok(None)) => {}
+                (Ok(Some(l_ent)), Ok(Some(r_ent))) => {
+                    diff_plists_with_normalization(
+                        rel,
+                        "entitlements_section",
+                        "",
+                        l_ent,
+                        r_ent,
+                        ignore_set,
+                        &|_| "ignored_plist_key",
+                        mismatches,
+                        normalized,
+                    );
+                }
+                (Ok(Some(_)), Ok(None)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "entitlements_section".to_string(),
+                    path: rel.to_string(),
+                    detail:
+                        "lhs carries embedded entitlements (__TEXT,__entitlements / __TEXT,__ents_der) but rhs does not"
+                            .to_string(),
+                }),
+                (Ok(None), Ok(Some(_))) => mismatches.push(ArchiveDiffMismatch {
+                    category: "entitlements_section".to_string(),
+                    path: rel.to_string(),
+                    detail:
+                        "rhs carries embedded entitlements (__TEXT,__entitlements / __TEXT,__ents_der) but lhs does not"
+                            .to_string(),
+                }),
+                (Err(e), Ok(_)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "entitlements_section".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing lhs embedded entitlements section: {e:#}"),
+                }),
+                (Ok(_), Err(e)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "entitlements_section".to_string(),
+                    path: rel.to_string(),
+                    detail: format!("failed parsing rhs embedded entitlements section: {e:#}"),
+                }),
+                (Err(le_err), Err(re_err)) => mismatches.push(ArchiveDiffMismatch {
+                    category: "entitlements_section".to_string(),
+                    path: rel.to_string(),
+                    detail: format!(
+                        "both lhs and rhs failed embedded entitlements section parsing: lhs={le_err:#}; rhs={re_err:#}"
+                    ),
+                }),
+            }
         }
         let (ld, rd) = match (
             macho_slice_digests(&le.abs_path),
@@ -1181,6 +1467,14 @@ fn compare_expanded_trees(
         .map(String::as_str)
         .collect();
 
+    if all_rels.is_empty() {
+        mismatches.push(ArchiveDiffMismatch {
+            category: "file_tree".to_string(),
+            path: String::new(),
+            detail: "both lhs and rhs trees are empty (refusing vacuous pass)".to_string(),
+        });
+    }
+
     let mut counters = CompareCounters {
         plists_compared: 0,
         plist_resources_compared: 0,
@@ -1270,12 +1564,20 @@ fn compare_expanded_trees(
             let Ok(rel_path) = lb.strip_prefix(lhs_root) else {
                 continue;
             };
-            let rel_str = rel_path
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            let rb = rhs_root.join(rel_path);
+            let rel_str = if rel_path.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                rel_path
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            let rb = if rel_path.as_os_str().is_empty() {
+                rhs_root.to_path_buf()
+            } else {
+                rhs_root.join(rel_path)
+            };
             if !rb.is_dir() {
                 continue;
             }
@@ -2583,6 +2885,196 @@ mod tests {
         fs::write(&b, &raw).unwrap();
         let rep = diff_ipas(&a, &b, &ArchiveDiffOptions::default()).unwrap();
         assert!(rep.equivalent, "{:?}", rep.mismatches);
+    }
+
+    #[test]
+    fn diff_ipas_rejects_empty_trees_and_discovers_root_and_frameworks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_a = tmp.path().join("EmptyA.app");
+        let empty_b = tmp.path().join("EmptyB.app");
+        fs::create_dir_all(&empty_a).unwrap();
+        fs::create_dir_all(&empty_b).unwrap();
+        let rep = diff_ipas(
+            &empty_a,
+            &empty_b,
+            &ArchiveDiffOptions {
+                verify_codesign: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep.equivalent);
+        assert!(!rep.structurally_equivalent);
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.category == "file_tree" && m.detail.contains("empty")),
+            "empty tree pair must fail closed: {:?}",
+            rep.mismatches
+        );
+
+        let app = tmp.path().join("Sample.app");
+        let fw = app.join("Frameworks/CoreKit.framework");
+        let ext = app.join("PlugIns/Widget.appex");
+        fs::create_dir_all(&fw).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+        for b in [&app, &fw, &ext] {
+            fs::write(
+                b.join("Info.plist"),
+                b"<plist version=\"1.0\"><dict/></plist>",
+            )
+            .unwrap();
+        }
+        let found: Vec<PathBuf> = discover_all_apps_and_extensions_under(&app);
+        assert!(found.contains(&app), "missing root .app: {found:?}");
+        assert!(found.contains(&fw), "missing nested framework: {found:?}");
+        assert!(found.contains(&ext), "missing nested appex: {found:?}");
+    }
+
+    #[test]
+    fn diff_ipas_detects_macho_load_commands_and_simulator_entitlements_section() {
+        fn synth_macho(
+            filetype: u32,
+            rpath: &str,
+            dylib_cmd: u32,
+            entitlements_xml: Option<&str>,
+        ) -> Vec<u8> {
+            fn align8(n: usize) -> usize {
+                (n + 7) & !7
+            }
+            let mut cmds = Vec::new();
+            let mut ncmds = 0u32;
+
+            // LC_RPATH (0x8000_001c)
+            let rp_bytes = rpath.as_bytes();
+            let rp_size = align8(12 + rp_bytes.len() + 1) as u32;
+            cmds.extend_from_slice(&0x8000_001cu32.to_le_bytes());
+            cmds.extend_from_slice(&rp_size.to_le_bytes());
+            cmds.extend_from_slice(&12u32.to_le_bytes());
+            cmds.extend_from_slice(rp_bytes);
+            cmds.resize(cmds.len() + (rp_size as usize - 12 - rp_bytes.len()), 0);
+            ncmds += 1;
+
+            // dylib load command (LC_LOAD_DYLIB=0xc or LC_LOAD_WEAK_DYLIB=0x8000_0018)
+            let dl_bytes = b"@rpath/Kit.framework/Kit";
+            let dl_size = align8(24 + dl_bytes.len() + 1) as u32;
+            cmds.extend_from_slice(&dylib_cmd.to_le_bytes());
+            cmds.extend_from_slice(&dl_size.to_le_bytes());
+            cmds.extend_from_slice(&24u32.to_le_bytes());
+            cmds.extend_from_slice(&0u32.to_le_bytes());
+            cmds.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+            cmds.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+            cmds.extend_from_slice(dl_bytes);
+            cmds.resize(cmds.len() + (dl_size as usize - 24 - dl_bytes.len()), 0);
+            ncmds += 1;
+
+            let mut seg_payload = Vec::new();
+            if let Some(xml) = entitlements_xml {
+                let ent_bytes = xml.as_bytes();
+                let seg_cmd_size = 72u32 + 80u32;
+                let data_off = (32 + cmds.len() + seg_cmd_size as usize) as u32;
+                cmds.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+                cmds.extend_from_slice(&seg_cmd_size.to_le_bytes());
+                let mut segname = [0u8; 16];
+                segname[..6].copy_from_slice(b"__TEXT");
+                cmds.extend_from_slice(&segname);
+                cmds.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+                cmds.extend_from_slice(&0x4000u64.to_le_bytes());
+                cmds.extend_from_slice(&0u64.to_le_bytes());
+                cmds.extend_from_slice(&(data_off as u64 + ent_bytes.len() as u64).to_le_bytes());
+                cmds.extend_from_slice(&5u32.to_le_bytes());
+                cmds.extend_from_slice(&5u32.to_le_bytes());
+                cmds.extend_from_slice(&1u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                let mut sectname = [0u8; 16];
+                sectname[..14].copy_from_slice(b"__entitlements");
+                cmds.extend_from_slice(&sectname);
+                cmds.extend_from_slice(&segname);
+                cmds.extend_from_slice(&0x1_0000_1000u64.to_le_bytes());
+                cmds.extend_from_slice(&(ent_bytes.len() as u64).to_le_bytes());
+                cmds.extend_from_slice(&data_off.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                cmds.extend_from_slice(&0u32.to_le_bytes());
+                ncmds += 1;
+                seg_payload.extend_from_slice(ent_bytes);
+            }
+
+            let mut out = Vec::new();
+            out.extend_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+            out.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&filetype.to_le_bytes());
+            out.extend_from_slice(&ncmds.to_le_bytes());
+            out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&cmds);
+            out.extend_from_slice(&seg_payload);
+            out
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app_a = tmp.path().join("A.app");
+        let app_b = tmp.path().join("B.app");
+        fs::create_dir_all(&app_a).unwrap();
+        fs::create_dir_all(&app_b).unwrap();
+
+        let xml_a = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>application-identifier</key><string>TEAM1.com.example.a</string></dict></plist>"#;
+        let xml_b = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>application-identifier</key><string>TEAM1.com.example.a</string><key>com.apple.security.application-groups</key><array><string>group.a</string></array></dict></plist>"#;
+
+        // Strong vs weak dylib, different LC_RPATH, and different __TEXT,__entitlements XML payload.
+        fs::write(
+            app_a.join("App"),
+            synth_macho(2, "@executable_path/Frameworks", 0x0000_000c, Some(xml_a)),
+        )
+        .unwrap();
+        fs::write(
+            app_b.join("App"),
+            synth_macho(2, "@loader_path/Frameworks", 0x8000_0018, Some(xml_b)),
+        )
+        .unwrap();
+
+        let rep = diff_ipas(
+            &app_a,
+            &app_b,
+            &ArchiveDiffOptions {
+                verify_codesign: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep.structurally_equivalent);
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.category == "macho_load_commands" && m.detail.contains("LC_RPATH")),
+            "expected LC_RPATH mismatch: {:?}",
+            rep.mismatches
+        );
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.category == "macho_load_commands" && m.detail.contains("dylib")),
+            "expected dylib load-kind mismatch: {:?}",
+            rep.mismatches
+        );
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.category == "entitlements_section"
+                    && m.detail.contains("com.apple.security.application-groups")),
+            "expected entitlements_section mismatch even with verify_codesign=false: {:?}",
+            rep.mismatches
+        );
     }
 
     /// Differential check of the Mach-O normalization against real `clang` output and real

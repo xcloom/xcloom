@@ -510,13 +510,31 @@ fn reload_project_for_watch_sdk(
     resolved_project_path: &Path,
     ios_proj: &PbxProject,
     opts: &MacosDirectBuildOptions,
-    watch_sdk_canonical_name: &str,
+    watch_tc: &MacosDirectToolchain,
 ) -> Result<Option<PbxProject>> {
+    let watch_sdk_canonical_name = watch_tc.sdk_manifest.canonical_name.as_str();
+    let mut watch_extra = opts.extra_build_settings.clone();
+    if !watch_tc.host_os_build.is_empty() && !watch_extra.contains_key("BUILD_MACHINE_OS_BUILD") {
+        watch_extra.insert(
+            "BUILD_MACHINE_OS_BUILD".into(),
+            watch_tc.host_os_build.clone(),
+        );
+    }
     let is_ws = resolved_project_path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("xcworkspace"));
     let confine_root = opts.workspace_confine_root.as_deref();
+    let parse_confined = |xp_dir: &Path, member_confine: &Path| {
+        PbxProject::parse_xcodeproj_for_platform_confined(
+            xp_dir,
+            &opts.configuration,
+            ApplePlatform::WatchOs,
+            Some(watch_sdk_canonical_name),
+            &watch_extra,
+            member_confine,
+        )
+    };
     if is_ws && resolved_project_path.exists() {
         let ws_real = fs::canonicalize(resolved_project_path)
             .unwrap_or_else(|_| resolved_project_path.to_path_buf());
@@ -526,45 +544,29 @@ fn reload_project_for_watch_sdk(
             &ws_real,
             confine_canon.as_deref(),
             opts.scheme_or_target.as_deref(),
-            |xp_dir, member_confine| {
-                PbxProject::parse_xcodeproj_for_platform_confined(
-                    xp_dir,
-                    &opts.configuration,
-                    ApplePlatform::WatchOs,
-                    Some(watch_sdk_canonical_name),
-                    &opts.extra_build_settings,
-                    member_confine,
-                )
-            },
+            parse_confined,
         )?;
         return Ok(Some(ws.merged_project));
     }
     if ios_proj.pbxproj_path.is_file() {
-        let watch_proj = crate::pbxproj_build::parse_xcodeproj_with_subprojects_graph(
+        let proj = crate::pbxproj_build::parse_xcodeproj_with_subprojects_graph(
             &ios_proj.pbxproj_path,
             confine_root,
             |xp_dir, member_confine| {
                 if confine_root.is_some() {
-                    PbxProject::parse_xcodeproj_for_platform_confined(
-                        xp_dir,
-                        &opts.configuration,
-                        ApplePlatform::WatchOs,
-                        Some(watch_sdk_canonical_name),
-                        &opts.extra_build_settings,
-                        member_confine,
-                    )
+                    parse_confined(xp_dir, member_confine)
                 } else {
                     PbxProject::parse_xcodeproj_for_platform_with_overrides(
                         xp_dir,
                         &opts.configuration,
                         ApplePlatform::WatchOs,
                         Some(watch_sdk_canonical_name),
-                        &opts.extra_build_settings,
+                        &watch_extra,
                     )
                 }
             },
         )?;
-        return Ok(Some(watch_proj));
+        return Ok(Some(proj));
     }
     Ok(None)
 }
@@ -593,12 +595,8 @@ pub(super) fn build_embedded_watchos_companion_direct(
         opts.developer_dir.as_deref(),
         opts.global_cache_dir.as_deref().or(Some(&opts.cache_dir)),
     )?;
-    let watch_proj_owned = reload_project_for_watch_sdk(
-        resolved_project_path,
-        proj,
-        opts,
-        &watch_tc.sdk_manifest.canonical_name,
-    )?;
+    let watch_proj_owned =
+        reload_project_for_watch_sdk(resolved_project_path, proj, opts, &watch_tc)?;
     let proj = watch_proj_owned.as_ref().unwrap_or(proj);
     let watch_app_target = proj
         .targets

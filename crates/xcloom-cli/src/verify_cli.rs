@@ -85,6 +85,13 @@ pub enum VerifySub {
     Pr(Box<crate::verify_pr::VerifyPrArgs>),
     /// Two-tier Direct Engine vs native xcodebuild parity check (--fast preview or --full 4D equivalence) with optional --redact-report
     Parity(Box<crate::verify_parity::VerifyParityArgs>),
+    /// Check single-sided structural and installability invariants (INV-001..INV-011) on an unpacked .app bundle
+    BundleInvariants {
+        #[arg(help = "Unpacked .app bundle directory to verify")]
+        path: PathBuf,
+        #[arg(long, help = "Print the invariant report as JSON")]
+        json: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,6 +1209,40 @@ pub async fn run_verify_sub(sub: VerifySub, out: crate::output::Output) -> Resul
         VerifySub::Pr(args) => Box::pin(crate::verify_pr::run_verify_pr_cmd(*args, out)).await,
         VerifySub::Parity(args) => {
             Box::pin(crate::verify_parity::run_verify_parity_cmd(*args, out)).await
+        }
+        VerifySub::BundleInvariants {
+            path,
+            json: as_json,
+        } => {
+            let as_json = out.json_with(as_json);
+            let rep = xcloom_pack::check_bundle_invariants(&path)?;
+            let failure = (!rep.ok).then(|| {
+                format!(
+                    "xcloom verify bundle-invariants detected {} violation(s): {}",
+                    rep.violations.len(),
+                    rep.summary_line()
+                )
+            });
+            if as_json {
+                crate::output::emit_json_report(
+                    &rep,
+                    failure.as_deref().map(|m| ("bundle_invariant_failed", m)),
+                )?;
+            } else {
+                let tag = if rep.ok { "PASS" } else { "FAIL" };
+                println!(
+                    "xcloom verify bundle-invariants [{tag}]: {} bundle(s) checked, {} violation(s)",
+                    rep.bundles_checked,
+                    rep.violations.len()
+                );
+                for v in &rep.violations {
+                    println!("  [{}] {}: {}", v.rule_id, v.bundle, v.detail);
+                }
+            }
+            match failure {
+                Some(msg) => Err(crate::output::CliError::err("bundle_invariant_failed", msg)),
+                None => Ok(()),
+            }
         }
     }
 }

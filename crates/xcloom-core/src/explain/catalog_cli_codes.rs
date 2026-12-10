@@ -159,6 +159,20 @@ pub(super) static CLI_CODE_CATALOG: &[CatalogRule] = &[
         example: "xcloom: error [parity_incomplete]: xcloom verify parity --full observed 0 artifact mismatches, but symbolication parity was unavailable (no .dSYM bundles); pass --configuration Release or --archive for full 4D equivalence",
     },
     CatalogRule {
+        id: "bundle_invariant_failed",
+        codes: &[],
+        severity: Error,
+        priority: 70,
+        title: "App Bundle Failed Single-Sided Installability Invariants",
+        root_cause: "`xcloom verify bundle-invariants` detected one or more structural bundle violations (for example missing `WKApplication`, unexpanded `$(...)` Info.plist macros, mismatched Watch/AppEx bundle ID prefixes, platform/Mach-O mismatches, or unresolved `@rpath` dylib dependencies).",
+        commands: &[
+            "xcloom verify bundle-invariants <App.app> --json",
+            "Inspect each `INV-*` violation in the report and compare against `xcodebuild` with `xcloom verify diff-ipa`",
+        ],
+        any_of: code_needles!("bundle_invariant_failed", "verify bundle-invariants detected"),
+        example: "xcloom: error [bundle_invariant_failed]: xcloom verify bundle-invariants detected 1 violation(s): INV-004 Watch/App.app: missing WKApplication=true",
+    },
+    CatalogRule {
         id: "sim_diff_failed",
         codes: &[],
         severity: Error,

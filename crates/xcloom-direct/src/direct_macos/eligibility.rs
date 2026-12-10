@@ -105,7 +105,7 @@ pub(crate) fn is_embedded_simulator_target(
 ///
 /// Matches Xcode's platform defaults (`MacOSX.platform/Info.plist` sets `COMPRESS_PNG_FILES = NO`
 /// while embedded platforms default to `YES` from `CopyPNGFile.xcspec`, matching
-/// `resources::build_actool_compile_args`).
+/// `resources::compile_xcassets`).
 fn indirect_default(source: &str, platform: ApplePlatform) -> &'static str {
     match source {
         "COMPRESS_PNG_FILES" => {
@@ -309,56 +309,70 @@ pub(crate) fn excluded_arch_issue(
     hit.then(|| ("EXCLUDED_ARCHS".to_string(), entries.join(" ")))
 }
 
-/// Target shapes the engine does not lay out or package the way Xcode does yet; each is an
-/// unsupported input so `--engine auto` falls back instead of producing a different bundle.
+/// Positive-evidence `(platform × ProductKind)` check backed by [`crate::product_spec::capability`].
 fn structural_issues(
     target: &ResolvedPbxTarget,
     platform: ApplePlatform,
 ) -> Vec<(&'static str, String)> {
-    let kind = ProductKind::from_identifier(&target.product_type);
-    let mut out = Vec::new();
-    if platform == ApplePlatform::MacOs
+    use crate::product_spec::capability::{capability_for_platform, Capability, Engine};
+    use ApplePlatform::*;
+    use ProductKind::*;
+    let Some(kind) = ProductKind::from_identifier(&target.product_type) else {
+        return Vec::new();
+    };
+    let eff_plat = effective_target_platform(target, platform);
+    if kind == WatchKit2Extension || (kind == Bundle && eff_plat == WatchOs) {
+        return vec![(
+            "watch-target",
+            format!("{} inside a watch app", target.product_type),
+        )];
+    }
+    if platform == Ios && kind == AppClip {
+        return vec![(
+            "app-clip-device",
+            "App Clip device build (default entitlement com.apple.developer.on-demand-install-capable is not injected)"
+                .to_string(),
+        )];
+    }
+    if eff_plat == MacOs
         && matches!(
             kind,
-            Some(
-                ProductKind::AppExtension
-                    | ProductKind::ExtensionKitExtension
-                    | ProductKind::MessagesExtension
-                    | ProductKind::StickerPack
-                    | ProductKind::Framework
-                    | ProductKind::StaticFramework
-            )
+            AppExtension
+                | ExtensionKitExtension
+                | IntentsServiceExtension
+                | MessagesApp
+                | MessagesExtension
+                | StickerPack
+                | Framework
+                | StaticFramework
+                | Bundle
+                | XpcService
+                | UiTestBundle
         )
     {
-        out.push((
+        return vec![(
             "macos-bundle-layout",
             format!(
                 "{} on macOS needs the Contents/ (and Versions/A for frameworks) layout",
                 target.product_type
             ),
-        ));
+        )];
     }
-    let sdk = target
-        .build_settings
-        .get("SDKROOT")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if kind == Some(ProductKind::WatchKit2Extension)
-        || (kind == Some(ProductKind::Bundle) && sdk.starts_with("watch"))
+    let watch_host_ok = kind != WatchApp2 || matches!(platform, IosSimulator | Ios | WatchOs);
+    if watch_host_ok
+        && capability_for_platform(kind, eff_plat, Engine::Direct) == Capability::Supported
     {
-        out.push((
-            "watch-target",
-            format!("{} inside a watch app", target.product_type),
-        ));
+        Vec::new()
+    } else {
+        vec![(
+            "unsupported-platform-product",
+            format!(
+                "{} is not proved on {}",
+                target.product_type,
+                eff_plat.as_str()
+            ),
+        )]
     }
-    if platform == ApplePlatform::Ios && kind == Some(ProductKind::AppClip) {
-        out.push((
-            "app-clip-device",
-            "App Clip device build (default entitlement com.apple.developer.on-demand-install-capable is not injected)"
-                .to_string(),
-        ));
-    }
-    out
 }
 
 /// Mergeable libraries and merged binaries: Xcode merges them in Release and, in Debug, links the

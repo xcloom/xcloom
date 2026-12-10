@@ -367,6 +367,99 @@ fn verify_archive_dsyms(archive: &Path, app: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum PrePublishInvariantsOutcome {
+    Skipped,
+    Passed(xcloom_pack::BundleInvariantsReport),
+    DirectFailed {
+        report: Option<xcloom_pack::BundleInvariantsReport>,
+        message: String,
+    },
+}
+
+/// Evaluate single-sided bundle invariants on a Direct Engine `.app` bundle (either in `build`
+/// mode before CAS push or inside a staged `.xcarchive` before committing `--archive-out` and
+/// exporting `.ipa`). Under `--engine auto`, removes `discard_on_auto_fallback` (when present) and
+/// returns `Err(DirectInvariantFallbackError)` so `pipeline.rs` falls back cleanly to `xcodebuild`.
+pub(super) fn check_direct_app_invariants_pre_publish(
+    app_path: &Path,
+    engine_requested: super::LocalBuildEngine,
+    discard_on_auto_fallback: Option<&Path>,
+) -> Result<PrePublishInvariantsOutcome> {
+    let expects_app_bundle = app_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    if !expects_app_bundle {
+        if app_path.exists() {
+            return Ok(PrePublishInvariantsOutcome::Skipped);
+        }
+        let message = format!(
+            "direct post-build invariant failed: Direct build output missing at {}",
+            app_path.display()
+        );
+        if engine_requested == super::LocalBuildEngine::Auto {
+            return Err(anyhow::Error::new(
+                super::pipeline::DirectInvariantFallbackError::new(message),
+            ));
+        }
+        return Ok(PrePublishInvariantsOutcome::DirectFailed {
+            report: None,
+            message,
+        });
+    }
+    if !app_path.is_dir() {
+        let message = format!(
+            "direct post-build invariant failed: expected .app bundle directory missing at {}",
+            app_path.display()
+        );
+        if engine_requested == super::LocalBuildEngine::Auto {
+            if let Some(discard) = discard_on_auto_fallback {
+                let _ = fs::remove_dir_all(discard);
+            }
+            return Err(anyhow::Error::new(
+                super::pipeline::DirectInvariantFallbackError::new(message),
+            ));
+        }
+        return Ok(PrePublishInvariantsOutcome::DirectFailed {
+            report: None,
+            message,
+        });
+    }
+    match xcloom_pack::check_bundle_invariants(app_path) {
+        Ok(rep) if rep.ok => Ok(PrePublishInvariantsOutcome::Passed(rep)),
+        Ok(rep) => {
+            let message = format!("direct post-build invariant failed: {}", rep.summary_line());
+            if engine_requested == super::LocalBuildEngine::Auto {
+                if let Some(discard) = discard_on_auto_fallback {
+                    let _ = fs::remove_dir_all(discard);
+                }
+                return Err(anyhow::Error::new(
+                    super::pipeline::DirectInvariantFallbackError::new(message),
+                ));
+            }
+            Ok(PrePublishInvariantsOutcome::DirectFailed {
+                report: Some(rep),
+                message,
+            })
+        }
+        Err(err) => {
+            let message = format!("direct post-build invariant check error: {err:#}");
+            if engine_requested == super::LocalBuildEngine::Auto {
+                if let Some(discard) = discard_on_auto_fallback {
+                    let _ = fs::remove_dir_all(discard);
+                }
+                return Err(anyhow::Error::new(
+                    super::pipeline::DirectInvariantFallbackError::new(message),
+                ));
+            }
+            Ok(PrePublishInvariantsOutcome::DirectFailed {
+                report: None,
+                message,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
