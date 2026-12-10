@@ -948,7 +948,10 @@ fn direct_build_receipt_invalidates_when_resolved_provisioning_store_changes_und
     fs::create_dir_all(home_prov.join("TEAMFB1234")).unwrap();
     let prof_file = home_prov.join("TEAMFB1234/dev.mobileprovision");
     fs::write(&prof_file, b"profile-v1").unwrap();
-    backdate_tree(&home_prov, SystemTime::now() - std::time::Duration::from_secs(10));
+    backdate_tree(
+        &home_prov,
+        SystemTime::now() - std::time::Duration::from_secs(10),
+    );
 
     let mut env = xcloom_test_support::EnvGuard::new();
     env.set("XCLOOM_CACHE_DIR", external_cache.to_str().unwrap())
