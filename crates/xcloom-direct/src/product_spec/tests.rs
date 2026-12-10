@@ -106,7 +106,10 @@ fn verify_product_records_cross_version(records: &[super::xcspec::ParsedRecord])
     }
 }
 
-fn verify_tool_options_cross_version(specs: &super::xcspec::ParsedToolSpecs) {
+fn verify_tool_options_cross_version(
+    specs: &super::xcspec::ParsedToolSpecs,
+    allow_optional_older: bool,
+) {
     use std::collections::BTreeSet;
     let opts = &specs.options;
     let blocks = &specs.blocks;
@@ -177,7 +180,6 @@ fn verify_tool_options_cross_version(specs: &super::xcspec::ParsedToolSpecs) {
         ("Ld", "com.apple.pbx.linkers.ld", ""),
         ("Ld", "com.apple.pbx.linkers.ld", "embedded-simulator"),
         ("Libtool", "com.apple.pbx.linkers.libtool", ""),
-        ("Libtool", "com.apple.pbx.linkers.libtool", "darwin"),
         (
             "AssetCatalogCompiler",
             "com.apple.compilers.assetcatalog",
@@ -206,6 +208,13 @@ fn verify_tool_options_cross_version(specs: &super::xcspec::ParsedToolSpecs) {
             "installed Xcode spec blocks missing core/domain block {required_block:?}"
         );
     }
+    if !allow_optional_older {
+        let darwin_libtool = ("Libtool", "com.apple.pbx.linkers.libtool", "darwin");
+        assert!(
+            live_blocks.contains(&darwin_libtool),
+            "installed Xcode 27+ spec blocks missing core/domain block {darwin_libtool:?}"
+        );
+    }
     let live_keys: BTreeSet<(&str, &str)> = opts
         .iter()
         .map(|o| (o.name.as_str(), o.tool.as_str()))
@@ -214,7 +223,6 @@ fn verify_tool_options_cross_version(specs: &super::xcspec::ParsedToolSpecs) {
         ("ALL_OTHER_LDFLAGS", "Ld"),
         ("ALL_OTHER_LIBTOOLFLAGS", "Libtool"),
         ("LIBTOOL_DEPLOYMENT_TARGET", "Libtool"),
-        ("LIBTOOL_NO_WARNING_FOR_NO_SYMBOLS", "Libtool"),
         ("LD_ENTITLEMENTS_SECTION", "Ld"),
         ("LD_ENTITLEMENTS_SECTION_DER", "Ld"),
         ("OTHER_SWIFT_FLAGS", "Swift"),
@@ -251,6 +259,13 @@ fn verify_tool_options_cross_version(specs: &super::xcspec::ParsedToolSpecs) {
         assert!(
             live_keys.contains(&required),
             "installed Xcode tool options missing core option {required:?}"
+        );
+    }
+    if !allow_optional_older {
+        let darwin_libtool_opt = ("LIBTOOL_NO_WARNING_FOR_NO_SYMBOLS", "Libtool");
+        assert!(
+            live_keys.contains(&darwin_libtool_opt),
+            "installed Xcode 27+ tool options missing core option {darwin_libtool_opt:?}"
         );
     }
     let snap_keys: BTreeSet<(&str, &str)> = tool_options::TOOL_OPTIONS
@@ -453,7 +468,7 @@ fn check_tool_options_snapshot(dd: &Path) {
     let allow_optional_older =
         !regen && super::live::xcode_build_allows_optional_older_specs(&build);
     let specs = read_tool_specs_with_optional(&spec_root(dd), allow_optional_older).unwrap();
-    verify_tool_options_cross_version(&specs);
+    verify_tool_options_cross_version(&specs, allow_optional_older);
     let rendered = render_tool_options(&specs, &build);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/product_spec/tool_options.rs");
     let mut layer_a_seeds: Vec<&str> = super::rule_eval::CERTIFIED_LAYER_A_ORDER_GROUPS

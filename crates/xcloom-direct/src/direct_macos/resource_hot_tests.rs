@@ -2,13 +2,16 @@ use super::keys::compute_actool_cache_key_with_symbols;
 use super::resource_hot::{
     apply_target_resource_hot_routing, effective_subset_actool_source_root,
     materialize_routed_generated_asset_symbols, module_resource_shim_supported_for_target,
-    plan_and_build_direct_resource_patch, postprocess_generated_asset_symbols_source,
-    prepare_module_resource_routing_shim, render_module_resource_routing_shim,
-    resource_hot_routing_gate, DirectResourceChangeFile, DirectResourceHotOutcome,
-    DirectResourceHotRequest, ResourceHotGateInputs, ResourceHotRoutingConfig, ResourceShimOutcome,
-    ResourceShimSkippedReason, TargetResourceHotRoutingArgs, RESOURCE_ROUTER_KIND_COLOR,
-    RESOURCE_ROUTER_KIND_IMAGE, RESOURCE_ROUTER_RESOLVE_BUNDLE_SYMBOL,
-    RESOURCE_ROUTER_RESOLVE_LOCALIZED_BUNDLE_SYMBOL,
+    postprocess_generated_asset_symbols_source, prepare_module_resource_routing_shim,
+    render_module_resource_routing_shim, resource_hot_routing_gate, ResourceHotGateInputs,
+    ResourceHotRoutingConfig, ResourceShimOutcome, ResourceShimSkippedReason,
+    TargetResourceHotRoutingArgs, RESOURCE_ROUTER_KIND_COLOR, RESOURCE_ROUTER_KIND_IMAGE,
+    RESOURCE_ROUTER_RESOLVE_BUNDLE_SYMBOL, RESOURCE_ROUTER_RESOLVE_LOCALIZED_BUNDLE_SYMBOL,
+};
+#[cfg(target_os = "macos")]
+use super::resource_hot::{
+    plan_and_build_direct_resource_patch, DirectResourceChangeFile, DirectResourceHotOutcome,
+    DirectResourceHotRequest,
 };
 use std::collections::BTreeMap;
 use std::fs;

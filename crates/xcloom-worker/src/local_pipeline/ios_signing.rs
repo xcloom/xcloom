@@ -876,11 +876,15 @@ mod tests {
             xcloom_asc::save_team_manifest_locked(&p12_prov, &mf).unwrap();
         }
 
-        let mut env = xcloom_test_support::EnvGuard::new();
-        env.set("XCLOOM_CACHE_DIR", external_cache.to_str().unwrap())
-            .set("XCLOOM_PROVISIONING_CACHE_DIR", p12_prov.to_str().unwrap());
-        let resolved_dir =
-            xcloom_asc::resolve_provisioning_cache_dir(Some(&external_cache.join("provisioning")));
+        // Use the pure resolver directly so concurrent `xcloom-worker` tests cannot observe a
+        // mutated process-global `XCLOOM_PROVISIONING_CACHE_DIR`.
+        let resolved_dir = xcloom_asc::resolve_provisioning_cache_dir_with(
+            Some(&external_cache.join("provisioning")),
+            Some(&p12_prov),
+            None,
+            None,
+            true,
+        );
         assert_eq!(resolved_dir.as_deref(), Some(p12_prov.as_path()));
 
         let opts = LocalBuildOptions {
@@ -936,7 +940,6 @@ mod tests {
             vr.valid && !vr.adhoc,
             "expected valid non-adhoc signature: {vr:?}"
         );
-        drop(env);
 
         // Case 2: `.cer` + `.key.pem` + `.mobileprovision` in provisioning cache (zero Keychain).
         let pem_prov = tmp.path().join("prov-pem");
@@ -995,11 +998,13 @@ mod tests {
             );
             xcloom_asc::save_team_manifest_locked(&pem_prov, &mf).unwrap();
         }
-        let mut env2 = xcloom_test_support::EnvGuard::new();
-        env2.set("XCLOOM_CACHE_DIR", external_cache.to_str().unwrap())
-            .set("XCLOOM_PROVISIONING_CACHE_DIR", pem_prov.to_str().unwrap());
-        let resolved_pem =
-            xcloom_asc::resolve_provisioning_cache_dir(Some(&external_cache.join("provisioning")));
+        let resolved_pem = xcloom_asc::resolve_provisioning_cache_dir_with(
+            Some(&external_cache.join("provisioning")),
+            Some(&pem_prov),
+            None,
+            None,
+            true,
+        );
         assert_eq!(resolved_pem.as_deref(), Some(pem_prov.as_path()));
         assert!(should_use_keychainless_ios_build_signing(
             &opts,

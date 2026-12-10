@@ -404,12 +404,21 @@ jobs:
       - name: Prebuild Split iOS 17+ Preview Runtime Dylibs
         if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         run: |
+          # Prefer Xcode 27+ when installed on the runner so iOS 27.1 fold guards compile in;
+          # otherwise accept hosted macos-latest Xcode 26.x (Swift >= 6.3.0, iPhoneOS SDK >= 26.0)
+          # whose `#if compiler(>=6.4.1)` guards already compile cleanly for iOS 17+.
+          for cand in /Applications/Xcode_27*.app/Contents/Developer /Applications/Xcode-27*.app/Contents/Developer; do
+            if [ -d "$cand" ]; then
+              export DEVELOPER_DIR="$cand"
+              break
+            fi
+          done
           bash scripts/build-prebuilt-runtime.sh \
             --xcloom-bin "target/${{ matrix.target }}/release/xcloom" \
             --out-dir dist-runtime-ios \
             --tarball xcloom-runtime-ios.tar.gz \
-            --min-swift 6.4.1 \
-            --min-sdk 27.1
+            --min-swift 6.3.0 \
+            --min-sdk 26.0
 
       - name: Upload Prebuilt iOS Preview Runtime Artifact
         if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'

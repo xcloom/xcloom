@@ -197,6 +197,19 @@ fn checked_in_xcodegen_fixtures_and_standard_schemes_stay_eligible_for_build() {
             );
             continue;
         }
+        if !cfg!(target_os = "macos") && scheme == "BenchShowcase" {
+            // `bench-showcase` imports AppIntents whose `appintentsmetadataprocessor` tool exists
+            // only in macOS Xcode `DEVELOPER_DIR`, so non-macOS hosts must fail closed.
+            assert!(
+                matches!(
+                    pf,
+                    DirectAutoPreflight::Fallback { ref reason }
+                        if reason.contains("appintentsmetadataprocessor")
+                ),
+                "non-macOS host must fall back honestly on BenchShowcase's AppIntents (appintentsmetadataprocessor), got {pf:?}"
+            );
+            continue;
+        }
         assert_eq!(
             pf,
             DirectAutoPreflight::Eligible {

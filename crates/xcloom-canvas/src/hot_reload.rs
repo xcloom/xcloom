@@ -5,7 +5,7 @@ use crate::modifiers::{skip_nested_block_comment, skip_swift_string_literal, try
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -260,9 +260,9 @@ fn default_sdk_path_for_triple(triple: Option<&str>) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<BTreeMap<&'static str, Option<PathBuf>>>,
+            std::sync::Mutex<std::collections::BTreeMap<&'static str, Option<PathBuf>>>,
         > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
         if let Ok(mut map) = cache.lock() {
             return map
                 .entry(sdk_name)

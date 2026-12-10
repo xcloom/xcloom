@@ -816,9 +816,33 @@ fn certified_actool_and_metal_rules_evaluate_from_recorded_snapshot_and_match_li
     .collect();
     assert_eq!(rec_set, expected_set);
     if let Some(live) = live_rules {
-        let live_mtl_args = evaluate_option_batch(live, mtl_opts, &mtl_ctx)
-            .expect("live MetalCompiler.xcspec Layer A evaluation");
-        assert_eq!(mtl_args, live_mtl_args);
+        if live.xcode_build == rules.xcode_build {
+            let live_mtl_args = evaluate_option_batch(live, mtl_opts, &mtl_ctx)
+                .expect("live MetalCompiler.xcspec Layer A evaluation");
+            assert_eq!(mtl_args, live_mtl_args);
+        } else {
+            // Different installed Xcode build (e.g. Xcode 26.x before `MTL_LANGUAGE_REVISION_optgen`
+            // was introduced in Xcode 27): still verify every MetalCompiler option declared in both.
+            let shared: Vec<&str> = mtl_opts
+                .iter()
+                .copied()
+                .filter(|opt| live.options.contains_key(*opt))
+                .collect();
+            assert!(
+                shared.len() >= 6,
+                "expected at least 6 shared MetalCompiler Layer A options on Xcode {}, got {shared:?}",
+                live.xcode_build
+            );
+            let rec_shared = evaluate_option_batch(rules, &shared, &mtl_ctx)
+                .expect("recorded shared MetalCompiler Layer A evaluation");
+            let live_shared = evaluate_option_batch(live, &shared, &mtl_ctx)
+                .expect("live shared MetalCompiler Layer A evaluation");
+            assert_eq!(
+                rec_shared, live_shared,
+                "shared MetalCompiler Layer A args drifted on Xcode {}",
+                live.xcode_build
+            );
+        }
     }
 }
 
