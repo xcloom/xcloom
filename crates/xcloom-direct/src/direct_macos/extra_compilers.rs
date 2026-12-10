@@ -593,21 +593,6 @@ pub(super) fn compile_scnassets_to_cas(
     Ok(Some(cas_entry.join("compiled")))
 }
 
-/// Compile SceneKit `.scnassets` catalogs via `scntool --convert ... --format c3d`, content-addressed
-/// under `<cache_dir>/scntool/<sha256>/`.
-#[allow(dead_code)]
-pub(super) fn compile_scnassets_cached(
-    scn_assets: &[PathBuf],
-    source_root: &Path,
-    dest_bundle_dir: &Path,
-    ctx: &DirectBuildCtx<'_>,
-) -> Result<()> {
-    if let Some(cdir) = compile_scnassets_to_cas(scn_assets, source_root, ctx)? {
-        copy_compiled_outputs_into_bundle(&cdir, dest_bundle_dir)?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, Default)]
 pub(super) struct CustomBuildRuleOutputs {
     pub(super) swift_files: Vec<PathBuf>,

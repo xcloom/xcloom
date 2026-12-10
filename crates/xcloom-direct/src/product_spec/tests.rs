@@ -447,10 +447,13 @@ fn stub_binary_paths_exist_in_the_installed_xcode() {
 
 fn check_tool_options_snapshot(dd: &Path) {
     use super::xcspec::test_snapshot::{extract_rule_store_slice, render_rule_store_snapshot_json};
-    use super::xcspec::{read_tool_specs, render_tool_options};
-    let specs = read_tool_specs(&spec_root(dd)).unwrap();
-    verify_tool_options_cross_version(&specs);
+    use super::xcspec::{read_tool_specs_with_optional, render_tool_options};
     let build = xcode_build(dd);
+    let regen = std::env::var_os("XCLOOM_REGEN_PRODUCT_SPEC").is_some();
+    let allow_optional_older =
+        !regen && super::live::xcode_build_allows_optional_older_specs(&build);
+    let specs = read_tool_specs_with_optional(&spec_root(dd), allow_optional_older).unwrap();
+    verify_tool_options_cross_version(&specs);
     let rendered = render_tool_options(&specs, &build);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/product_spec/tool_options.rs");
     let mut layer_a_seeds: Vec<&str> = super::rule_eval::CERTIFIED_LAYER_A_ORDER_GROUPS

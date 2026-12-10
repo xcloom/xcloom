@@ -10,16 +10,20 @@
 //!    across main app + embedded frameworks/appexes, `strip -x` UUID preservation, `atos -i`
 //!    `file:line` + inline call-stack parity, and `.dSYM` cross-worktree path-leak scan).
 
+#[cfg(target_os = "macos")]
 use crate::archive::{bundle_executable, discover_executable_bundles};
 use crate::diff_oracle::{
     diff_ipas, diff_xcarchives, ArchiveDiffMismatch, ArchiveDiffOptions, NormalizedDifference,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 use xcloom_car::{
     decode_mlec_bitmap_pixels, inspect_car_bytes, BomReader, CarInspectionReport, CarRenditionEntry,
 };
@@ -676,6 +680,7 @@ pub fn compare_assets_car(lhs: &Path, rhs: &Path) -> Result<AssetsCarParityRepor
                 e.short_reason()
             )
         })?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut rep = compare_assets_car_bytes(&lhs_bytes, &rhs_bytes)?;
 
     #[cfg(target_os = "macos")]

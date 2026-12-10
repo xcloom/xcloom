@@ -1864,6 +1864,8 @@ fn compile_main_app_objects(
 ///
 /// NEVER invokes `xcodebuild`. Fails closed with an explicit error on unsupported inputs.
 pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectBuildResult> {
+    let _cancel_scope =
+        crate::pbxproj_build::support::DirectBuildCancelScope::enter(opts.cancel.clone());
     // Keep garbage collection off every cache root this build reads until it returns.
     let _cas_readers = xcloom_core::cas_entry::gate::ReadGuards::acquire(
         std::iter::once(opts.cache_dir.as_path()).chain(opts.global_cache_dir.as_deref()),

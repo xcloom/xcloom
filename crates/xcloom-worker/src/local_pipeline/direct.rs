@@ -724,6 +724,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
 
     let mut direct_opts =
         MacosDirectBuildOptions::new(project_path, direct_work_dir, &direct_cas_dir);
+    direct_opts.cancel = opts.cancel.clone();
     direct_opts.progress = opts.direct_progress.clone();
     direct_opts.script_env = direct_script_env;
     direct_opts.workspace_confine_root = Some(if opts.hosted_ephemeral_vm {

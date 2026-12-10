@@ -13425,9 +13425,13 @@ fn app_info_plist_ls_requires_iphoneos_follows_xcode_27_generated_plists() {
         "{plist_plain:?}"
     );
 
-    // A source Info.plist that does not declare it stays without it.
+    // `GENERATE_INFOPLIST_FILE = NO` ignores stale `INFOPLIST_KEY_*` build settings.
     let mut from_source = target.clone();
     from_source.generate_infoplist = false;
+    from_source.build_settings.insert(
+        "INFOPLIST_KEY_CFBundleDisplayName".into(),
+        "ShouldNotApply".into(),
+    );
     let plist_source = crate::build_resolved_app_info_plist_with_manifest(
         &from_source,
         "com.example.demo",
@@ -13441,6 +13445,83 @@ fn app_info_plist_ls_requires_iphoneos_follows_xcode_27_generated_plists() {
     assert!(
         !plist_source.contains_key("LSRequiresIPhoneOS"),
         "must not add LSRequiresIPhoneOS to a source Info.plist: {plist_source:?}"
+    );
+    assert!(
+        !plist_source.contains_key("CFBundleDisplayName"),
+        "GENERATE_INFOPLIST_FILE = NO must ignore INFOPLIST_KEY_* settings: {plist_source:?}"
+    );
+
+    // `INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad` / `_iPhone` map to `~ipad` / `~iphone`,
+    // and multiplatform `TARGETED_DEVICE_FAMILY = 1,2,4` filters to `[1, 2]` on iOS.
+    let mut ios_orient = target.clone();
+    ios_orient.build_settings.insert(
+        "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad".into(),
+        "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft".into(),
+    );
+    ios_orient.build_settings.insert(
+        "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone".into(),
+        "UIInterfaceOrientationPortrait".into(),
+    );
+    ios_orient
+        .build_settings
+        .insert("TARGETED_DEVICE_FAMILY".into(), "1,2,4".into());
+    let plist_ios_orient = crate::build_resolved_app_info_plist_with_manifest(
+        &ios_orient,
+        "com.example.demo",
+        "1.0",
+        "1",
+        "17.0",
+        "18.2",
+        None,
+    )
+    .unwrap();
+    assert!(
+        !plist_ios_orient.contains_key("UISupportedInterfaceOrientations_iPad")
+            && !plist_ios_orient.contains_key("UISupportedInterfaceOrientations_iPhone"),
+        "must not write raw _iPad/_iPhone keys: {plist_ios_orient:?}"
+    );
+    assert_eq!(
+        plist_ios_orient
+            .get("UISupportedInterfaceOrientations~ipad")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(2)
+    );
+    assert_eq!(
+        plist_ios_orient
+            .get("UISupportedInterfaceOrientations~iphone")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(1)
+    );
+    assert_eq!(
+        plist_ios_orient
+            .get("UIDeviceFamily")
+            .and_then(|v| v.as_array())
+            .map(|a| a
+                .iter()
+                .filter_map(|v| v.as_unsigned_integer())
+                .collect::<Vec<_>>()),
+        Some(vec![1, 2]),
+        "iOS UIDeviceFamily must filter out watchOS family 4: {plist_ios_orient:?}"
+    );
+
+    // Generated xctest Info.plist must NOT receive `LSRequiresIPhoneOS`.
+    let mut xctest_target = target.clone();
+    xctest_target.product_type = "com.apple.product-type.bundle.unit-test".into();
+    let plist_xctest = crate::pbxproj_build::build_resolved_xctest_info_plist_with_manifest(
+        &xctest_target,
+        "com.example.demoTests",
+        "1.0",
+        "1",
+        "17.0",
+        "18.2",
+        None,
+    )
+    .unwrap();
+    assert!(
+        !plist_xctest.contains_key("LSRequiresIPhoneOS"),
+        "xctest bundle must not receive LSRequiresIPhoneOS: {plist_xctest:?}"
     );
 
     // Explicitly declared via INFOPLIST_KEY_LSRequiresIPhoneOS=YES must still be preserved.
@@ -13463,6 +13544,154 @@ fn app_info_plist_ls_requires_iphoneos_follows_xcode_27_generated_plists() {
             .and_then(|v| v.as_boolean()),
         Some(true)
     );
+
+    // WatchOS generated Info.plist (`GENERATE_INFOPLIST_FILE = YES`, single-target watchOS app)
+    // injects target-derived `WKApplication = true` (overriding target `NO` unless
+    // `__SKIP_INJECT_INFOPLIST_KEY_WKApplication = YES`), injects `MinimumOSVersion~ipad = "9.0"`,
+    // and filters multiplatform `TARGETED_DEVICE_FAMILY` to `[4]`.
+    let watch_manifest: xcloom_core::toolchain::SdkManifest =
+        serde_json::from_value(serde_json::json!({
+            "platform": "watchsimulator",
+            "canonical_name": "watchsimulator11.0",
+            "sdk_version": "11.0",
+            "default_deployment_target": "10.0",
+            "build_version_platform_id": 9,
+        }))
+        .unwrap();
+    let mut watch_target = target.clone();
+    watch_target
+        .build_settings
+        .remove("INFOPLIST_KEY_LSRequiresIPhoneOS");
+    watch_target
+        .build_settings
+        .insert("TARGETED_DEVICE_FAMILY".into(), "1,2,4".into());
+    let watch_plist = crate::build_resolved_app_info_plist_with_manifest(
+        &watch_target,
+        "com.example.demo.watchkitapp",
+        "1.0",
+        "1",
+        "10.0",
+        "11.0",
+        Some(&watch_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        watch_plist
+            .get("WKApplication")
+            .and_then(|v| v.as_boolean()),
+        Some(true),
+        "generated watchOS app Info.plist must include WKApplication = true: {watch_plist:?}"
+    );
+    assert_eq!(
+        watch_plist
+            .get("MinimumOSVersion~ipad")
+            .and_then(|v| v.as_string()),
+        Some("9.0"),
+        "generated watchOS app Info.plist must include MinimumOSVersion~ipad = 9.0: {watch_plist:?}"
+    );
+    assert_eq!(
+        watch_plist
+            .get("UIDeviceFamily")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_unsigned_integer()).collect::<Vec<_>>()),
+        Some(vec![4]),
+        "watchOS UIDeviceFamily must filter multiplatform TARGETED_DEVICE_FAMILY to [4]: {watch_plist:?}"
+    );
+
+    // Target-derived override beats `INFOPLIST_KEY_WKApplication = NO` unless `__SKIP_INJECT_*` is set.
+    let mut watch_target_no = watch_target.clone();
+    watch_target_no
+        .build_settings
+        .insert("INFOPLIST_KEY_WKApplication".into(), "NO".into());
+    let watch_override_plist = crate::build_resolved_app_info_plist_with_manifest(
+        &watch_target_no,
+        "com.example.demo.watchkitapp",
+        "1.0",
+        "1",
+        "10.0",
+        "11.0",
+        Some(&watch_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        watch_override_plist
+            .get("WKApplication")
+            .and_then(|v| v.as_boolean()),
+        Some(true)
+    );
+
+    watch_target_no.build_settings.insert(
+        "__SKIP_INJECT_INFOPLIST_KEY_WKApplication".into(),
+        "YES".into(),
+    );
+    let watch_skip_plist = crate::build_resolved_app_info_plist_with_manifest(
+        &watch_target_no,
+        "com.example.demo.watchkitapp",
+        "1.0",
+        "1",
+        "10.0",
+        "11.0",
+        Some(&watch_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        watch_skip_plist
+            .get("WKApplication")
+            .and_then(|v| v.as_boolean()),
+        Some(false)
+    );
+
+    // Legacy WatchKit 2 app (`com.apple.product-type.application.watchapp2`) injects `WKWatchKitApp`,
+    // not `WKApplication`.
+    let mut watch_legacy = watch_target.clone();
+    watch_legacy.product_type = "com.apple.product-type.application.watchapp2".into();
+    let watch_legacy_plist = crate::build_resolved_app_info_plist_with_manifest(
+        &watch_legacy,
+        "com.example.demo.watchkitapp",
+        "1.0",
+        "1",
+        "10.0",
+        "11.0",
+        Some(&watch_manifest),
+    )
+    .unwrap();
+    assert!(!watch_legacy_plist.contains_key("WKApplication"));
+    assert_eq!(
+        watch_legacy_plist
+            .get("WKWatchKitApp")
+            .and_then(|v| v.as_boolean()),
+        Some(true)
+    );
+
+    let mut watch_source = watch_target.clone();
+    watch_source.generate_infoplist = false;
+    let watch_source_plist = crate::build_resolved_app_info_plist_with_manifest(
+        &watch_source,
+        "com.example.demo.watchkitapp",
+        "1.0",
+        "1",
+        "10.0",
+        "11.0",
+        Some(&watch_manifest),
+    )
+    .unwrap();
+    assert!(!watch_source_plist.contains_key("WKApplication"));
+    assert!(!watch_source_plist.contains_key("MinimumOSVersion~ipad"));
+
+    let mut watch_appex = watch_target.clone();
+    watch_appex.product_type = "com.apple.product-type.app-extension".into();
+    let watch_appex_plist = crate::build_resolved_app_info_plist_with_manifest(
+        &watch_appex,
+        "com.example.demo.watchkitapp.widget",
+        "1.0",
+        "1",
+        "10.0",
+        "11.0",
+        Some(&watch_manifest),
+    )
+    .unwrap();
+    assert!(!watch_appex_plist.contains_key("WKApplication"));
+    assert!(!watch_appex_plist.contains_key("MinimumOSVersion~ipad"));
 }
 
 #[test]

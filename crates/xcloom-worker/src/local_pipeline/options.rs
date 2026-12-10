@@ -205,6 +205,10 @@ pub struct LocalBuildOptions {
     pub dev_layout: xcloom_direct::DevLayout,
     /// True when the caller explicitly requested `--no-runtime` (disables two-layer `.dev`).
     pub no_runtime: bool,
+    /// Optional cooperative cancellation token (wired from CLI `TerminationSignalGuard` for
+    /// `build`/`archive`/`testflight`) so both Direct Engine compilers and fallback `xcodebuild`
+    /// kill their child process groups cleanly on `SIGINT`/`SIGTERM`.
+    pub cancel: Option<xcloom_core::process_guard::CancelToken>,
 }
 
 impl LocalBuildOptions {

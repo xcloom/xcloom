@@ -69,7 +69,11 @@ impl XcconfigContext {
         let sdk = match sdk_version.filter(|s| !s.trim().is_empty()) {
             Some(ver) => {
                 let v = ver.trim();
-                if v.starts_with(prefix) {
+                let matches_platform_sdk = v.starts_with(prefix)
+                    || (platform == ApplePlatform::WatchOs && v.starts_with("watchsimulator"))
+                    || (platform == ApplePlatform::TvOs && v.starts_with("appletvsimulator"))
+                    || (platform == ApplePlatform::VisionOs && v.starts_with("xrsimulator"));
+                if matches_platform_sdk {
                     v.to_string()
                 } else {
                     format!("{prefix}{v}")
@@ -2890,6 +2894,38 @@ M_ASTD = $(ABS:standardizepath)\n";
                 failure_persistence: None,
                 ..ProptestConfig::default()
             }
+        }
+
+        #[test]
+        fn watch_simulator_sdk_context_matches_watchsimulator_conditional_bundle_id() {
+            let ctx = XcconfigContext::for_platform(
+                ApplePlatform::WatchOs,
+                "Debug",
+                Some("watchsimulator27.2"),
+            );
+            assert_eq!(ctx.sdk, "watchsimulator27.2");
+            let mut stack = SettingsStack::new();
+            let mut raw = BTreeMap::new();
+            raw.insert(
+                "PRODUCT_BUNDLE_IDENTIFIER".into(),
+                "com.example.App.Widgets".into(),
+            );
+            raw.insert(
+                "PRODUCT_BUNDLE_IDENTIFIER[sdk=watchos*]".into(),
+                "com.example.App.watch.Widgets".into(),
+            );
+            raw.insert(
+                "PRODUCT_BUNDLE_IDENTIFIER[sdk=watchsimulator*]".into(),
+                "com.example.App.watch.Widgets".into(),
+            );
+            stack.push_settings_map(&raw);
+            let resolved = stack.evaluate(&ctx).values;
+            assert_eq!(
+                resolved
+                    .get("PRODUCT_BUNDLE_IDENTIFIER")
+                    .map(String::as_str),
+                Some("com.example.App.watch.Widgets")
+            );
         }
 
         proptest! {

@@ -186,21 +186,7 @@ fn stat_file_stamp(path: &Path) -> Option<ReceiptFileStamp> {
     if !meta.is_file() {
         return None;
     }
-    #[cfg(unix)]
-    let (mtime_sec, mtime_nsec, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.mtime(), meta.mtime_nsec() as u32, meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (mtime_sec, mtime_nsec, ino) = {
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        (sec, nsec, 0u64)
-    };
+    let (mtime_sec, mtime_nsec, ino) = meta_mtime_ino(&meta);
     Some(ReceiptFileStamp {
         len: meta.len(),
         mtime_sec,
@@ -211,24 +197,7 @@ fn stat_file_stamp(path: &Path) -> Option<ReceiptFileStamp> {
 
 fn stat_dir_meta(dir: &Path) -> Option<(i64, u32, u64)> {
     let meta = fs::metadata(dir).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.mtime(), meta.mtime_nsec() as u32, meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        Some((sec, nsec, 0u64))
-    }
+    meta.is_dir().then(|| meta_mtime_ino(&meta))
 }
 
 fn hash_dir_immediate_children(dir: &Path) -> Option<[u8; 32]> {

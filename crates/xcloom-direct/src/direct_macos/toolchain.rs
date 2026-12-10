@@ -1289,17 +1289,6 @@ pub(super) fn direct_command_with_sandbox(
     cmd
 }
 
-#[allow(dead_code)]
-pub(super) fn run_direct_tool(
-    bin: &Path,
-    args: &[String],
-    cwd: Option<&Path>,
-    tc: &MacosDirectToolchain,
-    step_label: &str,
-) -> Result<()> {
-    run_direct_tool_with_sandbox(bin, args, cwd, tc, None, step_label)
-}
-
 pub(super) fn run_direct_tool_with_sandbox(
     bin: &Path,
     args: &[String],

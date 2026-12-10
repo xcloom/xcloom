@@ -49,17 +49,17 @@ Run `xcloom doctor` to check Xcode versions, signing identities, and App Store C
 
 - **Cross-worktree builds, parity & remote CAS (`build`, `bench`, `verify parity`, `cache serve`):** Drives Xcode's `swiftc`, `clang`, `actool`, `ibtool`, `metal`, and `xcstringstool` directly with an APFS `clonefile(2)` content-addressed cache shared across git worktrees (`3.96x`–`51.5x` faster fresh worktree builds in the Xcode 27.1 matrix; `28/34` valid signed direct `.app` builds and `30/34` `--engine auto` pass rate on Xcode 27.2), compares settings and outputs against `xcodebuild` (`verify parity`), and supports self-hosted HTTP or S3/R2 remote L2 caching ([docs/direct-engine.md](docs/direct-engine.md), [docs/remote-cas.md](docs/remote-cas.md)).
 - **Live device preview & single-file `.dylib` hot patches (`preview --live`, `hot`, `ota`, `tunnel`, `provision --dev-for`):** Compiles edited Swift files into signed `.dylib` patches (`0.37 s` warm on Food Truck; `1.93 s` vs `27.37 s`, `14.2x` on Signal-iOS), routes live `.xcstrings`/`.strings` and asset edits on `--hot-ready` builds (`14/14` `iOS >= 17.0` apps verified), and installs a side-by-side `.dev` companion app over HTTPS QR without touching your TestFlight or production install ([skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)).
-- **Queued slim simulators, run & tests (`sim`, `run`, `test`, `matrix`, `diff-ui`):** Queues cold boots so parallel runs do not overload the Mac, and turns off simulator services the app does not use before boot, cutting minimal SwiftUI app boot memory from `1.70 GiB` to `0.72 GiB` (`-57.3%`) and daemons from `190` to `85` (`-55.3%`). Runs XCTest and SwiftPM suites, 4-state contact sheets (Light, Dark, Compact SE, Dark + AX-XXXL by default; RTL and other states via `--states`), and PR visual-diff cards.
+- **Queued slim simulators, run & tests (`sim`, `run`, `test`, `matrix`, `diff-ui`):** Queues cold boots so parallel runs do not overload the Mac, and trims `150` unused background daemons before boot by default (keeping push, StoreKit, photos, and `24` core daemons on, and re-enabling `widgets` automatically when inspecting an app that uses WidgetKit or ActivityKit), cutting `iPhone 18 Pro` (`iOS 27.3`) boot memory from `2.72 GiB` to `1.01 GiB` (`-63.0%`) and daemons from `218` to `91` (`-58.3%`). Runs XCTest and SwiftPM suites, 4-state contact sheets (Light, Dark, Compact SE, Dark + AX-XXXL by default; RTL and other states via `--states`), and PR visual-diff cards.
 - **Release preflight, signing & TestFlight (`testflight`, `preflight`, `sign`, `pack-ipa`, `car`, `xray`, `symbolicate`):** Packs an `85 MB` archive in `0.70 s` (`pack-ipa`), signs Mach-O `CS_SuperBlob` and CMS structures in memory in `0.43 s` without Keychain (`sign`), compiles and inspects `Assets.car` (`car`), runs offline `ITMS-*` / Privacy Manifest / `2.5.2` checks (`preflight`), analyzes binary reachability (`xray`, `0.37 s`), and symbolicates `.ips` crashes (`symbolicate`, `41 ms` vs `501 ms` `atos`); the timings are from macOS. Verified natively on Linux `x86_64`: `car`, `sign`, `preflight`, `xray`, `symbolicate`, `upload-asc --dry-run`, and `cache serve`.
 
 ## Benchmarks
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xcloom-sim-slim.en-dark@2x.png">
-  <img src="docs/assets/xcloom-sim-slim.en-light@2x.png" width="1200" alt="Memory per booted simulator on iPhone Air iOS 27.3: default slim 1.88 GiB to 1.50 GiB (-20.3%) and app-aware --for 1.70 GiB to 0.72 GiB (-57.3%)">
+  <img src="docs/assets/xcloom-sim-slim.en-light@2x.png" width="1200" alt="Memory and processes per booted simulator on iPhone 18 Pro iOS 27.3: default xcloom sim boot cuts physical footprint from 2.72 GiB to 1.01 GiB (-63.0%) and daemons from 218 to 91 (-58.3%)">
 </picture>
 
-*Memory per booted `iPhone Air` simulator (`iOS 27.3`, `12 s` settle, 2-round alternating median, `ri_phys_footprint`; each mode compared against its paired stock run; [docs/claims-ledger.md](docs/claims-ledger.md)).*
+*Memory and running daemons per booted `iPhone 18 Pro` simulator (`iOS 27.3`, `12 s` settle, 2-round alternating median, `ri_phys_footprint`, default `xcloom sim boot` with zero extra flags; [docs/claims-ledger.md](docs/claims-ledger.md)).*
 
 ### Four Public iOS Apps (`xcloom` vs `xcodebuild`)
 
@@ -81,7 +81,7 @@ Every measurement below has a runnable script and recorded row in [docs/claims-l
 | Single-file `.dylib` hot patch (`xcloom hot`) | `xcodebuild` Signal-iOS rebuild (`85.4 MB`): `27.37 s` | Food Truck warm: `0.37 s`; Signal-iOS `89 KB` `.dylib`: `1.93 s` (`14.2x`) |
 | `.xcarchive -> .ipa` pack (`85 MB`, 26 bundles) | `ditto` + `codesign -s -` + `ditto`: `1.40 s` | `pack-ipa` (`64 MB` wave SIMD `zlib-rs`, ad-hoc): `0.70 s` (`2.0x`) |
 | Mach-O & CMS signing (`85 MB`, 27 bundles) | `/usr/bin/codesign --force --deep -s -`: `0.35 s` | `xcloom sign`: `0.43 s` CMS / `0.35 s` ad-hoc (macOS); verified on Linux `x86_64` |
-| Simulator pre-boot slimming (`iPhone Air`, `iOS 27.3`) | Stock: `1.70 GiB`–`1.88 GiB`, `190`–`213` daemons | Default: `1.50 GiB` (`-20.3%`), `140` daemons (`-34.3%`); `--for`: `0.72 GiB` (`-57.3%`), `85` daemons (`-55.3%`) |
+| Simulator pre-boot slimming (`iPhone 18 Pro`, `iOS 27.3`) | Stock: `2.72 GiB`, `218` daemons | Default (`xcloom sim boot`): `1.01 GiB` (`-63.0%`), `91` daemons (`-58.3%`); auto-enables needed services with `--for` |
 | Remote L2 CAS cold-machine hit (`xcloom cache serve`) | Cold build: `10.62 s` Food Truck, `38.11 s` IceCubesApp | Warm L2 hit: `5.67 s` (`1.87x`) Food Truck, `10.50 s` (`3.63x`) IceCubesApp |
 | Binary X-Ray (`149 MB` synthetic `.ipa`) | External SaaS or `bloaty` + `periphery` | `xcloom xray`: `0.37 s` (macOS); verified on Linux `x86_64` |
 | Crash symbolication (`78 MB` `.dSYM`, 64 addrs) | `/usr/bin/atos`: `501 ms` per launch | `xcloom symbolicate`: `41 ms`, exact name match (macOS); verified on Linux `x86_64` |

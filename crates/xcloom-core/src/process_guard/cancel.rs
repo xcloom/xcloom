@@ -6,20 +6,41 @@ use std::sync::Arc;
 /// A flag one thread sets to ask another to stop. Clones share the same flag; a fresh token is
 /// never canceled until someone calls [`CancelToken::cancel`].
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    #[cfg(unix)]
+    watch_termination_signal: bool,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Create a token that also observes an active [`super::TerminationSignalGuard`] without
+    /// affecting unrelated tokens (such as post-interrupt cleanup commands).
+    #[cfg(unix)]
+    pub(super) fn from_termination_signal_guard() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            watch_termination_signal: true,
+        }
+    }
+
     /// Ask the work holding this token (or a clone) to stop. Idempotent.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.flag.store(true, Ordering::Release);
     }
 
     pub fn is_canceled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        if self.flag.load(Ordering::Acquire) {
+            return true;
+        }
+        #[cfg(unix)]
+        if self.watch_termination_signal && super::signals::signal_guard_caught_raw() {
+            return true;
+        }
+        false
     }
 
     /// A cancellation point: `Err(`[`Canceled`]`)` naming `what` once the token is canceled.

@@ -1508,3 +1508,33 @@ live hot-reload loops, and the device-side `XCLoomResourceRouter` compiled into
     and `.strings` deletion built via `plan_and_build_direct_resource_patch` with unchanged PID,
     Gen 4 HTTP 422 `invalid_baseline_code_uuid` rejection, and cold-relaunch auto-replay across
     `en`, `zh-Hans`, and `es-419`.
+
+## Info.plist, Multiplatform Watch Companions, and Xcode 26 Spec Comparison
+
+- **Generated `Info.plist` parity (`crates/xcloom-direct/src/pbxproj_build/settings.rs`)**:
+  - `INFOPLIST_KEY_*` build settings are merged only when `GENERATE_INFOPLIST_FILE = YES`,
+    matching `swift-build` so targets with hand-written `INFOPLIST_FILE` ignore leftover template
+    keys.
+  - `INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad` and `_iPhone` map to Apple's
+    device-modifier keys `UISupportedInterfaceOrientations~ipad` and
+    `UISupportedInterfaceOrientations~iphone`.
+  - Multiplatform `TARGETED_DEVICE_FAMILY` values are filtered per active platform (`[1, 2, 6]`
+    on iOS, `[4]` on watchOS, `[3]` on tvOS, `[7]` on visionOS).
+  - Generated single-target watchOS apps (`com.apple.product-type.application`) emit
+    target-derived `WKApplication = true` (unless `__SKIP_INJECT_INFOPLIST_KEY_WKApplication = YES`)
+    and `MinimumOSVersion~ipad = "9.0"` (required for iPadOS installation of iOS apps embedding a
+    single-target watch companion); legacy `com.apple.product-type.application.watchapp2` targets
+    emit `WKWatchKitApp = true`. `LSRequiresIPhoneOS` is limited to iOS/tvOS application products
+    and omitted from unit-test bundles.
+- **Multiplatform watchOS SDK conditional settings (`crates/xcloom-direct/src/direct_macos/watch.rs`,
+  `crates/xcloom-direct/src/xcconfig.rs`)**:
+  - `XcconfigContext::for_platform` preserves canonical simulator SDK names (`watchsimulator*`,
+    `appletvsimulator*`, `xrsimulator*`), and embedded Watch companion builds re-evaluate
+    `[sdk=watchsimulator*]` / `[sdk=watchos*]` conditional settings so multiplatform extension
+    targets (such as shared WidgetKit extensions) resolve their watchOS bundle identifiers cleanly.
+- **Pre-Xcode-27 `.xcspec` comparison (`crates/xcloom-direct/src/product_spec/live.rs`)**:
+  - `DarwinLibtool.xcspec` (introduced in Xcode 27) is treated as optional only when `version.plist`
+    reports a pre-Xcode-27 build major (`< 27`) and the file is absent across the whole framework.
+    Xcode 26.x installations compare cleanly and fail closed via `BlockDrift::Removed` on the
+    `darwin` Libtool block rather than failing as `Unreadable`, while a broken Xcode 27+
+    installation missing `DarwinLibtool.xcspec` still fails closed as `Unreadable`.

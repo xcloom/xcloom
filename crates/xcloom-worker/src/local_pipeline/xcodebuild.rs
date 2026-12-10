@@ -1702,7 +1702,19 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
                 .env_remove("GIT_COMMON_DIR")
                 .env_remove("GIT_INDEX_FILE");
         }
-        let mut xc_child = xc_cmd.spawn()?;
+        let xc_limits = match opts.cancel.clone() {
+            Some(cancel) => xcloom_core::process_guard::WaitLimits {
+                cancel: Some(cancel),
+                own_process_group: true,
+                ..Default::default()
+            },
+            None => xcloom_core::process_guard::WaitLimits::default(),
+        };
+        if opts.cancel.is_some() {
+            xc_cmd.stdin(Stdio::null());
+        }
+        let mut xc_child =
+            xcloom_core::process_guard::spawn_limited(&mut xc_cmd, &xc_limits, "xcodebuild")?;
 
         let slot_rewriter = warm_slot_lease.as_ref().map(|_| {
             super::warm_slots::SlotPathRewriter::new(&exec_repo, &repo_real)
@@ -1728,26 +1740,61 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
         let mut compiled_steps = 0usize;
         let mut progress =
             super::xcodebuild_progress::XcodebuildProgress::new(opts.direct_progress.clone());
-        for raw_line in lrx {
-            let line = match &slot_rewriter {
-                Some(rw) => rw.rewrite(&raw_line),
-                None => raw_line,
-            };
-            let trimmed = line.trim();
-            if trimmed.starts_with("CompileSwift ")
-                || trimmed.starts_with("SwiftCompile ")
-                || trimmed.starts_with("CompileC ")
-            {
-                compiled_steps += 1;
+        let status = if let Some(cancel) = opts.cancel.as_ref() {
+            // Drain log lines while checking the cancel token so `SIGINT` kills `xcodebuild`'s
+            // process group promptly instead of blocking until pipe EOF.
+            loop {
+                match lrx.recv_timeout(std::time::Duration::from_millis(25)) {
+                    Ok(raw_line) => {
+                        let line = match &slot_rewriter {
+                            Some(rw) => rw.rewrite(&raw_line),
+                            None => raw_line,
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("CompileSwift ")
+                            || trimmed.starts_with("SwiftCompile ")
+                            || trimmed.starts_with("CompileC ")
+                        {
+                            compiled_steps += 1;
+                        }
+                        if let Some(text) = progress.observe(trimmed)
+                            && !opts.quiet
+                        {
+                            eprintln!("{text}");
+                        }
+                        log_lines.push(line);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.is_canceled() {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
-            if let Some(text) = progress.observe(trimmed)
-                && !opts.quiet
-            {
-                eprintln!("{text}");
+            xcloom_core::process_guard::wait_limited(&mut xc_child, &xc_limits, "xcodebuild")?
+        } else {
+            for raw_line in lrx {
+                let line = match &slot_rewriter {
+                    Some(rw) => rw.rewrite(&raw_line),
+                    None => raw_line,
+                };
+                let trimmed = line.trim();
+                if trimmed.starts_with("CompileSwift ")
+                    || trimmed.starts_with("SwiftCompile ")
+                    || trimmed.starts_with("CompileC ")
+                {
+                    compiled_steps += 1;
+                }
+                if let Some(text) = progress.observe(trimmed)
+                    && !opts.quiet
+                {
+                    eprintln!("{text}");
+                }
+                log_lines.push(line);
             }
-            log_lines.push(line);
-        }
-        let status = xc_child.wait()?;
+            xc_child.wait()?
+        };
         let xcodebuild_ms = elapsed_ms(t_xcodebuild);
         let t_post_collect = Instant::now();
         let log_txt = log_lines.join("\n");

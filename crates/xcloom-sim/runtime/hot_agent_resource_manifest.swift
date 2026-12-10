@@ -803,42 +803,167 @@ public func xcloomResourceSha256Hex(_ data: Data) -> String {
     #endif
 }
 
-public func xcloomResourceRouterHostMachOUUID() -> String {
-    guard let header = _dyld_get_image_header(0) else { return "" }
-    let rawPtr = UnsafeRawPointer(header)
-    let magic = rawPtr.load(as: UInt32.self)
-    let is64 = (magic == MH_MAGIC_64 || magic == MH_CIGAM_64)
-    let ncmds: UInt32
-    var offset: Int
-    if is64 {
-        let h64 = rawPtr.load(as: mach_header_64.self)
-        ncmds = h64.ncmds
-        offset = MemoryLayout<mach_header_64>.size
-    } else if magic == MH_MAGIC || magic == MH_CIGAM {
-        let h32 = rawPtr.load(as: mach_header.self)
-        ncmds = h32.ncmds
-        offset = MemoryLayout<mach_header>.size
-    } else {
-        return ""
+private func xcloomMachHeaderInfo(_ rawPtr: UnsafeRawPointer) -> (filetype: UInt32, ncmds: UInt32, sizeofcmds: UInt64, headerSize: Int)? {
+    guard UInt(bitPattern: rawPtr) % UInt(MemoryLayout<UInt32>.alignment) == 0 else {
+        return nil
     }
-    for _ in 0..<ncmds {
-        let lc = rawPtr.advanced(by: offset).load(as: load_command.self)
-        if lc.cmdsize < UInt32(MemoryLayout<load_command>.size) { break }
-        if lc.cmd == LC_UUID && lc.cmdsize >= UInt32(MemoryLayout<uuid_command>.size) {
-            let uc = rawPtr.advanced(by: offset).load(as: uuid_command.self)
-            return withUnsafeBytes(of: uc.uuid) { raw in
-                let b = Array(raw)
-                guard b.count == 16 else { return "" }
-                return String(
-                    format: "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-                )
+    let magic = rawPtr.load(as: UInt32.self)
+    if magic == MH_MAGIC_64 {
+        guard UInt(bitPattern: rawPtr) % UInt(MemoryLayout<mach_header_64>.alignment) == 0 else {
+            return nil
+        }
+        let h64 = rawPtr.assumingMemoryBound(to: mach_header_64.self).pointee
+        return (h64.filetype, h64.ncmds, UInt64(h64.sizeofcmds), MemoryLayout<mach_header_64>.size)
+    } else if magic == MH_MAGIC {
+        guard UInt(bitPattern: rawPtr) % UInt(MemoryLayout<mach_header>.alignment) == 0 else {
+            return nil
+        }
+        let h32 = rawPtr.assumingMemoryBound(to: mach_header.self).pointee
+        return (h32.filetype, h32.ncmds, UInt64(h32.sizeofcmds), MemoryLayout<mach_header>.size)
+    }
+    return nil
+}
+
+private func xcloomResourceExtractMachOUUID(_ rawPtr: UnsafeRawPointer) -> String? {
+    guard let info = xcloomMachHeaderInfo(rawPtr) else { return nil }
+    let cmdsBase = rawPtr.advanced(by: info.headerSize)
+    let minLoadCmdSize = UInt64(MemoryLayout<load_command>.size)
+    let uuidCmdSize = UInt64(MemoryLayout<uuid_command>.size)
+    var offset: UInt64 = 0
+    for _ in 0..<info.ncmds {
+        guard offset <= info.sizeofcmds, info.sizeofcmds - offset >= minLoadCmdSize else { break }
+        let cmdPtr = cmdsBase.advanced(by: Int(offset))
+        let lc = cmdPtr.assumingMemoryBound(to: load_command.self).pointee
+        let cmdSize = UInt64(lc.cmdsize)
+        guard cmdSize >= minLoadCmdSize, cmdSize <= info.sizeofcmds - offset else { break }
+        if lc.cmd == UInt32(LC_UUID) && cmdSize >= uuidCmdSize {
+            let uc = cmdPtr.assumingMemoryBound(to: uuid_command.self).pointee
+            return UUID(uuid: uc.uuid).uuidString.uppercased()
+        }
+        offset += cmdSize
+    }
+    return nil
+}
+
+private func xcloomMachHeaderLinksDebugDylib(_ rawPtr: UnsafeRawPointer, expectedName: String) -> Bool {
+    guard !expectedName.isEmpty, let info = xcloomMachHeaderInfo(rawPtr) else {
+        return false
+    }
+    let rpathRef = "@rpath/\(expectedName)"
+    let execRef = "@executable_path/\(expectedName)"
+    let loaderRef = "@loader_path/\(expectedName)"
+    let cmdsBase = rawPtr.advanced(by: info.headerSize)
+    let minLoadCmdSize = UInt64(MemoryLayout<load_command>.size)
+    let dylibCmdSize = UInt64(MemoryLayout<dylib_command>.size)
+    var offset: UInt64 = 0
+    for _ in 0..<info.ncmds {
+        guard offset <= info.sizeofcmds, info.sizeofcmds - offset >= minLoadCmdSize else { break }
+        let cmdPtr = cmdsBase.advanced(by: Int(offset))
+        let lc = cmdPtr.assumingMemoryBound(to: load_command.self).pointee
+        let cmdSize = UInt64(lc.cmdsize)
+        guard cmdSize >= minLoadCmdSize, cmdSize <= info.sizeofcmds - offset else { break }
+        // Match LC_LOAD_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB.
+        if (lc.cmd == 0x0000_000c || lc.cmd == 0x0000_0020 || lc.cmd == 0x8000_0018
+            || lc.cmd == 0x8000_001f || lc.cmd == 0x8000_0023),
+           cmdSize >= dylibCmdSize {
+            let dc = cmdPtr.assumingMemoryBound(to: dylib_command.self).pointee
+            let nameOff = UInt64(dc.dylib.name.offset)
+            if nameOff >= dylibCmdSize && nameOff < cmdSize {
+                let maxLen = Int(cmdSize - nameOff)
+                let strBase = cmdPtr.advanced(by: Int(nameOff)).assumingMemoryBound(to: UInt8.self)
+                var actualLen = 0
+                while actualLen < maxLen && strBase[actualLen] != 0 {
+                    actualLen += 1
+                }
+                let buf = UnsafeBufferPointer(start: strBase, count: actualLen)
+                if let loadPath = String(bytes: buf, encoding: .utf8),
+                   loadPath == expectedName || loadPath == rpathRef || loadPath == execRef || loadPath == loaderRef {
+                    return true
+                }
             }
         }
-        offset += Int(lc.cmdsize)
+        offset += cmdSize
     }
-    return ""
+    return false
+}
+
+private func xcloomResourceStripPrivatePrefix(_ path: String) -> String {
+    if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/etc/") {
+        return String(path.dropFirst("/private".count))
+    }
+    return path
+}
+
+/// Canonical Swift resolver for the host app's active Mach-O `LC_UUID`, shared by both the
+/// hot-agent kernel (`XCLoomColdLaunchBranchConfig.currentHostMachOUUID`) and standalone
+/// `XCLoomResourceRouter`. Handles two-layer `.dev` active code dylibs, `branch_runtime.c`
+/// `xcloom_branch_host_uuid`, Xcode `ENABLE_DEBUG_DYLIB = YES` `<Exec>.debug.dylib` (verified
+/// via `LC_LOAD_DYLIB`), and `DYLD_INSERT_LIBRARIES` where dyld image index 0 is the injected
+/// hot-agent dylib rather than the host `MH_EXECUTE`.
+public func xcloomResolveHostMachOUUID() -> String? {
+    let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+    typealias HostUuidFn = @convention(c) () -> UnsafePointer<CChar>?
+    if let sym = dlsym(rtldDefault, "xcloom_two_layer_active_code_path"),
+       let cPath = unsafeBitCast(sym, to: HostUuidFn.self)() {
+        let activePath = String(cString: cPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !activePath.isEmpty {
+            let targetNorm = xcloomResourceStripPrivatePrefix(activePath)
+            let imgCount = _dyld_image_count()
+            for dIdx in 0..<imgCount {
+                guard let dHdr = _dyld_get_image_header(dIdx),
+                      let info = xcloomMachHeaderInfo(UnsafeRawPointer(dHdr)),
+                      info.filetype == UInt32(MH_DYLIB),
+                      let dName = _dyld_get_image_name(dIdx) else { continue }
+                if xcloomResourceStripPrivatePrefix(String(cString: dName)) == targetNorm,
+                   let codeUuid = xcloomResourceExtractMachOUUID(UnsafeRawPointer(dHdr)) {
+                    return codeUuid
+                }
+            }
+        }
+    }
+    if let sym = dlsym(rtldDefault, "xcloom_branch_host_uuid"),
+       let cStr = unsafeBitCast(sym, to: HostUuidFn.self)() {
+        let s = String(cString: cStr).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty {
+            return s.uppercased()
+        }
+    }
+    // Scan loaded dyld images for `MH_EXECUTE` instead of assuming index 0: under
+    // `DYLD_INSERT_LIBRARIES` (on both `dyld_sim` and macOS `dyld`), image 0 is the injected
+    // dylib while the host executable sits at a later index.
+    let imgCount = _dyld_image_count()
+    for idx in 0..<imgCount {
+        guard let header = _dyld_get_image_header(idx) else { continue }
+        let rawPtr = UnsafeRawPointer(header)
+        guard let info = xcloomMachHeaderInfo(rawPtr),
+              info.filetype == UInt32(MH_EXECUTE) else { continue }
+        if let cName = _dyld_get_image_name(idx) {
+            let execPath = String(cString: cName)
+            let execName = (execPath as NSString).lastPathComponent
+            if !execName.isEmpty && !execName.hasSuffix(".debug.dylib") {
+                let expectedName = "\(execName).debug.dylib"
+                if xcloomMachHeaderLinksDebugDylib(rawPtr, expectedName: expectedName) {
+                    let targetNorm = xcloomResourceStripPrivatePrefix("\(execPath).debug.dylib")
+                    for dIdx in 0..<imgCount {
+                        guard let dHdr = _dyld_get_image_header(dIdx),
+                              let dInfo = xcloomMachHeaderInfo(UnsafeRawPointer(dHdr)),
+                              dInfo.filetype == UInt32(MH_DYLIB),
+                              let dName = _dyld_get_image_name(dIdx) else { continue }
+                        if xcloomResourceStripPrivatePrefix(String(cString: dName)) == targetNorm,
+                           let dbgUuid = xcloomResourceExtractMachOUUID(UnsafeRawPointer(dHdr)) {
+                            return dbgUuid
+                        }
+                    }
+                }
+            }
+        }
+        return xcloomResourceExtractMachOUUID(rawPtr)
+    }
+    return nil
+}
+
+public func xcloomResourceRouterHostMachOUUID() -> String {
+    xcloomResolveHostMachOUUID() ?? ""
 }
 
 // MARK: - Wire Codec (`XCLRP1` Single Patch & `XCLRL1` CAS Layer-Ref Stack)

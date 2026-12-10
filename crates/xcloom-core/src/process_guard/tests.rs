@@ -672,6 +672,118 @@ fn sig_ign_preservation_subprocess_helper() {
 
 #[cfg(unix)]
 #[test]
+fn sigint_kills_wait_limited_group_subprocess_helper() {
+    let Ok(dir_str) = std::env::var("XCLOOM_PG_SIGINT_CHILD_HELPER_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir_str);
+    let ready_file = dir.join("ready.pid");
+
+    let guard = TerminationSignalGuard::install();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        &format!(
+            "sleep 60 & child=$!; echo $child > '{}'; wait",
+            ready_file.display()
+        ),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let limits = super::WaitLimits {
+        cancel: Some(guard.cancel_token()),
+        own_process_group: true,
+        ..Default::default()
+    };
+    let res = super::status_within(cmd, &limits, "sh-grandchild");
+    assert!(
+        res.is_err(),
+        "status_within must return Canceled when TerminationSignalGuard catches SIGINT"
+    );
+    // Cleanup commands without the guard's cancel token (e.g. `simctl terminate`) must still
+    // run cleanly after SIGINT is caught instead of being rejected globally.
+    let mut cleanup_cmd = Command::new("/usr/bin/true");
+    cleanup_cmd.stdin(Stdio::null());
+    let cleanup_status = super::status_within(
+        cleanup_cmd,
+        &super::WaitLimits::default(),
+        "post-sigint-cleanup",
+    )
+    .expect("cleanup command without guard cancel token must not be rejected after SIGINT");
+    assert!(cleanup_status.success());
+
+    let sig = guard
+        .caught_signal()
+        .expect("TerminationSignalGuard must record caught SIGINT");
+    assert_eq!(sig, libc::SIGINT);
+    guard.restore_and_reraise(sig);
+}
+
+#[cfg(unix)]
+#[test]
+fn termination_signal_guard_kills_child_process_group_on_single_pid_sigint() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let td = tempfile::tempdir().expect("tempdir");
+    let ready_file = td.path().join("ready.pid");
+
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--exact",
+        "process_guard::tests::sigint_kills_wait_limited_group_subprocess_helper",
+        "--nocapture",
+    ])
+    .env("XCLOOM_PG_SIGINT_CHILD_HELPER_DIR", td.path())
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    let mut child = TestPgidChildGuard::new(cmd.spawn().expect("spawn SIGINT child helper"));
+    let child_pid = child.id() as libc::pid_t;
+    assert!(
+        wait_for_marker(&ready_file, Duration::from_secs(5)),
+        "helper did not spawn grandchild sleep"
+    );
+    let grandchild_pid: libc::pid_t = fs::read_to_string(&ready_file)
+        .expect("read grandchild pid")
+        .trim()
+        .parse()
+        .expect("parse grandchild pid");
+    assert!(
+        is_process_alive(grandchild_pid),
+        "grandchild {grandchild_pid} should be alive before SIGINT"
+    );
+
+    // Send single-PID SIGINT (not process-group SIGINT) to the helper process.
+    let rc = unsafe { libc::kill(child_pid, libc::SIGINT) };
+    assert_eq!(rc, 0, "sending SIGINT to helper failed");
+
+    let status = child
+        .wait_bounded(Duration::from_secs(5))
+        .expect("helper did not exit promptly after SIGINT");
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGINT),
+        "helper must re-raise SIGINT after cleanup (status={status:?})"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && is_process_alive(grandchild_pid) {
+        let mu = Mutex::new(());
+        let cv = Condvar::new();
+        let g = mu.lock().unwrap();
+        let _ = cv.wait_timeout(g, Duration::from_millis(15));
+    }
+    assert!(
+        !is_process_alive(grandchild_pid),
+        "grandchild {grandchild_pid} leaked after single-PID SIGINT to parent"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn termination_signal_guard_preserves_sig_ign_under_nohup() {
     let exe = std::env::current_exe().expect("current test binary");
     let td = tempfile::tempdir().expect("tempdir");

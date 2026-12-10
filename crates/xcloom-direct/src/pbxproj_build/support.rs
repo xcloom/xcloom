@@ -809,8 +809,56 @@ pub fn run_checked_command_with_trust(
     finish_checked_output(cmd, bin, step_label)
 }
 
+static ACTIVE_BUILD_CANCEL_STACK: std::sync::Mutex<Vec<xcloom_core::process_guard::CancelToken>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Scoped guard binding an explicit [`CancelToken`] to all `finish_checked_output*` compiler and
+/// linker invocations during a single [`crate::build_macos_direct`] call (including Rayon worker
+/// threads), without affecting unrelated subprocesses outside the direct build (such as `simctl`
+/// cleanup commands).
+pub(crate) struct DirectBuildCancelScope {
+    active: bool,
+}
+
+impl DirectBuildCancelScope {
+    pub(crate) fn enter(cancel: Option<xcloom_core::process_guard::CancelToken>) -> Self {
+        if let Some(tok) = cancel {
+            if let Ok(mut stack) = ACTIVE_BUILD_CANCEL_STACK.lock() {
+                stack.push(tok);
+            }
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
+    }
+}
+
+impl Drop for DirectBuildCancelScope {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut stack) = ACTIVE_BUILD_CANCEL_STACK.lock()
+        {
+            stack.pop();
+        }
+    }
+}
+
+fn active_build_wait_limits() -> WaitLimits {
+    if let Ok(stack) = ACTIVE_BUILD_CANCEL_STACK.lock()
+        && let Some(cancel) = stack.last().cloned()
+    {
+        return WaitLimits {
+            cancel: Some(cancel),
+            own_process_group: true,
+            ..Default::default()
+        };
+    }
+    WaitLimits::default()
+}
+
 pub fn finish_checked_output(cmd: Command, bin: &Path, step_label: &str) -> Result<()> {
-    finish_checked_output_limited(cmd, bin, step_label, &WaitLimits::default()).map(|_| ())
+    let limits = active_build_wait_limits();
+    finish_checked_output_limited(cmd, bin, step_label, &limits).map(|_| ())
 }
 
 pub fn finish_checked_output_captured(
@@ -818,7 +866,8 @@ pub fn finish_checked_output_captured(
     bin: &Path,
     step_label: &str,
 ) -> Result<String> {
-    finish_checked_output_limited(cmd, bin, step_label, &WaitLimits::default())
+    let limits = active_build_wait_limits();
+    finish_checked_output_limited(cmd, bin, step_label, &limits)
 }
 
 /// Run `cmd` under `limits` (cancel token, process group, nice; see
@@ -844,7 +893,8 @@ pub fn finish_checked_output_limited(
     let out_file = fs::File::create(&out_path)?;
     let err_file = fs::File::create(&err_path)?;
 
-    cmd.stdout(std::process::Stdio::from(out_file))
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out_file))
         .stderr(std::process::Stdio::from(err_file));
     let status = match xcloom_core::process_guard::status_within(cmd, limits, step_label) {
         Ok(s) => s,

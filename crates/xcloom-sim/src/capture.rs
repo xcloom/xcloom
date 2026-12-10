@@ -337,7 +337,14 @@ pub fn sim_capture_staging_dir() -> Result<PathBuf> {
 
 /// True for paths on volumes mounted under `/Volumes` (external and removable disks).
 pub fn is_removable_volume_path(path: &Path) -> bool {
-    path.starts_with("/Volumes")
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(v))
+        ) if v == "Volumes"
+    )
 }
 
 /// Run `simctl io <udid> screenshot` into the staging dir and return the image bytes

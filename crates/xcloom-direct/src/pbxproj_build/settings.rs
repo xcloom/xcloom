@@ -672,63 +672,78 @@ pub fn build_resolved_app_info_plist_with_manifest(
         }
     }
 
-    // Merge Xcode 14+ `INFOPLIST_KEY_*` build settings!
-    for (k, v) in &vars {
-        let Some(rest) = k.strip_prefix("INFOPLIST_KEY_") else {
-            continue;
-        };
-        let expanded = substitute_build_variables(v, &vars);
-        if rest == "UILaunchScreen_Generation" && expanded.eq_ignore_ascii_case("YES") {
-            if !dict.contains_key("UILaunchScreen") {
-                dict.insert(
-                    "UILaunchScreen".into(),
-                    PlistValue::Dictionary(Dictionary::new()),
-                );
-            }
-        } else if rest == "UIApplicationSceneManifest_Generation"
-            && expanded.eq_ignore_ascii_case("YES")
-        {
-            if !dict.contains_key("UIApplicationSceneManifest") {
-                // Xcode 27 (SDK 27) generates `{UIApplicationSupportsMultipleScenes = YES;
-                // UISceneConfigurations = {};}`; earlier SDKs wrote `NO` and no configurations.
-                let sdk_major: u32 = sdk_ver
-                    .split('.')
-                    .next()
-                    .and_then(|m| m.parse().ok())
-                    .unwrap_or(0);
-                let mut scene = Dictionary::new();
-                scene.insert(
-                    "UIApplicationSupportsMultipleScenes".into(),
-                    PlistValue::Boolean(sdk_major >= 27),
-                );
-                if sdk_major >= 27 {
-                    scene.insert(
-                        "UISceneConfigurations".into(),
+    // Merge Xcode 14+ `INFOPLIST_KEY_*` build settings ONLY when `GENERATE_INFOPLIST_FILE = YES`
+    // (matches `swift-build` `InfoPlistProcessorTaskAction`: a target with a hand-written
+    // `INFOPLIST_FILE` and `GENERATE_INFOPLIST_FILE = NO` ignores stale `INFOPLIST_KEY_*` entries).
+    if target.generate_infoplist {
+        for (k, v) in &vars {
+            let Some(rest) = k.strip_prefix("INFOPLIST_KEY_") else {
+                continue;
+            };
+            let expanded = substitute_build_variables(v, &vars);
+            if rest == "UILaunchScreen_Generation" && expanded.eq_ignore_ascii_case("YES") {
+                if !dict.contains_key("UILaunchScreen") {
+                    dict.insert(
+                        "UILaunchScreen".into(),
                         PlistValue::Dictionary(Dictionary::new()),
                     );
                 }
+            } else if rest == "UIApplicationSceneManifest_Generation"
+                && expanded.eq_ignore_ascii_case("YES")
+            {
+                if !dict.contains_key("UIApplicationSceneManifest") {
+                    // Xcode 27 (SDK 27) generates `{UIApplicationSupportsMultipleScenes = YES;
+                    // UISceneConfigurations = {};}`; earlier SDKs wrote `NO` and no configurations.
+                    let sdk_major: u32 = sdk_ver
+                        .split('.')
+                        .next()
+                        .and_then(|m| m.parse().ok())
+                        .unwrap_or(0);
+                    let mut scene = Dictionary::new();
+                    scene.insert(
+                        "UIApplicationSupportsMultipleScenes".into(),
+                        PlistValue::Boolean(sdk_major >= 27),
+                    );
+                    if sdk_major >= 27 {
+                        scene.insert(
+                            "UISceneConfigurations".into(),
+                            PlistValue::Dictionary(Dictionary::new()),
+                        );
+                    }
+                    dict.insert(
+                        "UIApplicationSceneManifest".into(),
+                        PlistValue::Dictionary(scene),
+                    );
+                }
+            } else if rest == "UISupportedInterfaceOrientations"
+                || rest.starts_with("UISupportedInterfaceOrientations_")
+            {
+                // Xcode maps `INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad` and `_iPhone`
+                // to the device-modifier Info.plist keys `~ipad` and `~iphone`.
+                let plist_key = match rest {
+                    "UISupportedInterfaceOrientations_iPad" => {
+                        "UISupportedInterfaceOrientations~ipad"
+                    }
+                    "UISupportedInterfaceOrientations_iPhone" => {
+                        "UISupportedInterfaceOrientations~iphone"
+                    }
+                    other => other,
+                };
+                let arr: Vec<PlistValue> = split_shell_words(&expanded)
+                    .into_iter()
+                    .map(PlistValue::String)
+                    .collect();
+                if !arr.is_empty() {
+                    dict.insert(plist_key.to_string(), PlistValue::Array(arr));
+                }
+            } else if expanded.eq_ignore_ascii_case("YES") || expanded.eq_ignore_ascii_case("NO") {
                 dict.insert(
-                    "UIApplicationSceneManifest".into(),
-                    PlistValue::Dictionary(scene),
+                    rest.to_string(),
+                    PlistValue::Boolean(expanded.eq_ignore_ascii_case("YES")),
                 );
+            } else if !expanded.is_empty() {
+                dict.insert(rest.to_string(), PlistValue::String(expanded));
             }
-        } else if rest == "UISupportedInterfaceOrientations"
-            || rest.starts_with("UISupportedInterfaceOrientations_")
-        {
-            let arr: Vec<PlistValue> = split_shell_words(&expanded)
-                .into_iter()
-                .map(PlistValue::String)
-                .collect();
-            if !arr.is_empty() {
-                dict.insert(rest.to_string(), PlistValue::Array(arr));
-            }
-        } else if expanded.eq_ignore_ascii_case("YES") || expanded.eq_ignore_ascii_case("NO") {
-            dict.insert(
-                rest.to_string(),
-                PlistValue::Boolean(expanded.eq_ignore_ascii_case("YES")),
-            );
-        } else if !expanded.is_empty() {
-            dict.insert(rest.to_string(), PlistValue::String(expanded));
         }
     }
 
@@ -799,17 +814,52 @@ pub fn build_resolved_app_info_plist_with_manifest(
     for (dt_key, dt_val) in effective_manifest.dt_info_plist_entries(min_ios) {
         dict.insert(dt_key, PlistValue::String(dt_val));
     }
-    // A generated Info.plist (`GENERATE_INFOPLIST_FILE = YES`) for an iOS app carries
-    // `LSRequiresIPhoneOS = YES` (checked against Xcode 27's output); a source Info.plist that
-    // omits it is left alone, as `builtin-infoPlistUtility` does.
+    // A generated Info.plist (`GENERATE_INFOPLIST_FILE = YES`) for an iOS or tvOS application
+    // carries `LSRequiresIPhoneOS = YES` (matching `swift-build` `defaultInfoPlistContent`);
+    // test bundles, extensions, frameworks, and source Info.plists that omit it stay without it.
+    let is_app_product = target.product_type == "com.apple.product-type.application"
+        || target.product_type == "com.apple.product-type.application.on-demand-install-capable"
+        || target.product_type == "com.apple.product-type.application.messages";
     if target.generate_infoplist
+        && is_app_product
         && matches!(
             effective_manifest.platform.as_str(),
-            "iphoneos" | "iphonesimulator"
+            "iphoneos" | "iphonesimulator" | "appletvos" | "appletvsimulator"
         )
         && !dict.contains_key("LSRequiresIPhoneOS")
     {
         dict.insert("LSRequiresIPhoneOS".into(), PlistValue::Boolean(true));
+    }
+    // WatchOS generated Info.plist rules (matching `swift-build` `Settings.swift` +
+    // `InfoPlistProcessorTaskAction.swift`):
+    // - Single-target watchOS apps (`com.apple.product-type.application`, NOT `watchapp2`) inject
+    //   target-derived `WKApplication = YES` unless `__SKIP_INJECT_INFOPLIST_KEY_WKApplication`
+    //   is set, and also inject `MinimumOSVersion~ipad = "9.0"` so iOS apps embedding a
+    //   single-target watch app remain installable on iPadOS (rdar://92164048).
+    // - Legacy WatchKit 2 apps (`com.apple.product-type.application.watchapp2`) inject
+    //   `WKWatchKitApp = YES`.
+    if target.generate_infoplist
+        && matches!(
+            effective_manifest.platform.as_str(),
+            "watchos" | "watchsimulator"
+        )
+    {
+        if target.product_type == "com.apple.product-type.application" {
+            let skip_wk_app = vars
+                .get("__SKIP_INJECT_INFOPLIST_KEY_WKApplication")
+                .is_some_and(|v| substitute_build_variables(v, &vars).eq_ignore_ascii_case("YES"));
+            if !skip_wk_app {
+                dict.insert("WKApplication".into(), PlistValue::Boolean(true));
+            }
+            if !dict.contains_key("MinimumOSVersion~ipad") {
+                dict.insert(
+                    "MinimumOSVersion~ipad".into(),
+                    PlistValue::String("9.0".into()),
+                );
+            }
+        } else if target.product_type == "com.apple.product-type.application.watchapp2" {
+            dict.insert("WKWatchKitApp".into(), PlistValue::Boolean(true));
+        }
     }
     if !dict.contains_key("BuildMachineOSBuild")
         && let Some(os_build) = vars
@@ -848,19 +898,26 @@ pub fn build_resolved_app_info_plist_with_manifest(
         );
     }
 
-    // `UIDeviceFamily` follows TARGETED_DEVICE_FAMILY exactly as Xcode does (the build setting
-    // wins over the Info.plist file; Xcode's default when unset is `1` = iPhone).
+    // `UIDeviceFamily` follows TARGETED_DEVICE_FAMILY filtered to the active platform's valid
+    // device family IDs (e.g. a multiplatform target with `TARGETED_DEVICE_FAMILY = 1,2,4` emits
+    // `[1, 2]` on iOS and `[4]` on watchOS). macOS never writes `UIDeviceFamily`.
     let family_setting = vars
         .get("TARGETED_DEVICE_FAMILY")
         .map(|v| substitute_build_variables(v, &vars))
         .filter(|v| !v.trim().is_empty());
-    // UIDeviceFamily is an iOS-family key; Xcode never writes it for macOS.
     if effective_manifest.platform == "macosx" {
         dict.remove("UIDeviceFamily");
     } else {
+        let (allowed_families, default_family): (&[u64], u64) =
+            match effective_manifest.platform.as_str() {
+                "watchos" | "watchsimulator" => (&[4], 4),
+                "appletvos" | "appletvsimulator" => (&[3], 3),
+                "xros" | "xrsimulator" => (&[7], 7),
+                _ => (&[1, 2, 6], 1),
+            };
         match family_setting {
             Some(raw) => {
-                let mut fams: Vec<PlistValue> = Vec::new();
+                let mut parsed: Vec<u64> = Vec::new();
                 for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
                     let tok = tok.trim();
                     if tok.is_empty() {
@@ -872,16 +929,24 @@ pub fn build_resolved_app_info_plist_with_manifest(
                             target.name
                         )
                     })?;
-                    let v = PlistValue::Integer(n.into());
-                    if !fams.contains(&v) {
-                        fams.push(v);
+                    if !parsed.contains(&n) {
+                        parsed.push(n);
                     }
                 }
-                if fams.is_empty() {
+                if parsed.is_empty() {
                     bail!(
                         "TARGETED_DEVICE_FAMILY is empty in target '{}'",
                         target.name
                     );
+                }
+                let mut fams: Vec<PlistValue> = parsed
+                    .iter()
+                    .copied()
+                    .filter(|n| allowed_families.contains(n))
+                    .map(|n| PlistValue::Integer(n.into()))
+                    .collect();
+                if fams.is_empty() {
+                    fams.push(PlistValue::Integer(default_family.into()));
                 }
                 dict.insert("UIDeviceFamily".into(), PlistValue::Array(fams));
             }
@@ -889,7 +954,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
                 if !dict.contains_key("UIDeviceFamily") {
                     dict.insert(
                         "UIDeviceFamily".into(),
-                        PlistValue::Array(vec![PlistValue::Integer(1.into())]),
+                        PlistValue::Array(vec![PlistValue::Integer(default_family.into())]),
                     );
                 }
             }

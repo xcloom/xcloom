@@ -185,6 +185,18 @@ fn checked_in_xcodegen_fixtures_and_standard_schemes_stay_eligible_for_build() {
             false,
             &[],
         );
+        if !cfg!(target_os = "macos") && scheme == "Kitchen" {
+            // `kitchen` includes a Core Data `.xcdatamodeld` whose `momc` compiler exists only in
+            // macOS Xcode `DEVELOPER_DIR`, so non-macOS hosts must fail closed on `momc`.
+            assert!(
+                matches!(
+                    pf,
+                    DirectAutoPreflight::Fallback { ref reason } if reason.contains("momc")
+                ),
+                "non-macOS host must fall back honestly on Kitchen's .xcdatamodeld (momc), got {pf:?}"
+            );
+            continue;
+        }
         assert_eq!(
             pf,
             DirectAutoPreflight::Eligible {

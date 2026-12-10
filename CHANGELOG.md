@@ -4,6 +4,19 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-10
+
+### Fixed
+
+- **Generated `Info.plist` & WatchOS Companion Parity**: Restricted `INFOPLIST_KEY_*` merging to `GENERATE_INFOPLIST_FILE = YES`, mapped `INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad` and `_iPhone` to `UISupportedInterfaceOrientations~ipad` and `UISupportedInterfaceOrientations~iphone`, filtered multiplatform `TARGETED_DEVICE_FAMILY` values per active platform (`[1, 2]` on iOS, `[4]` on watchOS, `[3]` on tvOS, `[7]` on visionOS), omitted `LSRequiresIPhoneOS` from `xctest` bundles, injected target-derived `WKApplication = true` (honoring `__SKIP_INJECT_INFOPLIST_KEY_WKApplication`) plus `MinimumOSVersion~ipad = "9.0"` for generated single-target watchOS apps (`WKWatchKitApp = true` for `watchapp2`), and re-evaluated `[sdk=watchsimulator*]` / `[sdk=watchos*]` conditional settings during Watch companion builds (fixing `AppexBundleIDNotPrefixed` on multiplatform WidgetKit extensions such as Apple's Backyard Birds sample).
+- **Live Resource Hot-Reload Host UUID Resolution**: Unified Swift host Mach-O `LC_UUID` resolution into one shared `xcloomResolveHostMachOUUID()` implementation in `hot_agent_resource_manifest.swift` (handling two-layer `.dev` code dylibs, `xcloom_branch_host_uuid`, `LC_LOAD_DYLIB`-verified `<Exec>.debug.dylib`, and `MH_EXECUTE` scanning under `DYLD_INSERT_LIBRARIES` where image index `0` is the injected hot-agent dylib rather than the host executable), fixing `invalid_baseline_code_uuid` on live `.strings` / `.xcstrings` simulator reloads. Also updated `xcloom-xray`'s Apple order-file probe to resolve image base via `dladdr(ret_pc)` instead of `_dyld_get_image_header(0)`.
+- **Interrupt & Child-Group Cleanup**: Threaded an explicit `CancelToken` (`TerminationSignalGuard::cancel_token()`) through local direct and `xcodebuild` fallback builds with `SA_RESTART | SA_RESETHAND` (so a second `Ctrl-C` terminates immediately via the OS default), restore-before-reraise teardown, and `Stdio::null()` on Direct compiler invocations, while preserving native terminal `SIGINT` handling for `xcloom xcodebuild` passthrough and leaving unrelated cleanup commands unaffected.
+- **Cross-Platform CI, Release Scanning & Xcode 26 Spec Comparison**: Fixed 5 Linux-only clippy warnings in `xcloom-pack`, fixed 4 Ubuntu `x86_64` unit tests in `xcloom-direct`, replaced adjacent path-scrubber `&str` literals with NUL-delimited `.rodata` strings and path-component matching so release builds pass `check-binary-host-paths.py` deterministically across macOS and Linux targets, and allowed pre-Xcode-27 installations (build major `< 27`) without `DarwinLibtool.xcspec` to compare cleanly against the Xcode 27 table instead of failing as `Unreadable`.
+
+### Documentation
+
+- Refreshed the default pre-boot simulator slimming benchmark (`iPhone 18 Pro`, `iOS 27.3`, 2-round alternating median, `ri_phys_footprint`): default `xcloom sim boot` (`150` default-disabled daemons including `widgets`, keeping `store`, `photos`, and `24` core daemons on) cuts physical memory from `2.72 GiB` to `1.01 GiB` (`-63.0%`) and running daemons from `218` to `91` (`-58.3%`), while `--for` automatically re-enables `widgets` when an app uses WidgetKit or ActivityKit and trims unused `store`/`photos`.
+
 ## [0.12.0] - 2026-12-10
 
 ### Privacy & CLI

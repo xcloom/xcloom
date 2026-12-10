@@ -67,21 +67,7 @@ pub(super) fn dir_tree_stat_signature_excluding(
             } else {
                 b'F'
             };
-            #[cfg(unix)]
-            let (mtime_sec, mtime_nsec, ino) = {
-                use std::os::unix::fs::MetadataExt;
-                (meta.mtime(), meta.mtime_nsec() as u32, meta.ino())
-            };
-            #[cfg(not(unix))]
-            let (mtime_sec, mtime_nsec, ino) = {
-                let (sec, nsec) = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-                    .unwrap_or((0, 0));
-                (sec, nsec, 0u64)
-            };
+            let (mtime_sec, mtime_nsec, ino) = meta_mtime_ino(&meta);
             entries.push((
                 prefix.to_string(),
                 kind,
@@ -154,21 +140,7 @@ fn stat_sig_for_code_item(item: &Path) -> DirTreeStatSig {
     } else {
         b'F'
     };
-    #[cfg(unix)]
-    let (mtime_sec, mtime_nsec, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.mtime(), meta.mtime_nsec() as u32, meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (mtime_sec, mtime_nsec, ino) = {
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        (sec, nsec, 0u64)
-    };
+    let (mtime_sec, mtime_nsec, ino) = meta_mtime_ino(&meta);
     let mut h = Sha256::new();
     h.update(b"xcloom-code-item-stat-v1\0");
     h.update([kind]);

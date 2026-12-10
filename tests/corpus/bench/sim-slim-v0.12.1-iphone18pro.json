@@ -1,0 +1,140 @@
+{
+  "benchmark": "sim-slim-vs-stock",
+  "timestamp_utc": "2026-12-10T05:20:05Z",
+  "rounds_requested": 2,
+  "host": {
+    "model": "Mac15,14",
+    "chip": "Apple M3 Ultra",
+    "os": "macOS 26.6.2 (25G83)",
+    "xcode": "Xcode 27.2 Build version 27B52",
+    "xcloom": "xcloom 0.12.0 (574681cfea39)"
+  },
+  "simulator": {
+    "udid": "<REDACTED_SIM_UDID>",
+    "name": "iPhone 18 Pro",
+    "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-3",
+    "settle_secs": 12
+  },
+  "memory_metric": "ri_phys_footprint",
+  "stock": {
+    "phase": "stock",
+    "udid": "<REDACTED_SIM_UDID>",
+    "aggregation": "median_of_2_rounds",
+    "detected_mode": "stock",
+    "daemon_count": 218,
+    "phys_footprint_bytes": 2916108616,
+    "phys_footprint_gib": 2.716,
+    "memory_metric": "ri_phys_footprint",
+    "boot_wall_seconds": 2.823,
+    "boot_report_elapsed_ms": 2624,
+    "boot_method": "xcloom-flock-stock",
+    "boot_backend": "xcrun_simctl_boot",
+    "preboot_slim_applied": false
+  },
+  "builtin_preboot_slim": {
+    "phase": "slim",
+    "udid": "<REDACTED_SIM_UDID>",
+    "aggregation": "median_of_2_rounds",
+    "detected_mode": "slim",
+    "daemon_count": 91,
+    "phys_footprint_bytes": 1080193184,
+    "phys_footprint_gib": 1.006,
+    "memory_metric": "ri_phys_footprint",
+    "boot_wall_seconds": 4.638,
+    "boot_report_elapsed_ms": 3520,
+    "boot_method": "xcloom-flock+builtin-preboot-slim",
+    "boot_backend": "xcrun_simctl_boot",
+    "preboot_slim_applied": true
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "order": "slim->stock",
+      "slim": {
+        "round": 1,
+        "phase": "slim",
+        "udid": "<REDACTED_SIM_UDID>",
+        "detected_mode": "slim",
+        "daemon_count": 89,
+        "phys_footprint_bytes": 1065689168,
+        "phys_footprint_gib": 0.993,
+        "memory_metric": "ri_phys_footprint",
+        "rusage_pids": 89,
+        "rss_fallback_pids": 0,
+        "boot_wall_seconds": 5.708,
+        "boot_report_elapsed_ms": 3669,
+        "boot_method": "xcloom-flock+builtin-preboot-slim",
+        "boot_backend": "xcrun_simctl_boot",
+        "preboot_slim_applied": true,
+        "load_avg_1m": 13.0
+      },
+      "stock": {
+        "round": 1,
+        "phase": "stock",
+        "udid": "<REDACTED_SIM_UDID>",
+        "detected_mode": "stock",
+        "daemon_count": 223,
+        "phys_footprint_bytes": 2809714272,
+        "phys_footprint_gib": 2.617,
+        "memory_metric": "ri_phys_footprint",
+        "rusage_pids": 223,
+        "rss_fallback_pids": 0,
+        "boot_wall_seconds": 2.649,
+        "boot_report_elapsed_ms": 2456,
+        "boot_method": "xcloom-flock-stock",
+        "boot_backend": "xcrun_simctl_boot",
+        "preboot_slim_applied": false,
+        "load_avg_1m": 30.89
+      }
+    },
+    {
+      "round": 2,
+      "order": "stock->slim",
+      "slim": {
+        "round": 2,
+        "phase": "slim",
+        "udid": "<REDACTED_SIM_UDID>",
+        "detected_mode": "slim",
+        "daemon_count": 93,
+        "phys_footprint_bytes": 1094697200,
+        "phys_footprint_gib": 1.02,
+        "memory_metric": "ri_phys_footprint",
+        "rusage_pids": 93,
+        "rss_fallback_pids": 0,
+        "boot_wall_seconds": 3.568,
+        "boot_report_elapsed_ms": 3371,
+        "boot_method": "xcloom-flock+builtin-preboot-slim",
+        "boot_backend": "xcrun_simctl_boot",
+        "preboot_slim_applied": true,
+        "load_avg_1m": 38.59
+      },
+      "stock": {
+        "round": 2,
+        "phase": "stock",
+        "udid": "<REDACTED_SIM_UDID>",
+        "detected_mode": "stock",
+        "daemon_count": 212,
+        "phys_footprint_bytes": 3022502960,
+        "phys_footprint_gib": 2.815,
+        "memory_metric": "ri_phys_footprint",
+        "rusage_pids": 212,
+        "rss_fallback_pids": 0,
+        "boot_wall_seconds": 2.997,
+        "boot_report_elapsed_ms": 2792,
+        "boot_method": "xcloom-flock-stock",
+        "boot_backend": "xcrun_simctl_boot",
+        "preboot_slim_applied": false,
+        "load_avg_1m": 45.94
+      }
+    }
+  ],
+  "comparison": {
+    "daemon_count_saved": 127,
+    "daemon_savings_pct": 58.3,
+    "phys_footprint_saved_bytes": 1835915432,
+    "phys_footprint_saved_gib": 1.71,
+    "phys_footprint_savings_pct": 63.0,
+    "boot_wall_delta_seconds": 1.815,
+    "boot_wall_savings_pct": -64.3
+  }
+}

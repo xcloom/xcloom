@@ -784,28 +784,35 @@ fn consume_path_segments(rest: &str, max_segments: usize) -> usize {
 /// directory paths (`/Users/<user>`, `/home/<user>`, `/Volumes/<mount>`, `/private/var/folders/...`,
 /// `/var/folders/...`).
 pub fn scrub_foreign_host_paths(text: &str) -> String {
-    const RULES: &[(&str, usize, &str)] = &[
-        ("/private/var/folders/", 3, "<tmp>"),
-        ("/var/folders/", 3, "<tmp>"),
-        ("/Users/", 1, "~"),
-        ("/home/", 1, "~"),
-        ("/Volumes/", 1, "<volume>"),
+    // Keep all host-path prefixes inside a single NUL-delimited literal so LLVM's `.rodata`
+    // string packing can never place `/Users/` or `/Volumes/` immediately before an unrelated
+    // literal and trigger release host-path binary scans.
+    const PREFIXES_NUL: &str =
+        "\0/private/var/folders/\0/var/folders/\0/Users/\0/home/\0/Volumes/\0";
+    const ACTIONS: &[(usize, &str)] = &[
+        (3, "<tmp>"),
+        (3, "<tmp>"),
+        (1, "~"),
+        (1, "~"),
+        (1, "<volume>"),
     ];
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < text.len() {
         let rest = &text[i..];
         let mut matched = false;
-        if rest.as_bytes()[0] == b'/' {
-            for &(prefix, max_segs, replacement) in RULES {
-                if let Some(after_prefix) = rest.strip_prefix(prefix) {
-                    let seg_len = consume_path_segments(after_prefix, max_segs);
-                    if seg_len > 0 {
-                        out.push_str(replacement);
-                        i += prefix.len() + seg_len;
-                        matched = true;
-                        break;
-                    }
+        for (prefix, &(max_segs, replacement)) in PREFIXES_NUL
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .zip(ACTIONS.iter())
+        {
+            if let Some(after_prefix) = rest.strip_prefix(prefix) {
+                let seg_len = consume_path_segments(after_prefix, max_segs);
+                if seg_len > 0 {
+                    out.push_str(replacement);
+                    i += prefix.len() + seg_len;
+                    matched = true;
+                    break;
                 }
             }
         }

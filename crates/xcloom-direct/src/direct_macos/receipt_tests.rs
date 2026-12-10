@@ -736,7 +736,7 @@ fn direct_build_receipt_aborts_save_on_mid_build_toctou_edit() {
 #[test]
 fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule() {
     let td = tempfile::tempdir().unwrap();
-    let (mut opts, tc, mut proj, mut result, stat_cache) =
+    let (mut opts, tc, mut proj, mut result, _initial_stat_cache) =
         make_synthetic_fixture(td.path(), Vec::new());
 
     // Set up local SPM package + Package.resolved + dSYM Info.plist + app_swiftmodule_dir +
@@ -779,6 +779,25 @@ fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule()
     fs::write(prov_cache.join("TEAM123/manifest.json"), b"{\"v\":1}").unwrap();
     opts.team_id = "TEAM123".into();
     opts.provisioning_cache_dir = Some(prov_cache.clone());
+
+    // Backdate fixture files so Linux coarse-clock mtimes never land >= `build_start_time`
+    // while keeping `build_start_time = SystemTime::now()` accurate for the recent-mtime window.
+    fn backdate_tree(root: &Path, past: SystemTime) {
+        let Ok(rd) = fs::read_dir(root) else { return };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                backdate_tree(&p, past);
+            } else if p.is_file()
+                && let Ok(f) = fs::OpenOptions::new().write(true).open(&p)
+            {
+                let _ = f.set_modified(past);
+            }
+        }
+    }
+    let past_mtime = SystemTime::now() - std::time::Duration::from_secs(10);
+    backdate_tree(td.path(), past_mtime);
+    let stat_cache = StatHashCache::load(&opts.cache_dir);
 
     let req = compute_direct_build_request_digest(&opts, &tc);
     let order: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
@@ -826,6 +845,7 @@ fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule()
     fs::write(&pkg_manifest, "// swift-tools-version: 6.1\n").unwrap();
     assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, 0, Instant::now()).is_none());
     fs::write(&pkg_manifest, "// swift-tools-version: 6.0\n").unwrap();
+    backdate_tree(td.path(), past_mtime);
 
     // 3. Re-save with a fresh per-build StatHashCache and verify Package.resolved edit invalidates.
     let stat_cache2 = StatHashCache::load(&opts.cache_dir);
@@ -850,6 +870,7 @@ fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule()
     fs::write(&spm_resolved, "{\"version\":3,\"pins\":[]}\n").unwrap();
     assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, 0, Instant::now()).is_none());
     fs::write(&spm_resolved, "{\"version\":2,\"pins\":[]}\n").unwrap();
+    backdate_tree(td.path(), past_mtime);
 
     // 4. Re-save and verify dSYM Info.plist, app_swiftmodule_dir, and provisioning manifest edits invalidate.
     let stat_cache3 = StatHashCache::load(&opts.cache_dir);

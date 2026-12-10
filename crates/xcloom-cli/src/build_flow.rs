@@ -367,7 +367,20 @@ pub(crate) fn cloud_remote_cas_used(
 }
 
 pub(crate) async fn run_build_flow(args: &BuildArgs, mode: &str) -> Result<Value> {
-    let mut doc = Box::pin(run_build_flow_inner(args, mode)).await?;
+    run_build_flow_with_signal_guard(args, mode, false).await
+}
+
+pub(crate) async fn run_build_flow_with_signal_guard(
+    args: &BuildArgs,
+    mode: &str,
+    install_signal_guard: bool,
+) -> Result<Value> {
+    let mut doc = Box::pin(run_build_flow_inner_with_signal_guard(
+        args,
+        mode,
+        install_signal_guard,
+    ))
+    .await?;
     set_build_ok_field_for_wait(&mut doc, args.no_wait);
     xcloom_worker::sync_build_warnings(&mut doc);
     Ok(doc)
@@ -657,7 +670,16 @@ fn with_default_dirty(args: &BuildArgs, uses_dirty_tree: bool) -> Option<BuildAr
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn run_build_flow_inner(args: &BuildArgs, mode: &str) -> Result<Value> {
+    run_build_flow_inner_with_signal_guard(args, mode, false).await
+}
+
+pub(crate) async fn run_build_flow_inner_with_signal_guard(
+    args: &BuildArgs,
+    mode: &str,
+    install_signal_guard: bool,
+) -> Result<Value> {
     // Defense-in-depth strict-only escalation: even callers that construct `BuildArgs` directly
     // (MCP, CI wrappers, tests) honor `XCLOOM_UNTRUSTED_PR=1/true/yes/on`, while env can never
     // weaken an explicit `args.untrusted_pr = true`.
@@ -956,6 +978,16 @@ pub(crate) async fn run_build_flow_inner(args: &BuildArgs, mode: &str) -> Result
                     };
                     live_progress::LiveBuildProgress::start(name, counters, local_t0, mode)
                 });
+            #[cfg(unix)]
+            let sig_guard = install_signal_guard
+                .then(xcloom_core::process_guard::TerminationSignalGuard::install);
+            #[cfg(unix)]
+            let build_cancel = sig_guard.as_ref().map(|g| g.cancel_token());
+            #[cfg(not(unix))]
+            let build_cancel = {
+                let _ = install_signal_guard;
+                None
+            };
             let pipeline_res = run_local_pipeline(LocalBuildOptions {
                 repo_dir,
                 mode: mode.to_string(),
@@ -1018,11 +1050,18 @@ pub(crate) async fn run_build_flow_inner(args: &BuildArgs, mode: &str) -> Result
                 remote_cas_disabled: auto_remote_cas_off,
                 fallback_config_path: args.fallback_config.clone(),
                 cli_remote_spm_cache,
+                cancel: build_cancel,
                 ..Default::default()
             })
             .await;
             if let Some(live) = live {
                 live.finish();
+            }
+            #[cfg(unix)]
+            if let Some(guard) = sig_guard
+                && let Some(sig) = guard.caught_signal()
+            {
+                guard.restore_and_reraise(sig);
             }
             let mut out = match pipeline_res {
                 Ok(mut v) => {
@@ -1525,8 +1564,17 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
     } else {
         signing_material.certificate_team_id().unwrap_or_default()
     };
+    #[cfg(unix)]
+    let sig_guard = xcloom_core::process_guard::TerminationSignalGuard::install();
+    #[cfg(unix)]
+    let hot_run = xcloom_direct::HotRunControl {
+        cancel: Some(sig_guard.cancel_token()),
+        ..Default::default()
+    };
+    #[cfg(not(unix))]
+    let hot_run = Default::default();
     let res = build_direct_hot_dylib(&DirectHotPatchOptions {
-        run: Default::default(),
+        run: hot_run,
         work_dir,
         file_path,
         scheme_or_target: (!args.target.scheme.trim().is_empty())
@@ -1536,7 +1584,12 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
         developer_dir: args.developer_dir.clone(),
         team_id: eff_team,
         signing_material,
-    })?;
+    });
+    #[cfg(unix)]
+    if let Some(sig) = sig_guard.caught_signal() {
+        sig_guard.restore_and_reraise(sig);
+    }
+    let res = res?;
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1607,7 +1660,7 @@ pub(crate) fn format_build_json_stderr_summary(res: &Value) -> String {
 }
 
 pub(crate) async fn finish_cli_build(args: &BuildArgs, mode: &str) -> Result<()> {
-    let res = run_build_flow(args, mode).await?;
+    let res = run_build_flow_with_signal_guard(args, mode, true).await?;
     if res["status"].as_str() == Some("dry_run") {
         if args.json {
             crate::emit_json_line(serde_json::to_string_pretty(&res)?);

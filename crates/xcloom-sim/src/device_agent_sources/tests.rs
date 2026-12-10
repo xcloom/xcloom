@@ -2813,3 +2813,117 @@ fn two_layer_thin_stub_and_kernel_a2_bridge_contracts_align() {
         );
     }
 }
+
+#[test]
+fn resource_manifest_host_uuid_scans_mh_execute_not_image_zero() {
+    let manifest_src = include_str!("../../runtime/hot_agent_resource_manifest.swift");
+    let core_src = include_str!("../../runtime/hot_agent_core.swift");
+    let fn_body = extract_swift_func_body(manifest_src, "func xcloomResolveHostMachOUUID()");
+    assert!(
+        !fn_body.contains("_dyld_get_image_header(0)"),
+        "xcloomResolveHostMachOUUID must not assume image 0 is the host executable"
+    );
+    for required in [
+        "xcloom_two_layer_active_code_path",
+        "xcloom_branch_host_uuid",
+        "_dyld_image_count()",
+        "UInt32(MH_EXECUTE)",
+        "xcloomMachHeaderLinksDebugDylib",
+        "xcloomResourceExtractMachOUUID",
+    ] {
+        assert!(
+            fn_body.contains(required),
+            "xcloomResolveHostMachOUUID missing `{required}` in:\n{fn_body}"
+        );
+    }
+    let core_body = extract_swift_func_body(core_src, "func currentHostMachOUUID()");
+    assert!(
+        core_body.contains("xcloomResolveHostMachOUUID()"),
+        "hot_agent_core.swift must delegate currentHostMachOUUID() to the single canonical resolver:\n{core_body}"
+    );
+    let router_body =
+        extract_swift_func_body(manifest_src, "func xcloomResourceRouterHostMachOUUID()");
+    assert!(
+        router_body.contains("xcloomResolveHostMachOUUID()"),
+        "xcloomResourceRouterHostMachOUUID() must delegate to xcloomResolveHostMachOUUID():\n{router_body}"
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn resource_manifest_host_uuid_matches_rust_under_dyld_insert_libraries() {
+    let td = tempfile::tempdir().unwrap();
+    let host_src = td.path().join("host.swift");
+    let host_bin = td.path().join("host_app");
+    fs::write(
+        &host_src,
+        "import Foundation\nimport Darwin\nif let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), \"xcloom_test_print_uuid\") {\n    let fn = unsafeBitCast(sym, to: (@convention(c) () -> Void).self)\n    fn()\n}\n",
+    )
+    .unwrap();
+
+    let dylib_src = td.path().join("injected.swift");
+    let dylib_bin = td.path().join("libInjectedAgent.dylib");
+    let manifest = include_str!("../../runtime/hot_agent_resource_manifest.swift");
+    fs::write(
+        &dylib_src,
+        format!(
+            "{manifest}\n@_cdecl(\"xcloom_test_print_uuid\")\npublic func xcloomTestPrintUuid() {{\n    let u = xcloomResourceRouterHostMachOUUID()\n    print(\"UUID:\\(u)\")\n    fflush(stdout)\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let st1 = Command::new("xcrun")
+        .args(["swiftc", "-Onone", "-o"])
+        .arg(&host_bin)
+        .arg(&host_src)
+        .status()
+        .expect("spawn xcrun swiftc for host");
+    assert!(st1.success(), "swiftc failed to build host executable");
+
+    let st2 = Command::new("xcrun")
+        .args([
+            "swiftc",
+            "-Onone",
+            "-DXCLOOM_RESOURCE_ROUTER_STANDALONE",
+            "-emit-library",
+            "-o",
+        ])
+        .arg(&dylib_bin)
+        .arg(&dylib_src)
+        .status()
+        .expect("spawn xcrun swiftc for injected dylib");
+    assert!(st2.success(), "swiftc failed to build injected dylib");
+
+    let expected_host_uuid = xcloom_core::macho::resolve_executable_code_uuid(&host_bin)
+        .expect("host binary must have LC_UUID")
+        .code_uuid;
+    let dylib_uuid = xcloom_core::macho::parse_macho_uuids(&dylib_bin)
+        .expect("parse injected dylib LC_UUID")
+        .into_iter()
+        .next()
+        .expect("dylib binary must have LC_UUID")
+        .uuid;
+    assert_ne!(
+        expected_host_uuid, dylib_uuid,
+        "test fixture host and injected dylib must have distinct LC_UUIDs"
+    );
+
+    let out = Command::new(&host_bin)
+        .env("DYLD_INSERT_LIBRARIES", &dylib_bin)
+        .output()
+        .expect("run host executable under DYLD_INSERT_LIBRARIES");
+    assert!(
+        out.status.success(),
+        "host exited non-zero: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let reported = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("UUID:"))
+        .unwrap_or_else(|| panic!("missing UUID: line in stdout: {stdout:?}"));
+    assert_eq!(
+        reported, expected_host_uuid,
+        "under DYLD_INSERT_LIBRARIES, Swift resolver must return host MH_EXECUTE UUID ({expected_host_uuid}), NOT injected dylib UUID ({dylib_uuid})"
+    );
+}

@@ -735,13 +735,13 @@ pub fn evaluate_symbolication_parity(
             is_xcarchive,
             forbidden_rhs_paths,
         );
-        return SymbolicationParityDimension {
+        SymbolicationParityDimension {
             ok: false,
             status: "unavailable".to_string(),
             checked_binaries: 0,
             report: None,
             skipped_reason: Some("post-strip symbolication parity requires macOS".to_string()),
-        };
+        }
     }
 
     #[cfg(target_os = "macos")]

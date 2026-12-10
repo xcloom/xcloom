@@ -49,17 +49,17 @@ git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 
 - **跨工作树直接构建、等价校验与远程缓存（`build`、`bench`、`verify parity`、`cache serve`）：** 直接调用 Xcode 自带的 `swiftc`、`clang`、`actool`、`ibtool`、`metal` 与 `xcstringstool`，以基于 APFS `clonefile(2)` 的内容寻址缓存跨 git worktree 复用产物（新工作树首次构建提速 `3.96x`–`51.5x`；Xcode 27.2 语料库上直接引擎编译通过 `28/34` 个有效签名 `.app`、`--engine auto` 通过 `30/34`），用 `verify parity` 对照 `xcodebuild` 核验构建等价，并支持自托管 HTTP 或 S3/R2 远程二级缓存（[docs/direct-engine.md](docs/direct-engine.md)、[docs/remote-cas.md](docs/remote-cas.md)）。
 - **真机实时预览与单文件 `.dylib` 热补丁（`preview --live`、`hot`、`ota`、`tunnel`、`provision --dev-for`）：** 只重新编译改动的 Swift 文件并生成签名 `.dylib` 补丁（Food Truck 热态 `0.37 s`；Signal-iOS `1.93 s` 对比 `xcodebuild` `27.37 s`，提速 `14.2x`），在 `--hot-ready` 构建上同步热重载 `.xcstrings`/`.strings` 与资源改动（`14/14` 个 `iOS >= 17.0` 公开应用通过验证），扫码通过 HTTPS 安装独立的 `.dev` 版本，不覆盖真机上的 TestFlight 或正式版应用（[skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)）。
-- **排队裁剪模拟器、运行与测试（`sim`、`run`、`test`、`matrix`、`diff-ui`）：** 为模拟器冷启动排队，避免并行任务同时启动拖垮本机；启动前停用应用用不到的模拟器服务，最小 SwiftUI 应用物理内存由 `1.70 GiB` 降至 `0.72 GiB`（`-57.3%`），守护进程由 `190` 降至 `85`（`-55.3%`）。支持 XCTest 与 SwiftPM 测试、四态界面拼图（默认浅色、深色、Compact SE、深色 + AX-XXXL；RTL 等其他状态通过 `--states` 指定）与 PR 视觉差分卡片。
+- **排队裁剪模拟器、运行与测试（`sim`、`run`、`test`、`matrix`、`diff-ui`）：** 为模拟器冷启动排队，避免并行任务同时启动拖垮本机；默认在启动前停用 `150` 项闲置后台服务（默认保留推送、StoreKit、相册与 `24` 个核心守护进程，检测到应用依赖 WidgetKit/ActivityKit 时自动启用 `widgets`），`iPhone 18 Pro`（`iOS 27.3`）默认启动物理内存由 `2.72 GiB` 降至 `1.01 GiB`（`-63.0%`），守护进程由 `218` 降至 `91`（`-58.3%`）。支持 XCTest 与 SwiftPM 测试、四态界面拼图（默认浅色、深色、Compact SE、深色 + AX-XXXL；RTL 等其他状态通过 `--states` 指定）与 PR 视觉差分卡片。
 - **上架预检、免弹窗签名与 TestFlight 发版（`testflight`、`preflight`、`sign`、`pack-ipa`、`car`、`xray`、`symbolicate`）：** `0.70 s` 打出 `85 MB` `.ipa`（`pack-ipa`），`0.43 s` 在内存中生成 Mach-O `CS_SuperBlob` 与 CMS 签名（`sign`），编译与检视 `Assets.car`（`car`），离线运行 `ITMS-*`、隐私清单与 `2.5.2` 检查（`preflight`）、包体符号可达性分析（`xray`，`0.37 s`）及 `.ips` 崩溃符号化（`symbolicate`，`41 ms` 对比 `atos` `501 ms`），以上耗时均在 macOS 上测得。在 Linux `x86_64` 上原生验证过的有 `car`、`sign`、`preflight`、`xray`、`symbolicate`、`upload-asc --dry-run` 与 `cache serve`。
 
 ## 实测基准
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xcloom-sim-slim.zh-dark@2x.png">
-  <img src="docs/assets/xcloom-sim-slim.zh-light@2x.png" width="1200" alt="iPhone Air iOS 27.3 每台已启动模拟器内存对比：默认精简 1.88 GiB 降至 1.50 GiB（-20.3%），按应用精简 --for 1.70 GiB 降至 0.72 GiB（-57.3%）">
+  <img src="docs/assets/xcloom-sim-slim.zh-light@2x.png" width="1200" alt="iPhone 18 Pro iOS 27.3 每台已启动模拟器内存与进程对比：默认 xcloom sim boot 将物理内存由 2.72 GiB 降至 1.01 GiB（-63.0%），守护进程由 218 降至 91（-58.3%）">
 </picture>
 
-*`iPhone Air`（`iOS 27.3`，启动后静置 `12 s`，两轮交替中位数，`ri_phys_footprint`）每台已启动模拟器内存与进程数对比，每组均与各自的原生启动对照（[复现记录](docs/claims-ledger.md)）。*
+*`iPhone 18 Pro`（`iOS 27.3`，启动后静置 `12 s`，两轮交替中位数，`ri_phys_footprint`）默认 `xcloom sim boot`（无需额外参数）对比原生启动的物理内存与守护进程数（[复现记录](docs/claims-ledger.md)）。*
 
 ### 四个公开 iOS 应用（`xcloom` 对比 `xcodebuild`）
 
@@ -81,7 +81,7 @@ git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 | 单文件 `.dylib` 热补丁（`xcloom hot`） | `xcodebuild` 重新构建 Signal-iOS（`85.4 MB`）：`27.37 s` | Food Truck 热态：`0.37 s`；Signal-iOS `89 KB` `.dylib`：`1.93 s`（`14.2x`） |
 | `.xcarchive -> .ipa` 压包（`85 MB`，26 个嵌套包） | `ditto` + `codesign -s -` + `ditto`：`1.40 s` | `pack-ipa`（`64 MB` 分波 SIMD `zlib-rs`，ad-hoc）：`0.70 s`（`2.0x`） |
 | Mach-O 与 CMS 签名（`85 MB`，27 个包） | `/usr/bin/codesign --force --deep -s -`：`0.35 s` | `xcloom sign`：CMS `0.43 s` / ad-hoc `0.35 s`（macOS）；Linux `x86_64` 原生通过 |
-| 模拟器启动前裁剪（`iPhone Air`，`iOS 27.3`） | 原生：`1.70 GiB`–`1.88 GiB`，`190`–`213` 进程 | 默认：`1.50 GiB`（`-20.3%`）、`140` 进程（`-34.3%`）；`--for`：`0.72 GiB`（`-57.3%`）、`85` 进程（`-55.3%`） |
+| 模拟器启动前裁剪（`iPhone 18 Pro`，`iOS 27.3`） | 原生：`2.72 GiB`，`218` 进程 | 默认（`xcloom sim boot`）：`1.01 GiB`（`-63.0%`）、`91` 进程（`-58.3%`）；`--for` 自动保留应用所需服务 |
 | 远程二级缓存空机命中（`xcloom cache serve`） | 冷构：Food Truck `10.62 s`，IceCubesApp `38.11 s` | 命中 L2：Food Truck `5.67 s`（`1.87x`），IceCubesApp `10.50 s`（`3.63x`） |
 | 包体 X-Ray（`149 MB` 合成 `.ipa`） | 外部 SaaS 或 `bloaty` + `periphery` | `xcloom xray`：`0.37 s`（macOS）；Linux `x86_64` 原生通过 |
 | 崩溃符号化（`78 MB` `.dSYM`，64 个地址） | `/usr/bin/atos`：单次启动 `501 ms` | `xcloom symbolicate`：`41 ms`，符号名完全一致（macOS）；Linux `x86_64` 原生通过 |

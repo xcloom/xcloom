@@ -22,7 +22,6 @@ use crate::xcframework::{
     ResolvedXcFrameworkSlice, XcFrameworkLinkage,
 };
 use anyhow::{bail, Result};
-use plist::Dictionary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -187,45 +186,12 @@ fn build_spm_executable_pbx_target(
         current_project_version: "1".to_string(),
         deployment_target: min_os.to_string(),
         explicit_deployment_target: Some(min_os.to_string()),
-        infoplist_file: None,
-        info_plist_properties: Dictionary::new(),
-        generate_infoplist: false,
-        code_sign_entitlements: None,
-        inline_entitlements: None,
-        bridging_header: None,
-        public_headers: Vec::new(),
-        private_headers: Vec::new(),
-        project_headers: Vec::new(),
-        prefix_header: None,
-        modulemap_file: None,
         sources: spec.sources.clone(),
         header_search_dirs: spec.header_search_dirs.clone(),
-        resources: Vec::new(),
-        interface_builder_files: Vec::new(),
-        metal_sources: Vec::new(),
-        icon_bundles: Vec::new(),
-        core_data_models: Vec::new(),
-        core_data_mapping_models: Vec::new(),
-        intent_definitions: Vec::new(),
-        ml_models: Vec::new(),
-        scn_assets: Vec::new(),
-        sprite_atlases: Vec::new(),
-        build_rules: Vec::new(),
-        extra_build_rule_inputs: Vec::new(),
-        copy_files: Vec::new(),
-        legacy_target: None,
-        shell_script_phases: Vec::new(),
-        xcframeworks: Vec::new(),
         system_frameworks: spec.linker_frameworks.clone(),
         system_libraries: spec.linker_libraries.clone(),
-        dependency_target_ids: Vec::new(),
-        dep_embed_subdirs: Default::default(),
-        dep_keep_headers: Default::default(),
-        swift_package_products: Vec::new(),
-        embedded_spm_products: Vec::new(),
-        embedded_xcframeworks: Vec::new(),
         build_settings,
-        settings_diagnostics: Vec::new(),
+        ..Default::default()
     }
 }
 

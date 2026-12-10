@@ -159,11 +159,11 @@ NS_ASSUME_NONNULL_END
 	<array>
 		<dict>
 			<key>LibraryIdentifier</key>
-			<string>ios-arm64-simulator</string>
+			<string>ios-arm64_x86_64-simulator</string>
 			<key>LibraryPath</key>
 			<string>VendorSDK.framework</string>
 			<key>SupportedArchitectures</key>
-			<array><string>arm64</string></array>
+			<array><string>arm64</string><string>x86_64</string></array>
 			<key>SupportedPlatform</key>
 			<string>ios</string>
 			<key>SupportedPlatformVariant</key>
@@ -178,11 +178,9 @@ NS_ASSUME_NONNULL_END
 </plist>
 "#,
         );
-        fs::create_dir_all(
-            repo.join(
-                "Pods/VendorSDK/VendorSDK.xcframework/ios-arm64-simulator/VendorSDK.framework",
-            ),
-        )
+        fs::create_dir_all(repo.join(
+            "Pods/VendorSDK/VendorSDK.xcframework/ios-arm64_x86_64-simulator/VendorSDK.framework",
+        ))
         .unwrap();
         (
             " \"${PODS_XCFRAMEWORKS_BUILD_DIR}/VendorSDK\"",

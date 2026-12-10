@@ -43,18 +43,14 @@ pub(super) struct CachedDynamicTreeWalk {
 
 const PBX_WALK_STAT_SCHEMA: u32 = 2;
 
-pub(super) fn stat_dir_stamp(dir: &Path) -> Option<WatchedDirStamp> {
-    let meta = fs::metadata(dir).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
+pub(super) fn meta_mtime_ino(meta: &fs::Metadata) -> (i64, u32, u64) {
     #[cfg(unix)]
-    let (mtime_sec, mtime_nsec, ino) = {
+    {
         use std::os::unix::fs::MetadataExt;
         (meta.mtime(), meta.mtime_nsec() as u32, meta.ino())
-    };
+    }
     #[cfg(not(unix))]
-    let (mtime_sec, mtime_nsec, ino) = {
+    {
         let (sec, nsec) = meta
             .modified()
             .ok()
@@ -62,7 +58,15 @@ pub(super) fn stat_dir_stamp(dir: &Path) -> Option<WatchedDirStamp> {
             .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
             .unwrap_or((0, 0));
         (sec, nsec, 0u64)
-    };
+    }
+}
+
+pub(super) fn stat_dir_stamp(dir: &Path) -> Option<WatchedDirStamp> {
+    let meta = fs::metadata(dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let (mtime_sec, mtime_nsec, ino) = meta_mtime_ino(&meta);
     Some(WatchedDirStamp {
         path: dir.to_path_buf(),
         mtime_sec,

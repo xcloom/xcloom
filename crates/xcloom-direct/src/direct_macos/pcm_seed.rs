@@ -108,30 +108,22 @@ fn canonical_path_string(path: &Path) -> Result<String> {
 }
 
 fn is_safe_bake_target_path(canon: &Path) -> bool {
-    let normal_count = canon
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    if !canon.is_absolute() || normal_count < 2 {
+    if !canon.is_absolute() || canon.to_str().is_none() {
         return false;
     }
-    let Some(s) = canon.to_str() else {
+    let parts: Vec<&str> = canon
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts.len() < 2 {
         return false;
-    };
+    }
     !matches!(
-        s.trim_end_matches('/'),
-        "/tmp"
-            | "/private/tmp"
-            | "/var"
-            | "/private/var"
-            | "/var/tmp"
-            | "/private/var/tmp"
-            | "/etc"
-            | "/private/etc"
-            | "/Users"
-            | "/System"
-            | "/Library"
-            | "/Applications"
+        parts.as_slice(),
+        ["private", "tmp" | "var" | "etc"] | ["var", "tmp"] | ["private", "var", "tmp"]
     )
 }
 

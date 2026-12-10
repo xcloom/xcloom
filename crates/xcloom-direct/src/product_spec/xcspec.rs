@@ -550,6 +550,15 @@ pub const TOOL_SPEC_FILES: &[&str] = &[
     "CopyPNGFile.xcspec",
 ];
 
+/// Specification files introduced in newer Xcode releases (such as `DarwinLibtool.xcspec` in
+/// Xcode 27) that do not exist anywhere in older Xcode installations (such as Xcode 26.x).
+///
+/// When a framework ships one of these files in any directory, every specification set under that
+/// framework must still include it (so partial/broken newer-Xcode split sets continue to fail
+/// closed). When absent across an entire older Xcode framework, an empty placeholder `()` stands
+/// in so older Xcode builds compare cleanly against the table instead of failing as `Unreadable`.
+pub const OPTIONAL_OLDER_XCODE_SPEC_FILES: &[&str] = &["DarwinLibtool.xcspec"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpecFileKind {
     Tool(&'static str),
@@ -1010,8 +1019,18 @@ fn compute_block_header_hash_stored(
 }
 
 /// Command-line options and spec-block headers from [`TOOL_SPEC_FILES`] under `root` (searched
-/// recursively, the first path in sorted order wins).
+/// recursively, the first path in sorted order wins). Strict: every file in [`TOOL_SPEC_FILES`]
+/// must exist (used for snapshot regeneration and strict table verification).
 pub fn read_tool_specs(root: &Path) -> Result<ParsedToolSpecs> {
+    read_tool_specs_with_optional(root, false)
+}
+
+/// Like [`read_tool_specs`], optionally allowing [`OPTIONAL_OLDER_XCODE_SPEC_FILES`] to be absent
+/// when reading pre-Xcode-27 installations for cross-version comparison.
+pub(crate) fn read_tool_specs_with_optional(
+    root: &Path,
+    allow_optional_older: bool,
+) -> Result<ParsedToolSpecs> {
     let mut files = Vec::new();
     collect_xcspec_files(root, &mut files)?;
     files.sort();
@@ -1021,6 +1040,10 @@ pub fn read_tool_specs(root: &Path) -> Result<ParsedToolSpecs> {
             .iter()
             .find(|f| f.file_name().and_then(|n| n.to_str()) == Some(*want))
         else {
+            if allow_optional_older && OPTIONAL_OLDER_XCODE_SPEC_FILES.contains(want) {
+                texts.push((root.join(want), "()".to_string()));
+                continue;
+            }
             anyhow::bail!("{want} not found under {}", root.display());
         };
         let text = fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;

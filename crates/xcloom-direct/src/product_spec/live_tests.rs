@@ -1504,7 +1504,7 @@ fn real_xcode_spec_mutations_fail_closed_end_to_end() {
     if real_build != TOOL_OPTIONS_XCODE_BUILD {
         return;
     }
-    let Ok(real_sets) = spec_sets(&real_dd) else {
+    let Ok(real_sets) = spec_sets(&real_dd, false) else {
         return;
     };
     let Some(real_set) = real_sets.first() else {
@@ -1522,8 +1522,10 @@ fn real_xcode_spec_mutations_fail_closed_end_to_end() {
             contents.join("version.plist"),
         )
         .unwrap();
-        for (want, src) in TOOL_SPEC_FILES.iter().zip(real_set.iter()) {
-            fs::copy(src, dir.join(want)).unwrap();
+        for (want, src_opt) in TOOL_SPEC_FILES.iter().zip(real_set.iter()) {
+            if let Some(src) = src_opt {
+                fs::copy(src, dir.join(want)).unwrap();
+            }
         }
         (dd, dir)
     };
@@ -2002,7 +2004,7 @@ fn real_xcode_unrelated_option_insertion_preserves_certification_while_relative_
     if real_build != TOOL_OPTIONS_XCODE_BUILD {
         return;
     }
-    let Ok(real_sets) = spec_sets(&real_dd) else {
+    let Ok(real_sets) = spec_sets(&real_dd, false) else {
         return;
     };
     let Some(real_set) = real_sets.first() else {
@@ -2025,7 +2027,7 @@ fn real_xcode_unrelated_option_insertion_preserves_certification_while_relative_
         ),
     )
     .unwrap();
-    for src in real_set {
+    for src in real_set.iter().flatten() {
         let name = src.file_name().unwrap();
         fs::copy(src, dst_dir.join(name)).unwrap();
     }
@@ -2183,5 +2185,152 @@ fn real_xcode_unrelated_option_insertion_preserves_certification_while_relative_
     assert_eq!(
         verify_batch_relative_order(&swapped_rules, CLANG_LAYER_A_CANONICAL_ORDER),
         Err(LayerAReject::RelativeOrderDrift)
+    );
+}
+
+#[test]
+fn xcode26_without_darwin_libtool_compares_with_block_drift_while_xcode27_missing_it_fails_closed()
+{
+    let td = tempfile::tempdir().unwrap();
+    let contents = td.path().join("Xcode_26.6.app/Contents");
+    let dd = contents.join("Developer");
+    fs::create_dir_all(&dd).unwrap();
+    fs::write(
+        contents.join("version.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict><key>ProductBuildVersion</key><string>17F113</string></dict></plist>\n",
+    )
+    .unwrap();
+
+    // Populate both `XCBSpecifications.ideplugin` and split `SWBUniversalPlatform` /
+    // `SWBApplePlatform` / `SWBCore` with all 14 Xcode 26 specs (NO `DarwinLibtool.xcspec`).
+    let ideplugin = contents.join(
+        "SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/PlugIns/XCBSpecifications.ideplugin/Contents/Resources",
+    );
+    let universal = contents.join(
+        "SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/PlugIns/SWBUniversalPlatformPlugin.bundle/Contents/Frameworks/SWBUniversalPlatform.framework/Versions/A/Resources",
+    );
+    let apple = contents.join(
+        "SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/PlugIns/SWBApplePlatformPlugin.bundle/Contents/Frameworks/SWBApplePlatform.framework/Versions/A/Resources",
+    );
+    let swb_core = contents.join(
+        "SharedFrameworks/SwiftBuild.framework/Versions/A/Frameworks/SWBCore.framework/Versions/A/Resources",
+    );
+    for d in [&ideplugin, &universal, &apple, &swb_core] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let write_spec = |dir: &Path, file: &str| {
+        if !super::super::xcspec::CORE_TOOL_SPEC_FILES.contains(&file) {
+            fs::write(dir.join(file), "()").unwrap();
+            return;
+        }
+        let tool = file.trim_end_matches(".xcspec");
+        let opts = if file == "Swift.xcspec" {
+            r#"{ Name = XCLOOM_XCODE26_OPT; Type = String; DefaultValue = ""; CommandLineFlag = "-Dx26"; },"#
+        } else {
+            ""
+        };
+        fs::write(
+            dir.join(file),
+            format!("( {{ Identifier = test.{tool}; Type = Compiler; Options = ( {opts} ); }} )"),
+        )
+        .unwrap();
+    };
+
+    for &f in TOOL_SPEC_FILES {
+        if f == "DarwinLibtool.xcspec" {
+            continue;
+        }
+        write_spec(&ideplugin, f);
+        let target_dir = match f {
+            "Swift.xcspec" | "Clang.xcspec" | "Ld.xcspec" | "Libtool.xcspec" => &universal,
+            "CoreBuildSystem.xcspec" | "NativeBuildSystem.xcspec" => &swb_core,
+            _ => &apple,
+        };
+        write_spec(target_dir, f);
+    }
+
+    // 1. Pre-Xcode-27 (`17F113`) without `DarwinLibtool.xcspec` returns `Compared` (not
+    //    `Unreadable`) AND records `BlockDrift::Removed` for Xcode 27's `darwin` Libtool block
+    //    so eligibility stays fail-closed on Xcode 26.
+    let res = check_xcode_at(&dd);
+    match &res {
+        ActiveXcodeSpecs::Compared {
+            xcode_build,
+            spec_sets: 1,
+            options: 1,
+            spec_block_drift,
+            ..
+        } => {
+            assert_eq!(xcode_build, "17F113");
+            assert!(
+                spec_block_drift.iter().any(|b| {
+                    b.tool == "Libtool"
+                        && b.domain == "darwin"
+                        && matches!(b.drift, BlockDrift::Removed)
+                }),
+                "missing DarwinLibtool.xcspec must still report darwin Libtool BlockDrift::Removed: {spec_block_drift:?}"
+            );
+        }
+        other => {
+            panic!("expected Compared for Xcode 26 without DarwinLibtool.xcspec, got {other:?}")
+        }
+    }
+    // Strict `read_tool_specs` (used for snapshot regeneration) rejects missing DarwinLibtool.
+    assert!(
+        super::super::xcspec::read_tool_specs(&ideplugin).is_err(),
+        "strict read_tool_specs must fail when DarwinLibtool.xcspec is absent"
+    );
+    let parsed = super::super::xcspec::read_tool_specs_with_optional(&ideplugin, true)
+        .expect("read_tool_specs_with_optional(true) must succeed without DarwinLibtool.xcspec");
+    assert!(
+        parsed
+            .options
+            .iter()
+            .any(|o| o.name == "XCLOOM_XCODE26_OPT"),
+        "expected XCLOOM_XCODE26_OPT in {:?}",
+        parsed.options
+    );
+
+    // 2. An Xcode 27+ build (`27B52`) completely missing `DarwinLibtool.xcspec` MUST fail closed
+    //    as `Unreadable` (never silently downgraded to Xcode 26 optional mode).
+    fs::write(
+        contents.join("version.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict><key>ProductBuildVersion</key><string>27B52</string></dict></plist>\n",
+    )
+    .unwrap();
+    let x27_missing = check_xcode_at(&dd);
+    assert!(
+        matches!(
+            x27_missing,
+            ActiveXcodeSpecs::Unreadable { ref reason, .. }
+                if reason.contains("DarwinLibtool.xcspec")
+        ),
+        "Xcode 27 missing DarwinLibtool.xcspec everywhere must fail closed, got {x27_missing:?}"
+    );
+
+    // 3. Even on Xcode 26 (`17F113`), once `DarwinLibtool.xcspec` exists in `ideplugin`, omitting
+    //    it from the split set MUST still fail closed as `Unreadable`.
+    fs::write(
+        contents.join("version.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict><key>ProductBuildVersion</key><string>17F113</string></dict></plist>\n",
+    )
+    .unwrap();
+    fs::write(ideplugin.join("DarwinLibtool.xcspec"), "()").unwrap();
+    let partial_res = check_xcode_at(&dd);
+    assert!(
+        matches!(
+            partial_res,
+            ActiveXcodeSpecs::Unreadable { ref reason, .. }
+                if reason.contains("incomplete split specification set")
+                    && reason.contains("DarwinLibtool.xcspec")
+        ),
+        "partial split set missing DarwinLibtool.xcspec must still fail closed, got {partial_res:?}"
     );
 }

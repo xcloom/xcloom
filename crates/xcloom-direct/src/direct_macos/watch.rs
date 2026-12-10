@@ -502,6 +502,73 @@ pub(super) struct WatchSliceOutput {
     pub(super) fw_outputs: BTreeMap<String, WatchSliceBinaryOut>,
 }
 
+/// Re-evaluate the project graph under the watchOS / watchSimulator SDK so multiplatform targets
+/// embedded inside a Watch companion (such as a shared WidgetKit extension setting
+/// `PRODUCT_BUNDLE_IDENTIFIER[sdk=watchsimulator*]`) receive their watch-SDK conditional build
+/// settings instead of the parent iOS build's conditional settings.
+fn reload_project_for_watch_sdk(
+    resolved_project_path: &Path,
+    ios_proj: &PbxProject,
+    opts: &MacosDirectBuildOptions,
+    watch_sdk_canonical_name: &str,
+) -> Result<Option<PbxProject>> {
+    let is_ws = resolved_project_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xcworkspace"));
+    let confine_root = opts.workspace_confine_root.as_deref();
+    if is_ws && resolved_project_path.exists() {
+        let ws_real = fs::canonicalize(resolved_project_path)
+            .unwrap_or_else(|_| resolved_project_path.to_path_buf());
+        let confine_canon =
+            confine_root.map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+        let ws = crate::pbxproj_build::parse_xcworkspace_project_graph(
+            &ws_real,
+            confine_canon.as_deref(),
+            opts.scheme_or_target.as_deref(),
+            |xp_dir, member_confine| {
+                PbxProject::parse_xcodeproj_for_platform_confined(
+                    xp_dir,
+                    &opts.configuration,
+                    ApplePlatform::WatchOs,
+                    Some(watch_sdk_canonical_name),
+                    &opts.extra_build_settings,
+                    member_confine,
+                )
+            },
+        )?;
+        return Ok(Some(ws.merged_project));
+    }
+    if ios_proj.pbxproj_path.is_file() {
+        let watch_proj = crate::pbxproj_build::parse_xcodeproj_with_subprojects_graph(
+            &ios_proj.pbxproj_path,
+            confine_root,
+            |xp_dir, member_confine| {
+                if confine_root.is_some() {
+                    PbxProject::parse_xcodeproj_for_platform_confined(
+                        xp_dir,
+                        &opts.configuration,
+                        ApplePlatform::WatchOs,
+                        Some(watch_sdk_canonical_name),
+                        &opts.extra_build_settings,
+                        member_confine,
+                    )
+                } else {
+                    PbxProject::parse_xcodeproj_for_platform_with_overrides(
+                        xp_dir,
+                        &opts.configuration,
+                        ApplePlatform::WatchOs,
+                        Some(watch_sdk_canonical_name),
+                        &opts.extra_build_settings,
+                    )
+                }
+            },
+        )?;
+        return Ok(Some(watch_proj));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_embedded_watchos_companion_direct(
     watch_app_target: &ResolvedPbxTarget,
@@ -526,6 +593,18 @@ pub(super) fn build_embedded_watchos_companion_direct(
         opts.developer_dir.as_deref(),
         opts.global_cache_dir.as_deref().or(Some(&opts.cache_dir)),
     )?;
+    let watch_proj_owned = reload_project_for_watch_sdk(
+        resolved_project_path,
+        proj,
+        opts,
+        &watch_tc.sdk_manifest.canonical_name,
+    )?;
+    let proj = watch_proj_owned.as_ref().unwrap_or(proj);
+    let watch_app_target = proj
+        .targets
+        .iter()
+        .find(|t| t.id == watch_app_target.id)
+        .unwrap_or(watch_app_target);
     let full_watch_order = proj.topological_build_order(&watch_app_target.id)?;
     let watch_order: Vec<&ResolvedPbxTarget> = full_watch_order
         .into_iter()

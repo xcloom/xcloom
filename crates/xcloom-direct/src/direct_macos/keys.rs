@@ -224,6 +224,10 @@ pub struct MacosDirectBuildOptions {
     /// already executed this scheme's trusted `BuildAction` `<PreActions>` for the current
     /// invocation, preventing duplicate `<PreActions>` execution inside `build_macos_direct`.
     pub scheme_pre_actions_already_ran: bool,
+    /// Optional cooperative cancellation token (e.g. from CLI [`TerminationSignalGuard`]). When
+    /// set, direct compiler/linker subprocesses run in isolated process groups and are canceled
+    /// promptly when the token fires without affecting unrelated cleanup commands.
+    pub cancel: Option<xcloom_core::process_guard::CancelToken>,
 }
 
 /// Resolve the default cross-project global direct CAS directory for immutable third-party
@@ -304,6 +308,7 @@ impl MacosDirectBuildOptions {
             progress: None,
             scheme_use: Some(crate::xcscheme::SchemeUse::Build),
             scheme_pre_actions_already_ran: false,
+            cancel: None,
         }
     }
 
@@ -1282,90 +1287,25 @@ pub fn compute_actool_cache_key(
     device_families: &[String],
     dev_lang: &str,
 ) -> Result<String> {
-    compute_actool_cache_key_with_symbols(
-        catalogs,
-        source_root,
-        app_icon_name,
-        accent_color_name,
-        widget_bg_color_name,
-        platform,
-        min_os,
-        xcode_product_build,
-        device_families,
-        dev_lang,
-        true,
-        false,
+    compute_actool_cache_key_for_inputs(
+        &ActoolKeyInputs {
+            catalogs,
+            source_root,
+            app_icon_name,
+            accent_color_name,
+            widget_bg_color_name,
+            sdk_target: xcloom_core::config::SdkTarget::from_platform(platform),
+            min_os,
+            xcode_product_build,
+            device_families,
+            dev_lang,
+            generate_swift_asset_symbols: true,
+            generate_swift_asset_symbol_extensions: false,
+            asset_optimization: None,
+            extra_flags: &[],
+            backend_tag: "actool",
+        },
         None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_actool_cache_key_with_symbols(
-    catalogs: &[PathBuf],
-    source_root: &Path,
-    app_icon_name: Option<&str>,
-    accent_color_name: Option<&str>,
-    widget_bg_color_name: Option<&str>,
-    platform: ApplePlatform,
-    min_os: &str,
-    xcode_product_build: &str,
-    device_families: &[String],
-    dev_lang: &str,
-    generate_swift_asset_symbols: bool,
-    generate_swift_asset_symbol_extensions: bool,
-    asset_optimization: Option<&str>,
-) -> Result<String> {
-    compute_actool_cache_key_with_symbols_and_stat_cache(
-        catalogs,
-        source_root,
-        app_icon_name,
-        accent_color_name,
-        widget_bg_color_name,
-        platform,
-        min_os,
-        xcode_product_build,
-        device_families,
-        dev_lang,
-        generate_swift_asset_symbols,
-        generate_swift_asset_symbol_extensions,
-        asset_optimization,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_actool_cache_key_with_symbols_and_stat_cache(
-    catalogs: &[PathBuf],
-    source_root: &Path,
-    app_icon_name: Option<&str>,
-    accent_color_name: Option<&str>,
-    widget_bg_color_name: Option<&str>,
-    platform: ApplePlatform,
-    min_os: &str,
-    xcode_product_build: &str,
-    device_families: &[String],
-    dev_lang: &str,
-    generate_swift_asset_symbols: bool,
-    generate_swift_asset_symbol_extensions: bool,
-    asset_optimization: Option<&str>,
-    stat_cache: Option<&StatHashCache>,
-) -> Result<String> {
-    compute_actool_cache_key_with_backend_and_stat_cache(
-        catalogs,
-        source_root,
-        app_icon_name,
-        accent_color_name,
-        widget_bg_color_name,
-        platform,
-        min_os,
-        xcode_product_build,
-        device_families,
-        dev_lang,
-        generate_swift_asset_symbols,
-        generate_swift_asset_symbol_extensions,
-        asset_optimization,
-        "actool",
-        stat_cache,
     )
 }
 
@@ -1390,32 +1330,38 @@ pub(super) struct ActoolKeyInputs<'a> {
     pub(super) backend_tag: &'a str,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_actool_cache_key_with_backend_and_stat_cache(
-    catalogs: &[PathBuf],
-    source_root: &Path,
-    app_icon_name: Option<&str>,
-    accent_color_name: Option<&str>,
-    widget_bg_color_name: Option<&str>,
-    platform: ApplePlatform,
-    min_os: &str,
-    xcode_product_build: &str,
-    device_families: &[String],
-    dev_lang: &str,
-    generate_swift_asset_symbols: bool,
-    generate_swift_asset_symbol_extensions: bool,
-    asset_optimization: Option<&str>,
-    backend_tag: &str,
-    stat_cache: Option<&StatHashCache>,
-) -> Result<String> {
-    compute_actool_cache_key_for_inputs(
-        &ActoolKeyInputs {
+#[cfg(test)]
+pub(super) use actool_key_test_helpers::{
+    compute_actool_cache_key_with_backend_and_stat_cache, compute_actool_cache_key_with_symbols,
+};
+
+#[cfg(test)]
+mod actool_key_test_helpers {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::direct_macos) fn compute_actool_cache_key_with_symbols(
+        catalogs: &[PathBuf],
+        source_root: &Path,
+        app_icon_name: Option<&str>,
+        accent_color_name: Option<&str>,
+        widget_bg_color_name: Option<&str>,
+        platform: ApplePlatform,
+        min_os: &str,
+        xcode_product_build: &str,
+        device_families: &[String],
+        dev_lang: &str,
+        generate_swift_asset_symbols: bool,
+        generate_swift_asset_symbol_extensions: bool,
+        asset_optimization: Option<&str>,
+    ) -> Result<String> {
+        compute_actool_cache_key_with_backend_and_stat_cache(
             catalogs,
             source_root,
             app_icon_name,
             accent_color_name,
             widget_bg_color_name,
-            sdk_target: xcloom_core::config::SdkTarget::from_platform(platform),
+            platform,
             min_os,
             xcode_product_build,
             device_families,
@@ -1423,11 +1369,50 @@ pub(super) fn compute_actool_cache_key_with_backend_and_stat_cache(
             generate_swift_asset_symbols,
             generate_swift_asset_symbol_extensions,
             asset_optimization,
-            extra_flags: &[],
-            backend_tag,
-        },
-        stat_cache,
-    )
+            "actool",
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::direct_macos) fn compute_actool_cache_key_with_backend_and_stat_cache(
+        catalogs: &[PathBuf],
+        source_root: &Path,
+        app_icon_name: Option<&str>,
+        accent_color_name: Option<&str>,
+        widget_bg_color_name: Option<&str>,
+        platform: ApplePlatform,
+        min_os: &str,
+        xcode_product_build: &str,
+        device_families: &[String],
+        dev_lang: &str,
+        generate_swift_asset_symbols: bool,
+        generate_swift_asset_symbol_extensions: bool,
+        asset_optimization: Option<&str>,
+        backend_tag: &str,
+        stat_cache: Option<&StatHashCache>,
+    ) -> Result<String> {
+        compute_actool_cache_key_for_inputs(
+            &ActoolKeyInputs {
+                catalogs,
+                source_root,
+                app_icon_name,
+                accent_color_name,
+                widget_bg_color_name,
+                sdk_target: xcloom_core::config::SdkTarget::from_platform(platform),
+                min_os,
+                xcode_product_build,
+                device_families,
+                dev_lang,
+                generate_swift_asset_symbols,
+                generate_swift_asset_symbol_extensions,
+                asset_optimization,
+                extra_flags: &[],
+                backend_tag,
+            },
+            stat_cache,
+        )
+    }
 }
 
 pub(super) fn compute_actool_cache_key_for_inputs(

@@ -603,25 +603,21 @@ fn scan_host_path_end(after: &str) -> usize {
 }
 
 fn scrub_host_path_prefixes(input: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "/Users/",
-        "/Volumes/",
-        "/private/var/",
-        "/var/folders/",
-        "/private/tmp/",
-        "/tmp/",
-        "/home/",
-    ];
+    // Keep all host-path prefixes inside a single NUL-delimited literal so LLVM's `.rodata`
+    // string packing can never form a contiguous `/Volumes/<next>/` or `/Users/<next>/` run in
+    // release binaries.
+    const PREFIXES_NUL: &str =
+        "\0/Users/\0/Volumes/\0/private/var/\0/var/folders/\0/private/tmp/\0/tmp/\0/home/\0";
     let mut out = input.to_string();
-    for prefix in PREFIXES {
+    for prefix in PREFIXES_NUL.split('\0').filter(|s| !s.is_empty()) {
         let mut rebuilt = String::with_capacity(out.len());
         let mut rest = out.as_str();
-        while let Some(idx) = rest.find(prefix) {
-            rebuilt.push_str(&rest[..idx]);
-            let after = &rest[idx..];
-            let end = scan_host_path_end(after);
+        while let Some(pos) = rest.find(prefix) {
+            rebuilt.push_str(&rest[..pos]);
+            let candidate = &rest[pos..];
+            let end = scan_host_path_end(candidate);
             rebuilt.push_str("<REDACTED_PATH>");
-            rest = &after[end..];
+            rest = &candidate[end..];
         }
         rebuilt.push_str(rest);
         out = rebuilt;

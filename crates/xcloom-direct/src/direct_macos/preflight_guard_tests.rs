@@ -1797,17 +1797,20 @@ fn clang_enable_modules_invalid_values_fail_closed_in_preflight_and_direct_compi
             "invalid CLANG_ENABLE_MODULES={bad:?} must return Fallback in preflight, got {pre:?}"
         );
 
-        let mut opts = MacosDirectBuildOptions::new(&dir, dir.join("work"), dir.join("cache"));
-        opts.scheme_or_target = Some("DemoApp".to_string());
-        opts.platform = ApplePlatform::IosSimulator;
-        let err = build_macos_direct(&opts).unwrap_err();
-        let err_msg = format!("{err:#}");
-        assert!(
-            err_msg.contains("[unmodeled-setting]")
-                && err_msg.contains("CLANG_ENABLE_MODULES")
-                && err_msg.contains(bad),
-            "invalid CLANG_ENABLE_MODULES={bad:?} must fail closed in build_macos_direct, got: {err_msg}"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            let mut opts = MacosDirectBuildOptions::new(&dir, dir.join("work"), dir.join("cache"));
+            opts.scheme_or_target = Some("DemoApp".to_string());
+            opts.platform = ApplePlatform::IosSimulator;
+            let err = build_macos_direct(&opts).unwrap_err();
+            let err_msg = format!("{err:#}");
+            assert!(
+                err_msg.contains("[unmodeled-setting]")
+                    && err_msg.contains("CLANG_ENABLE_MODULES")
+                    && err_msg.contains(bad),
+                "invalid CLANG_ENABLE_MODULES={bad:?} must fail closed in build_macos_direct, got: {err_msg}"
+            );
+        }
     }
 
     for valid in ["YES", "NO"] {

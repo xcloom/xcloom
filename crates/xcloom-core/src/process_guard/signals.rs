@@ -125,6 +125,11 @@ pub fn reraise_signal(sig: libc::c_int) {
 static SIGNAL_GUARD_CAUGHT: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static SIGNAL_GUARD_NUM: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+pub(super) fn signal_guard_caught_raw() -> bool {
+    SIGNAL_GUARD_CAUGHT.load(Ordering::Acquire)
+}
 #[cfg(unix)]
 static SIGNAL_GUARD_STATE: Mutex<SignalGuardState> = Mutex::new(SignalGuardState {
     active_count: 0,
@@ -156,7 +161,7 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
 /// swallowed.
 #[cfg(unix)]
 pub struct TerminationSignalGuard {
-    _private: (),
+    reraised: bool,
 }
 
 #[cfg(unix)]
@@ -176,7 +181,9 @@ impl TerminationSignalGuard {
                     let mut sa: libc::sigaction = std::mem::zeroed();
                     sa.sa_sigaction = handle_termination_signal as *const () as usize;
                     libc::sigemptyset(&mut sa.sa_mask);
-                    sa.sa_flags = 0;
+                    // `SA_RESETHAND` guarantees a second Ctrl-C/SIGTERM immediately takes the OS
+                    // default disposition even if work is blocked inside an uninterruptible step.
+                    sa.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
 
                     let install_if_not_ignored =
                         |sig: libc::c_int, slot: &mut Option<libc::sigaction>| {
@@ -201,7 +208,14 @@ impl TerminationSignalGuard {
             }
             st.active_count += 1;
         }
-        Self { _private: () }
+        Self { reraised: false }
+    }
+
+    /// Return an explicit [`super::CancelToken`] that becomes canceled when this guard catches
+    /// `SIGINT`, `SIGTERM`, or `SIGHUP`. Pass it only to interruptible build subprocesses — never
+    /// to cleanup commands such as `simctl terminate` — so post-signal cleanup is never rejected.
+    pub fn cancel_token(&self) -> super::CancelToken {
+        super::CancelToken::from_termination_signal_guard()
     }
 
     /// Return the signal number if `SIGINT`, `SIGTERM`, or `SIGHUP` has been delivered while active.
@@ -217,7 +231,8 @@ impl TerminationSignalGuard {
 
     /// Restore previous signal handlers and re-raise `sig` to the current process, preserving
     /// `SIG_IGN` untouched if the restored disposition is `SIG_IGN`.
-    pub fn restore_and_reraise(self, sig: libc::c_int) {
+    pub fn restore_and_reraise(mut self, sig: libc::c_int) {
+        self.reraised = true;
         drop(self);
         let is_ignored = unsafe {
             let mut cur: libc::sigaction = std::mem::zeroed();
@@ -233,9 +248,12 @@ impl TerminationSignalGuard {
 #[cfg(unix)]
 impl Drop for TerminationSignalGuard {
     fn drop(&mut self) {
+        let mut pending_sig: Option<libc::c_int> = None;
         if let Ok(mut st) = SIGNAL_GUARD_STATE.lock() {
             st.active_count = st.active_count.saturating_sub(1);
             if st.active_count == 0 {
+                // Restore previous dispositions FIRST so no signal arriving in the teardown
+                // window can be swallowed after flags are cleared.
                 unsafe {
                     if let Some(old_int) = st.prev_sigint.take() {
                         let _rc = libc::sigaction(libc::SIGINT, &old_int, std::ptr::null_mut());
@@ -247,6 +265,21 @@ impl Drop for TerminationSignalGuard {
                         let _rc = libc::sigaction(libc::SIGHUP, &old_hup, std::ptr::null_mut());
                     }
                 }
+                let caught = SIGNAL_GUARD_CAUGHT.swap(false, Ordering::AcqRel);
+                let sig = SIGNAL_GUARD_NUM.swap(0, Ordering::AcqRel);
+                if caught && sig != 0 && !self.reraised {
+                    pending_sig = Some(sig);
+                }
+            }
+        }
+        if let Some(sig) = pending_sig {
+            let is_ignored = unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, std::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == libc::SIG_IGN
+            };
+            if !is_ignored {
+                reraise_signal(sig);
             }
         }
     }

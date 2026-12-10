@@ -25,7 +25,7 @@
 use super::tool_options::{TOOL_OPTIONS, TOOL_OPTIONS_XCODE_BUILD, TOOL_SPEC_BLOCKS};
 use super::xcspec::{
     collect_xcspec_files, parse_tool_specs, CertifiedRuleSet, ParsedRuleStore, ParsedSpecBlock,
-    ParsedToolOption, TOOL_SPEC_FILES,
+    ParsedToolOption, OPTIONAL_OLDER_XCODE_SPEC_FILES, TOOL_SPEC_FILES,
 };
 use crate::pbxproj_build::unique_cache_tmp_path;
 use serde::{Deserialize, Serialize};
@@ -264,6 +264,19 @@ fn version_plist_mtime(developer_dir: &Path) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
+/// Returns `true` only for pre-Xcode-27 `ProductBuildVersion` strings (e.g. Xcode 26.6 `17F113`
+/// or Xcode 16 `16F6`) whose leading build major is `< 27`, where `DarwinLibtool.xcspec` did not
+/// exist yet. Xcode 27+ (`27B52`, etc.) and malformed/unknown build strings return `false` so a
+/// broken Xcode 27 installation missing `DarwinLibtool.xcspec` fails closed as `Unreadable`.
+pub(crate) fn xcode_build_allows_optional_older_specs(xcode_build: &str) -> bool {
+    let digits: String = xcode_build
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().is_ok_and(|major| major < 27)
+}
+
 /// Complete sets of [`TOOL_SPEC_FILES`] (in that order) under the build systems Xcode ships.
 ///
 /// Each single directory containing every entry of [`TOOL_SPEC_FILES`] (such as
@@ -273,11 +286,14 @@ fn version_plist_mtime(developer_dir: &Path) -> u128 {
 /// set when together they cover every entry of [`TOOL_SPEC_FILES`]. A build system this Xcode does
 /// not ship (no framework directory) is skipped; one whose directory cannot be listed fails, since
 /// a skipped copy could hold the options that differ.
-fn spec_sets(developer_dir: &Path) -> Result<Vec<Vec<PathBuf>>, String> {
+fn spec_sets(
+    developer_dir: &Path,
+    allow_optional_older: bool,
+) -> Result<Vec<Vec<Option<PathBuf>>>, String> {
     let Some(shared) = developer_dir.parent().map(|c| c.join("SharedFrameworks")) else {
         return Ok(Vec::new());
     };
-    let mut sets: Vec<Vec<PathBuf>> = Vec::new();
+    let mut sets: Vec<Vec<Option<PathBuf>>> = Vec::new();
     for fw in ["SwiftBuild.framework", "XCBuild.framework"] {
         let fw = shared.join(fw);
         if fs::symlink_metadata(&fw).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
@@ -295,11 +311,34 @@ fn spec_sets(developer_dir: &Path) -> Result<Vec<Vec<PathBuf>>, String> {
                     .insert(name.to_string(), f);
             }
         }
+        // Only pre-Xcode-27 builds (`allow_optional_older == true`) may omit an optional spec
+        // (such as `DarwinLibtool.xcspec`), and even then only when it is completely absent from
+        // the framework. On Xcode 27+, or whenever the file appears anywhere inside the framework,
+        // every specification set must include it.
+        let present_in_fw: BTreeSet<&str> = TOOL_SPEC_FILES
+            .iter()
+            .copied()
+            .filter(|want| by_dir.values().any(|names| names.contains_key(*want)))
+            .collect();
+        let required_for_fw: Vec<&str> = TOOL_SPEC_FILES
+            .iter()
+            .copied()
+            .filter(|want| {
+                !allow_optional_older
+                    || !OPTIONAL_OLDER_XCODE_SPEC_FILES.contains(want)
+                    || present_in_fw.contains(want)
+            })
+            .collect();
         let mut complete_dirs: Vec<PathBuf> = Vec::new();
         for (dir, names) in &by_dir {
-            if TOOL_SPEC_FILES.iter().all(|f| names.contains_key(*f)) {
+            if required_for_fw.iter().all(|f| names.contains_key(*f)) {
                 complete_dirs.push(dir.clone());
-                sets.push(TOOL_SPEC_FILES.iter().map(|f| names[*f].clone()).collect());
+                sets.push(
+                    TOOL_SPEC_FILES
+                        .iter()
+                        .map(|f| names.get(*f).cloned())
+                        .collect(),
+                );
             }
         }
         let mut by_name: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
@@ -314,7 +353,7 @@ fn spec_sets(developer_dir: &Path) -> Result<Vec<Vec<PathBuf>>, String> {
             }
         }
         if !by_name.is_empty() {
-            let missing: Vec<&str> = TOOL_SPEC_FILES
+            let missing: Vec<&str> = required_for_fw
                 .iter()
                 .copied()
                 .filter(|f| !by_name.get(*f).is_some_and(|v| !v.is_empty()))
@@ -326,7 +365,7 @@ fn spec_sets(developer_dir: &Path) -> Result<Vec<Vec<PathBuf>>, String> {
                     missing.join(", ")
                 ));
             }
-            let count = TOOL_SPEC_FILES
+            let count = required_for_fw
                 .iter()
                 .map(|f| by_name[*f].len())
                 .max()
@@ -336,8 +375,9 @@ fn spec_sets(developer_dir: &Path) -> Result<Vec<Vec<PathBuf>>, String> {
                     TOOL_SPEC_FILES
                         .iter()
                         .map(|f| {
-                            let cands = &by_name[*f];
-                            cands[idx.min(cands.len() - 1)].clone()
+                            by_name
+                                .get(*f)
+                                .map(|cands| cands[idx.min(cands.len() - 1)].clone())
                         })
                         .collect(),
                 );
@@ -526,7 +566,8 @@ pub(crate) fn check_xcode_at_with_rules(
             Vec::new(),
         )
     };
-    let sets = match spec_sets(developer_dir) {
+    let allow_optional_older = xcode_build_allows_optional_older_specs(&xcode_build);
+    let sets = match spec_sets(developer_dir, allow_optional_older) {
         Ok(sets) => sets,
         Err(reason) => return unreadable(reason),
     };
@@ -543,16 +584,23 @@ pub(crate) fn check_xcode_at_with_rules(
     let mut rule_stores: Vec<ParsedRuleStore> = Vec::new();
     for set in &sets {
         // The files of this set, read once: the bytes hashed to skip a duplicate copy are the
-        // bytes parsed.
+        // bytes parsed. Tag absent optional specs (`0u8`) distinctly from present files (`1u8`)
+        // so an absent spec cannot collide with an empty present file.
         let mut h = Sha256::new();
         let mut texts: Vec<(PathBuf, String)> = Vec::with_capacity(TOOL_SPEC_FILES.len());
-        for path in set {
+        for (want, path_opt) in TOOL_SPEC_FILES.iter().zip(set.iter()) {
+            let Some(path) = path_opt else {
+                h.update([0u8]);
+                texts.push((PathBuf::from(want), "()".to_string()));
+                continue;
+            };
             let bytes = match read_bounded_regular_bytes(path, MAX_SPEC_CACHE_BYTES, None) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     return unreadable(format!("reading {}: {}", path.display(), e.short_reason()));
                 }
             };
+            h.update([1u8]);
             h.update((bytes.len() as u64).to_le_bytes());
             h.update(&bytes);
             match String::from_utf8(bytes) {
@@ -567,7 +615,9 @@ pub(crate) fn check_xcode_at_with_rules(
             Ok(live) if !live.options.is_empty() => live,
             Ok(_) => {
                 let first = set
-                    .first()
+                    .iter()
+                    .flatten()
+                    .next()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 return unreadable(format!("no options in {first}"));
