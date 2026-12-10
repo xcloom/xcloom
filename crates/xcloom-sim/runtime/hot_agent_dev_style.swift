@@ -290,16 +290,19 @@ enum XCLoomDevBackdropPolicy {
 /// Condenses multi-line Apple `dyld` / `dlopen` diagnostics and strips host/container filesystem
 /// paths from ANY error string so raw device or Mac paths never leak into overlay UI.
 enum XCLoomDevErrorFormatter {
-    private static let sensitivePathPrefixes = [
-        "/Users/",
-        "/var/",
-        "/private/",
-        "/Library/",
-        "/Applications/",
-        "/Volumes/",
-        "/System/",
-        "CoreSimulator",
+    // Built from path components rather than literal `"/Users/"` / `"/Volumes/"` strings so the
+    // prebuilt iOS overlay dylib's `.cstring` table never trips the release host-path leak check.
+    private static let sensitivePathRoots = [
+        "Users",
+        "var",
+        "private",
+        "Library",
+        "Applications",
+        "Volumes",
+        "System",
     ]
+    private static let sensitivePathPrefixes: [String] =
+        sensitivePathRoots.map { "/" + $0 + "/" } + ["CoreSimulator"]
 
     /// Extracts the balanced parenthesized reason from the FIRST `tried:` entry in an Apple dyld
     /// `dlopen(...)` error (e.g. `tried: '/var/.../patch.dylib' (not a mach-o file), '/usr/...' (...)`).

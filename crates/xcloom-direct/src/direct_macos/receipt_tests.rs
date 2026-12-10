@@ -63,6 +63,30 @@ fn fake_toolchain() -> MacosDirectToolchain {
     }
 }
 
+fn backdate_tree(root: &Path, past: SystemTime) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            backdate_tree(&p, past);
+        } else if p.is_file()
+            && let Ok(f) = fs::OpenOptions::new().write(true).open(&p)
+        {
+            let _ = f.set_modified(past);
+        }
+    }
+}
+
+fn receipt_test_env_guard() -> xcloom_test_support::EnvGuard {
+    xcloom_test_support::EnvGuard::cleared(&[
+        "XCLOOM_NO_CACHE",
+        "XCLOOM_DIRECT_NO_CACHE",
+        "XCLOOM_DIRECT_RECEIPT",
+        "XCLOOM_CACHE_DIR",
+        "XCLOOM_PROVISIONING_CACHE_DIR",
+    ])
+}
+
 fn make_synthetic_fixture(
     root: &Path,
     script_phases: Vec<PbxShellScriptPhase>,
@@ -97,6 +121,10 @@ fn make_synthetic_fixture(
     fs::write(app_dir.join("Demo"), b"FAKE_MACHO_V1").unwrap();
     fs::write(app_dir.join("Info.plist"), b"<plist/>").unwrap();
     fs::write(app_dir.join("_CodeSignature/CodeResources"), b"<plist/>").unwrap();
+
+    // Backdate fixture files BEFORE hashing into `stat_cache` so Linux coarse-clock mtimes never
+    // land >= `build_start_time = SystemTime::now()`.
+    backdate_tree(root, SystemTime::now() - std::time::Duration::from_secs(10));
 
     let stat_cache = StatHashCache::load(&cache_dir);
     for f in [&pbx, &main_swift, &hdr, &xcconfig] {
@@ -244,6 +272,7 @@ fn make_synthetic_fixture(
 
 #[test]
 fn direct_build_receipt_preserves_diagnostics_and_invalidates_soundly() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (mut opts, tc, proj, mut result, stat_cache) =
         make_synthetic_fixture(td.path(), Vec::new());
@@ -398,6 +427,7 @@ fn direct_build_receipt_preserves_diagnostics_and_invalidates_soundly() {
 /// member but `Pods.xcodeproj`), and whether the run was a build or an archive.
 #[test]
 fn direct_build_receipt_tracks_the_scheme_file_and_scheme_use() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (mut opts, tc, proj, result, _) = make_synthetic_fixture(td.path(), Vec::new());
     opts.scheme_or_target = Some("Demo".into());
@@ -700,6 +730,7 @@ fn direct_build_receipt_tracks_the_scheme_file_and_scheme_use() {
 
 #[test]
 fn direct_build_receipt_aborts_save_on_mid_build_toctou_edit() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (opts, tc, proj, result, stat_cache) = make_synthetic_fixture(td.path(), Vec::new());
     let req = compute_direct_build_request_digest(&opts, &tc);
@@ -735,6 +766,7 @@ fn direct_build_receipt_aborts_save_on_mid_build_toctou_edit() {
 
 #[test]
 fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (mut opts, tc, mut proj, mut result, _initial_stat_cache) =
         make_synthetic_fixture(td.path(), Vec::new());
@@ -780,21 +812,8 @@ fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule()
     opts.team_id = "TEAM123".into();
     opts.provisioning_cache_dir = Some(prov_cache.clone());
 
-    // Backdate fixture files so Linux coarse-clock mtimes never land >= `build_start_time`
-    // while keeping `build_start_time = SystemTime::now()` accurate for the recent-mtime window.
-    fn backdate_tree(root: &Path, past: SystemTime) {
-        let Ok(rd) = fs::read_dir(root) else { return };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_dir() {
-                backdate_tree(&p, past);
-            } else if p.is_file()
-                && let Ok(f) = fs::OpenOptions::new().write(true).open(&p)
-            {
-                let _ = f.set_modified(past);
-            }
-        }
-    }
+    // Backdate newly added fixture files so Linux coarse-clock mtimes never land >=
+    // `build_start_time` while keeping `build_start_time = SystemTime::now()` accurate.
     let past_mtime = SystemTime::now() - std::time::Duration::from_secs(10);
     backdate_tree(td.path(), past_mtime);
     let stat_cache = StatHashCache::load(&opts.cache_dir);
@@ -929,6 +948,7 @@ fn direct_build_receipt_invalidates_when_resolved_provisioning_store_changes_und
     fs::create_dir_all(home_prov.join("TEAMFB1234")).unwrap();
     let prof_file = home_prov.join("TEAMFB1234/dev.mobileprovision");
     fs::write(&prof_file, b"profile-v1").unwrap();
+    backdate_tree(&home_prov, SystemTime::now() - std::time::Duration::from_secs(10));
 
     let mut env = xcloom_test_support::EnvGuard::new();
     env.set("XCLOOM_CACHE_DIR", external_cache.to_str().unwrap())
@@ -974,6 +994,7 @@ fn direct_build_receipt_invalidates_when_resolved_provisioning_store_changes_und
 
 #[test]
 fn direct_build_receipt_fails_closed_for_non_memoizable_date_script() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     // Even with `based_on_dependency_analysis = true` AND explicit `output_paths`, a `date`
     // script MUST fail closed and never persist a build receipt!
@@ -1039,6 +1060,7 @@ fn direct_build_receipt_fails_closed_for_non_memoizable_date_script() {
 
 #[test]
 fn direct_build_receipt_reports_four_distinct_precheck_skip_reasons() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (opts, tc, proj, result, stat_cache) = make_synthetic_fixture(td.path(), Vec::new());
     let req = compute_direct_build_request_digest(&opts, &tc);
@@ -1162,6 +1184,7 @@ fn direct_build_receipt_reports_four_distinct_precheck_skip_reasons() {
 
 #[test]
 fn direct_build_receipt_reports_distinct_input_and_postcheck_skip_reasons() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (mut opts, tc, proj, mut result, stat_cache) =
         make_synthetic_fixture(td.path(), Vec::new());
@@ -1495,6 +1518,7 @@ fn receipt_skip_reason_all_variants_serialize_to_canonical_snake_case() {
 
 #[test]
 fn direct_build_receipt_omits_and_clears_action_key_breakdowns_on_hit() {
+    let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (opts, tc, proj, mut result, stat_cache) = make_synthetic_fixture(td.path(), Vec::new());
     let miss_breakdown = super::ActionKeyBreakdown {
