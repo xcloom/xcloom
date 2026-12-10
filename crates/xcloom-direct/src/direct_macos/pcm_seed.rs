@@ -809,8 +809,9 @@ pub(super) fn run_sdk_pcm_prewarm_invocation(
     for cdef in extra_c_defs {
         cmd.arg("-Xcc").arg(cdef);
     }
+    let sdk_target = xcloom_core::config::SdkTarget::from_platform_and_triple(platform, triple);
     cmd.args(frontend_sdk_canon_args(
-        platform,
+        sdk_target,
         sdk_version,
         emit_debug_info,
         session_file.filter(|p| p.is_file()),

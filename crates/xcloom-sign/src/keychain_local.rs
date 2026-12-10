@@ -8,8 +8,10 @@
 use crate::der_cms::extract_x509_cert_details;
 #[cfg(any(target_os = "macos", test))]
 use crate::der_cms::parse_certificates_pem_lenient;
+use crate::entitlements_policy::{
+    signed_entitlements_for, BundleEntitlementsInput, CompiledEntitlements, EntitlementsPolicy,
+};
 use crate::profile::{
-    entitlement_narrowing_notes, resolve_entitlements_intersected_with_profile,
     select_best_profile, ProfileChannel, ProfileSelectionCriteria, ProvisioningProfileMeta,
 };
 use anyhow::{bail, Context, Result};
@@ -1049,8 +1051,7 @@ pub struct CodesignBundlePlan {
     pub profile_dest: PathBuf,
     pub profile_bytes: Vec<u8>,
     pub entitlements: Dictionary,
-    /// What intersecting the bundle's entitlements with its profile removed or narrowed
-    /// ([`entitlement_narrowing_notes`]).
+    /// What the entitlements policy and the profile changed ([`crate::BundleEntitlements::notes`]).
     pub entitlement_changes: Vec<String>,
 }
 
@@ -1078,24 +1079,77 @@ fn read_bundle_id_from_dir(bundle_path: &Path) -> Option<String> {
         .map(String::from)
 }
 
-/// Prepare provisioning profile placement and intersected real entitlements for the root `.app`
-/// and every nested `.appex` extension inside `app_dir`.
+/// Inputs of [`prepare_macos_codesign_bundle_plans`].
+#[derive(Debug, Clone, Copy)]
+pub struct CodesignPlanRequest<'a> {
+    pub root_profile: &'a ProvisioningProfileMeta,
+    /// Profiles for nested `.appex` / Watch bundles; the root profile also covers any nested
+    /// bundle its App ID matches.
+    pub extension_profiles: &'a [ProvisioningProfileMeta],
+    pub team_id: &'a str,
+    /// Bundle ID of the root app (read from its `Info.plist` when empty).
+    pub bundle_id: &'a str,
+    /// What each bundle was built with, read before the tree was changed; a bundle it does not
+    /// list is read from its executable now.
+    pub compiled: Option<&'a CompiledEntitlements>,
+    pub required_device_udid: Option<&'a str>,
+    pub cert_sha256: Option<&'a str>,
+    /// Applied to every bundle ([`signed_entitlements_for`]); `auto` outside `xcloom preview`.
+    pub policy: EntitlementsPolicy,
+    /// Suffix `rewrite` appends to shared-data identifiers.
+    pub bundle_id_suffix: &'a str,
+    /// `(production root ID, signed root ID)` for a renamed `.dev` tree.
+    pub root_rename: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> CodesignPlanRequest<'a> {
+    /// A request that keeps what each bundle's profile grants ([`EntitlementsPolicy::Auto`]).
+    pub fn auto(
+        root_profile: &'a ProvisioningProfileMeta,
+        extension_profiles: &'a [ProvisioningProfileMeta],
+        team_id: &'a str,
+        bundle_id: &'a str,
+    ) -> Self {
+        Self {
+            root_profile,
+            extension_profiles,
+            team_id,
+            bundle_id,
+            compiled: None,
+            required_device_udid: None,
+            cert_sha256: None,
+            policy: EntitlementsPolicy::Auto,
+            bundle_id_suffix: "",
+            root_rename: None,
+        }
+    }
+}
+
+fn is_macos_bundle_dir(dir: &Path) -> bool {
+    dir.join("Contents").join("Info.plist").is_file() && !dir.join("Info.plist").is_file()
+}
+
+/// Profile placement and entitlements for the root `.app` and every nested `.app` / `.appex`
+/// inside `app_dir`.
 ///
-/// - Extracts each bundle's compiled entitlements via [`read_bundle_embedded_entitlements`] and
-///   intersects them with the bundle's matched provisioning profile (never emitting raw `"*"`).
-/// - Matches each nested `.appex` against `extension_profiles` (and falls back to `root_profile`
-///   if it is a wildcard covering the extension's bundle ID).
-#[allow(clippy::too_many_arguments)]
+/// - Each nested bundle gets the best of `extension_profiles` and the root profile for its
+///   bundle ID (same team and channel, the signing certificate and device when given); none
+///   covering it is an error.
+/// - Each bundle's entitlements are [`signed_entitlements_for`] what it was built with
+///   (`req.compiled`, else its executable), its profile and `req.policy`, so the Keychain path
+///   signs exactly what the pure signer and the preview audit compute.
 pub fn prepare_macos_codesign_bundle_plans(
     app_dir: &Path,
-    root_profile: &ProvisioningProfileMeta,
-    extension_profiles: &[ProvisioningProfileMeta],
-    team_id: &str,
-    bundle_id: &str,
-    root_entitlements_override: Option<&Dictionary>,
-    required_device_udid: Option<&str>,
-    cert_sha256: Option<&str>,
+    req: &CodesignPlanRequest<'_>,
 ) -> Result<Vec<CodesignBundlePlan>> {
+    let root_profile = req.root_profile;
+    let compiled_of = |bundle_path: &Path| -> Dictionary {
+        bundle_path
+            .strip_prefix(app_dir)
+            .ok()
+            .and_then(|rel| req.compiled?.get(rel).cloned())
+            .unwrap_or_else(|| read_bundle_embedded_entitlements(bundle_path))
+    };
     let mut targets = Vec::new();
     collect_macos_codesign_targets(app_dir, &mut targets)?;
     targets.sort_by(|(a, _), (b, _)| {
@@ -1105,34 +1159,57 @@ pub fn prepare_macos_codesign_bundle_plans(
             .then_with(|| a.cmp(b))
     });
 
-    let req_udids: Vec<&str> = required_device_udid
+    let req_udids: Vec<&str> = req
+        .required_device_udid
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .into_iter()
         .collect();
-    let eff_team = if !team_id.trim().is_empty() {
-        team_id.trim()
+    let eff_team = if !req.team_id.trim().is_empty() {
+        req.team_id.trim()
     } else {
         root_profile.team_id.trim()
     };
 
-    let mut all_candidate_profiles: Vec<ProvisioningProfileMeta> = extension_profiles.to_vec();
+    let mut all_candidate_profiles: Vec<ProvisioningProfileMeta> = req.extension_profiles.to_vec();
     all_candidate_profiles.push(root_profile.clone());
 
-    let mut plans = Vec::new();
+    let plan_for = |bundle_path: PathBuf,
+                    bundle_id: String,
+                    profile: &ProvisioningProfileMeta,
+                    compiled: &Dictionary| {
+        let is_macos = is_macos_bundle_dir(&bundle_path);
+        let decided = signed_entitlements_for(&BundleEntitlementsInput {
+            compiled,
+            profile: Some(profile),
+            policy: req.policy,
+            bundle_id_suffix: req.bundle_id_suffix,
+            team_id: eff_team,
+            bundle_id: &bundle_id,
+            root_rename: req.root_rename,
+            is_macos,
+        });
+        CodesignBundlePlan {
+            entitlement_changes: decided.notes().cloned().collect(),
+            profile_dest: bundle_path.join(bundle_profile_rel_path(&bundle_path)),
+            bundle_path,
+            bundle_id,
+            profile_bytes: profile.raw_bytes.clone(),
+            entitlements: decided.signed,
+        }
+    };
 
+    let mut plans = Vec::new();
     for (target_path, attach_ent) in targets {
         if !attach_ent {
             continue;
         }
-        let is_macos = target_path.join("Contents").join("Info.plist").is_file()
-            && !target_path.join("Info.plist").is_file();
         let ext_bid = read_bundle_id_from_dir(&target_path).unwrap_or_default();
         let criteria = ProfileSelectionCriteria {
             bundle_id: &ext_bid,
             team_id: (!eff_team.is_empty()).then_some(eff_team),
             channel: Some(root_profile.profile_channel),
-            cert_sha256,
+            cert_sha256: req.cert_sha256,
             required_udids: &req_udids,
             now_unix: None,
             min_remaining_secs: 0,
@@ -1159,63 +1236,22 @@ pub fn prepare_macos_codesign_bundle_plans(
                 ext_bid
             );
         };
-        let compiled_ent = read_bundle_embedded_entitlements(&target_path);
-        let resolved_ent = resolve_entitlements_intersected_with_profile(
-            &compiled_ent,
-            ext_profile,
-            eff_team,
-            &ext_bid,
-            is_macos,
-        );
-        plans.push(CodesignBundlePlan {
-            entitlement_changes: entitlement_narrowing_notes(
-                &compiled_ent,
-                &resolved_ent,
-                &ext_profile.name,
-            ),
-            profile_dest: target_path.join(bundle_profile_rel_path(&target_path)),
-            bundle_path: target_path,
-            bundle_id: ext_bid,
-            profile_bytes: ext_profile.raw_bytes.clone(),
-            entitlements: resolved_ent,
-        });
+        let compiled = compiled_of(&target_path);
+        plans.push(plan_for(target_path, ext_bid, ext_profile, &compiled));
     }
 
-    let root_is_macos = app_dir.join("Contents").join("Info.plist").is_file()
-        && !app_dir.join("Info.plist").is_file();
-    let root_bid = if !bundle_id.trim().is_empty() {
-        bundle_id.trim().to_string()
+    let root_bid = if !req.bundle_id.trim().is_empty() {
+        req.bundle_id.trim().to_string()
     } else {
         read_bundle_id_from_dir(app_dir).unwrap_or_default()
     };
-    let compiled_root;
-    let root_before = match root_entitlements_override {
-        Some(d) => d,
-        None => {
-            compiled_root = read_bundle_embedded_entitlements(app_dir);
-            &compiled_root
-        }
-    };
-    let root_ent = resolve_entitlements_intersected_with_profile(
-        root_before,
+    let compiled_root = compiled_of(app_dir);
+    plans.push(plan_for(
+        app_dir.to_path_buf(),
+        root_bid,
         root_profile,
-        eff_team,
-        &root_bid,
-        root_is_macos,
-    );
-    plans.push(CodesignBundlePlan {
-        entitlement_changes: entitlement_narrowing_notes(
-            root_before,
-            &root_ent,
-            &root_profile.name,
-        ),
-        profile_dest: app_dir.join(bundle_profile_rel_path(app_dir)),
-        bundle_path: app_dir.to_path_buf(),
-        bundle_id: root_bid,
-        profile_bytes: root_profile.raw_bytes.clone(),
-        entitlements: root_ent,
-    });
-
+        &compiled_root,
+    ));
     Ok(plans)
 }
 
@@ -1249,15 +1285,16 @@ pub fn sign_app_tree_with_macos_codesign_with_extensions(
     if !cfg!(target_os = "macos") {
         bail!("macOS Keychain codesign fallback is only available on macOS");
     }
+    let compiled =
+        entitlements_override.map(|d| CompiledEntitlements::from([(PathBuf::new(), d.clone())]));
     let plans = prepare_macos_codesign_bundle_plans(
         app_dir,
-        profile,
-        extension_profiles,
-        team_id,
-        bundle_id,
-        entitlements_override,
-        required_device_udid,
-        cert_sha256,
+        &CodesignPlanRequest {
+            compiled: compiled.as_ref(),
+            required_device_udid,
+            cert_sha256,
+            ..CodesignPlanRequest::auto(profile, extension_profiles, team_id, bundle_id)
+        },
     )?;
     sign_codesign_bundle_plans(app_dir, identity_ref, &plans)
 }

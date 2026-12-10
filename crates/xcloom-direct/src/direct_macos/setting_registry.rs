@@ -19,11 +19,14 @@ use xcloom_core::config::ApplePlatform;
 /// The module that reads a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Owner {
-    /// Read by compile, link and planning code written before this table (`objc_fw`,
-    /// `swift_compile`, `link`, `toolchain`); no per-value checks.
+    /// Read by compile, link, asset-catalog and planning code written before this table
+    /// (`objc_fw`, `swift_compile`, `link`, `toolchain`, `resources`, `bundle/staging`,
+    /// `app_build`); no per-value checks.
     Engine,
     /// `clang_settings`.
     Clang,
+    /// `actool_settings` (standalone icon behavior, On-Demand Resources guard).
+    AssetCatalog,
     /// `swift_settings`.
     Swift,
     /// `link_settings`.
@@ -64,7 +67,25 @@ use Owner::*;
 
 /// Every setting the engine reads, once.
 pub(crate) const SETTINGS: &[(&str, Handling)] = &[
-    // Compile, link and planning code that predates the table.
+    // Compile, link, asset-catalog and planning code that predates the table.
+    (
+        "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES",
+        Modeled(Engine),
+    ),
+    ("ASSETCATALOG_COMPILER_APPICON_NAME", Modeled(Engine)),
+    (
+        "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME",
+        Modeled(Engine),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS",
+        Modeled(Engine),
+    ),
+    ("ASSETCATALOG_COMPILER_OPTIMIZATION", Modeled(Engine)),
+    (
+        "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME",
+        Modeled(Engine),
+    ),
     ("BUNDLE_LOADER", Modeled(Engine)),
     ("CLANG_CXX_LANGUAGE_STANDARD", Modeled(Engine)),
     ("CLANG_CXX_LIBRARY", Modeled(Engine)),
@@ -72,6 +93,7 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
     ("CLANG_ENABLE_OBJC_ARC", Modeled(Engine)),
     ("CLANG_ENABLE_OBJC_WEAK", Modeled(Engine)),
     ("DEAD_CODE_STRIPPING", Modeled(Engine)),
+    ("DEVELOPMENT_LANGUAGE", Modeled(Engine)),
     ("ENABLE_NS_ASSERTIONS", Modeled(Engine)),
     ("ENABLE_STRICT_OBJC_MSGSEND", Modeled(Engine)),
     ("FRAMEWORK_SEARCH_PATHS", Modeled(Engine)),
@@ -102,17 +124,88 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
     ("OTHER_LDFLAGS", Indirect(Engine)),
     ("PRODUCT_MODULE_NAME", Indirect(Engine)),
     ("SWIFT_APPROACHABLE_CONCURRENCY", Indirect(Engine)),
-    // Clang.xcspec code generation.
+    // Clang.xcspec Layer A code generation and modules.
+    ("CLANG_CXX_STANDARD_LIBRARY_HARDENING", Modeled(Clang)),
+    ("CLANG_ENABLE_CPP_STATIC_DESTRUCTORS", Modeled(Clang)),
+    ("CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT", Modeled(Clang)),
+    (
+        "CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT",
+        Modeled(Clang),
+    ),
+    ("CLANG_ENABLE_OBJC_ARC_EXCEPTIONS", Modeled(Clang)),
+    ("CLANG_MODULES_AUTOLINK", Modeled(Clang)),
+    ("CLANG_OMIT_FRAME_POINTERS", Modeled(Clang)),
+    ("CLANG_TRIVIAL_AUTO_VAR_INIT", Modeled(Clang)),
+    ("GCC_CHAR_IS_UNSIGNED_CHAR", Modeled(Clang)),
+    ("GCC_ENABLE_ASM_KEYWORD", Modeled(Clang)),
+    ("GCC_ENABLE_BUILTIN_FUNCTIONS", Modeled(Clang)),
+    ("GCC_ENABLE_EXCEPTIONS", Modeled(Clang)),
     ("GCC_ENABLE_OBJC_EXCEPTIONS", Modeled(Clang)),
     ("GCC_FAST_MATH", Modeled(Clang)),
     ("GCC_INLINES_ARE_PRIVATE_EXTERN", Modeled(Clang)),
+    ("GCC_REUSE_STRINGS", Modeled(Clang)),
+    ("GCC_SHORT_ENUMS", Modeled(Clang)),
+    ("GCC_STRICT_ALIASING", Modeled(Clang)),
     ("GCC_SYMBOLS_PRIVATE_EXTERN", Modeled(Clang)),
+    ("GCC_THREADSAFE_STATICS", Modeled(Clang)),
+    ("GCC_UNROLL_LOOPS", Modeled(Clang)),
+    ("CLANG_ENABLE_STACK_ZERO_INIT", Indirect(Clang)),
+    ("ENABLE_ENHANCED_SECURITY", Indirect(Clang)),
+    ("ENABLE_CPLUSPLUS_BOUNDS_SAFE_BUFFERS", Guarded(Clang)),
+    ("ENABLE_POINTER_AUTHENTICATION", Guarded(Clang)),
+    // AssetCatalogCompiler.xcspec (standalone icon behavior, Layer A extra flags, ODR guard).
+    (
+        "ASSETCATALOG_COMPILER_INCLUDE_INFOPLIST_LOCALIZATIONS",
+        Modeled(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT",
+        Modeled(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR",
+        Modeled(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE",
+        Modeled(AssetCatalog),
+    ),
+    ("ASSETCATALOG_OTHER_FLAGS", Modeled(AssetCatalog)),
+    (
+        "ASSETCATALOG_COMPILER_ENABLE_ON_DEMAND_RESOURCES",
+        Guarded(AssetCatalog),
+    ),
+    ("ENABLE_ON_DEMAND_RESOURCES", Guarded(AssetCatalog)),
+    (
+        "ON_DEMAND_RESOURCES_INITIAL_INSTALL_TAGS",
+        Guarded(AssetCatalog),
+    ),
+    ("ON_DEMAND_RESOURCES_PREFETCH_ORDER", Guarded(AssetCatalog)),
+    // Domain-extension AssetCatalogCompiler options (watchOSShared / tvOSShared / xrOSShared).
+    (
+        "ASSETCATALOG_COMPILER_COMPLICATION_NAME",
+        Modeled(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH",
+        Guarded(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX",
+        Guarded(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_LEADERBOARD_SET_IDENTIFIER_PREFIX",
+        Guarded(AssetCatalog),
+    ),
     // Swift.xcspec code generation.
+    ("SWIFT_CLANG_CXX_STANDARD_LIBRARY_HARDENING", Modeled(Swift)),
     ("SWIFT_COMPILATION_MODE", Modeled(Swift)),
     ("SWIFT_EMIT_MODULE_INTERFACE", Modeled(Swift)),
     ("SWIFT_ENABLE_LIBRARY_EVOLUTION", Modeled(Swift)),
     ("SWIFT_ENABLE_TESTABILITY", Modeled(Swift)),
     ("SWIFT_ENFORCE_EXCLUSIVE_ACCESS", Modeled(Swift)),
+    ("SWIFT_PACKAGE_NAME", Modeled(Swift)),
     ("SWIFT_WHOLE_MODULE_OPTIMIZATION", Modeled(Swift)),
     ("BUILD_LIBRARY_FOR_DISTRIBUTION", Indirect(Swift)),
     ("ENABLE_TESTABILITY", Indirect(Swift)),
@@ -124,7 +217,12 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
     ("REEXPORTED_LIBRARY_NAMES", Modeled(Link)),
     ("UNEXPORTED_SYMBOLS_FILE", Modeled(Link)),
     ("LD_DYLIB_INSTALL_NAME", Indirect(Link)),
+    ("GENERATE_PROFILING_CODE", Guarded(Link)),
+    ("MACH_O_TYPE", Guarded(Link)),
     ("SEPARATE_SYMBOL_EDIT", Guarded(Link)),
+    // Domain-extension Ld options (Embedded-Simulator.xcspec).
+    ("LD_ENTITLEMENTS_SECTION", Guarded(Link)),
+    ("LD_ENTITLEMENTS_SECTION_DER", Guarded(Link)),
     // MetalCompiler.xcspec.
     ("MTL_COMPILER_FLAGS", Modeled(Metal)),
     ("MTL_ENABLE_DEBUG_INFO", Modeled(Metal)),
@@ -136,6 +234,7 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
     ("MTL_MATH_MODE", Modeled(Metal)),
     ("MTL_OPTIMIZATION_LEVEL", Modeled(Metal)),
     ("MTL_PREPROCESSOR_DEFINITIONS", Modeled(Metal)),
+    ("MTL_IGNORE_WARNINGS", NoProductEffect),
     ("MTL_TREAT_WARNINGS_AS_ERRORS", NoProductEffect),
     // CoreBuildSystem.xcspec "App Sandbox & Hardened Runtime" (macOS entitlements).
     ("AUTOMATION_APPLE_EVENTS", Modeled(Entitlements)),
@@ -234,8 +333,13 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
     ("print_note_include_stack", NoProductEffect),
     ("LD_WARN_DUPLICATE_LIBRARIES", NoProductEffect),
     ("LD_WARN_UNUSED_DYLIBS", NoProductEffect),
+    ("LIBTOOL_NO_WARNING_FOR_NO_SYMBOLS", NoProductEffect),
     ("LINKER_DISPLAYS_MANGLED_NAMES", NoProductEffect),
     // Defaults of options that only affect indexing, diagnostics or module debug info.
+    ("ASSETCATALOG_NOTICES", NoProductEffect),
+    ("ASSETCATALOG_OUTPUT_FORMAT", NoProductEffect),
+    ("ASSETCATALOG_WARNINGS", NoProductEffect),
+    ("CLANG_DIAGNOSTICS_FILE", NoProductEffect),
     ("CLANG_ENABLE_MODULE_DEBUGGING", NoProductEffect),
     ("COLOR_DIAGNOSTICS", NoProductEffect),
     ("INDEX_ENABLE_DATA_STORE", NoProductEffect),
@@ -265,6 +369,7 @@ impl Owner {
     pub(crate) const ALL: &'static [Owner] = &[
         Engine,
         Clang,
+        AssetCatalog,
         Swift,
         Link,
         Metal,
@@ -277,18 +382,34 @@ impl Owner {
     ];
 
     /// `(setting, value)` of each of this owner's settings that `target` sets to a value the
-    /// engine cannot reproduce on `platform`.
-    pub(crate) fn issues(
+    /// engine cannot reproduce on `platform`, applying `ctx.untrusted_source_build` (no host env
+    /// probing on untrusted PRs) and `ctx.developer_dir` (Layer A rule lookup scope).
+    pub(crate) fn issues_with_context(
         self,
         target: &ResolvedPbxTarget,
         platform: ApplePlatform,
+        ctx: super::eligibility::EligibilityContext<'_>,
     ) -> Vec<(String, String)> {
         let s = &target.build_settings;
         match self {
-            Engine => Vec::new(),
-            Clang => super::clang_settings::issues(s),
-            Swift => super::swift_settings::issues(s),
-            Link => super::link_settings::link_setting_issues(s),
+            Engine => super::objc_fw::module_boolean_setting_issues(target),
+            Clang => super::clang_settings::issues_for_context(s, platform, ctx.developer_dir),
+            AssetCatalog => super::actool_settings::issues_for_developer_dir(
+                target,
+                platform,
+                ctx.developer_dir,
+            ),
+            Swift => super::swift_settings::issues_for_developer_dir(s, ctx.developer_dir),
+            Link => {
+                let mut issues = super::link_settings::link_setting_issues(s);
+                if let Some(issue) = super::link_settings::mach_o_type_issue(target, platform) {
+                    issues.push(issue);
+                }
+                issues.extend(super::link_settings::entitlements_section_issues(
+                    target, platform,
+                ));
+                issues
+            }
             Metal if target.metal_sources.is_empty() => Vec::new(),
             Metal => {
                 let root = s.get("SRCROOT").map_or("/", String::as_str);
@@ -304,16 +425,22 @@ impl Owner {
                 .collect(),
             Signing => super::signing::sign_setting_issues(s, platform),
             InfoPlist => super::infoplist_preprocess::issues(s),
-            SourceFilter => crate::pbxproj_build::SourceFileFilter::from_settings(s)
-                .err()
-                .map(|pattern| {
-                    (
-                        "EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES".to_string(),
-                        pattern,
-                    )
-                })
-                .into_iter()
-                .collect(),
+            SourceFilter => {
+                let res = if ctx.untrusted_source_build {
+                    crate::pbxproj_build::SourceFileFilter::from_settings_strict_no_env(s)
+                } else {
+                    crate::pbxproj_build::SourceFileFilter::from_settings(s)
+                };
+                res.err()
+                    .map(|pattern| {
+                        (
+                            "EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES".to_string(),
+                            pattern,
+                        )
+                    })
+                    .into_iter()
+                    .collect()
+            }
             Codegen => [
                 (!target.ml_models.is_empty(), "COREML_CODEGEN_LANGUAGE"),
                 (
@@ -336,6 +463,19 @@ impl Owner {
             .into_iter()
             .collect(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issues(
+        self,
+        target: &ResolvedPbxTarget,
+        platform: ApplePlatform,
+    ) -> Vec<(String, String)> {
+        self.issues_with_context(
+            target,
+            platform,
+            super::eligibility::EligibilityContext::default(),
+        )
     }
 }
 

@@ -1,3 +1,4 @@
+mod code_identity;
 mod codesign_inspect;
 mod inject;
 mod parse;
@@ -5,6 +6,11 @@ mod parse;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+pub use code_identity::{
+    classify_app_layout_pure, observe_app_layout, observe_executable_code_image,
+    resolve_app_code_uuid, resolve_executable_code_uuid, select_primary_macho_uuid, CodeIdentity,
+    CodeIdentityError, ObservedAppBundle, ObservedAppLayout, XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY,
+};
 pub use codesign_inspect::{
     decode_der_entitlements_to_plist, extract_macho_superblob_metadata,
     is_forbidden_252_dylib_name, scan_macho_appstore_252_markers,
@@ -12,13 +18,19 @@ pub use codesign_inspect::{
     AppStore252Finding, MachoSignatureMetadata, SWIFT_DYNAMIC_REPLACEMENT_KIND,
     XCLOOM_252_FORBIDDEN_DYLIB_MARKERS,
 };
-pub use inject::{inject_lc_load_dylib, inject_lc_load_dylib_in_place};
+pub use inject::{
+    inject_lc_load_dylib, inject_lc_load_dylib_in_place, inspect_macho_file_injection_headroom,
+    inspect_macho_file_runtime_compat, inspect_macho_headerpad, lc_load_dylib_cmdsize,
+    InjectionHeadroom, InjectionHeadroomCheck, MachoHeaderpadInfo, MachoRuntimeCompatSummary,
+    SliceInjectionHeadroom, LC_CODE_SIGNATURE_CMD_RESERVE,
+};
 pub use parse::{
     checked_segment_nsects, is_macho_magic, is_macho_or_fat_file, macho_archs, macho_file_archs,
     macho_file_build_versions, macho_platform_name, parse_macho_archive_or_object_summary,
     parse_macho_build_versions, parse_macho_bytes, parse_macho_dylib_loads,
-    parse_macho_dylib_loads_bytes, parse_macho_uuids, MachoArchiveOrObjectSummary,
-    MachoContainerKind, MachoObjectSliceSummary,
+    parse_macho_dylib_loads_bytes, parse_macho_uuids, scan_macho_archive_or_object_symbols,
+    scan_macho_archive_or_object_symbols_file, MachoArchiveOrObjectSummary, MachoContainerKind,
+    MachoObjectSliceSummary, MachoSymbolScan,
 };
 
 pub(crate) const MH_MAGIC: u32 = 0xfeedface;
@@ -31,6 +43,7 @@ pub(crate) const FAT_MAGIC_64: u32 = 0xcafebabf;
 pub(crate) const FAT_CIGAM_64: u32 = 0xbfbafeca;
 pub(crate) const LC_SEGMENT: u32 = 0x01;
 pub(crate) const LC_SYMTAB: u32 = 0x02;
+pub(crate) const LC_DYSYMTAB: u32 = 0x0b;
 pub(crate) const LC_LOAD_DYLIB: u32 = 0x0c;
 pub(crate) const LC_SEGMENT_64: u32 = 0x19;
 #[cfg(test)]

@@ -1,0 +1,29 @@
+name: PodApp
+options:
+  bundleIdPrefix: dev.xcloom.cpfixture
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+targets:
+  PodApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: PodApp
+    attributes:
+      ProvisioningStyle: Manual
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.xcloom.cpfixture.PodApp
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "iPhone Developer"
+schemes:
+  PodApp:
+    build:
+      targets:
+        PodApp: all

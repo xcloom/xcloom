@@ -1,0 +1,5 @@
+date: 2026-12-07T12:40:41Z
+xcloom: xcloom 0.11.2 (487bd8b23bfb)
+zstd: *** Zstandard CLI (64-bit) v1.5.7, by Yann Collet ***
+macOS: 26.6.2 (25G83); Xcode 27.2 Build version 27B52
+chip: Apple M3 Ultra

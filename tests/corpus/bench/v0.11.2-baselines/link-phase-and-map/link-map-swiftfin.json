@@ -1,0 +1,154 @@
+{
+  "preset": "swiftfin",
+  "commit": "5d48ca973c9e4891a416096c72b06a01dc6f3078",
+  "engine": "direct",
+  "fallback_reason": null,
+  "xcloom_version": "xcloom 0.11.2 (2b0168066259)",
+  "xcode_version": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "edit_wall_s": 6.204,
+  "timings_ms": {
+    "plan_ms": 463,
+    "spm_ms": 521,
+    "compile_ms": 1112,
+    "link_ms": 866,
+    "assets_ms": 80,
+    "bundle_sign_ms": 912,
+    "process_total_ms": 6131.93,
+    "link_share_of_wall_pct": 13.96
+  },
+  "app_binary_name": "Swiftfin",
+  "app_binary_bytes": 136204592,
+  "link_map_file": "swiftfin.map",
+  "total_symbol_bytes": 62975090,
+  "categories_bytes": {
+    "first_party": 23316403,
+    "local_spm": 0,
+    "third_party": 38815031,
+    "other": 843656
+  },
+  "categories_pct": {
+    "first_party": 37.02,
+    "local_spm": 0.0,
+    "third_party": 61.64,
+    "other": 1.34
+  },
+  "object_counts": {
+    "first_party": 834,
+    "local_spm": 0,
+    "third_party": 2373,
+    "other": 88
+  },
+  "top_20_modules": [
+    {
+      "module": "first_party:Swiftfin",
+      "bytes": 23316403,
+      "pct": 37.02
+    },
+    {
+      "module": "third_party:JellyfinAPI",
+      "bytes": 6002687,
+      "pct": 9.53
+    },
+    {
+      "module": "third_party:PulseUI",
+      "bytes": 4273318,
+      "pct": 6.79
+    },
+    {
+      "module": "third_party:Engine",
+      "bytes": 4006123,
+      "pct": 6.36
+    },
+    {
+      "module": "third_party:Transmission",
+      "bytes": 3729788,
+      "pct": 5.92
+    },
+    {
+      "module": "third_party:CoreStore",
+      "bytes": 2117302,
+      "pct": 3.36
+    },
+    {
+      "module": "third_party:MPVCore",
+      "bytes": 1812271,
+      "pct": 2.88
+    },
+    {
+      "module": "third_party:AsyncAlgorithms",
+      "bytes": 1713489,
+      "pct": 2.72
+    },
+    {
+      "module": "third_party:NIOCore",
+      "bytes": 1599987,
+      "pct": 2.54
+    },
+    {
+      "module": "third_party:MPVUI",
+      "bytes": 1352897,
+      "pct": 2.15
+    },
+    {
+      "module": "third_party:Pulse",
+      "bytes": 1177417,
+      "pct": 1.87
+    },
+    {
+      "module": "third_party:NIOPosix",
+      "bytes": 1147552,
+      "pct": 1.82
+    },
+    {
+      "module": "third_party:Mantis",
+      "bytes": 926114,
+      "pct": 1.47
+    },
+    {
+      "module": "third_party:Algorithms",
+      "bytes": 856069,
+      "pct": 1.36
+    },
+    {
+      "module": "other:linker-synthesized",
+      "bytes": 723328,
+      "pct": 1.15
+    },
+    {
+      "module": "third_party:LNPopupController_ObjC",
+      "bytes": 655963,
+      "pct": 1.04
+    },
+    {
+      "module": "third_party:Nuke",
+      "bytes": 645812,
+      "pct": 1.03
+    },
+    {
+      "module": "third_party:SwiftUIIntrospect",
+      "bytes": 453318,
+      "pct": 0.72
+    },
+    {
+      "module": "third_party:CollectionHStack",
+      "bytes": 429906,
+      "pct": 0.68
+    },
+    {
+      "module": "third_party:OrderedCollections",
+      "bytes": 400917,
+      "pct": 0.64
+    }
+  ],
+  "embedded_dynamic_frameworks_top15": [
+    {
+      "framework": "Libmpv.framework",
+      "binary_bytes": 41708432
+    },
+    {
+      "framework": "GoogleCast.framework",
+      "binary_bytes": 8069392
+    }
+  ]
+}

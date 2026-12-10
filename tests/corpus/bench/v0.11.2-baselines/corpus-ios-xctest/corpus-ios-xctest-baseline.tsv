@@ -1,0 +1,5 @@
+case_id	repo	commit	scheme	platform	engine_req	engine_used	ok	passed	failed	skipped	wall_s	fallback_reason	error
+netnewswire-ios-auto	netnewswire	cf07204cce7f	NetNewsWire-iOS	ios-simulator	auto	none	false				7.225	-	executing initial test pass: no compatible slice in '<BENCH_ROOT>/sp-netnewswire/artifacts/sparkle/Sparkle/Sparkle.xcframework' for platform='ios-simulator' arch='arm64' (available: [macos-arm64_x86_64 (macos [arm64,x86_64])])
+netnewswire-ios-direct	netnewswire	cf07204cce7f	NetNewsWire-iOS	ios-simulator	direct	none	false				4.250	-	executing initial test pass: no compatible slice in '<BENCH_ROOT>/sp-netnewswire/artifacts/sparkle/Sparkle/Sparkle.xcframework' for platform='ios-simulator' arch='arm64' (available: [macos-arm64_x86_64 (macos [arm64,x86_64])])
+netnewswire-ios-xcodebuild	netnewswire	cf07204cce7f	NetNewsWire-iOS	ios-simulator	xcodebuild	xcodebuild	true	6	0	0	208.811	-	-
+icecubes-models-spm-direct	icecubes	98098b9c4b59	(swiftpm)	ios-simulator	direct	direct	true	16	0	0	34.120	-	-

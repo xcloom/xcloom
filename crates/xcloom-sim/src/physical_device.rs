@@ -137,6 +137,25 @@ pub struct DeviceActResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceReloadResourcesResponse {
+    pub ok: bool,
+    pub generation: u64,
+    pub active_layers: usize,
+    pub updated_assets: usize,
+    pub updated_localized: usize,
+    pub tombstones: usize,
+    pub apply_ms: f64,
+    pub push_reload_ms: f64,
+    pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gen_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_object_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportedRunnerProject {
     pub root_dir: PathBuf,
     pub xcodeproj_path: PathBuf,
@@ -821,7 +840,7 @@ fn ensure_cached_device_rebind_object(sdk_path: &Path, min_ios: &str) -> Result<
     hasher.update(min_ios.as_bytes());
     hasher.update(b"|");
     hasher.update(XCLOOM_DEVICE_HOT_REBIND_C.as_bytes());
-    let key = &format!("{:x}", hasher.finalize())[..16];
+    let key = &hex::encode(hasher.finalize())[..16];
 
     let cache_dir = per_user_xcloom_cache_root()?.join("rebind");
     ensure_private_0700_dir(&cache_dir)?;

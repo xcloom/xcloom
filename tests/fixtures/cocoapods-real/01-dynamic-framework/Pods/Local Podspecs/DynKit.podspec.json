@@ -1,0 +1,19 @@
+{
+  "name": "DynKit",
+  "version": "1.0.0",
+  "summary": "Dynamic framework pod fixture.",
+  "homepage": "https://example.invalid/DynKit",
+  "license": {
+    "type": "MIT"
+  },
+  "authors": "XCLoom Fixture",
+  "source": {
+    "path": "."
+  },
+  "platforms": {
+    "ios": "17.0"
+  },
+  "swift_versions": "5.0",
+  "source_files": "Sources/**/*.swift",
+  "swift_version": "5.0"
+}

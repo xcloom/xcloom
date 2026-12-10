@@ -98,7 +98,8 @@ command -v tar >/dev/null 2>&1 || fail "tar is required on PATH to extract the r
 asset="xcloom-$target.tar.gz"
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/xcloom-install.XXXXXX")
 partial_bin="$INSTALL_DIR/.xcloom.partial.$$"
-trap 'rm -rf "$tmp_dir" "$partial_bin"' EXIT INT TERM
+runtime_stage=""
+trap 'rm -rf "$tmp_dir" "$partial_bin" ${runtime_stage:+"$runtime_stage"}' EXIT INT TERM
 
 download() {
   # $1 = asset name, $2 = output path
@@ -141,10 +142,41 @@ tar -xzf "$tmp_dir/$asset" -C "$tmp_dir/extract" xcloom || fail "$asset does not
 [ -f "$tmp_dir/extract/xcloom" ] || fail "$asset does not contain an xcloom binary"
 chmod +x "$tmp_dir/extract/xcloom"
 
+has_prebuilt_runtime=0
+archive_entries=$(tar -tzf "$tmp_dir/$asset" 2>/dev/null || true)
+if printf '%s\n' "$archive_entries" | grep -Fxq "runtime/ios/manifest.json"; then
+  tar -xzf "$tmp_dir/$asset" -C "$tmp_dir/extract" \
+    runtime/ios/manifest.json \
+    runtime/ios/libXCLoomHotKernel.dylib \
+    runtime/ios/libXCLoomDevOverlay.dylib || fail "$asset contains an incomplete runtime/ios bundle"
+  has_prebuilt_runtime=1
+fi
+
 mkdir -p "$INSTALL_DIR"
 # Copy next to the destination, then rename, so a failed copy never leaves a partial binary.
 cp "$tmp_dir/extract/xcloom" "$partial_bin"
 mv -f "$partial_bin" "$INSTALL_DIR/xcloom"
+
+if [ "$has_prebuilt_runtime" -eq 1 ]; then
+  runtime_parent="$(dirname "$INSTALL_DIR")/share/xcloom/runtime"
+  runtime_dest="$runtime_parent/ios"
+  runtime_stage="$runtime_parent/.ios.partial.$$"
+  runtime_old="$runtime_parent/.ios.old.$$"
+  mkdir -p "$runtime_parent"
+  rm -rf "$runtime_stage" "$runtime_old"
+  mkdir -p "$runtime_stage"
+  cp "$tmp_dir/extract/runtime/ios/libXCLoomHotKernel.dylib" "$runtime_stage/libXCLoomHotKernel.dylib"
+  cp "$tmp_dir/extract/runtime/ios/libXCLoomDevOverlay.dylib" "$runtime_stage/libXCLoomDevOverlay.dylib"
+  cp "$tmp_dir/extract/runtime/ios/manifest.json" "$runtime_stage/manifest.json"
+  chmod 755 "$runtime_stage/libXCLoomHotKernel.dylib" "$runtime_stage/libXCLoomDevOverlay.dylib"
+  chmod 644 "$runtime_stage/manifest.json"
+  if [ -d "$runtime_dest" ]; then
+    mv "$runtime_dest" "$runtime_old"
+  fi
+  mv "$runtime_stage" "$runtime_dest"
+  runtime_stage=""
+  rm -rf "$runtime_old"
+fi
 
 echo "Installed xcloom ($target, archive sha256 $actual) to $INSTALL_DIR/xcloom"
 if ! "$INSTALL_DIR/xcloom" --version; then
@@ -161,7 +193,7 @@ telemetry_off_by_env() {
   return 1
 }
 if ! telemetry_off_by_env; then
-  echo "Telemetry: anonymous CLI stats enabled by default (not sent on first run or in CI; no source code, paths, or project names). Disable with 'xcloom telemetry off' or DO_NOT_TRACK=1 (https://github.com/$REPO/blob/main/docs/telemetry.md)."
+  echo "Telemetry: off by default (opt-in; no source code, paths, or project names). Enable with 'xcloom telemetry on' or XCLOOM_TELEMETRY=1 (https://github.com/$REPO/blob/main/docs/telemetry.md)."
 fi
 
 # PATH lines for the user's shell. Under $HOME the rc line keeps a literal $HOME.

@@ -720,7 +720,7 @@ pub fn decode_bmp_to_rgba(bytes: &[u8]) -> Result<RgbaFrame> {
 }
 
 /// Encode an [`RgbaFrame`] into a lossless, zlib-compressed 8-bit RGBA PNG using adaptive
-/// scanline filtering (`png::Compression::Default` + `AdaptiveFilterType::Adaptive`).
+/// scanline filtering (`png::Compression::Balanced` + `png::Filter::Adaptive`).
 pub fn encode_rgba_to_png(frame: &RgbaFrame) -> Result<Vec<u8>> {
     frame.validate()?;
 
@@ -729,9 +729,8 @@ pub fn encode_rgba_to_png(frame: &RgbaFrame) -> Result<Vec<u8>> {
         let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Default);
-        encoder.set_filter(png::FilterType::Paeth);
-        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+        encoder.set_compression(png::Compression::Balanced);
+        encoder.set_filter(png::Filter::Adaptive);
         let mut writer = encoder
             .write_header()
             .context("writing PNG header for composite board")?;
@@ -774,7 +773,9 @@ pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<RgbaFrame> {
         );
     }
     let mut reader = decoder.read_info().context("decoding PNG header")?;
-    let out_buf_size = reader.output_buffer_size();
+    let out_buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow::anyhow!("PNG output buffer size overflow"))?;
     if out_buf_size > max_buf_bytes {
         bail!("PNG output buffer size {out_buf_size} exceeds limit ({max_buf_bytes} bytes)");
     }

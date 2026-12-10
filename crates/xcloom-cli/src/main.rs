@@ -56,6 +56,7 @@ mod help_groups;
 #[cfg(test)]
 mod hot_bsp_cli_tests;
 mod hot_reload_cli;
+mod hot_resource_reload;
 mod hot_session_cli;
 mod init_cli;
 mod init_render;
@@ -99,6 +100,7 @@ mod usage_cli;
 mod usage_hints;
 mod ux_cli;
 mod verify_cli;
+mod verify_parity;
 mod verify_pr;
 mod vm_reuse_cli;
 #[cfg(test)]
@@ -123,7 +125,6 @@ pub(crate) use output::{
 };
 #[cfg(test)]
 pub(crate) use output::{error_code, format_json_error_with_asc_writes, CliError, EXIT_FAILURE};
-pub(crate) use sign_asc_cli::build_provision_options;
 pub(crate) use sim_launch_cli::execute_sim_launch_instrumented_cancellable;
 pub(crate) use tools_cli::{car_compile_json, execute_order_profile_value};
 
@@ -491,7 +492,7 @@ enum AnalysisCommands {
     Preflight(Box<PreflightCmdArgs>),
     /// Binary-search `good..bad` git commits in an isolated detached worktree to find build, test, or size regressions
     Bisect(Box<bisect_cli::BisectArgs>),
-    /// Compare two archives or .ipa files for equivalence, or run the repository's reliability checklist
+    /// Verify Direct Engine parity against xcodebuild (`parity`), compare archives/.ipa files, or check PR gates
     Verify(Box<VerifyCmd>),
     /// Analyze an .ipa, .app or .xcarchive: what takes space, unused code and assets, size change vs a baseline
     Xray(Box<XrayArgs>),
@@ -530,7 +531,7 @@ enum WorkspaceCommands {
         #[command(subcommand)]
         sub: Option<devux::McpSub>,
     },
-    /// Show, turn on or turn off anonymous usage telemetry (opt-out; DO_NOT_TRACK=1 turns it off)
+    /// Show, turn on or turn off anonymous usage telemetry (opt-in, off by default; DO_NOT_TRACK=1 always disables)
     Telemetry(Box<TelemetryCmd>),
     /// Semantic 3-way merge for Xcode .pbxproj, Localizable.xcstrings, and migration collision checks
     Merge(Box<MergeCmd>),
@@ -906,9 +907,7 @@ async fn async_main(argv: Vec<std::ffi::OsString>) -> i32 {
         }
     };
     let as_json = cli.json || json_requested;
-    let is_stdio_rpc =
-        output::is_mcp_stdio_invocation(&argv) || matches!(cli.cmd, Commands::Bsp(_));
-    telemetry::begin_cli_invocation(&cli.cmd, as_json, is_stdio_rpc);
+    telemetry::begin_cli_invocation(&cli.cmd);
     if let Some(name) = telemetry::command_name_for_cli(&cli.cmd) {
         output::set_cli_command(name);
     }

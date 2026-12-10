@@ -83,6 +83,8 @@ pub enum VerifySub {
     },
     /// Run a single-command PR verification loop (checklist, build/test, and optional xray/matrix/diff-ui/preflight/upload)
     Pr(Box<crate::verify_pr::VerifyPrArgs>),
+    /// Two-tier Direct Engine vs native xcodebuild parity check (--fast preview or --full 4D equivalence) with optional --redact-report
+    Parity(Box<crate::verify_parity::VerifyParityArgs>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1126,7 @@ pub async fn run_verify_sub(sub: VerifySub, out: crate::output::Output) -> Resul
                 } else {
                     verify_codesign || !no_codesign
                 },
+                self_diff_baseline: None,
             };
             let rep = diff_xcarchives(&lhs, &rhs, &opts)?;
             print_diff_oracle_report("diff-archive", &rep, as_json)
@@ -1144,6 +1147,7 @@ pub async fn run_verify_sub(sub: VerifySub, out: crate::output::Output) -> Resul
                 } else {
                     verify_codesign || !no_codesign
                 },
+                self_diff_baseline: None,
             };
             let rep = diff_ipas(&lhs, &rhs, &opts)?;
             print_diff_oracle_report("diff-ipa", &rep, as_json)
@@ -1196,6 +1200,9 @@ pub async fn run_verify_sub(sub: VerifySub, out: crate::output::Output) -> Resul
             Ok(())
         }
         VerifySub::Pr(args) => Box::pin(crate::verify_pr::run_verify_pr_cmd(*args, out)).await,
+        VerifySub::Parity(args) => {
+            Box::pin(crate::verify_parity::run_verify_parity_cmd(*args, out)).await
+        }
     }
 }
 
@@ -1231,6 +1238,7 @@ pub fn run_mcp_verify(args_obj: &Value) -> Result<String> {
                 &ArchiveDiffOptions {
                     ignore_plist_keys,
                     verify_codesign,
+                    self_diff_baseline: None,
                 },
             )?;
             let failure = (!rep.equivalent).then(|| {
@@ -1256,6 +1264,7 @@ pub fn run_mcp_verify(args_obj: &Value) -> Result<String> {
                 &ArchiveDiffOptions {
                     ignore_plist_keys,
                     verify_codesign,
+                    self_diff_baseline: None,
                 },
             )?;
             let failure = (!rep.equivalent).then(|| {

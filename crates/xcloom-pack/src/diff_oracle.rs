@@ -29,7 +29,7 @@ pub const DIFF_MAX_IPA_SINGLE_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub(crate) const APPLE_DOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
 
 /// Mismatch categories that concern file *content* rather than bundle *structure*.
-const CONTENT_CATEGORIES: &[&str] = &["content", "macho_content", "plist_resource"];
+const CONTENT_CATEGORIES: &[&str] = &["content", "macho_content", "plist_resource", "assets_car"];
 
 /// Everything the oracle deliberately does not compare byte-for-byte, with the reason. Printed
 /// in every report so "equivalent" always says exactly what it ignored.
@@ -74,6 +74,18 @@ pub const NORMALIZATION_RULES: &[(&str, &str)] = &[
         "timestamps",
         "file modification times and ZIP entry timestamps are never compared",
     ),
+    (
+        "assets_car_rendition_equivalence",
+        "Assets.car files whose raw BOM bytes differ (timestamps, block order, or compression) but whose renditions, metadata, and decoded pixels match",
+    ),
+    (
+        "archive_timestamp_nondeterminism",
+        "archive or dSYM relocation timestamp files proven nondeterministic by a two-run consecutive native xcodebuild self-diff baseline",
+    ),
+    (
+        "xcodebuild_self_diff_nondeterminism",
+        "content or plist differences bounded strictly by a two-run consecutive native xcodebuild self-diff baseline",
+    ),
 ];
 
 /// How each kind of file is compared, printed in every report.
@@ -91,6 +103,10 @@ pub const COMPARISON_METHODS: &[(&str, &str)] = &[
         "Mach-O",
         "architectures, LC_BUILD_VERSION and a per-slice hash without signature and LC_UUID",
     ),
+    (
+        "Assets.car",
+        "SHA-256 of bytes, falling back to rendition metadata and decoded key-pixel equivalence when both files are valid BOMStore catalogs",
+    ),
     ("_CodeSignature/*", "not content-compared"),
     ("every other file", "SHA-256 of the bytes"),
 ];
@@ -99,6 +115,11 @@ pub const COMPARISON_METHODS: &[(&str, &str)] = &[
 pub struct ArchiveDiffOptions {
     pub ignore_plist_keys: Vec<String>,
     pub verify_codesign: bool,
+    /// Optional nondeterminism baseline computed by diffing two consecutive identical native
+    /// `xcodebuild` runs. Never normalizes structural, permission, symlink, arch, dSYM UUID, or
+    /// signing mismatches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_diff_baseline: Option<crate::archive_parity::ArchiveSelfDiffBaseline>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1047,6 +1068,45 @@ fn compare_regular_files(
         }
     }
 
+    // 5b. Real BOMStore `Assets.car` catalogs whose raw bytes differ: compare renditions and
+    //     decoded pixels before failing. Synthetic/non-BOMStore files fall through to raw SHA-256.
+    if (rel == "Assets.car" || rel.ends_with("/Assets.car")) && differ {
+        let is_bom = |p: &Path| -> bool {
+            xcloom_core::fs_safe::read_bounded_regular_prefix(p, 8)
+                .is_ok_and(|b| b.as_slice() == b"BOMStore")
+        };
+        if is_bom(&le.abs_path) && is_bom(&re.abs_path) {
+            match crate::archive_parity::compare_assets_car(&le.abs_path, &re.abs_path) {
+                Ok(car_rep) if car_rep.equivalent => {
+                    normalized.push(NormalizedDifference {
+                        kind: "assets_car_rendition_equivalence".into(),
+                        path: rel.to_string(),
+                        detail: format!(
+                            "{} rendition(s) and {} pixel rendition(s) matched (lhs={}B vs rhs={}B; assetutil_checked={})",
+                            car_rep.renditions_compared,
+                            car_rep.pixel_renditions_verified,
+                            lsz,
+                            rsz,
+                            car_rep.assetutil_checked
+                        ),
+                    });
+                    return Ok(());
+                }
+                Ok(car_rep) => {
+                    for cm in car_rep.mismatches {
+                        mismatches.push(ArchiveDiffMismatch {
+                            category: "assets_car".to_string(),
+                            path: rel.to_string(),
+                            detail: cm,
+                        });
+                    }
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     // 6. Every other regular file: byte-exact SHA-256.
     counters.files_hashed += 1;
     if differ {
@@ -1256,6 +1316,10 @@ fn compare_expanded_trees(
                 }),
             }
         }
+    }
+
+    if let Some(baseline) = &opts.self_diff_baseline {
+        crate::archive_parity::apply_self_diff_baseline(baseline, &mut mismatches, &mut normalized);
     }
 
     let content_mismatches = mismatches
@@ -1981,6 +2045,7 @@ mod tests {
         let opts = ArchiveDiffOptions {
             ignore_plist_keys: vec!["BuildMachineOSBuild".to_string()],
             verify_codesign: true,
+            self_diff_baseline: None,
         };
         let rep_ok = diff_xcarchives(&arch_lhs, &arch_rhs, &opts).unwrap();
         assert!(
@@ -1996,6 +2061,7 @@ mod tests {
             &ArchiveDiffOptions {
                 ignore_plist_keys: Vec::new(),
                 verify_codesign: false,
+                self_diff_baseline: None,
             },
         )
         .unwrap();
@@ -2065,6 +2131,7 @@ mod tests {
         let opts = ArchiveDiffOptions {
             ignore_plist_keys: Vec::new(),
             verify_codesign: true,
+            self_diff_baseline: None,
         };
         let eq_rep = diff_ipas(&ipa1, &ipa2, &opts).unwrap();
         assert!(
@@ -2286,6 +2353,7 @@ mod tests {
         let opts = ArchiveDiffOptions {
             ignore_plist_keys: Vec::new(),
             verify_codesign: true,
+            self_diff_baseline: None,
         };
         let rep = diff_xcarchives(&lhs, &rhs, &opts).unwrap();
         assert!(
@@ -2367,6 +2435,7 @@ mod tests {
             &ArchiveDiffOptions {
                 ignore_plist_keys: vec!["BuildMachineOSBuild".into()],
                 verify_codesign: false,
+                self_diff_baseline: None,
             },
         )
         .unwrap();

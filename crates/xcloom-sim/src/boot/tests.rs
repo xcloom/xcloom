@@ -7,6 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::rc::Rc;
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 fn args_has_print_disabled(args: &[String]) -> bool {
     args.iter().any(|a| a == "print-disabled")
@@ -1455,7 +1456,7 @@ fn failed_bootstatus_or_hook_timeout_shuts_down_booted_simulator_best_effort() {
 
     let mut raced_runner = FakeRunner::new(|_, args| match args.get(1).map(String::as_str) {
         Some("boot") => fail(149, "Unable to boot device in current state: Booted"),
-        Some("bootstatus") => fail(1, "bootstatus failed"),
+        _ if args_has_print_disabled(args) => print_disabled(&["com.apple.searchd"]),
         _ => ok(""),
     });
     let err = boot_device_with(
@@ -1464,7 +1465,15 @@ fn failed_bootstatus_or_hook_timeout_shuts_down_booted_simulator_best_effort() {
         &BootOptions::default(),
     )
     .unwrap_err();
-    assert!(format!("{err:#}").contains("bootstatus failed"));
+    assert!(
+        format!("{err:#}").contains("com.apple.searchd"),
+        "stock check on foreign already-booted simulator should still fail read-only: {err:#}"
+    );
+    assert!(
+        !raced_runner.ran(&["simctl", "bootstatus", "RACED-FOREIGN-1"]),
+        "already-booted race must not run bootstatus -b against a foreign simulator: {:?}",
+        raced_runner.calls
+    );
     assert!(
         !raced_runner.ran(&["simctl", "shutdown", "RACED-FOREIGN-1"]),
         "already-booted race must never shut down foreign simulator: {:?}",
@@ -2888,7 +2897,9 @@ fn disabled_slim_categories_come_from_the_simulator_disabled_plist() {
     let mut d = plist::Dictionary::new();
     d.insert("com.apple.chronod".into(), true.into());
     d.insert("com.apple.storekitd".into(), false.into());
-    plist::Value::Dictionary(d).to_file_binary(&path).unwrap();
+    plist::Value::Dictionary(d)
+        .write_binary_nosync(&path)
+        .unwrap();
     assert_eq!(
         sim_disabled_slim_categories_at(tmp.path(), udid),
         vec!["widgets".to_string()]
@@ -3007,13 +3018,33 @@ fn a_bounded_runner_stops_a_command_that_does_not_return() {
     let mut runner = BoundedCommandRunner {
         timeout: std::time::Duration::from_millis(50),
     };
-    let started = std::time::Instant::now();
-    let err = runner.run("/bin/sleep", &["30".to_string()]).unwrap_err();
-    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    // One process that writes `finished` once its 30 s are up. A runner that reports the timeout
+    // only after the command ran to its end leaves the file behind.
+    let td = tempfile::tempdir().unwrap();
+    let finished = td.path().join("finished");
+    let err = runner
+        .run(
+            "/usr/bin/perl",
+            &[
+                "-e".to_string(),
+                "sleep 30; open(my $f, '>', $ARGV[0]) or die $!".to_string(),
+                finished.display().to_string(),
+            ],
+        )
+        .unwrap_err();
+    let timed_out =
+        xcloom_core::process_guard::CommandTimedOut::find(&err).expect("a timeout error");
     assert!(
-        xcloom_core::process_guard::CommandTimedOut::find(&err).is_some(),
-        "{err:#}"
+        !finished.exists(),
+        "the command ran to its end before the timeout was reported"
     );
+    assert!(
+        !xcloom_core::process_guard::is_process_alive(timed_out.pid as libc::pid_t),
+        "the timed-out command {} is still running",
+        timed_out.pid
+    );
+    // A command that returns is not cut off; the limit only has to cover a loaded host.
+    runner.timeout = std::time::Duration::from_secs(60);
     let ok = runner.run("/bin/echo", &["listed".to_string()]).unwrap();
     assert!(ok.success);
     assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "listed");
@@ -3051,4 +3082,422 @@ fn an_unreadable_app_dir_does_not_count_as_app_evidence() {
     for want in ["store", "photos"] {
         assert!(kept.contains(&want), "{want} missing from {kept:?}");
     }
+}
+
+#[test]
+fn app_analyzer_marks_truncated_and_preserves_defaults_above_64_embedded_frameworks() {
+    const LC_LOAD_DYLIB: u32 = 0x0c;
+
+    let td = tempfile::tempdir().unwrap();
+    let app = td.path().join("ManyFrameworks.app");
+    let fw_root = app.join("Frameworks");
+    fs::create_dir_all(&fw_root).unwrap();
+    fs::write(
+        app.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.manyfw</string>
+  <key>CFBundleExecutable</key><string>ManyFrameworks</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let plain_bin = build_test_macho64_with_dylibs_and_entitlements(
+        &[(
+            LC_LOAD_DYLIB,
+            "/System/Library/Frameworks/Foundation.framework/Foundation",
+        )],
+        None,
+    );
+    fs::write(app.join("ManyFrameworks"), &plain_bin).unwrap();
+
+    // Non-framework entry in Frameworks/ must not count toward the 64-framework limit.
+    fs::write(fw_root.join("libunrelated.dylib"), &plain_bin).unwrap();
+
+    for i in 1..=64 {
+        let name = format!("Fw{i:03}");
+        let fw_dir = fw_root.join(format!("{name}.framework"));
+        fs::create_dir_all(&fw_dir).unwrap();
+        fs::write(fw_dir.join(&name), &plain_bin).unwrap();
+    }
+
+    // Exactly 64 embedded frameworks: fully inspected, not truncated, unused defaults disabled.
+    let plan64 = analyze_app_slim_requirements(&app, &SlimPolicy::default()).unwrap();
+    assert!(
+        !plan64.truncated,
+        "exactly 64 embedded frameworks must not set truncated"
+    );
+    assert!(
+        plan64.kept_categories.is_empty(),
+        "64 plain frameworks should disable unused default-kept categories: {:?}",
+        plan64.kept_categories
+    );
+
+    // Add framework #65 linking CloudKit: hits the 64-framework cap -> truncated = true and
+    // preserves EVERY slim category (effective stock, zero disabled daemons) so framework #65+
+    // daemons (including CloudKit, WidgetKit, HealthKit, etc.) are genuinely preserved.
+    let fw65_dir = fw_root.join("Fw065.framework");
+    fs::create_dir_all(&fw65_dir).unwrap();
+    let cloudkit_bin = build_test_macho64_with_dylibs_and_entitlements(
+        &[(
+            LC_LOAD_DYLIB,
+            "/System/Library/Frameworks/CloudKit.framework/CloudKit",
+        )],
+        None,
+    );
+    fs::write(fw65_dir.join("Fw065"), &cloudkit_bin).unwrap();
+
+    let plan65 = analyze_app_slim_requirements(&app, &SlimPolicy::default()).unwrap();
+    assert!(
+        plan65.truncated,
+        "65 embedded frameworks must set truncated=true"
+    );
+    assert!(
+        plan65.disabled_categories.is_empty(),
+        "65-framework truncated bundle must disable zero categories: {:?}",
+        plan65.disabled_categories
+    );
+    assert!(
+        plan65.disabled_daemons.is_empty(),
+        "65-framework truncated bundle must disable zero daemons: {:?}",
+        plan65.disabled_daemons
+    );
+    for cat in SLIM_CATEGORIES {
+        let kept = plan65
+            .kept_categories
+            .iter()
+            .find(|k| k.id == cat.id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "65-framework truncated bundle must preserve category '{}': {:?}",
+                    cat.id, plan65.kept_categories
+                )
+            });
+        assert!(
+            kept.reasons
+                .iter()
+                .any(|r| r == slim_profiles::BUNDLE_FRAMEWORKS_CAP_REASON),
+            "expected truncation reason on '{}', got {:?}",
+            cat.id,
+            kept.reasons
+        );
+    }
+
+    // Pairing the truncated 65-framework bundle with a project_dir also preserves all categories.
+    let repo = td.path().join("Repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("Package.swift"),
+        "// swift-tools-version: 6.0\nlet package = Package(name: \"Many\")\n",
+    )
+    .unwrap();
+    let multi =
+        analyze_app_slim_requirements_for_paths(&[&app, &repo], &SlimPolicy::default()).unwrap();
+    assert!(multi.truncated);
+    assert!(multi.disabled_daemons.is_empty());
+    assert!(multi.kept_categories.iter().any(|k| k.id == "icloud"));
+    assert!(multi.kept_categories.iter().any(|k| k.id == "widgets"));
+}
+
+#[test]
+fn external_sim_boot_escalates_non_store_plans_to_stock_and_verifies_required_daemons() {
+    let udid = "AAAA0099-1111-4000-8000-000000000099";
+
+    // 1. Derived app plan requires evidenced `icloud` (CloudKit) on a `sim-boot` host ->
+    //    escalate BEFORE booting to `sim-boot --stock <udid>` so we stay inside the shared host
+    //    queue and succeed cleanly on the first boot without boot-then-kill.
+    let mut icloud_plan = resolve_default_slim_plan(&SlimPolicy::default()).unwrap();
+    icloud_plan.mode = "app_bundle".into();
+    icloud_plan.requested = false;
+    icloud_plan.kept_categories = vec![KeptCategory {
+        id: "icloud".into(),
+        reasons: vec!["binary links CloudKit.framework".into()],
+    }];
+    let icloud_opts = BootOptions {
+        slim: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        slim_plan: Some(icloud_plan),
+        ..BootOptions::default()
+    };
+    let mut r_icloud = FakeRunner::new(|_, args| {
+        if args_has_print_disabled(args) {
+            return print_disabled(&[]);
+        }
+        ok("")
+    });
+    let rep_icloud = boot_device_with(&mut r_icloud, &shutdown_iphone(udid), &icloud_opts)
+        .expect("evidenced icloud plan should escalate sim-boot to --stock and succeed");
+    assert_eq!(rep_icloud.boot_backend, "sim-boot");
+    assert_eq!(rep_icloud.method, "sim-boot-queue-stock");
+    assert!(
+        r_icloud.ran(&["/opt/bin/sim-boot", "--stock", udid]),
+        "expected sim-boot --stock escalation: {:?}",
+        r_icloud.calls
+    );
+    assert!(
+        !r_icloud.ran(&["simctl", "shutdown", udid]),
+        "clean stock escalation must not shut down"
+    );
+    assert_eq!(
+        rep_icloud
+            .slim_plan
+            .as_ref()
+            .map(|p| p.disabled_daemon_count),
+        Some(0)
+    );
+
+    // 2. Truncated >64-framework bundle stays in host `sim-boot` queue and escalates to `--stock`
+    //    (even though all categories including `widgets` are kept).
+    let mut trunc_plan = resolve_default_slim_plan(&SlimPolicy::default()).unwrap();
+    trunc_plan.mode = "app_bundle".into();
+    trunc_plan.requested = false;
+    trunc_plan.truncated = true;
+    trunc_plan.disabled_categories.clear();
+    trunc_plan.disabled_daemons.clear();
+    trunc_plan.kept_categories = SLIM_CATEGORIES
+        .iter()
+        .map(|c| KeptCategory {
+            id: c.id.to_string(),
+            reasons: vec![slim_profiles::BUNDLE_FRAMEWORKS_CAP_REASON.into()],
+        })
+        .collect();
+    let trunc_opts = BootOptions {
+        slim: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        slim_plan: Some(trunc_plan),
+        ..BootOptions::default()
+    };
+    assert_eq!(
+        trunc_opts.boot_backend_name(),
+        "sim-boot",
+        "truncated 65-framework bundle must stay in host sim-boot queue"
+    );
+    let mut r_trunc = FakeRunner::new(|_, args| {
+        if args_has_print_disabled(args) {
+            return print_disabled(&[]);
+        }
+        ok("")
+    });
+    let rep_trunc = boot_device_with(&mut r_trunc, &shutdown_iphone(udid), &trunc_opts)
+        .expect("truncated bundle should escalate sim-boot to --stock");
+    assert_eq!(rep_trunc.method, "sim-boot-queue-stock");
+    assert!(r_trunc.ran(&["/opt/bin/sim-boot", "--stock", udid]));
+
+    // 3. Host `sim-boot` disabling an ALWAYS_PROTECTED daemon (`com.apple.securityd`) hard-fails,
+    //    shuts down our owned boot, and does not suggest bypassing the queue with
+    //    XCLOOM_SIM_PREFER_BUILTIN_SLIM=1.
+    let bare_opts = BootOptions {
+        slim: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        slim_plan: None,
+        ..BootOptions::default()
+    };
+    let mut r_prot = FakeRunner::new(|_, args| {
+        if args_has_print_disabled(args) {
+            return print_disabled(&["com.apple.securityd"]);
+        }
+        ok("")
+    });
+    let err_prot = boot_device_with(&mut r_prot, &shutdown_iphone(udid), &bare_opts)
+        .expect_err("disabling ALWAYS_PROTECTED daemon must hard-fail");
+    let prot_msg = format!("{err_prot:#}");
+    assert!(prot_msg.contains("com.apple.securityd"), "{prot_msg}");
+    assert!(prot_msg.contains("always_protected"), "{prot_msg}");
+    assert!(prot_msg.contains("--stock"), "{prot_msg}");
+    assert!(
+        !prot_msg.contains("XCLOOM_SIM_PREFER_BUILTIN_SLIM"),
+        "error message must not suggest bypassing the shared host queue: {prot_msg}"
+    );
+    assert!(r_prot.ran(&["simctl", "shutdown", udid]));
+
+    // 4. Explicitly requested plan (`requested = true`) on an external `boot_cmd` hard-fails and
+    //    shuts down when a required daemon is disabled.
+    let mut req_plan = resolve_default_slim_plan(&SlimPolicy::default()).unwrap();
+    req_plan.requested = true;
+    let req_opts = BootOptions {
+        slim: true,
+        boot_cmd: Some(vec!["/opt/bin/custom-boot".into(), "{udid}".into()]),
+        slim_plan: Some(req_plan),
+        ..BootOptions::default()
+    };
+    let mut r_req = FakeRunner::new(|_, args| {
+        if args.iter().any(|a| a == "list") {
+            return ok(&devices_json(&[(udid, "iPhone 17", "Booted")]));
+        }
+        if args_has_print_disabled(args) {
+            return print_disabled(&["com.apple.apsd"]);
+        }
+        ok("")
+    });
+    let err_req = boot_device_with(&mut r_req, &shutdown_iphone(udid), &req_opts)
+        .expect_err("explicitly requested plan disabling required store daemon must hard-fail");
+    assert!(format!("{err_req:#}").contains("com.apple.apsd"));
+    assert!(r_req.ran(&["simctl", "shutdown", udid]));
+
+    // 5. Non-requested inferred plan encountering an unexpected discrepancy on an external hook
+    //    records a diagnostic warning in `BootReport::warnings` rather than boot-then-kill.
+    let default_opts = BootOptions {
+        slim: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        slim_plan: Some(resolve_default_slim_plan(&SlimPolicy::default()).unwrap()),
+        ..BootOptions::default()
+    };
+    let mut r_warn = FakeRunner::new(|_, args| {
+        if args_has_print_disabled(args) {
+            return print_disabled(&["com.apple.apsd"]);
+        }
+        ok("")
+    });
+    let rep_warn = boot_device_with(&mut r_warn, &shutdown_iphone(udid), &default_opts)
+        .expect("non-requested inferred discrepancy should warn instead of boot-then-kill");
+    assert!(
+        rep_warn
+            .warnings
+            .iter()
+            .any(|w| w.contains("com.apple.apsd")),
+        "expected diagnostic warning naming com.apple.apsd: {:?}",
+        rep_warn.warnings
+    );
+    assert!(
+        !r_warn.ran(&["simctl", "shutdown", udid]),
+        "warning-only discrepancy must not shut down the booted simulator"
+    );
+
+    // 6. Generic `project_dir` conservative `photos` fallback stays slim on host `sim-boot` (no
+    //    `--stock` escalation) and emits zero warnings when `sim-boot` disables `assetsd`.
+    let mut proj_plan = resolve_default_slim_plan(&SlimPolicy::default()).unwrap();
+    proj_plan.mode = "project_dir".into();
+    proj_plan.requested = false;
+    proj_plan.kept_categories = vec![
+        KeptCategory {
+            id: "store".into(),
+            reasons: vec![slim_profiles::PROJECT_DIR_CONSERVATIVE_KEEP_REASON.into()],
+        },
+        KeptCategory {
+            id: "photos".into(),
+            reasons: vec![slim_profiles::PROJECT_DIR_CONSERVATIVE_KEEP_REASON.into()],
+        },
+    ];
+    let proj_opts = BootOptions {
+        slim: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        slim_plan: Some(proj_plan),
+        ..BootOptions::default()
+    };
+    let mut r_proj = FakeRunner::new(|_, args| {
+        if args_has_print_disabled(args) {
+            return print_disabled(&["com.apple.assetsd", "com.apple.searchd"]);
+        }
+        ok("")
+    });
+    let rep_proj = boot_device_with(&mut r_proj, &shutdown_iphone(udid), &proj_opts)
+        .expect("generic project_dir photos fallback should boot slim cleanly");
+    assert_eq!(rep_proj.boot_backend, "sim-boot");
+    assert_eq!(rep_proj.method, "sim-boot-queue");
+    assert!(rep_proj.warnings.is_empty(), "{:?}", rep_proj.warnings);
+    assert!(
+        !r_proj.ran(&["/opt/bin/sim-boot", "--stock", udid]),
+        "generic project_dir fallback must not escalate to --stock"
+    );
+}
+
+#[test]
+fn already_booted_race_from_preboot_launchd_or_boot_output_never_modifies_or_shuts_down() {
+    let udid = "AAAA0088-1111-4000-8000-000000000088";
+    let pre_instance = SimBootInstanceInfo {
+        pid: 55555,
+        token: "55555:Mon Dec  7 12:00:00 2026".to_string(),
+        start_unix_sec: Some(1_796_644_800),
+    };
+
+    // 1. Pre-boot `launchd_sim` already running + `reject_already_booted = true`: bails before
+    //    running any boot command and never shuts down.
+    let reject_opts = BootOptions {
+        slim: true,
+        deterministic_status_bar: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        reject_already_booted: true,
+        ..BootOptions::default()
+    };
+    let mut r_pre_reject =
+        FakeRunner::new(|_, _| ok("")).with_pre_boot_instance(pre_instance.clone());
+    let err = boot_device_with(&mut r_pre_reject, &shutdown_iphone(udid), &reject_opts)
+        .expect_err("pre-boot launchd_sim with reject_already_booted must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("was already booted"), "{msg}");
+    assert!(r_pre_reject.calls.is_empty(), "must run zero commands");
+
+    // 2. Pre-boot `launchd_sim` already running + `reject_already_booted = false`: returns
+    //    already-booted immediately, skips slimming and status bar override, never shuts down.
+    let adopt_opts = BootOptions {
+        slim: true,
+        deterministic_status_bar: true,
+        legacy_queue_bin: Some(PathBuf::from("/opt/bin/sim-boot")),
+        reject_already_booted: false,
+        ..BootOptions::default()
+    };
+    let mut r_pre_adopt = FakeRunner::new(|_, _| ok("")).with_pre_boot_instance(pre_instance);
+    let rep_pre = boot_device_with(&mut r_pre_adopt, &shutdown_iphone(udid), &adopt_opts)
+        .expect("pre-boot launchd_sim without reject should return already-booted");
+    assert!(rep_pre.already_booted);
+    assert_eq!(rep_pre.method, "already-booted");
+    assert_eq!(rep_pre.boot_backend, "already-booted");
+    assert!(!rep_pre.status_bar_overridden);
+    assert!(rep_pre.slim.is_none());
+    assert!(r_pre_adopt.calls.is_empty());
+
+    // 3. `sim-boot` prints already booted while `!reject_already_booted`: returns already-booted,
+    //    skips status bar override and external verification, never shuts down.
+    let mut r_simboot_race = FakeRunner::new(|prog, _| {
+        if prog == "/opt/bin/sim-boot" {
+            return ok("iPhone 17 is already booted: left as it is");
+        }
+        ok("")
+    });
+    let rep_sb = boot_device_with(&mut r_simboot_race, &shutdown_iphone(udid), &adopt_opts)
+        .expect("sim-boot already-booted race must return already-booted");
+    assert!(rep_sb.already_booted);
+    assert_eq!(rep_sb.method, "already-booted");
+    assert_eq!(rep_sb.boot_backend, "already-booted");
+    assert!(!rep_sb.status_bar_overridden);
+    assert!(!r_simboot_race.ran(&["simctl", "status_bar", udid]));
+    assert!(!r_simboot_race.ran(&["simctl", "shutdown", udid]));
+
+    // 4. Native `xcrun simctl boot` returns "current state: Booted" while `!reject_already_booted`:
+    //    returns already-booted, skips runtime slimming & status bar override, never shuts down.
+    let native_adopt = BootOptions {
+        slim: true,
+        deterministic_status_bar: true,
+        legacy_queue_bin: None,
+        reject_already_booted: false,
+        ..BootOptions::default()
+    };
+    let mut r_native_race = FakeRunner::new(|_, args| {
+        if args.iter().any(|a| a == "boot") {
+            return fail(149, "Unable to boot device in current state: Booted");
+        }
+        ok("")
+    });
+    let rep_nat = boot_device_with(&mut r_native_race, &shutdown_iphone(udid), &native_adopt)
+        .expect("native simctl boot already-booted race must return already-booted");
+    assert!(rep_nat.already_booted);
+    assert_eq!(rep_nat.method, "already-booted");
+    assert_eq!(rep_nat.boot_backend, "already-booted");
+    assert!(!rep_nat.status_bar_overridden);
+    assert!(rep_nat.slim.is_none());
+    assert!(!r_native_race.ran(&["launchctl", "bootout"]));
+    assert!(!r_native_race.ran(&["simctl", "status_bar", udid]));
+    assert!(!r_native_race.ran(&["simctl", "shutdown", udid]));
+}
+
+#[test]
+fn no_slim_env_override_records_stock_lease_even_for_slim_request() {
+    let opts = BootOptions::from_env_inputs(true, false, None, None, None, true).unwrap();
+    assert!(!opts.slim, "XCLOOM_SIM_NO_SLIM=1 must disable opts.slim");
+    let applied = crate::lease::applied_plan_for_boot_report(opts.slim, None);
+    let (lease_slim, lease_plan) = lease_slim_from_boot(true, applied);
+    assert!(
+        !lease_slim && lease_plan.is_none(),
+        "stock boot via XCLOOM_SIM_NO_SLIM=1 must commit lease.slim=false and slim_plan=None"
+    );
 }

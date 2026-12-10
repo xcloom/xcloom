@@ -9,8 +9,8 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
@@ -754,7 +754,9 @@ fn seal_plaintext_bytes(plaintext: &[u8], org_key: &[u8; 32]) -> Result<Vec<u8>>
     header[4] = XCLR_VERSION;
 
     let mut nonce_bytes = [0u8; XCLR_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .expect("OS CSPRNG failed");
 
     let cipher = Aes256Gcm::new_from_slice(org_key)
         .map_err(|_| anyhow!("invalid 32-byte AES-256-GCM org key"))?;

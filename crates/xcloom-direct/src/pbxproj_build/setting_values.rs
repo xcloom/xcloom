@@ -91,14 +91,40 @@ fn list_words(raw: &str, settings: &BTreeMap<String, String>, depth: usize) -> V
 /// A string-type setting's value: a leading `$(inherited)` dropped, expanded against
 /// `settings`, surrounding quotes removed. `None` when unset or empty.
 pub(crate) fn scalar(settings: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    scalar_or_explicit_empty(settings, key).filter(|v| !v.is_empty())
+}
+
+/// Like [`scalar`], except an explicit empty override (`KEY = ""`, `KEY = "   "`, or a macro
+/// expanding to empty) returns `Some(String::new())` rather than `None`, while an absent key or a
+/// value consisting solely of `$(inherited)` / `${inherited}` tokens returns `None`.
+pub(crate) fn scalar_or_explicit_empty(
+    settings: &BTreeMap<String, String>,
+    key: &str,
+) -> Option<String> {
     let raw = settings.get(key)?.trim();
-    let raw = ["$(inherited)", "${inherited}"]
-        .iter()
-        .find_map(|p| raw.strip_prefix(p))
-        .unwrap_or(raw);
-    let expanded = substitute_build_variables(raw.trim(), settings);
-    let v = unquote(&expanded);
-    (!v.is_empty()).then(|| v.to_string())
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let mut rest = raw;
+    let mut stripped_inherited = false;
+    loop {
+        let trimmed = rest.trim();
+        if let Some(after) = trimmed
+            .strip_prefix("$(inherited)")
+            .or_else(|| trimmed.strip_prefix("${inherited}"))
+        {
+            stripped_inherited = true;
+            rest = after;
+        } else {
+            rest = trimmed;
+            break;
+        }
+    }
+    if stripped_inherited && rest.is_empty() {
+        return None;
+    }
+    let expanded = substitute_build_variables(rest, settings);
+    Some(unquote(&expanded).to_string())
 }
 
 /// A boolean setting: `Some(true)` for `YES` (also `true`, `1`), `Some(false)` for `NO` (also

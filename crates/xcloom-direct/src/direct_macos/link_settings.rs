@@ -15,9 +15,10 @@
 //! the link's cache key and the build receipt.
 
 use crate::pbxproj_build::setting_values::{self, referenced_vars};
-use crate::pbxproj_build::split_shell_words;
+use crate::pbxproj_build::{split_shell_words, ResolvedPbxTarget};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use xcloom_core::config::ApplePlatform;
 
 /// Directories that hold other targets' build products. The engine links those products by
 /// path (and drops `-l` / `-framework` flags they satisfy), so a search path into one adds
@@ -254,6 +255,55 @@ pub(crate) fn dylib_install_name(
     Ok(format!("@rpath/{executable_path}"))
 }
 
+/// `MACH_O_TYPE` when it asks for a Mach-O kind the Direct engine does not produce for `target`'s
+/// product type on `platform`. Accepts only:
+/// - the product type's own default `MACH_O_TYPE` from `product_spec`, or
+/// - `staticlib` on `com.apple.product-type.framework` (static frameworks, handled by
+///   `cocoapods::is_static_framework_target`).
+pub(crate) fn mach_o_type_issue(
+    target: &ResolvedPbxTarget,
+    platform: ApplePlatform,
+) -> Option<(String, String)> {
+    let raw = setting_values::scalar(&target.build_settings, "MACH_O_TYPE")?;
+    if setting_values::has_unresolved(&raw) {
+        return Some(("MACH_O_TYPE".to_string(), raw));
+    }
+    if target.product_type == "com.apple.product-type.framework"
+        && raw.eq_ignore_ascii_case("staticlib")
+    {
+        return None;
+    }
+    let expected = crate::product_spec::resolve(&target.product_type, platform)
+        .and_then(|spec| spec.get("MACH_O_TYPE").map(str::to_string));
+    if expected
+        .as_deref()
+        .is_some_and(|exp| raw.eq_ignore_ascii_case(exp))
+    {
+        return None;
+    }
+    Some(("MACH_O_TYPE".to_string(), raw))
+}
+
+/// Embedded-simulator linker entitlement section inputs (`Embedded-Simulator.xcspec`,
+/// `_Domain = embedded-simulator`), active only when the target links under an embedded simulator
+/// domain.
+pub(crate) fn entitlements_section_issues(
+    target: &ResolvedPbxTarget,
+    platform: ApplePlatform,
+) -> Vec<(String, String)> {
+    if !super::eligibility::is_embedded_simulator_target(target, platform) {
+        return Vec::new();
+    }
+    let settings = &target.build_settings;
+    let mut out = Vec::new();
+    for key in ["LD_ENTITLEMENTS_SECTION", "LD_ENTITLEMENTS_SECTION_DER"] {
+        if let Some(val) = setting_values::scalar(settings, key) {
+            out.push((key.to_string(), val));
+        }
+    }
+    out
+}
+
 /// `(setting, value)` of each link setting above that the engine cannot reproduce, for
 /// preflight.
 pub(crate) fn link_setting_issues(settings: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -270,6 +320,11 @@ pub(crate) fn link_setting_issues(settings: &BTreeMap<String, String>) -> Vec<(S
     }
     if let Err(e) = dylib_install_name(settings, "X.framework/X") {
         out.push(e);
+    }
+    match setting_values::boolean(settings, "GENERATE_PROFILING_CODE") {
+        Ok(None | Some(false)) => {}
+        Ok(Some(true)) => out.push(("GENERATE_PROFILING_CODE".to_string(), "YES".to_string())),
+        Err(v) => out.push(("GENERATE_PROFILING_CODE".to_string(), v)),
     }
     out
 }

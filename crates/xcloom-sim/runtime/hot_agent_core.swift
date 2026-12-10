@@ -945,9 +945,106 @@ public struct XCLoomColdLaunchBranchConfig: Codable, Equatable, Sendable {
         return nil
     }
 
+    private static func extractMachHeaderUUID(_ rawHdr: UnsafeRawPointer) -> String? {
+        guard UInt(bitPattern: rawHdr) % UInt(MemoryLayout<mach_header_64>.alignment) == 0 else {
+            return nil
+        }
+        let mh = rawHdr.assumingMemoryBound(to: mach_header_64.self).pointee
+        guard mh.magic == MH_MAGIC_64 else { return nil }
+        let cmdsBase = rawHdr.advanced(by: MemoryLayout<mach_header_64>.size)
+        let sizeofcmds = UInt64(mh.sizeofcmds)
+        let minLoadCmdSize = UInt64(MemoryLayout<load_command>.size)
+        let uuidCmdSize = UInt64(MemoryLayout<uuid_command>.size)
+        var offset: UInt64 = 0
+        for _ in 0..<mh.ncmds {
+            guard offset <= sizeofcmds, sizeofcmds - offset >= minLoadCmdSize else { break }
+            let cmdPtr = cmdsBase.advanced(by: Int(offset))
+            let lc = cmdPtr.assumingMemoryBound(to: load_command.self).pointee
+            let cmdSize = UInt64(lc.cmdsize)
+            guard cmdSize >= minLoadCmdSize, cmdSize <= sizeofcmds - offset else { break }
+            if lc.cmd == UInt32(LC_UUID) && cmdSize >= uuidCmdSize {
+                let uc = cmdPtr.assumingMemoryBound(to: uuid_command.self).pointee
+                return UUID(uuid: uc.uuid).uuidString.uppercased()
+            }
+            offset += cmdSize
+        }
+        return nil
+    }
+
+    private static func machHeaderLinksDebugDylib(_ rawHdr: UnsafeRawPointer, expectedName: String) -> Bool {
+        guard !expectedName.isEmpty,
+              UInt(bitPattern: rawHdr) % UInt(MemoryLayout<mach_header_64>.alignment) == 0 else {
+            return false
+        }
+        let mh = rawHdr.assumingMemoryBound(to: mach_header_64.self).pointee
+        guard mh.magic == MH_MAGIC_64 else { return false }
+        let rpathRef = "@rpath/\(expectedName)"
+        let execRef = "@executable_path/\(expectedName)"
+        let loaderRef = "@loader_path/\(expectedName)"
+        let cmdsBase = rawHdr.advanced(by: MemoryLayout<mach_header_64>.size)
+        let sizeofcmds = UInt64(mh.sizeofcmds)
+        let minLoadCmdSize = UInt64(MemoryLayout<load_command>.size)
+        let dylibCmdSize = UInt64(MemoryLayout<dylib_command>.size)
+        var offset: UInt64 = 0
+        for _ in 0..<mh.ncmds {
+            guard offset <= sizeofcmds, sizeofcmds - offset >= minLoadCmdSize else { break }
+            let cmdPtr = cmdsBase.advanced(by: Int(offset))
+            let lc = cmdPtr.assumingMemoryBound(to: load_command.self).pointee
+            let cmdSize = UInt64(lc.cmdsize)
+            guard cmdSize >= minLoadCmdSize, cmdSize <= sizeofcmds - offset else { break }
+            // Match LC_LOAD_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB.
+            if (lc.cmd == 0x0000_000c || lc.cmd == 0x0000_0020 || lc.cmd == 0x8000_0018
+                || lc.cmd == 0x8000_001f || lc.cmd == 0x8000_0023),
+               cmdSize >= dylibCmdSize {
+                let dc = cmdPtr.assumingMemoryBound(to: dylib_command.self).pointee
+                let nameOff = UInt64(dc.dylib.name.offset)
+                if nameOff >= dylibCmdSize && nameOff < cmdSize {
+                    let maxLen = Int(cmdSize - nameOff)
+                    let strBase = cmdPtr.advanced(by: Int(nameOff)).assumingMemoryBound(to: UInt8.self)
+                    var actualLen = 0
+                    while actualLen < maxLen && strBase[actualLen] != 0 {
+                        actualLen += 1
+                    }
+                    let buf = UnsafeBufferPointer(start: strBase, count: actualLen)
+                    if let loadPath = String(bytes: buf, encoding: .utf8),
+                       loadPath == expectedName || loadPath == rpathRef || loadPath == execRef || loadPath == loaderRef {
+                        return true
+                    }
+                }
+            }
+            offset += cmdSize
+        }
+        return false
+    }
+
+    private static func stripPrivatePrefix(_ path: String) -> String {
+        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/etc/") {
+            return String(path.dropFirst("/private".count))
+        }
+        return path
+    }
+
     public static func currentHostMachOUUID() -> String? {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         typealias HostUuidFn = @convention(c) () -> UnsafePointer<CChar>?
+        if let sym = dlsym(rtldDefault, "xcloom_two_layer_active_code_path"),
+           let cPath = unsafeBitCast(sym, to: HostUuidFn.self)() {
+            let activePath = String(cString: cPath).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !activePath.isEmpty {
+                let targetNorm = stripPrivatePrefix(activePath)
+                let imgCount = _dyld_image_count()
+                for dIdx in 0..<imgCount {
+                    guard let dHdr = _dyld_get_image_header(dIdx) else { continue }
+                    let dmh = dHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { $0.pointee }
+                    guard dmh.magic == MH_MAGIC_64 && dmh.filetype == UInt32(MH_DYLIB) else { continue }
+                    guard let dName = _dyld_get_image_name(dIdx) else { continue }
+                    if stripPrivatePrefix(String(cString: dName)) == targetNorm,
+                       let codeUuid = extractMachHeaderUUID(UnsafeRawPointer(dHdr)) {
+                        return codeUuid
+                    }
+                }
+            }
+        }
         if let sym = dlsym(rtldDefault, "xcloom_branch_host_uuid"),
            let cStr = unsafeBitCast(sym, to: HostUuidFn.self)() {
             let s = String(cString: cStr).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -955,29 +1052,34 @@ public struct XCLoomColdLaunchBranchConfig: Codable, Equatable, Sendable {
                 return s.uppercased()
             }
         }
+        // Pure read-only Swift fallback when `branch_runtime.c` is not linked (for example
+        // `xcloom device export-agent` in Xcode `ENABLE_DEBUG_DYLIB = YES` targets).
         let imgCount = _dyld_image_count()
         for idx in 0..<imgCount {
             guard let rawHdr = _dyld_get_image_header(idx) else { continue }
             let mh = rawHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { $0.pointee }
             guard mh.magic == MH_MAGIC_64 && mh.filetype == UInt32(MH_EXECUTE) else { continue }
-            let cmdsBase = UnsafeRawPointer(rawHdr).advanced(by: MemoryLayout<mach_header_64>.size)
-            let sizeofcmds = UInt64(mh.sizeofcmds)
-            let minLoadCmdSize = UInt64(MemoryLayout<load_command>.size)
-            let uuidCmdSize = UInt64(MemoryLayout<uuid_command>.size)
-            var offset: UInt64 = 0
-            for _ in 0..<mh.ncmds {
-                guard offset <= sizeofcmds, sizeofcmds - offset >= minLoadCmdSize else { break }
-                let cmdPtr = cmdsBase.advanced(by: Int(offset))
-                let lc = cmdPtr.assumingMemoryBound(to: load_command.self).pointee
-                let cmdSize = UInt64(lc.cmdsize)
-                guard cmdSize >= minLoadCmdSize, cmdSize <= sizeofcmds - offset else { break }
-                if lc.cmd == UInt32(LC_UUID) && cmdSize >= uuidCmdSize {
-                    let uc = cmdPtr.assumingMemoryBound(to: uuid_command.self).pointee
-                    return UUID(uuid: uc.uuid).uuidString.uppercased()
+            if let cName = _dyld_get_image_name(idx) {
+                let execPath = String(cString: cName)
+                let execName = (execPath as NSString).lastPathComponent
+                if !execName.isEmpty && !execName.hasSuffix(".debug.dylib") {
+                    let expectedName = "\(execName).debug.dylib"
+                    if machHeaderLinksDebugDylib(UnsafeRawPointer(rawHdr), expectedName: expectedName) {
+                        let targetNorm = stripPrivatePrefix("\(execPath).debug.dylib")
+                        for dIdx in 0..<imgCount {
+                            guard let dHdr = _dyld_get_image_header(dIdx) else { continue }
+                            let dmh = dHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { $0.pointee }
+                            guard dmh.magic == MH_MAGIC_64 && dmh.filetype == UInt32(MH_DYLIB) else { continue }
+                            guard let dName = _dyld_get_image_name(dIdx) else { continue }
+                            if stripPrivatePrefix(String(cString: dName)) == targetNorm,
+                               let dbgUuid = extractMachHeaderUUID(UnsafeRawPointer(dHdr)) {
+                                return dbgUuid
+                            }
+                        }
+                    }
                 }
-                offset += cmdSize
             }
-            break
+            return extractMachHeaderUUID(UnsafeRawPointer(rawHdr))
         }
         return nil
     }
@@ -1706,6 +1808,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     public static let shared = XCLoomHotAgent()
     public static let hotReloadNotification = Notification.Name("XCLoomHotReloadNotification")
     public static let didHotReloadDylibNotification = Notification.Name("XCLoomDidHotReloadDylib")
+    public static let didHotReloadResourcesNotification = Notification.Name("XCLoomDidHotReloadResources")
     public static let tunnelStatusDidChangeNotification = Notification.Name("XCLoomTunnelStatusDidChange")
     public static let branchDidSwitchNotification = Notification.Name("XCLoomBranchDidSwitch")
     public static let branchNeedsFullOtaNotification = Notification.Name("XCLoomBranchNeedsFullOta")
@@ -1724,6 +1827,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     private let installId: String = XCLoomHotPatchChainStore.shared.loadOrCreateInstallId()
     private let baselineUuid: String = XCLoomColdLaunchBranchConfig.currentHostMachOUUID() ?? "00000000-0000-0000-0000-000000000000"
     private let bundleBuildId: String? = XCLoomHotAgent.resolveBundleBuildId()
+    private var effectiveStoreBundleBuildId: String {
+        bundleBuildId ?? baselineUuid
+    }
     private var appliedChainGen: UInt64 = 0
     private var isForegroundActive: Bool = true
     private var hasForeignPatches: Bool = false
@@ -1795,15 +1901,19 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
     private static func resolveBundleBuildId() -> String? {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "XCLoomBundleBuildId") as? String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
+            if XCLoomHotPatchChainStore.isValidBundleBuildId(trimmed) {
                 return trimmed
             }
         }
         let env = ProcessInfo.processInfo.environment
         if let raw = (env["XCLOOM_BUNDLE_BUILD_ID"] ?? env["SIMCTL_CHILD_XCLOOM_BUNDLE_BUILD_ID"])?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
+           XCLoomHotPatchChainStore.isValidBundleBuildId(raw) {
             return raw
+        }
+        if let twoLayerBuildId = XCLoomHotPatchChainStore.shared.activeTwoLayerBundleBuildId,
+           XCLoomHotPatchChainStore.isValidBundleBuildId(twoLayerBuildId) {
+            return twoLayerBuildId
         }
         return nil
     }
@@ -1849,6 +1959,17 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         defer { stateLock.unlock() }
         return activeBranchName
     }
+
+    #if DEBUG
+    /// Debug-only hook used by simulator UI regression tests to inspect non-baseline hub rows
+    /// (such as disabled "Return to Baseline" when no reversible branch runtime is linked).
+    public func setDebugCurrentBranchForTesting(_ branchId: String) {
+        stateLock.lock()
+        activeBranchName = branchId
+        stateLock.unlock()
+        xcloomPostOnMainQueue(.xcloomBranchesChanged, object: nil)
+    }
+    #endif
 
     public var currentAgentSessionId: String? {
         stateLock.lock()
@@ -1958,33 +2079,47 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return 5.0
     }
 
-    /// Replays persisted hot-patch chain (`1..=k`) in strict order for `baselineUuid` on cold
-    /// launch, pruning stale baseline directories and rolling back to `applied_gen = 0` after 3
-    /// consecutive launch crashes (I3).
+    /// Replays persisted hot-patch chain (`1..=k`) in strict order through the unified Application
+    /// Support generation store on cold launch, advancing the 3-rung rollback ladder on crash loops.
     func replayPersistedHotPatchChainIfNeeded() {
         let store = XCLoomHotPatchChainStore.shared
+        let storeBuildId = effectiveStoreBundleBuildId
+        let plan = store.beginColdLaunchReplay(baselineUuid: baselineUuid, bundleBuildId: storeBuildId)
         store.pruneOtherBaselines(keeping: baselineUuid)
-        let plan = store.beginColdLaunchReplay(baselineUuid: baselineUuid)
+        let effectiveGenId = replayPersistedResourceOverlayIfNeeded(
+            store: store,
+            storeBuildId: storeBuildId,
+            plan: plan
+        )
         _ = XCLoomCrashRecorder.shared.finalizeAndQueuePendingCrashIfNeeded(
             consecutiveLaunchCrashes: plan.crashCount,
             rolledBack: plan.rolledBackDueToCrashes
         )
         if plan.rolledBackDueToCrashes {
             NSLog(
-                "[XCLoomHotKernel] rolled back persisted hot-patch chain for %@ after %d consecutive launch crashes; booting clean baseline",
+                "[XCLoomHotKernel] generation store rollback (%@) for %@ after %d launch crashes -> gen %llu",
+                plan.rollbackStage.rawValue,
                 baselineUuid,
-                plan.crashCount
+                plan.crashCount,
+                effectiveGenId
             )
-            XCLoomCrashRecorder.shared.updatePatchState(
-                appliedGen: 0,
-                replayInProgress: false,
-                consecutiveCrashes: plan.crashCount
+            XCLoomCrashRecorder.shared.appendKernelLog(
+                "chain_rollback stage=\(plan.rollbackStage.rawValue) gen=\(effectiveGenId) crashes=\(plan.crashCount)"
             )
-            XCLoomCrashRecorder.shared.appendKernelLog("chain_rollback crashes=\(plan.crashCount)")
-            stateLock.withLock {
-                appliedChainGen = 0
+            if plan.entriesToReplay.isEmpty {
+                XCLoomCrashRecorder.shared.updatePatchState(
+                    appliedGen: 0,
+                    replayInProgress: false,
+                    consecutiveCrashes: plan.crashCount
+                )
+                stateLock.withLock {
+                    appliedChainGen = 0
+                }
+                if effectiveGenId > 0 {
+                    scheduleColdLaunchHealthyTimer(store: store, genId: effectiveGenId)
+                }
+                return
             }
-            return
         }
         guard !plan.entriesToReplay.isEmpty else {
             XCLoomCrashRecorder.shared.updatePatchState(
@@ -1992,6 +2127,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 replayInProgress: false,
                 consecutiveCrashes: plan.crashCount
             )
+            if effectiveGenId > 0 {
+                scheduleColdLaunchHealthyTimer(store: store, genId: effectiveGenId)
+            }
             return
         }
         XCLoomCrashRecorder.shared.updatePatchState(
@@ -2001,28 +2139,36 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         )
         XCLoomCrashRecorder.shared.appendKernelLog("replay_start count=\(plan.entriesToReplay.count)")
         var lastGoodGen: UInt64 = 0
-        for entry in plan.entriesToReplay {
+        var truncatePersistFailed = false
+        for (idx, entry) in plan.entriesToReplay.enumerated() {
             guard entry.parentGen == lastGoodGen else {
                 NSLog(
                     "[XCLoomHotKernel] stopping cold replay at gen %llu: expected parent_gen %llu, got %llu",
                     entry.gen, lastGoodGen, entry.parentGen
                 )
-                store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                if !store.truncateChain(baselineUuid: baselineUuid, bundleBuildId: storeBuildId, throughGen: lastGoodGen) {
+                    truncatePersistFailed = true
+                }
                 break
             }
-            let dylibURL = store.dylibURL(for: baselineUuid, fileName: entry.fileName)
-            guard let data = try? Data(contentsOf: dylibURL),
-                  let sha = xcloomSha256Hex(data),
-                  sha == entry.sha256.lowercased() else {
-                NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: missing file or sha256 mismatch", entry.gen)
-                store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+            guard let dylibURL = store.materializePatchDylib(
+                genId: effectiveGenId,
+                patchIndex: idx,
+                expectedSha256: entry.sha256.lowercased()
+            ) else {
+                NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: missing object, sha256 mismatch, or materialize failure", entry.gen)
+                if !store.truncateChain(baselineUuid: baselineUuid, bundleBuildId: storeBuildId, throughGen: lastGoodGen) {
+                    truncatePersistFailed = true
+                }
                 break
             }
             let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_GLOBAL)
             guard handle != nil else {
                 let err = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
                 NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: dlopen failed: %@", entry.gen, err)
-                store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                if !store.truncateChain(baselineUuid: baselineUuid, bundleBuildId: storeBuildId, throughGen: lastGoodGen) {
+                    truncatePersistFailed = true
+                }
                 break
             }
             let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -2031,7 +2177,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 let rc = dylibURL.path.withCString { unsafeBitCast(hotPatchPtr, to: ApplyHotPatchFn.self)($0) }
                 if rc != 0 {
                     NSLog("[XCLoomHotKernel] stopping cold replay at gen %llu: branch rebind rc=%d", entry.gen, rc)
-                    store.truncateChain(baselineUuid: baselineUuid, throughGen: lastGoodGen)
+                    if !store.truncateChain(baselineUuid: baselineUuid, bundleBuildId: storeBuildId, throughGen: lastGoodGen) {
+                        truncatePersistFailed = true
+                    }
                     break
                 }
             }
@@ -2058,9 +2206,29 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 }
             }
         }
-        let baseline = baselineUuid
+        if truncatePersistFailed {
+            XCLoomCrashRecorder.shared.updatePatchState(
+                appliedGen: lastGoodGen,
+                replayInProgress: false,
+                consecutiveCrashes: plan.crashCount
+            )
+            return
+        }
+        let targetGenId = store.readHead()?.currentGen ?? effectiveGenId
+        if targetGenId > 0 {
+            scheduleColdLaunchHealthyTimer(store: store, genId: targetGenId)
+        } else {
+            XCLoomCrashRecorder.shared.updatePatchState(
+                appliedGen: lastGoodGen,
+                replayInProgress: false,
+                consecutiveCrashes: 0
+            )
+        }
+    }
+
+    private func scheduleColdLaunchHealthyTimer(store: XCLoomHotPatchChainStore, genId: UInt64) {
         let healthyWork = DispatchWorkItem {
-            store.markReplayHealthy(baselineUuid: baseline)
+            guard store.markHealthy(genId: genId) else { return }
             XCLoomCrashRecorder.shared.updatePatchState(
                 appliedGen: XCLoomHotAgent.shared.currentAppliedChainGen,
                 replayInProgress: false,
@@ -2085,6 +2253,22 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         stateLock.unlock()
 
         XCLoomRuntimeConfigStore.shared.seedFromLaunchEnvironment()
+        XCLoomResourceRouter.shared.baselineCodeUUIDProvider = { [weak self] in
+            self?.baselineUuid ?? xcloomResourceRouterHostMachOUUID()
+        }
+        XCLoomResourceRouter.shared.onDidApplyResources = { [weak self] in
+            guard let self = self else { return }
+            let invalidated = self.invalidateSwiftUIViewGraphsOnMain()
+            NotificationCenter.default.post(
+                name: Self.didHotReloadResourcesNotification,
+                object: nil,
+                userInfo: [
+                    "resource_generation": XCLoomResourceRouter.shared.activeGeneration,
+                    "active": XCLoomResourceRouter.shared.isActive,
+                    "invalidated_hosting_views": invalidated
+                ]
+            )
+        }
         // Strict startup order: install crash recorder & harvest previous launch BEFORE
         // 3-strike check and persisted patch-chain replay so replay-time crashes are captured.
         XCLoomCrashRecorder.shared.installAndHarvestPreviousSession(
@@ -2855,16 +3039,21 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             for item in page.items {
                 guard !Task.isCancelled && isCurrentTunnelGeneration(gen) else { return }
                 do {
+                    // Download + decrypt time of this envelope, reported in its receipt as
+                    // `device_fetch_ms` so the host can split a 5G round trip into segments.
+                    let fetchStarted = CACurrentMediaTime()
                     let opened = try await client.openEnvelopeVerified(item.envelope)
+                    let fetchMs = (CACurrentMediaTime() - fetchStarted) * 1000.0
                     if transientRetrySeq == item.relaySeq {
                         transientRetrySeq = 0
                         transientRetryCount = 0
                     }
-                    let ackObj = self.processOutboundTunnelPayload(
+                    var ackObj = self.processOutboundTunnelPayload(
                         opened: opened,
                         config: config,
                         deferCommitRotation: true
                     )
+                    ackObj["device_fetch_ms"] = fetchMs
                     let rotation: XCLoomTunnelPairingConfig? = stateLock.withLock {
                         defer { pendingRoomRotation = nil }
                         return pendingRoomRotation
@@ -3075,6 +3264,16 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
             return out
         }
+        if XCLoomResourcePatchWireCodec.looksLikeResourcePatchBundle(payload) {
+            let (_, resp) = handleReloadResources(headers: [:], rawBody: payload)
+            var ack = resp
+            ack["ack_seq"] = envelopeSeq
+            ack["kind"] = "resources_reloaded"
+            ack["raw_len"] = payload.count
+            ack["plaintext_sha256"] = plaintextSha256
+            ack["device_state"] = currentDeviceStateDict()
+            return ack
+        }
         if Self.looksLikeMachODylib(payload) {
             if let chain = opened.patchChain {
                 // I1: Authenticated level-triggered patch chain verification.
@@ -3220,6 +3419,15 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 if resp["ok"] as? Bool == true {
                     ack["order_persisted"] = ordering.record(branch: branch, generation: generation)
                 }
+                ack["device_state"] = currentDeviceStateDict()
+                return ack
+            case "reload_resources":
+                let (_, resp) = handleReloadResources(headers: [:], rawBody: payload)
+                var ack = resp
+                ack["ack_seq"] = envelopeSeq
+                ack["kind"] = "resources_reloaded"
+                ack["raw_len"] = payload.count
+                ack["plaintext_sha256"] = plaintextSha256
                 ack["device_state"] = currentDeviceStateDict()
                 return ack
             default:
@@ -3378,8 +3586,12 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                         if let prev = seenContentLength, prev != parsedLen {
                             return .error(status: 400, code: "conflicting_content_length", detail: "Conflicting Content-Length headers")
                         }
-                        if parsedLen > Self.maxBodyBytes {
-                            return .error(status: 413, code: "payload_too_large", detail: "Content-Length exceeds 32 MiB limit")
+                        let bodyCap = (path == "/reload_resources" || path.hasPrefix("/reload_resources?"))
+                            ? UInt64(XCLoomResourcePatchConstants.maxBundleBytes)
+                            : Self.maxBodyBytes
+                        if parsedLen > bodyCap {
+                            let limitMiB = bodyCap / (1024 * 1024)
+                            return .error(status: 413, code: "payload_too_large", detail: "Content-Length exceeds \(limitMiB) MiB limit")
                         }
                         seenContentLength = parsedLen
                     }
@@ -3868,7 +4080,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 }
             }()
             if let errMsg = loadResult.1 {
-                try? FileManager.default.removeItem(atPath: stagePath)
+                if chainMeta == nil {
+                    try? FileManager.default.removeItem(atPath: stagePath)
+                }
                 if Self.requiresFullOtaForDlopenError(errMsg) {
                     return self.triggerOtaFallbackAndPersistState(
                         branchId: switchMetadata.branchId ?? self.currentBranchId,
@@ -3928,7 +4142,9 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             let targetBranch = switchMetadata.branchId ?? previousBranchName
             let isBranchSwitch = isBranchSwitchOuter
             if isBranchSwitch, let stagePath = dylibPath, !switchMetadata.isExplicitInProcessGear {
-                try? FileManager.default.removeItem(atPath: stagePath)
+                if chainMeta == nil {
+                    try? FileManager.default.removeItem(atPath: stagePath)
+                }
                 return (422, [
                     "ok": false,
                     "generation": gen,
@@ -3942,10 +4158,10 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
 
             let hotPatchSym = dlsym(rtldDefault, "xcloom_branch_apply_hot_patch")
 
-            // Seal the commit gate strictly BEFORE mutating `_TX` slots, `dlopen`, or `chain.json`
+            // Seal the commit gate strictly BEFORE mutating `_TX` slots, `dlopen`, or `HEAD.json`
             // so a timeout waiter cannot race and split-brain against an in-flight apply.
             guard commitGate.tryCommit() else {
-                if let stagePath = dylibPath {
+                if chainMeta == nil, let stagePath = dylibPath {
                     try? FileManager.default.removeItem(atPath: stagePath)
                 }
                 return (504, [
@@ -4057,7 +4273,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
             }
 
             if let errMsg = switchErrorMsg {
-                if let stagePath = dylibPath {
+                if chainMeta == nil, let stagePath = dylibPath {
                     try? FileManager.default.removeItem(atPath: stagePath)
                 }
                 if Self.requiresFullOtaForDlopenError(errMsg) {
@@ -4153,12 +4369,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 try? FileManager.default.removeItem(atPath: prev)
             }
 
-            // Persist chain patches atomically under Application Support/XCLoomHotKernel/<baseline>/
+            // Persist chain patches atomically under Application Support/XCLoomHotKernel/store/
             // and advance `appliedChainGen` strictly AFTER `dlopen` + `rebind` succeed (I2/I3).
             var persistError: String? = nil
             if let chain = chainMeta {
                 let committed = XCLoomHotPatchChainStore.shared.commitEntry(
                     baselineUuid: chain.baselineUuid,
+                    bundleBuildId: self.effectiveStoreBundleBuildId,
                     gen: chain.gen,
                     parentGen: chain.parentGen,
                     sha256: chain.patchSha256,
@@ -4174,7 +4391,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 )
                 XCLoomCrashRecorder.shared.appendKernelLog("patch_applied gen=\(chain.gen)")
                 if !committed {
-                    persistError = "could not persist chain.json for gen \(chain.gen)"
+                    persistError = "could not persist HEAD.json for gen \(chain.gen)"
                 }
             } else if isBranchSwitch {
                 persistError = self.persistBranchAfterSwitch(
@@ -4279,6 +4496,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 "branch_id": targetBranch,
                 "loaded_path": loadedPathStr,
                 "dlopen_ms": dlMs,
+                "rebind_ms": dlMs,
                 "rebound_swift": reboundSwift,
                 "rebound_objc": reboundObjc,
                 "invalidated_hosting_views": invalidatedHostingViews,
@@ -4301,7 +4519,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         if let res = runOnMainBounded(
             timeoutSeconds: Self.mainRebindTimeoutSeconds,
             onCancelled: {
-                if let stagePath = dylibPath {
+                if chainMeta == nil, let stagePath = dylibPath {
                     try? FileManager.default.removeItem(atPath: stagePath)
                 }
             },
@@ -4420,7 +4638,7 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         return nil
     }
 
-    private func invalidateSwiftUIViewGraphsOnMain() -> Int {
+    func invalidateSwiftUIViewGraphsOnMain() -> Int {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         typealias InvalidateReplaceableFn = @convention(c) () -> Int32
         typealias InvalidateHostingFn = @convention(c) (UnsafeMutableRawPointer, Int32) -> Int32
@@ -4482,6 +4700,188 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
         _ = invalidateViewGraphViaMirror
         return 0
         #endif
+    }
+
+    private func replayPersistedResourceOverlayIfNeeded(
+        store: XCLoomHotPatchChainStore,
+        storeBuildId: String,
+        plan: XCLoomHotPatchChainStore.ReplayPlan
+    ) -> UInt64 {
+        guard let activeManifest = plan.activeManifest,
+              let resSha = activeManifest.resourceObjectSha,
+              plan.activeGenId > 0 else {
+            XCLoomResourceRouter.shared.resetToBaseline(triggerRedraw: false)
+            return plan.activeGenId
+        }
+        guard let stackData = store.readVerifiedObject(sha256: resSha) else {
+            NSLog("[XCLoomHotKernel] persisted resource object %@ missing or corrupt; reverting to baseline", resSha)
+            XCLoomResourceRouter.shared.resetToBaseline(triggerRedraw: false)
+            _ = store.clearResourceOverlay(bundleBuildId: storeBuildId, preserveBootState: true)
+            return store.readHead()?.currentGen ?? 0
+        }
+        guard let layersRoot = store.ensureResourceLayersRootURL() else {
+            NSLog("[XCLoomHotKernel] failed to access resource layers directory; reverting to baseline")
+            XCLoomResourceRouter.shared.resetToBaseline(triggerRedraw: false)
+            return plan.activeGenId
+        }
+        do {
+            let res = try XCLoomResourceRouter.shared.replayPersistedStackData(
+                stackData,
+                expectedBaselineCodeUUID: baselineUuid,
+                materializeRoot: layersRoot,
+                triggerRedraw: false
+            )
+            XCLoomCrashRecorder.shared.appendKernelLog(
+                "resources_replayed gen=\(res.generation) layers=\(res.activeLayerCount)"
+            )
+            return plan.activeGenId
+        } catch {
+            NSLog("[XCLoomHotKernel] rejected persisted resource overlay on cold launch: %@", "\(error)")
+            XCLoomResourceRouter.shared.resetToBaseline(triggerRedraw: false)
+            _ = store.clearResourceOverlay(bundleBuildId: storeBuildId, preserveBootState: true)
+            return store.readHead()?.currentGen ?? 0
+        }
+    }
+
+    private func handleReloadResources(
+        headers: [String: String],
+        rawBody: Data
+    ) -> (Int, [String: Any]) {
+        _ = headers
+        let store = XCLoomHotPatchChainStore.shared
+        let storeBuildId = effectiveStoreBundleBuildId
+
+        func applyWireBundle(_ bundleData: Data) -> (Int, [String: Any]) {
+            do {
+                let result = try XCLoomResourceRouter.shared.applyPatchBundleData(
+                    bundleData,
+                    expectedBaselineCodeUUID: baselineUuid,
+                    stageLayerDir: { _ in
+                        store.allocateResourceStageDir()
+                    },
+                    persistStack: { stackData, stagedLayers in
+                        guard let committed = store.commitResourceOverlay(
+                            bundleBuildId: storeBuildId,
+                            resourceStackBytes: stackData,
+                            stagedLayers: stagedLayers
+                        ) else {
+                            return nil
+                        }
+                        var resolved: [String: URL] = [:]
+                        for layerSha in stagedLayers.keys {
+                            if let dir = store.resourceLayerDirURL(layerSha: layerSha) {
+                                resolved[layerSha] = dir
+                            }
+                        }
+                        // Never call `store.markHealthy` eagerly here: leave `lastHealthyGen`
+                        // governed by `scheduleColdLaunchHealthyTimer` so A2 Rung-2 rollback stays intact.
+                        return (storeGenId: committed.manifest.genId, objectSha: committed.objectSha, resolvedLayerDirs: resolved)
+                    },
+                    triggerRedraw: true
+                )
+                XCLoomCrashRecorder.shared.appendKernelLog(
+                    "resources_applied gen=\(result.generation) layers=\(result.activeLayerCount)"
+                )
+                var reply: [String: Any] = [
+                    "ok": true,
+                    "generation": result.generation,
+                    "active_layers": result.activeLayerCount,
+                    "updated_assets": result.updatedAssets,
+                    "updated_localized": result.updatedLocalized,
+                    "tombstones": result.tombstones,
+                    "apply_ms": xcFinite(result.applyMs),
+                    "persisted": result.storeGenerationId != nil,
+                    "pid": Int(ProcessInfo.processInfo.processIdentifier)
+                ]
+                if let gid = result.storeGenerationId {
+                    reply["store_gen_id"] = gid
+                }
+                if let sha = result.resourceObjectSha {
+                    reply["resource_object_sha"] = sha
+                }
+                return (200, reply)
+            } catch let valErr as XCLoomResourcePatchValidationError {
+                return (422, [
+                    "ok": false,
+                    "error_kind": valErr.kind.rawValue,
+                    "error": valErr.description
+                ])
+            } catch {
+                return (422, [
+                    "ok": false,
+                    "error_kind": XCLoomResourcePatchErrorKind.invalidSchema.rawValue,
+                    "error": "\(error)"
+                ])
+            }
+        }
+
+        if XCLoomResourcePatchWireCodec.looksLikeResourcePatchBundle(rawBody) {
+            return applyWireBundle(rawBody)
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] else {
+            return (400, [
+                "ok": false,
+                "error_kind": XCLoomResourcePatchErrorKind.invalidSchema.rawValue,
+                "error": "reload_resources body must be an XCLRP1 wire bundle or JSON object"
+            ])
+        }
+        if (json["reset"] as? Bool) == true {
+            let cleared = store.clearResourceOverlay(bundleBuildId: storeBuildId)
+            if !cleared {
+                return (500, [
+                    "ok": false,
+                    "reset": false,
+                    "persisted_clear": false,
+                    "error_kind": "storage_error",
+                    "error": "failed to clear persisted resource overlay in A2 generation store",
+                    "pid": Int(ProcessInfo.processInfo.processIdentifier)
+                ])
+            }
+            XCLoomResourceRouter.shared.resetToBaseline(triggerRedraw: true)
+            return (200, [
+                "ok": true,
+                "reset": true,
+                "generation": 0,
+                "persisted_clear": true,
+                "pid": Int(ProcessInfo.processInfo.processIdentifier)
+            ])
+        }
+        if let b64 = (json["bundle_base64"] as? String) ?? (json["bundle_b64"] as? String) {
+            guard let decoded = Data(base64Encoded: b64) else {
+                return (400, [
+                    "ok": false,
+                    "error_kind": XCLoomResourcePatchErrorKind.invalidSchema.rawValue,
+                    "error": "invalid base64 in bundle_base64"
+                ])
+            }
+            return applyWireBundle(decoded)
+        }
+        if let dirPath = (json["patch_dir"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !dirPath.isEmpty {
+            do {
+                let wire = try XCLoomResourcePatchWireCodec.encodeDirectoryToBundle(
+                    dirURL: URL(fileURLWithPath: dirPath, isDirectory: true)
+                )
+                return applyWireBundle(wire)
+            } catch let valErr as XCLoomResourcePatchValidationError {
+                return (422, [
+                    "ok": false,
+                    "error_kind": valErr.kind.rawValue,
+                    "error": valErr.description
+                ])
+            } catch {
+                return (422, [
+                    "ok": false,
+                    "error_kind": XCLoomResourcePatchErrorKind.invalidSchema.rawValue,
+                    "error": "\(error)"
+                ])
+            }
+        }
+        return (400, [
+            "ok": false,
+            "error_kind": XCLoomResourcePatchErrorKind.invalidSchema.rawValue,
+            "error": "reload_resources JSON must specify bundle_base64, patch_dir, or reset: true"
+        ])
     }
 
     private func handleReloadDylib(path: String, headers: [String: String], rawBody: Data) -> (Int, [String: Any]) {
@@ -5482,6 +5882,11 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                     headers: parsed.headers,
                     rawBody: parsed.rawBody
                 )
+            } else if parsed.path == "/reload_resources" || parsed.path.hasPrefix("/reload_resources?") {
+                (status, respObj) = handleReloadResources(
+                    headers: parsed.headers,
+                    rawBody: parsed.rawBody
+                )
             } else if parsed.path == "/switch_branch" || parsed.path.hasPrefix("/switch_branch?") {
                 (status, respObj) = handleSwitchBranch(
                     headers: parsed.headers,
@@ -5552,11 +5957,13 @@ public final class XCLoomHotAgent: NSObject, @unchecked Sendable {
                 (status, respObj) = (404, ["ok": false, "error": "unknown_endpoint"])
             }
             let respBytes = xcSafeJSONData(respObj) ?? Data("{}".utf8)
-            let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: \(respBytes.count)\r\n\r\n"
+            let wantsClose = parsed.headers["connection"]?.lowercased().contains("close") == true
+            let connHdr = wantsClose ? "close" : "keep-alive"
+            let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nConnection: \(connHdr)\r\nContent-Length: \(respBytes.count)\r\n\r\n"
             var packet = Data(header.utf8)
             packet.append(respBytes)
             conn.send(content: packet, completion: .contentProcessed { [weak self] sendErr in
-                guard let self = self, sendErr == nil else {
+                guard let self = self, sendErr == nil, !wantsClose else {
                     conn.cancel()
                     return
                 }

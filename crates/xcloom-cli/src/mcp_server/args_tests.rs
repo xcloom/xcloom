@@ -539,7 +539,6 @@ async fn missing_required_arguments_are_usage_errors_with_the_next_call() {
         ("xcloom_merge", json!({}), "action"),
         ("xcloom_preflight", json!({"method": "app-store"}), "target"),
         ("xcloom_sim", json!({"action": null}), "action"),
-        ("xcloom_provision", json!({}), "bundle_ids"),
     ] {
         let resp = crate::mcp_server::handle_mcp_request(&call(tool, args), &tools)
             .await
@@ -556,6 +555,27 @@ async fn missing_required_arguments_are_usage_errors_with_the_next_call() {
         let value = value.as_str().unwrap();
         assert!(value.starts_with('<') && value.ends_with('>'), "{next}");
     }
+
+    // `xcloom_provision` accepts either `bundle_ids` or `dev_for`; omitting both is a usage_error
+    // naming the MCP JSON fields and preserving the structured `next_command` call hint.
+    let prov_resp =
+        crate::mcp_server::handle_mcp_request(&call("xcloom_provision", json!({})), &tools)
+            .await
+            .unwrap();
+    assert!(prov_resp.get("error").is_none(), "{prov_resp}");
+    let prov_err = result_error(&prov_resp["result"]);
+    assert_eq!(prov_err["code"], "usage_error", "{prov_err}");
+    assert_eq!(prov_err["exit_code"], 2, "{prov_err}");
+    let prov_msg = prov_err["message"].as_str().unwrap_or("");
+    assert!(
+        prov_msg.contains("`dev_for`") && prov_msg.contains("`bundle_ids`"),
+        "{prov_err}"
+    );
+    let prov_next = prov_err["next_command"].as_str().unwrap_or("");
+    assert!(
+        prov_next.starts_with("xcloom_provision ") && prov_next.contains("\"dev_for\""),
+        "{prov_err}"
+    );
 
     // Raised by a handler for an argument only one action needs.
     let handler = crate::mcp_server::tool_call_result(

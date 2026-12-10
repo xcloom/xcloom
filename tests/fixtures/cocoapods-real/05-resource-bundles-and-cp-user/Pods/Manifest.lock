@@ -1,0 +1,16 @@
+PODS:
+  - ResKit (1.0.0)
+
+DEPENDENCIES:
+  - ResKit (from `LocalPods/ResKit`)
+
+EXTERNAL SOURCES:
+  ResKit:
+    :path: LocalPods/ResKit
+
+SPEC CHECKSUMS:
+  ResKit: 7851d916529677443e4397cd3c40ae89ebd00f63
+
+PODFILE CHECKSUM: 673d7d5989b3d58699d88649a0e169ab6fe2f001
+
+COCOAPODS: 1.17.0

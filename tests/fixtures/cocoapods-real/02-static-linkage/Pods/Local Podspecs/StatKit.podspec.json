@@ -1,0 +1,19 @@
+{
+  "name": "StatKit",
+  "version": "1.0.0",
+  "summary": "Static-linkage framework pod fixture.",
+  "homepage": "https://example.invalid/StatKit",
+  "license": {
+    "type": "MIT"
+  },
+  "authors": "XCLoom Fixture",
+  "source": {
+    "path": "."
+  },
+  "platforms": {
+    "ios": "17.0"
+  },
+  "swift_versions": "5.0",
+  "source_files": "Sources/**/*.swift",
+  "swift_version": "5.0"
+}

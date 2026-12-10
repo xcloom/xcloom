@@ -39,6 +39,7 @@ pub mod telemetry;
 pub mod text_ocr;
 pub mod tree;
 pub mod tunnel_client;
+pub mod tunnel_room;
 pub mod type_verify;
 pub mod udid;
 pub mod ui_settings;
@@ -1190,8 +1191,9 @@ pub(crate) fn terminate_sim_app_if_running(udid: &str, bundle_id: &str) -> Resul
 }
 
 /// `xcrun simctl launch`; `env` pairs are set on `simctl` itself, so `SIMCTL_CHILD_<NAME>` reaches
-/// the app as `<NAME>` (how `libXCLoomHotAgent.dylib` is inserted).
-pub(crate) fn sim_launch_app_with_terminate(
+/// the app as `<NAME>` (how `libXCLoomHotAgent.dylib` is inserted). Optionally terminates any
+/// running instance first and retries transient `NSPOSIXErrorDomain code=3` (ESRCH) launch errors.
+pub fn sim_launch_app_with_terminate(
     udid: &str,
     bundle_id: &str,
     args: &[String],
@@ -1784,22 +1786,24 @@ pub use boot::{
     analyze_app_slim_requirements, analyze_app_slim_requirements_for_paths,
     apply_builtin_runtime_slim_with_daemons, apply_preboot_slim_plist_at,
     apply_preboot_slim_plist_with_daemons_at, boot_simulator_report,
-    boot_simulator_report_with_plan, build_slim_profiles_catalog, clear_status_bar,
-    default_sim_devices_root, default_sim_launchd_tmp_root, find_slim_category,
+    boot_simulator_report_with_plan, build_slim_profiles_catalog, classify_slim_vs_stock_rerun,
+    clear_status_bar, default_sim_devices_root, default_sim_launchd_tmp_root, find_slim_category,
     is_always_protected_daemon, is_iphone_duo_device_type, is_native_devicetype_iphone,
     list_sim_devicetypes_map, override_status_bar_941, parse_lstart_to_unix_sec,
-    parse_sim_boot_instance_info_from_ps, parse_sim_boot_instance_token_from_ps,
-    parse_sim_boot_instance_token_line, parse_sim_devicetypes_map, query_sim_boot_instance_info,
-    query_sim_boot_instance_token, query_sim_device_state, resolve_boot_backend,
+    parse_sim_boot_instance_token_from_ps, parse_sim_boot_instance_token_line,
+    parse_sim_devicetypes_map, query_sim_boot_instance_token, query_sim_device_state,
+    render_slim_suspect_summary_human, rerun_failed_stock_env_enabled, resolve_boot_backend,
     resolve_boot_backend_from_inputs, resolve_default_slim_plan, resolve_requested_slim_plan,
     resolve_slim_plan, restore_default_preboot_slim_plist, restore_preboot_slim_plist_at,
-    select_shutdown_native_iphone_candidates, shutdown_simulator_with, sim_disabled_plist_path,
-    slim_plan_source, split_csv_items, valid_slim_category_ids_display, AppSlimPlan, BootBackend,
-    BootReport, KeptCategory, ResolvedSlimPlan, SimBootInstanceInfo, SimDeviceTypeInfo,
-    SimDisplayTarget, SimPlatformFamily, SimulatorDevice, SlimCategory, SlimCategoryCatalogEntry,
-    SlimPlanInputs, SlimPlanSource, SlimPlanSummary, SlimPolicy, SlimProfileFile,
-    SlimProfilesCatalog, SlimReport, ALWAYS_PROTECTED_DAEMONS, SIM_BOOT_BIN_ENV, SIM_BOOT_CMD_ENV,
-    SIM_NO_SLIM_ENV, SLIM_CATEGORIES, SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
+    run_with_slim_suspect_stock_rerun, select_shutdown_native_iphone_candidates,
+    shutdown_simulator_with, sim_disabled_plist_path, sim_no_slim_env_enabled, slim_plan_source,
+    split_csv_items, valid_slim_category_ids_display, AppSlimPlan, BootBackend, BootReport,
+    KeptCategory, ResolvedSlimPlan, SimDeviceTypeInfo, SimDisplayTarget, SimPlatformFamily,
+    SimulatorDevice, SlimCategory, SlimCategoryCatalogEntry, SlimPlanInputs, SlimPlanSource,
+    SlimPlanSummary, SlimPolicy, SlimProfileFile, SlimProfilesCatalog, SlimReport,
+    SlimSuspectReport, ALWAYS_PROTECTED_DAEMONS, DEFAULT_POLICY_KEEP_REASON, SIM_BOOT_BIN_ENV,
+    SIM_BOOT_CMD_ENV, SIM_NO_SLIM_ENV, SLIM_CATEGORIES, SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
+    SLIM_SUSPECT_LABEL,
 };
 pub use capture::{
     build_simctl_enumerate_args, build_simctl_screenshot_args, capture_duo_dual_screenshots,
@@ -1865,13 +1869,16 @@ pub use matrix_probe::{
     apply_ocr_truncation_findings, check_device_queries, choose_compact_runtime,
     choose_runtime_for_device_query, default_duo_four_cell_matrix, default_four_cell_matrix,
     discover_sim_matrix_probe_endpoint, duo_matrix_cell, ensure_matrix_probe_dylib,
-    ensure_matrix_probe_dylib_in_dir, format_device_type_short_name, is_compact_device_type,
+    ensure_matrix_probe_dylib_in_dir, format_device_type_short_name,
+    group_matrix_cells_by_content_size, is_compact_device_type,
+    matrix_dynamic_type_to_simctl_content_size, matrix_dynamic_type_to_uikit_category,
     parse_ios_runtimes_json, plan_cell_captures, retain_app_findings, run_matrix_sweep,
-    runtime_device_type, simulator_display_name, unknown_device_query, CompactSimulator,
-    CompactSimulatorInfo, MatrixAccessibilityActReceipt, MatrixApplyReceipt, MatrixCapturePolicy,
-    MatrixCellCapture, MatrixCellSpec, MatrixElementCounts, MatrixHitElement, MatrixLayoutFinding,
-    MatrixProbeClient, MatrixProbeDiscovery, MatrixProbeEndpoint, MatrixRawCellCapture, MatrixRect,
-    MatrixScreenInfo, MatrixSweep, MatrixSweepOptions, MatrixWindowGeometry, SimRuntimeInfo,
+    runtime_device_type, simctl_content_size_to_uikit_category, simulator_display_name,
+    unknown_device_query, CompactSimulator, CompactSimulatorInfo, MatrixAccessibilityActReceipt,
+    MatrixApplyReceipt, MatrixCapturePolicy, MatrixCellCapture, MatrixCellSpec,
+    MatrixElementCounts, MatrixHitElement, MatrixLayoutFinding, MatrixProbeClient,
+    MatrixProbeDiscovery, MatrixProbeEndpoint, MatrixRawCellCapture, MatrixRect, MatrixScreenInfo,
+    MatrixSweep, MatrixSweepOptions, MatrixWindowGeometry, SimContentSizeGuard, SimRuntimeInfo,
     COMPACT_DEVICE_CLASS, COMPACT_DEVICE_TYPES, COMPACT_SIMULATOR_NAME, DEFAULT_MATRIX_SETTLE_MS,
     DUO_MATRIX_CELL_IDS, MATRIX_PROBE_DISCOVERY_FILENAME, MATRIX_SETTLE_QUIET_MS,
     XCLOOM_MATRIX_PROBE_OBJC,
@@ -1891,8 +1898,7 @@ pub use parallel_matrix::{
 };
 pub use physical_device::{
     build_devicectl_launch_command, compile_and_sign_device_hot_patch,
-    compile_ios_dev_overlay_dylib, compile_ios_device_hot_agent_dylib,
-    compile_ios_hot_kernel_dylib, compile_ios_hot_runtime_dylibs,
+    compile_ios_dev_overlay_dylib, compile_ios_hot_kernel_dylib, compile_ios_hot_runtime_dylibs,
     compile_swift_primary_object_in_module, device_hot_reload_host_flags, device_install_app,
     device_launch_app, device_launch_app_with_env, device_pull_crashes, device_terminate_app,
     export_device_hot_agent, export_xctest_runner_project, hot_reload_device_patch,

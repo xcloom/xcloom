@@ -229,6 +229,16 @@ pub fn compile_xcassets_multi_with_policy(
     )
 }
 
+/// Icon selection policy for [`compile_xcassets_multi_with_icon_policy`].
+#[derive(Debug, Clone, Copy)]
+pub struct AppIconCompilePolicy<'a> {
+    pub include_all_app_icons: bool,
+    pub alternate_app_icon_names: &'a [String],
+    /// When `false` (matching `xcrun actool` without `--app-icon`), omit primary app-icon PNGs
+    /// when `CompileXcassetsOptions::app_icon_name` is `None`.
+    pub auto_detect_primary_icon: bool,
+}
+
 /// Like [`compile_xcassets_multi_with_policy`], additionally compiling alternate `.appiconset` sets
 /// (`include_all_app_icons` matching `actool --include-all-app-icons`, and/or explicit
 /// `alternate_app_icon_names` matching `actool --alternate-app-icon <name>`) and emitting
@@ -241,6 +251,34 @@ pub fn compile_xcassets_multi_with_alternate_icons(
     include_all_app_icons: bool,
     alternate_app_icon_names: &[String],
 ) -> Result<CompiledAssetCatalog> {
+    compile_xcassets_multi_with_icon_policy(
+        catalog_dirs,
+        output_dir,
+        opts,
+        allow_unsupported,
+        AppIconCompilePolicy {
+            include_all_app_icons,
+            alternate_app_icon_names,
+            auto_detect_primary_icon: true,
+        },
+    )
+}
+
+/// Like [`compile_xcassets_multi_with_alternate_icons`], with explicit control over whether a
+/// missing `app_icon_name` auto-detects `AppIcon.appiconset` or matches `actool` (omitting loose
+/// `AppIcon*.png` when `--app-icon` is not passed, such as in SwiftPM resource bundles).
+pub fn compile_xcassets_multi_with_icon_policy(
+    catalog_dirs: &[PathBuf],
+    output_dir: impl AsRef<Path>,
+    opts: &CompileXcassetsOptions,
+    allow_unsupported: bool,
+    icon_policy: AppIconCompilePolicy<'_>,
+) -> Result<CompiledAssetCatalog> {
+    let AppIconCompilePolicy {
+        include_all_app_icons,
+        alternate_app_icon_names,
+        auto_detect_primary_icon,
+    } = icon_policy;
     if catalog_dirs.is_empty() {
         bail!("compile_xcassets_multi requires at least one .xcassets directory");
     }
@@ -295,23 +333,27 @@ pub fn compile_xcassets_multi_with_alternate_icons(
             "None of the input catalogs contained a matching app icon set named \"{want}\" (as `actool --app-icon` reports); add {want}.appiconset or pass the name of an existing app icon set"
         );
     }
-    let preferred_icon_name = named_icon
-        .or_else(|| {
-            discovered
-                .iter()
-                .find(|d| {
-                    d.kind == AssetSetKind::AppIcon
-                        && (d.logical_name == "AppIcon"
-                            || d.logical_name.rsplit('/').next() == Some("AppIcon"))
-                })
-                .map(|d| d.logical_name.clone())
-        })
-        .or_else(|| {
-            discovered
-                .iter()
-                .find(|d| d.kind == AssetSetKind::AppIcon)
-                .map(|d| d.logical_name.clone())
-        });
+    let preferred_icon_name = if auto_detect_primary_icon {
+        named_icon
+            .or_else(|| {
+                discovered
+                    .iter()
+                    .find(|d| {
+                        d.kind == AssetSetKind::AppIcon
+                            && (d.logical_name == "AppIcon"
+                                || d.logical_name.rsplit('/').next() == Some("AppIcon"))
+                    })
+                    .map(|d| d.logical_name.clone())
+            })
+            .or_else(|| {
+                discovered
+                    .iter()
+                    .find(|d| d.kind == AssetSetKind::AppIcon)
+                    .map(|d| d.logical_name.clone())
+            })
+    } else {
+        named_icon
+    };
 
     let mut alternate_icon_logical_names: BTreeSet<String> = BTreeSet::new();
     if include_all_app_icons {
@@ -716,16 +758,96 @@ pub(super) fn resolve_confined_asset_file(
     Ok(file_path)
 }
 
-fn walk_xcassets_dir(
+/// Extensions of asset-set directories supported directly by `xcloom-car`.
+pub const SUPPORTED_ASSET_SET_DIR_EXTS: &[&str] =
+    &["imageset", "colorset", "dataset", "symbolset", "appiconset"];
+
+/// Extensions of known Apple asset-set directories not compiled natively by `xcloom-car`
+/// (delegated to Apple `actool` on macOS).
+///
+/// Audited against Xcode 27.2 (`27B52`, `actool` bundle-version `25408`) `AssetCatalog*`
+/// frameworks and `xcrun actool --print-contents`: includes all 21 top-level unsupported leaf
+/// asset-set extensions (`26` total with `SUPPORTED_ASSET_SET_DIR_EXTS`: `arresourcegroup`,
+/// `complicationset`, `cubetextureset`, `gcdashboardimage`, `gcleaderboard`, `gcleaderboardset`,
+/// `glyphset`, `iconbadgeset`, `iconset`, `iconstack`, `iconstackgradient`, `iconstackgroup`,
+/// `imagestack`, `launchimage`, `modelset`, `sidebariconset`, `solidimagestack`, `spriteatlas`,
+/// `stickerpack`, `stickersiconset`, `textureset`) plus 11 container/nested Apple asset-set
+/// extensions (`arobject`, `arreferenceimage`, `brandassets`, `iconstacklayer`,
+/// `imagestacklayer`, `mipmapset`, `solidimagestacklayer`, `sticker`, `stickerfilmstrip`,
+/// `stickerframeset`, `stickersequence`).
+pub const UNSUPPORTED_ASSET_SET_DIR_EXTS: &[&str] = &[
+    "arobject",
+    "arreferenceimage",
+    "arresourcegroup",
+    "brandassets",
+    "complicationset",
+    "cubetextureset",
+    "gcdashboardimage",
+    "gcleaderboard",
+    "gcleaderboardset",
+    "glyphset",
+    "iconbadgeset",
+    "iconset",
+    "iconstack",
+    "iconstackgradient",
+    "iconstackgroup",
+    "iconstacklayer",
+    "imagestack",
+    "imagestacklayer",
+    "launchimage",
+    "mipmapset",
+    "modelset",
+    "sidebariconset",
+    "solidimagestack",
+    "solidimagestacklayer",
+    "spriteatlas",
+    "sticker",
+    "stickerfilmstrip",
+    "stickerframeset",
+    "stickerpack",
+    "stickersequence",
+    "stickersiconset",
+    "textureset",
+];
+
+/// Valid Apple asset-set directory extensions accepted by `actool --app-icon`.
+pub const APP_ICON_SET_DIR_EXTS: &[&str] = &[
+    "appiconset",
+    "stickersiconset",
+    "brandassets",
+    "iconstack",
+    "solidimagestack",
+];
+
+/// Returns `true` when `ext` is a known Apple asset-catalog set directory extension
+/// (so traversal treats it as a leaf asset set rather than a group folder).
+pub fn is_asset_set_dir_ext(ext: &str) -> bool {
+    SUPPORTED_ASSET_SET_DIR_EXTS.contains(&ext) || UNSUPPORTED_ASSET_SET_DIR_EXTS.contains(&ext)
+}
+
+/// Shared `.xcassets` recursive directory visitor honoring `provides-namespace: true`, skipping
+/// hidden entries and symlinks, and stopping at every known Apple asset-set directory.
+///
+/// When `strict_symlinks` is `true`, a symlinked `Contents.json` returns an error (used by
+/// `walk_xcassets_dir` during compilation); when `false`, unreadable or symlinked `Contents.json`
+/// files are treated as non-namespaced (used by read-only presence checks).
+fn visit_xcassets_dir<F>(
     dir: &Path,
     namespace_prefix: &str,
-    out: &mut Vec<DiscoveredAssetSet>,
-    unsupported: &mut Vec<String>,
-) -> Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .with_context(|| format!("reading directory {}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .collect();
+    strict_symlinks: bool,
+    on_set: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&Path, String, &str) -> Result<bool>,
+{
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if strict_symlinks => {
+            return Err(err).with_context(|| format!("reading directory {}", dir.display()));
+        }
+        Err(_) => return Ok(false),
+    };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -744,61 +866,102 @@ fn walk_xcassets_dir(
         }
 
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(file_name);
-        let logical_name = if namespace_prefix.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{namespace_prefix}/{stem}")
-        };
-
-        let kind = match ext {
-            "imageset" => Some(AssetSetKind::ImageSet),
-            "colorset" => Some(AssetSetKind::ColorSet),
-            "dataset" => Some(AssetSetKind::DataSet),
-            "symbolset" => Some(AssetSetKind::SymbolSet),
-            "appiconset" => Some(AssetSetKind::AppIcon),
-            "launchimage" | "stickersiconset" | "brandassets" | "arresourcegroup"
-            | "cubetextureset" | "mipmapset" | "textureset" | "imagestack" | "imagestacklayer"
-            | "spriteatlas" | "complicationset" | "solidimagestack" | "gcdashboardimage"
-            | "gcleaderboard" | "gcleaderboardset" | "sticker" | "stickerpack"
-            | "stickersequence" | "iconset" | "arimageset" | "arobject" => {
-                unsupported.push(format!(
-                    "{logical_name}: `.{ext}` asset set type is not supported; left out"
-                ));
-                continue;
-            }
-            e if e.ends_with("set") => {
-                unsupported.push(format!(
-                    "{logical_name}: unknown `.{e}` asset set type; left out"
-                ));
-                continue;
-            }
-            _ => None,
-        };
-
-        if let Some(k) = kind {
-            out.push(DiscoveredAssetSet {
-                dir: path,
-                logical_name,
-                kind: k,
-            });
-        } else {
-            let provides_ns = read_contents_json_if_regular(&path)?
-                .and_then(|(_, b)| serde_json::from_slice::<GroupContentsJson>(&b).ok())
-                .map(|g| g.properties.provides_namespace)
-                .unwrap_or(false);
-            let next_prefix = if provides_ns {
-                logical_name
+        if is_asset_set_dir_ext(ext) {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name);
+            let logical_name = if namespace_prefix.is_empty() {
+                stem.to_string()
             } else {
-                namespace_prefix.to_string()
+                format!("{namespace_prefix}/{stem}")
             };
-            walk_xcassets_dir(&path, &next_prefix, out, unsupported)?;
+            if on_set(&path, logical_name, ext)? {
+                return Ok(true);
+            }
+            continue;
+        }
+
+        let contents = if strict_symlinks {
+            read_contents_json_if_regular(&path)?
+        } else {
+            read_contents_json_if_regular(&path).ok().flatten()
+        };
+        let provides_ns = contents
+            .and_then(|(_, b)| serde_json::from_slice::<GroupContentsJson>(&b).ok())
+            .map(|g| g.properties.provides_namespace)
+            .unwrap_or(false);
+        let next_prefix = if provides_ns {
+            if namespace_prefix.is_empty() {
+                file_name.to_string()
+            } else {
+                format!("{namespace_prefix}/{file_name}")
+            }
+        } else {
+            namespace_prefix.to_string()
+        };
+        if visit_xcassets_dir(&path, &next_prefix, strict_symlinks, on_set)? {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Returns `true` if any catalog in `catalogs` contains an asset set matching logical `name`
+/// (honoring `provides-namespace: true` folders) and directory extension `suffix` (e.g.
+/// `"colorset"`, `"appiconset"`), or a top-level `<name>.icon` bundle when `suffix == "appiconset"`.
+pub fn catalog_contains_named_set(catalogs: &[PathBuf], name: &str, suffix: &str) -> bool {
+    let icon_bundle = format!("{name}.icon");
+    catalogs.iter().any(|c| {
+        if suffix == "appiconset"
+            && c.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&icon_bundle))
+        {
+            return true;
+        }
+        visit_xcassets_dir(c, "", false, &mut |_, logical_name, ext| {
+            Ok(ext == suffix && logical_name == name)
+        })
+        .unwrap_or(false)
+    })
+}
+
+fn walk_xcassets_dir(
+    dir: &Path,
+    namespace_prefix: &str,
+    out: &mut Vec<DiscoveredAssetSet>,
+    unsupported: &mut Vec<String>,
+) -> Result<()> {
+    visit_xcassets_dir(
+        dir,
+        namespace_prefix,
+        true,
+        &mut |path, logical_name, ext| {
+            let kind = match ext {
+                "imageset" => Some(AssetSetKind::ImageSet),
+                "colorset" => Some(AssetSetKind::ColorSet),
+                "dataset" => Some(AssetSetKind::DataSet),
+                "symbolset" => Some(AssetSetKind::SymbolSet),
+                "appiconset" => Some(AssetSetKind::AppIcon),
+                _ => {
+                    unsupported.push(format!(
+                        "{logical_name}: `.{ext}` asset set type is not supported; left out"
+                    ));
+                    None
+                }
+            };
+            if let Some(k) = kind {
+                out.push(DiscoveredAssetSet {
+                    dir: path.to_path_buf(),
+                    logical_name,
+                    kind: k,
+                });
+            }
+            Ok(false)
+        },
+    )
+    .map(|_| ())
 }
 
 fn assign_deterministic_identifiers(names: &BTreeSet<String>) -> Result<BTreeMap<String, u16>> {
@@ -871,5 +1034,69 @@ mod parallel_determinism_tests {
             rep_a.car_bytes, rep_b.car_bytes,
             "rayon-parallel Assets.car output must be strictly byte-deterministic"
         );
+    }
+
+    #[test]
+    fn app_icon_policy_disabled_auto_detect_omits_icon_pngs_when_app_icon_name_is_none() {
+        let td = tempfile::tempdir().unwrap();
+        let catalog = td.path().join("Assets.xcassets");
+        let icon_dir = catalog.join("AppIcon.appiconset");
+        fs::create_dir_all(&icon_dir).unwrap();
+        fs::write(
+            catalog.join("Contents.json"),
+            r#"{"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        let rgba = [20u8, 100, 220, 255].repeat(120 * 120);
+        bitmap::encode_png_rgba8_file(&icon_dir.join("icon120.png"), 120, 120, &rgba).unwrap();
+        fs::write(
+            icon_dir.join("Contents.json"),
+            r#"{"images":[{"filename":"icon120.png","idiom":"iphone","scale":"2x","size":"60x60"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+
+        let opts_none = CompileXcassetsOptions::ios("17.0");
+        let out_no_icon = td.path().join("out_no_icon");
+        let rep_no = compile_xcassets_multi_with_icon_policy(
+            std::slice::from_ref(&catalog),
+            &out_no_icon,
+            &opts_none,
+            false,
+            AppIconCompilePolicy {
+                alternate_app_icon_names: &[],
+                include_all_app_icons: false,
+                auto_detect_primary_icon: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            !out_no_icon.join("AppIcon60x60@2x.png").exists(),
+            "auto_detect_primary_icon=false with app_icon_name=None must not emit AppIcon*.png"
+        );
+        assert!(
+            !rep_no.partial_info_plist.contains_key("CFBundleIcons"),
+            "partial Info.plist must not emit CFBundleIcons when no app icon was requested"
+        );
+
+        let mut opts_explicit = CompileXcassetsOptions::ios("17.0");
+        opts_explicit.app_icon_name = Some("AppIcon".to_string());
+        let out_with_icon = td.path().join("out_with_icon");
+        let rep_yes = compile_xcassets_multi_with_icon_policy(
+            std::slice::from_ref(&catalog),
+            &out_with_icon,
+            &opts_explicit,
+            false,
+            AppIconCompilePolicy {
+                alternate_app_icon_names: &[],
+                include_all_app_icons: false,
+                auto_detect_primary_icon: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            out_with_icon.join("AppIcon60x60@2x.png").is_file(),
+            "explicit app_icon_name=Some(\"AppIcon\") must emit AppIcon60x60@2x.png"
+        );
+        assert!(rep_yes.partial_info_plist.contains_key("CFBundleIcons"));
     }
 }

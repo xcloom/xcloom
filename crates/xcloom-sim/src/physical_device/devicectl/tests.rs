@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Instant;
 use tempfile::TempDir;
 use xcloom_core::process_guard::{is_process_alive, CommandTimedOut};
 
@@ -20,15 +19,24 @@ fn stub_xcrun(dir: &Path, cases: &str) -> PathBuf {
 fn a_devicectl_call_that_hangs_is_killed_at_its_limit() {
     let tmp = TempDir::new().unwrap();
     let xcrun = tmp.path().join("xcrun");
+    // The stand-in records its pid next to itself (`$0` may be the stub's cached body, a sibling
+    // file), then becomes `tail -f /dev/null`, which never ends on its own.
     xcloom_test_support::write_cached_stub_script(
         &xcrun,
-        "#!/bin/sh\nexec /usr/bin/tail -f /dev/null\n",
+        "#!/bin/sh\necho $$ > \"${0%/*}/stand-in.pid\"\nexec /usr/bin/tail -f /dev/null\n",
     );
-    let dc = Devicectl::with_program(&xcrun, Duration::from_millis(50));
-    let t0 = Instant::now();
-    let err = dc.list_devices().unwrap_err();
+    // If the limit fails, the guard fails the test and the stand-in is killed while it unwinds.
+    let _reap = xcloom_test_support::KillPidFileOnDrop::on_failure(tmp.path().join("stand-in.pid"));
+    let err = xcloom_test_support::hang_guard(
+        Duration::from_secs(60),
+        "devicectl past its 50 ms limit",
+        move || {
+            Devicectl::with_program(&xcrun, Duration::from_millis(50))
+                .list_devices()
+                .unwrap_err()
+        },
+    );
     let timed_out = CommandTimedOut::find(&err).expect("a timeout error");
-    assert!(t0.elapsed() < Duration::from_secs(20));
     assert!(
         !is_process_alive(timed_out.pid as libc::pid_t),
         "devicectl process {} still running",

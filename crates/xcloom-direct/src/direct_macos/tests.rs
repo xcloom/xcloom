@@ -468,6 +468,8 @@ fn simulator_embedded_entitlements_expands_cloudkit_xml_and_der_without_touching
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
     };
@@ -576,6 +578,8 @@ fn target_supports_platform_filters_watchos_on_ios_simulator() {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: watch_settings,
         settings_diagnostics: Vec::new(),
     };
@@ -763,7 +767,7 @@ fn swiftc_args_to_frontend_args_unwraps_xfrontend_and_drops_driver_flags() {
     .into_iter()
     .map(String::from)
     .collect();
-    let got = swiftc_args_to_frontend_args(&input);
+    let got = lower_swiftc_args_to_frontend_args(&input);
     assert_eq!(
         got,
         vec![
@@ -1547,6 +1551,89 @@ fn resolve_bundle_entitlements_and_profile_selection_for_device_and_simulator() 
 }
 
 #[test]
+fn resolve_bundle_entitlements_preserves_strict_subset_against_wider_profile() {
+    let mut profile_ent = Dictionary::new();
+    profile_ent.insert(
+        "application-identifier".into(),
+        PlistValue::String("TESTTEAM99.com.example.strict".into()),
+    );
+    profile_ent.insert(
+        "com.apple.developer.team-identifier".into(),
+        PlistValue::String("TESTTEAM99".into()),
+    );
+    profile_ent.insert("get-task-allow".into(), PlistValue::Boolean(false));
+    profile_ent.insert(
+        "com.apple.security.application-groups".into(),
+        PlistValue::Array(vec![
+            PlistValue::String("group.com.example.shared".into()),
+            PlistValue::String("group.com.example.unused".into()),
+        ]),
+    );
+    profile_ent.insert(
+        "com.apple.developer.associated-domains".into(),
+        PlistValue::Array(vec![PlistValue::String(
+            "applinks:unused.example.com".into(),
+        )]),
+    );
+    let profile = xcloom_sign::ProvisioningProfileMeta {
+        raw_bytes: Vec::new(),
+        uuid: "strict-subset-test-profile".into(),
+        name: "Strict Subset Test".into(),
+        team_id: "TESTTEAM99".into(),
+        app_id_prefix: "TESTTEAM99".into(),
+        app_id_pattern: "TESTTEAM99.com.example.strict".into(),
+        bundle_id_pattern: "com.example.strict".into(),
+        creation_unix: None,
+        expiration_unix: i64::MAX,
+        cert_sha256s: Vec::new(),
+        provisioned_udids: Vec::new(),
+        provisions_all_devices: false,
+        profile_channel: xcloom_sign::profile::ProfileChannel::AppStore,
+        entitlements: profile_ent,
+    };
+
+    let mut explicit = Dictionary::new();
+    explicit.insert(
+        "com.apple.security.application-groups".into(),
+        PlistValue::Array(vec![PlistValue::String("group.com.example.shared".into())]),
+    );
+
+    let resolved = resolve_bundle_entitlements_for_platform(
+        Some(explicit),
+        Some(&profile),
+        "TESTTEAM99",
+        "com.example.strict",
+        ApplePlatform::Ios,
+    )
+    .expect("device entitlements resolved");
+
+    let groups: Vec<&str> = resolved
+        .get("com.apple.security.application-groups")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_string())
+        .collect();
+    assert_eq!(groups, vec!["group.com.example.shared"]);
+    assert!(
+        !resolved.contains_key("com.apple.developer.associated-domains"),
+        "explicit strict-subset entitlements must not inherit unrequested associated-domains from wider profile"
+    );
+    assert_eq!(
+        resolved
+            .get("application-identifier")
+            .and_then(|v| v.as_string()),
+        Some("TESTTEAM99.com.example.strict")
+    );
+    assert_eq!(
+        resolved
+            .get("com.apple.developer.team-identifier")
+            .and_then(|v| v.as_string()),
+        Some("TESTTEAM99")
+    );
+}
+
+#[test]
 fn direct_hot_dylib_rejects_explicit_platform_mismatch_without_silent_fallback() {
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("repo");
@@ -1579,6 +1666,7 @@ fn direct_hot_dylib_rejects_explicit_platform_mismatch_without_silent_fallback()
             enable_testability: true,
             ..Default::default()
         }],
+        ..DirectHotIndex::default()
     };
     fs::write(
         work.join("hot-index.json"),
@@ -1987,6 +2075,119 @@ fn coredata_model_parsing_pbxproj_xcversiongroup_and_xcodegen() {
     let pbx_app = pbx_proj.select_application_target(Some("Demo")).unwrap();
     assert_eq!(pbx_app.core_data_models.len(), 1);
     assert!(pbx_app.core_data_models[0].ends_with("Model.xcdatamodeld"));
+}
+
+/// A-2: the app and test preflights compare the specifications of the Xcode the build uses (the
+/// developer and cache directories they are given) and fall back on a difference that reaches a
+/// target. Every other fixture in this crate assumes the host Xcode matches the checked-in table
+/// (`product_spec::live::test_specs`), so it behaves the same on every host Xcode.
+#[test]
+fn preflights_compare_the_build_xcode_specs_and_fall_back_on_drift() {
+    use crate::product_spec::live::{test_specs, ActiveXcodeSpecs, OptionDrift, ToolOptionDrift};
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("DriftRepo");
+    fs::create_dir_all(repo.join("App")).unwrap();
+    fs::create_dir_all(repo.join("Tests")).unwrap();
+    fs::write(repo.join("App/App.swift"), "import Foundation\n").unwrap();
+    fs::write(repo.join("Tests/DriftTests.swift"), "import XCTest\n").unwrap();
+    fs::write(
+        repo.join("project.yml"),
+        r#"name: DriftRepo
+targets:
+  App:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.xcloom.drift
+  DriftTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Tests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.xcloom.drift.tests
+"#,
+    )
+    .unwrap();
+    let dev = td.path().join("Xcode.app/Contents/Developer");
+    fs::create_dir_all(&dev).unwrap();
+    let cache = td.path().join("cache");
+    let app = || {
+        preflight_direct_macos_eligibility_with_developer_dir(
+            &repo,
+            None,
+            "App",
+            ApplePlatform::IosSimulator,
+            "Debug",
+            "build",
+            false,
+            false,
+            false,
+            &[],
+            Some(&dev),
+            None,
+        )
+    };
+    let test = || {
+        preflight_direct_macos_test_eligibility_with_specs(
+            &repo,
+            None,
+            "DriftTests",
+            ApplePlatform::IosSimulator,
+            &[],
+            true,
+            None,
+            &[],
+            &std::collections::BTreeSet::new(),
+            Some(&dev),
+            Some(&cache),
+        )
+    };
+    let eligible = DirectAutoPreflight::Eligible {
+        project_kind: LinuxProjectKind::XcodeGen,
+    };
+    assert_eq!(app(), eligible);
+    assert_eq!(test(), eligible);
+
+    let drifted = ActiveXcodeSpecs::Compared {
+        xcode_build: "99A1".into(),
+        spec_sets: 1,
+        options: 401,
+        drift: vec![ToolOptionDrift {
+            name: "CLANG_ENABLE_MODULES".into(),
+            tool: "Clang".into(),
+            drift: OptionDrift::Changed {
+                table_default: "NO".into(),
+                live_default: "YES".into(),
+                table_tool: "Clang".into(),
+                table_rule_hash: "0123456789abcdef".into(),
+                live_rule_hash: "0123456789abcdef".into(),
+            },
+        }],
+        spec_block_drift: Vec::new(),
+    };
+    let falls_back_on_drift = |pf: DirectAutoPreflight| match pf {
+        DirectAutoPreflight::Fallback { reason } => assert!(
+            reason.contains("xcode-spec-drift") && reason.contains("CLANG_ENABLE_MODULES (unset)"),
+            "{reason}"
+        ),
+        other => panic!("expected an xcode-spec-drift fallback, got {other:?}"),
+    };
+    {
+        let specs = test_specs::install(drifted.clone());
+        falls_back_on_drift(app());
+        assert_eq!(specs.calls(), [(Some(dev.clone()), None)]);
+    }
+    {
+        let specs = test_specs::install(drifted);
+        falls_back_on_drift(test());
+        assert_eq!(specs.calls(), [(Some(dev.clone()), Some(cache.clone()))]);
+    }
+    assert_eq!(test(), eligible, "the installed specs outlived their guard");
 }
 
 #[test]
@@ -2975,9 +3176,15 @@ struct OrderCard: View {
     var body: some View { Text(orderId) }
 }
 "#;
-    let p1 = super::hot::extract_nominal_stored_properties(v1);
-    let p2 = super::hot::extract_nominal_stored_properties(v2_body_only);
-    let p3 = super::hot::extract_nominal_stored_properties(v3_added_stored);
+    let p1 = xcloom_core::swift_syntax::extract_swift_branch_safety_surface(v1)
+        .unwrap()
+        .type_layout_skeletons;
+    let p2 = xcloom_core::swift_syntax::extract_swift_branch_safety_surface(v2_body_only)
+        .unwrap()
+        .type_layout_skeletons;
+    let p3 = xcloom_core::swift_syntax::extract_swift_branch_safety_surface(v3_added_stored)
+        .unwrap()
+        .type_layout_skeletons;
     assert_eq!(
         p1, p2,
         "body/computed/static/default-value edits must keep stored layout equal"
@@ -3541,11 +3748,11 @@ struct MultiHotAppMain {
         gen3.requires_full_rebuild,
         "stored-property layout mutation must report requires_full_rebuild=true: {gen3:?}"
     );
+    let gen3_reason = gen3.rebuild_reason.as_deref().unwrap_or("");
     assert!(
-        gen3.rebuild_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("stored property"),
+        gen3_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && gen3_reason.contains("stored layout/cases changed")
+            && gen3_reason.contains("GreetingModel"),
         "unexpected rebuild_reason: {:?}",
         gen3.rebuild_reason
     );
@@ -3837,6 +4044,484 @@ fn preflight_direct_macos_xcworkspace_multi_xcodeproj_is_eligible() {
     );
 }
 
+/// A-2: the host app links `CoreFeature.framework` by an implicit built-products reference.
+/// With one member producing it the edge resolves; when a second member also produces
+/// `CoreFeature.framework`, the edge is ambiguous and preflight falls back naming both instead of
+/// linking whichever project the workspace lists first.
+#[test]
+fn preflight_falls_back_on_ambiguous_cross_project_dependency() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("ws-ambiguous");
+    write_xcworkspace_cross_project_fixture(&repo);
+    let host_pbx = repo.join("WorkspaceHostApp/WorkspaceHostApp.xcodeproj/project.pbxproj");
+    let host = fs::read_to_string(&host_pbx).unwrap();
+    let host = host
+        .replace(
+            "WHA_BF_FW = { isa = PBXBuildFile; fileRef = WHA_CF_REF_PROXY; };",
+            "WHA_BF_FW = { isa = PBXBuildFile; fileRef = WHA_CF_IMPLICIT; };\n        WHA_CF_IMPLICIT = { isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = CoreFeature.framework; sourceTree = BUILT_PRODUCTS_DIR; };",
+        );
+    assert!(host.contains("WHA_CF_IMPLICIT"));
+    fs::write(&host_pbx, host).unwrap();
+    let preflight = |repo: &Path| {
+        preflight_direct_macos_eligibility(
+            repo,
+            None,
+            "WorkspaceHostApp",
+            ApplePlatform::IosSimulator,
+            "Debug",
+            "build",
+            false,
+            false,
+            false,
+            &[],
+        )
+    };
+    assert_eq!(
+        preflight(&repo),
+        DirectAutoPreflight::Eligible {
+            project_kind: LinuxProjectKind::XcWorkspace,
+        },
+        "one producer: the implicit reference resolves"
+    );
+
+    let fork = repo.join("CoreFeatureFork");
+    fs::create_dir_all(fork.join("CoreFeature.xcodeproj")).unwrap();
+    fs::create_dir_all(fork.join("Sources")).unwrap();
+    fs::create_dir_all(fork.join("Include")).unwrap();
+    for rel in [
+        "CoreFeature.xcodeproj/project.pbxproj",
+        "Sources/CoreFeature.swift",
+        "Sources/core_c_math.c",
+        "Include/core_c_math.h",
+    ] {
+        fs::copy(repo.join("CoreFeature").join(rel), fork.join(rel)).unwrap();
+    }
+    let ws = repo.join("MultiProj.xcworkspace/contents.xcworkspacedata");
+    let contents = fs::read_to_string(&ws).unwrap().replace(
+        "</Workspace>",
+        "   <FileRef location = \"group:CoreFeatureFork/CoreFeature.xcodeproj\"></FileRef>\n</Workspace>",
+    );
+    fs::write(&ws, contents).unwrap();
+
+    let DirectAutoPreflight::Fallback { reason } = preflight(&repo) else {
+        panic!(
+            "ambiguous dependency must fall back: {:?}",
+            preflight(&repo)
+        );
+    };
+    assert!(
+        reason.contains("[cross-project-reference]")
+            && reason.contains("ambiguous dependency 'CoreFeature.framework' matches 2 targets")
+            && reason.contains("CoreFeature/CoreFeature.xcodeproj")
+            && reason.contains("CoreFeatureFork/CoreFeature.xcodeproj"),
+        "{reason}"
+    );
+}
+
+/// A-2: an app with a unit-test bundle and one shared scheme. `scheme` is the inner XML of
+/// `<Scheme>` after the build entries.
+fn write_scheme_guard_fixture(repo: &Path, scheme_tail: &str) {
+    let proj = repo.join("Demo.xcodeproj");
+    fs::create_dir_all(proj.join("xcshareddata/xcschemes")).unwrap();
+    fs::create_dir_all(repo.join("App")).unwrap();
+    fs::create_dir_all(repo.join("Tests")).unwrap();
+    fs::write(
+        repo.join("App/App.swift"),
+        "@main struct DemoApp { static func main() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Tests/DemoTests.swift"),
+        "import XCTest\nfinal class DemoTests: XCTestCase { func testA() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+  archiveVersion = 1; classes = {}; objectVersion = 56;
+  objects = {
+    A001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/App.swift; sourceTree = "<group>"; };
+    A002 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/DemoTests.swift; sourceTree = "<group>"; };
+    A003 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Demo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+    A004 = { isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = DemoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+    A005 = { isa = PBXGroup; children = (A001, A002, A003, A004); sourceTree = "<group>"; };
+    A010 = { isa = PBXBuildFile; fileRef = A001; };
+    A011 = { isa = PBXBuildFile; fileRef = A002; };
+    A012 = { isa = PBXSourcesBuildPhase; files = (A010); };
+    A013 = { isa = PBXSourcesBuildPhase; files = (A011); };
+    A020 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = Demo; PRODUCT_BUNDLE_IDENTIFIER = io.xcloom.schemeguard; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; }; };
+    A021 = { isa = XCConfigurationList; buildConfigurations = (A020); defaultConfigurationName = Debug; };
+    A022 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = DemoTests; PRODUCT_BUNDLE_IDENTIFIER = io.xcloom.schemeguard.tests; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; }; };
+    A023 = { isa = XCConfigurationList; buildConfigurations = (A022); defaultConfigurationName = Debug; };
+    A030 = { isa = PBXNativeTarget; name = Demo; productName = Demo; productReference = A003; productType = "com.apple.product-type.application"; buildConfigurationList = A021; buildPhases = (A012); dependencies = (); };
+    A031 = { isa = PBXNativeTarget; name = DemoTests; productName = DemoTests; productReference = A004; productType = "com.apple.product-type.bundle.unit-test"; buildConfigurationList = A023; buildPhases = (A013); dependencies = (); };
+    A040 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };
+    A041 = { isa = XCConfigurationList; buildConfigurations = (A040); defaultConfigurationName = Debug; };
+    A050 = { isa = PBXProject; buildConfigurationList = A041; mainGroup = A005; targets = (A030, A031); };
+  };
+  rootObject = A050;
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("xcshareddata/xcschemes/Demo.xcscheme"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version = "1.7">
+{scheme_tail}
+</Scheme>
+"#
+        ),
+    )
+    .unwrap();
+}
+
+/// A-2: scheme contents the Direct engine does not reproduce make `--engine auto` fall back with
+/// the exact reason (Build action pre/post-actions on build and test; Test action actions, test
+/// plans, skipped or selected tests, and the test process's environment and arguments on test).
+/// The same project with a plain scheme, or with only inert contents, stays Eligible.
+#[test]
+fn preflight_falls_back_on_scheme_contents_direct_does_not_reproduce() {
+    const SH: &str = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction";
+    const MAIL: &str = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.SendEmailAction";
+    let action = |kind: &str, ty: &str, title: &str| {
+        format!(
+            r#"<{kind}><ExecutionAction ActionType = "{ty}"><ActionContent title = "{title}" scriptText = "true"></ActionContent></ExecutionAction></{kind}>"#
+        )
+    };
+    let testable = |extra_attr: &str, inner: &str| {
+        format!(
+            r#"<Testables><TestableReference skipped = "NO"{extra_attr}><BuildableReference BlueprintName = "DemoTests" BuildableName = "DemoTests.xctest" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference>{inner}</TestableReference></Testables>"#
+        )
+    };
+    let env = |key: &str, enabled: &str| {
+        format!(
+            r#"<EnvironmentVariables><EnvironmentVariable key = "{key}" value = "x" isEnabled = "{enabled}"></EnvironmentVariable></EnvironmentVariables>"#
+        )
+    };
+    let scheme = |build_inner: &str, test_attr: &str, test_inner: &str, launch_inner: &str| {
+        format!(
+            r#"<BuildAction>{build_inner}<BuildActionEntries><BuildActionEntry buildForRunning = "YES" buildForTesting = "YES"><BuildableReference BlueprintName = "Demo" BuildableName = "Demo.app" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference></BuildActionEntry></BuildActionEntries></BuildAction>
+<TestAction buildConfiguration = "Debug"{test_attr}>{test_inner}{}</TestAction>
+<LaunchAction buildConfiguration = "Debug">{launch_inner}</LaunchAction>"#,
+            if test_inner.contains("<Testables>") {
+                String::new()
+            } else {
+                testable("", "")
+            }
+        )
+    };
+    let inherit = r#" shouldUseLaunchSchemeArgsEnv = "YES""#;
+    let own = r#" shouldUseLaunchSchemeArgsEnv = "NO""#;
+    // (label, scheme, build fallback, test fallback): `None` means Eligible.
+    let cases: Vec<(&str, String, Option<&str>, Option<&str>)> = vec![
+        ("plain", scheme("", inherit, "", ""), None, None),
+        (
+            "build pre-action (trusted build eligible; test still falls back)",
+            scheme(&action("PreActions", SH, "Gen"), inherit, "", ""),
+            None,
+            Some("[scheme-action]: scheme 'Demo' BuildAction pre-action 'Gen'"),
+        ),
+        (
+            "build post-action (trusted build eligible; test still falls back)",
+            scheme(&action("PostActions", SH, ""), inherit, "", ""),
+            None,
+            Some("[scheme-action]: scheme 'Demo' BuildAction post-action 'untitled'"),
+        ),
+        (
+            "test pre-action",
+            scheme("", inherit, &action("PreActions", SH, "Seed DB"), ""),
+            None,
+            Some("[scheme-action]: scheme 'Demo' TestAction pre-action 'Seed DB'"),
+        ),
+        (
+            "send-email build pre-action fails closed on build; launch pre-action ignored",
+            scheme(&action("PreActions", MAIL, "Mail"), inherit, "", &action("PreActions", SH, "Launch")),
+            Some("[scheme-action]: scheme 'Demo' BuildAction pre-action 'Mail'"),
+            None,
+        ),
+        (
+            "launch pre-action runs nowhere xcloom builds or tests",
+            scheme("", inherit, "", &action("PreActions", SH, "Launch")),
+            None,
+            None,
+        ),
+        (
+            "missing test plan on disk fails closed",
+            scheme("", inherit, r#"<TestPlans><TestPlanReference reference = "container:Demo.xctestplan" default = "YES"></TestPlanReference></TestPlans>"#, ""),
+            None,
+            Some("[test-plan]: scheme 'Demo' test plan 'Demo.xctestplan': test plan 'Demo.xctestplan' does not exist"),
+        ),
+        (
+            "skipped tests are natively supported",
+            scheme("", inherit, &testable("", r#"<SkippedTests><Test Identifier = "DemoTests/testA()"></Test></SkippedTests>"#), ""),
+            None,
+            None,
+        ),
+        (
+            "selected tests are natively supported",
+            scheme("", inherit, &testable(r#" useTestSelectionWhitelist = "YES""#, r#"<SelectedTests><Test Identifier = "DemoTests/testA()"></Test></SelectedTests>"#), ""),
+            None,
+            None,
+        ),
+        (
+            "launch environment the tests inherit is natively supported",
+            scheme("", inherit, "", &env("API_BASE", "YES")),
+            None,
+            None,
+        ),
+        (
+            "test arguments of a test action with its own are natively supported",
+            scheme("", own, r#"<CommandLineArguments><CommandLineArgument argument = "-Secret abc" isEnabled = "YES"></CommandLineArgument></CommandLineArguments>"#, &env("IGNORED", "YES")),
+            None,
+            None,
+        ),
+        (
+            "unresolved macro in test environment fails closed",
+            scheme("", own, r#"<EnvironmentVariables><EnvironmentVariable key = "TOKEN" value = "$(UNRESOLVED_SECRET)" isEnabled = "YES"></EnvironmentVariable></EnvironmentVariables>"#, ""),
+            None,
+            Some("[test-environment]: scheme 'Demo' test environment variable 'TOKEN' references unresolved macro 'UNRESOLVED_SECRET'"),
+        ),
+        (
+            "omitted shouldUseLaunchSchemeArgsEnv with env fails closed",
+            scheme("", "", &env("API_BASE", "YES"), ""),
+            None,
+            Some("[test-environment]: scheme 'Demo' omits shouldUseLaunchSchemeArgsEnv while LaunchAction/TestAction defines environment variables or launch arguments"),
+        ),
+        (
+            "disabled variables and launch environment the tests do not inherit",
+            scheme("", own, &env("OFF", "NO"), &env("LAUNCH_ONLY", "YES")),
+            None,
+            None,
+        ),
+        (
+            "test sanitizer option rejected on test only",
+            scheme("", r#" shouldUseLaunchSchemeArgsEnv = "YES" enableAddressSanitizer = "YES""#, "", ""),
+            None,
+            Some(r#"[test-option]: scheme 'Demo' sets unsupported TestAction attribute enableAddressSanitizer="YES""#),
+        ),
+        (
+            "test locale option rejected on test only",
+            scheme("", r#" shouldUseLaunchSchemeArgsEnv = "YES" language = "fr""#, "", ""),
+            None,
+            Some(r#"[test-option]: scheme 'Demo' sets unsupported TestAction attribute language="fr""#),
+        ),
+        (
+            "buildImplicitDependencies=NO rejected on both build and test",
+            r#"<BuildAction buildImplicitDependencies = "NO"><BuildActionEntries><BuildActionEntry buildForRunning = "YES" buildForTesting = "YES"><BuildableReference BlueprintName = "Demo" BuildableName = "Demo.app" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference></BuildActionEntry></BuildActionEntries></BuildAction>
+<TestAction buildConfiguration = "Debug" shouldUseLaunchSchemeArgsEnv = "YES"><Testables><TestableReference skipped = "NO"><BuildableReference BlueprintName = "DemoTests" BuildableName = "DemoTests.xctest" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference></TestableReference></Testables></TestAction>
+<LaunchAction buildConfiguration = "Debug"></LaunchAction>"#.to_string(),
+            Some(r#"[scheme-build-setting]: scheme 'Demo' sets BuildAction buildImplicitDependencies="NO""#),
+            Some(r#"[scheme-build-setting]: scheme 'Demo' sets BuildAction buildImplicitDependencies="NO""#),
+        ),
+        (
+            "launch sanitizer rejected on build only",
+            r#"<BuildAction><BuildActionEntries><BuildActionEntry buildForRunning = "YES" buildForTesting = "YES"><BuildableReference BlueprintName = "Demo" BuildableName = "Demo.app" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference></BuildActionEntry></BuildActionEntries></BuildAction>
+<TestAction buildConfiguration = "Debug" shouldUseLaunchSchemeArgsEnv = "YES"><Testables><TestableReference skipped = "NO"><BuildableReference BlueprintName = "DemoTests" BuildableName = "DemoTests.xctest" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference></TestableReference></Testables></TestAction>
+<LaunchAction buildConfiguration = "Debug" enableAddressSanitizer = "YES"></LaunchAction>"#.to_string(),
+            Some(r#"[scheme-build-setting]: scheme 'Demo' sets LaunchAction sanitizer enableAddressSanitizer="YES""#),
+            None,
+        ),
+    ];
+    for (i, (label, xml, build_want, test_want)) in cases.into_iter().enumerate() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo = repo.path().join(format!("case{i}"));
+        write_scheme_guard_fixture(&repo, &xml);
+        let build = preflight_direct_macos_eligibility(
+            &repo,
+            None,
+            "Demo",
+            ApplePlatform::IosSimulator,
+            "Debug",
+            "build",
+            false,
+            false,
+            false,
+            &[],
+        );
+        let test = preflight_direct_macos_test_eligibility(
+            &repo,
+            None,
+            "Demo",
+            ApplePlatform::IosSimulator,
+            &[],
+            true,
+            None,
+        );
+        for (what, verdict, want) in [("build", build, build_want), ("test", test, test_want)] {
+            match (want, verdict) {
+                (None, DirectAutoPreflight::Eligible { .. }) => {}
+                (Some(want), DirectAutoPreflight::Fallback { reason }) => {
+                    assert!(reason.contains(want), "{label} ({what}): {reason}")
+                }
+                (want, got) => panic!("{label} ({what}): want {want:?}, got {got:?}"),
+            }
+        }
+    }
+
+    // Untrusted builds MUST still fall back on BuildAction ShellScriptAction pre/post-actions.
+    {
+        let untrusted_td = tempfile::tempdir().unwrap();
+        let untrusted_repo = untrusted_td.path().join("untrusted_pre");
+        write_scheme_guard_fixture(
+            &untrusted_repo,
+            &scheme(&action("PreActions", SH, "Gen"), inherit, "", ""),
+        );
+        match preflight_direct_macos_eligibility(
+            &untrusted_repo,
+            None,
+            "Demo",
+            ApplePlatform::IosSimulator,
+            "Debug",
+            "build",
+            true,
+            false,
+            false,
+            &[],
+        ) {
+            DirectAutoPreflight::Fallback { reason } => {
+                assert!(
+                    reason.contains("[scheme-action]: scheme 'Demo' BuildAction pre-action 'Gen'"),
+                    "untrusted build pre-action must fail closed: {reason}"
+                );
+            }
+            other => panic!("untrusted build pre-action must fail closed, got {other:?}"),
+        }
+    }
+
+    // StoreKitConfigurationFileReference: valid confined `.storekit` stays Eligible on
+    // ios-simulator, falls back as `[test-option]` on macOS, and falls back when unresolvable.
+    let sk_td = tempfile::tempdir().unwrap();
+    let sk_repo = sk_td.path().join("storekit_case");
+    write_scheme_guard_fixture(
+        &sk_repo,
+        &scheme(
+            "",
+            inherit,
+            r#"<StoreKitConfigurationFileReference identifier = "Demo.storekit"/>"#,
+            "",
+        ),
+    );
+    match preflight_direct_macos_test_eligibility(
+        &sk_repo,
+        None,
+        "Demo",
+        ApplePlatform::IosSimulator,
+        &[],
+        true,
+        None,
+    ) {
+        DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("[test-option]") && reason.contains("could not be resolved"),
+                "missing storekit must fall back: {reason}"
+            );
+        }
+        other => panic!("missing storekit must fall back, got {other:?}"),
+    }
+    fs::write(sk_repo.join("Demo.storekit"), r#"{"identifier":"DEMO"}"#).unwrap();
+    match preflight_direct_macos_test_eligibility(
+        &sk_repo,
+        None,
+        "Demo",
+        ApplePlatform::IosSimulator,
+        &[],
+        true,
+        None,
+    ) {
+        DirectAutoPreflight::Eligible { .. } => {}
+        other => panic!("valid confined storekit on ios-simulator must stay Eligible: {other:?}"),
+    }
+    match preflight_direct_macos_test_eligibility(
+        &sk_repo,
+        None,
+        "Demo",
+        ApplePlatform::MacOs,
+        &[],
+        true,
+        None,
+    ) {
+        DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("[test-option]") && reason.contains("ios-simulator"),
+                "storekit on macOS test preflight must fall back: {reason}"
+            );
+        }
+        other => panic!("storekit on macOS test preflight must fall back, got {other:?}"),
+    }
+}
+
+/// A-2 round 2: `xcloom archive` runs the scheme's Archive action pre- and post-actions, so an
+/// archive preflight falls back on them while a build of the same scheme stays Eligible; a scheme
+/// file that does not parse fails both closed; a scheme name with path syntax resolves no scheme
+/// file and is not silently treated as a plain build.
+#[test]
+fn preflight_checks_archive_actions_and_unparsable_schemes() {
+    const SH: &str = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction";
+    let entries = r#"<BuildAction><BuildActionEntries><BuildActionEntry buildForRunning = "YES" buildForArchiving = "YES"><BuildableReference BlueprintName = "Demo" BuildableName = "Demo.app" ReferencedContainer = "container:Demo.xcodeproj"></BuildableReference></BuildActionEntry></BuildActionEntries></BuildAction>"#;
+    let verdicts = |tail: &str, scheme: &str| {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        write_scheme_guard_fixture(&repo, tail);
+        let run = |mode: &str| {
+            preflight_direct_macos_eligibility(
+                &repo,
+                None,
+                scheme,
+                ApplePlatform::Ios,
+                "Debug",
+                mode,
+                false,
+                true,
+                false,
+                &[],
+            )
+        };
+        (run("build"), run("archive"))
+    };
+
+    let (build, archive) = verdicts(
+        &format!(
+            r#"{entries}<ArchiveAction buildConfiguration = "Debug"><PostActions><ExecutionAction ActionType = "{SH}"><ActionContent title = "Upload dSYMs" scriptText = "true"></ActionContent></ExecutionAction></PostActions></ArchiveAction>"#
+        ),
+        "Demo",
+    );
+    assert!(
+        matches!(build, DirectAutoPreflight::Eligible { .. }),
+        "build: {build:?}"
+    );
+    match archive {
+        DirectAutoPreflight::Fallback { reason } => assert!(
+            reason.contains(
+                "[scheme-action]: scheme 'Demo' ArchiveAction post-action 'Upload dSYMs'"
+            ),
+            "{reason}"
+        ),
+        other => panic!("archive: {other:?}"),
+    }
+
+    let (build, archive) = verdicts(
+        &format!(r#"{entries}<ArchiveAction buildConfiguration = "Debug">"#),
+        "Demo",
+    );
+    for (mode, verdict) in [("build", build), ("archive", archive)] {
+        match verdict {
+            DirectAutoPreflight::Fallback { reason } => assert!(
+                reason.contains("[scheme-action]: scheme 'Demo' could not be parsed: </Scheme> closes <ArchiveAction>"),
+                "{mode}: {reason}"
+            ),
+            other => panic!("{mode}: {other:?}"),
+        }
+    }
+
+    let (build, _) = verdicts(entries, "../Demo.xcodeproj/xcshareddata/xcschemes/Demo");
+    assert!(
+        !matches!(build, DirectAutoPreflight::Eligible { .. }),
+        "a scheme name with path syntax must not build: {build:?}"
+    );
+}
+
 #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
 #[test]
 fn direct_macos_xcworkspace_cross_project_framework_oracle() {
@@ -3999,6 +4684,8 @@ fn run_script_cache_signature_invalidates_when_exported_build_settings_change() 
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: td.path().join("swiftc"),
         swift_frontend_bin: None,
@@ -4095,6 +4782,8 @@ fn run_script_cache_signature_invalidates_when_exported_build_settings_change() 
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: settings,
         settings_diagnostics: Vec::new(),
     };
@@ -4133,6 +4822,7 @@ fn run_script_cache_signature_invalidates_when_exported_build_settings_change() 
             &ScriptPhaseEnv {
                 target: t,
                 source_root: &src_root,
+                project_path: None,
                 target_work_dir: &work_dir,
                 products_dir: &products_dir,
                 bundle_dir: &bundle_dir,
@@ -4170,10 +4860,16 @@ fn run_script_cache_signature_invalidates_when_exported_build_settings_change() 
 }
 
 #[test]
-fn hot_layout_guard_catches_inferred_types_enum_cases_and_class_vtable_changes() {
+fn cst_layout_skeleton_catches_inferred_types_enum_cases_and_vtable_changes_and_missing_baseline_fails_closed(
+) {
     use super::hot::{
-        build_direct_hot_dylib, extract_nominal_stored_properties, hot_object_file_name,
-        hot_run_unique_id, DirectHotIndex, DirectHotPatchOptions, DirectHotTargetEntry,
+        build_direct_hot_dylib, hot_object_file_name, hot_run_unique_id, DirectHotIndex,
+        DirectHotPatchOptions, DirectHotTargetEntry,
+    };
+    let extract_type_skeletons = |src: &str| {
+        xcloom_core::swift_syntax::extract_swift_branch_safety_surface(src)
+            .unwrap()
+            .type_layout_skeletons
     };
 
     // 1. Inferred stored property type change (`@State var count = 0` -> `= ""`, `[Int]()` -> `[String]()`).
@@ -4199,13 +4895,13 @@ struct CounterView: View {
 }
 "#;
     assert_ne!(
-        extract_nominal_stored_properties(inferred_v1),
-        extract_nominal_stored_properties(inferred_v2_str),
+        extract_type_skeletons(inferred_v1),
+        extract_type_skeletons(inferred_v2_str),
         "inferred stored property `= 0` -> `= \"\"` must trigger full rebuild"
     );
     assert_ne!(
-        extract_nominal_stored_properties(inferred_v1),
-        extract_nominal_stored_properties(inferred_v3_arr),
+        extract_type_skeletons(inferred_v1),
+        extract_type_skeletons(inferred_v3_arr),
         "inferred stored property `[Int]()` -> `[String]()` must trigger full rebuild"
     );
 
@@ -4251,18 +4947,18 @@ enum Route {
 }
 "#;
     assert_eq!(
-        extract_nominal_stored_properties(enum_v1),
-        extract_nominal_stored_properties(enum_v2_body),
+        extract_type_skeletons(enum_v1),
+        extract_type_skeletons(enum_v2_body),
         "enum method/switch body edit must keep layout equal"
     );
     assert_ne!(
-        extract_nominal_stored_properties(enum_v1),
-        extract_nominal_stored_properties(enum_v3_added),
+        extract_type_skeletons(enum_v1),
+        extract_type_skeletons(enum_v3_added),
         "adding an enum case must trigger full rebuild"
     );
     assert_ne!(
-        extract_nominal_stored_properties(enum_v1),
-        extract_nominal_stored_properties(enum_v4_reordered),
+        extract_type_skeletons(enum_v1),
+        extract_type_skeletons(enum_v4_reordered),
         "reordering enum cases must trigger full rebuild"
     );
 
@@ -4298,31 +4994,32 @@ class ViewModel {
 }
 "#;
     assert_eq!(
-        extract_nominal_stored_properties(class_v1),
-        extract_nominal_stored_properties(class_v2_body),
+        extract_type_skeletons(class_v1),
+        extract_type_skeletons(class_v2_body),
         "non-final class method body edit must stay hot-patchable"
     );
     assert_ne!(
-        extract_nominal_stored_properties(class_v1),
-        extract_nominal_stored_properties(class_v3_added),
+        extract_type_skeletons(class_v1),
+        extract_type_skeletons(class_v3_added),
         "adding a non-final class vtable method must trigger full rebuild"
     );
     assert_ne!(
-        extract_nominal_stored_properties(class_v1),
-        extract_nominal_stored_properties(class_v4_reordered),
+        extract_type_skeletons(class_v1),
+        extract_type_skeletons(class_v4_reordered),
         "reordering non-final class vtable methods must trigger full rebuild"
     );
 
     let final_v1 = "final class Leaf { func a() {} }\n";
-    let final_v2 = "final class Leaf { func a() {} func b() {} }\n";
+    let final_v2 = "final class Leaf {\n func a() {}\n func b() {}\n}\n";
     assert_eq!(
-        extract_nominal_stored_properties(final_v1),
-        extract_nominal_stored_properties(final_v2),
+        extract_type_skeletons(final_v1),
+        extract_type_skeletons(final_v2),
         "final class has no vtable slots"
     );
 
-    // 4. End-to-end check through `build_direct_hot_dylib` verifying `requires_full_rebuild == true`
-    //    for all three ABI-breaking edits against a persisted `DirectHotIndex`.
+    // 4. `build_direct_hot_dylib` fails closed (`requires_full_rebuild == true`,
+    //    `XCLOOM-HOT-ABI-CHANGED`) when a persisted `DirectHotIndex` has no verifiable baseline
+    //    code image for binary Mach-O ABI verification.
     for (label, before, after) in [
         ("inferred-type", inferred_v1, inferred_v2_str),
         ("enum-reorder", enum_v1, enum_v4_reordered),
@@ -4341,10 +5038,8 @@ class ViewModel {
         let before_hash = hex::encode(Sha256::digest(before.as_bytes()));
         let mut file_hashes = BTreeMap::new();
         file_hashes.insert(rel.clone(), before_hash);
-        let mut stored_props_by_file = BTreeMap::new();
-        stored_props_by_file.insert(rel.clone(), extract_nominal_stored_properties(before));
         let idx = DirectHotIndex {
-            version: 1,
+            version: 3,
             source_root: src_root.clone(),
             developer_dir: td.path().join("Dev"),
             sdk_path: td.path().join("SDK"),
@@ -4360,9 +5055,9 @@ class ViewModel {
                 enable_testability: true,
                 swift_files_rel: vec![rel.clone()],
                 file_hashes,
-                stored_props_by_file,
                 ..DirectHotTargetEntry::default()
             }],
+            ..DirectHotIndex::default()
         };
         fs::write(
             work_dir.join("hot-index.json"),
@@ -4383,10 +5078,18 @@ class ViewModel {
             signing_material: SigningMaterial::AdHoc,
         };
         let res = build_direct_hot_dylib(&hot_opts)
-            .expect("ABI guard should return requires_full_rebuild result");
+            .expect("binary ABI guard should return requires_full_rebuild result");
         assert!(
             res.requires_full_rebuild,
             "case '{label}' must set requires_full_rebuild = true"
+        );
+        assert!(
+            res.rebuild_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("XCLOOM-HOT-ABI-CHANGED"),
+            "case '{label}' must report XCLOOM-HOT-ABI-CHANGED: {:?}",
+            res.rebuild_reason
         );
     }
 
@@ -4957,6 +5660,7 @@ fn swift_spm_xcc_flags_forward_own_csettings_and_transitive_c_defines_in_order()
             core_data_models: Vec::new(),
             core_data_mapping_models: Vec::new(),
             dependency_keys: deps.into_iter().map(str::to_string).collect(),
+            has_unrepresented_host_deps: false,
             plugin_usages: Vec::new(),
             swift_language_mode: "5".into(),
             deployment_target: None,
@@ -5346,6 +6050,7 @@ fn module_cache_cold_check_and_hot_frontend_flags_align_with_swift_compile() {
         default_platform: "ios-simulator".into(),
         shared_module_cache: mc.clone(),
         targets: Vec::new(),
+        ..DirectHotIndex::default()
     };
     let entry = DirectHotTargetEntry {
         target_name: "Demo".into(),
@@ -6676,6 +7381,8 @@ pub(super) fn synthetic_test_toolchain(
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: root.join("swiftc"),
         swift_frontend_bin: None,
@@ -6903,7 +7610,8 @@ fn pbx_aggregate_target_ordering_preflight_script_execution_and_legacy_rejection
     };
     let mut built_deps = BTreeMap::new();
     for agg in &order[..2] {
-        let (built, _) = build_aggregate_target_direct(agg, &proj, &opts, &ctx).unwrap();
+        let (built, _) =
+            build_aggregate_target_direct(agg, &proj, &opts.project_path, &opts, &ctx).unwrap();
         assert_eq!(built.product_type, PRODUCT_TYPE_AGGREGATE);
         assert!(built.link_path.is_none());
         assert!(built.framework_bundle.is_none());
@@ -7088,6 +7796,8 @@ fn xcstickers_eligible_on_direct_macos_in_asset_catalogs_and_unsupported_on_linu
         &order,
         true,
         ApplePlatform::IosSimulator,
+        &crate::product_spec::live::ActiveXcodeSpecs::TestAssumeMatched,
+        super::eligibility::EligibilityContext::default(),
     );
     assert!(
         direct_issues.is_empty(),
@@ -7182,7 +7892,9 @@ fn xcmappingmodel_parsed_preflight_gated_and_compile_mapc_cached_hits_and_invali
         app,
         &order,
         true,
-        ApplePlatform::IosSimulator
+        ApplePlatform::IosSimulator,
+        &crate::product_spec::live::ActiveXcodeSpecs::TestAssumeMatched,
+        super::eligibility::EligibilityContext::default(),
     )
     .is_empty());
 
@@ -7560,6 +8272,8 @@ fn staged_framework_underlying_and_export_and_c_flags_respect_modules_and_pch() 
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: settings,
         settings_diagnostics: Vec::new(),
     };
@@ -7611,6 +8325,7 @@ fn staged_framework_underlying_and_export_and_c_flags_respect_modules_and_pch() 
         src: &objc_src,
         triple: "arm64-apple-ios17.0-simulator",
         sdk_path: Path::new("/SDK"),
+        developer_dir: None,
         is_debug: true,
         is_appex: false,
         emit_debug_info: true,
@@ -7650,6 +8365,7 @@ fn staged_framework_underlying_and_export_and_c_flags_respect_modules_and_pch() 
         src: &c_src,
         triple: "arm64-apple-ios17.0-simulator",
         sdk_path: Path::new("/SDK"),
+        developer_dir: None,
         is_debug: true,
         is_appex: false,
         emit_debug_info: true,
@@ -7685,6 +8401,7 @@ fn staged_framework_underlying_and_export_and_c_flags_respect_modules_and_pch() 
         src: &asm_src,
         triple: "arm64-apple-ios17.0-simulator",
         sdk_path: Path::new("/SDK"),
+        developer_dir: None,
         is_debug: true,
         is_appex: false,
         emit_debug_info: true,
@@ -8091,8 +8808,351 @@ public func myFwCombined() -> Int {
         signing_material: SigningMaterial::AdHoc,
     })
     .expect("xcloom hot patch inside mixed ObjC+Swift framework must succeed");
-    assert!(!hot.requires_full_rebuild);
+    assert!(
+        !hot.requires_full_rebuild,
+        "body-only edit to @objc class func must not trigger full rebuild: {:?}",
+        hot.rebuild_reason
+    );
+    assert!(!hot.hot_ready);
+    assert_eq!(hot.non_hot_ready_targets, vec!["MyFw".to_string()]);
     assert!(hot.dylib_path.is_file());
+
+    // 6. Negative checks on the non-hot-ready mixed framework: AST layout guard AND post-compile
+    //    Mach-O binary ABI verifier must both fail closed with explicit reasons on `MyFwSwiftBridge`.
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+@objc public class MyFwSwiftBridge: NSObject {
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 3
+    }
+    public func addedVtableMethod() -> Int {
+        return 7
+    }
+}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_vtable_add = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("vtable mutation must return structured DirectHotPatchResult");
+    assert!(
+        hot_vtable_add.requires_full_rebuild,
+        "adding a non-final method on MyFwSwiftBridge must require full rebuild: {hot_vtable_add:?}"
+    );
+    let add_reason = hot_vtable_add.rebuild_reason.as_deref().unwrap_or("");
+    assert!(
+        add_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && add_reason.contains("vtable/witness method table changed")
+            && add_reason.contains("_$s4MyFw0aB11SwiftBridgeC"),
+        "expected binary ABI vtable guard reason naming MyFw.MyFwSwiftBridge, got: {add_reason}"
+    );
+
+    // Adding a retroactive protocol conformance bypasses the AST pre-guard and exercises the
+    // post-compile Mach-O binary ABI verifier (`XCLOOM-HOT-ABI-CHANGED`) end to end.
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+public protocol MyFwPlainMarker {}
+
+@objc public class MyFwSwiftBridge: NSObject {
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 3
+    }
+}
+
+extension MyFwSwiftBridge: MyFwPlainMarker {}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_binary_abi = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("conformance addition must return structured DirectHotPatchResult");
+    assert!(
+        hot_binary_abi.requires_full_rebuild,
+        "adding a protocol conformance on non-hot-ready MyFwSwiftBridge must require full rebuild: {hot_binary_abi:?}"
+    );
+    let bin_abi_reason = hot_binary_abi.rebuild_reason.as_deref().unwrap_or("");
+    assert!(
+        bin_abi_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && bin_abi_reason.contains("new protocol conformance added")
+            && bin_abi_reason.contains("_$s4MyFw0aB11SwiftBridgeC"),
+        "expected binary ABI conformance reason naming MyFw.MyFwSwiftBridge, got: {bin_abi_reason}"
+    );
+
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+@objc public class MyFwSwiftBridge: NSObject {
+    public var extraStored: Int = 0
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 3
+    }
+}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_prop_add = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("stored-property mutation must return structured DirectHotPatchResult");
+    assert!(
+        hot_prop_add.requires_full_rebuild,
+        "adding a stored property on MyFwSwiftBridge must require full rebuild: {hot_prop_add:?}"
+    );
+    let prop_reason = hot_prop_add.rebuild_reason.as_deref().unwrap_or("");
+    assert!(
+        prop_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && prop_reason.contains("stored layout/cases changed")
+            && prop_reason.contains("_$s4MyFw0aB11SwiftBridgeC"),
+        "expected binary ABI stored-property reason naming MyFw.MyFwSwiftBridge, got: {prop_reason}"
+    );
+
+    // 7. Rebuild with `hot_ready = true` (`-enable-implicit-dynamic` on both `MyFw` and `MixedFwApp`)
+    //    and verify body-only edits hot-patch cleanly with `hot_ready == true`, while real vtable,
+    //    stored-property, and binary conformance mutations still fail closed.
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+@objc public class MyFwSwiftBridge: NSObject {
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 2
+    }
+    public func swiftFirst() -> Int { 1 }
+    public func swiftSecond() -> Int { 2 }
+}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let mut hot_ready_opts = opts.clone();
+    hot_ready_opts.hot_ready = true;
+    build_macos_direct(&hot_ready_opts)
+        .expect("hot-ready rebuild of mixed ObjC+Swift framework + app must succeed");
+
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+@objc public class MyFwSwiftBridge: NSObject {
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 4
+    }
+    public func swiftFirst() -> Int { 10 }
+    public func swiftSecond() -> Int { 2 }
+}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_ready_patch = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("hot-ready patch inside mixed ObjC+Swift framework must succeed");
+    assert!(
+        !hot_ready_patch.requires_full_rebuild,
+        "hot-ready body-only edit must not trigger full rebuild: {:?}",
+        hot_ready_patch.rebuild_reason
+    );
+    assert!(
+        hot_ready_patch.hot_ready && hot_ready_patch.non_hot_ready_targets.is_empty(),
+        "hot-ready framework patch must report hot_ready=true with no non_hot_ready_targets: {hot_ready_patch:?}"
+    );
+    assert!(hot_ready_patch.dylib_path.is_file());
+
+    // Reordering non-final Swift vtable methods on `MyFwSwiftBridge` must fail closed.
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+@objc public class MyFwSwiftBridge: NSObject {
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 4
+    }
+    public func swiftSecond() -> Int { 2 }
+    public func swiftFirst() -> Int { 10 }
+}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_ready_vtable_swap = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("vtable reorder on hot-ready framework must return structured result");
+    assert!(
+        hot_ready_vtable_swap.requires_full_rebuild,
+        "reordering Swift vtable methods on hot-ready MyFwSwiftBridge must require full rebuild: {hot_ready_vtable_swap:?}"
+    );
+    let swap_reason = hot_ready_vtable_swap
+        .rebuild_reason
+        .as_deref()
+        .unwrap_or("");
+    assert!(
+        swap_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && swap_reason.contains("vtable/witness method table changed")
+            && swap_reason.contains("_$s4MyFw0aB11SwiftBridgeC"),
+        "expected binary ABI vtable reorder reason naming MyFw.MyFwSwiftBridge, got: {swap_reason}"
+    );
+
+    // Adding a stored property on hot-ready `MyFwSwiftBridge` must fail closed.
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+@objc public class MyFwSwiftBridge: NSObject {
+    public var extraStored: Int = 0
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 4
+    }
+    public func swiftFirst() -> Int { 10 }
+    public func swiftSecond() -> Int { 2 }
+}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_ready_prop_add = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("stored-property addition on hot-ready framework must return structured result");
+    assert!(
+        hot_ready_prop_add.requires_full_rebuild,
+        "adding a stored property on hot-ready MyFwSwiftBridge must require full rebuild: {hot_ready_prop_add:?}"
+    );
+    let ready_prop_reason = hot_ready_prop_add.rebuild_reason.as_deref().unwrap_or("");
+    assert!(
+        ready_prop_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && ready_prop_reason.contains("stored layout/cases changed")
+            && ready_prop_reason.contains("_$s4MyFw0aB11SwiftBridgeC"),
+        "expected hot-ready binary ABI stored-property reason naming MyFw.MyFwSwiftBridge, got: {ready_prop_reason}"
+    );
+
+    // Adding a retroactive protocol conformance bypasses the AST pre-guard and exercises the
+    // post-compile binary ABI verifier (`XCLOOM-HOT-ABI-CHANGED`) on the hot-ready framework.
+    fs::write(
+        repo.join("MyFw/Sources/MyFwSwift.swift"),
+        r#"import Foundation
+
+public protocol MyFwHotMarker {}
+
+@objc public class MyFwSwiftBridge: NSObject {
+    @objc public class func doubledBase() -> Int {
+        return MyObjC.baseValue() * 4
+    }
+    public func swiftFirst() -> Int { 10 }
+    public func swiftSecond() -> Int { 2 }
+}
+
+extension MyFwSwiftBridge: MyFwHotMarker {}
+
+public func myFwCombined() -> Int {
+    return MyObjC.baseValue() + MyFwSwiftBridge.doubledBase()
+}
+"#,
+    )
+    .unwrap();
+    let hot_ready_binary_abi = build_direct_hot_dylib(&DirectHotPatchOptions {
+        run: Default::default(),
+        work_dir: work_dir.clone(),
+        file_path: repo.join("MyFw/Sources/MyFwSwift.swift"),
+        scheme_or_target: None,
+        platform: Some("ios-simulator".into()),
+        out_dylib: None,
+        developer_dir: None,
+        team_id: String::new(),
+        signing_material: SigningMaterial::AdHoc,
+    })
+    .expect("conformance addition on hot-ready framework must return structured result");
+    assert!(
+        hot_ready_binary_abi.requires_full_rebuild,
+        "adding a protocol conformance on hot-ready MyFwSwiftBridge must require full rebuild: {hot_ready_binary_abi:?}"
+    );
+    let ready_bin_reason = hot_ready_binary_abi.rebuild_reason.as_deref().unwrap_or("");
+    assert!(
+        ready_bin_reason.contains("XCLOOM-HOT-ABI-CHANGED")
+            && ready_bin_reason.contains("new protocol conformance added")
+            && ready_bin_reason.contains("_$s4MyFw0aB11SwiftBridgeC"),
+        "expected hot-ready binary ABI conformance reason naming MyFw.MyFwSwiftBridge, got: {ready_bin_reason}"
+    );
 }
 
 #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
@@ -8674,6 +9734,7 @@ fn synthesized_c_modulemap_excluded_from_cas_and_regenerated_for_new_worktree() 
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags: Vec::new(),
         cxx_flags: Vec::new(),
@@ -8790,6 +9851,7 @@ fn synthesized_c_modulemap_downstream_cas_keys_match_across_worktrees() {
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: vec!["pkg::CLib".into()],
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags: Vec::new(),
         cxx_flags: Vec::new(),
@@ -8845,7 +9907,9 @@ fn synthesized_c_modulemap_downstream_cas_keys_match_across_worktrees() {
             hdr_dirs: std::slice::from_ref(&hdr_a),
             sorted_sources: &srcs_a,
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_dir_cache,
     )
@@ -8870,7 +9934,9 @@ fn synthesized_c_modulemap_downstream_cas_keys_match_across_worktrees() {
             hdr_dirs: std::slice::from_ref(&hdr_b),
             sorted_sources: &srcs_b,
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_dir_cache,
     )
@@ -8899,6 +9965,7 @@ fn synthesized_c_modulemap_downstream_cas_keys_match_across_worktrees() {
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -8920,6 +9987,7 @@ fn synthesized_c_modulemap_downstream_cas_keys_match_across_worktrees() {
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -9118,6 +10186,7 @@ fn spm_objc_compile_args_and_cas_key_include_fmodule_name() {
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags,
         cxx_flags: Vec::new(),
@@ -9295,7 +10364,9 @@ fn spm_objc_compile_args_and_cas_key_include_fmodule_name() {
             hdr_dirs: &[],
             sorted_sources: &srcs1,
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_dir_cache,
     )
@@ -9320,7 +10391,9 @@ fn spm_objc_compile_args_and_cas_key_include_fmodule_name() {
             hdr_dirs: &[],
             sorted_sources: &srcs2,
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_dir_cache,
     )
@@ -9523,6 +10596,7 @@ fn xcframework_inplace_mutation_invalidates_swift_spm_and_link_keys_and_link_pre
             xcframework_digests: &[d1],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -9556,6 +10630,7 @@ fn xcframework_inplace_mutation_invalidates_swift_spm_and_link_keys_and_link_pre
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags: Vec::new(),
         cxx_flags: Vec::new(),
@@ -9592,7 +10667,9 @@ fn xcframework_inplace_mutation_invalidates_swift_spm_and_link_keys_and_link_pre
             hdr_dirs: &[],
             sorted_sources: &[],
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_cache,
     )
@@ -9620,6 +10697,7 @@ fn xcframework_inplace_mutation_invalidates_swift_spm_and_link_keys_and_link_pre
             xcframework_digests: &[d2],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -9656,7 +10734,9 @@ fn xcframework_inplace_mutation_invalidates_swift_spm_and_link_keys_and_link_pre
             hdr_dirs: &[],
             sorted_sources: &[],
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_cache,
     )
@@ -9693,7 +10773,9 @@ fn xcframework_inplace_mutation_invalidates_swift_spm_and_link_keys_and_link_pre
             hdr_dirs: &[],
             sorted_sources: &[],
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_cache,
     )
@@ -9789,6 +10871,8 @@ fn application_extension_api_only_sets_flags_and_separates_swift_and_c_cas_keys(
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -9818,6 +10902,7 @@ fn application_extension_api_only_sets_flags_and_separates_swift_and_c_cas_keys(
         src: &pbx_c,
         triple: "arm64-apple-ios17.0-simulator",
         sdk_path: td.path(),
+        developer_dir: None,
         is_debug: true,
         is_appex: false,
         emit_debug_info: true,
@@ -9840,6 +10925,7 @@ fn application_extension_api_only_sets_flags_and_separates_swift_and_c_cas_keys(
         src: &pbx_c,
         triple: "arm64-apple-ios17.0-simulator",
         sdk_path: td.path(),
+        developer_dir: None,
         is_debug: true,
         is_appex: false,
         emit_debug_info: true,
@@ -9909,6 +10995,7 @@ fn application_extension_api_only_sets_flags_and_separates_swift_and_c_cas_keys(
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -9930,6 +11017,7 @@ fn application_extension_api_only_sets_flags_and_separates_swift_and_c_cas_keys(
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -9997,6 +11085,7 @@ fn spm_objc_compile_args_enable_fmodules_and_arc_and_reflect_in_cas_key() {
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags,
         cxx_flags: Vec::new(),
@@ -10161,7 +11250,9 @@ fn spm_objc_compile_args_enable_fmodules_and_arc_and_reflect_in_cas_key() {
                 hdr_dirs: &hdr_dirs,
                 sorted_sources: &sorted_srcs,
                 plugin_generated_swift: &[],
+                has_declared_resources: false,
             },
+            None,
             &stat_cache,
             &hdr_cache,
         )
@@ -10311,10 +11402,25 @@ let package = Package(
     }
 
     // 2. Once `SourcePackages/artifacts/binarydependencies/LibSignalFFI/LibSignalFFI.xcframework`
-    //    is materialized -> Eligible!
+    //    is materialized with a compatible iOS Simulator slice -> Eligible!
     let sp = td.path().join("SourcePackages");
-    fs::create_dir_all(
-        sp.join("artifacts/binarydependencies/LibSignalFFI/LibSignalFFI.xcframework"),
+    let xcf_dir = sp.join("artifacts/binarydependencies/LibSignalFFI/LibSignalFFI.xcframework");
+    let slice_dir = xcf_dir.join("ios-arm64_x86_64-simulator");
+    fs::create_dir_all(&slice_dir).unwrap();
+    fs::write(slice_dir.join("libSignalFFI.a"), b"!<arch>\n").unwrap();
+    fs::write(
+        xcf_dir.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundlePackageType</key><string>XFWK</string>
+<key>AvailableLibraries</key><array><dict>
+  <key>LibraryIdentifier</key><string>ios-arm64_x86_64-simulator</string>
+  <key>LibraryPath</key><string>libSignalFFI.a</string>
+  <key>SupportedArchitectures</key><array><string>arm64</string><string>x86_64</string></array>
+  <key>SupportedPlatform</key><string>ios</string>
+  <key>SupportedPlatformVariant</key><string>simulator</string>
+</dict></array>
+</dict></plist>"#,
     )
     .unwrap();
     let pre2 = preflight_direct_macos_eligibility(
@@ -10458,6 +11564,7 @@ fn spm_target_deployment_target_honors_package_platforms_and_clamps_floor() {
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         plugin_usages: Vec::new(),
         swift_language_mode: "5".into(),
         deployment_target: Some("13.0".into()),
@@ -10612,120 +11719,6 @@ fn dynamic_xcframework_incremental_staging_digest_and_signing_skip_guard() {
 }
 
 #[test]
-fn actool_asset_symbols_setting_and_cache_key_isolation() {
-    let td = tempfile::tempdir().unwrap();
-    let cat = td.path().join("Media.xcassets");
-    fs::create_dir_all(cat.join("label.colorset")).unwrap();
-    fs::write(
-        cat.join("label.colorset/Contents.json"),
-        br#"{"colors":[],"info":{"author":"xcode","version":1}}"#,
-    )
-    .unwrap();
-
-    let mut target = ResolvedPbxTarget {
-        id: "T1".into(),
-        name: "App".into(),
-        product_name: "App".into(),
-        module_name: "App".into(),
-        product_type: "com.apple.product-type.application".into(),
-        bundle_id: "dev.xcloom.app".into(),
-        marketing_version: "1.0".into(),
-        current_project_version: "1".into(),
-        deployment_target: "17.0".into(),
-        explicit_deployment_target: None,
-        infoplist_file: None,
-        info_plist_properties: plist::Dictionary::new(),
-        generate_infoplist: true,
-        code_sign_entitlements: None,
-        inline_entitlements: None,
-        bridging_header: None,
-        public_headers: Vec::new(),
-        private_headers: Vec::new(),
-        project_headers: Vec::new(),
-        prefix_header: None,
-        modulemap_file: None,
-        sources: Vec::new(),
-        header_search_dirs: Vec::new(),
-        resources: Vec::new(),
-        interface_builder_files: Vec::new(),
-        metal_sources: Vec::new(),
-        icon_bundles: Vec::new(),
-        core_data_models: Vec::new(),
-        core_data_mapping_models: Vec::new(),
-        intent_definitions: Vec::new(),
-        ml_models: Vec::new(),
-        scn_assets: Vec::new(),
-        sprite_atlases: Vec::new(),
-        build_rules: Vec::new(),
-        extra_build_rule_inputs: Vec::new(),
-        copy_files: Vec::new(),
-        legacy_target: None,
-        shell_script_phases: Vec::new(),
-        xcframeworks: Vec::new(),
-        system_frameworks: Vec::new(),
-        system_libraries: Vec::new(),
-        dependency_target_ids: Vec::new(),
-        dep_embed_subdirs: Default::default(),
-        dep_keep_headers: Default::default(),
-        swift_package_products: Vec::new(),
-        build_settings: BTreeMap::new(),
-        settings_diagnostics: Vec::new(),
-    };
-    assert!(target_generates_swift_asset_symbols(&target));
-    target.build_settings.insert(
-        "ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS".into(),
-        "NO".into(),
-    );
-    assert!(!target_generates_swift_asset_symbols(&target));
-    target.build_settings.insert(
-        "ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS".into(),
-        "0".into(),
-    );
-    assert!(!target_generates_swift_asset_symbols(&target));
-    target.build_settings.insert(
-        "ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS".into(),
-        "YES".into(),
-    );
-    assert!(target_generates_swift_asset_symbols(&target));
-
-    let fams = vec!["iphone".to_string()];
-    let k_with_syms = compute_actool_cache_key_with_symbols(
-        std::slice::from_ref(&cat),
-        td.path(),
-        None,
-        None,
-        None,
-        ApplePlatform::IosSimulator,
-        "17.0",
-        "16A242d",
-        &fams,
-        "en",
-        true,
-        None,
-    )
-    .unwrap();
-    let k_no_syms = compute_actool_cache_key_with_symbols(
-        std::slice::from_ref(&cat),
-        td.path(),
-        None,
-        None,
-        None,
-        ApplePlatform::IosSimulator,
-        "17.0",
-        "16A242d",
-        &fams,
-        "en",
-        false,
-        None,
-    )
-    .unwrap();
-    assert_ne!(
-        k_with_syms, k_no_syms,
-        "SwiftPM actool entries (no generated symbols) must not collide with Xcode target entries"
-    );
-}
-
-#[test]
 fn cached_synthesized_c_modulemap_shares_canonical_path_across_worktrees() {
     let td = tempfile::tempdir().unwrap();
     let shared_hdr = td
@@ -10793,6 +11786,7 @@ fn cached_synthesized_c_modulemap_shares_canonical_path_across_worktrees() {
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags: Vec::new(),
         cxx_flags: Vec::new(),
@@ -10907,6 +11901,7 @@ fn cross_worktree_cas_keys_match_for_sibling_local_spm_and_direct_build_headers(
             core_data_models: Vec::new(),
             core_data_mapping_models: Vec::new(),
             dependency_keys: Vec::new(),
+            has_unrepresented_host_deps: false,
             swift_flags: Vec::new(),
             c_flags: vec![format!("-I{}", sib_hdr.display())],
             cxx_flags: Vec::new(),
@@ -10947,7 +11942,9 @@ fn cross_worktree_cas_keys_match_for_sibling_local_spm_and_direct_build_headers(
             hdr_dirs: &h1,
             sorted_sources: &srcs1,
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_cache,
     )
@@ -10972,7 +11969,9 @@ fn cross_worktree_cas_keys_match_for_sibling_local_spm_and_direct_build_headers(
             hdr_dirs: &h2,
             sorted_sources: &srcs2,
             plugin_generated_swift: &[],
+            has_declared_resources: false,
         },
+        None,
         &stat_cache,
         &hdr_cache,
     )
@@ -11022,6 +12021,7 @@ fn cross_worktree_cas_keys_match_for_sibling_local_spm_and_direct_build_headers(
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -11043,6 +12043,7 @@ fn cross_worktree_cas_keys_match_for_sibling_local_spm_and_direct_build_headers(
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -11487,6 +12488,8 @@ fn product_types_app_clip_messages_xpc_and_ui_test_info_plist_and_layout_rules()
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -12036,6 +13039,7 @@ fn llvm_lto_mode_and_cas_key_isolation() {
                 xcframework_digests: &[],
                 llvm_lto: lto,
             },
+            None,
             &ctx,
         )
         .unwrap()
@@ -12100,6 +13104,7 @@ fn llvm_lto_mode_and_cas_key_isolation() {
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         swift_flags: Vec::new(),
         c_flags: Vec::new(),
         cxx_flags: Vec::new(),
@@ -12143,7 +13148,9 @@ fn llvm_lto_mode_and_cas_key_isolation() {
                 hdr_dirs: &[],
                 sorted_sources: &[],
                 plugin_generated_swift: &[],
+                has_declared_resources: false,
             },
+            None,
             &stat_cache,
             &hdr_cache,
         )
@@ -12238,6 +13245,8 @@ fn strip_style_and_deployment_postprocessing_semantics() {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -12390,6 +13399,8 @@ fn app_info_plist_ls_requires_iphoneos_follows_xcode_27_generated_plists() {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -12489,6 +13500,7 @@ fn asset_optimization_icon_resolution_and_bundle_resource_presence_checks() {
         &fams,
         "en",
         false,
+        false,
         None,
     )
     .unwrap();
@@ -12504,6 +13516,7 @@ fn asset_optimization_icon_resolution_and_bundle_resource_presence_checks() {
         &fams,
         "en",
         false,
+        false,
         Some("space"),
     )
     .unwrap();
@@ -12518,6 +13531,7 @@ fn asset_optimization_icon_resolution_and_bundle_resource_presence_checks() {
         "16A242d",
         &fams,
         "en",
+        false,
         false,
         Some("time"),
     )
@@ -12583,6 +13597,8 @@ fn asset_optimization_icon_resolution_and_bundle_resource_presence_checks() {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -12684,6 +13700,8 @@ fn simulator_embedded_entitlements_uses_faketeamid_when_team_unset_and_reads_tar
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
     };
@@ -13926,6 +14944,7 @@ fn actool_cache_key_distinguishes_rust_car_and_actool_backends() {
         &fams,
         "en",
         false,
+        false,
         None,
         "rust-car",
         None,
@@ -13942,6 +14961,7 @@ fn actool_cache_key_distinguishes_rust_car_and_actool_backends() {
         "16A242d",
         &fams,
         "en",
+        false,
         false,
         None,
         "actool",
@@ -14016,6 +15036,8 @@ fn apply_extra_build_settings_expands_inherited_without_clobbering_existing_flag
             dep_embed_subdirs: Default::default(),
             dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: base_settings,
             settings_diagnostics: Vec::new(),
         }],
@@ -14024,6 +15046,7 @@ fn apply_extra_build_settings_expands_inherited_without_clobbering_existing_flag
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: vec!["Debug".into()],
+        test_target_ids: BTreeMap::new(),
     };
 
     let mut extra = BTreeMap::new();
@@ -14184,6 +15207,8 @@ fn string_catalog_generate_symbols_setting_cache_key_and_cas_execution() {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -14261,6 +15286,8 @@ SWIFT
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: mock_tool.clone(),
         swift_frontend_bin: None,
@@ -14504,6 +15531,8 @@ printf 'OBJ' > "$out"
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: PathBuf::from("/usr/bin/true"),
         swift_frontend_bin: None,
@@ -14578,20 +15607,24 @@ printf 'OBJ' > "$out"
             has_cxx: false,
             has_objc: false,
             hot_entry: Some(spm_entry.clone()),
+            dynamic_framework_bundle: None,
+            dynamic_framework_product_name: None,
+            dynamic_framework_digest: None,
         },
     );
-    persist_app_hot_index(
-        &opts,
-        &repo,
-        &ctx,
-        Some(app_entry.clone()),
-        &BTreeMap::new(),
-        &spm_compiled,
-        (
+    persist_app_hot_index(PersistAppHotIndexSpec {
+        opts: &opts,
+        source_root: &repo,
+        ctx: &ctx,
+        proj_and_app: None,
+        main_hot_entry: Some(app_entry.clone()),
+        built_deps: &BTreeMap::new(),
+        spm_compiled: &spm_compiled,
+        app_paths: (
             &work_dir.join("DemoApp.app"),
             &work_dir.join("DemoApp.app/DemoApp"),
         ),
-    );
+    });
     let idx: DirectHotIndex =
         serde_json::from_str(&fs::read_to_string(work_dir.join("hot-index.json")).unwrap())
             .unwrap();
@@ -14604,7 +15637,14 @@ printf 'OBJ' > "$out"
         .base_flags
         .iter()
         .any(|f| f == "-enable-implicit-dynamic"));
-    assert_eq!(persisted_spm.app_bundle_path, work_dir.join("DemoApp.app"));
+    assert!(persisted_spm.app_bundle_path.as_os_str().is_empty());
+    assert_eq!(
+        persisted_spm.baseline_host_images,
+        vec![BaselineHostImage {
+            app_bundle_path: work_dir.join("DemoApp.app"),
+            executable_path: work_dir.join("DemoApp.app/DemoApp"),
+        }]
+    );
 }
 
 #[test]
@@ -14686,6 +15726,8 @@ done
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: mock_swiftc,
         swift_frontend_bin: None,
@@ -14775,6 +15817,8 @@ done
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
     };
@@ -14847,7 +15891,8 @@ done
         "local Swift compile must pass -index-store-path: {sw_args}"
     );
 
-    compile_c_file_cached_direct(
+    compile_c_file_cached_direct_for_target(
+        &target.name,
         &CCompileSpec {
             src: &c_src,
             source_root: &repo,
@@ -14907,7 +15952,8 @@ done
         &ctx_untrusted,
     )
     .unwrap();
-    compile_c_file_cached_direct(
+    compile_c_file_cached_direct_for_target(
+        &target.name,
         &CCompileSpec {
             src: &c_src,
             source_root: &repo,
@@ -15049,6 +16095,8 @@ fn perf_test_tc(root: &Path) -> MacosDirectToolchain {
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: PathBuf::from("/usr/bin/true"),
         swift_frontend_bin: None,
@@ -15136,6 +16184,7 @@ fn compute_swift_target_cache_key_fast_returns_exact_per_file_digests_and_length
             dep_frameworks_digest: None,
             xcframework_digests: &[],
         },
+        None,
         &ctx,
     )
     .unwrap();
@@ -15454,6 +16503,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
                     has_cxx: false,
                     pre_signed: false,
                     embedded_profile_bundle_id: None,
+                    embedded_dynamic_spm_frameworks: Vec::new(),
                     hot_entry: None,
                 },
             )
@@ -15501,6 +16551,9 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         has_cxx: false,
         has_objc: false,
         hot_entry: None,
+        dynamic_framework_bundle: None,
+        dynamic_framework_product_name: None,
+        dynamic_framework_digest: None,
     };
     let target = ResolvedPbxTarget {
         id: "APP".into(),
@@ -15548,6 +16601,8 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -15562,6 +16617,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: vec!["Debug".into()],
+        test_target_ids: BTreeMap::new(),
     };
     let inputs = TargetCompileInputs {
         device_families: vec!["iphone".into()],
@@ -15634,6 +16690,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         target: &target,
         proj: &proj,
         opts: &opts,
+        resolved_project_path: &opts.project_path,
         built_deps: &built_deps,
         built_watch_companions: &[],
         inputs: &inputs,
@@ -15657,7 +16714,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         app_cas_ctx: &ctx,
     };
 
-    let out = embed_app_nested_bundles(&spec, &layout).unwrap();
+    let out = embed_app_nested_bundles(&spec, &layout, &layout.exec_path).unwrap();
     assert!(out.nested_changed);
     assert!(!app_dir.join("Frameworks/Obsolete.framework").exists());
     assert_eq!(
@@ -15692,7 +16749,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         prev_bstate: &prev_bstate2,
         ..spec
     };
-    let out2 = embed_app_nested_bundles(&spec2, &layout).unwrap();
+    let out2 = embed_app_nested_bundles(&spec2, &layout, &layout.exec_path).unwrap();
     assert!(!out2.nested_changed);
     assert_eq!(out2.embedded_digests, out.embedded_digests);
 }
@@ -15765,6 +16822,7 @@ fn embed_app_nested_bundles_routes_explicit_extensions_copy_files_and_cleans_sta
             has_cxx: false,
             pre_signed: true,
             embedded_profile_bundle_id: None,
+            embedded_dynamic_spm_frameworks: Vec::new(),
             hot_entry: None,
         };
 
@@ -15874,6 +16932,7 @@ fn embed_app_nested_bundles_routes_explicit_extensions_copy_files_and_cleans_sta
         target: &target,
         proj: &proj,
         opts: &opts,
+        resolved_project_path: &opts.project_path,
         built_deps: &built_deps,
         built_watch_companions: &[],
         inputs: &inputs,
@@ -15897,7 +16956,7 @@ fn embed_app_nested_bundles_routes_explicit_extensions_copy_files_and_cleans_sta
         app_cas_ctx: &ctx,
     };
 
-    let out = embed_app_nested_bundles(&spec, &layout).unwrap();
+    let out = embed_app_nested_bundles(&spec, &layout, &layout.exec_path).unwrap();
     assert!(out.nested_changed);
     assert!(out.all_appex_presigned);
     assert!(
@@ -15994,6 +17053,8 @@ fn perf_test_empty_target(id: &str, name: &str, ptype: &str) -> ResolvedPbxTarge
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     }
@@ -16011,6 +17072,7 @@ fn perf_test_empty_project(root: &Path) -> PbxProject {
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: vec!["Debug".into()],
+        test_target_ids: BTreeMap::new(),
     }
 }
 
@@ -16105,6 +17167,7 @@ fn embed_conflicts_with_target_resources_catches_prev_bstate_pruning_and_flat_ne
         target: &target_moved,
         proj: &proj,
         opts: &opts,
+        resolved_project_path: &opts.project_path,
         built_deps: &built_deps,
         built_watch_companions: &[],
         inputs: &inputs,
@@ -16280,6 +17343,7 @@ fn stat_cache_invalidated_by_cocoapods_build_rules_and_legacy_target_runners() {
     let env_cp = ScriptPhaseEnv {
         target: &cp_target,
         source_root: &src_root,
+        project_path: None,
         target_work_dir: &work_dir,
         products_dir: &products_dir,
         bundle_dir: &bundle_dir,
@@ -16399,7 +17463,7 @@ fn stat_cache_invalidated_by_cocoapods_build_rules_and_legacy_target_runners() {
         MacosDirectBuildOptions::new(src_root.clone(), work_dir.clone(), td.path().join("cas"));
     opts.allow_untrusted_plugins = true;
     opts.allow_run_scripts = true;
-    build_legacy_target_direct(&legacy_target, &proj, &opts, &ctx).unwrap();
+    build_legacy_target_direct(&legacy_target, &proj, &opts.project_path, &opts, &ctx).unwrap();
     let (_, h_leg_after) = stat_cache.hash_file(&legacy_out).unwrap();
     assert_ne!(
         h_leg_before, h_leg_after,
@@ -16554,4 +17618,719 @@ targets:
         "Release WMO build with local index store must emit real index units under {}",
         units_dir.display()
     );
+}
+
+#[test]
+fn preflight_build_and_test_handle_multiplatform_and_incompatible_xcframeworks() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("ReaderRepo");
+    let xp = repo.join("Reader.xcodeproj");
+    let sp = td.path().join("SourcePackages");
+    fs::create_dir_all(&xp).unwrap();
+    fs::create_dir_all(repo.join("Sources")).unwrap();
+    fs::create_dir_all(repo.join("Tests")).unwrap();
+    fs::write(repo.join("Sources/App.swift"), "public struct App {}\n").unwrap();
+    fs::write(
+        repo.join("Tests/AppTests.swift"),
+        "import XCTest\nfinal class AppTests: XCTestCase {}\n",
+    )
+    .unwrap();
+
+    // Real macOS-only Sparkle.xcframework (both as pre-seeded SPM binary artifact and local copy).
+    let write_macos_only_sparkle = |xcf_root: &Path| {
+        let fw = xcf_root.join("macos-arm64_x86_64/Sparkle.framework/Versions/B");
+        fs::create_dir_all(&fw).unwrap();
+        fs::write(fw.join("Sparkle"), b"stub").unwrap();
+        fs::write(
+            xcf_root.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundlePackageType</key><string>XFWK</string>
+<key>AvailableLibraries</key><array><dict>
+  <key>BinaryPath</key><string>Sparkle.framework/Versions/B/Sparkle</string>
+  <key>LibraryIdentifier</key><string>macos-arm64_x86_64</string>
+  <key>LibraryPath</key><string>Sparkle.framework</string>
+  <key>SupportedArchitectures</key><array><string>arm64</string><string>x86_64</string></array>
+  <key>SupportedPlatform</key><string>macos</string>
+</dict></array>
+</dict></plist>"#,
+        )
+        .unwrap();
+    };
+    let sp_sparkle_chk = sp.join("checkouts/Sparkle");
+    fs::create_dir_all(&sp_sparkle_chk).unwrap();
+    fs::write(
+        sp_sparkle_chk.join("Package.swift"),
+        r#"// swift-tools-version: 5.3
+import PackageDescription
+let package = Package(
+    name: "Sparkle",
+    platforms: [.macOS(.v10_13)],
+    products: [.library(name: "Sparkle", targets: ["Sparkle"])],
+    targets: [.binaryTarget(name: "Sparkle", url: "https://example.com/Sparkle.zip", checksum: "abc")]
+)
+"#,
+    )
+    .unwrap();
+    write_macos_only_sparkle(&sp.join("artifacts/sparkle/Sparkle/Sparkle.xcframework"));
+    let vendor_xcf = repo.join("Vendor/Sparkle.xcframework");
+    write_macos_only_sparkle(&vendor_xcf);
+
+    // Case 1: NetNewsWire shape — macOS `Reader` (declared first, links Sparkle) and iOS `Reader-iOS`
+    // both set `PRODUCT_NAME = Reader`; `Reader-iOSTests` targets `Reader-iOS`.
+    let nnw_pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		ROOT = {
+			isa = PBXProject;
+			attributes = {
+				TargetAttributes = {
+					T_IOS_T = { TestTargetID = T_IOS; };
+					T_MAC_T = { TestTargetID = T_MAC; };
+				};
+			};
+			buildConfigurationList = P_CL;
+			mainGroup = GRP;
+			packageReferences = ( R_SP );
+			targets = ( T_MAC, T_MAC_T, T_IOS, T_IOS_T );
+		};
+		GRP = { isa = PBXGroup; children = ( F_APP, F_TST ); sourceTree = "<group>"; };
+		F_APP = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/App.swift; sourceTree = "<group>"; };
+		F_TST = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/AppTests.swift; sourceTree = "<group>"; };
+		BF_A1 = { isa = PBXBuildFile; fileRef = F_APP; };
+		BF_A2 = { isa = PBXBuildFile; fileRef = F_APP; };
+		BF_T1 = { isa = PBXBuildFile; fileRef = F_TST; };
+		BF_T2 = { isa = PBXBuildFile; fileRef = F_TST; };
+		R_SP = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/sparkle-project/Sparkle"; };
+		PD_SP = { isa = XCSwiftPackageProductDependency; package = R_SP; productName = Sparkle; };
+		BF_SP = { isa = PBXBuildFile; productRef = PD_SP; };
+		PH_MAC_S = { isa = PBXSourcesBuildPhase; files = ( BF_A1 ); };
+		PH_MAC_F = { isa = PBXFrameworksBuildPhase; files = ( BF_SP ); };
+		PH_IOS_S = { isa = PBXSourcesBuildPhase; files = ( BF_A2 ); };
+		PH_MACT_S = { isa = PBXSourcesBuildPhase; files = ( BF_T1 ); };
+		PH_IOST_S = { isa = PBXSourcesBuildPhase; files = ( BF_T2 ); };
+		DEP_MAC = { isa = PBXTargetDependency; target = T_MAC; };
+		DEP_IOS = { isa = PBXTargetDependency; target = T_IOS; };
+		T_MAC = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_MAC;
+			buildPhases = ( PH_MAC_S, PH_MAC_F );
+			dependencies = ();
+			name = Reader;
+			packageProductDependencies = ( PD_SP );
+			productName = Reader;
+			productType = "com.apple.product-type.application";
+		};
+		T_MAC_T = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_MACT;
+			buildPhases = ( PH_MACT_S );
+			dependencies = ( DEP_MAC );
+			name = ReaderTests;
+			productName = ReaderTests;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		T_IOS = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_IOS;
+			buildPhases = ( PH_IOS_S );
+			dependencies = ();
+			name = "Reader-iOS";
+			productName = Reader;
+			productType = "com.apple.product-type.application";
+		};
+		T_IOS_T = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_IOST;
+			buildPhases = ( PH_IOST_S );
+			dependencies = ( DEP_IOS );
+			name = "Reader-iOSTests";
+			productName = "Reader-iOSTests";
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		P_CFG = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = io.xcloom.reader; GENERATE_INFOPLIST_FILE = YES; }; name = Debug; };
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; };
+		CFG_MAC = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = Reader; SDKROOT = macosx; }; name = Debug; };
+		CL_MAC = { isa = XCConfigurationList; buildConfigurations = ( CFG_MAC ); defaultConfigurationName = Debug; };
+		CFG_MACT = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = ReaderTests; SDKROOT = macosx; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Reader.app/Contents/MacOS/Reader"; }; name = Debug; };
+		CL_MACT = { isa = XCConfigurationList; buildConfigurations = ( CFG_MACT ); defaultConfigurationName = Debug; };
+		CFG_IOS = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = Reader; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; }; name = Debug; };
+		CL_IOS = { isa = XCConfigurationList; buildConfigurations = ( CFG_IOS ); defaultConfigurationName = Debug; };
+		CFG_IOST = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = "Reader-iOSTests"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Reader.app/Reader"; }; name = Debug; };
+		CL_IOST = { isa = XCConfigurationList; buildConfigurations = ( CFG_IOST ); defaultConfigurationName = Debug; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    fs::write(xp.join("project.pbxproj"), nnw_pbx).unwrap();
+
+    assert_eq!(
+        preflight_direct_macos_test_eligibility(
+            &repo,
+            None,
+            "Reader-iOSTests",
+            ApplePlatform::IosSimulator,
+            std::slice::from_ref(&sp),
+            true,
+            None,
+        ),
+        DirectAutoPreflight::Eligible {
+            project_kind: LinuxProjectKind::XcodeProj
+        },
+        "iOS test target must resolve Reader-iOS host app and stay Eligible without touching macOS-only Sparkle"
+    );
+    assert_eq!(
+        preflight_direct_macos_test_eligibility(
+            &repo,
+            None,
+            "ReaderTests",
+            ApplePlatform::MacOs,
+            std::slice::from_ref(&sp),
+            true,
+            None,
+        ),
+        DirectAutoPreflight::Eligible {
+            project_kind: LinuxProjectKind::XcodeProj
+        },
+        "macOS test target must resolve Reader host app and validate Sparkle's macOS slice cleanly"
+    );
+
+    // Case 2: Single multiplatform app + test target linking Vendor/Sparkle.xcframework WITH
+    // `platformFilters = (macos,)` -> Eligible on both iOS Simulator and macOS.
+    let write_direct_xcf_pbx = |platform_filter_attr: &str| {
+        let pbx = format!(
+            r#"// !$*UTF8*$!
+{{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {{
+		ROOT = {{
+			isa = PBXProject;
+			buildConfigurationList = P_CL;
+			mainGroup = GRP;
+			targets = ( T_APP, T_TST );
+		}};
+		GRP = {{ isa = PBXGroup; children = ( F_APP, F_TST, F_XCF ); sourceTree = "<group>"; }};
+		F_APP = {{ isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/App.swift; sourceTree = "<group>"; }};
+		F_TST = {{ isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/AppTests.swift; sourceTree = "<group>"; }};
+		F_XCF = {{ isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Vendor/Sparkle.xcframework; sourceTree = "<group>"; }};
+		BF_APP = {{ isa = PBXBuildFile; fileRef = F_APP; }};
+		BF_TST = {{ isa = PBXBuildFile; fileRef = F_TST; }};
+		BF_XCF_A = {{ isa = PBXBuildFile; fileRef = F_XCF; {platform_filter_attr} }};
+		BF_XCF_T = {{ isa = PBXBuildFile; fileRef = F_XCF; {platform_filter_attr} }};
+		PH_AS = {{ isa = PBXSourcesBuildPhase; files = ( BF_APP ); }};
+		PH_AF = {{ isa = PBXFrameworksBuildPhase; files = ( BF_XCF_A ); }};
+		PH_TS = {{ isa = PBXSourcesBuildPhase; files = ( BF_TST ); }};
+		PH_TF = {{ isa = PBXFrameworksBuildPhase; files = ( BF_XCF_T ); }};
+		T_APP = {{
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_APP;
+			buildPhases = ( PH_AS, PH_AF );
+			dependencies = ();
+			name = DirectXcfApp;
+			productName = DirectXcfApp;
+			productType = "com.apple.product-type.application";
+		}};
+		T_TST = {{
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_TST;
+			buildPhases = ( PH_TS, PH_TF );
+			dependencies = ();
+			name = DirectXcfTests;
+			productName = DirectXcfTests;
+			productType = "com.apple.product-type.bundle.unit-test";
+		}};
+		P_CFG = {{ isa = XCBuildConfiguration; buildSettings = {{ PRODUCT_BUNDLE_IDENTIFIER = io.xcloom.dxcf; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; }}; name = Debug; }};
+		P_CL = {{ isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; }};
+		CFG_APP = {{ isa = XCBuildConfiguration; buildSettings = {{ PRODUCT_NAME = DirectXcfApp; }}; name = Debug; }};
+		CL_APP = {{ isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; }};
+		CFG_TST = {{ isa = XCBuildConfiguration; buildSettings = {{ PRODUCT_NAME = DirectXcfTests; }}; name = Debug; }};
+		CL_TST = {{ isa = XCConfigurationList; buildConfigurations = ( CFG_TST ); defaultConfigurationName = Debug; }};
+	}};
+	rootObject = ROOT;
+}}
+"#
+        );
+        fs::write(xp.join("project.pbxproj"), pbx).unwrap();
+    };
+
+    write_direct_xcf_pbx("platformFilters = ( macos, );");
+    assert_eq!(
+        preflight_direct_macos_eligibility(
+            &repo,
+            None,
+            "DirectXcfApp",
+            ApplePlatform::IosSimulator,
+            "Debug",
+            "build",
+            false,
+            false,
+            false,
+            &[],
+        ),
+        DirectAutoPreflight::Eligible {
+            project_kind: LinuxProjectKind::XcodeProj
+        },
+        "macos-filtered direct .xcframework must be Eligible on ios-simulator build"
+    );
+    assert_eq!(
+        preflight_direct_macos_test_eligibility(
+            &repo,
+            None,
+            "DirectXcfTests",
+            ApplePlatform::IosSimulator,
+            &[],
+            true,
+            None,
+        ),
+        DirectAutoPreflight::Eligible {
+            project_kind: LinuxProjectKind::XcodeProj
+        },
+        "macos-filtered direct .xcframework must be Eligible on ios-simulator test"
+    );
+    assert_eq!(
+        preflight_direct_macos_eligibility(
+            &repo,
+            None,
+            "DirectXcfApp",
+            ApplePlatform::MacOs,
+            "Debug",
+            "build",
+            false,
+            false,
+            false,
+            &[],
+        ),
+        DirectAutoPreflight::Eligible {
+            project_kind: LinuxProjectKind::XcodeProj
+        },
+        "macos-filtered direct .xcframework must be Eligible on macOS build"
+    );
+
+    // Case 2b: Test preflight derives target_arch from vcfg.build_settings (matching tests_build.rs).
+    // With an arm64/x86_64 macOS Sparkle.xcframework, requesting ARCHS=arm64e on macOS must fail
+    // closed to Fallback, whereas default host arch is Eligible.
+    let mut arm64e_cfg = xcloom_core::config::XCLoomRepoConfig::default();
+    arm64e_cfg
+        .build_settings
+        .insert("ARCHS".into(), "arm64e".into());
+    match preflight_direct_macos_test_eligibility_with_specs(
+        &repo,
+        Some(&arm64e_cfg),
+        "DirectXcfTests",
+        ApplePlatform::MacOs,
+        &[],
+        true,
+        None,
+        &[],
+        &std::collections::BTreeSet::new(),
+        None,
+        None,
+    ) {
+        DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("no compatible slice") && reason.contains("arm64e"),
+                "test preflight must use vcfg ARCHS=arm64e for xcframework slice check: {reason}"
+            );
+        }
+        other => {
+            panic!(
+                "expected test preflight Fallback for ARCHS=arm64e on arm64/x86_64 xcf, got {other:?}"
+            )
+        }
+    }
+
+    // Case 3: Unconditionally linked macOS-only .xcframework on iOS Simulator ->
+    // BOTH build preflight and test preflight return `Fallback` (for `--engine auto`),
+    // while explicit `build_macos_direct_tests` (`--engine direct`) fails closed with a clear
+    // `no compatible slice` diagnostic!
+    write_direct_xcf_pbx("");
+    match preflight_direct_macos_eligibility(
+        &repo,
+        None,
+        "DirectXcfApp",
+        ApplePlatform::IosSimulator,
+        "Debug",
+        "build",
+        false,
+        false,
+        false,
+        &[],
+    ) {
+        DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("no compatible slice") && reason.contains("Sparkle.xcframework"),
+                "build preflight fallback must explain missing slice: {reason}"
+            );
+        }
+        other => {
+            panic!("expected build preflight Fallback on incompatible xcframework, got {other:?}")
+        }
+    }
+    match preflight_direct_macos_test_eligibility(
+        &repo,
+        None,
+        "DirectXcfTests",
+        ApplePlatform::IosSimulator,
+        &[],
+        true,
+        None,
+    ) {
+        DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("no compatible slice") && reason.contains("Sparkle.xcframework"),
+                "test preflight fallback must explain missing slice: {reason}"
+            );
+        }
+        other => {
+            panic!("expected test preflight Fallback on incompatible xcframework, got {other:?}")
+        }
+    }
+
+    // Explicit direct-engine xcframework resolution must fail closed with the same diagnostic.
+    let direct_err = crate::xcframework::resolve_xcframework_slice(
+        &repo.join("Vendor/Sparkle.xcframework"),
+        ApplePlatform::IosSimulator,
+        "arm64",
+    )
+    .expect_err("explicit direct xcframework resolution must fail closed on missing slice");
+    let direct_err_msg = format!("{direct_err:#}");
+    assert!(
+        direct_err_msg.contains("no compatible slice")
+            && direct_err_msg.contains("Sparkle.xcframework"),
+        "direct slice error must cite missing slice clearly, got: {direct_err_msg}"
+    );
+}
+
+/// T1 oracle: verifies explicit `--engine direct` (`build_macos_direct_tests`) fails closed with
+/// a clear missing-slice error when a target unconditionally links a macOS-only `.xcframework`
+/// on iOS Simulator. Covered by `t1-macos-oracles` (`--features oracle-tests`).
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn direct_test_build_fails_closed_on_incompatible_xcframework_slice() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("DirectXcfOracleRepo");
+    let xp = repo.join("DirectXcf.xcodeproj");
+    fs::create_dir_all(&xp).unwrap();
+    fs::create_dir_all(repo.join("Sources")).unwrap();
+    fs::create_dir_all(repo.join("Tests")).unwrap();
+    fs::write(repo.join("Sources/App.swift"), "public struct App {}\n").unwrap();
+    fs::write(
+        repo.join("Tests/AppTests.swift"),
+        "import XCTest\nfinal class AppTests: XCTestCase {}\n",
+    )
+    .unwrap();
+
+    let xcf_root = repo.join("Vendor/Sparkle.xcframework");
+    let slice_fw = xcf_root.join("macos-arm64/Sparkle.framework");
+    fs::create_dir_all(&slice_fw).unwrap();
+    fs::write(slice_fw.join("Sparkle"), b"\xCF\xFA\xED\xFE").unwrap();
+    fs::write(
+        xcf_root.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>AvailableLibraries</key>
+  <array><dict>
+    <key>BinaryPath</key><string>Sparkle.framework/Sparkle</string>
+    <key>LibraryIdentifier</key><string>macos-arm64</string>
+    <key>LibraryPath</key><string>Sparkle.framework</string>
+    <key>SupportedArchitectures</key><array><string>arm64</string></array>
+    <key>SupportedPlatform</key><string>macos</string>
+  </dict></array>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		ROOT = { isa = PBXProject; buildConfigurationList = P_CL; mainGroup = GRP; targets = ( T_APP, T_TST ); };
+		GRP = { isa = PBXGroup; children = ( F_APP, F_TST, F_XCF ); sourceTree = "<group>"; };
+		F_APP = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/App.swift; sourceTree = "<group>"; };
+		F_TST = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/AppTests.swift; sourceTree = "<group>"; };
+		F_XCF = { isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Vendor/Sparkle.xcframework; sourceTree = "<group>"; };
+		BF_APP = { isa = PBXBuildFile; fileRef = F_APP; };
+		BF_TST = { isa = PBXBuildFile; fileRef = F_TST; };
+		BF_XCF = { isa = PBXBuildFile; fileRef = F_XCF; };
+		PH_AS = { isa = PBXSourcesBuildPhase; files = ( BF_APP ); };
+		PH_TS = { isa = PBXSourcesBuildPhase; files = ( BF_TST ); };
+		PH_TF = { isa = PBXFrameworksBuildPhase; files = ( BF_XCF ); };
+		T_APP = { isa = PBXNativeTarget; buildConfigurationList = CL_APP; buildPhases = ( PH_AS ); dependencies = (); name = DirectXcfApp; productName = DirectXcfApp; productType = "com.apple.product-type.application"; };
+		T_TST = { isa = PBXNativeTarget; buildConfigurationList = CL_TST; buildPhases = ( PH_TS, PH_TF ); dependencies = (); name = DirectXcfTests; productName = DirectXcfTests; productType = "com.apple.product-type.bundle.unit-test"; };
+		P_CFG = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = io.xcloom.dxcf; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; }; name = Debug; };
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; };
+		CFG_APP = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = DirectXcfApp; }; name = Debug; };
+		CL_APP = { isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; };
+		CFG_TST = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = DirectXcfTests; }; name = Debug; };
+		CL_TST = { isa = XCConfigurationList; buildConfigurations = ( CFG_TST ); defaultConfigurationName = Debug; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    fs::write(xp.join("project.pbxproj"), pbx).unwrap();
+
+    let mut direct_test_opts = MacosDirectTestBuildOptions::new(
+        &repo,
+        td.path().join("direct-work"),
+        td.path().join("direct-cache"),
+    );
+    direct_test_opts.platform = ApplePlatform::IosSimulator;
+    direct_test_opts.scheme_or_target = Some("DirectXcfTests".into());
+    let direct_err = build_macos_direct_tests(&direct_test_opts)
+        .expect_err("explicit --engine direct test build must fail closed on missing slice");
+    let direct_err_msg = format!("{direct_err:#}");
+    assert!(
+        direct_err_msg.contains("no compatible slice")
+            && direct_err_msg.contains("Sparkle.xcframework"),
+        "direct test build error must cite missing slice clearly, got: {direct_err_msg}"
+    );
+}
+
+/// T1 oracle: compiles a Swift 6 Release iOS Simulator hosted test bundle importing a host app
+/// whose bridging header `#import`s a header from a nested synchronized subfolder. Covered by
+/// `t1-macos-oracles` (`--features oracle-tests`).
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn hosted_test_inherits_host_app_bridging_header_search_dirs() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("BridgedHostRepo");
+    let xp = repo.join("BridgedHost.xcodeproj");
+    fs::create_dir_all(&xp).unwrap();
+    fs::create_dir_all(repo.join("App/UIKit Extensions")).unwrap();
+    fs::create_dir_all(repo.join("Tests")).unwrap();
+
+    fs::write(
+        repo.join("App/UIKit Extensions/WidgetHelper.h"),
+        "typedef struct { int value; } XcloomBridgedBox;\nstatic inline XcloomBridgedBox xcloom_make_box(void) { XcloomBridgedBox b = { 42 }; return b; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("App/BridgedHost-Bridging-Header.h"),
+        "#import \"WidgetHelper.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("App/Main.swift"),
+        r#"import Foundation
+@main
+struct AppMain {
+    static func main() {}
+    static func makeBox() -> XcloomBridgedBox { xcloom_make_box() }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("App/Extra.swift"),
+        "struct ExtraHelper { static let tag = 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Tests/HostTests.swift"),
+        r#"import XCTest
+@testable import BridgedHost
+final class HostTests: XCTestCase {
+    func testAnswer() {
+        XCTAssertEqual(AppMain.makeBox().value, 42)
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Tests/SecondTests.swift"),
+        "import XCTest\nfinal class SecondTests: XCTestCase {}\n",
+    )
+    .unwrap();
+
+    let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+		ROOT = {
+			isa = PBXProject;
+			attributes = {
+				TargetAttributes = {
+					T_TST = { TestTargetID = T_APP; };
+				};
+			};
+			buildConfigurationList = P_CL;
+			mainGroup = GRP;
+			targets = ( T_APP, T_TST );
+		};
+		GRP = { isa = PBXGroup; children = ( SYNC_APP, F_TST, F_TST2 ); sourceTree = "<group>"; };
+		SYNC_APP = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		F_TST = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/HostTests.swift; sourceTree = "<group>"; };
+		F_TST2 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/SecondTests.swift; sourceTree = "<group>"; };
+		BF_TST = { isa = PBXBuildFile; fileRef = F_TST; };
+		BF_TST2 = { isa = PBXBuildFile; fileRef = F_TST2; };
+		PH_AS = { isa = PBXSourcesBuildPhase; files = (); };
+		PH_TS = { isa = PBXSourcesBuildPhase; files = ( BF_TST, BF_TST2 ); };
+		DEP_APP = { isa = PBXTargetDependency; target = T_APP; };
+		T_APP = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_APP;
+			buildPhases = ( PH_AS );
+			dependencies = ();
+			fileSystemSynchronizedGroups = ( SYNC_APP );
+			name = BridgedHost;
+			productName = BridgedHost;
+			productType = "com.apple.product-type.application";
+		};
+		T_TST = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_TST;
+			buildPhases = ( PH_TS );
+			dependencies = ( DEP_APP );
+			name = BridgedHostTests;
+			productName = BridgedHostTests;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		P_CFG = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = io.xcloom.bridgedhost;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Release; };
+		CFG_APP = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = BridgedHost;
+				ENABLE_TESTABILITY = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OBJC_BRIDGING_HEADER = "App/BridgedHost-Bridging-Header.h";
+			};
+			name = Release;
+		};
+		CL_APP = { isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Release; };
+		CFG_TST = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = BridgedHostTests;
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/BridgedHost.app/BridgedHost";
+			};
+			name = Release;
+		};
+		CL_TST = { isa = XCConfigurationList; buildConfigurations = ( CFG_TST ); defaultConfigurationName = Release; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    fs::write(xp.join("project.pbxproj"), pbx).unwrap();
+
+    let mut opts =
+        MacosDirectTestBuildOptions::new(&repo, td.path().join("work"), td.path().join("cache"));
+    opts.platform = ApplePlatform::IosSimulator;
+    opts.configuration = "Release".into();
+    opts.scheme_or_target = Some("BridgedHostTests".into());
+    let built = build_macos_direct_tests(&opts).unwrap_or_else(|e| {
+        panic!("hosted test importing host app with nested bridging-header include must compile: {e:#}")
+    });
+    assert_eq!(built.bundles.len(), 1);
+    assert!(built.bundles[0].xctest_executable_path.is_file());
+}
+
+#[test]
+fn resolve_direct_signing_plan_adhoc_inspect_skips_profile_search_dirs_and_explicit_profile() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let xp = repo.join("Demo.xcodeproj");
+    fs::create_dir_all(&xp).unwrap();
+    let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		ROOT = {
+			isa = PBXProject;
+			buildConfigurationList = P_CL;
+			mainGroup = G_MAIN;
+			targets = ( T_APP );
+		};
+		G_MAIN = { isa = PBXGroup; children = (); sourceTree = "<group>"; };
+		T_APP = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_APP;
+			buildPhases = ();
+			dependencies = ();
+			name = Demo;
+			productName = Demo;
+			productType = "com.apple.product-type.application";
+		};
+		P_CFG = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.demo;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; };
+		CFG_APP = {
+			isa = XCBuildConfiguration;
+			buildSettings = { PRODUCT_NAME = Demo; };
+			name = Debug;
+		};
+		CL_APP = { isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    let pbx_path = xp.join("project.pbxproj");
+    fs::write(&pbx_path, pbx).unwrap();
+    let proj = crate::pbxproj_build::PbxProject::parse_xcodeproj(&pbx_path, "Debug").unwrap();
+    let app_target = &proj.targets[0];
+
+    let search_dir = td.path().join("host-profiles");
+    fs::create_dir_all(&search_dir).unwrap();
+    let host_prof = search_dir.join("host.mobileprovision");
+    write_test_mobileprovision_cms(&host_prof, "TESTTEAM99", "com.example.demo", true, &[]);
+    let explicit_prof = td.path().join("explicit.mobileprovision");
+    write_test_mobileprovision_cms(&explicit_prof, "TESTTEAM99", "com.example.demo", true, &[]);
+
+    let mut opts =
+        MacosDirectBuildOptions::new(&repo, td.path().join("work"), td.path().join("cas"));
+    opts.platform = ApplePlatform::Ios;
+    opts.team_id = "TESTTEAM99".into();
+    opts.profile_path = Some(explicit_prof);
+    opts.profile_search_dirs = vec![search_dir];
+    opts.adhoc_inspect = true;
+    opts.code_sign = true;
+
+    let plan =
+        super::signing::resolve_direct_signing_plan(&opts, app_target, &[app_target], &[], &proj)
+            .expect("adhoc_inspect signing plan must succeed");
+    assert!(
+        plan.candidate_profiles.is_empty(),
+        "adhoc_inspect must not scan profile_search_dirs"
+    );
+    assert!(
+        plan.explicit_main_profile.is_none(),
+        "adhoc_inspect must not attach an explicit provisioning profile"
+    );
+
+    // Control: non-adhoc_inspect with `code_sign: false` preserves profile discovery.
+    opts.adhoc_inspect = false;
+    opts.code_sign = false;
+    let plan_no_sign =
+        super::signing::resolve_direct_signing_plan(&opts, app_target, &[app_target], &[], &proj)
+            .expect("code_sign=false signing plan must succeed");
+    assert_eq!(plan_no_sign.candidate_profiles.len(), 2);
+    assert!(plan_no_sign.explicit_main_profile.is_some());
 }

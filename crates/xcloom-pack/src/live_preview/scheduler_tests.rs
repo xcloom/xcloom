@@ -17,6 +17,7 @@ fn policy() -> SchedulerPolicy {
         full_rebuild_quiet_ms: 3_000,
         max_auto_full_rebuilds: 2,
         manual_apply: false,
+        resource_hot_routing: false,
     }
 }
 
@@ -960,4 +961,191 @@ fn auto_mode_pauses_full_rebuild_retries_after_failure_until_next_edit() {
         [SchedAction::StartFullRebuild { epoch: 2, .. }]
     ));
     assert_eq!(st.auto_full_rebuilds, 2);
+}
+
+#[test]
+fn compile_failure_retains_mixed_resource_and_surfaces_fallback_on_resource_only_failure() {
+    let p = SchedulerPolicy {
+        resource_hot_routing: true,
+        ..policy()
+    };
+    let st = SchedulerState::default();
+    let (st, _) = step(
+        st,
+        SchedEvent::FsBatch {
+            files: vec![
+                swift(0),
+                entry("App/en.lproj/Localizable.strings", FileChangeKind::Modified),
+            ],
+        },
+        &p,
+        0,
+    );
+    let (st, a) = step(st, SchedEvent::Tick { load_1m: None }, &p, 200);
+    let SchedAction::StartCompile { epoch: ep1, .. } = a[0] else {
+        panic!("expected StartCompile: {a:?}");
+    };
+    // Mixed batch fails compile -> resource file is retained in `dirty` (not silently dropped).
+    let (st, _) = step(
+        st,
+        SchedEvent::CompileFinished {
+            epoch: ep1,
+            result: CompileResult::Failed,
+        },
+        &p,
+        250,
+    );
+    assert!(
+        st.dirty.contains_key("App/en.lproj/Localizable.strings"),
+        "mixed-batch compile failure must preserve pending resource edit"
+    );
+    assert_eq!(st.phase, Phase::Debouncing);
+
+    // Next debounce compiles the retained resource-only batch.
+    let (st, a) = step(st, SchedEvent::Tick { load_1m: None }, &p, 500);
+    let SchedAction::StartCompile {
+        epoch: ep2,
+        ref batch,
+        ..
+    } = a[0]
+    else {
+        panic!("expected StartCompile for retained resource: {a:?}");
+    };
+    assert_eq!(batch.files.len(), 1);
+    assert_eq!(batch.files[0].rel_path, "App/en.lproj/Localizable.strings");
+
+    // If the resource-only compile fails, fallback rebuild state is surfaced cleanly without
+    // spinning an auto-rebuild loop.
+    let (st, a) = step(
+        st,
+        SchedEvent::CompileFinished {
+            epoch: ep2,
+            result: CompileResult::Failed,
+        },
+        &p,
+        550,
+    );
+    assert!(
+        a.iter().any(|act| matches!(
+            act,
+            SchedAction::FullRebuildPending { reasons, .. }
+                if reasons.iter().any(|r| r == "App/en.lproj/Localizable.strings")
+        )),
+        "resource-only compile failure must announce FullRebuildPending: {a:?}"
+    );
+    assert!(st.full_rebuild_wait_for_change);
+    assert_eq!(st.phase, Phase::Idle);
+}
+
+#[test]
+fn mixed_batch_resource_staging_failure_preserves_swift_edits_without_spin() {
+    let p = SchedulerPolicy {
+        resource_hot_routing: true,
+        ..policy()
+    };
+    let st = SchedulerState::default();
+    let (st, _) = step(
+        st,
+        SchedEvent::FsBatch {
+            files: vec![
+                swift(0),
+                entry("App/en.lproj/Localizable.strings", FileChangeKind::Modified),
+            ],
+        },
+        &p,
+        0,
+    );
+    let (st, a) = step(st, SchedEvent::Tick { load_1m: None }, &p, 200);
+    let SchedAction::StartCompile { epoch: ep1, .. } = a[0] else {
+        panic!("expected StartCompile: {a:?}");
+    };
+    // Mixed batch fails during resource staging BEFORE Swift compiled: Swift edit MUST stay in
+    // `dirty` while the broken resource moves to `full_rebuild_pending` with wait_for_change.
+    let (st, a) = step(
+        st,
+        SchedEvent::CompileFinished {
+            epoch: ep1,
+            result: CompileResult::ResourceFailed,
+        },
+        &p,
+        250,
+    );
+    assert!(
+        st.dirty.contains_key("Sources/V0.swift"),
+        "resource staging failure in mixed batch must preserve Swift edits"
+    );
+    assert!(
+        !st.dirty.contains_key("App/en.lproj/Localizable.strings"),
+        "broken resource must not stay in dirty to spin-loop"
+    );
+    assert!(st
+        .full_rebuild_pending
+        .contains("App/en.lproj/Localizable.strings"));
+    assert!(st.full_rebuild_wait_for_change);
+    assert!(a
+        .iter()
+        .any(|act| matches!(act, SchedAction::FullRebuildPending { .. })));
+
+    // Next debounce compiles ONLY the preserved Swift edit.
+    let (_st, a) = step(st, SchedEvent::Tick { load_1m: None }, &p, 500);
+    let SchedAction::StartCompile { ref batch, .. } = a[0] else {
+        panic!("expected StartCompile for preserved Swift edit: {a:?}");
+    };
+    assert_eq!(batch.files.len(), 1);
+    assert_eq!(batch.files[0].rel_path, "Sources/V0.swift");
+}
+
+#[test]
+fn push_finished_retry_resources_requeues_resource_entries_for_debounce() {
+    let p = SchedulerPolicy {
+        resource_hot_routing: true,
+        ..policy()
+    };
+    let st = SchedulerState::default();
+    let (st, _) = step(
+        st,
+        SchedEvent::FsBatch {
+            files: vec![entry(
+                "App/en.lproj/Localizable.strings",
+                FileChangeKind::Modified,
+            )],
+        },
+        &p,
+        0,
+    );
+    let (st, a) = step(st, SchedEvent::Tick { load_1m: None }, &p, 200);
+    let SchedAction::StartCompile { epoch: ep1, .. } = a[0] else {
+        panic!("expected StartCompile: {a:?}");
+    };
+    let (st, _) = step(
+        st,
+        SchedEvent::CompileFinished {
+            epoch: ep1,
+            result: CompileResult::Ready,
+        },
+        &p,
+        210,
+    );
+    let (st, _) = step(
+        st,
+        SchedEvent::PushFinishedRetryResources {
+            epoch: ep1,
+            extra_files: Vec::new(),
+        },
+        &p,
+        300,
+    );
+    assert!(st.dirty.contains_key("App/en.lproj/Localizable.strings"));
+    assert_eq!(st.phase, Phase::Debouncing);
+    // Debounce waits from 300ms (does not fire immediately at 350ms, fires at 500ms).
+    let (st, early) = step(st, SchedEvent::Tick { load_1m: None }, &p, 350);
+    assert!(
+        early.is_empty(),
+        "retry must respect debounce window: {early:?}"
+    );
+    let (_st, retry) = step(st, SchedEvent::Tick { load_1m: None }, &p, 500);
+    assert!(matches!(
+        retry.first(),
+        Some(SchedAction::StartCompile { .. })
+    ));
 }

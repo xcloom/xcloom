@@ -815,3 +815,222 @@ fn batch_compile_task_is_attributed_to_the_batch_not_its_first_file() {
     assert_eq!(diff.file_deltas[0].file, "App batch (3 files)");
     assert!((diff.file_deltas[0].delta_ms - 2000.0).abs() < 1.0);
 }
+
+#[test]
+fn extracts_driver_lines_and_reports_honest_per_target_coverage() {
+    let base_cf = 750_000_000.0_f64;
+    let swift_step = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Compile App.swift (arm64)",
+        signature: "CompileSwift normal arm64 /work/App/App.swift (in target 'App' from project 'Demo')",
+        start_cf: base_cf,
+        stop_cf: base_cf + 0.5,
+        command_detail: Some(concat!(
+            "cd /work\r",
+            "export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer\r",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend -frontend -c /work/App/App.swift -O -whole-module-optimization -swift-version 6 -target arm64-apple-ios17.0\r"
+        )),
+        ..Default::default()
+    });
+    let ld_step = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Link App (arm64)",
+        signature: "Ld /work/Build/App.app/App normal (in target 'App' from project 'Demo')",
+        start_cf: base_cf + 0.5,
+        stop_cf: base_cf + 0.8,
+        command_detail: Some("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -target arm64-apple-ios17.0 -Xlinker -dead_strip -o /work/Build/App.app/App"),
+        ..Default::default()
+    });
+    // Target with no driver command_detail (e.g. cached/skipped) must appear in targets_seen
+    // but NOT in targets_with_driver_lines.
+    let cached_target = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.target.product-type.framework",
+        title: "Build target CoreKit of project Demo",
+        signature: "Build target CoreKit",
+        start_cf: base_cf,
+        stop_cf: base_cf + 0.1,
+        cached: true,
+        ..Default::default()
+    });
+    let children = format!("{swift_step}{ld_step}{cached_target}");
+    let root = encode_section(&TestSection {
+        declare_class: true,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildLog",
+        title: "Building project Demo with scheme App",
+        signature: "Building project Demo with scheme App",
+        start_cf: base_cf,
+        stop_cf: base_cf + 1.0,
+        sub_sections_encoded: Some((3, &children)),
+        ..Default::default()
+    });
+    let gz = gzip_bytes(format!("SLF011#{root}").as_bytes());
+    let summary = extract_xcactivitylog_driver_lines_bytes(&gz).unwrap();
+    assert_eq!(summary.scheme.as_deref(), Some("App"));
+    assert_eq!(summary.targets_seen, vec!["App", "CoreKit"]);
+    assert_eq!(summary.targets_with_driver_lines, vec!["App"]);
+    assert_eq!(summary.driver_line_counts_by_target.get("App"), Some(&2));
+    assert!(!summary.driver_line_counts_by_target.contains_key("CoreKit"));
+    assert_eq!(summary.driver_lines.len(), 2);
+    assert_eq!(summary.driver_lines[0].tool, "swift-frontend");
+    assert!(summary.driver_lines[0].flags.iter().any(|f| f == "-O"));
+    assert!(summary.driver_lines[0]
+        .flags
+        .iter()
+        .any(|f| f == "-swift-version 6"));
+    assert_eq!(summary.driver_lines[1].tool, "clang");
+    assert!(summary.driver_lines[1]
+        .flags
+        .iter()
+        .any(|f| f == "-Xlinker -dead_strip"));
+}
+
+#[test]
+fn recognizes_driver_lines_under_xcode_paths_with_spaces() {
+    let base_cf = 750_000_100.0_f64;
+    let step_unquoted = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Compile Unquoted.swift (arm64)",
+        signature: "CompileSwift normal arm64 /work/App/Unquoted.swift (in target 'App' from project 'Demo')",
+        start_cf: base_cf,
+        stop_cf: base_cf + 0.2,
+        command_detail: Some("/Applications/Xcode 27.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend -frontend -c /work/App/Unquoted.swift -O -swift-version 6"),
+        ..Default::default()
+    });
+    let step_escaped = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Compile Escaped.m (arm64)",
+        signature: "CompileC /work/App/Escaped.m normal arm64 (in target 'App' from project 'Demo')",
+        start_cf: base_cf + 0.2,
+        stop_cf: base_cf + 0.4,
+        command_detail: Some("/Applications/Xcode\\ 27.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -target arm64-apple-ios17.0 -fobjc-arc -c /work/App/Escaped.m"),
+        ..Default::default()
+    });
+    let step_quoted = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Link Quoted (arm64)",
+        signature: "Ld /work/Build/App normal (in target 'App' from project 'Demo')",
+        start_cf: base_cf + 0.4,
+        stop_cf: base_cf + 0.6,
+        command_detail: Some("\"/Applications/Xcode 27.2 Beta.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld\" -arch arm64 -dead_strip"),
+        ..Default::default()
+    });
+    let children = format!("{step_unquoted}{step_escaped}{step_quoted}");
+    let root = encode_section(&TestSection {
+        declare_class: true,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildLog",
+        title: "Building project Demo with scheme App",
+        signature: "Building project Demo with scheme App",
+        start_cf: base_cf,
+        stop_cf: base_cf + 0.6,
+        sub_sections_encoded: Some((3, &children)),
+        ..Default::default()
+    });
+    let gz = gzip_bytes(format!("SLF011#{root}").as_bytes());
+    let summary = extract_xcactivitylog_driver_lines_bytes(&gz).unwrap();
+    assert_eq!(summary.targets_with_driver_lines, vec!["App"]);
+    assert_eq!(summary.driver_lines.len(), 3);
+    assert_eq!(summary.driver_lines[0].tool, "swift-frontend");
+    assert!(summary.driver_lines[0].flags.iter().any(|f| f == "-O"));
+    assert_eq!(summary.driver_lines[1].tool, "clang");
+    assert!(summary.driver_lines[1]
+        .flags
+        .iter()
+        .any(|f| f == "-fobjc-arc"));
+    assert_eq!(summary.driver_lines[2].tool, "ld");
+    assert!(summary.driver_lines[2]
+        .flags
+        .iter()
+        .any(|f| f == "-dead_strip"));
+}
+
+#[test]
+fn driver_tool_parser_never_swallows_dot_app_output_arguments_and_handles_utf8() {
+    let base_cf = 750_000_200.0_f64;
+    let step_ld = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Ld App (arm64)",
+        signature: "Ld /work/Build/App.app/App normal (in target 'App' from project 'Demo')",
+        start_cf: base_cf,
+        stop_cf: base_cf + 0.1,
+        command_detail: Some("/usr/bin/ld -o /work/Build/App.app/App -dead_strip"),
+        ..Default::default()
+    });
+    let step_ibtool = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "CompileXIB Main.xib",
+        signature: "CompileXIB Main.xib (in target 'App' from project 'Demo')",
+        start_cf: base_cf + 0.1,
+        stop_cf: base_cf + 0.2,
+        command_detail: Some("/usr/bin/ibtool --compile /work/Build/App.app/Main.nib Main.xib"),
+        ..Default::default()
+    });
+    let step_swiftc = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Compile a.swift",
+        signature: "CompileSwift normal arm64 a.swift (in target 'App' from project 'Demo')",
+        start_cf: base_cf + 0.2,
+        stop_cf: base_cf + 0.3,
+        command_detail: Some(
+            "/Library/Developer/Toolchains/x.xctoolchain/usr/bin/swiftc -c a.swift -o /b/App.app/App",
+        ),
+        ..Default::default()
+    });
+    let step_utf8 = encode_section(&TestSection {
+        section_type: 1,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildStep",
+        title: "Compile utf8.m",
+        signature: "CompileC utf8.m normal arm64 (in target 'App' from project 'Demo')",
+        start_cf: base_cf + 0.3,
+        stop_cf: base_cf + 0.4,
+        command_detail: Some(
+            "\"/Applications/Xcode 日本語.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang\" -fobjc-arc -c utf8.m",
+        ),
+        ..Default::default()
+    });
+    let children = format!("{step_ld}{step_ibtool}{step_swiftc}{step_utf8}");
+    let root = encode_section(&TestSection {
+        declare_class: true,
+        domain_type: "Xcode.IDEActivityLogDomainType.BuildLog",
+        title: "Building project Demo with scheme App",
+        signature: "Building project Demo with scheme App",
+        start_cf: base_cf,
+        stop_cf: base_cf + 0.4,
+        sub_sections_encoded: Some((4, &children)),
+        ..Default::default()
+    });
+    let gz = gzip_bytes(format!("SLF011#{root}").as_bytes());
+    let summary = extract_xcactivitylog_driver_lines_bytes(&gz).unwrap();
+    assert_eq!(summary.driver_lines.len(), 4);
+
+    assert_eq!(summary.driver_lines[0].tool, "ld");
+    assert!(summary.driver_lines[0]
+        .flags
+        .iter()
+        .any(|f| f == "-dead_strip"));
+    assert!(summary.driver_lines[0].flags.iter().any(|f| f == "-o"));
+
+    assert_eq!(summary.driver_lines[1].tool, "ibtool");
+    assert!(summary.driver_lines[1]
+        .flags
+        .iter()
+        .any(|f| f == "--compile"));
+
+    assert_eq!(summary.driver_lines[2].tool, "swiftc");
+    assert!(summary.driver_lines[2].flags.iter().any(|f| f == "-c"));
+    assert!(summary.driver_lines[2].flags.iter().any(|f| f == "-o"));
+
+    assert_eq!(summary.driver_lines[3].tool, "clang");
+    assert!(summary.driver_lines[3]
+        .flags
+        .iter()
+        .any(|f| f == "-fobjc-arc"));
+}

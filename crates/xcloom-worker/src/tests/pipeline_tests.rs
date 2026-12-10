@@ -1473,7 +1473,7 @@ fn scheme_discovery_and_xcscheme_parser_prefer_app_over_preceding_framework() {
     assert_eq!(container_args, vec!["-project", "Demo.xcodeproj"]);
     assert_eq!(scheme, "MyApp");
     assert_eq!(
-        xcloom_direct::resolve_scheme_blueprint_name(&proj, &scheme).as_deref(),
+        xcloom_direct::resolve_scheme_blueprint_name(&proj, &scheme, Some(td.path())).as_deref(),
         Some("MyApp")
     );
 }
@@ -1782,6 +1782,8 @@ exit 1
 #[tokio::test]
 pub(super) async fn local_pipeline_direct_auto_resolves_remote_spm_publishes_and_seeds_second_worktree(
 ) {
+    // The fixture must build on the Direct engine whichever Xcode the host has.
+    xcloom_direct::product_spec::live::test_specs::assume_matched();
     let td = tempfile::tempdir().unwrap();
     let cache_base = td.path().join("cache");
     let stub_xc = td.path().join("stub-resolve-xcodebuild.sh");
@@ -2009,6 +2011,8 @@ pub(super) async fn local_pipeline_direct_auto_resolves_remote_spm_publishes_and
 
 #[tokio::test]
 pub(super) async fn local_pipeline_direct_auto_resolve_guards_and_failure_fallback() {
+    // The fixture must build on the Direct engine whichever Xcode the host has.
+    xcloom_direct::product_spec::live::test_specs::assume_matched();
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("repo");
     create_remote_spm_demo_repo(&repo, true);
@@ -2261,6 +2265,8 @@ pub(super) async fn local_pipeline_direct_auto_resolve_guards_and_failure_fallba
 #[tokio::test]
 pub(super) async fn local_pipeline_bumped_package_resolved_rejects_stale_checkouts_and_never_poisons_store(
 ) {
+    // The fixture must build on the Direct engine whichever Xcode the host has.
+    xcloom_direct::product_spec::live::test_specs::assume_matched();
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("repo");
     create_remote_spm_demo_repo(&repo, true);
@@ -2472,9 +2478,13 @@ pub(super) async fn flutter_stale_root_fails_fast_with_null_engine_while_compila
         "HOME".to_string(),
         td.path().join("empty-home").display().to_string(),
     );
-    let err = check_local_framework_prerequisites_with_env(&stale_root, Some(&empty_home_env))
-        .expect_err("stale non-existent FLUTTER_ROOT must fail fast when flutter is absent")
-        .to_string();
+    let err = check_local_framework_prerequisites_with_env_and_container(
+        &stale_root,
+        Some(&empty_home_env),
+        None,
+    )
+    .expect_err("stale non-existent FLUTTER_ROOT must fail fast when flutter is absent")
+    .to_string();
     assert!(
         err.contains("missing_flutter_sdk")
             && err.contains("/nonexistent/flutter-sdk-xyz")
@@ -2487,8 +2497,12 @@ pub(super) async fn flutter_stale_root_fails_fast_with_null_engine_while_compila
     fs::create_dir_all(&valid_sdk).unwrap();
     let mut override_env = empty_home_env.clone();
     override_env.insert("FLUTTER_ROOT".to_string(), valid_sdk.display().to_string());
-    check_local_framework_prerequisites_with_env(&stale_root, Some(&override_env))
-        .expect("existing FLUTTER_ROOT override must pass prerequisite check");
+    check_local_framework_prerequisites_with_env_and_container(
+        &stale_root,
+        Some(&override_env),
+        None,
+    )
+    .expect("existing FLUTTER_ROOT override must pass prerequisite check");
 
     // Compilable Flutter shell without a broken FLUTTER_ROOT path must NOT fail fast even when
     // `flutter` is not installed (`shell-flutter-compilable` invariant).
@@ -2500,8 +2514,12 @@ pub(super) async fn flutter_stale_root_fails_fast_with_null_engine_while_compila
         "FLUTTER_BUILD_NAME=1.0.0\n",
     )
     .unwrap();
-    check_local_framework_prerequisites_with_env(&compilable_root, Some(&empty_home_env))
-        .expect("Flutter repo without broken FLUTTER_ROOT must remain compilable");
+    check_local_framework_prerequisites_with_env_and_container(
+        &compilable_root,
+        Some(&empty_home_env),
+        None,
+    )
+    .expect("Flutter repo without broken FLUTTER_ROOT must remain compilable");
 
     // End-to-end `run_local_pipeline` on stale FLUTTER_ROOT (when host has no flutter):
     // if host does not have flutter installed, returns clean fail-fast JSON with engine=null.
@@ -3336,6 +3354,8 @@ pub(super) fn repo_swift_compiler_settings_and_direct_asc_upload_parity() {
 /// `Package.resolved` is refused, so the build resolves normally instead of using it.
 #[tokio::test]
 async fn checkouts_snapshot_hit_skips_xcodebuild_resolve_and_rejects_foreign_snapshots() {
+    // The fixture must build on the Direct engine whichever Xcode the host has.
+    xcloom_direct::product_spec::live::test_specs::assume_matched();
     use crate::local_pipeline::remote_spm_cache::checkouts::{
         extract_checkouts_snapshot_archive, pack_checkouts_snapshot_zstd, CheckoutsPack,
         CHECKOUTS_SNAPSHOT_DIR,

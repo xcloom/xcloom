@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
@@ -440,20 +440,24 @@ async fn background_push_handle_completes_fast_and_honors_bounded_flush_timeout(
     let slow_client =
         DirectRemoteCasClient::new(DirectRemoteCasConfig::new(format!("http://{slow_addr}")))
             .unwrap();
-    let t0 = Instant::now();
+    // Paused clock: while the upload waits on the stalled socket the runtime is idle, so Tokio
+    // moves time straight to the earliest timer. The flush must end on its own 80 ms timer, not
+    // on the server's 30 s stall or any later client timeout, whatever the host load.
+    tokio::time::pause();
+    let t0 = tokio::time::Instant::now();
     let slow_handle = slow_client.start_background_push(req);
     let slow_stats = slow_handle
         .flush_bounded(Some(Duration::from_millis(80)))
         .await
         .unwrap();
-    let elapsed = t0.elapsed();
+    let virtual_elapsed = t0.elapsed();
     assert!(
         slow_stats.background_push_timed_out,
         "stalled upload must report background_push_timed_out=true"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "bounded flush must not stall build (elapsed={elapsed:?})"
+        virtual_elapsed >= Duration::from_millis(80) && virtual_elapsed < Duration::from_secs(1),
+        "bounded flush must end at its 80 ms bound (virtual time {virtual_elapsed:?})"
     );
     slow_srv.abort();
 }

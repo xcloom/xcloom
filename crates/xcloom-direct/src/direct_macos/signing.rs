@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_asc::{
     check_unimported_keychain_identity_error_for, compute_signing_identity_digest,
-    default_provisioning_cache_dir, resolve_local_signing_bundle, IdentityChannel,
+    match_cached_cert_for_explicit_profile, resolve_local_signing_bundle,
+    resolve_provisioning_cache_dir, ExplicitProfileStoreLookup, IdentityChannel,
     KeychainDiscoveryReport, KeychainHintTarget, LocalSigningResolveRequest,
 };
 #[cfg(target_os = "macos")]
@@ -349,25 +350,62 @@ pub(super) fn resolve_bundle_entitlements_for_platform(
     } else {
         ""
     };
-    let mut merged: Option<Dictionary> =
-        profile.map(|pm| pm.synthesized_entitlements(eff_team, bundle_id));
-    if let Some(exp) = explicit {
-        let expanded = expand_explicit_entitlements_dict(&exp, profile, eff_team, bundle_id);
-        let dst = merged.get_or_insert_with(Dictionary::new);
-        for (k, v) in expanded {
-            dst.insert(k, v);
+    let mut merged: Option<Dictionary> = match (explicit, profile) {
+        (Some(exp), Some(pm)) if !exp.is_empty() => {
+            let expanded = expand_explicit_entitlements_dict(&exp, Some(pm), eff_team, bundle_id);
+            Some(
+                xcloom_sign::signed_entitlements_for(&xcloom_sign::BundleEntitlementsInput {
+                    compiled: &expanded,
+                    profile: Some(pm),
+                    policy: xcloom_sign::EntitlementsPolicy::Auto,
+                    bundle_id_suffix: "",
+                    team_id: eff_team,
+                    bundle_id,
+                    root_rename: None,
+                    is_macos: platform == ApplePlatform::MacOs,
+                })
+                .signed,
+            )
         }
-    }
+        (Some(exp), None) => Some(expand_explicit_entitlements_dict(
+            &exp, None, eff_team, bundle_id,
+        )),
+        (_, Some(pm)) => Some(
+            xcloom_sign::signed_entitlements_for(&xcloom_sign::BundleEntitlementsInput {
+                compiled: &Dictionary::new(),
+                profile: Some(pm),
+                policy: xcloom_sign::EntitlementsPolicy::Auto,
+                bundle_id_suffix: "",
+                team_id: eff_team,
+                bundle_id,
+                root_rename: None,
+                is_macos: platform == ApplePlatform::MacOs,
+            })
+            .signed,
+        ),
+        (None, None) => None,
+    };
     if let Some(ref mut d) = merged {
         let app_prefix = profile
             .map(|pm| pm.effective_app_id_prefix(eff_team))
             .unwrap_or_else(|| eff_team.to_string());
+        let app_id_key = if platform == ApplePlatform::MacOs
+            || profile.is_some_and(|pm| {
+                pm.entitlements
+                    .contains_key("com.apple.application-identifier")
+                    && !pm.entitlements.contains_key("application-identifier")
+            }) {
+            "com.apple.application-identifier"
+        } else {
+            "application-identifier"
+        };
         if !app_prefix.is_empty()
             && !bundle_id.is_empty()
             && !d.contains_key("application-identifier")
+            && !d.contains_key("com.apple.application-identifier")
         {
             d.insert(
-                "application-identifier".to_string(),
+                app_id_key.to_string(),
                 PlistValue::String(format!("{app_prefix}.{bundle_id}")),
             );
         }
@@ -462,14 +500,7 @@ pub(super) struct DirectResolvedSigningPlan {
 }
 
 fn effective_provisioning_cache_dir(opts: &MacosDirectBuildOptions) -> Option<PathBuf> {
-    if let Some(ref p) = opts.provisioning_cache_dir {
-        return Some(p.clone());
-    }
-    if cfg!(test) || xcloom_core::config::is_cargo_test_process() {
-        None
-    } else {
-        Some(default_provisioning_cache_dir())
-    }
+    resolve_provisioning_cache_dir(opts.provisioning_cache_dir.as_deref())
 }
 
 /// Resolve signing material, team ID, and candidate provisioning profiles for `build_macos_direct`,
@@ -530,7 +561,16 @@ pub(super) fn resolve_direct_signing_plan(
 
     let needs_device_profiles =
         opts.code_sign && matches!(opts.platform, ApplePlatform::Ios | ApplePlatform::WatchOs);
-    if !needs_device_profiles || opts.adhoc_inspect {
+    if opts.adhoc_inspect {
+        return Ok(DirectResolvedSigningPlan {
+            signing_material: opts.signing_material.clone(),
+            effective_team: inferred_team,
+            explicit_main_profile: None,
+            candidate_profiles: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    if !needs_device_profiles {
         let candidate_profiles =
             if matches!(opts.platform, ApplePlatform::Ios | ApplePlatform::WatchOs) {
                 collect_candidate_profiles(&all_profile_paths, &opts.profile_search_dirs)?
@@ -605,10 +645,63 @@ pub(super) fn resolve_direct_signing_plan(
         &[ProfileChannel::Development, ProfileChannel::AdHoc]
     };
 
+    let mut explicit_mismatch_err: Option<anyhow::Error> = None;
     let mut store_err: Option<anyhow::Error> = None;
     if let Some(ref cr) = cache_root
         && cr.is_dir()
     {
+        if let Some(ref explicit_prof) = explicit_main_profile {
+            match match_cached_cert_for_explicit_profile(
+                cr,
+                (!inferred_team.is_empty()).then_some(inferred_team.as_str()),
+                explicit_prof,
+            ) {
+                Ok(ExplicitProfileStoreLookup::Matched { team_id, material }) => {
+                    let verified_team = verify_signing_team_consistency(
+                        &inferred_team,
+                        &material,
+                        Some(explicit_prof),
+                        &format!("target '{}'", app_target.name),
+                    )?;
+                    if !verified_team.is_empty() && verified_team != team_id {
+                        bail!(
+                            "XCLOOM-SIGN-TEAM-MISMATCH: target '{}' resolved team '{}' mismatches requested team '{}'",
+                            app_target.name,
+                            team_id,
+                            verified_team
+                        );
+                    }
+                    let mut search_dirs = opts.profile_search_dirs.clone();
+                    let team_sub = cr.join(&team_id);
+                    if team_sub.is_dir() && !search_dirs.contains(&team_sub) {
+                        search_dirs.push(team_sub);
+                    }
+                    let candidate_profiles =
+                        collect_candidate_profiles(&all_profile_paths, &search_dirs)?;
+                    return Ok(DirectResolvedSigningPlan {
+                        signing_material: material,
+                        effective_team: team_id,
+                        explicit_main_profile,
+                        candidate_profiles,
+                        warnings: Vec::new(),
+                    });
+                }
+                Ok(ExplicitProfileStoreLookup::Mismatched { detail }) => {
+                    explicit_mismatch_err = Some(anyhow::anyhow!(detail));
+                }
+                Ok(
+                    ExplicitProfileStoreLookup::Missing | ExplicitProfileStoreLookup::ReadOnlyDefer,
+                ) => {}
+                Err(e) => {
+                    if e.downcast_ref::<xcloom_asc::AmbiguousTeamError>().is_some()
+                        || format!("{e:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT")
+                    {
+                        return Err(e);
+                    }
+                    store_err = Some(e);
+                }
+            }
+        }
         for &ch in channels {
             let req = LocalSigningResolveRequest {
                 cache_root: cr.clone(),
@@ -685,7 +778,10 @@ pub(super) fn resolve_direct_signing_plan(
         return Err(kc_err.into());
     }
 
-    let detail = store_err.map(|e| format!(" ({e})")).unwrap_or_default();
+    let detail = explicit_mismatch_err
+        .or(store_err)
+        .map(|e| format!(" ({e})"))
+        .unwrap_or_default();
     let team_hint = if inferred_team.is_empty() {
         "<TEAM_ID>"
     } else {
@@ -1414,6 +1510,7 @@ pub(super) fn direct_keychain_hint_target(
 #[cfg(test)]
 mod tests {
     use super::direct_keychain_hint_target;
+    use xcloom_test_support::PlistWriteNoSyncExt;
 
     #[test]
     fn hardened_runtime_is_signed_only_on_macos_with_a_real_identity() {
@@ -1501,7 +1598,9 @@ mod tests {
         for (k, v) in entries {
             dict.insert((*k).to_string(), plist::Value::String((*v).to_string()));
         }
-        plist::Value::Dictionary(dict).to_file_xml(path).unwrap();
+        plist::Value::Dictionary(dict)
+            .write_xml_nosync(path)
+            .unwrap();
     }
 
     #[test]

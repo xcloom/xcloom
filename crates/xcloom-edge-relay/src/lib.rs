@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use rand::RngCore;
+use rand::TryRng;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
@@ -370,7 +370,9 @@ fn budget_exceeded(what: &str, budget: &str) -> Response {
 
 fn random_hex(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut buf)
+        .expect("OS CSPRNG failed");
     hex::encode(buf)
 }
 

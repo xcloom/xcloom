@@ -211,6 +211,8 @@ pub(crate) use lsp::generate_lsp_configs_with_options;
 pub use lsp::{generate_lsp_configs, resolve_sdk_and_triple_for_target, run_lsp_cmd};
 
 mod dev_replay;
+#[cfg(test)]
+pub(crate) use dev_replay::DevResourceWatchState;
 mod dev_tunnel;
 use dev_tunnel::{
     derived_products_subdir, finalize_layout_rebuild_report, prepare_dev_tunnel,
@@ -241,9 +243,11 @@ mod test_xcodebuild;
 
 mod watch_helpers;
 pub use watch_helpers::infer_swift_module_name;
+pub(crate) use watch_helpers::is_watchable_resource_path;
 #[allow(unused_imports)]
 use watch_helpers::{
     all_search_safe, collect_repo_xcassets, discover_swift_search_flags, snapshot_source_digests,
+    snapshot_xcstrings_bytes,
 };
 
 #[cfg(test)]

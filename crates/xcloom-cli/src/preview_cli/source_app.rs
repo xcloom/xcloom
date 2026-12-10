@@ -11,12 +11,7 @@ use xcloom_sign::ProvisioningProfileMeta;
 use xcloom_worker::{run_local_pipeline, LocalBuildEngine, LocalBuildOptions};
 
 pub(super) fn resolve_preview_prov_cache_dir() -> Option<PathBuf> {
-    xcloom_core::cache_root::local_cache_override()
-        .map(|d| d.join("provisioning"))
-        .or_else(|| {
-            (!xcloom_core::config::is_cargo_test_process())
-                .then(xcloom_asc::default_provisioning_cache_dir)
-        })
+    xcloom_asc::resolve_provisioning_cache_dir(None)
 }
 
 fn resolve_preview_team_hint(
@@ -112,20 +107,49 @@ fn probe_preview_local_build_fallback_context(
     }
 }
 
-pub(crate) fn build_preview_local_build_options_with_context(
+/// True when `xcloom preview`'s inner `build` should build unsigned (`adhoc_inspect`) so
+/// `prepare_side_by_side_app` can apply `--entitlements` (`auto|verify|rewrite|strip`), rewrite
+/// bundle IDs (`.dev`), and sign the final bundle once without triggering a premature inner
+/// device-signing pass with `Auto` entitlements.
+pub(crate) fn preview_build_should_skip_inner_device_signing(
+    opts: &PreviewOptions,
+    ctx: PreviewLocalBuildFallbackContext,
+) -> bool {
+    let partial_pem = opts.cert.is_some() != opts.key.is_some();
+    let explicit_repackage_policy = matches!(
+        opts.entitlements.parse::<xcloom_sign::EntitlementsPolicy>(),
+        Ok(xcloom_sign::EntitlementsPolicy::Strip | xcloom_sign::EntitlementsPolicy::Rewrite)
+    );
+    preview_signs_with_explicit_material(opts)
+        || preview_build_should_use_local_keychain_adhoc_inspect(opts, ctx)
+        || (!partial_pem
+            && !ctx.untrusted_pr
+            && (ctx.has_matching_cached_signing
+                || opts.profile.is_some()
+                || explicit_repackage_policy))
+}
+
+pub(crate) fn build_preview_local_build_options_with_context_and_two_layer_env(
     opts: &PreviewOptions,
     effective_team_hint: String,
     ctx: PreviewLocalBuildFallbackContext,
+    two_layer_env: Option<&str>,
 ) -> LocalBuildOptions {
+    let dev_layout = xcloom_direct::resolve_dev_layout_from_env(two_layer_env);
+    let no_runtime = super::session::resolve_effective_no_runtime(opts);
     let mut extra_xcode_args = Vec::new();
+    // Only inject `ENABLE_DEBUG_DYLIB=NO` for SingleBinary so preview does not disable an explicit
+    // `XCLOOM_TWO_LAYER_DEV=1` opt-in while project-authored `ENABLE_DEBUG_DYLIB=NO` still guards.
+    if dev_layout == xcloom_direct::DevLayout::SingleBinary {
+        extra_xcode_args.push("ENABLE_DEBUG_DYLIB=NO".to_string());
+    }
     if opts.live {
         extra_xcode_args.push(
             "OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -enable-implicit-dynamic -Xfrontend -enable-private-imports".to_string(),
         );
         extra_xcode_args.push("OTHER_LDFLAGS=$(inherited) -Wl,-interposable".to_string());
     }
-    let adhoc_inspect = preview_signs_with_explicit_material(opts)
-        || preview_build_should_use_local_keychain_adhoc_inspect(opts, ctx);
+    let adhoc_inspect = preview_build_should_skip_inner_device_signing(opts, ctx);
     LocalBuildOptions {
         repo_dir: crate::project_detect::rebase_to_native_ios_subdir(opts.repo.clone()),
         mode: "build".to_string(),
@@ -134,10 +158,29 @@ pub(crate) fn build_preview_local_build_options_with_context(
         team_id: effective_team_hint,
         engine: LocalBuildEngine::Auto,
         adhoc_inspect,
+        suppress_adhoc_inspect_warning: adhoc_inspect,
         quiet: opts.json,
+        hot_ready: opts.live,
+        source_tags: false,
+        dev_layout,
+        no_runtime,
         extra_xcode_args,
         ..Default::default()
     }
+}
+
+pub(crate) fn build_preview_local_build_options_with_context(
+    opts: &PreviewOptions,
+    effective_team_hint: String,
+    ctx: PreviewLocalBuildFallbackContext,
+) -> LocalBuildOptions {
+    let two_layer_env = std::env::var(xcloom_direct::XCLOOM_TWO_LAYER_DEV_ENV).ok();
+    build_preview_local_build_options_with_context_and_two_layer_env(
+        opts,
+        effective_team_hint,
+        ctx,
+        two_layer_env.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -173,15 +216,25 @@ pub(super) fn preview_project_dir(repo: &Path) -> PathBuf {
     crate::project_detect::native_ios_subdir(repo).unwrap_or_else(|| repo.to_path_buf())
 }
 
+/// Summary of `-vfsoverlay` SwiftUI `--source-tags` transform applied to a preview build.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SourceTagsBuildReport {
+    pub(crate) mode: String,
+    pub(crate) variant_id: String,
+    pub(crate) swift_files_tagged: usize,
+    pub(crate) tagged_sites: usize,
+}
+
 pub(super) struct ResolvedPreviewSourceApp {
     pub(super) app_path: PathBuf,
-    pub(super) source_tags_stage: Option<crate::preview_live::upgrade::SourceTaggedRepoStage>,
+    pub(super) build_variant: xcloom_direct::BuildVariant,
+    pub(super) source_tags_report: Option<SourceTagsBuildReport>,
     pub(super) adhoc_inspect_used: bool,
     /// Why the build ran without source tags although they were on by default.
     pub(super) warnings: Vec<String>,
 }
 
-/// Whether the build stages SwiftUI source tags (`file:line` for Circle & Pin).
+/// Whether the build applies SwiftUI source tags (`file:line` for Circle & Pin) via `-vfsoverlay`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SourceTagsMode {
     Off,
@@ -203,44 +256,36 @@ pub(super) fn source_tags_mode(opts: &PreviewOptions) -> SourceTagsMode {
     }
 }
 
-/// The tagged step that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceTagsStep {
-    Staging,
-    Build,
-}
-
-/// After a source-tags step failed with `err`: with `--source-tags` (`Forced`) the run stops with
-/// `err`; by default it goes on untagged and this is the note to show. Pure.
-pub(super) fn untagged_or_stop(
-    mode: SourceTagsMode,
-    step: SourceTagsStep,
-    err: anyhow::Error,
-) -> Result<String> {
+/// After a `--source-tags` build failed with `err`: with `--source-tags` (`Forced`) the run stops
+/// with `err`; by default it retries untagged and returns the one-line note to show. Pure.
+pub(super) fn untagged_or_stop(mode: SourceTagsMode, err: anyhow::Error) -> Result<String> {
     if mode != SourceTagsMode::Default {
         return Err(err);
     }
-    Ok(match step {
-        SourceTagsStep::Staging => format!(
-            "SwiftUI source tags are off for this run (staging failed: {})",
-            first_line(&err)
-        ),
-        SourceTagsStep::Build => format!(
-            "the build with SwiftUI source tags failed, so this run was built again without them (Circle & Pin shows no file:line; --no-source-tags skips the tagged build): {}",
-            first_line(&err)
-        ),
-    })
+    Ok(format!(
+        "the build with SwiftUI source tags failed, so this run was built again without them (Circle & Pin shows no file:line; --no-source-tags skips the tagged build): {}",
+        first_line(&err)
+    ))
 }
 
-/// The first line of an error, cut to 300 characters, for a one-line warning.
+/// The first informative line of an error, cut to 300 characters, for a one-line warning.
+/// When the leading line is a generic `"… failed:"` wrapper header, the first following
+/// diagnostic line is appended so the warning carries the actual failure reason.
 fn first_line(err: &anyhow::Error) -> String {
-    format!("{err:#}")
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(300)
-        .collect()
+    let rendered = format!("{err:#}");
+    let mut lines = rendered.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let chosen = if first.ends_with("failed:") {
+        match lines.next() {
+            Some(next) => format!("{first} {next}"),
+            None => first.to_string(),
+        }
+    } else {
+        first.to_string()
+    };
+    chosen.chars().take(300).collect()
 }
 
 pub(super) async fn resolve_source_app(
@@ -259,7 +304,8 @@ pub(super) async fn resolve_source_app(
         if target.is_dir() && ext == "app" {
             return Ok(ResolvedPreviewSourceApp {
                 app_path: target.clone(),
-                source_tags_stage: None,
+                build_variant: xcloom_direct::BuildVariant::preview(opts.live, false),
+                source_tags_report: None,
                 adhoc_inspect_used: false,
                 warnings: Vec::new(),
             });
@@ -268,7 +314,8 @@ pub(super) async fn resolve_source_app(
             let apps_dir = target.join("Products").join("Applications");
             return Ok(ResolvedPreviewSourceApp {
                 app_path: locate_app_in_extracted_dir(&apps_dir)?,
-                source_tags_stage: None,
+                build_variant: xcloom_direct::BuildVariant::preview(opts.live, false),
+                source_tags_report: None,
                 adhoc_inspect_used: false,
                 warnings: Vec::new(),
             });
@@ -278,7 +325,8 @@ pub(super) async fn resolve_source_app(
             fs::create_dir_all(&unpacked)?;
             return Ok(ResolvedPreviewSourceApp {
                 app_path: unpack_ipa_for_ota(target, &unpacked)?,
-                source_tags_stage: None,
+                build_variant: xcloom_direct::BuildVariant::preview(opts.live, false),
+                source_tags_report: None,
                 adhoc_inspect_used: false,
                 warnings: Vec::new(),
             });
@@ -304,96 +352,111 @@ pub(super) async fn resolve_source_app(
         build_preview_local_build_options_with_context(opts, effective_team_hint, fallback_ctx);
     let mode = source_tags_mode(opts);
     let mut warnings = Vec::new();
-    let untagged_repo = lopts.repo_dir.clone();
-    // The stable per-repo stage (`<cache>/source-tags/<id>`) is synced incrementally, so its
-    // build products are reused from run to run.
-    let staged = match mode {
-        SourceTagsMode::Off => None,
-        _ => {
-            let staged = crate::preview_live::upgrade::source_tags_stage_dir(&lopts.repo_dir)
-                .and_then(|dir| {
-                    crate::preview_live::upgrade::stage_repo_with_dev_source_tags(
-                        &lopts.repo_dir,
-                        &dir,
-                    )
-                })
-                .context("staging repository with --source-tags before preview build");
-            match staged {
-                Ok(s) => Some(s),
-                Err(err) => {
-                    warnings.push(untagged_or_stop(mode, SourceTagsStep::Staging, err)?);
-                    None
-                }
-            }
-        }
-    };
-    if let Some(ref s) = staged {
-        lopts.repo_dir = s.staged_repo_dir.clone();
-    }
-    let retry_ctx = PreviewLocalBuildFallbackContext {
-        has_matching_cached_signing: false,
-        ..fallback_ctx
-    };
-    let mut source_tags_stage = staged;
-    let (built, adhoc_inspect_used) = match build_preview_app(lopts.clone(), opts, retry_ctx).await
-    {
+    let want_source_tags = mode != SourceTagsMode::Off;
+    lopts.source_tags = want_source_tags;
+    let built = match build_preview_app(lopts.clone()).await {
         Ok(done) => done,
-        Err(err) if source_tags_stage.is_some() => {
-            let note = untagged_or_stop(mode, SourceTagsStep::Build, err)?;
+        Err(err) if want_source_tags => {
+            let note = untagged_or_stop(mode, err)?;
             if !opts.json {
                 eprintln!("xcloom preview: {note}");
             }
             warnings.push(note);
-            source_tags_stage = None;
-            build_preview_app(
-                LocalBuildOptions {
-                    repo_dir: untagged_repo,
-                    ..lopts
-                },
-                opts,
-                retry_ctx,
-            )
+            build_preview_app(LocalBuildOptions {
+                source_tags: false,
+                ..lopts
+            })
             .await?
         }
         Err(err) => return Err(err),
     };
-    let app_path = built["app_path"]
+    Ok(ResolvedPreviewSourceApp {
+        app_path: built.app_path,
+        build_variant: built.build_variant,
+        source_tags_report: built.source_tags_report,
+        adhoc_inspect_used: built.adhoc_inspect_used,
+        warnings,
+    })
+}
+
+/// Extract the built `.app` path from a local pipeline JSON payload, surfacing real build
+/// failure diagnostics with canonical `build_failed` error coding whenever `status == "failed"`
+/// or `ok == false` instead of misreporting a missing `app_path` as a successful build.
+pub(crate) fn extract_preview_built_app_path(built: &serde_json::Value) -> Result<PathBuf> {
+    let status_failed = built
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
+    let ok_false = built.get("ok").and_then(serde_json::Value::as_bool) == Some(false);
+    if status_failed || ok_false {
+        let detail = built
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                built
+                    .get("diagnostics")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        let lines: Vec<String> = arr
+                            .iter()
+                            .filter_map(|d| {
+                                d.get("message")
+                                    .and_then(serde_json::Value::as_str)
+                                    .or_else(|| d.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .take(5)
+                            .collect();
+                        (!lines.is_empty()).then(|| lines.join("; "))
+                    })
+            })
+            .unwrap_or_else(|| "iOS build failed without an error message".to_string());
+        return Err(crate::build_flow::build_failure_error(anyhow!("{detail}")));
+    }
+    built["app_path"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| {
             anyhow!("the iOS build for preview succeeded without producing an .app bundle path")
-        })?;
-    Ok(ResolvedPreviewSourceApp {
-        app_path,
-        source_tags_stage,
-        adhoc_inspect_used,
-        warnings,
-    })
+        })
 }
 
-/// One preview build, retried once with `adhoc_inspect` when the Keychain identity is not
-/// imported yet. Returns the build JSON and whether `adhoc_inspect` was used.
-async fn build_preview_app(
-    lopts: LocalBuildOptions,
-    opts: &PreviewOptions,
-    retry_ctx: PreviewLocalBuildFallbackContext,
-) -> Result<(serde_json::Value, bool)> {
-    match run_local_pipeline(lopts.clone()).await {
-        Ok(b) => Ok((b, lopts.adhoc_inspect)),
-        Err(err)
-            if !lopts.adhoc_inspect
-                && crate::devux::keychain_sign::is_keychain_unimported_build_error(&err)
-                && preview_build_should_use_local_keychain_adhoc_inspect(opts, retry_ctx) =>
-        {
-            let built = run_local_pipeline(LocalBuildOptions {
-                adhoc_inspect: true,
-                ..lopts
-            })
-            .await
-            .context(PREVIEW_BUILD_CONTEXT)?;
-            Ok((built, true))
-        }
-        Err(err) => Err(err).context(PREVIEW_BUILD_CONTEXT),
-    }
+struct BuiltPreviewApp {
+    app_path: PathBuf,
+    adhoc_inspect_used: bool,
+    build_variant: xcloom_direct::BuildVariant,
+    source_tags_report: Option<SourceTagsBuildReport>,
+}
+
+/// One preview build. Returns the built `.app` path, variant, and optional `-vfsoverlay` source
+/// tag counts.
+async fn build_preview_app(lopts: LocalBuildOptions) -> Result<BuiltPreviewApp> {
+    let adhoc_inspect_used = lopts.adhoc_inspect;
+    let build_variant = lopts.effective_build_variant();
+    let built = run_local_pipeline(lopts)
+        .await
+        .map_err(crate::build_flow::build_failure_error)
+        .context(PREVIEW_BUILD_CONTEXT)?;
+    let app_path = extract_preview_built_app_path(&built).context(PREVIEW_BUILD_CONTEXT)?;
+    let source_tags_report = build_variant.source_tags.then(|| SourceTagsBuildReport {
+        mode: "vfsoverlay".to_string(),
+        variant_id: built["variant_id"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| build_variant.id().to_string()),
+        swift_files_tagged: built["transformed_swift_files"].as_u64().unwrap_or(0) as usize,
+        tagged_sites: built["source_tagged_sites"].as_u64().unwrap_or(0) as usize,
+    });
+    Ok(BuiltPreviewApp {
+        app_path,
+        adhoc_inspect_used,
+        build_variant,
+        source_tags_report,
+    })
 }

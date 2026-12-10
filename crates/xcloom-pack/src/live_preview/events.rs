@@ -46,6 +46,99 @@ impl ErrorPhase {
     }
 }
 
+/// Where the time of one applied hot patch went, in milliseconds. `compile_ms`, `upload_ms` and
+/// `ack_ms` are measured on the host, `device_fetch_ms` and `rebind_ms` on the device; each is a
+/// duration on one clock, so the two clocks need no sync. The segments, in pipeline order:
+///
+/// - `compile_ms` (host): the direct engine compiles, links and signs the patch dylib with the
+///   session's signing material. A Keychain `codesign` re-sign that follows it (Keychain signing
+///   mode) is not included.
+/// - not measured: from the end of the compile to the start of the upload. The session hands
+///   the patch to the delivery job, and the push checks pairing and the relay room status, asks
+///   for device approval when needed, rotates a room that is due, and syncs the relay cursor to
+///   reserve the sequence number.
+/// - `upload_ms` (host): compress, encrypt and upload the patch to the relay (inline, or the
+///   chunks the relay lacks plus a chunk manifest), ending when the relay accepted it. A room
+///   rotation that falls due at that moment is included.
+/// - `device_fetch_ms` (device): open the envelope: decrypt, decompress and verify it, and for
+///   a chunked patch download the chunks the device has not cached. Receiving the envelope
+///   itself on the device's long poll is not included (it is part of `ack_ms`).
+/// - `rebind_ms` (device): from just after the patch is written to the app's temporary
+///   directory until it is loaded: `dlopen` (off the main thread when the branch runtime is
+///   linked), the wait for the main thread and the branch-switch lock, and the rebind of the
+///   replaced functions
+///   (`xcloom_branch_apply_hot_patch`, or the patch's own constructor during `dlopen` without
+///   the branch runtime). `dlopen` and the rebind are not timed apart; the runtime reports the
+///   same span as `dlopen_ms`. It ends before the patch chain is saved and SwiftUI views are
+///   redrawn.
+/// - `ack_ms` (host): the host's wait for the receipt (from the end of the upload) minus
+///   `device_fetch_ms` and `rebind_ms`: syncing room state after the upload, the relay handing
+///   the envelope to the device's long poll, device work outside the two device segments
+///   (writing the patch file, saving the chain, redrawing views, sealing the receipt), and the
+///   receipt's way back through the relay.
+///
+/// `compile_ms + upload_ms + device_fetch_ms + rebind_ms + ack_ms` is the time from the start of
+/// the compile to the receipt minus the unmeasured hand-off above. A field is absent when it was
+/// not measured; a `.dev` runtime older than this report sends no device segments, and then
+/// `ack_ms` is absent too because the wait cannot be split.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchSegments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_fetch_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebind_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_ms: Option<u64>,
+}
+
+impl PatchSegments {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The delivery segments of one link: `upload_ms` as measured, and the host's wait for the
+    /// receipt split into the device's own fetch and rebind time and the remainder (`ack_ms`).
+    /// Without both device segments the wait is not split. A device segment longer than the wait
+    /// (a coarse device clock) leaves `ack_ms` at 0.
+    pub fn for_delivery(
+        upload_ms: u64,
+        receipt_wait_ms: u64,
+        device_fetch_ms: Option<u64>,
+        rebind_ms: Option<u64>,
+    ) -> Self {
+        let ack_ms = match (device_fetch_ms, rebind_ms) {
+            (Some(f), Some(r)) => Some(receipt_wait_ms.saturating_sub(f.saturating_add(r))),
+            _ => None,
+        };
+        Self {
+            compile_ms: None,
+            upload_ms: Some(upload_ms),
+            device_fetch_ms,
+            rebind_ms,
+            ack_ms,
+        }
+    }
+
+    /// `compact` text for a terminal line: the measured segments, in pipeline order.
+    pub fn summary(&self) -> String {
+        [
+            ("compile", self.compile_ms),
+            ("upload", self.upload_ms),
+            ("device fetch", self.device_fetch_ms),
+            ("rebind", self.rebind_ms),
+            ("ack", self.ack_ms),
+        ]
+        .iter()
+        .filter_map(|(name, v)| v.map(|ms| format!("{name} {ms}ms")))
+        .collect::<Vec<_>>()
+        .join(" | ")
+    }
+}
+
 /// Session totals for the closing `summary` line.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveSummary {
@@ -111,8 +204,15 @@ pub enum LiveEventKind {
         baseline_uuid: BaselineUuid,
         rebound_swift: usize,
         rebound_objc: usize,
+        /// `segments.compile_ms`, or 0 when it is not known.
         compile_ms: u64,
+        /// Host wall time of the delivery that reported this patch loaded: from the start of
+        /// its first push (pairing check, approval, room sync) through the upload and the last
+        /// receipt of that delivery. It includes `upload_ms` and every link sent in it.
         roundtrip_ms: u64,
+        /// Where the time went ([`PatchSegments`]); absent when nothing was measured.
+        #[serde(default, skip_serializing_if = "PatchSegments::is_empty")]
+        segments: PatchSegments,
     },
     ApplyFailed {
         #[serde(rename = "gen")]
@@ -274,10 +374,16 @@ pub fn render_event_line(kind: &LiveEventKind) -> Option<String> {
             "[device] build {} | patch {} | {}",
             state.baseline_uuid,
             state.applied_gen,
-            if state.foreground { "foreground" } else { "background" }
+            if state.foreground {
+                "foreground"
+            } else {
+                "background"
+            }
         ),
         K::ChangeDetected { files } => format!("changed: {}", file_summary(files)),
-        K::Compiling { generation, files, .. } => {
+        K::Compiling {
+            generation, files, ..
+        } => {
             format!("[#{generation}] compiling {}", file_summary(files))
         }
         K::CompileFailed {
@@ -340,10 +446,20 @@ pub fn render_event_line(kind: &LiveEventKind) -> Option<String> {
             rebound_objc,
             compile_ms,
             roundtrip_ms,
+            segments,
             ..
-        } => format!(
-            "[#{generation}] applied | compile {compile_ms}ms | device {roundtrip_ms}ms | rebound swift={rebound_swift} objc={rebound_objc}"
-        ),
+        } => {
+            // Without `ack_ms` (a `.dev` runtime that reports no device segments) the wait for
+            // the device is not split, so the whole delivery time is shown instead.
+            let timing = match (segments.upload_ms, segments.ack_ms) {
+                (Some(_), Some(_)) => segments.summary(),
+                (Some(_), None) => format!("{} | device {roundtrip_ms}ms", segments.summary()),
+                (None, _) => format!("compile {compile_ms}ms | device {roundtrip_ms}ms"),
+            };
+            format!(
+                "[#{generation}] applied | {timing} | rebound swift={rebound_swift} objc={rebound_objc}"
+            )
+        }
         K::ApplyFailed {
             generation,
             phase,

@@ -382,6 +382,108 @@ pub(super) fn check_nested_cli_subcommands(corpus: &str) -> Vec<String> {
     }
 }
 
+/// Verify that the Fallback PR Attribution table in `skills/xcloom/references/build-and-cluster.md`
+/// matches `xcloom_direct::unsupported::all_fallback_rules()` in both directions, and that the
+/// shipped B-1 Direct `cache_report` fields are documented.
+pub(super) fn check_fallback_attribution_skill_parity(corpus: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut in_fenced_code = false;
+    let mut in_fallback_table = false;
+    let mut doc_rules: BTreeMap<String, String> = BTreeMap::new();
+
+    for line in corpus.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fenced_code = !in_fenced_code;
+            continue;
+        }
+        if in_fenced_code {
+            continue;
+        }
+        let Some(cells) = split_markdown_table_row(line) else {
+            in_fallback_table = false;
+            continue;
+        };
+        if cells.len() >= 3
+            && cells[0].eq_ignore_ascii_case("Fallback Code")
+            && cells[1].eq_ignore_ascii_case("PR Attribution")
+        {
+            in_fallback_table = true;
+            continue;
+        }
+        if !in_fallback_table {
+            continue;
+        }
+        if cells
+            .iter()
+            .all(|c| c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '))
+        {
+            continue;
+        }
+        let Some(code) = extract_backticked_tokens(&cells[0]).into_iter().next() else {
+            continue;
+        };
+        let Some(attr) = extract_backticked_tokens(&cells[1]).into_iter().next() else {
+            errors.push(format!(
+                "Fallback PR Attribution table row for '{code}' is missing a backticked PR Attribution value"
+            ));
+            continue;
+        };
+        if doc_rules.insert(code.clone(), attr).is_some() {
+            errors.push(format!(
+                "duplicate Fallback PR Attribution table row for '{code}' in skills/xcloom/"
+            ));
+        }
+    }
+
+    if doc_rules.is_empty() {
+        errors.push(
+            "skills/xcloom/ is missing the `| Fallback Code | PR Attribution | ... |` table synced from xcloom-direct/src/unsupported.rs"
+                .to_string(),
+        );
+        return errors;
+    }
+
+    for rule in xcloom_direct::all_fallback_rules() {
+        match doc_rules.get(rule.code) {
+            None => errors.push(format!(
+                "xcloom-direct fallback code '{}' (attribution={}) is missing from skills/xcloom/ Fallback PR Attribution table",
+                rule.code,
+                rule.attribution.as_str()
+            )),
+            Some(doc_attr) if doc_attr != rule.attribution.as_str() => errors.push(format!(
+                "fallback code '{}' attribution drifted: skills/xcloom/ says '{}' but xcloom-direct/src/unsupported.rs says '{}'",
+                rule.code,
+                doc_attr,
+                rule.attribution.as_str()
+            )),
+            Some(_) => {}
+        }
+    }
+
+    for (doc_code, doc_attr) in &doc_rules {
+        if xcloom_direct::lookup_fallback_rule(doc_code).is_err() {
+            errors.push(format!(
+                "skills/xcloom/ documents unknown fallback code '{doc_code}' (attribution={doc_attr}) absent from xcloom-direct/src/unsupported.rs"
+            ));
+        }
+    }
+
+    for field in [
+        "action_diffs",
+        "action_breakdowns_truncated",
+        "ledger_unavailable",
+    ] {
+        let needle = format!("`{field}`");
+        if !corpus.contains(&needle) {
+            errors.push(format!(
+                "Direct Engine cache_report field `{field}` is missing from skills/xcloom/"
+            ));
+        }
+    }
+
+    errors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +578,77 @@ mod tests {
             errs.iter()
                 .any(|e| e.contains("approve") && e.contains("xcloom_demo.action")),
             "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_attribution_skill_parity_catches_missing_unknown_and_drifted_codes() {
+        let mut valid_table = String::from(
+            "| Fallback Code | PR Attribution | Category | Owner Action |\n| --- | --- | --- | --- |\n",
+        );
+        for rule in xcloom_direct::all_fallback_rules() {
+            valid_table.push_str(&format!(
+                "| `{}` | `{}` | `{}` | {} |\n",
+                rule.code,
+                rule.attribution.as_str(),
+                rule.category,
+                rule.owner_action
+            ));
+        }
+        valid_table.push_str(
+            "\nDirect `cache_report`: `action_diffs`, `action_breakdowns_truncated`, `ledger_unavailable`.\n",
+        );
+        let ok_errs = check_fallback_attribution_skill_parity(&valid_table);
+        assert!(ok_errs.is_empty(), "expected zero drift, got: {ok_errs:?}");
+
+        // Negative fixture 1: drop one real code (`unmodeled-setting`).
+        let missing_code = valid_table
+            .lines()
+            .filter(|l| !l.starts_with("| `unmodeled-setting` |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let missing_errs = check_fallback_attribution_skill_parity(&missing_code);
+        assert!(
+            missing_errs
+                .iter()
+                .any(|e| e.contains("unmodeled-setting") && e.contains("missing")),
+            "{missing_errs:?}"
+        );
+
+        // Negative fixture 2: wrong attribution bucket for `unmodeled-setting`.
+        let wrong_attr = valid_table.replacen(
+            "| `unmodeled-setting` | `xcloom_pr` |",
+            "| `unmodeled-setting` | `app_repo_docs` |",
+            1,
+        );
+        let wrong_errs = check_fallback_attribution_skill_parity(&wrong_attr);
+        assert!(
+            wrong_errs
+                .iter()
+                .any(|e| e.contains("unmodeled-setting") && e.contains("drifted")),
+            "{wrong_errs:?}"
+        );
+
+        // Negative fixture 3: unknown/unmapped code in skills table.
+        let extra_unknown = valid_table.replacen(
+            "\nDirect `cache_report`:",
+            "| `invented-bogus-code` | `xcloom_pr` | `bogus` | fix |\n\nDirect `cache_report`:",
+            1,
+        );
+        let unknown_errs = check_fallback_attribution_skill_parity(&extra_unknown);
+        assert!(
+            unknown_errs
+                .iter()
+                .any(|e| e.contains("invented-bogus-code") && e.contains("unknown fallback code")),
+            "{unknown_errs:?}"
+        );
+
+        // Negative fixture 4: missing B-1 cache_report field (`ledger_unavailable`).
+        let missing_b1 = valid_table.replace("`ledger_unavailable`", "");
+        let b1_errs = check_fallback_attribution_skill_parity(&missing_b1);
+        assert!(
+            b1_errs.iter().any(|e| e.contains("ledger_unavailable")),
+            "{b1_errs:?}"
         );
     }
 }

@@ -1,0 +1,6 @@
+platform :ios, '17.0'
+use_frameworks! :linkage => :static
+
+target 'PodApp' do
+  pod 'ResKit', :path => 'LocalPods/ResKit'
+end

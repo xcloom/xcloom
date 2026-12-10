@@ -234,6 +234,8 @@ pub fn hot_agent_dylib_filename(
     hasher.update(b"\0");
     hasher.update(XCLOOM_HOT_AGENT_SWIFT.as_bytes());
     hasher.update(b"\0");
+    hasher.update(xcloom_sim::device_agent_sources::XCLOOM_HOT_RESOURCE_ROUTER_SWIFT.as_bytes());
+    hasher.update(b"\0");
     hasher.update(XCLOOM_HOT_AGENT_BOOTSTRAP_C.as_bytes());
     let digest = hex::encode(hasher.finalize());
     let short_hash = &digest[..12];
@@ -358,10 +360,15 @@ pub fn ensure_hot_agent_dylib_in_dir(
         let c_src = build_dir.join("xcloom_hot_agent_bootstrap.c");
         let c_obj = build_dir.join("xcloom_hot_agent_bootstrap.o");
         let swift_src = build_dir.join("XCLoomHotAgent.swift");
+        let router_swift_src = build_dir.join("XCLoomResourceRouter.swift");
         let tmp_dylib = build_dir.join(&filename);
 
         fs::write(&c_src, XCLOOM_HOT_AGENT_BOOTSTRAP_C)?;
         fs::write(&swift_src, XCLOOM_HOT_AGENT_SWIFT)?;
+        fs::write(
+            &router_swift_src,
+            xcloom_sim::device_agent_sources::XCLOOM_HOT_RESOURCE_ROUTER_SWIFT,
+        )?;
 
         let mut clang_cmd = resolve_clang_command();
         clang_cmd
@@ -395,6 +402,7 @@ pub fn ensure_hot_agent_dylib_in_dir(
                 "-parse-as-library",
                 "-module-name",
                 "XCLoomHotAgent",
+                "-DXCLOOM_RESOURCE_ROUTER_STANDALONE",
                 "-Onone",
                 "-Xlinker",
                 "-install_name",
@@ -404,6 +412,7 @@ pub fn ensure_hot_agent_dylib_in_dir(
                 "-headerpad_max_install_names",
             ])
             .arg(&swift_src)
+            .arg(&router_swift_src)
             .arg(&c_obj)
             .arg("-o")
             .arg(&tmp_dylib)

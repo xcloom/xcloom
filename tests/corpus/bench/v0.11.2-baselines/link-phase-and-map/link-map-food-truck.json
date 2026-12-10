@@ -1,0 +1,70 @@
+{
+  "preset": "food-truck",
+  "commit": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+  "engine": "direct",
+  "fallback_reason": null,
+  "xcloom_version": "xcloom 0.11.2 (2b0168066259)",
+  "xcode_version": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "edit_wall_s": 1.392,
+  "timings_ms": {
+    "plan_ms": 42,
+    "spm_ms": 21,
+    "compile_ms": 519,
+    "link_ms": 288,
+    "assets_ms": 8,
+    "bundle_sign_ms": 320,
+    "process_total_ms": 1366.5,
+    "link_share_of_wall_pct": 20.69
+  },
+  "app_binary_name": "Food Truck",
+  "app_binary_bytes": 6252352,
+  "link_map_file": "food-truck.map",
+  "total_symbol_bytes": 2327953,
+  "categories_bytes": {
+    "first_party": 1765044,
+    "local_spm": 511723,
+    "third_party": 0,
+    "other": 51186
+  },
+  "categories_pct": {
+    "first_party": 75.82,
+    "local_spm": 21.98,
+    "third_party": 0.0,
+    "other": 2.2
+  },
+  "object_counts": {
+    "first_party": 45,
+    "local_spm": 31,
+    "third_party": 0,
+    "other": 33
+  },
+  "top_20_modules": [
+    {
+      "module": "first_party:Food_Truck",
+      "bytes": 1764865,
+      "pct": 75.81
+    },
+    {
+      "module": "local_spm:FoodTruckKit",
+      "bytes": 511723,
+      "pct": 21.98
+    },
+    {
+      "module": "other:apple-sdk",
+      "bytes": 32007,
+      "pct": 1.37
+    },
+    {
+      "module": "other:linker-synthesized",
+      "bytes": 19179,
+      "pct": 0.82
+    },
+    {
+      "module": "first_party:Food Truck",
+      "bytes": 179,
+      "pct": 0.01
+    }
+  ],
+  "embedded_dynamic_frameworks_top15": []
+}

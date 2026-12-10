@@ -266,6 +266,28 @@ static const int g_handled_signals[] = {
 #define XCLOOM_NUM_SIGNALS (sizeof(g_handled_signals) / sizeof(g_handled_signals[0]))
 static struct sigaction g_prev_sigactions[XCLOOM_NUM_SIGNALS];
 
+#define XCLOOM_HW_FAULT_SLOTS 16u
+typedef struct {
+    uintptr_t tid;
+    int sig;
+    uint32_t staged_seq;
+    uint64_t pc;
+    uint64_t addr;
+    uint64_t reg_hash;
+} xcloom_hw_fault_slot_t;
+
+typedef struct {
+    uintptr_t tid;
+    uint64_t saved_fp;
+    uint64_t saved_lr;
+} xcloom_in_prev_slot_t;
+
+/* Guarded by `g_crashing_thread` short critical section (released before calling `prev`). */
+static xcloom_hw_fault_slot_t g_hw_fault_last[XCLOOM_HW_FAULT_SLOTS];
+static uint32_t g_hw_fault_evict = 0;
+static xcloom_in_prev_slot_t g_in_prev_slots[XCLOOM_HW_FAULT_SLOTS];
+static uint32_t g_in_prev_evict = 0;
+
 /* Optional opt-in stdio tee state (OFF by default). */
 static int g_tee_pipe_read[2] = {-1, -1}; /* 0=stdout, 1=stderr */
 static int g_tee_orig_fd[2] = {-1, -1};
@@ -774,100 +796,468 @@ static int xcloom_signal_slot_index(int sig) {
     return -1;
 }
 
+static bool xcloom_is_hardware_fault_signal(int sig) {
+    return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP;
+}
+
+static bool xcloom_is_retrap_fault_signal(int sig) {
+    return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE;
+}
+
+static bool xcloom_is_sig_ign(const struct sigaction *sa) {
+    return sa && (sa->sa_handler == SIG_IGN || (void *)sa->sa_sigaction == (void *)SIG_IGN);
+}
+
+static uint64_t xcloom_ucontext_pc(const ucontext_t *uc) {
+    if (!uc || !uc->uc_mcontext) {
+        return 0;
+    }
+#if defined(__aarch64__)
+    return xcloom_strip_pac((uint64_t)uc->uc_mcontext->__ss.__pc);
+#elif defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext->__ss.__rip;
+#else
+    return 0;
+#endif
+}
+
+static uint64_t xcloom_ucontext_reg_hash(const ucontext_t *uc) {
+    if (!uc || !uc->uc_mcontext) {
+        return 0;
+    }
+    const uint8_t *bytes = (const uint8_t *)&uc->uc_mcontext->__ss;
+    size_t len = sizeof(uc->uc_mcontext->__ss);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void xcloom_clear_crash_record(xcloom_crash_record_t *rec) {
+    if (!rec || rec->magic != XCLOOM_CRASH_MAGIC) {
+        return;
+    }
+    /* Store EMPTY first so a SIGKILL mid-clear never leaves WRITING behind. */
+    atomic_store_explicit(&rec->state, XCLOOM_CRASH_STATE_EMPTY, memory_order_release);
+    rec->term_type = XCLOOM_TERM_NONE;
+    rec->signal_num = 0;
+    rec->signal_code = 0;
+    rec->fault_addr = 0;
+    rec->crash_ts_ms = 0;
+    rec->reg_pc = 0;
+    rec->reg_lr = 0;
+    rec->reg_fp = 0;
+    rec->reg_sp = 0;
+    rec->frame_count = 0;
+    rec->image_count = 0;
+    rec->crash_info_count = 0;
+    rec->stdio_tail_len = 0;
+    rec->stdio_tail[0] = '\0';
+    rec->exception_name[0] = '\0';
+    rec->exception_reason[0] = '\0';
+    atomic_store_explicit(&rec->state, XCLOOM_CRASH_STATE_EMPTY, memory_order_release);
+}
+
+static uintptr_t xcloom_self_thread_token(void) {
+    uintptr_t self_thr = (uintptr_t)pthread_self();
+    return self_thr == 0 ? 1u : self_thr;
+}
+
+/* Bounded async-signal-safe lock acquisition on `g_crashing_thread`.
+ * Returns: 1 = acquired, 0 = timed out (another thread holds lock for fatal teardown),
+ * -1 = same-thread recursion inside XCLoom's own critical section. */
+static int xcloom_acquire_crash_lock(uintptr_t self_thr) {
+    for (int attempt = 0; attempt < 500; attempt++) {
+        uintptr_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_crashing_thread,
+                &expected,
+                self_thr,
+                memory_order_acq_rel,
+                memory_order_acquire)) {
+            return 1;
+        }
+        if (expected == self_thr) {
+            return -1;
+        }
+        (void)poll(NULL, 0, 1);
+    }
+    return 0;
+}
+
+static uint64_t xcloom_ucontext_fp(const ucontext_t *uc) {
+    if (!uc || !uc->uc_mcontext) {
+        return 0;
+    }
+#if defined(__aarch64__)
+    return (uint64_t)uc->uc_mcontext->__ss.__fp;
+#elif defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext->__ss.__rbp;
+#else
+    return 0;
+#endif
+}
+
+static bool xcloom_fp_chain_contains(
+    const ucontext_t *uc,
+    uint64_t target_fp,
+    uint64_t target_lr
+) {
+    if (!uc || target_fp == 0) {
+        return false;
+    }
+    uint64_t cur_fp = xcloom_ucontext_fp(uc);
+    for (int depth = 0; depth < 128 && cur_fp != 0; depth++) {
+#if defined(__aarch64__)
+        if ((cur_fp & 0xFULL) != 0) {
+            break;
+        }
+#else
+        if ((cur_fp & 0x7ULL) != 0) {
+            break;
+        }
+#endif
+        uint64_t pair[2] = {0, 0};
+        if (!xcloom_safe_read(cur_fp, pair, sizeof(pair))) {
+            break;
+        }
+        if (cur_fp == target_fp && xcloom_strip_pac(pair[1]) == target_lr) {
+            return true;
+        }
+        uint64_t next_fp = pair[0];
+        if (next_fp == 0 || next_fp <= cur_fp || (next_fp - cur_fp) > (8ULL * 1024ULL * 1024ULL)) {
+            break;
+        }
+        cur_fp = next_fp;
+    }
+    return false;
+}
+
+static bool xcloom_hw_fault_matches_locked(
+    uintptr_t self_thr,
+    int sig,
+    uint64_t pc,
+    uint64_t addr,
+    uint64_t reg_hash,
+    uint32_t *out_staged_seq
+) {
+    for (uint32_t i = 0; i < XCLOOM_HW_FAULT_SLOTS; i++) {
+        if (g_hw_fault_last[i].tid == self_thr) {
+            if (g_hw_fault_last[i].sig == sig &&
+                g_hw_fault_last[i].pc == pc &&
+                g_hw_fault_last[i].addr == addr &&
+                g_hw_fault_last[i].reg_hash == reg_hash) {
+                if (out_staged_seq) {
+                    *out_staged_seq = g_hw_fault_last[i].staged_seq;
+                }
+                g_hw_fault_last[i].tid = 0;
+                return true;
+            }
+            /* Thread progressed to a different fault/state; drop its previous slot. */
+            g_hw_fault_last[i].tid = 0;
+        }
+    }
+    return false;
+}
+
+static void xcloom_hw_fault_record_locked(
+    uintptr_t self_thr,
+    int sig,
+    uint32_t staged_seq,
+    uint64_t pc,
+    uint64_t addr,
+    uint64_t reg_hash
+) {
+    int existing_idx = -1;
+    int free_idx = -1;
+    for (uint32_t i = 0; i < XCLOOM_HW_FAULT_SLOTS; i++) {
+        if (g_hw_fault_last[i].tid == self_thr) {
+            existing_idx = (int)i;
+            break;
+        }
+        if (g_hw_fault_last[i].tid == 0 && free_idx < 0) {
+            free_idx = (int)i;
+        }
+    }
+    int dst = existing_idx >= 0
+                  ? existing_idx
+                  : (free_idx >= 0 ? free_idx : (int)(g_hw_fault_evict++ % XCLOOM_HW_FAULT_SLOTS));
+    g_hw_fault_last[dst].tid = self_thr;
+    g_hw_fault_last[dst].sig = sig;
+    g_hw_fault_last[dst].staged_seq = staged_seq;
+    g_hw_fault_last[dst].pc = pc;
+    g_hw_fault_last[dst].addr = addr;
+    g_hw_fault_last[dst].reg_hash = reg_hash;
+}
+
+static void xcloom_hw_fault_clear_locked(uintptr_t self_thr) {
+    for (uint32_t i = 0; i < XCLOOM_HW_FAULT_SLOTS; i++) {
+        if (g_hw_fault_last[i].tid == self_thr) {
+            g_hw_fault_last[i].tid = 0;
+        }
+    }
+}
+
+/* Detect synchronous same-thread re-entry into `xcloom_signal_handler` across ANY signal while
+ * `prev` is still active on the call stack (e.g. `prev(SIGSEGV)` calling `abort()`, or `prev`
+ * unblocking `sig` and calling `raise(sig)`). Walks the faulting context's frame-pointer chain
+ * with `xcloom_safe_read` so `siglongjmp` unwinding on worker threads without an altstack can
+ * never trigger a false positive at deeper call depths. */
+static bool xcloom_in_prev_is_nested_locked(uintptr_t self_thr, const ucontext_t *uc) {
+    for (uint32_t i = 0; i < XCLOOM_HW_FAULT_SLOTS; i++) {
+        if (g_in_prev_slots[i].tid == self_thr) {
+            if (xcloom_fp_chain_contains(uc, g_in_prev_slots[i].saved_fp,
+                                         g_in_prev_slots[i].saved_lr)) {
+                g_in_prev_slots[i].tid = 0;
+                return true;
+            }
+            /* `prev` unwound via siglongjmp: reclaim the stale slot. */
+            g_in_prev_slots[i].tid = 0;
+        }
+    }
+    return false;
+}
+
+static int xcloom_in_prev_enter_locked(uintptr_t self_thr, uint64_t saved_fp, uint64_t saved_lr) {
+    int free_idx = -1;
+    for (uint32_t i = 0; i < XCLOOM_HW_FAULT_SLOTS; i++) {
+        if (g_in_prev_slots[i].tid == self_thr) {
+            g_in_prev_slots[i].saved_fp = saved_fp;
+            g_in_prev_slots[i].saved_lr = saved_lr;
+            return (int)i;
+        }
+        if (g_in_prev_slots[i].tid == 0 && free_idx < 0) {
+            free_idx = (int)i;
+        }
+    }
+    int dst = free_idx >= 0 ? free_idx : (int)(g_in_prev_evict++ % XCLOOM_HW_FAULT_SLOTS);
+    g_in_prev_slots[dst].tid = self_thr;
+    g_in_prev_slots[dst].saved_fp = saved_fp;
+    g_in_prev_slots[dst].saved_lr = saved_lr;
+    return dst;
+}
+
 static void xcloom_unblock_and_raise_default(int sig) {
-    signal(sig, SIG_DFL);
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    (void)sigaction(sig, &dfl, NULL);
+
     sigset_t unblock;
     sigemptyset(&unblock);
     sigaddset(&unblock, sig);
-    (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    (void)pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
     raise(sig);
     _exit(128 + (sig & 0x7F));
 }
 
-static void xcloom_signal_handler(int sig, siginfo_t *info, void *ucontext_raw) {
-    /* Atomic owner claim: concurrent faults on other threads wait so the first crashing thread
-     * finishes writing READY; same-thread recursive faults unblock sig and fall back to SIG_DFL. */
-    uintptr_t self_thr = (uintptr_t)pthread_self();
-    if (self_thr == 0) {
-        self_thr = 1u;
+static uint32_t xcloom_write_crash_record_locked(
+    int sig,
+    siginfo_t *info,
+    void *ucontext_raw,
+    uint32_t reuse_seq
+) {
+    xcloom_crash_record_t *rec = g_crash;
+    if (!rec || rec->magic != XCLOOM_CRASH_MAGIC) {
+        return 0u;
     }
-    uintptr_t expected = 0;
-    if (!atomic_compare_exchange_strong_explicit(
-            &g_crashing_thread, &expected, self_thr, memory_order_acq_rel, memory_order_acquire)) {
-        if (expected != self_thr) {
-            for (;;) {
-                pause();
-            }
+    /* If an uncaught NSException already populated phase 1, keep its crash_seq/exception info
+     * and augment with SIGABRT frames/images/crash_info under the same crash_id. */
+    bool has_exc_phase1 = (rec->term_type == XCLOOM_TERM_EXCEPTION &&
+                           rec->exception_name[0] != '\0' &&
+                           sig == SIGABRT);
+    atomic_store_explicit(&rec->state, XCLOOM_CRASH_STATE_WRITING, memory_order_release);
+
+    if (!has_exc_phase1) {
+        rec->term_type = XCLOOM_TERM_SIGNAL;
+        rec->crash_seq =
+            reuse_seq != 0u
+                ? reuse_seq
+                : (atomic_fetch_add_explicit(&g_crash_seq, 1, memory_order_relaxed) + 1u);
+        rec->exception_name[0] = '\0';
+        rec->exception_reason[0] = '\0';
+    }
+    rec->signal_num = sig;
+    rec->signal_code = info ? info->si_code : 0;
+    rec->fault_addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+    rec->crash_ts_ms = xcloom_now_unix_ms();
+
+    if (g_sentinel) {
+        atomic_store_explicit(&g_sentinel->clean_exit, 0u, memory_order_release);
+        rec->applied_gen = atomic_load_explicit(&g_sentinel->applied_gen, memory_order_acquire);
+        rec->replay_in_progress =
+            atomic_load_explicit(&g_sentinel->replay_in_progress, memory_order_acquire);
+    }
+    if (g_ring) {
+        rec->ring_head = atomic_load_explicit(&g_ring->write_idx, memory_order_acquire);
+        rec->ring_dropped = atomic_load_explicit(&g_ring->dropped_count, memory_order_acquire);
+    }
+
+    /* Only overwrite frames if NSException phase 1 didn't already capture them. */
+    if (!has_exc_phase1 || rec->frame_count == 0) {
+        xcloom_capture_frames_from_ucontext((const ucontext_t *)ucontext_raw, rec);
+    }
+    xcloom_snapshot_relevant_images(rec);
+    xcloom_capture_crash_info_sections(rec);
+    xcloom_capture_stdout_libc_tail(rec);
+
+    uint32_t seq = rec->crash_seq;
+    atomic_store_explicit(&rec->state, XCLOOM_CRASH_STATE_READY, memory_order_release);
+    return seq;
+}
+
+static void xcloom_signal_handler(int sig, siginfo_t *info, void *ucontext_raw) {
+    const uint64_t handler_fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+    const uint64_t handler_lr = xcloom_strip_pac((uint64_t)(uintptr_t)__builtin_return_address(0));
+    const uintptr_t self_thr = xcloom_self_thread_token();
+
+    int lock_res = xcloom_acquire_crash_lock(self_thr);
+    if (lock_res < 0) {
+        /* Same-thread recursion inside XCLoom's own ~5 us capture critical section. */
+        xcloom_unblock_and_raise_default(sig);
+    }
+    if (lock_res == 0) {
+        /* Another thread has held the lock >500 ms for a fatal SIG_DFL teardown; park cleanly
+         * while the kernel terminates the process so we do not clobber its crash record. */
+        for (;;) {
+            pause();
         }
+    }
+
+    const int slot = xcloom_signal_slot_index(sig);
+    const struct sigaction *prev = (slot >= 0) ? &g_prev_sigactions[slot] : NULL;
+    if (prev && xcloom_is_sig_ign(prev)) {
+        atomic_store_explicit(&g_crashing_thread, 0u, memory_order_release);
+        return;
+    }
+
+    /* Guard 1: synchronous same-thread nested signal while `prev` is still active on the call
+     * stack across ANY signal (e.g. `prev(SIGSEGV)` calling `abort()` -> `SIGABRT`, or `prev`
+     * unblocking `sig` and calling `raise(sig)`). Preserve the original crash record untouched
+     * and terminate immediately via `SIG_DFL`. */
+    if (xcloom_in_prev_is_nested_locked(self_thr, (const ucontext_t *)ucontext_raw)) {
+        xcloom_hw_fault_clear_locked(self_thr);
         xcloom_unblock_and_raise_default(sig);
     }
 
-    xcloom_crash_record_t *rec = g_crash;
-    if (rec && rec->magic == XCLOOM_CRASH_MAGIC) {
-        /* If an uncaught NSException already populated phase 1, keep its crash_seq/exception info
-         * and augment with SIGABRT frames/images/crash_info under the same crash_id. */
-        bool has_exc_phase1 = (rec->term_type == XCLOOM_TERM_EXCEPTION &&
-                               rec->exception_name[0] != '\0' &&
-                               sig == SIGABRT);
-        atomic_store_explicit(&rec->state, XCLOOM_CRASH_STATE_WRITING, memory_order_release);
+    bool has_siginfo_prev = (prev != NULL &&
+                             (prev->sa_flags & SA_SIGINFO) != 0 &&
+                             prev->sa_sigaction != NULL &&
+                             (void *)prev->sa_sigaction != (void *)SIG_DFL &&
+                             (void *)prev->sa_sigaction != (void *)SIG_IGN &&
+                             prev->sa_sigaction != xcloom_signal_handler);
+    bool has_handler_prev = (prev != NULL &&
+                             !has_siginfo_prev &&
+                             (prev->sa_flags & SA_SIGINFO) == 0 &&
+                             prev->sa_handler != SIG_DFL &&
+                             prev->sa_handler != SIG_IGN &&
+                             prev->sa_handler != NULL &&
+                             (void *)prev->sa_handler != (void *)xcloom_signal_handler);
+    const bool has_prev = has_siginfo_prev || has_handler_prev;
 
-        if (!has_exc_phase1) {
-            rec->term_type = XCLOOM_TERM_SIGNAL;
-            rec->crash_seq = atomic_fetch_add_explicit(&g_crash_seq, 1, memory_order_relaxed) + 1u;
-            rec->exception_name[0] = '\0';
-            rec->exception_reason[0] = '\0';
-        }
-        rec->signal_num = sig;
-        rec->signal_code = info ? info->si_code : 0;
-        rec->fault_addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
-        rec->crash_ts_ms = xcloom_now_unix_ms();
+    const bool hw_fault = xcloom_is_hardware_fault_signal(sig);
+    const uint64_t pc_before =
+        hw_fault ? xcloom_ucontext_pc((const ucontext_t *)ucontext_raw) : 0;
+    const uint64_t fault_addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+    const uint64_t reg_hash =
+        hw_fault ? xcloom_ucontext_reg_hash((const ucontext_t *)ucontext_raw) : 0;
 
-        if (g_sentinel) {
-            rec->applied_gen =
-                atomic_load_explicit(&g_sentinel->applied_gen, memory_order_acquire);
-            rec->replay_in_progress =
-                atomic_load_explicit(&g_sentinel->replay_in_progress, memory_order_acquire);
+    if (has_prev && hw_fault && pc_before != 0) {
+        /* Guard 2: bit-identical hardware re-fault (exact same signal, PC, fault address, and
+         * register state — only possible when `prev` returned without fixing memory or PC). */
+        uint32_t prior_seq = 0;
+        if (xcloom_hw_fault_matches_locked(
+                self_thr, sig, pc_before, fault_addr, reg_hash, &prior_seq)) {
+            (void)xcloom_write_crash_record_locked(sig, info, ucontext_raw, prior_seq);
+            xcloom_unblock_and_raise_default(sig);
         }
-        if (g_ring) {
-            rec->ring_head = atomic_load_explicit(&g_ring->write_idx, memory_order_acquire);
-            rec->ring_dropped =
-                atomic_load_explicit(&g_ring->dropped_count, memory_order_acquire);
-        }
-
-        /* Only overwrite frames if NSException phase 1 didn't already capture them. */
-        if (!has_exc_phase1 || rec->frame_count == 0) {
-            xcloom_capture_frames_from_ucontext((const ucontext_t *)ucontext_raw, rec);
-        }
-        xcloom_snapshot_relevant_images(rec);
-        xcloom_capture_crash_info_sections(rec);
-        xcloom_capture_stdout_libc_tail(rec);
-
-        atomic_store_explicit(&rec->state, XCLOOM_CRASH_STATE_READY, memory_order_release);
     }
+
+    const uint32_t staged_seq = xcloom_write_crash_record_locked(sig, info, ucontext_raw, 0u);
 
     /* Fork-child test harness mode: exit cleanly without triggering macOS ReportCrash UI. */
     if (g_test_exit_on_crash) {
         _exit(70);
     }
 
-    int slot = xcloom_signal_slot_index(sig);
-    if (slot >= 0) {
-        const struct sigaction *prev = &g_prev_sigactions[slot];
-        if ((prev->sa_flags & SA_SIGINFO) != 0 && prev->sa_sigaction != NULL &&
-            (void *)prev->sa_sigaction != (void *)SIG_DFL &&
-            (void *)prev->sa_sigaction != (void *)SIG_IGN) {
-            sigaction(sig, prev, NULL);
+    if (has_prev) {
+        if (hw_fault && pc_before != 0) {
+            xcloom_hw_fault_record_locked(
+                self_thr, sig, staged_seq, pc_before, fault_addr, reg_hash);
+        }
+        int in_prev_idx = xcloom_in_prev_enter_locked(self_thr, handler_fp, handler_lr);
+        /* Release `g_crashing_thread` BEFORE calling `prev` so concurrent threads hitting
+         * recoverable signals never deadlock and `siglongjmp` / `mprotect` handlers never leave
+         * the guard permanently locked.
+         * Note: direct invocation of `prev` runs under XCLoom's current signal mask and does not
+         * apply `prev->sa_mask` or `SA_NODEFER`. */
+        atomic_store_explicit(&g_crashing_thread, 0u, memory_order_release);
+
+        if (has_siginfo_prev) {
             prev->sa_sigaction(sig, info, ucontext_raw);
-            return;
-        }
-        if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN &&
-            prev->sa_handler != NULL) {
-            sigaction(sig, prev, NULL);
+        } else {
             prev->sa_handler(sig);
-            return;
         }
+
+        /* Because XCLoom installs without `SA_NODEFER`, `sig` is blocked while `prev` executes.
+         * Inspect `sigpending` and the current `sigaction` once, then perform all post-`prev`
+         * cleanup under a single short `g_crashing_thread` lock acquisition. */
+        sigset_t pending;
+        sigemptyset(&pending);
+        bool is_pending = (sigpending(&pending) == 0 && sigismember(&pending, sig) == 1);
+        struct sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        bool xcloom_still_installed = (sigaction(sig, NULL, &cur) == 0 &&
+                                       (cur.sa_flags & SA_SIGINFO) != 0 &&
+                                       cur.sa_sigaction == xcloom_signal_handler);
+        bool pc_advanced =
+            hw_fault && pc_before != 0 &&
+            xcloom_ucontext_pc((const ucontext_t *)ucontext_raw) != pc_before;
+
+        if (xcloom_acquire_crash_lock(self_thr) == 1) {
+            if (in_prev_idx >= 0 && in_prev_idx < (int)XCLOOM_HW_FAULT_SLOTS &&
+                g_in_prev_slots[in_prev_idx].tid == self_thr) {
+                g_in_prev_slots[in_prev_idx].tid = 0;
+            }
+            if (is_pending) {
+                xcloom_hw_fault_clear_locked(self_thr);
+                if (xcloom_still_installed) {
+                    /* `prev` raised `sig` without replacing XCLoom: hold lock and die cleanly. */
+                    xcloom_unblock_and_raise_default(sig);
+                }
+                /* `prev` replaced XCLoom (e.g. KSCrash/Crashlytics restoring `prev_prev`):
+                 * release lock and return so kernel delivers pending `sig` to `prev_prev`. */
+                atomic_store_explicit(&g_crashing_thread, 0u, memory_order_release);
+                return;
+            }
+            if (pc_advanced || sig == SIGSYS) {
+                xcloom_hw_fault_clear_locked(self_thr);
+                if (g_crash && g_crash->magic == XCLOOM_CRASH_MAGIC &&
+                    staged_seq != 0u && g_crash->crash_seq == staged_seq) {
+                    xcloom_clear_crash_record(g_crash);
+                }
+            } else if (xcloom_still_installed && xcloom_is_retrap_fault_signal(sig)) {
+                /* Clear `g_crash` immediately while keeping `g_hw_fault_last` intact:
+                 * - If `prev` recovered via `mprotect`, `pending_crash.bin` is already EMPTY even
+                 *   if the app is later evicted by `SIGKILL` without running `atexit`.
+                 * - If `prev` returned without fixing memory, the CPU immediately re-traps into
+                 *   Guard 2, which re-writes `g_crash` with `staged_seq` and terminates via SIG_DFL. */
+                if (g_crash && g_crash->magic == XCLOOM_CRASH_MAGIC &&
+                    staged_seq != 0u && g_crash->crash_seq == staged_seq) {
+                    xcloom_clear_crash_record(g_crash);
+                }
+            }
+            atomic_store_explicit(&g_crashing_thread, 0u, memory_order_release);
+        } else if (is_pending && xcloom_still_installed) {
+            xcloom_unblock_and_raise_default(sig);
+        }
+        return;
     }
 
+    /* No prior handler: hold `g_crashing_thread` while terminating with default disposition. */
     xcloom_unblock_and_raise_default(sig);
 }
 
@@ -907,6 +1297,7 @@ void xcloom_crash_record_nsexception(
     rec->reg_fp = 0;
     rec->reg_sp = 0;
     if (g_sentinel) {
+        atomic_store_explicit(&g_sentinel->clean_exit, 0u, memory_order_release);
         rec->applied_gen = atomic_load_explicit(&g_sentinel->applied_gen, memory_order_acquire);
         rec->replay_in_progress =
             atomic_load_explicit(&g_sentinel->replay_in_progress, memory_order_acquire);
@@ -1140,9 +1531,41 @@ static bool xcloom_sentinel_needs_report(const char *path) {
            (lc == XCLOOM_LIFECYCLE_LAUNCHING && bg_launch == 0);
 }
 
+static void xcloom_clear_staged_crash_on_clean_exit(void) {
+    uintptr_t self_thr = xcloom_self_thread_token();
+    uintptr_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_crashing_thread, &expected, self_thr, memory_order_acq_rel, memory_order_acquire)) {
+        xcloom_clear_crash_record(g_crash);
+        atomic_store_explicit(&g_crashing_thread, 0u, memory_order_release);
+    }
+}
+
+static void xcloom_mark_clean_exit_locked(void) {
+    uintptr_t self_thr = xcloom_self_thread_token();
+    /* Retry briefly so a microsecond contention window with a recovering signal handler
+     * does not drop clean_exit = 1, while a fatal crashing thread holding the lock still
+     * prevents clean-exit paths from masking its real crash. */
+    for (int attempt = 0; attempt < 50; attempt++) {
+        uintptr_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_crashing_thread, &expected, self_thr, memory_order_acq_rel, memory_order_acquire)) {
+            xcloom_clear_crash_record(g_crash);
+            if (g_sentinel && g_sentinel->magic == XCLOOM_SENTINEL_MAGIC) {
+                atomic_store_explicit(&g_sentinel->clean_exit, 1u, memory_order_release);
+            }
+            atomic_store_explicit(&g_crashing_thread, 0u, memory_order_release);
+            return;
+        }
+        if (expected == self_thr) {
+            return;
+        }
+        (void)poll(NULL, 0, 1);
+    }
+}
+
 static void xcloom_atexit_handler(void) {
     if (g_sentinel && g_sentinel->magic == XCLOOM_SENTINEL_MAGIC) {
-        atomic_store_explicit(&g_sentinel->clean_exit, 1u, memory_order_release);
         atomic_store_explicit(&g_sentinel->lifecycle,
                               XCLOOM_LIFECYCLE_TERMINATED,
                               memory_order_release);
@@ -1150,6 +1573,7 @@ static void xcloom_atexit_handler(void) {
                               xcloom_now_unix_ms(),
                               memory_order_release);
     }
+    xcloom_mark_clean_exit_locked();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1308,7 +1732,24 @@ int32_t xcloom_crash_install(
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 
         for (size_t i = 0; i < XCLOOM_NUM_SIGNALS; i++) {
-            (void)sigaction(g_handled_signals[i], &sa, &g_prev_sigactions[i]);
+            struct sigaction existing;
+            memset(&existing, 0, sizeof(existing));
+            if (sigaction(g_handled_signals[i], NULL, &existing) == 0) {
+                /* Pre-seed before installing so a signal arriving during sigaction sees `existing`. */
+                g_prev_sigactions[i] = existing;
+                if (xcloom_is_sig_ign(&existing)) {
+                    /* Preserve intentionally ignored signals (e.g. SIGSYS probes). */
+                    continue;
+                }
+            }
+            struct sigaction actual_prev;
+            memset(&actual_prev, 0, sizeof(actual_prev));
+            if (sigaction(g_handled_signals[i], &sa, &actual_prev) == 0) {
+                g_prev_sigactions[i] = actual_prev;
+                if (xcloom_is_sig_ign(&actual_prev)) {
+                    (void)sigaction(g_handled_signals[i], &actual_prev, NULL);
+                }
+            }
         }
         g_signals_installed = true;
     }
@@ -1328,8 +1769,10 @@ void xcloom_crash_set_lifecycle(uint32_t lifecycle) {
         atomic_store_explicit(&g_sentinel->became_active_once, 1u, memory_order_release);
         atomic_store_explicit(&g_sentinel->last_heartbeat_ms, now_ms, memory_order_release);
         atomic_store_explicit(&g_sentinel->last_alive_ms, now_ms, memory_order_release);
+    } else if (lifecycle == XCLOOM_LIFECYCLE_BACKGROUND) {
+        xcloom_clear_staged_crash_on_clean_exit();
     } else if (lifecycle == XCLOOM_LIFECYCLE_TERMINATED) {
-        atomic_store_explicit(&g_sentinel->clean_exit, 1u, memory_order_release);
+        xcloom_mark_clean_exit_locked();
     }
 }
 
@@ -1753,8 +2196,13 @@ int32_t xcloom_crash_serialize_prev_json(char *out_buf, size_t out_cap) {
         return -1;
     }
 
-    bool has_crash = (xcloom_crash_read_prev_crash(crash, sizeof(*crash)) == 1);
     bool has_sent = (xcloom_crash_read_prev_sentinel(sent, sizeof(*sent)) == 1);
+    uint32_t sent_clean =
+        has_sent
+            ? atomic_load_explicit((_Atomic uint32_t *)&sent->clean_exit, memory_order_acquire)
+            : 0u;
+    bool has_crash =
+        (sent_clean == 0u) && (xcloom_crash_read_prev_crash(crash, sizeof(*crash)) == 1);
     bool has_ring = (xcloom_crash_read_prev_ring(ring, sizeof(*ring)) == 1);
 
     if (!has_crash && !has_sent) {

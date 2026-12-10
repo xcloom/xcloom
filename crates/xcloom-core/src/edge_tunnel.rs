@@ -6,8 +6,9 @@ use base64::Engine;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use hmac::{Hmac, Mac};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use hmac::{Hmac, KeyInit, Mac};
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
 use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,8 +65,9 @@ pub use pairing::{
     MIN_PAIR_SECRET_CHARS, MIN_PAIR_SECRET_ENTROPY_BITS, RELAY_PAIR_GATE_LABEL_V1,
 };
 pub use payload::{
-    compress_tunnel_payload, decompress_tunnel_payload, CompressedPayload, PayloadEncoding,
-    TunnelPayloadMeta,
+    compress_tunnel_payload, decompress_tunnel_payload, is_resource_patch_bytes, CompressedPayload,
+    PayloadEncoding, TunnelPayloadMeta, RESOURCE_PATCH_BUNDLE_MAGIC,
+    RESOURCE_STACK_FULL_ERROR_KIND,
 };
 pub use relay::{
     fingerprints_match, is_loopback_host, normalize_relay_base_url, relay_url_is_loopback,

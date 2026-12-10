@@ -18,7 +18,7 @@ pub use device_switch::{
 pub use opaque_thunk::{
     classify_branch_switch_gear, evaluate_branch_switch_safety, format_xcloom_source_tag,
     parse_xcloom_source_tag, rewrite_swiftui_opaque_bodies,
-    rewrite_swiftui_opaque_bodies_with_source_tags, stage_swift_with_dev_source_tags,
+    rewrite_swiftui_source_tags_line_preserving, stage_swift_with_dev_source_tags,
     stage_swift_with_opaque_body_erasure, BranchFileDiff, BranchSwitchSafety, OpaqueBodyRewrite,
     SourceTagSite, SourceTaggedBodyRewrite, SwitchGear, BINARY_CONTENT_PREFIX,
     XCLOOM_SOURCE_TAG_PREFIX,

@@ -139,3 +139,22 @@ fn state_round_trips_and_one_session_holds_the_directory() {
     assert!(is_session_running(&p));
     drop(held2);
 }
+
+#[cfg(unix)]
+#[test]
+fn dropping_session_lock_unlocks_immediately_even_while_duplicated_fd_remains_open() {
+    let (_t, p) = paths();
+    let held = SessionLock::acquire(&p).unwrap();
+    // Simulate a sibling thread mid-`fork()` before `execve()` holding a duplicate fd to the
+    // same kernel open file description (`O_CLOEXEC` only closes at `execve`, not at `fork`).
+    let inherited_fd = held._file.file().try_clone().unwrap();
+    drop(held);
+    assert!(
+        !is_session_running(&p),
+        "explicit LOCK_UN on Drop must release flock even if a duplicated fd is still open"
+    );
+    let reacquired = SessionLock::acquire(&p)
+        .expect("re-acquiring SessionLock after Drop must succeed despite duplicated fd");
+    drop(reacquired);
+    drop(inherited_fd);
+}

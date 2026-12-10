@@ -41,7 +41,7 @@ pub const REPRO_SHIM_PROBE_HEADER: &str = "x-xcloom-shim-probe";
 /// `XCLOOM_VIRTUAL_EPOCH_MS`), startup JSONL runtime evidence logging (`XCLOOM_REPRO_LOG`,
 /// including UserDefaults/SQLite readback and loopback HTTP replay probe), and the exported
 /// `xcloom_repro_lookup_keychain_shadow` lookup helper.
-pub const XCLOOM_REPRO_SHIM_C: &str = include_str!("../runtime/repro_shim.c");
+pub static XCLOOM_REPRO_SHIM_C: &str = include_str!("../runtime/repro_shim.c");
 
 /// Apple system frameworks required to link `XCLOOM_REPRO_SHIM_C` cleanly across Apple targets
 /// (`macos`, `ios-simulator`).

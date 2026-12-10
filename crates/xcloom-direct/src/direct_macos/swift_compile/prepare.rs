@@ -7,10 +7,7 @@
 //! runs explicit-module dependency scanning.
 
 use super::*;
-use crate::direct_macos::swift_settings::{
-    swift_enable_testability, swift_exclusivity_flag, swift_library_evolution,
-    swift_wholemodule_setting,
-};
+use crate::direct_macos::swift_settings::{swift_enable_testability, swift_wholemodule_setting};
 
 pub(super) fn bridging_pch_enabled() -> bool {
     match env::var("XCLOOM_DIRECT_BRIDGING_PCH") {
@@ -280,6 +277,8 @@ pub(super) struct PreparedSwiftInputs {
     pub(super) macro_digests: Vec<String>,
     pub(super) swift_paths_sorted: Vec<(String, PathBuf)>,
     pub(super) swift_abs_paths: Vec<PathBuf>,
+    pub(super) resolved_sources: ResolvedTargetSwiftSources,
+    pub(super) swift_effective_paths: Vec<PathBuf>,
     pub(super) uses_appintents: bool,
     pub(super) use_incremental: bool,
     /// Also write `.swiftinterface` / `.private.swiftinterface` next to the `.swiftmodule`.
@@ -317,6 +316,7 @@ pub(super) struct PreparedSwiftWorkdir {
     pub(super) max_j: usize,
     pub(super) min_j: usize,
     pub(super) base_fe_common: Vec<String>,
+    pub(super) vfs_overlay_path: Option<PathBuf>,
     pub(super) prepared_explicit: Option<PreparedExplicitModules>,
     pub(super) normalizer: Option<DepPathNormalizer>,
 }
@@ -330,7 +330,9 @@ pub(super) fn prepare_swift_inputs<'a>(
     let target = spec.target;
     let tc = ctx.tc;
     let is_unit_test = target.is_unit_test();
-    let is_lib = target.product_type != "com.apple.product-type.application" && !spec.is_appex;
+    let is_lib = target.product_type != "com.apple.product-type.application"
+        && !target.is_watch_app()
+        && !spec.is_appex;
     let has_main_swift = spec
         .swift_files
         .iter()
@@ -380,19 +382,34 @@ pub(super) fn prepare_swift_inputs<'a>(
     }
     swift_paths_sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let swift_abs_paths: Vec<PathBuf> = swift_paths_sorted.iter().map(|(_, p)| p.clone()).collect();
+    let canon_repo_root =
+        fs::canonicalize(spec.source_root).unwrap_or_else(|_| spec.source_root.to_path_buf());
+    let resolved_sources = ResolvedTargetSwiftSources::resolve(
+        &swift_paths_sorted,
+        &canon_repo_root,
+        &ctx.variant(),
+        ctx.cache_dir,
+        ctx.stat_cache,
+    )?;
+    if resolved_sources.transformed_count > 0 {
+        ctx.counters
+            .transformed_swift_files
+            .fetch_add(resolved_sources.transformed_count, Ordering::Relaxed);
+        ctx.counters
+            .source_tagged_sites
+            .fetch_add(resolved_sources.tagged_sites, Ordering::Relaxed);
+    }
+    let swift_effective_paths = resolved_sources.effective_paths();
 
     let uses_appintents = !is_unit_test
-        && target_sources_use_appintents_cached(
-            spec.swift_files,
-            spec.extra_generated_swift,
-            ctx.stat_cache,
-        );
+        && target_effective_paths_use_appintents_cached(&swift_effective_paths, ctx.stat_cache);
     if uses_appintents && tc.appintents_processor_bin.is_none() {
-        anyhow::bail!(
-            "XCLOOM-DIRECT-UNSUPPORTED: target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
+        return Err(crate::unsupported::DirectUnsupportedError::prefixed(format!(
+            "target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
             target.name,
             tc.developer_dir.display()
-        );
+        ))
+        .into());
     }
 
     let use_incremental = match swift_wholemodule_setting(&target.build_settings) {
@@ -456,6 +473,7 @@ pub(super) fn prepare_swift_inputs<'a>(
             dep_frameworks_digest,
             xcframework_digests: &xcframework_digests,
         },
+        Some(&resolved_sources.inputs),
         ctx,
     )?;
 
@@ -486,6 +504,8 @@ pub(super) fn prepare_swift_inputs<'a>(
         macro_digests,
         swift_paths_sorted,
         swift_abs_paths,
+        resolved_sources,
+        swift_effective_paths,
         uses_appintents,
         use_incremental,
         emit_interface,
@@ -511,129 +531,193 @@ fn assemble_base_flags(
     let target = spec.target;
     let tc = cctx.ctx.tc;
 
-    let mut base_flags = vec![
-        "-target".to_string(),
-        spec.triple.to_string(),
-        "-sdk".to_string(),
-        tc.sdk_path.display().to_string(),
-        "-module-name".to_string(),
-        target.module_name.clone(),
-        opt_flag.clone(),
-    ];
-    if let Some(excl) = swift_exclusivity_flag(&target.build_settings, &opt_flag) {
-        base_flags.push(excl);
-    }
-    if swift_library_evolution(&target.build_settings) {
-        base_flags.push("-enable-library-evolution".into());
-    }
-    if let Some(lto_flag) = cctx.llvm_lto.swift_flag() {
-        base_flags.push(lto_flag.to_string());
-    }
-    if spec.emit_debug_info {
-        base_flags.push("-g".into());
-    }
-    if cctx.enable_testing {
-        base_flags.push("-enable-testing".into());
-    }
-    if cctx.app_ext_api_only {
-        base_flags.push("-application-extension".into());
-    }
-    if cctx.is_unit_test || is_lib || !has_main_swift {
-        base_flags.push("-parse-as-library".into());
-    }
-    if cctx.is_unit_test {
-        base_flags.extend(testing_swift_flags(tc));
-    }
-    if let Some(sv) = target
-        .build_settings
-        .get("SWIFT_VERSION")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        base_flags.push("-swift-version".into());
-        base_flags.push(normalize_xcode_swift_language_mode(sv));
-    }
-    append_xcode_swift_concurrency_flags(&target.build_settings, &mut base_flags);
-    let other_sf_overrides_cxx_interop = target
-        .build_settings
-        .get("OTHER_SWIFT_FLAGS")
-        .is_some_and(|raw| {
-            split_shell_words(raw)
-                .iter()
-                .any(|t| t.starts_with("-cxx-interoperability-mode"))
-        });
-    if target_uses_cxx_interop(&target.build_settings) && !other_sf_overrides_cxx_interop {
-        base_flags.push("-cxx-interoperability-mode=default".into());
-    }
-    let enable_bare_slash_regex = target
-        .build_settings
-        .get("SWIFT_ENABLE_BARE_SLASH_REGEX")
-        .map(|v| {
-            let t = v.trim();
-            !t.eq_ignore_ascii_case("NO") && t != "0" && !t.eq_ignore_ascii_case("false")
+    let filtered_other_swift_flags =
+        if let Some(other_sf) = target.build_settings.get("OTHER_SWIFT_FLAGS") {
+            let extra_sf: Vec<String> = split_shell_words(other_sf)
+                .into_iter()
+                .filter(|t| {
+                    !t.is_empty()
+                        && t != "$(inherited)"
+                        && t != "-whole-module-optimization"
+                        && t != "-wmo"
+                })
+                .collect();
+            validate_compiler_flags(&extra_sf)?;
+            validate_direct_flags_with_policy(
+                &extra_sf,
+                crate::flag_policy::FlagDialect::Swift,
+                spec.source_root,
+                cctx.ctx.flag_policy,
+                "OTHER_SWIFT_FLAGS",
+            )?;
+            let provided_mods =
+                collect_provided_dep_module_names(spec.dep_framework_dirs, spec.dep_modulemaps);
+            filter_duplicate_pod_modulemap_flags(&extra_sf, &provided_mods, true)
+        } else {
+            Vec::new()
+        };
+
+    let xcf_swiftc_flags: Vec<String> = spec
+        .resolved_xcframeworks
+        .iter()
+        .flat_map(|xcf| xcf.compiler_flags_swiftc())
+        .collect();
+    let testing_flags = if cctx.is_unit_test {
+        testing_swift_flags(tc)
+    } else {
+        Vec::new()
+    };
+
+    let macro_plugin_flags = swiftc_load_plugin_executable_args(spec.target_macro_plugins);
+    Ok(build_xcode_swift_base_flags_pure(
+        &XcodeSwiftBaseFlagsSpec {
+            triple: spec.triple,
+            sdk_path: &tc.sdk_path,
+            developer_dir: Some(&tc.developer_dir),
+            module_name: &target.module_name,
+            build_settings: &target.build_settings,
+            opt_flag: &opt_flag,
+            llvm_lto: cctx.llvm_lto,
+            emit_debug_info: spec.emit_debug_info,
+            enable_testing: cctx.enable_testing,
+            app_ext_api_only: cctx.app_ext_api_only,
+            is_unit_test: cctx.is_unit_test,
+            is_lib,
+            has_main_swift,
+            testing_swift_flags: &testing_flags,
+            filtered_other_swift_flags: &filtered_other_swift_flags,
+            extra_c_defs: spec.extra_c_defs,
+            xcf_swiftc_flags: &xcf_swiftc_flags,
+            host_plugin_flags: spec.host_plugin_flags,
+            macro_plugin_flags: &macro_plugin_flags,
+        },
+    ))
+}
+
+pub(super) fn build_swift_target_action_breakdown(
+    cctx: &SwiftCompileContext<'_>,
+    inputs: &PreparedSwiftInputs,
+    kind: ActionKind,
+    pcm_hash: Option<String>,
+    outcome: ActionCacheOutcome,
+) -> ActionKeyBreakdown {
+    let spec = cctx.spec;
+    let ctx = cctx.ctx;
+    let tc_domain = ctx.tc_domain().copied().unwrap_or([0u8; 32]);
+    let work_root_parent = ctx
+        .work_root_from_mat_dir()
+        .or_else(|| {
+            spec.target_work_dir.ancestors().find_map(|p| {
+                let name = p.file_name().and_then(|s| s.to_str())?;
+                (name == "targets" || name == "products")
+                    .then(|| p.parent())
+                    .flatten()
+            })
         })
-        .unwrap_or(true);
-    let other_sf_overrides_bare_slash =
-        target
-            .build_settings
-            .get("OTHER_SWIFT_FLAGS")
-            .is_some_and(|raw| {
-                split_shell_words(raw)
-                    .iter()
-                    .any(|t| t == "-enable-bare-slash-regex" || t == "-disable-bare-slash-regex")
-            });
-    if enable_bare_slash_regex && !other_sf_overrides_bare_slash {
-        base_flags.push("-enable-bare-slash-regex".into());
-    }
-    if let Some(conds) = target
-        .build_settings
-        .get("SWIFT_ACTIVE_COMPILATION_CONDITIONS")
+        .or_else(|| {
+            spec.target_work_dir
+                .ancestors()
+                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
+        })
+        .unwrap_or_else(|| {
+            spec.target_work_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .unwrap_or(spec.target_work_dir)
+        });
+    let roots = NormalizationRoots::from_roots(NormalizationRootPaths {
+        source_root: Some(spec.source_root),
+        work_root: Some(work_root_parent),
+        cache_dir: Some(ctx.cache_dir),
+        global_cache_dir: ctx.global_cache_dir,
+        mat_dir: ctx.mat_dir,
+        shared_module_cache: Some(ctx.shared_module_cache),
+        ..Default::default()
+    });
+
+    let mut source_inputs = BTreeMap::new();
+    for ((rel, _), (dig, _)) in inputs
+        .swift_paths_sorted
+        .iter()
+        .zip(&inputs.swift_file_digests)
     {
-        for tok in split_shell_words(conds) {
-            if !tok.is_empty() && tok != "$(inherited)" {
-                if tok.starts_with("-D") {
-                    base_flags.push(tok);
-                } else {
-                    base_flags.push(format!("-D{tok}"));
-                }
-            }
+        source_inputs.insert(rel.clone(), hex::encode(dig));
+    }
+
+    let mut upstream_abi = BTreeMap::new();
+    let hdr_fp = fingerprint_header_dirs_memoized(
+        spec.effective_header_dirs,
+        spec.source_root,
+        ctx.hdr_dir_cache,
+        ctx.stat_cache,
+    );
+    upstream_abi.insert("headers".to_string(), hex::encode(hdr_fp));
+    if let Some(bh) = cctx.effective_bridging_header
+        && let Ok((_, d)) = ctx.stat_cache.hash_file(bh)
+    {
+        upstream_abi.insert("bridging_header".to_string(), hex::encode(d));
+    }
+    for (mname, smod_dir, abi_opt) in spec.dep_swiftmodules {
+        let dig_hex = if let Some(d) = abi_opt {
+            hex::encode(d)
+        } else {
+            hex::encode(hash_swiftmodule_dir_stat_cached(
+                mname,
+                smod_dir,
+                ctx.stat_cache,
+            ))
+        };
+        upstream_abi.insert(format!("dep_swiftmodule:{mname}"), dig_hex);
+    }
+    for mm in spec.dep_modulemaps {
+        if let Some(d) = hash_modulemap_normalized(mm, ctx.stat_cache) {
+            let label = normalize_breakdown_arg(&mm.display().to_string(), &roots);
+            upstream_abi.insert(format!("dep_modulemap:{label}"), hex::encode(d));
         }
     }
-    if let Some(other_sf) = target.build_settings.get("OTHER_SWIFT_FLAGS") {
-        let extra_sf: Vec<String> = split_shell_words(other_sf)
-            .into_iter()
-            .filter(|t| {
-                !t.is_empty()
-                    && t != "$(inherited)"
-                    && t != "-whole-module-optimization"
-                    && t != "-wmo"
-            })
-            .collect();
-        validate_compiler_flags(&extra_sf)?;
-        validate_direct_flags_with_policy(
-            &extra_sf,
-            crate::flag_policy::FlagDialect::Swift,
-            spec.source_root,
-            cctx.ctx.flag_policy,
-            "OTHER_SWIFT_FLAGS",
-        )?;
-        let provided_mods =
-            collect_provided_dep_module_names(spec.dep_framework_dirs, spec.dep_modulemaps);
-        let filtered_sf = filter_duplicate_pod_modulemap_flags(&extra_sf, &provided_mods, true);
-        base_flags.extend(filtered_sf);
+    if let Some(d) = inputs.underlying_module_digest {
+        upstream_abi.insert("underlying_fw".to_string(), hex::encode(d));
     }
-    for cdef in spec.extra_c_defs {
-        base_flags.push("-Xcc".into());
-        base_flags.push(cdef.clone());
+    if let Some(d) = inputs.dep_frameworks_digest {
+        upstream_abi.insert("dep_frameworks".to_string(), hex::encode(d));
     }
-    for xcf in spec.resolved_xcframeworks {
-        base_flags.extend(xcf.compiler_flags_swiftc());
+    for (idx, d) in inputs.xcframework_digests.iter().enumerate() {
+        upstream_abi.insert(format!("xcf:{idx}"), hex::encode(d));
     }
-    base_flags.extend(spec.host_plugin_flags.iter().cloned());
-    base_flags.extend(swiftc_load_plugin_executable_args(
-        spec.target_macro_plugins,
-    ));
-    Ok(base_flags)
+    for (idx, h) in inputs.macro_digests.iter().enumerate() {
+        upstream_abi.insert(format!("macro:{idx}"), h.clone());
+    }
+    if let Some(cp) = ctx.cocoapods_state_digest {
+        upstream_abi.insert("cocoapods_state".to_string(), hex::encode(cp));
+    }
+
+    let mut argv_for_key = inputs.base_flags.clone();
+    argv_for_key.push(if inputs.use_incremental {
+        "-incremental".to_string()
+    } else {
+        "-whole-module-optimization".to_string()
+    });
+    if inputs.emit_interface {
+        argv_for_key.push("-emit-module-interface".to_string());
+    }
+    if let Some(objc_hdr) = spec.objc_header_name {
+        argv_for_key.push("-emit-objc-header-path".to_string());
+        argv_for_key.push(objc_hdr.to_string());
+    }
+
+    build_swift_action_breakdown(SwiftBreakdownSpec {
+        action_id: format!("swift:{}:{}", spec.target.name, spec.target.module_name),
+        target_name: &spec.target.name,
+        kind,
+        tool_ver: format_tool_ver_from_tc(ctx.tc, &tc_domain),
+        argv_for_key: &argv_for_key,
+        roots: &roots,
+        source_inputs,
+        upstream_abi,
+        pcm_hash,
+        precomputed_digest: Some(inputs.whole_key.clone()),
+        outcome,
+    })
 }
 
 /// Materialize worktree-independent dependency directories, sync shadow sources, assemble the
@@ -671,6 +755,14 @@ pub(super) fn prepare_swift_workdir(
         .zip(&inputs.swift_file_digests)
         .map(|((rel, _), (digest, _))| (rel.as_str(), hex::encode(digest)))
         .collect();
+    let active_variant_id = ctx.variant().id();
+    let variant_changed = prev_state
+        .variant_id
+        .as_deref()
+        .is_some_and(|prev_vid| prev_vid != active_variant_id.as_str());
+    if variant_changed {
+        let _ = fs::remove_file(inc_dir.join("master.priors"));
+    }
     mark_swift_state_in_flight(&inputs.state_path, &prev_state, &current_hashes)?;
 
     let priors_mtime = fs::metadata(inc_dir.join("master.priors"))
@@ -685,10 +777,21 @@ pub(super) fn prepare_swift_workdir(
         staged_inc_deps_dir,
     } = stage_dep_swiftmodules(spec.dep_swiftmodules, ctx.cache_dir, ctx.stat_cache)?;
 
-    let work_root_parent = spec
-        .target_work_dir
-        .ancestors()
-        .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
+    let work_root_parent = ctx
+        .work_root_from_mat_dir()
+        .or_else(|| {
+            spec.target_work_dir.ancestors().find_map(|p| {
+                let name = p.file_name().and_then(|s| s.to_str())?;
+                (name == "targets" || name == "products")
+                    .then(|| p.parent())
+                    .flatten()
+            })
+        })
+        .or_else(|| {
+            spec.target_work_dir
+                .ancestors()
+                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
+        })
         .unwrap_or_else(|| {
             spec.target_work_dir
                 .parent()
@@ -796,20 +899,37 @@ pub(super) fn prepare_swift_workdir(
     driver_common.extend(header_and_bridge_args.iter().cloned());
     driver_common.extend(dep_search_args.iter().cloned());
 
-    let mut base_fe_common = swiftc_args_to_frontend_args(&driver_common);
-    base_fe_common.extend(frontend_sdk_canon_args(
-        ctx.tc.platform,
+    let base_fe_common = lower_swiftc_to_frontend_common(
+        &driver_common,
+        ctx.tc.sdk_target(),
         &ctx.tc.sdk_version,
         spec.emit_debug_info,
         ctx.session_file.filter(|p| p.is_file()),
-    ));
-    append_dedup_plugin_args(&mut base_fe_common, &ctx.tc.frontend_plugin_args);
+        &ctx.tc.frontend_plugin_args,
+    );
 
     let target_explicit_dir = spec.target_work_dir.join("explicit-mods");
     let clean_swift_input_strs: Vec<String> = rel_swift_inputs
         .iter()
         .map(|(_, clean_in, _)| clean_in.clone())
         .collect();
+    let overlay_scope = format!(
+        "target:{}:{}:{}",
+        spec.source_root.display(),
+        target.module_name,
+        spec.target_work_dir.display()
+    );
+    let vfs_overlay_path = inputs.resolved_sources.emit_overlay_for_compile_inputs(
+        ctx.cache_dir,
+        &overlay_scope,
+        &shadow_src_abs,
+        &clean_swift_input_strs,
+    )?;
+    let virtual_source_map = inputs.resolved_sources.has_virtual().then(|| {
+        inputs
+            .resolved_sources
+            .shadow_map_for_inputs(&shadow_src_abs, &clean_swift_input_strs)
+    });
     let prepared_explicit: Option<PreparedExplicitModules> = if explicit_modules_enabled()
         && ctx.tc.swift_frontend_bin.is_some()
         && !clean_swift_input_strs.is_empty()
@@ -824,12 +944,13 @@ pub(super) fn prepare_swift_workdir(
                 fe_common_args: &base_fe_common,
                 swift_inputs: &clean_swift_input_strs,
                 compile_cwd: &shadow_src_abs,
+                virtual_source_map: virtual_source_map.as_ref(),
             },
             ctx,
         ) {
             Ok(prep) => Some(prep),
             Err(err) => {
-                record_explicit_module_fallback(&target.module_name, &err, ctx.counters);
+                record_explicit_module_fallback(&target.name, &err, ctx.counters);
                 wait_pcm_ready(ctx.pcm_gate);
                 None
             }
@@ -861,6 +982,7 @@ pub(super) fn prepare_swift_workdir(
         max_j,
         min_j,
         base_fe_common,
+        vfs_overlay_path,
         prepared_explicit,
         normalizer: Some(normalizer),
     })
@@ -1235,14 +1357,13 @@ fn build_header_and_bridge_args(cctx: &SwiftCompileContext<'_>) -> Vec<String> {
         header_and_bridge_args.push("-import-objc-header".into());
         header_and_bridge_args.push(mapped);
     }
-    let mut sorted_hdrs: Vec<(String, &PathBuf)> = spec
-        .effective_header_dirs
-        .iter()
-        .map(|hd| (display_rel(hd, spec.source_root), hd))
-        .collect();
-    sorted_hdrs.sort_by(|a, b| a.0.cmp(&b.0));
-    sorted_hdrs.dedup_by(|a, b| a.1 == b.1);
-    for (rel, hd) in sorted_hdrs {
+    let (angle_hdrs, quote_hdrs) = crate::pbxproj_build::partition_header_search_dirs(
+        spec.target,
+        spec.source_root,
+        spec.effective_header_dirs,
+    );
+    let map_hdr = |hd: &PathBuf| {
+        let rel = display_rel(hd, spec.source_root);
         let mapped = if rel == "." || rel.is_empty() {
             "../.wt".to_string()
         } else if Path::new(&rel).is_absolute() {
@@ -1250,6 +1371,33 @@ fn build_header_and_bridge_args(cctx: &SwiftCompileContext<'_>) -> Vec<String> {
         } else {
             format!("../.wt/{rel}")
         };
+        (rel, mapped)
+    };
+    let mut sorted_quote: Vec<(String, String, &PathBuf)> = quote_hdrs
+        .iter()
+        .map(|hd| {
+            let (rel, mapped) = map_hdr(hd);
+            (rel, mapped, hd)
+        })
+        .collect();
+    sorted_quote.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted_quote.dedup_by(|a, b| a.2 == b.2);
+    for (_, mapped, _) in sorted_quote {
+        header_and_bridge_args.push("-Xcc".into());
+        header_and_bridge_args.push("-iquote".into());
+        header_and_bridge_args.push("-Xcc".into());
+        header_and_bridge_args.push(mapped);
+    }
+    let mut sorted_hdrs: Vec<(String, String, &PathBuf)> = angle_hdrs
+        .iter()
+        .map(|hd| {
+            let (rel, mapped) = map_hdr(hd);
+            (rel, mapped, hd)
+        })
+        .collect();
+    sorted_hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted_hdrs.dedup_by(|a, b| a.2 == b.2);
+    for (_, mapped, _) in sorted_hdrs {
         header_and_bridge_args.push("-I".into());
         header_and_bridge_args.push(mapped.clone());
         header_and_bridge_args.push("-Xcc".into());

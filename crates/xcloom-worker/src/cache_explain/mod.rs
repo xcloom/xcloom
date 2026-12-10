@@ -14,6 +14,7 @@
 //! A miss that none of the rules can prove is reported as `unknown`, with its share.
 
 mod decoder;
+mod direct;
 mod explain;
 mod ledger;
 mod parser;
@@ -24,6 +25,18 @@ mod types;
 
 pub use decoder::{
     command_line_delta, is_cas_object_id, mask_cas_object_ids, read_l1_object, KeyDecoder,
+};
+pub use direct::{
+    build_direct_breakdown_attribution, build_direct_breakdown_attribution_with_status,
+    build_direct_breakdown_attribution_with_truncation, diff_direct_action_breakdowns,
+    diff_single_direct_action, diff_single_direct_action_with_prior_status, direct_ledger_path,
+    enrich_direct_cache_report_and_explain, enrich_direct_cache_report_and_explain_with_input,
+    DirectActionDiff, DirectActionLedger, DirectBreakdownAttribution, DirectCacheExplainInput,
+    DirectLedgerAccess, DirectLedgerLoadStatus, DirectMissField, LedgerUnavailable,
+    MAX_DIRECT_LEDGER_ACTIONS, MAX_DIRECT_LEDGER_BYTES, REASON_ACTION_BREAKDOWNS_TRUNCATED,
+    REASON_ENV_CHANGED, REASON_LEDGER_UNAVAILABLE, REASON_NORMALIZED_ARGV_CHANGED,
+    REASON_PCM_HASH_CHANGED, REASON_SOURCE_INPUTS_CHANGED, REASON_TOOL_VER_CHANGED,
+    REASON_UPSTREAM_ABI_CHANGED,
 };
 pub use explain::{explain, explain_read_only};
 pub(crate) use ledger::fast_git_common_dir;

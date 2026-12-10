@@ -185,7 +185,7 @@ impl SourceLanguage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PbxScriptStage {
     PreCompile,
@@ -282,7 +282,7 @@ pub struct PbxCopyFile {
     pub remove_headers_on_copy: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResolvedPbxTarget {
     pub id: String,
     pub name: String,
@@ -353,6 +353,15 @@ pub struct ResolvedPbxTarget {
     #[serde(default)]
     pub dep_keep_headers: Vec<String>,
     pub swift_package_products: Vec<PbxSwiftPackageProductDep>,
+    /// SwiftPM product names explicitly listed in this target's `Embed Frameworks`
+    /// (`PBXCopyFilesBuildPhase`, `dstSubfolderSpec = 10`) phase.
+    #[serde(default)]
+    pub embedded_spm_products: Vec<String>,
+    /// `.xcframework` paths explicitly listed in this target's `Embed Frameworks`
+    /// (`PBXCopyFilesBuildPhase`, `dstSubfolderSpec = 10`) phase (as opposed to link-only
+    /// "Do Not Embed" `.xcframework`s in `PBXFrameworksBuildPhase`).
+    #[serde(default)]
+    pub embedded_xcframeworks: Vec<PathBuf>,
     pub build_settings: BTreeMap<String, String>,
     /// Problems found while evaluating the build settings (unknown `$(VAR:modifier)`,
     /// reference cycles); the values are still Xcode's.
@@ -426,4 +435,8 @@ pub struct PbxProject {
     /// Declared build configuration names (from `XCConfigurationList` or `project.yml` `configs:`).
     #[serde(default)]
     pub available_configurations: Vec<String>,
+    /// `PBXProject.attributes.TargetAttributes[<test_target_id>].TestTargetID -> <host_target_id>`
+    /// mappings used to disambiguate hosted unit-test targets when multiple apps share `PRODUCT_NAME`.
+    #[serde(default)]
+    pub test_target_ids: BTreeMap<String, String>,
 }

@@ -1,0 +1,101 @@
+{
+  "repo": "wikimedia/wikipedia-ios",
+  "commit": "11a763dea0c8",
+  "commit_full": "11a763dea0c88c140ff8888772aa87ce6fa00c40",
+  "xcloom_version": "xcloom 0.11.2 (2b0168066259)",
+  "xcode_version": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "pbxproj_autolink_no_occurrences": 9,
+  "default_auto_build": {
+    "engine": "xcodebuild",
+    "engine_fallback_reason": "unsupported direct-engine build rule [unmodeled-setting]: CLANG_MODULES_AUTOLINK = NO",
+    "total_seconds": 113.597039583,
+    "wall_seconds": 113.734,
+    "phase_timings_ms": {
+      "after_build_detail": {
+        "auto_gc_ms": 191.18,
+        "cache_explain_ms": 45.17,
+        "cache_why_write_ms": 15.6,
+        "explain_eval_ms": 44.97,
+        "log_write_ms": 1.89,
+        "prior_ledger_snapshot_ms": 0.16,
+        "priors_fix_ms": 113.64,
+        "repo_family_ms": 0.04,
+        "spm_publish_ms": 169.88
+      },
+      "begin_build_ms": 0.09,
+      "cache_prepare_ms": 0.5,
+      "cas_server_ready_ms": 1.89,
+      "cas_shutdown_ms": 0.31,
+      "cli_init_ms": 8.37,
+      "env_and_discover_ms": 2.11,
+      "git_and_sdk_probe_ms": 31.73,
+      "pipeline_init_ms": 2785.38,
+      "pipeline_total_ms": 113694.0,
+      "post_build_collect_ms": 551.88,
+      "priors_fix_ms": 113.64,
+      "process_total_ms": 113717.01,
+      "product_reuse_check_ms": 0.0,
+      "tokio_init_ms": 0.54,
+      "warm_slot_sync_ms": 0.0,
+      "xcode_resolve_ms": 0.06,
+      "xcodebuild_ms": 110221.01
+    },
+    "cache_hits": 0,
+    "cache_misses": 1102,
+    "always_run_scripts": [
+      "SwiftLint",
+      "Update Localizations",
+      "Run Script"
+    ]
+  },
+  "actool_xcode_27_2_regression": {
+    "rc": 1,
+    "error": "actool failed (exit 1):\n/* com.apple.actool.errors */\nerror: Unknown argument '--widget-background-color-name'.\nerror: Not enough arguments provided; where is the input document to operate on?\n"
+  },
+  "diagnostic_direct_overrides": [
+    "CLANG_MODULES_AUTOLINK=YES",
+    "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME="
+  ],
+  "direct_cold_build_1": {
+    "engine": "direct",
+    "total_seconds": 112.796957667,
+    "wall_seconds": 112.893,
+    "cache_hits": 72,
+    "cache_misses": 325,
+    "receipt_skip_lines": [
+      "[direct-profile] build_receipt save_skip reason=input_mtime_after_build_start path=WMFLocalizations/Sources/WMFNativeLocalizations/Resources/ab.lproj/Localizable.stringsdict"
+    ],
+    "build_phases_lines": [
+      "[direct-profile] build_phases stat_load_ms=0 plan_ms=6030 sign_plan_ms=0 pods_ms=0 hot_ms=78 bg_join_ms=0 stat_save_ms=1 total_ms=112507",
+      "[direct-profile] pipeline_direct script_env_ms=0 build_macos_direct_ms=112782 post_direct_ms=6 total_ms=112803"
+    ]
+  },
+  "direct_noop_build_2": {
+    "engine": "direct",
+    "total_seconds": 3.103688791,
+    "wall_seconds": 3.162,
+    "cache_hits": 233,
+    "cache_misses": 0,
+    "receipt_skip_lines": [
+      "[direct-profile] build_receipt save_skip reason=input_mtime_after_build_start path=WMFLocalizations/Sources/WMFNativeLocalizations/Resources/ab.lproj/Localizable.stringsdict"
+    ],
+    "script_phase_lines": [
+      "[direct-profile] script_memo target=Wikipedia phase='SwiftLint' hit=true replayed_changes=false ms=0",
+      "[direct-profile] script_phase target=WMF phase='Update Localizations' stage=PreCompile ms=1825"
+    ],
+    "xcode_overlapped_lines": [
+      "[direct-profile] xcode_overlapped target=Wikipedia_Stickers wait_iface=0ms assets=14ms compile=35ms end=61ms",
+      "[direct-profile] xcode_overlapped target=ContinueReadingWidget wait_iface=2029ms assets=0ms compile=27ms end=2068ms",
+      "[direct-profile] xcode_overlapped target=NotificationServiceExtension wait_iface=2029ms assets=0ms compile=114ms end=2155ms",
+      "[direct-profile] xcode_overlapped target=WidgetsExtension wait_iface=2012ms assets=17ms compile=121ms end=2163ms",
+      "[direct-profile] xcode_overlapped target=WMF wait_iface=0ms assets=16ms compile=136ms end=2168ms",
+      "[direct-profile] xcode_overlapped target=Wikipedia wait_iface=1927ms assets=20ms compile=199ms end=2240ms"
+    ],
+    "build_phases_lines": [
+      "[direct-profile] app_bundle_sign total_ms=344 scripts_ms=161 sign_ms=179 sign_path=presigned-appex+single-app already_signed=false info_changed=false binary_changed=false res_changed=false nested_changed=false scripts_mut_ne=false presigned_touched=false",
+      "[direct-profile] build_phases stat_load_ms=4 plan_ms=206 sign_plan_ms=0 pods_ms=0 hot_ms=12 bg_join_ms=0 stat_save_ms=1 total_ms=2940",
+      "[direct-profile] pipeline_direct script_env_ms=0 build_macos_direct_ms=3097 post_direct_ms=1 total_ms=3104"
+    ]
+  }
+}

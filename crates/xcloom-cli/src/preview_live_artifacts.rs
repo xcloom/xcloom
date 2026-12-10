@@ -14,8 +14,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -194,7 +194,7 @@ fn validate_artifact_id(raw: Option<&str>, fallback_prefix: &str, seq: u64) -> R
         return Ok(s.to_string());
     }
     let mut rnd = [0u8; 4];
-    OsRng.fill_bytes(&mut rnd);
+    SysRng.try_fill_bytes(&mut rnd).expect("OS CSPRNG failed");
     Ok(format!("{fallback_prefix}-seq{seq}-{}", hex::encode(rnd)))
 }
 
@@ -283,7 +283,7 @@ fn resolve_or_create_session_repro_key(
     }
 
     let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
+    SysRng.try_fill_bytes(&mut key).expect("OS CSPRNG failed");
     let mut encoded = hex::encode(key);
     encoded.push('\n');
     crate::preview_cli::write_private_file_0600(&key_path, encoded.as_bytes())?;
@@ -867,9 +867,10 @@ fn persist_voice_pin_batch(
     if !screenshot_paths.is_empty() {
         record["screenshot_paths"] = json!(screenshot_paths);
     }
-    if let Err(err) = crate::tunnel_cli::write_private_bytes_atomic(
+    if let Err(err) = xcloom_core::fs_safe::write_private_bytes_atomic(
         &json_path,
         &serde_json::to_vec_pretty(&record)?,
+        "preview artifact file",
     ) {
         for path in &written {
             let _ = fs::remove_file(path);
@@ -1223,33 +1224,20 @@ pub(crate) fn render_device_artifact_status_line(event: &ReceivedDeviceArtifactE
 }
 
 // ---------------------------------------------------------------------------
-// Shared per-room `d2h` inbox (SM4-P1-2)
+// Shared per-room `d2h` inbox (delegated to canonical `xcloom_sim::tunnel_room::inbox`)
 // ---------------------------------------------------------------------------
-// Guarded strictly by the EXISTING `RoomStateFileLock(room_id)` — never a second lockfile and
-// never held across `wait_ms > 0` long-polls. Every host tool (`preview --live`, `device`,
-// `branch switch-device`, `tunnel push-dylib`, `preview_live_upgrade`) drains the relay with
-// `wait_ms=0` under the room lock, routes `voice_pin` / `repro_blackbox_xclr` artifacts to
-// `preview-artifacts/<rid>/`, and parks unmatched `ack_seq` replies in `<safe_rid>.inbox.jsonl`
-// so concurrent host processes never steal each other's ACKs or drop device artifacts.
 
-const MAX_SHARED_INBOX_ENTRIES: usize = 256;
+#[cfg(test)]
+pub(crate) use xcloom_sim::tunnel_room::inbox::classify_d2h_payload;
+pub(crate) use xcloom_sim::tunnel_room::inbox::{
+    drain_room_artifact_payloads_via_shared_inbox, is_ack_timeout, is_crash_report_payload,
+    record_room_artifacts_dir,
+};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SharedD2hInboxEntry {
-    entry_kind: String,
-    env_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ack_seq: Option<u64>,
-    payload_b64: String,
-    #[serde(default)]
-    received_at_unix: u64,
-}
-
-fn shared_inbox_file_path(rooms_dir: &Path, room_id: &str) -> PathBuf {
-    let safe = crate::tunnel_cli::sanitize_room_file_stem(room_id);
-    rooms_dir.join(format!("{safe}.inbox.jsonl"))
-}
-
+/// `preview-artifacts/rooms/<room>` for a room without a recorded artifacts directory: under the
+/// cache root for the default tunnel state, else beside a custom state folder's `active` file.
+/// The `rooms/` namespace keeps it apart from every project's `preview-artifacts/repos/<repo_id>`
+/// ([`super::artifacts_dir_under`]).
 pub(crate) fn default_room_preview_artifacts_dir_at(
     rooms_dir: &Path,
     active_file: &Path,
@@ -1261,18 +1249,15 @@ pub(crate) fn default_room_preview_artifacts_dir_at(
     } else {
         safe.as_str()
     };
-    if active_file == crate::tunnel_cli::TunnelStatePaths::home().active_file {
+    let root = if active_file == crate::tunnel_cli::TunnelStatePaths::home().active_file {
         xcloom_core::cache_root::cache_root()
-            .join("preview-artifacts")
-            .join(room_seg)
     } else {
         active_file
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| rooms_dir.to_path_buf())
-            .join("preview-artifacts")
-            .join(room_seg)
-    }
+    };
+    super::artifacts_dir_under(&root, super::ArtifactsOwner::Room(room_seg))
 }
 
 pub(crate) fn default_room_preview_artifacts_dir(
@@ -1280,156 +1265,6 @@ pub(crate) fn default_room_preview_artifacts_dir(
     room_id: &str,
 ) -> PathBuf {
     default_room_preview_artifacts_dir_at(&paths.rooms_dir, &paths.active_file, room_id)
-}
-
-fn load_shared_inbox_entries(path: &Path) -> Vec<SharedD2hInboxEntry> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<SharedD2hInboxEntry>(l).ok())
-        .collect()
-}
-
-fn save_shared_inbox_entries(path: &Path, entries: &[SharedD2hInboxEntry]) -> Result<()> {
-    let start = entries.len().saturating_sub(MAX_SHARED_INBOX_ENTRIES);
-    let mut buf = String::new();
-    for e in &entries[start..] {
-        buf.push_str(&serde_json::to_string(e)?);
-        buf.push('\n');
-    }
-    crate::tunnel_cli::write_private_bytes_atomic(path, buf.as_bytes())
-}
-
-fn classify_d2h_payload(raw: &[u8]) -> (&'static str, Option<u64>) {
-    let Ok(val) = serde_json::from_slice::<Value>(raw) else {
-        return ("other", None);
-    };
-    let Some(obj) = val.as_object() else {
-        return ("other", None);
-    };
-    match obj.get("kind").and_then(Value::as_str).unwrap_or("") {
-        "voice_pin" | "voice_pin_batch" | "repro_blackbox_xclr" | "crash_report" => {
-            ("artifact", None)
-        }
-        _ => match obj.get("ack_seq").and_then(Value::as_u64) {
-            // A state report the app sends on its own (hello, heartbeat) answers no payload:
-            // it goes to the live session, not to a waiter.
-            Some(0) | None if obj.get("device_state").is_some_and(Value::is_object) => {
-                ("other", None)
-            }
-            Some(seq) => ("ack", Some(seq)),
-            None => ("other", None),
-        },
-    }
-}
-
-fn push_inbox_dedup(
-    entries: &mut Vec<SharedD2hInboxEntry>,
-    entry_kind: &str,
-    env_seq: u64,
-    ack_seq: Option<u64>,
-    raw: &[u8],
-) {
-    let dup = entries.iter().any(|e| {
-        e.entry_kind == entry_kind
-            && e.env_seq == env_seq
-            && (ack_seq.is_none() || e.ack_seq == ack_seq)
-    });
-    if dup {
-        return;
-    }
-    let received_at_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    entries.push(SharedD2hInboxEntry {
-        entry_kind: entry_kind.to_string(),
-        env_seq,
-        ack_seq,
-        payload_b64: BASE64_STD.encode(raw),
-        received_at_unix,
-    });
-}
-
-fn merge_client_state_into_saved(
-    saved: &mut crate::tunnel_cli::SavedTunnelRoomState,
-    client: &xcloom_sim::EdgeTunnelHostClient,
-) {
-    let mut exported = client.export_state();
-    exported.next_tx_seq = exported.next_tx_seq.max(saved.session_state.next_tx_seq);
-    exported.after_d2h_relay_seq = exported
-        .after_d2h_relay_seq
-        .max(saved.session_state.after_d2h_relay_seq);
-    let (rx_hi, rx_bm) = xcloom_core::edge_tunnel::ReplayWindow::merge_parts_pair(
-        exported.rx_highest_seq,
-        exported.rx_bitmap,
-        saved.session_state.rx_highest_seq,
-        saved.session_state.rx_bitmap,
-    );
-    exported.rx_highest_seq = rx_hi;
-    exported.rx_bitmap = rx_bm;
-    for (cid, binding) in &saved.session_state.uploaded_chunks {
-        exported
-            .uploaded_chunks
-            .entry(cid.clone())
-            .or_insert(*binding);
-    }
-    saved.session_state = exported;
-}
-
-/// Flush any in-memory buffered `d2h` payloads (e.g. captured during `wait_for_pair` ->
-/// `ingest_poll_pages`) into `<safe_rid>.inbox.jsonl` BEFORE advancing/persisting
-/// `after_d2h_relay_seq`, returning fresh artifact payloads to ingest outside the room lock.
-/// Caller MUST already hold `RoomStateFileLock(room_id)`.
-pub(crate) fn flush_buffered_d2h_to_shared_inbox_locked(
-    rooms_dir: &Path,
-    room_id: &str,
-    client: &mut xcloom_sim::EdgeTunnelHostClient,
-) -> Result<Vec<(u64, Vec<u8>)>> {
-    let buffered = client.take_buffered_d2h_payloads();
-    if buffered.is_empty() {
-        return Ok(Vec::new());
-    }
-    let inbox_path = shared_inbox_file_path(rooms_dir, room_id);
-    let mut entries = load_shared_inbox_entries(&inbox_path);
-    let mut fresh_artifacts = Vec::new();
-    for (env_seq, raw) in buffered {
-        let (kind, ack_seq) = classify_d2h_payload(&raw);
-        if kind == "artifact" {
-            push_inbox_dedup(&mut entries, "artifact", env_seq, None, &raw);
-            fresh_artifacts.push((env_seq, raw));
-        } else {
-            push_inbox_dedup(&mut entries, kind, env_seq, ack_seq, &raw);
-        }
-    }
-    save_shared_inbox_entries(&inbox_path, &entries)?;
-    Ok(fresh_artifacts)
-}
-
-/// Record where `xcloom preview --live` saves this room's device artifacts, so
-/// `xcloom tunnel wait --for pin|trace` finds `events.jsonl` from the room id alone.
-pub(crate) async fn record_room_artifacts_dir(
-    paths: &crate::tunnel_cli::TunnelStatePaths,
-    room_id: &str,
-    artifacts_dir: &Path,
-) -> Result<()> {
-    let abs = std::path::absolute(artifacts_dir)
-        .with_context(|| format!("resolving {}", artifacts_dir.display()))?;
-    let _lock = crate::tunnel_cli::RoomStateFileLock::for_room(&paths.rooms_dir, room_id).await?;
-    let mut saved = crate::tunnel_cli::load_saved_tunnel_room_from_paths(
-        &paths.rooms_dir,
-        &paths.active_file,
-        Some(room_id),
-    )
-    .filter(|s| s.room_id == room_id)
-    .ok_or_else(|| anyhow!("no saved state for room '{room_id}'"))?;
-    if saved.artifacts_dir.as_deref() == Some(abs.as_path()) {
-        return Ok(());
-    }
-    saved.artifacts_dir = Some(abs);
-    crate::tunnel_cli::persist_tunnel_room_state(&paths.rooms_dir, &paths.active_file, &saved)
 }
 
 /// [`record_room_artifacts_dir`] for a `preview --live` session; a failure is a warning, since
@@ -1451,18 +1286,7 @@ pub(crate) async fn record_room_artifacts_dir_or_warn(
     }
 }
 
-fn is_crash_report_payload(raw: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|v| {
-            v.get("kind")
-                .and_then(|k| k.as_str())
-                .map(|s| s == "crash_report")
-        })
-        .unwrap_or(false)
-}
-
-/// Persist flushed artifact payloads into the room's default `preview-artifacts/<rid>/` directory.
+/// Persist flushed artifact payloads into the room's default `preview-artifacts/rooms/<rid>/` directory.
 /// Crash reports stay parked in `<safe_rid>.inbox.jsonl` so `preview --live` ingests them once
 /// with its full [`CrashContext`] (patch attribution, symbolication, `DeviceCrash`, `last_crash`).
 pub(crate) fn ingest_buffered_artifacts_for_room(
@@ -1483,89 +1307,6 @@ pub(crate) fn ingest_buffered_artifacts_for_room(
     }
 }
 
-/// Acquire `RoomStateFileLock(room_id)`, drain queued inbox artifacts plus a non-blocking
-/// (`wait_ms=0`) relay poll, park any unmatched `ack_seq` replies into `<safe_rid>.inbox.jsonl`,
-/// persist `after_d2h_relay_seq` + OR-merged `rx_bitmap`, release the lock, and ingest artifacts.
-pub(crate) async fn drain_room_artifact_payloads_via_shared_inbox(
-    paths: &crate::tunnel_cli::TunnelStatePaths,
-    room_id: &str,
-    client: &mut xcloom_sim::EdgeTunnelHostClient,
-) -> Result<Vec<(u64, Vec<u8>)>> {
-    let mut to_ingest: Vec<(u64, Vec<u8>)> = Vec::new();
-    let _lock = crate::tunnel_cli::RoomStateFileLock::for_room(&paths.rooms_dir, room_id).await?;
-    let Some(mut saved) = crate::tunnel_cli::load_saved_tunnel_room_from_paths(
-        &paths.rooms_dir,
-        &paths.active_file,
-        Some(room_id),
-    )
-    .filter(|s| s.room_id == room_id) else {
-        bail!("saved state for room '{room_id}' disappeared");
-    };
-    let _ = client.restore_state(&saved.session_state);
-
-    let inbox_path = shared_inbox_file_path(&paths.rooms_dir, room_id);
-    let mut entries = load_shared_inbox_entries(&inbox_path);
-    let mut inbox_dirty = false;
-
-    let mut kept = Vec::with_capacity(entries.len());
-    for entry in entries.drain(..) {
-        if entry.entry_kind == "artifact" || entry.entry_kind == "other" {
-            inbox_dirty = true;
-            if let Ok(bytes) = BASE64_STD.decode(&entry.payload_b64) {
-                to_ingest.push((entry.env_seq, bytes));
-            }
-        } else {
-            kept.push(entry);
-        }
-    }
-    entries = kept;
-
-    let mut drained = client.take_buffered_d2h_payloads();
-    if let Ok(polled) = client.poll_and_open_device_payloads(0).await {
-        drained.extend(polled);
-    }
-    let drained_any = !drained.is_empty();
-    for (env_seq, raw) in drained {
-        let (kind, ack_seq) = classify_d2h_payload(&raw);
-        if kind == "ack" {
-            push_inbox_dedup(&mut entries, "ack", env_seq, ack_seq, &raw);
-            inbox_dirty = true;
-        } else if !to_ingest.iter().any(|(s, _)| *s == env_seq) {
-            to_ingest.push((env_seq, raw));
-        }
-    }
-
-    if inbox_dirty {
-        save_shared_inbox_entries(&inbox_path, &entries)?;
-    }
-    if drained_any || inbox_dirty {
-        merge_client_state_into_saved(&mut saved, client);
-        crate::tunnel_cli::persist_tunnel_room_state(&paths.rooms_dir, &paths.active_file, &saved)?;
-    }
-    Ok(to_ingest)
-}
-
-/// Wait for a `d2h` payload whose JSON `ack_seq == expected_ack_seq` using the shared per-room
-/// inbox under `RoomStateFileLock(room_id)`. Never holds the room lock across `wait_ms > 0`
-/// long-polls; routes unrelated `voice_pin`/`repro_blackbox_xclr` artifacts to
-/// `preview-artifacts/<rid>/` and preserves sibling `ack_seq` replies in `<safe_rid>.inbox.jsonl`.
-/// The device sent no receipt for a payload in time.
-#[derive(Debug)]
-pub(crate) struct AckTimeout(String);
-
-impl std::fmt::Display for AckTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for AckTimeout {}
-
-/// Whether `err` is (or wraps) an [`AckTimeout`].
-pub(crate) fn is_ack_timeout(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<AckTimeout>().is_some()
-}
-
 pub(crate) async fn wait_for_shared_inbox_ack_payload(
     paths: &crate::tunnel_cli::TunnelStatePaths,
     room_id: &str,
@@ -1574,146 +1315,25 @@ pub(crate) async fn wait_for_shared_inbox_ack_payload(
     timeout: std::time::Duration,
     route_artifacts_dir: Option<&Path>,
 ) -> Result<((u64, Vec<u8>), Vec<ReceivedDeviceArtifactEvent>)> {
-    let deadline = std::time::Instant::now() + timeout.max(std::time::Duration::from_millis(50));
     let fallback_dir = default_room_preview_artifacts_dir(paths, room_id);
     let artifacts_dir = route_artifacts_dir.unwrap_or(fallback_dir.as_path());
     let mut persisted_artifacts = Vec::new();
-
-    loop {
-        let mut matched: Option<(u64, Vec<u8>)> = None;
-        let mut fresh_artifacts: Vec<(u64, Vec<u8>)> = Vec::new();
-        {
-            let _lock =
-                crate::tunnel_cli::RoomStateFileLock::for_room(&paths.rooms_dir, room_id).await?;
-            let Some(mut saved) = crate::tunnel_cli::load_saved_tunnel_room_from_paths(
-                &paths.rooms_dir,
-                &paths.active_file,
-                Some(room_id),
-            )
-            .filter(|s| s.room_id == room_id) else {
-                bail!("saved state for room '{room_id}' disappeared");
-            };
-            let _ = client.restore_state(&saved.session_state);
-
-            let inbox_path = shared_inbox_file_path(&paths.rooms_dir, room_id);
-            let mut entries = load_shared_inbox_entries(&inbox_path);
-            let mut inbox_dirty = false;
-
-            if let Some(pos) = entries
-                .iter()
-                .position(|e| e.ack_seq == Some(expected_ack_seq))
-            {
-                let taken = entries.remove(pos);
-                inbox_dirty = true;
-                if let Ok(bytes) = BASE64_STD.decode(&taken.payload_b64) {
-                    matched = Some((taken.env_seq, bytes));
-                }
-            }
-
-            // Unconditionally drain any `d2h` payloads already buffered in RAM (e.g. from
-            // `wait_for_pair`) into the shared inbox BEFORE returning or persisting
-            // `after_d2h_relay_seq`, even when `matched` was already found in `entries` (SM4-P1-2).
-            let mut drained = client.take_buffered_d2h_payloads();
-            if matched.is_none() {
-                let polled = client.poll_and_open_device_payloads(0).await?;
-                drained.extend(polled);
-            }
-            let drained_any = !drained.is_empty();
-            for (env_seq, raw) in drained {
-                let (kind, ack_seq) = classify_d2h_payload(&raw);
-                if ack_seq == Some(expected_ack_seq) && matched.is_none() {
-                    matched = Some((env_seq, raw));
-                } else if kind == "artifact" {
-                    push_inbox_dedup(&mut entries, "artifact", env_seq, None, &raw);
-                    inbox_dirty = true;
-                    fresh_artifacts.push((env_seq, raw));
-                } else {
-                    push_inbox_dedup(&mut entries, kind, env_seq, ack_seq, &raw);
-                    inbox_dirty = true;
-                }
-            }
-
-            if inbox_dirty {
-                save_shared_inbox_entries(&inbox_path, &entries)?;
-            }
-            if drained_any || inbox_dirty {
-                merge_client_state_into_saved(&mut saved, client);
-                crate::tunnel_cli::persist_tunnel_room_state(
-                    &paths.rooms_dir,
-                    &paths.active_file,
-                    &saved,
-                )?;
-            }
-        }
-
-        for (seq, bytes) in fresh_artifacts {
-            // Crash reports stay parked in `<safe_rid>.inbox.jsonl` for the live session's
-            // `drain_inbox()` so they are ingested once with full `CrashContext` (patch
-            // attribution, symbolication, `dsymutil`, `devicectl`, `DeviceCrash`, `last_crash`).
-            if is_crash_report_payload(&bytes) {
-                continue;
-            }
+    let matched = xcloom_sim::tunnel_room::inbox::wait_for_shared_inbox_ack_payload_raw(
+        paths,
+        room_id,
+        client,
+        expected_ack_seq,
+        timeout,
+        |seq, bytes| {
             if let DevicePayloadDisposition::Persisted(ev) =
                 ingest_device_payload(artifacts_dir, seq, &bytes, &CrashContext::default())
             {
                 persisted_artifacts.push(*ev);
             }
-        }
-        if let Some(found) = matched {
-            return Ok((found, persisted_artifacts));
-        }
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        if rem.is_zero() {
-            let relay_seq = client.relay_seq_for_tx_seq(expected_ack_seq);
-            let state = match client.poll_room_status_once().await {
-                Ok(snap) => {
-                    xcloom_sim::tunnel_client::describe_device_delivery_state(&snap, relay_seq)
-                }
-                Err(e) => format!("relay status unavailable: {e:#}"),
-            };
-            return Err(anyhow::Error::new(AckTimeout(format!(
-                "no device receipt (ack_seq={expected_ack_seq}) within {:.1}s in room {room_id}: {state}",
-                timeout.as_secs_f64()
-            ))));
-        }
-        let peek_ms = u64::try_from(rem.as_millis()).unwrap_or(150).clamp(1, 150);
-        let peek_t0 = std::time::Instant::now();
-        let snap = client.peek_host_poll_wait(peek_ms).await?;
-        // Avoid CPU spin if a relay ignores wait_ms while returning empty items.
-        if snap.items.is_empty() && peek_t0.elapsed() < std::time::Duration::from_millis(5) {
-            let backoff = rem.min(std::time::Duration::from_millis(10));
-            tokio::time::sleep(backoff).await;
-        }
-    }
-}
-
-pub(crate) async fn wait_for_shared_inbox_device_ack(
-    paths: &crate::tunnel_cli::TunnelStatePaths,
-    room_id: &str,
-    client: &mut xcloom_sim::EdgeTunnelHostClient,
-    expected_seq: u64,
-    timeout: std::time::Duration,
-) -> Result<xcloom_sim::TunnelDeviceAck> {
-    let ((_, plain), _) =
-        wait_for_shared_inbox_ack_payload(paths, room_id, client, expected_seq, timeout, None)
-            .await?;
-    let ack: xcloom_sim::TunnelDeviceAck =
-        serde_json::from_slice(&plain).context("decoding device receipt")?;
-    if !ack.ok {
-        let detail = ack
-            .error
-            .as_deref()
-            .unwrap_or("device reported hot-reload failure");
-        bail!(
-            "device rejected payload seq {expected_seq} (kind={}): {detail}",
-            if ack.kind.is_empty() {
-                "?"
-            } else {
-                ack.kind.as_str()
-            }
-        );
-    }
-    Ok(ack)
+        },
+    )
+    .await?;
+    Ok((matched, persisted_artifacts))
 }
 
 pub(crate) async fn wait_for_shared_inbox_json_reply(
@@ -1724,39 +1344,16 @@ pub(crate) async fn wait_for_shared_inbox_json_reply(
     expected_kind: &str,
     timeout: std::time::Duration,
 ) -> Result<Value> {
-    let ((_, plain), _) =
-        wait_for_shared_inbox_ack_payload(paths, room_id, client, expected_seq, timeout, None)
-            .await?;
-    let val: Value = serde_json::from_slice(&plain).context("decoding device JSON reply")?;
-    if val.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err_code = val
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("device_command_failed");
-        let detail = val
-            .get("detail")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match detail {
-            Some(d) => {
-                bail!("device rejected '{expected_kind}' (seq={expected_seq}): {err_code}: {d}")
-            }
-            None => bail!("device rejected '{expected_kind}' (seq={expected_seq}): {err_code}"),
-        }
-    }
-    if let Some(kind) = val
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && kind != expected_kind
-    {
-        bail!(
-                "device replied to '{expected_kind}' (seq={expected_seq}) with unexpected kind '{kind}'"
-            );
-    }
-    Ok(val)
+    xcloom_sim::tunnel_room::inbox::wait_for_shared_inbox_json_reply(
+        paths,
+        room_id,
+        client,
+        expected_seq,
+        expected_kind,
+        timeout,
+        Some(&ingest_buffered_artifacts_for_room),
+    )
+    .await
 }
 
 #[cfg(test)]

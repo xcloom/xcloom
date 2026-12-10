@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.2"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.98"
 license-file = "LICENSE"
@@ -34,7 +34,7 @@ homepage = "https://xcloom.dev"
 authors = ["Jin Li <maintainers@xcloom.dev>"]
 
 [workspace.dependencies]
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 anyhow = "1.0"
 aws-credential-types = { version = "1.3.1", default-features = false }
 aws-sigv4 = { version = "1.6.6", default-features = false, features = ["sign-http", "http1"] }
@@ -51,13 +51,13 @@ cms = { version = "0.3.0-rc.2", default-features = false }
 const-oid = { version = "0.10", features = ["db"] }
 crc32fast = "1.4"
 der = { version = "0.8", features = ["alloc", "ber", "derive", "oid"] }
-ecdsa = { version = "0.16", features = ["signing", "verifying", "pem", "der"] }
+ecdsa = { version = "0.17", features = ["algorithm", "pem", "der"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3"
 gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
 hex = "0.4"
-hkdf = "0.12"
-hmac = "0.12"
+hkdf = "0.13"
+hmac = "0.13"
 http = "1.1"
 http-range-header = "0.4"
 httparse = "1.10"
@@ -66,25 +66,26 @@ globset = "0.4"
 ignore = "0.4"
 libc = "0.2"
 lzma-rs = "0.3"
-md-5 = "0.10"
+md-5 = "0.11"
+memmap2 = "0.9"
 mime_guess = "2.0"
 nix = { version = "0.32", default-features = false, features = ["user"] }
 notify = "8.2"
 object = { version = "0.37", default-features = false, features = ["read_core", "macho", "archive", "std", "unaligned"] }
 p12-keystore = "0.4"
-p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pem", "pkcs8"] }
 percent-encoding = "2.3"
 plist = "1.7"
-png = "0.17"
+png = "0.18"
 proptest = "1.5"
 prost = "0.14"
 qrcode = { version = "0.14", default-features = false }
 quick-xml = "0.42"
-rand = "0.8"
+rand = "0.10"
 rayon = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "multipart", "http2", "system-proxy"] }
 ring = "0.17"
-rsa = { version = "0.9", features = ["sha2", "pem"] }
+rsa = { version = "0.10", features = ["pkcs1v15", "sha1"] }
 # Already in the tree through `reqwest` (which enables `ring`); `xcloom_core::http_client`
 # loads the platform root store once per process, at the first TLS handshake, with them.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
@@ -94,12 +95,13 @@ serde = { version = "1.0", features = ["derive"] }
 serde-saphyr = { version = "2.2.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = "1.0"
 serde_path_to_error = "0.1"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 shlex = "2"
 strsim = "0.11"
 subtle = "2.6"
 symbolic-demangle = "13.9"
+tar = "0.4"
 tempfile = "3.12"
 tokio = "1.40"
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
@@ -109,6 +111,8 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 tree-sitter = "0.25"
 tree-sitter-swift = "0.7"
+url = "2"
+uuid = "1.10"
 x509-cert = { version = "0.3.1", default-features = false }
 x509-parser = { version = "0.18", features = ["verify"] }
 yaxpeax-arch = "0.3"
@@ -138,12 +142,38 @@ xcloom-frameworks = { path = "crates/xcloom-frameworks" }
 xcloom-test-support = { path = "crates/xcloom-test-support" }
 
 [profile.release]
-opt-level = 3
+# Optimize for binary size by default (cutting CLI/clap/serde/HTTP/TLS monomorphization bloat),
+# while keeping CPU-hot packing, hashing, signing, asset compilation, DWARF, and ARM64 disassembly
+# crates at `opt-level = 3` below.
+opt-level = "s"
 lto = "thin"
 # `lto = "thin"` optimizes across codegen units in parallel; `codegen-units = 1` serialized LLVM
 # codegen (>16 min on CI runners vs ~2.5 min clean / ~64 s warm with 16 units).
 codegen-units = 16
 strip = "symbols"
+
+[profile.release.package]
+crc32fast = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+gimli = { opt-level = 3 }
+lzfse_rust = { opt-level = 3 }
+md-5 = { opt-level = 3 }
+memchr = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+png = { opt-level = 3 }
+sha1 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+xcloom-car = { opt-level = 3 }
+xcloom-cas = { opt-level = 3 }
+xcloom-pack = { opt-level = 3 }
+xcloom-sign = { opt-level = 3 }
+xcloom-sym = { opt-level = 3 }
+xcloom-xray = { opt-level = 3 }
+yaxpeax-arm = { opt-level = 3 }
+zip = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
 
 [profile.dev]
 # Keep full file:line backtraces while cutting debug user-CPU overhead and avoiding ld __eh_frame > 16MB warnings.
@@ -156,9 +186,11 @@ aes-gcm = { opt-level = 2 }
 axum = { opt-level = 2 }
 axum-core = { opt-level = 2 }
 base64 = { opt-level = 2 }
+chacha20 = { opt-level = 2 }
 clap_builder = { opt-level = 2 }
 crc32fast = { opt-level = 2 }
 crypto-bigint = { opt-level = 2 }
+crypto-primes = { opt-level = 2 }
 ctr = { opt-level = 2 }
 der = { opt-level = 2 }
 ecdsa = { opt-level = 2 }
@@ -183,7 +215,6 @@ md-5 = { opt-level = 2 }
 miniz_oxide = { opt-level = 2 }
 notify = { opt-level = 2 }
 num-bigint = { opt-level = 2 }
-num-bigint-dig = { opt-level = 2 }
 object = { opt-level = 2 }
 p12-keystore = { opt-level = 2 }
 p256 = { opt-level = 2 }
@@ -191,6 +222,7 @@ pkcs8 = { opt-level = 2 }
 plist = { opt-level = 2 }
 png = { opt-level = 2 }
 polyval = { opt-level = 2 }
+primefield = { opt-level = 2 }
 primeorder = { opt-level = 2 }
 proptest = { opt-level = 2 }
 prost = { opt-level = 2 }

@@ -1,0 +1,5 @@
+framework module VendorSDK {
+  umbrella header "VendorSDK.h"
+  export *
+  module * { export * }
+}

@@ -4,7 +4,7 @@ use crate::config::{
 use crate::diagnostics::{parse_xcode_diagnostics, CompilerDiagnostic};
 use crate::disk::{remove_dir_tree_no_follow, verify_confined_no_symlink};
 use anyhow::{bail, Context, Result};
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -1098,7 +1098,9 @@ fn atomic_replace_regular_file(target: &Path, contents: &[u8]) -> Result<()> {
         .unwrap_or("file");
     for _ in 0..16 {
         let mut nonce = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut nonce)
+            .expect("OS CSPRNG failed");
         let tmp = parent.join(format!(".{base}.xcloom-tmp-{}", hex::encode(nonce)));
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(mut f) => {

@@ -9,6 +9,7 @@ use crate::png_diff::{decode_png_rgba, encode_png_rgba};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 /// `xcloom matrix --capture` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -40,6 +41,267 @@ impl FromStr for MatrixCapturePolicy {
 pub const MATRIX_SETTLE_QUIET_MS: u64 = 300;
 /// Default upper bound on waiting for the screen to settle (`xcloom matrix --settle-ms`).
 pub const DEFAULT_MATRIX_SETTLE_MS: u64 = 3000;
+/// Bounded wait for a simulator's `simctl ui content_size` change to reach `UIApplication.shared`.
+const CONTENT_SIZE_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTENT_SIZE_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Map a [`MatrixCellSpec::dynamic_type`] value to the canonical `xcrun simctl ui content_size`
+/// token (`"large"`, `"accessibility-extra-extra-extra-large"`, etc.).
+///
+/// This is the single cross-language normalization owner: [`MatrixProbeClient`] sends the derived
+/// canonical `UIContentSizeCategory` string ([`matrix_dynamic_type_to_uikit_category`]) in each
+/// probe request so `xcloom_matrix_probe.m` never maintains a duplicate alias table.
+pub fn matrix_dynamic_type_to_simctl_content_size(raw: &str) -> &'static str {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match norm.as_str() {
+        "xxxl"
+        | "ax_xxxl"
+        | "accessibility_extra_extra_extra_large"
+        | "accessibilityextraextraextralarge"
+        | "uictcontentsizecategoryaccessibilityxxxl" => "accessibility-extra-extra-extra-large",
+        "xxx_large" | "xxxlarge" | "uictcontentsizecategoryxxxl" => "extra-extra-extra-large",
+        "uictcontentsizecategoryaccessibilityxxl" => "accessibility-extra-extra-large",
+        "uictcontentsizecategoryaccessibilityxl" => "accessibility-extra-large",
+        "uictcontentsizecategoryaccessibilityl" => "accessibility-large",
+        "uictcontentsizecategoryaccessibilitym" => "accessibility-medium",
+        "uictcontentsizecategoryxxl" => "extra-extra-large",
+        "uictcontentsizecategoryxl" => "extra-large",
+        "uictcontentsizecategoryl" => "large",
+        "uictcontentsizecategorym" => "medium",
+        "uictcontentsizecategorys" => "small",
+        "uictcontentsizecategoryxs" => "extra-small",
+        _ => {
+            let hyphenated = norm.replace('_', "-");
+            crate::ui_settings::parse_content_size(&hyphenated).unwrap_or("large")
+        }
+    }
+}
+
+/// Map a [`MatrixCellSpec::dynamic_type`] value directly to the canonical UIKit
+/// `UIContentSizeCategory` string (`UICTContentSizeCategory*`).
+pub fn matrix_dynamic_type_to_uikit_category(raw: &str) -> &'static str {
+    simctl_content_size_to_uikit_category(matrix_dynamic_type_to_simctl_content_size(raw))
+}
+
+/// Map a canonical `simctl ui content_size` token to the `UIContentSizeCategory` raw string
+/// reported by `UIApplication.shared.preferredContentSizeCategory` inside iOS.
+pub fn simctl_content_size_to_uikit_category(simctl_size: &str) -> &'static str {
+    match simctl_size {
+        "extra-small" => "UICTContentSizeCategoryXS",
+        "small" => "UICTContentSizeCategoryS",
+        "medium" => "UICTContentSizeCategoryM",
+        "large" => "UICTContentSizeCategoryL",
+        "extra-large" => "UICTContentSizeCategoryXL",
+        "extra-extra-large" => "UICTContentSizeCategoryXXL",
+        "extra-extra-extra-large" => "UICTContentSizeCategoryXXXL",
+        "accessibility-medium" => "UICTContentSizeCategoryAccessibilityM",
+        "accessibility-large" => "UICTContentSizeCategoryAccessibilityL",
+        "accessibility-extra-large" => "UICTContentSizeCategoryAccessibilityXL",
+        "accessibility-extra-extra-large" => "UICTContentSizeCategoryAccessibilityXXL",
+        "accessibility-extra-extra-extra-large" => "UICTContentSizeCategoryAccessibilityXXXL",
+        _ => "UICTContentSizeCategoryL",
+    }
+}
+
+/// Group matrix cells by canonical `simctl ui content_size` while keeping each cell's original
+/// index so callers can reassemble captures in the requested order.
+///
+/// For `MatrixCapturePolicy::Offscreen`, all cells stay in a single group (single-runloop in-process
+/// capture with no relaunch). For `Auto` / `Screen`, cells with distinct Dynamic Type categories
+/// are partitioned so the app can launch under each system `content_size` cleanly (ensuring
+/// `UIFontMetrics` calls evaluated at view creation and SwiftUI views without
+/// `@Environment(\.dynamicTypeSize)` scale identically to a real iPhone).
+pub fn group_matrix_cells_by_content_size(
+    cells: &[MatrixCellSpec],
+    policy: MatrixCapturePolicy,
+) -> Vec<(String, Vec<(usize, MatrixCellSpec)>)> {
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    if policy == MatrixCapturePolicy::Offscreen {
+        let first = matrix_dynamic_type_to_simctl_content_size(&cells[0].dynamic_type).to_string();
+        return vec![(first, cells.iter().cloned().enumerate().collect::<Vec<_>>())];
+    }
+    let mut groups: Vec<(String, Vec<(usize, MatrixCellSpec)>)> = Vec::new();
+    for (idx, cell) in cells.iter().enumerate() {
+        let key = matrix_dynamic_type_to_simctl_content_size(&cell.dynamic_type);
+        if let Some((_, bucket)) = groups.iter_mut().find(|(k, _)| k == key) {
+            bucket.push((idx, cell.clone()));
+        } else {
+            groups.push((key.to_string(), vec![(idx, cell.clone())]));
+        }
+    }
+    groups
+}
+
+/// RAII guard around simulator-wide `xcrun simctl ui <udid> content_size`.
+///
+/// Captures the simulator's original content size before the first mutation and restores it on
+/// `restore()` or `Drop` so reused/warm simulators are never left stuck at `AX-XXXL`. If the
+/// original value cannot be read (`original == None`), `set()` leaves the shared simulator
+/// untouched rather than mutating a setting it cannot restore.
+pub struct SimContentSizeGuard {
+    udid: String,
+    original: Option<String>,
+    current: Option<String>,
+    mutated: bool,
+    skipped_unreadable_original: bool,
+}
+
+impl SimContentSizeGuard {
+    /// Inspect `udid`'s current system `content_size` (best effort on non-macOS or unsupported runtimes).
+    pub fn new(udid: impl Into<String>) -> Self {
+        let udid = udid.into();
+        let initial = read_sim_content_size(&udid);
+        Self {
+            udid,
+            original: initial.clone(),
+            current: initial,
+            mutated: false,
+            skipped_unreadable_original: false,
+        }
+    }
+
+    /// Ensure the simulator's system `content_size` equals `simctl_size`. Returns `Ok(true)` when
+    /// `simctl ui` was invoked to change it, or `Ok(false)` when it already matched or when the
+    /// simulator's prior setting could not be read and mutation was skipped to keep it restorable.
+    pub fn set(&mut self, simctl_size: &str) -> Result<bool> {
+        let target = crate::ui_settings::parse_content_size(simctl_size)?;
+        if self.original.is_none() {
+            if !self.skipped_unreadable_original {
+                self.skipped_unreadable_original = true;
+                eprintln!(
+                    "xcloom: warning: could not read prior simulator content_size on {}; skipping system content_size override ('{target}') to avoid leaving a shared simulator mutated",
+                    self.udid
+                );
+            }
+            return Ok(false);
+        }
+        if self.current.as_deref() == Some(target) {
+            return Ok(false);
+        }
+        apply_sim_content_size(&self.udid, target)?;
+        self.current = Some(target.to_string());
+        self.mutated = true;
+        Ok(true)
+    }
+
+    /// Restore the simulator's original `content_size` if it was known before mutation and changed
+    /// by this guard.
+    pub fn restore(&mut self) -> Result<()> {
+        if !self.mutated {
+            return Ok(());
+        }
+        self.mutated = false;
+        let Some(orig) = self.original.as_deref() else {
+            return Ok(());
+        };
+        if self.current.as_deref() == Some(orig) {
+            return Ok(());
+        }
+        apply_sim_content_size(&self.udid, orig)?;
+        self.current = Some(orig.to_string());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        udid: impl Into<String>,
+        original: Option<String>,
+        current: Option<String>,
+        mutated: bool,
+    ) -> Self {
+        Self {
+            udid: udid.into(),
+            original,
+            current,
+            mutated,
+            skipped_unreadable_original: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn original_for_test(&self) -> Option<&str> {
+        self.original.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_mutated_for_test(&self) -> bool {
+        self.mutated
+    }
+}
+
+impl Drop for SimContentSizeGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_sim_content_size(udid: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/xcrun")
+        .args(["simctl", "ui", udid, "content_size"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    crate::ui_settings::parse_content_size(&raw)
+        .ok()
+        .map(str::to_string)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_sim_content_size(_udid: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn apply_sim_content_size(udid: &str, simctl_size: &str) -> Result<()> {
+    let out = std::process::Command::new("/usr/bin/xcrun")
+        .args(["simctl", "ui", udid, "content_size", simctl_size])
+        .output()
+        .with_context(|| format!("running xcrun simctl ui {udid} content_size {simctl_size}"))?;
+    if !out.status.success() {
+        bail!(
+            "xcrun simctl ui {udid} content_size {simctl_size} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_sim_content_size(_udid: &str, _simctl_size: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Bounded `/health` polling until the running app's real
+/// `UIApplication.shared.preferredContentSizeCategory` matches `simctl_size`.
+///
+/// Returns `true` when the app observed the target category before `CONTENT_SIZE_SYNC_TIMEOUT`,
+/// or `false` if polling timed out.
+async fn wait_for_app_content_size(client: &MatrixProbeClient, simctl_size: &str) -> bool {
+    let expected = simctl_content_size_to_uikit_category(simctl_size);
+    let deadline = Instant::now() + CONTENT_SIZE_SYNC_TIMEOUT;
+    let mut tick = tokio::time::interval(CONTENT_SIZE_SYNC_POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        if let Ok(h) = client.health().await
+            && h.get("application_content_size_category")
+                .and_then(serde_json::Value::as_str)
+                == Some(expected)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tick.tick().await;
+    }
+}
 
 /// Settle and capture options for [`run_matrix_sweep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +316,9 @@ pub struct MatrixSweepOptions {
 pub struct MatrixSweep {
     pub cells: Vec<MatrixRawCellCapture>,
     pub settle_waited_ms: u64,
+    /// True if bounded `/health` polling timed out waiting for a `simctl ui content_size` change
+    /// to propagate into `UIApplication.shared.preferredContentSizeCategory`.
+    pub content_size_sync_timed_out: bool,
 }
 
 /// Window and display geometry reported by the probe's `/health`.
@@ -265,10 +530,41 @@ pub async fn run_matrix_sweep(
     }
     wake_app_accessibility_tree(udid, display).await;
 
+    let mut content_size_guard = if plan.contains(&MatrixCellCapture::Screen) {
+        let udid = udid.to_string();
+        Some(
+            tokio::task::spawn_blocking(move || SimContentSizeGuard::new(udid))
+                .await
+                .context("joining simulator content_size reader")?,
+        )
+    } else {
+        None
+    };
+
     let mut screen_records = Vec::new();
+    let mut content_size_sync_timed_out = false;
     let screen_result: Result<()> = async {
         for (cell, capture) in cells.iter().zip(plan) {
             if *capture == MatrixCellCapture::Screen {
+                let target_size = matrix_dynamic_type_to_simctl_content_size(&cell.dynamic_type);
+                if let Some(mut guard) = content_size_guard.take() {
+                    let target_owned = target_size.to_string();
+                    let (guard, changed) = tokio::task::spawn_blocking(move || {
+                        let res = guard.set(&target_owned);
+                        (guard, res)
+                    })
+                    .await
+                    .context("joining simulator content_size update")?;
+                    content_size_guard = Some(guard);
+                    if changed? && !wait_for_app_content_size(client, target_size).await {
+                        content_size_sync_timed_out = true;
+                        eprintln!(
+                            "xcloom: warning: timed out after {}ms waiting for app preferredContentSizeCategory to reach '{}' on {udid}",
+                            CONTENT_SIZE_SYNC_TIMEOUT.as_millis(),
+                            simctl_content_size_to_uikit_category(target_size)
+                        );
+                    }
+                }
                 let (record, ms) =
                     capture_screen_cell(client, udid, cell, display, opts.settle_max_ms).await?;
                 waited += ms;
@@ -278,12 +574,20 @@ pub async fn run_matrix_sweep(
         Ok(())
     }
     .await;
+    let restore_content_size_result = if let Some(mut guard) = content_size_guard {
+        tokio::task::spawn_blocking(move || guard.restore())
+            .await
+            .context("joining simulator content_size restore")?
+    } else {
+        Ok(())
+    };
     let restore_result = if screen_records.is_empty() && screen_result.is_ok() {
         Ok(())
     } else {
         client.restore_window().await
     };
     screen_result?;
+    restore_content_size_result.context("restoring simulator content_size after screen sweep")?;
     restore_result.context("restoring the app window after the screen sweep")?;
 
     let offscreen_cells: Vec<MatrixCellSpec> = cells
@@ -311,5 +615,6 @@ pub async fn run_matrix_sweep(
     Ok(MatrixSweep {
         cells: out,
         settle_waited_ms: waited,
+        content_size_sync_timed_out,
     })
 }

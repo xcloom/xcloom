@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use plist::Value as PlistValue;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use xcloom_core::config::ApplePlatform;
+use xcloom_core::config::{ApplePlatform, SdkTarget};
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
 const MH_MAGIC: u32 = 0xfeed_face;
@@ -345,26 +345,22 @@ pub fn parse_xcframework_info_plist_bytes(plist_bytes: &[u8]) -> Result<Vec<XcFr
     Ok(out)
 }
 
-fn platform_and_variant_for_apple_platform(
-    platform: ApplePlatform,
-) -> (&'static [&'static str], Option<&'static str>) {
-    match platform {
-        ApplePlatform::Ios => (&["ios"], None),
-        ApplePlatform::IosSimulator => (&["ios"], Some("simulator")),
-        ApplePlatform::MacOs => (&["macos"], None),
-        ApplePlatform::VisionOs => (&["xros", "visionos"], None),
-        ApplePlatform::TvOs => (&["tvos"], None),
-        ApplePlatform::WatchOs => (&["watchos"], None),
-    }
-}
-
 /// Select the matching `XcFrameworkSliceInfo` for `(platform, arch)`.
 pub fn select_matching_xcframework_slice<'a>(
     slices: &'a [XcFrameworkSliceInfo],
     platform: ApplePlatform,
     arch: &str,
 ) -> Option<&'a XcFrameworkSliceInfo> {
-    let (want_plats, want_variant) = platform_and_variant_for_apple_platform(platform);
+    select_matching_xcframework_slice_for_target(slices, SdkTarget::from_platform(platform), arch)
+}
+
+/// Select the matching `XcFrameworkSliceInfo` for `(target, arch)` (including Watch Simulator).
+pub fn select_matching_xcframework_slice_for_target<'a>(
+    slices: &'a [XcFrameworkSliceInfo],
+    target: SdkTarget,
+    arch: &str,
+) -> Option<&'a XcFrameworkSliceInfo> {
+    let (want_plats, want_variant) = target.xcframework_platform_and_variant();
     let arch_lower = arch.trim().to_ascii_lowercase();
     slices.iter().find(|s| {
         want_plats.contains(&s.supported_platform.as_str())
@@ -373,12 +369,23 @@ pub fn select_matching_xcframework_slice<'a>(
     })
 }
 
-/// Resolve, confine, and classify a binary `.xcframework` on disk for `(platform, arch)`.
-pub fn resolve_xcframework_slice(
+/// Hard byte ceiling for an `.xcframework/Info.plist` read (2 MiB) so an untrusted or malformed
+/// `.xcframework` cannot exhaust memory or block on a special file during preflight or builds.
+pub const MAX_XCFRAMEWORK_INFO_PLIST_BYTES: u64 = 2 * 1024 * 1024;
+
+struct ConfinedXcFrameworkSlice {
+    canon_xcf_root: PathBuf,
+    xcf_name: String,
+    chosen: XcFrameworkSliceInfo,
+    slice_dir: PathBuf,
+    library_path: PathBuf,
+}
+
+fn select_and_confine_xcframework_slice(
     xcframework_dir: &Path,
-    platform: ApplePlatform,
+    target: SdkTarget,
     arch: &str,
-) -> Result<ResolvedXcFrameworkSlice> {
+) -> Result<ConfinedXcFrameworkSlice> {
     if !xcframework_dir.is_dir() {
         bail!(
             ".xcframework directory does not exist: {}",
@@ -395,35 +402,48 @@ pub fn resolve_xcframework_slice(
         .to_string();
 
     let info_plist_path = xcframework_dir.join("Info.plist");
-    let plist_bytes = fs::read(&info_plist_path)
-        .with_context(|| format!("reading {}", info_plist_path.display()))?;
+    let plist_bytes = xcloom_core::fs_safe::read_bounded_regular_bytes(
+        &info_plist_path,
+        MAX_XCFRAMEWORK_INFO_PLIST_BYTES,
+        Some(&canon_xcf_root),
+    )
+    .map_err(|err| {
+        err.into_anyhow(
+            ".xcframework Info.plist",
+            &info_plist_path,
+            Some(&canon_xcf_root),
+            None,
+        )
+    })?;
     let slices = parse_xcframework_info_plist_bytes(&plist_bytes)
         .with_context(|| format!("in {}", info_plist_path.display()))?;
 
-    let chosen = select_matching_xcframework_slice(&slices, platform, arch).ok_or_else(|| {
-        let available: Vec<String> = slices
-            .iter()
-            .map(|s| {
-                format!(
-                    "{} ({}{} [{}])",
-                    s.library_identifier,
-                    s.supported_platform,
-                    s.supported_platform_variant
-                        .as_deref()
-                        .map(|v| format!("-{v}"))
-                        .unwrap_or_default(),
-                    s.supported_architectures.join(",")
-                )
-            })
-            .collect();
-        anyhow::anyhow!(
-            "no compatible slice in '{}' for platform='{}' arch='{}' (available: [{}])",
-            xcframework_dir.display(),
-            platform.as_str(),
-            arch,
-            available.join("; ")
-        )
-    })?;
+    let chosen = select_matching_xcframework_slice_for_target(&slices, target, arch)
+        .ok_or_else(|| {
+            let available: Vec<String> = slices
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({}{} [{}])",
+                        s.library_identifier,
+                        s.supported_platform,
+                        s.supported_platform_variant
+                            .as_deref()
+                            .map(|v| format!("-{v}"))
+                            .unwrap_or_default(),
+                        s.supported_architectures.join(",")
+                    )
+                })
+                .collect();
+            anyhow::Error::new(crate::unsupported::DirectUnsupportedError::plain(format!(
+                "no compatible slice in '{}' for platform='{}' arch='{}' (available: [{}])",
+                xcframework_dir.display(),
+                target.sdk_platform_name(),
+                arch,
+                available.join("; ")
+            )))
+        })?
+        .clone();
 
     let rel_id =
         validate_xcframework_relative_subpath(&chosen.library_identifier, "LibraryIdentifier")?;
@@ -446,6 +466,54 @@ pub fn resolve_xcframework_slice(
         );
     }
     ensure_tree_confined_to_xcframework(&library_path, &canon_xcf_root, "LibraryPath")?;
+
+    Ok(ConfinedXcFrameworkSlice {
+        canon_xcf_root,
+        xcf_name,
+        chosen,
+        slice_dir,
+        library_path,
+    })
+}
+
+/// Fast preflight check verifying that an `.xcframework` on disk has a valid `Info.plist`,
+/// a slice compatible with `(platform, arch)`, and a confined slice/library path — without
+/// reading the slice's Mach-O binary bytes.
+pub fn preflight_check_xcframework_slice(
+    xcframework_dir: &Path,
+    platform: ApplePlatform,
+    arch: &str,
+) -> Result<()> {
+    let _ = select_and_confine_xcframework_slice(
+        xcframework_dir,
+        SdkTarget::from_platform(platform),
+        arch,
+    )?;
+    Ok(())
+}
+
+/// Resolve, confine, and classify a binary `.xcframework` on disk for `(platform, arch)`.
+pub fn resolve_xcframework_slice(
+    xcframework_dir: &Path,
+    platform: ApplePlatform,
+    arch: &str,
+) -> Result<ResolvedXcFrameworkSlice> {
+    resolve_xcframework_slice_for_target(xcframework_dir, SdkTarget::from_platform(platform), arch)
+}
+
+/// Resolve, confine, and classify a binary `.xcframework` on disk for `(target, arch)`.
+pub fn resolve_xcframework_slice_for_target(
+    xcframework_dir: &Path,
+    target: SdkTarget,
+    arch: &str,
+) -> Result<ResolvedXcFrameworkSlice> {
+    let ConfinedXcFrameworkSlice {
+        canon_xcf_root,
+        xcf_name,
+        chosen,
+        slice_dir,
+        library_path,
+    } = select_and_confine_xcframework_slice(xcframework_dir, target, arch)?;
 
     let is_framework_bundle = library_path
         .extension()
@@ -554,36 +622,51 @@ pub fn resolve_xcframework_slice(
     })
 }
 
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn resolve_framework_executable_candidate(fw_dir: &Path, exec: &str) -> Option<PathBuf> {
+    let direct = fw_dir.join(exec);
+    if is_regular_non_symlink(&direct) {
+        return Some(direct);
+    }
+    let current = fw_dir.join("Versions").join("Current").join(exec);
+    if let Ok(canon_fw) = fs::canonicalize(fw_dir)
+        && let Ok(canon_cur) = fs::canonicalize(&current)
+        && canon_cur.starts_with(&canon_fw)
+        && is_regular_non_symlink(&canon_cur)
+        && let Ok(rel) = canon_cur.strip_prefix(&canon_fw)
+    {
+        return Some(fw_dir.join(rel));
+    }
+    let versioned = fw_dir.join("Versions").join("A").join(exec);
+    if is_regular_non_symlink(&versioned) {
+        return Some(versioned);
+    }
+    None
+}
+
 fn resolve_framework_executable_path(fw_dir: &Path, fw_stem: &str) -> PathBuf {
-    let info_plist = fw_dir.join("Info.plist");
-    let contents_info_plist = fw_dir.join("Contents").join("Info.plist");
-    for ip in [&info_plist, &contents_info_plist] {
+    let info_plists = [
+        fw_dir.join("Info.plist"),
+        fw_dir.join("Contents").join("Info.plist"),
+        fw_dir.join("Versions/Current/Resources/Info.plist"),
+        fw_dir.join("Versions/A/Resources/Info.plist"),
+    ];
+    for ip in &info_plists {
         if ip.is_file()
             && let Ok(PlistValue::Dictionary(d)) = PlistValue::from_file(ip)
             && let Some(exec) = d
                 .get("CFBundleExecutable")
                 .and_then(|v| v.as_string())
                 .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+            && let Some(resolved) = resolve_framework_executable_candidate(fw_dir, exec)
         {
-            let direct = fw_dir.join(exec);
-            if direct.is_file() {
-                return direct;
-            }
-            let versioned = fw_dir.join("Versions").join("A").join(exec);
-            if versioned.is_file() {
-                return versioned;
-            }
+            return resolved;
         }
     }
-    let direct = fw_dir.join(fw_stem);
-    if direct.is_file() {
-        return direct;
-    }
-    let versioned = fw_dir.join("Versions").join("A").join(fw_stem);
-    if versioned.is_file() {
-        return versioned;
-    }
-    direct
+    resolve_framework_executable_candidate(fw_dir, fw_stem).unwrap_or_else(|| fw_dir.join(fw_stem))
 }
 
 fn find_swiftmodule_parent_in_slice(
@@ -870,11 +953,15 @@ fn unique_thin_tmp_path(binary_path: &Path) -> PathBuf {
     ))
 }
 
-/// Thin a universal fat Mach-O binary in-place to `desired_arch` when needed.
+/// Thin a universal fat Mach-O binary in-place to `desired_arch` when needed, preserving its
+/// original permission bits (with owner-write enabled so subsequent signing succeeds).
 /// Returns `Ok(true)` if thinned from a fat binary, `Ok(false)` if already thin.
 pub fn thin_fat_macho_if_needed(binary_path: &Path, desired_arch: &str) -> Result<bool> {
+    let orig_meta = fs::metadata(binary_path)
+        .with_context(|| format!("inspecting {}", binary_path.display()))?;
     let bytes =
-        fs::read(binary_path).with_context(|| format!("reading {}", binary_path.display()))?;
+        xcloom_core::fs_safe::read_bounded_regular_bytes(binary_path, 1024 * 1024 * 1024, None)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e:?}", binary_path.display()))?;
     let Some(thin_bytes) = extract_thin_macho_slice_bytes(&bytes, desired_arch)? else {
         return Ok(false);
     };
@@ -886,8 +973,11 @@ pub fn thin_fat_macho_if_needed(binary_path: &Path, desired_arch: &str) -> Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+        let mode = (orig_meta.permissions().mode() & 0o777) | 0o200;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = orig_meta;
     if let Err(err) = fs::rename(&tmp_path, binary_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -901,10 +991,66 @@ pub fn thin_fat_macho_if_needed(binary_path: &Path, desired_arch: &str) -> Resul
     Ok(true)
 }
 
+/// Shared base staging for dynamic and codeless-stub `.xcframework` slices into
+/// `<app_dir>/Frameworks/<Name>.framework`: removes any prior destination (including broken
+/// symlinks), copies the framework bundle, strips development/signature artifacts, and returns
+/// `(dst_fw, staged_binary_path)`.
+fn stage_framework_xcf_base(
+    slice: &ResolvedXcFrameworkSlice,
+    app_dir: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let fw_dir_name = slice.library_path.file_name().ok_or_else(|| {
+        anyhow::anyhow!("invalid framework path {}", slice.library_path.display())
+    })?;
+    let frameworks_dir = app_dir.join("Frameworks");
+    fs::create_dir_all(&frameworks_dir)?;
+    let dst_fw = frameworks_dir.join(fw_dir_name);
+    match fs::symlink_metadata(&dst_fw) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            fs::remove_dir_all(&dst_fw)?;
+        }
+        Ok(_) => {
+            fs::remove_file(&dst_fw)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dst_fw.display())),
+    }
+    clone_or_copy_entry(&slice.library_path, &dst_fw)?;
+    strip_embedded_framework_build_artifacts(&dst_fw)?;
+
+    let mut staged_bin = match &slice.binary_rel_in_framework {
+        Some(rel) => dst_fw.join(rel),
+        None => resolve_framework_executable_path(
+            &dst_fw,
+            slice
+                .framework_name
+                .as_deref()
+                .unwrap_or(&slice.xcframework_name),
+        ),
+    };
+    // If the staged executable path is an internal symlink (for example macOS versioned
+    // `Foo.framework/Foo -> Versions/Current/Foo`), resolve to the confined regular file inside
+    // `dst_fw` so thinning and codeless stub replacement preserve the bundle symlink structure.
+    if fs::symlink_metadata(&staged_bin).is_ok_and(|m| m.file_type().is_symlink()) {
+        let canon_fw = fs::canonicalize(&dst_fw)
+            .with_context(|| format!("canonicalizing {}", dst_fw.display()))?;
+        let canon_bin = fs::canonicalize(&staged_bin)
+            .with_context(|| format!("canonicalizing {}", staged_bin.display()))?;
+        if !canon_bin.starts_with(&canon_fw) {
+            bail!(
+                "refusing framework executable symlink escaping {}: {}",
+                dst_fw.display(),
+                staged_bin.display()
+            );
+        }
+        staged_bin = canon_bin;
+    }
+    Ok((dst_fw, staged_bin))
+}
+
 /// Stage a dynamic `.xcframework` slice into `<app_dir>/Frameworks/<Name>.framework`,
-/// stripping `Headers`, `PrivateHeaders`, `Modules`, `BCSymbolMaps`, `*.bcsymbolmap`, and any
-/// stale vendor `_CodeSignature` (so outer `sign_app_tree_pure` re-signs inner-first), and
-/// thinning universal fat Mach-O binaries to `desired_arch` when needed.
+/// stripping `Headers`, `PrivateHeaders`, `Modules`, `BCSymbolMaps`, `*.bcsymbolmap`, `*.tbd`, and
+/// any stale vendor `_CodeSignature`, and thinning universal fat Mach-O binaries to `desired_arch`.
 pub fn stage_dynamic_xcframework_into_app(
     slice: &ResolvedXcFrameworkSlice,
     app_dir: &Path,
@@ -917,38 +1063,58 @@ pub fn stage_dynamic_xcframework_into_app(
             slice.linkage
         );
     }
-    let fw_dir_name = slice.library_path.file_name().ok_or_else(|| {
-        anyhow::anyhow!("invalid framework path {}", slice.library_path.display())
-    })?;
-    let frameworks_dir = app_dir.join("Frameworks");
-    fs::create_dir_all(&frameworks_dir)?;
-    let dst_fw = frameworks_dir.join(fw_dir_name);
-    if dst_fw.exists() {
-        fs::remove_dir_all(&dst_fw)?;
-    }
-    clone_or_copy_entry(&slice.library_path, &dst_fw)?;
-
-    strip_embedded_framework_build_artifacts(&dst_fw)?;
-
-    let staged_bin = match &slice.binary_rel_in_framework {
-        Some(rel) => dst_fw.join(rel),
-        None => resolve_framework_executable_path(
-            &dst_fw,
-            slice
-                .framework_name
-                .as_deref()
-                .unwrap_or(&slice.xcframework_name),
-        ),
-    };
+    let (dst_fw, staged_bin) = stage_framework_xcf_base(slice, app_dir)?;
     if staged_bin.is_file() {
         thin_fat_macho_if_needed(&staged_bin, desired_arch)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+            let raw_mode = fs::metadata(&staged_bin)
+                .with_context(|| format!("inspecting {}", staged_bin.display()))?
+                .permissions()
+                .mode();
+            let mode = (raw_mode & 0o777) | 0o200;
+            if raw_mode & 0o7777 != mode {
+                fs::set_permissions(&staged_bin, fs::Permissions::from_mode(mode))
+                    .with_context(|| format!("setting permissions on {}", staged_bin.display()))?;
+            }
         }
     }
+    Ok(dst_fw)
+}
 
+/// Stage a static `.framework` `.xcframework` slice into `<app_dir>/Frameworks/<Name>.framework`,
+/// matching Xcode's `builtin-copy -remove-static-executable` + codeless framework stub injection:
+/// strip development/signature artifacts, replace the static archive binary with the
+/// `clang`-compiled stub dylib, and ensure `0o755` permissions.
+pub fn stage_static_xcframework_stub_into_app(
+    slice: &ResolvedXcFrameworkSlice,
+    app_dir: &Path,
+    stub_binary_path: &Path,
+) -> Result<PathBuf> {
+    if slice.linkage != XcFrameworkLinkage::StaticFramework {
+        bail!(
+            "refusing to stage non-static-framework xcframework '{}' ({:?}) as codeless framework",
+            slice.xcframework_name,
+            slice.linkage
+        );
+    }
+    let (dst_fw, staged_bin) = stage_framework_xcf_base(slice, app_dir)?;
+    match fs::symlink_metadata(&staged_bin) {
+        Ok(_) => fs::remove_file(&staged_bin)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", staged_bin.display())),
+    }
+    if let Some(parent) = staged_bin.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    clone_or_copy_entry(stub_binary_path, &staged_bin)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("setting executable mode on {}", staged_bin.display()))?;
+    }
     Ok(dst_fw)
 }
 
@@ -994,7 +1160,7 @@ fn strip_embedded_framework_build_artifacts(dir: &Path) -> Result<()> {
             continue;
         }
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if ext.eq_ignore_ascii_case("bcsymbolmap") {
+        if ext.eq_ignore_ascii_case("bcsymbolmap") || ext.eq_ignore_ascii_case("tbd") {
             if smeta.is_dir() && !smeta.file_type().is_symlink() {
                 fs::remove_dir_all(&p)?;
             } else {
@@ -1010,892 +1176,5 @@ fn strip_embedded_framework_build_artifacts(dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The `macho_xray` fuzz target also drives these two entry points; its regression inputs
-    /// must not panic here either.
-    #[test]
-    fn fuzz_regressions_macho_xray_do_not_panic_in_slice_helpers() {
-        for data in [
-            &include_bytes!(
-                "../../../fuzz/regressions/macho_xray/timeout-symtab-segment-nsects-u32max"
-            )[..],
-            &include_bytes!(
-                "../../../fuzz/regressions/macho_xray/timeout-reachability-segment-nsects-huge"
-            )[..],
-            &include_bytes!("../../../fuzz/regressions/macho_xray/overflow-const-rodata-bytes-sum")
-                [..],
-            &include_bytes!("../../../fuzz/regressions/macho_xray/overflow-sections-map-sum")[..],
-        ] {
-            let _ = classify_binary_linkage_bytes(data, true, "arm64");
-            let _ = extract_thin_macho_slice_bytes(data, "arm64");
-        }
-    }
-    use plist::Dictionary;
-    use proptest::prelude::*;
-    use std::collections::BTreeMap;
-    use xcloom_sign::{sign_app_tree_pure, verify_signature_pure, SigningMaterial};
-
-    fn fast_proptest_config() -> ProptestConfig {
-        ProptestConfig {
-            cases: 32,
-            max_shrink_iters: 64,
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        }
-    }
-
-    fn make_signable_arm64_macho(filetype: u32, cputype: u32, cpusubtype: u32) -> Vec<u8> {
-        let mut buf = vec![0u8; 0x8000];
-        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
-        buf[4..8].copy_from_slice(&cputype.to_le_bytes());
-        buf[8..12].copy_from_slice(&cpusubtype.to_le_bytes());
-        buf[12..16].copy_from_slice(&filetype.to_le_bytes());
-        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
-        buf[20..24].copy_from_slice(&144u32.to_le_bytes());
-        buf[24..28].copy_from_slice(&0x0020_0085u32.to_le_bytes());
-
-        let c0 = 32usize;
-        buf[c0..c0 + 4].copy_from_slice(&0x19u32.to_le_bytes());
-        buf[c0 + 4..c0 + 8].copy_from_slice(&72u32.to_le_bytes());
-        buf[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
-        buf[c0 + 24..c0 + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
-        buf[c0 + 32..c0 + 40].copy_from_slice(&0x4000u64.to_le_bytes());
-        buf[c0 + 48..c0 + 56].copy_from_slice(&0x4000u64.to_le_bytes());
-        buf[c0 + 56..c0 + 60].copy_from_slice(&5u32.to_le_bytes());
-        buf[c0 + 60..c0 + 64].copy_from_slice(&5u32.to_le_bytes());
-
-        let c1 = 104usize;
-        buf[c1..c1 + 4].copy_from_slice(&0x19u32.to_le_bytes());
-        buf[c1 + 4..c1 + 8].copy_from_slice(&72u32.to_le_bytes());
-        buf[c1 + 8..c1 + 18].copy_from_slice(b"__LINKEDIT");
-        buf[c1 + 24..c1 + 32].copy_from_slice(&0x1_0000_4000u64.to_le_bytes());
-        buf[c1 + 32..c1 + 40].copy_from_slice(&0x4000u64.to_le_bytes());
-        buf[c1 + 40..c1 + 48].copy_from_slice(&0x4000u64.to_le_bytes());
-        buf[c1 + 48..c1 + 56].copy_from_slice(&0x4000u64.to_le_bytes());
-        buf[c1 + 56..c1 + 60].copy_from_slice(&1u32.to_le_bytes());
-        buf[c1 + 60..c1 + 64].copy_from_slice(&1u32.to_le_bytes());
-
-        buf[0x1000..0x1004].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
-        buf
-    }
-
-    fn make_fat32_binary(slices: &[(u32, u32, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&FAT_MAGIC.to_be_bytes());
-        out.extend_from_slice(&(slices.len() as u32).to_be_bytes());
-        let mut cur_off = 8 + slices.len() * 20;
-        let mut offsets = Vec::new();
-        for (_, _, data) in slices {
-            cur_off = (cur_off + 0x3fff) & !0x3fff;
-            offsets.push(cur_off);
-            cur_off += data.len();
-        }
-        for ((cputype, cpusubtype, data), &off) in slices.iter().zip(&offsets) {
-            out.extend_from_slice(&cputype.to_be_bytes());
-            out.extend_from_slice(&cpusubtype.to_be_bytes());
-            out.extend_from_slice(&(off as u32).to_be_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            out.extend_from_slice(&14u32.to_be_bytes());
-        }
-        for (&off, (_, _, data)) in offsets.iter().zip(slices) {
-            out.resize(off, 0);
-            out.extend_from_slice(data);
-        }
-        out
-    }
-
-    fn write_xcf_info_plist(xcf_dir: &Path, libs: Vec<Dictionary>) {
-        let mut root = Dictionary::new();
-        root.insert(
-            "CFBundlePackageType".into(),
-            PlistValue::String("XFWK".into()),
-        );
-        root.insert(
-            "XCFrameworkFormatVersion".into(),
-            PlistValue::String("1.0".into()),
-        );
-        root.insert(
-            "AvailableLibraries".into(),
-            PlistValue::Array(libs.into_iter().map(PlistValue::Dictionary).collect()),
-        );
-        PlistValue::Dictionary(root)
-            .to_file_xml(xcf_dir.join("Info.plist"))
-            .unwrap();
-    }
-
-    fn slice_dict(
-        id: &str,
-        lib_path: &str,
-        platform: &str,
-        variant: Option<&str>,
-        archs: &[&str],
-        headers: Option<&str>,
-    ) -> Dictionary {
-        let mut d = Dictionary::new();
-        d.insert("LibraryIdentifier".into(), PlistValue::String(id.into()));
-        d.insert("LibraryPath".into(), PlistValue::String(lib_path.into()));
-        d.insert(
-            "SupportedPlatform".into(),
-            PlistValue::String(platform.into()),
-        );
-        if let Some(v) = variant {
-            d.insert(
-                "SupportedPlatformVariant".into(),
-                PlistValue::String(v.into()),
-            );
-        }
-        d.insert(
-            "SupportedArchitectures".into(),
-            PlistValue::Array(
-                archs
-                    .iter()
-                    .map(|a| PlistValue::String((*a).into()))
-                    .collect(),
-            ),
-        );
-        if let Some(h) = headers {
-            d.insert("HeadersPath".into(), PlistValue::String(h.into()));
-        }
-        d
-    }
-
-    #[test]
-    fn resolves_dynamic_xcframework_strips_headers_modules_bcsymbolmaps_thins_fat_and_signs_inner_first(
-    ) {
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("AnalyticsKit.xcframework");
-
-        // Simulator slice (must NOT be picked for ApplePlatform::Ios device build!)
-        let sim_fw = xcf.join("ios-arm64_x86_64-simulator/AnalyticsKit.framework");
-        fs::create_dir_all(&sim_fw).unwrap();
-        fs::write(
-            sim_fw.join("AnalyticsKit"),
-            make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0),
-        )
-        .unwrap();
-
-        // Physical iOS slice with fat (arm64 + arm64e) dylib, Headers, PrivateHeaders, Modules, and .bcsymbolmap
-        let dev_fw = xcf.join("ios-arm64_arm64e/AnalyticsKit.framework");
-        fs::create_dir_all(dev_fw.join("Headers")).unwrap();
-        fs::create_dir_all(dev_fw.join("PrivateHeaders")).unwrap();
-        fs::create_dir_all(dev_fw.join("Modules")).unwrap();
-        fs::write(dev_fw.join("Headers/AnalyticsKit.h"), b"// header\n").unwrap();
-        fs::write(dev_fw.join("PrivateHeaders/Internal.h"), b"// priv\n").unwrap();
-        fs::write(
-            dev_fw.join("Modules/module.modulemap"),
-            b"framework module AnalyticsKit {}\n",
-        )
-        .unwrap();
-        fs::write(dev_fw.join("UUID123.bcsymbolmap"), b"bitcode-map").unwrap();
-
-        let mut fw_info = Dictionary::new();
-        fw_info.insert(
-            "CFBundleExecutable".into(),
-            PlistValue::String("AnalyticsKit".into()),
-        );
-        fw_info.insert(
-            "CFBundleIdentifier".into(),
-            PlistValue::String("com.vendor.AnalyticsKit".into()),
-        );
-        fw_info.insert(
-            "CFBundlePackageType".into(),
-            PlistValue::String("FMWK".into()),
-        );
-        fw_info.insert(
-            "CFBundleShortVersionString".into(),
-            PlistValue::String("1.0".into()),
-        );
-        fw_info.insert("CFBundleVersion".into(), PlistValue::String("1".into()));
-        PlistValue::Dictionary(fw_info)
-            .to_file_xml(dev_fw.join("Info.plist"))
-            .unwrap();
-
-        let arm64_dylib = make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0);
-        let arm64e_dylib = make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 2);
-        let fat_dylib = make_fat32_binary(&[
-            (0x0100_000c, 0, &arm64_dylib),
-            (0x0100_000c, 2, &arm64e_dylib),
-        ]);
-        fs::write(dev_fw.join("AnalyticsKit"), &fat_dylib).unwrap();
-
-        write_xcf_info_plist(
-            &xcf,
-            vec![
-                slice_dict(
-                    "ios-arm64_x86_64-simulator",
-                    "AnalyticsKit.framework",
-                    "ios",
-                    Some("simulator"),
-                    &["arm64", "x86_64"],
-                    None,
-                ),
-                slice_dict(
-                    "ios-arm64_arm64e",
-                    "AnalyticsKit.framework",
-                    "ios",
-                    None,
-                    &["arm64", "arm64e"],
-                    None,
-                ),
-            ],
-        );
-
-        let resolved = resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").unwrap();
-        assert_eq!(resolved.info.library_identifier, "ios-arm64_arm64e");
-        assert_eq!(resolved.linkage, XcFrameworkLinkage::DynamicFramework);
-
-        let app_link = resolved.linker_flags(false);
-        assert!(app_link.contains(&"-F".to_string()));
-        assert!(app_link.contains(&"-framework".to_string()));
-        assert!(app_link.contains(&"AnalyticsKit".to_string()));
-        assert!(app_link.contains(&"@executable_path/Frameworks".to_string()));
-
-        let appex_link = resolved.linker_flags(true);
-        assert!(appex_link.contains(&"@executable_path/../../Frameworks".to_string()));
-
-        // Stage into host App.app and verify stripping + fat thinning + inner-first signing
-        let app_dir = td.path().join("HostApp.app");
-        fs::create_dir_all(&app_dir).unwrap();
-        fs::write(
-            app_dir.join("HostApp"),
-            make_signable_arm64_macho(2, 0x0100_000c, 0),
-        )
-        .unwrap();
-        let mut app_info = Dictionary::new();
-        app_info.insert(
-            "CFBundleExecutable".into(),
-            PlistValue::String("HostApp".into()),
-        );
-        app_info.insert(
-            "CFBundleIdentifier".into(),
-            PlistValue::String("com.acme.host".into()),
-        );
-        app_info.insert(
-            "CFBundlePackageType".into(),
-            PlistValue::String("APPL".into()),
-        );
-        PlistValue::Dictionary(app_info)
-            .to_file_xml(app_dir.join("Info.plist"))
-            .unwrap();
-
-        let staged_fw = stage_dynamic_xcframework_into_app(&resolved, &app_dir, "arm64").unwrap();
-        assert!(!staged_fw.join("Headers").exists());
-        assert!(!staged_fw.join("PrivateHeaders").exists());
-        assert!(!staged_fw.join("Modules").exists());
-        assert!(!staged_fw.join("UUID123.bcsymbolmap").exists());
-
-        // Staged binary must now be thin 64-bit Mach-O (`MH_MAGIC_64`), NOT `FAT_MAGIC`!
-        let staged_bytes = fs::read(staged_fw.join("AnalyticsKit")).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(staged_bytes[0..4].try_into().unwrap()),
-            MH_MAGIC_64
-        );
-
-        let signed_count = sign_app_tree_pure(
-            &app_dir,
-            "TEAM123",
-            &BTreeMap::new(),
-            &SigningMaterial::AdHoc,
-        )
-        .unwrap();
-        assert_eq!(signed_count, 2); // AnalyticsKit.framework signed first, then HostApp.app!
-        assert!(verify_signature_pure(&staged_fw).unwrap().valid);
-        assert!(verify_signature_pure(&app_dir).unwrap().valid);
-    }
-
-    #[test]
-    fn resolves_static_archive_and_static_framework_copies_bundles_and_never_embeds_frameworks() {
-        let td = tempfile::tempdir().unwrap();
-
-        // 1. Static `.a` xcframework with `Headers/` + `module.modulemap` + companion `CryptoResources.bundle`
-        let static_a_xcf = td.path().join("CryptoCore.xcframework");
-        let a_slice = static_a_xcf.join("ios-arm64");
-        fs::create_dir_all(a_slice.join("Headers")).unwrap();
-        fs::create_dir_all(a_slice.join("CryptoResources.bundle")).unwrap();
-        fs::write(a_slice.join("libCryptoCore.a"), b"!<arch>\nfake-ar-body").unwrap();
-        fs::write(
-            a_slice.join("Headers/crypto.h"),
-            b"int crypto_init(void);\n",
-        )
-        .unwrap();
-        fs::write(
-            a_slice.join("Headers/module.modulemap"),
-            b"module CryptoCore { header \"crypto.h\" export * }\n",
-        )
-        .unwrap();
-        fs::write(
-            a_slice.join("CryptoResources.bundle/roots.pem"),
-            b"CERTDATA",
-        )
-        .unwrap();
-        write_xcf_info_plist(
-            &static_a_xcf,
-            vec![slice_dict(
-                "ios-arm64",
-                "libCryptoCore.a",
-                "ios",
-                None,
-                &["arm64"],
-                Some("Headers"),
-            )],
-        );
-
-        let res_a = resolve_xcframework_slice(&static_a_xcf, ApplePlatform::Ios, "arm64").unwrap();
-        assert_eq!(res_a.linkage, XcFrameworkLinkage::StaticLibrary);
-        assert!(res_a.linkage.is_static());
-        assert_eq!(res_a.companion_bundles.len(), 1);
-        let swift_flags = res_a.compiler_flags_swiftc();
-        assert!(swift_flags
-            .iter()
-            .any(|f| f.starts_with("-fmodule-map-file=")));
-        assert_eq!(
-            res_a.linker_flags(false),
-            vec![res_a.binary_path.display().to_string()]
-        );
-
-        // Must refuse embedding into App.app/Frameworks!
-        let app_dir = td.path().join("App.app");
-        fs::create_dir_all(&app_dir).unwrap();
-        assert!(stage_dynamic_xcframework_into_app(&res_a, &app_dir, "arm64").is_err());
-        assert!(!app_dir.join("Frameworks").exists());
-
-        let copied_bundles = stage_xcframework_companion_bundles(&res_a, &app_dir).unwrap();
-        assert_eq!(copied_bundles.len(), 1);
-        assert!(app_dir.join("CryptoResources.bundle/roots.pem").is_file());
-
-        // 2. Static `.framework` (`MH_OBJECT` inside `FirebaseStatic.framework/FirebaseStatic`)
-        let static_fw_xcf = td.path().join("FirebaseStatic.xcframework");
-        let sfw_dir = static_fw_xcf.join("ios-arm64/FirebaseStatic.framework");
-        fs::create_dir_all(sfw_dir.join("Headers")).unwrap();
-        fs::write(
-            sfw_dir.join("FirebaseStatic"),
-            make_signable_arm64_macho(MH_OBJECT, 0x0100_000c, 0),
-        )
-        .unwrap();
-        write_xcf_info_plist(
-            &static_fw_xcf,
-            vec![slice_dict(
-                "ios-arm64",
-                "FirebaseStatic.framework",
-                "ios",
-                None,
-                &["arm64"],
-                None,
-            )],
-        );
-        let res_sfw =
-            resolve_xcframework_slice(&static_fw_xcf, ApplePlatform::Ios, "arm64").unwrap();
-        assert_eq!(res_sfw.linkage, XcFrameworkLinkage::StaticFramework);
-        assert!(res_sfw.compiler_flags_swiftc().contains(&"-F".to_string()));
-        assert!(stage_dynamic_xcframework_into_app(&res_sfw, &app_dir, "arm64").is_err());
-        assert!(!app_dir.join("Frameworks").exists());
-    }
-
-    #[test]
-    fn rejects_traversal_and_escaping_symlinks_in_xcframework_paths() {
-        let td = tempfile::tempdir().unwrap();
-        let outside = td.path().join("outside_secret.a");
-        fs::write(&outside, b"!<arch>\nSECRET").unwrap();
-
-        for (bad_id, bad_lib) in [
-            ("../escape", "libFoo.a"),
-            ("ios-arm64", "../../outside_secret.a"),
-            ("/etc", "passwd"),
-            ("ios-arm64\\evil", "libFoo.a"),
-        ] {
-            let xcf = td.path().join("Evil.xcframework");
-            fs::create_dir_all(&xcf).unwrap();
-            write_xcf_info_plist(
-                &xcf,
-                vec![slice_dict(bad_id, bad_lib, "ios", None, &["arm64"], None)],
-            );
-            assert!(resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").is_err());
-            fs::remove_dir_all(&xcf).unwrap();
-        }
-
-        #[cfg(unix)]
-        {
-            let xcf = td.path().join("SymlinkEvil.xcframework");
-            fs::create_dir_all(xcf.join("ios-arm64")).unwrap();
-            std::os::unix::fs::symlink(&outside, xcf.join("ios-arm64/libLeak.a")).unwrap();
-            write_xcf_info_plist(
-                &xcf,
-                vec![slice_dict(
-                    "ios-arm64",
-                    "libLeak.a",
-                    "ios",
-                    None,
-                    &["arm64"],
-                    None,
-                )],
-            );
-            assert!(resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").is_err());
-        }
-    }
-
-    #[test]
-    fn variant_matching_distinguishes_ios_simulator_catalyst_macos_and_visionos() {
-        let slice_dicts = vec![
-            slice_dict("ios-arm64", "A.framework", "ios", None, &["arm64"], None),
-            slice_dict(
-                "ios-arm64_x86_64-simulator",
-                "A.framework",
-                "ios",
-                Some("simulator"),
-                &["arm64", "x86_64"],
-                None,
-            ),
-            slice_dict(
-                "ios-arm64_x86_64-maccatalyst",
-                "A.framework",
-                "ios",
-                Some("maccatalyst"),
-                &["arm64", "x86_64"],
-                None,
-            ),
-            slice_dict(
-                "macos-arm64",
-                "A.framework",
-                "macos",
-                None,
-                &["arm64"],
-                None,
-            ),
-            slice_dict("xros-arm64", "A.framework", "xros", None, &["arm64"], None),
-        ];
-        let mut root = Dictionary::new();
-        root.insert(
-            "CFBundlePackageType".into(),
-            PlistValue::String("XFWK".into()),
-        );
-        root.insert(
-            "AvailableLibraries".into(),
-            PlistValue::Array(
-                slice_dicts
-                    .into_iter()
-                    .map(PlistValue::Dictionary)
-                    .collect(),
-            ),
-        );
-        let mut xml = Vec::new();
-        PlistValue::Dictionary(root)
-            .to_writer_xml(&mut xml)
-            .unwrap();
-        let slices = parse_xcframework_info_plist_bytes(&xml).unwrap();
-
-        assert_eq!(
-            select_matching_xcframework_slice(&slices, ApplePlatform::Ios, "arm64")
-                .unwrap()
-                .library_identifier,
-            "ios-arm64"
-        );
-        assert_eq!(
-            select_matching_xcframework_slice(&slices, ApplePlatform::IosSimulator, "x86_64")
-                .unwrap()
-                .library_identifier,
-            "ios-arm64_x86_64-simulator"
-        );
-        assert_eq!(
-            select_matching_xcframework_slice(&slices, ApplePlatform::MacOs, "arm64")
-                .unwrap()
-                .library_identifier,
-            "macos-arm64"
-        );
-        assert_eq!(
-            select_matching_xcframework_slice(&slices, ApplePlatform::VisionOs, "arm64")
-                .unwrap()
-                .library_identifier,
-            "xros-arm64"
-        );
-        assert!(
-            select_matching_xcframework_slice(&slices, ApplePlatform::WatchOs, "arm64").is_none()
-        );
-    }
-
-    fn make_fat64_binary(slices: &[(u32, u32, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&FAT_MAGIC_64.to_be_bytes());
-        out.extend_from_slice(&(slices.len() as u32).to_be_bytes());
-        let mut cur_off = 8 + slices.len() * 32;
-        let mut offsets = Vec::new();
-        for (_, _, data) in slices {
-            cur_off = (cur_off + 0xff) & !0xff;
-            offsets.push(cur_off);
-            cur_off += data.len();
-        }
-        for ((cputype, cpusubtype, data), &off) in slices.iter().zip(&offsets) {
-            out.extend_from_slice(&cputype.to_be_bytes());
-            out.extend_from_slice(&cpusubtype.to_be_bytes());
-            out.extend_from_slice(&(off as u64).to_be_bytes());
-            out.extend_from_slice(&(data.len() as u64).to_be_bytes());
-            out.extend_from_slice(&8u32.to_be_bytes());
-            out.extend_from_slice(&0u32.to_be_bytes()); // reserved
-        }
-        for (&off, (_, _, data)) in offsets.iter().zip(slices) {
-            out.resize(off, 0);
-            out.extend_from_slice(data);
-        }
-        out
-    }
-
-    #[test]
-    fn classifies_fat64_macho_dylib_and_thins_target_architecture_slice() {
-        let arm64 = make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0);
-        let x86_64 = make_signable_arm64_macho(MH_DYLIB, 0x0100_0007, 3);
-        let fat64 = make_fat64_binary(&[(0x0100_0007, 3, &x86_64), (0x0100_000c, 0, &arm64)]);
-
-        assert_eq!(
-            classify_binary_linkage_bytes(&fat64, true, "arm64").unwrap(),
-            XcFrameworkLinkage::DynamicFramework
-        );
-        let thinned = extract_thin_macho_slice_bytes(&fat64, "arm64")
-            .unwrap()
-            .unwrap();
-        assert_eq!(thinned, arm64);
-
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("Lib");
-        fs::write(&p, &fat64).unwrap();
-        assert!(thin_fat_macho_if_needed(&p, "arm64").unwrap());
-        assert_eq!(fs::read(&p).unwrap(), arm64);
-        // Second call on already-thin Mach-O returns Ok(false)
-        assert!(!thin_fat_macho_if_needed(&p, "arm64").unwrap());
-    }
-
-    #[test]
-    fn classifies_fat_archive_of_static_libraries_as_static() {
-        let ar_a = b"!<arch>\narm64_member____";
-        let ar_b = b"!<arch>\nx86_64_member___";
-        let fat_ar = make_fat32_binary(&[(0x0100_000c, 0, ar_a), (0x0100_0007, 3, ar_b)]);
-        assert_eq!(
-            classify_binary_linkage_bytes(&fat_ar, false, "arm64").unwrap(),
-            XcFrameworkLinkage::StaticLibrary
-        );
-        assert_eq!(
-            classify_binary_linkage_bytes(&fat_ar, true, "arm64").unwrap(),
-            XcFrameworkLinkage::StaticFramework
-        );
-    }
-
-    #[test]
-    fn classifies_macho_object_relocatable_as_static_framework() {
-        let obj = make_signable_arm64_macho(MH_OBJECT, 0x0100_000c, 0);
-        assert_eq!(
-            classify_binary_linkage_bytes(&obj, true, "arm64").unwrap(),
-            XcFrameworkLinkage::StaticFramework
-        );
-        assert_eq!(
-            classify_binary_linkage_bytes(&obj, false, "arm64").unwrap(),
-            XcFrameworkLinkage::StaticLibrary
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_or_truncated_binary_magic_in_xcframework() {
-        assert!(classify_binary_linkage_bytes(b"tiny", true, "arm64").is_err());
-        assert!(classify_binary_linkage_bytes(&[0xde; 64], true, "arm64").is_err());
-    }
-
-    #[test]
-    fn rejects_wrong_cfbundle_package_type_in_xcframework_info_plist() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundlePackageType</key><string>FMWK</string>
-<key>AvailableLibraries</key><array/>
-</dict></plist>"#;
-        assert!(parse_xcframework_info_plist_bytes(xml).is_err());
-    }
-
-    #[test]
-    fn rejects_missing_available_libraries_in_xcframework_info_plist() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundlePackageType</key><string>XFWK</string>
-</dict></plist>"#;
-        assert!(parse_xcframework_info_plist_bytes(xml).is_err());
-    }
-
-    #[test]
-    fn reports_available_slices_when_requested_arch_or_platform_missing() {
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("SimOnly.xcframework");
-        fs::create_dir_all(xcf.join("ios-x86_64-simulator")).unwrap();
-        fs::write(xcf.join("ios-x86_64-simulator/libSim.a"), b"!<arch>\n").unwrap();
-        write_xcf_info_plist(
-            &xcf,
-            vec![slice_dict(
-                "ios-x86_64-simulator",
-                "libSim.a",
-                "ios",
-                Some("simulator"),
-                &["x86_64"],
-                None,
-            )],
-        );
-        let err = resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").unwrap_err();
-        assert!(err.to_string().contains("ios-x86_64-simulator"));
-    }
-
-    #[test]
-    fn resolves_explicit_binary_path_and_headers_path_in_slice_dict() {
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("CustomSub.xcframework");
-        let fw = xcf.join("ios-arm64/CustomSub.framework");
-        let hdrs = xcf.join("ios-arm64/Include");
-        fs::create_dir_all(fw.join("Sub")).unwrap();
-        fs::create_dir_all(&hdrs).unwrap();
-        fs::write(
-            fw.join("Sub/CustomBin"),
-            make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0),
-        )
-        .unwrap();
-        fs::write(hdrs.join("CustomSub.h"), b"int custom(void);\n").unwrap();
-
-        let mut d = slice_dict(
-            "ios-arm64",
-            "CustomSub.framework",
-            "ios",
-            None,
-            &["arm64"],
-            Some("Include"),
-        );
-        d.insert(
-            "BinaryPath".into(),
-            PlistValue::String("CustomSub.framework/Sub/CustomBin".into()),
-        );
-        write_xcf_info_plist(&xcf, vec![d]);
-
-        let res = resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").unwrap();
-        assert_eq!(res.linkage, XcFrameworkLinkage::DynamicFramework);
-        assert!(res
-            .binary_path
-            .ends_with("CustomSub.framework/Sub/CustomBin"));
-        assert_eq!(res.headers_dir.as_deref(), Some(hdrs.as_path()));
-    }
-
-    #[test]
-    fn resolves_versioned_macos_framework_layout_versions_a_binary() {
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("MacKit.xcframework");
-        let ver_a = xcf.join("macos-arm64/MacKit.framework/Versions/A");
-        fs::create_dir_all(&ver_a).unwrap();
-        fs::write(
-            ver_a.join("MacKit"),
-            make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0),
-        )
-        .unwrap();
-        write_xcf_info_plist(
-            &xcf,
-            vec![slice_dict(
-                "macos-arm64",
-                "MacKit.framework",
-                "macos",
-                None,
-                &["arm64"],
-                None,
-            )],
-        );
-
-        let res = resolve_xcframework_slice(&xcf, ApplePlatform::MacOs, "arm64").unwrap();
-        assert_eq!(res.linkage, XcFrameworkLinkage::DynamicFramework);
-        assert!(res.binary_path.ends_with("Versions/A/MacKit"));
-    }
-
-    #[test]
-    fn compiler_and_linker_flags_distinguish_app_and_appex_rpaths() {
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("FlagKit.xcframework");
-        let fw = xcf.join("ios-arm64/FlagKit.framework");
-        fs::create_dir_all(fw.join("Headers")).unwrap();
-        fs::create_dir_all(fw.join("Modules")).unwrap();
-        fs::write(fw.join("Headers/FlagKit.h"), b"// h\n").unwrap();
-        fs::write(
-            fw.join("Modules/module.modulemap"),
-            b"framework module FlagKit {}\n",
-        )
-        .unwrap();
-        fs::write(xcf.join("ios-arm64/FlagKit.swiftmodule"), b"SM").unwrap();
-        fs::write(
-            fw.join("FlagKit"),
-            make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0),
-        )
-        .unwrap();
-        write_xcf_info_plist(
-            &xcf,
-            vec![slice_dict(
-                "ios-arm64",
-                "FlagKit.framework",
-                "ios",
-                None,
-                &["arm64"],
-                None,
-            )],
-        );
-
-        let res = resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").unwrap();
-        let cflags = res.compiler_flags_clang();
-        assert!(cflags.contains(&"-F".to_string()));
-        assert!(cflags.contains(&"-I".to_string()));
-        let sflags = res.compiler_flags_swiftc();
-        assert!(sflags.contains(&"-F".to_string()));
-        assert!(sflags.contains(&"-I".to_string()));
-
-        assert!(res
-            .linker_flags(false)
-            .contains(&"@executable_path/Frameworks".to_string()));
-        assert!(res
-            .linker_flags(true)
-            .contains(&"@executable_path/../../Frameworks".to_string()));
-    }
-
-    #[test]
-    fn rejects_standalone_dylib_not_wrapped_in_framework_for_ios() {
-        let dylib = make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0);
-        assert!(classify_binary_linkage_bytes(&dylib, false, "arm64").is_err());
-    }
-
-    #[test]
-    fn strips_nested_bcsymbolmaps_and_existing_codesignature_on_stage() {
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("StripKit.xcframework");
-        let fw = xcf.join("ios-arm64/StripKit.framework");
-        fs::create_dir_all(fw.join("_CodeSignature")).unwrap();
-        fs::create_dir_all(fw.join("BCSymbolMaps")).unwrap();
-        fs::write(fw.join("_CodeSignature/CodeResources"), b"old").unwrap();
-        fs::write(fw.join("BCSymbolMaps/A.bcsymbolmap"), b"bc").unwrap();
-        fs::write(
-            fw.join("StripKit"),
-            make_signable_arm64_macho(MH_DYLIB, 0x0100_000c, 0),
-        )
-        .unwrap();
-        write_xcf_info_plist(
-            &xcf,
-            vec![slice_dict(
-                "ios-arm64",
-                "StripKit.framework",
-                "ios",
-                None,
-                &["arm64"],
-                None,
-            )],
-        );
-
-        let res = resolve_xcframework_slice(&xcf, ApplePlatform::Ios, "arm64").unwrap();
-        let app = td.path().join("App.app");
-        let staged = stage_dynamic_xcframework_into_app(&res, &app, "arm64").unwrap();
-        assert!(!staged.join("_CodeSignature").exists());
-        assert!(!staged.join("BCSymbolMaps").exists());
-    }
-
-    #[test]
-    fn tvos_and_watchos_simulator_variants_select_accurate_slices() {
-        let slice_dicts = vec![
-            slice_dict(
-                "tvos-arm64-simulator",
-                "T.framework",
-                "tvos",
-                Some("simulator"),
-                &["arm64"],
-                None,
-            ),
-            slice_dict("tvos-arm64", "T.framework", "tvos", None, &["arm64"], None),
-            slice_dict(
-                "watchos-arm64-simulator",
-                "T.framework",
-                "watchos",
-                Some("simulator"),
-                &["arm64"],
-                None,
-            ),
-            slice_dict(
-                "watchos-arm64_32",
-                "T.framework",
-                "watchos",
-                None,
-                &["arm64_32", "arm64"],
-                None,
-            ),
-            slice_dict(
-                "visionos-arm64",
-                "T.framework",
-                "visionos",
-                None,
-                &["arm64"],
-                None,
-            ),
-        ];
-        let mut root = Dictionary::new();
-        root.insert(
-            "CFBundlePackageType".into(),
-            PlistValue::String("XFWK".into()),
-        );
-        root.insert(
-            "AvailableLibraries".into(),
-            PlistValue::Array(
-                slice_dicts
-                    .into_iter()
-                    .map(PlistValue::Dictionary)
-                    .collect(),
-            ),
-        );
-        let mut xml = Vec::new();
-        PlistValue::Dictionary(root)
-            .to_writer_xml(&mut xml)
-            .unwrap();
-        let parsed = parse_xcframework_info_plist_bytes(&xml).unwrap();
-
-        assert_eq!(
-            select_matching_xcframework_slice(&parsed, ApplePlatform::TvOs, "arm64")
-                .unwrap()
-                .library_identifier,
-            "tvos-arm64"
-        );
-        assert_eq!(
-            select_matching_xcframework_slice(&parsed, ApplePlatform::WatchOs, "arm64_32")
-                .unwrap()
-                .library_identifier,
-            "watchos-arm64_32"
-        );
-        assert_eq!(
-            select_matching_xcframework_slice(&parsed, ApplePlatform::VisionOs, "arm64")
-                .unwrap()
-                .library_identifier,
-            "visionos-arm64"
-        );
-    }
-
-    #[test]
-    fn thin_tmp_paths_include_pid_and_unique_nonce() {
-        let p = Path::new("/tmp/App.app/Frameworks/SDK.framework/SDK");
-        let a = unique_thin_tmp_path(p);
-        let b = unique_thin_tmp_path(p);
-        assert_ne!(a, b);
-        assert_eq!(a.parent(), p.parent());
-        let name = a.file_name().unwrap().to_string_lossy();
-        assert!(name.contains(&std::process::id().to_string()));
-        assert!(name.ends_with(".xcloom-thin.tmp"));
-    }
-
-    proptest! {
-        #![proptest_config(fast_proptest_config())]
-
-        #[test]
-        fn prop_validate_xcframework_subpath_never_allows_traversal_or_escape(
-            raw in "[a-zA-Z0-9_./\\\\\0-]{0,128}"
-        ) {
-            if let Ok(clean) = validate_xcframework_relative_subpath(&raw, "prop") {
-                prop_assert!(!clean.is_absolute());
-                for comp in clean.components() {
-                    let Component::Normal(os) = comp else {
-                        prop_assert!(false, "non-normal component in {clean:?}");
-                        unreachable!();
-                    };
-                    let s = os.to_string_lossy();
-                    prop_assert!(s != "." && s != ".." && !s.contains('\\') && !s.contains('\0'));
-                }
-            }
-        }
-    }
-}
+#[path = "xcframework_tests.rs"]
+mod tests;

@@ -32,16 +32,26 @@ fn produce(owner: Owner, t: &ResolvedPbxTarget) -> String {
     match owner {
         Clang => format!(
             "{:?}",
-            clang_settings::clang_codegen_setting_flags(s, &SourceLanguage::ObjCpp, "-O0")
+            clang_settings::clang_codegen_setting_flags(s, &SourceLanguage::ObjCpp, "-O0", true)
+        ),
+        AssetCatalog => format!(
+            "{:?}",
+            (
+                actool_settings::standalone_icon_behavior(t, ApplePlatform::MacOs),
+                actool_settings::extra_actool_flags(t),
+                actool_settings::extra_actool_flags_for_platform(t, ApplePlatform::WatchOs),
+            )
         ),
         Swift => format!(
             "{:?}",
             (
+                swift_settings::swift_cxx_library_hardening_args(s),
                 swift_settings::swift_enable_testability(s, false),
                 swift_settings::swift_wholemodule_setting(s),
                 swift_settings::swift_exclusivity_flag(s, "-O"),
                 swift_settings::swift_library_evolution(s),
                 swift_settings::swift_emit_module_interface(s),
+                swift_settings::swift_package_name(s),
             )
         ),
         Link => format!(
@@ -93,15 +103,94 @@ fn produce(owner: Owner, t: &ResolvedPbxTarget) -> String {
 /// `(setting, value, other settings it needs)`: a value that changes what the owner produces
 /// (Modeled, Indirect) or that the owner reports (Guarded).
 const VECTORS: &[(&str, &str, Pairs<'static>)] = &[
+    ("CLANG_CXX_STANDARD_LIBRARY_HARDENING", "fast", &[]),
+    ("CLANG_ENABLE_CPP_STATIC_DESTRUCTORS", "NO", &[]),
+    ("CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT", "NO", &[]),
+    ("CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT", "NO", &[]),
+    ("CLANG_ENABLE_OBJC_ARC_EXCEPTIONS", "YES", &[]),
+    ("CLANG_MODULES_AUTOLINK", "NO", &[]),
+    ("CLANG_OMIT_FRAME_POINTERS", "YES", &[]),
+    ("CLANG_TRIVIAL_AUTO_VAR_INIT", "zero", &[]),
+    ("GCC_CHAR_IS_UNSIGNED_CHAR", "YES", &[]),
+    ("GCC_ENABLE_ASM_KEYWORD", "NO", &[]),
+    ("GCC_ENABLE_BUILTIN_FUNCTIONS", "NO", &[]),
+    ("GCC_ENABLE_EXCEPTIONS", "YES", &[]),
     ("GCC_ENABLE_OBJC_EXCEPTIONS", "NO", &[]),
     ("GCC_FAST_MATH", "YES", &[]),
     ("GCC_INLINES_ARE_PRIVATE_EXTERN", "YES", &[]),
+    ("GCC_REUSE_STRINGS", "NO", &[]),
+    ("GCC_SHORT_ENUMS", "YES", &[]),
+    ("GCC_STRICT_ALIASING", "NO", &[]),
     ("GCC_SYMBOLS_PRIVATE_EXTERN", "YES", &[]),
+    ("GCC_THREADSAFE_STATICS", "NO", &[]),
+    ("GCC_UNROLL_LOOPS", "YES", &[]),
+    ("CLANG_ENABLE_STACK_ZERO_INIT", "YES", &[]),
+    (
+        "ENABLE_ENHANCED_SECURITY",
+        "YES",
+        &[
+            ("ENABLE_POINTER_AUTHENTICATION", "NO"),
+            ("CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT", "NO"),
+        ],
+    ),
+    ("ENABLE_CPLUSPLUS_BOUNDS_SAFE_BUFFERS", "YES", &[]),
+    ("ENABLE_POINTER_AUTHENTICATION", "YES", &[]),
+    (
+        "ASSETCATALOG_COMPILER_INCLUDE_INFOPLIST_LOCALIZATIONS",
+        "NO",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT",
+        "YES",
+        &[],
+    ),
+    ("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", "all", &[]),
+    (
+        "ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE",
+        "enabled",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_OTHER_FLAGS",
+        "--enable-icon-stack-fallback-generation=disabled",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_COMPILER_ENABLE_ON_DEMAND_RESOURCES",
+        "YES",
+        &[],
+    ),
+    ("ENABLE_ON_DEMAND_RESOURCES", "YES", &[]),
+    ("ON_DEMAND_RESOURCES_INITIAL_INSTALL_TAGS", "level1", &[]),
+    ("ON_DEMAND_RESOURCES_PREFETCH_ORDER", "level1", &[]),
+    (
+        "ASSETCATALOG_COMPILER_COMPLICATION_NAME",
+        "Complication",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH",
+        "AppIcon.png",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX",
+        "com.example.lb.",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_COMPILER_LEADERBOARD_SET_IDENTIFIER_PREFIX",
+        "com.example.lbset.",
+        &[],
+    ),
+    ("SWIFT_CLANG_CXX_STANDARD_LIBRARY_HARDENING", "fast", &[]),
     ("SWIFT_COMPILATION_MODE", "wholemodule", &[]),
     ("SWIFT_EMIT_MODULE_INTERFACE", "YES", &[]),
     ("SWIFT_ENABLE_LIBRARY_EVOLUTION", "YES", &[]),
     ("SWIFT_ENABLE_TESTABILITY", "YES", &[]),
     ("SWIFT_ENFORCE_EXCLUSIVE_ACCESS", "on", &[]),
+    ("SWIFT_PACKAGE_NAME", "pulse", &[]),
     ("SWIFT_WHOLE_MODULE_OPTIMIZATION", "YES", &[]),
     ("BUILD_LIBRARY_FOR_DISTRIBUTION", "YES", &[]),
     ("ENABLE_TESTABILITY", "YES", &[]),
@@ -116,11 +205,15 @@ const VECTORS: &[(&str, &str, Pairs<'static>)] = &[
     ("REEXPORTED_LIBRARY_NAMES", "z", &[]),
     ("UNEXPORTED_SYMBOLS_FILE", "hidden.txt", &[]),
     ("LD_DYLIB_INSTALL_NAME", "@loader_path/K", &[]),
+    ("GENERATE_PROFILING_CODE", "YES", &[]),
+    ("MACH_O_TYPE", "mh_object", &[]),
     (
         "SEPARATE_SYMBOL_EDIT",
         "YES",
         &[("EXPORTED_SYMBOLS_FILE", "exports.txt")],
     ),
+    ("LD_ENTITLEMENTS_SECTION", "App.entitlements", &[]),
+    ("LD_ENTITLEMENTS_SECTION_DER", "App.der", &[]),
     ("MTL_COMPILER_FLAGS", "-Wno-unused", &[]),
     ("MTL_ENABLE_DEBUG_INFO", "INCLUDE_SOURCE", &[]),
     ("MTL_ENABLE_MODULES", "YES", &[]),
@@ -182,11 +275,17 @@ fn each_registered_setting_changes_what_its_owner_produces() {
         let mut with: Vec<(&str, &str)> = base.to_vec();
         with.push((name, value));
         let after = target(&with);
-        // Device platform for the base-entitlement guard, macOS for the rest.
-        let platform = if *name == "CODE_SIGN_INJECT_BASE_ENTITLEMENTS" {
-            ApplePlatform::Ios
-        } else {
-            ApplePlatform::MacOs
+        // Match each platform-scoped guard to a platform where its `.xcspec` domain applies.
+        let platform = match *name {
+            "CODE_SIGN_INJECT_BASE_ENTITLEMENTS" => ApplePlatform::Ios,
+            "ASSETCATALOG_COMPILER_COMPLICATION_NAME" => ApplePlatform::WatchOs,
+            "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH"
+            | "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX"
+            | "ASSETCATALOG_COMPILER_LEADERBOARD_SET_IDENTIFIER_PREFIX" => ApplePlatform::TvOs,
+            "LD_ENTITLEMENTS_SECTION" | "LD_ENTITLEMENTS_SECTION_DER" => {
+                ApplePlatform::IosSimulator
+            }
+            _ => ApplePlatform::MacOs,
         };
         match handling {
             Handling::Guarded(_) => {
@@ -259,6 +358,11 @@ fn owner_modules_read_only_their_registered_settings() {
             Clang,
             "clang_settings.rs",
             include_str!("clang_settings.rs"),
+        ),
+        (
+            AssetCatalog,
+            "actool_settings.rs",
+            include_str!("actool_settings.rs"),
         ),
         (
             Swift,
@@ -347,4 +451,208 @@ fn engine_owned_settings_are_still_read() {
         }
     }
     assert!(checked > 20, "only {checked} engine-owned settings checked");
+}
+
+#[test]
+fn domain_extension_options_are_classified_and_platform_scoped() {
+    use crate::direct_macos::eligibility::{platform_inputs, unmodeled_setting_inputs};
+    use ApplePlatform::*;
+
+    // All 7 options introduced by the 5 domain-extension `.xcspec` files are classified in the
+    // registry so unrelated platforms never suffer false-positive `[unmodeled-setting]` fallbacks.
+    for opt in [
+        "LIBTOOL_NO_WARNING_FOR_NO_SYMBOLS",
+        "ASSETCATALOG_COMPILER_COMPLICATION_NAME",
+        "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH",
+        "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX",
+        "ASSETCATALOG_COMPILER_LEADERBOARD_SET_IDENTIFIER_PREFIX",
+        "LD_ENTITLEMENTS_SECTION",
+        "LD_ENTITLEMENTS_SECTION_DER",
+    ] {
+        assert!(
+            lookup(opt).is_some(),
+            "domain-extension option {opt} must be classified in setting_registry::SETTINGS"
+        );
+    }
+
+    // On iOS Simulator: DarwinLibtool warning toggle + watchOS/tvOS/visionOS asset-catalog options
+    // must produce zero `[unmodeled-setting]` issues across both unregistered and platform checks.
+    let ios_sim_ok = target(&[
+        ("LIBTOOL_NO_WARNING_FOR_NO_SYMBOLS", "YES"),
+        ("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "Complication"),
+        (
+            "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH",
+            "AppIcon.png",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX",
+            "com.example.lb.",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_LEADERBOARD_SET_IDENTIFIER_PREFIX",
+            "com.example.lbset.",
+        ),
+    ]);
+    assert!(unmodeled_setting_inputs([&ios_sim_ok], IosSimulator).is_empty());
+    assert!(
+        platform_inputs([&ios_sim_ok], IosSimulator).is_empty(),
+        "expected no false positives on iOS Simulator: {:?}",
+        platform_inputs([&ios_sim_ok], IosSimulator)
+    );
+
+    // On their active domains, each non-NoProductEffect domain-extension option fails closed via
+    // `platform_inputs` (`unmodeled-setting`), and stays silent on unrelated platforms.
+    let setting_issues = |t: &ResolvedPbxTarget, p: ApplePlatform| {
+        platform_inputs([t], p)
+            .into_iter()
+            .filter(|u| u.category == "unmodeled-setting")
+            .collect::<Vec<_>>()
+    };
+
+    // `ASSETCATALOG_COMPILER_COMPLICATION_NAME` is modeled on watchOS (passes `--complication`),
+    // fails closed on unresolved macros or flag-like values, and is ignored on non-watchOS.
+    let comp = target(&[("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "Complication")]);
+    assert!(setting_issues(&comp, WatchOs).is_empty());
+    assert!(setting_issues(&comp, Ios).is_empty());
+    let bad_comp = target(&[("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "$(CUSTOM_COMP)")]);
+    assert_eq!(setting_issues(&bad_comp, WatchOs).len(), 1);
+    assert!(setting_issues(&bad_comp, Ios).is_empty());
+    let flag_comp = target(&[("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "--output-format")]);
+    assert_eq!(setting_issues(&flag_comp, WatchOs).len(), 1);
+    assert!(setting_issues(&flag_comp, Ios).is_empty());
+
+    let flat = target(&[(
+        "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH",
+        "AppIcon.png",
+    )]);
+    assert_eq!(setting_issues(&flat, TvOs).len(), 1);
+    assert_eq!(setting_issues(&flat, VisionOs).len(), 1);
+    assert!(setting_issues(&flat, IosSimulator).is_empty());
+
+    let lb = target(&[
+        (
+            "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX",
+            "com.example.lb.",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_LEADERBOARD_SET_IDENTIFIER_PREFIX",
+            "com.example.lbset.",
+        ),
+    ]);
+    assert_eq!(setting_issues(&lb, TvOs).len(), 2);
+    assert!(setting_issues(&lb, MacOs).is_empty());
+
+    let ent = target(&[
+        ("LD_ENTITLEMENTS_SECTION", "App.entitlements"),
+        ("LD_ENTITLEMENTS_SECTION_DER", "App.der"),
+    ]);
+    assert_eq!(setting_issues(&ent, IosSimulator).len(), 2);
+    assert!(setting_issues(&ent, Ios).is_empty());
+    assert!(setting_issues(&ent, MacOs).is_empty());
+
+    // Target-SDK platform scoping: a watchOS companion target with `SDKROOT = watchos` inside an
+    // iOS Simulator build resolves to WatchOs — accepting modeled `Complication` while failing
+    // closed on unresolved `$(CUSTOM_COMP)` — while an iOS target ignores watchOS-only keys.
+    let watch_companion_ok = target(&[
+        ("SDKROOT", "watchos"),
+        ("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "Complication"),
+    ]);
+    assert!(
+        setting_issues(&watch_companion_ok, IosSimulator).is_empty(),
+        "valid watchOS complication name must be accepted on watchOS companion"
+    );
+    let watch_companion_bad = target(&[
+        ("SDKROOT", "watchos"),
+        ("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "$(CUSTOM_COMP)"),
+    ]);
+    let watch_issues = setting_issues(&watch_companion_bad, IosSimulator);
+    assert!(
+        watch_issues
+            .iter()
+            .any(|u| u.item.contains("ASSETCATALOG_COMPILER_COMPLICATION_NAME")),
+        "watchOS companion target in an iOS build must fail closed on unresolved complication setting, got {watch_issues:?}"
+    );
+    let ios_app = target(&[
+        ("SDKROOT", "iphoneos"),
+        ("ASSETCATALOG_COMPILER_COMPLICATION_NAME", "$(CUSTOM_COMP)"),
+    ]);
+    assert!(setting_issues(&ios_app, IosSimulator).is_empty());
+
+    // A macOS helper target (`SDKROOT = macosx`) inside an iOS Simulator build is NOT under the
+    // `embedded-simulator` domain, so `LD_ENTITLEMENTS_SECTION` does not false-positive there.
+    let mac_helper = target(&[
+        ("SDKROOT", "macosx"),
+        ("LD_ENTITLEMENTS_SECTION", "Helper.entitlements"),
+    ]);
+    assert!(setting_issues(&mac_helper, IosSimulator).is_empty());
+
+    // Malformed non-boolean / unresolved `CLANG_ENABLE_MODULES` or `DEFINES_MODULE` fails closed
+    // in preflight via `Owner::Engine`, while valid Xcode boolean spellings remain accepted.
+    for (k, bad) in [
+        ("CLANG_ENABLE_MODULES", "$(CUSTOM_MOD)"),
+        ("CLANG_ENABLE_MODULES", "$(FOO)"),
+        ("CLANG_ENABLE_MODULES", "MAYBE"),
+        ("CLANG_ENABLE_MODULES", "2"),
+        ("DEFINES_MODULE", "BOGUS"),
+    ] {
+        let bad_t = target(&[(k, bad)]);
+        let bad_issues = setting_issues(&bad_t, IosSimulator);
+        assert!(
+            bad_issues.iter().any(|u| u.item == format!("{k} = {bad}")),
+            "expected {k} = {bad} to fail closed in platform_inputs, got {bad_issues:?}"
+        );
+    }
+    for ok_val in ["YES", "NO", "true", "false", "1", "0"] {
+        let ok_t = target(&[("CLANG_ENABLE_MODULES", ok_val), ("DEFINES_MODULE", ok_val)]);
+        assert!(
+            setting_issues(&ok_t, IosSimulator).is_empty(),
+            "valid boolean {ok_val:?} must not fail closed"
+        );
+    }
+}
+
+#[test]
+fn manual_modeled_settings_count_ratchet() {
+    const EXPECTED_MANUAL_MODELED_SETTINGS: usize = 93;
+    let certified_layer_a: BTreeSet<&str> =
+        crate::product_spec::rule_eval::CERTIFIED_LAYER_A_ORDER_GROUPS
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .collect();
+    assert!(
+        !certified_layer_a.is_empty(),
+        "CERTIFIED_LAYER_A_ORDER_GROUPS must be non-empty"
+    );
+    for name in &certified_layer_a {
+        assert!(
+            SETTINGS
+                .iter()
+                .any(|(n, h)| *n == *name && matches!(h, Handling::Modeled(_))),
+            "Layer A certified setting {name} must be registered as Handling::Modeled in SETTINGS"
+        );
+    }
+    let manual: Vec<&str> = SETTINGS
+        .iter()
+        .chain(PREFIXES.iter())
+        .filter_map(|(name, handling)| match handling {
+            Handling::Modeled(_) if !certified_layer_a.contains(name) => Some(*name),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        manual.len() <= EXPECTED_MANUAL_MODELED_SETTINGS,
+        "manual Modeled(...) settings outside Layer A grew to {} (ceiling {}): {:?}. \
+         Route new pure Xcode flags through Layer A `.xcspec` rules instead of adding manual entries.",
+        manual.len(),
+        EXPECTED_MANUAL_MODELED_SETTINGS,
+        manual
+    );
+    assert_eq!(
+        manual.len(),
+        EXPECTED_MANUAL_MODELED_SETTINGS,
+        "manual Modeled(...) settings outside Layer A dropped from {} to {}; \
+         lower EXPECTED_MANUAL_MODELED_SETTINGS in setting_registry_tests.rs to lock the ratchet.",
+        EXPECTED_MANUAL_MODELED_SETTINGS,
+        manual.len()
+    );
 }

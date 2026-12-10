@@ -24,7 +24,7 @@
 //! are not iPhones or iPads get a QR code of the page. The numbered steps name the install
 //! button, so they are shown only where the button is.
 
-use rand::RngCore;
+use rand::TryRng;
 use serde_json::json;
 pub use xcloom_core::escape_html;
 /// RFC 3986 unreserved percent-encoding for embedding `manifest_https_url` inside
@@ -522,7 +522,9 @@ fn script_json(value: &serde_json::Value) -> String {
 /// Fresh 128-bit CSP nonce as hex (the Worker uses `randomHex(16)`).
 pub fn new_csp_nonce() -> String {
     let mut buf = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut buf)
+        .expect("OS CSPRNG failed");
     hex::encode(buf)
 }
 

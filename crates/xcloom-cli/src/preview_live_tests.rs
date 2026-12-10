@@ -574,7 +574,7 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
     ];
     let macho = synth_test_macho_arm64_with_uuid(expected_uuid);
     fs::write(app_dir.join("PreviewDemo"), &macho).unwrap();
-    let rt_dylib = td.path().join("libXCLoomRuntime.dylib");
+    let rt_dylib = td.path().join("libXCLoomHotKernel.dylib");
     fs::write(&rt_dylib, &macho).unwrap();
 
     let mut pl = Dictionary::new();
@@ -622,6 +622,7 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
         stage_dir: stage_dir.clone(),
         team_id: "TEAM112233".into(),
         bundle_id_suffix: ".dev".into(),
+        packaging: Default::default(),
         entitlements_policy: EntitlementsPolicy::Verify,
         profile_path: prof_path,
         extra_profile_paths: Vec::new(),
@@ -629,7 +630,7 @@ async fn live_preview_non_swift_edit_invokes_needs_full_ota_and_rotates_claim_sl
             source: rt_dylib,
             bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
         }],
-        include_overlay: true,
+        verified_runtime_dylibs: Vec::new(),
         tunnel_pairing_plist: BTreeMap::from([(
             "XCLoomTunnelURL".into(),
             "https://preview.xcloom.example.com".into(),
@@ -797,7 +798,7 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
 
     let stage_dir = td.path().join("stage");
     fs::create_dir_all(&stage_dir).unwrap();
-    let rt_dylib = stage_dir.join("libXCLoomRuntime.dylib");
+    let rt_dylib = stage_dir.join("libXCLoomHotKernel.dylib");
     fs::write(
         &rt_dylib,
         synth_test_macho_arm64_with_uuid([
@@ -863,6 +864,7 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
         stage_dir: stage_dir.clone(),
         team_id: "TEAM112233".into(),
         bundle_id_suffix: ".dev".into(),
+        packaging: Default::default(),
         entitlements_policy: EntitlementsPolicy::Verify,
         profile_path: prof_path,
         extra_profile_paths: Vec::new(),
@@ -870,7 +872,7 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
             source: rt_dylib,
             bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
         }],
-        include_overlay: true,
+        verified_runtime_dylibs: Vec::new(),
         tunnel_pairing_plist: BTreeMap::from([(
             "XCLoomTunnelURL".into(),
             "https://preview.xcloom.example.com".into(),
@@ -1139,19 +1141,23 @@ async fn live_preview_non_swift_edit_notifies_paired_device_and_accepts_branch_n
     fs::write(repo_dir.join("Legacy.m"), "// v2 paired structural edit\n").unwrap();
 
     let (states, ota, disps, restored_ack_timeout) = tokio::task::spawn_blocking(move || {
-        let started = Instant::now();
         let mut states = Vec::new();
-        while !states.contains(&OtaStateName::Prompted) {
+        // Hang guard only, with no clock: at most 600 pumps of at most 100 ms each. The loop ends
+        // as soon as the rebuild prompts.
+        for _ in 0..600 {
+            if states.contains(&OtaStateName::Prompted) {
+                break;
+            }
             for e in session.pump(Duration::from_millis(100)).unwrap().events {
                 if let xcloom_pack::live_preview::LiveEventKind::OtaState(u) = e.kind {
                     states.push(u.state);
                 }
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "timed out waiting for the rebuild of Legacy.m: {states:?}"
-            );
         }
+        assert!(
+            states.contains(&OtaStateName::Prompted),
+            "no prompt after the rebuild of Legacy.m: {states:?}"
+        );
         let backend = session
             .backend_mut()
             .expect("backend is home after the rebuild");

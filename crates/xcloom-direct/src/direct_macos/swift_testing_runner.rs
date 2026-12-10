@@ -44,6 +44,12 @@ const SWIFT_TESTING_INJECT_SWIFT_SOURCE: &str = include_str!("swift_testing_runn
 
 const SWIFT_TESTING_INJECT_CTOR_C_SOURCE: &str = include_str!("swift_testing_runner/InjectCtor.c");
 
+const XCTEST_HOST_INJECT_SWIFT_SOURCE: &str =
+    include_str!("swift_testing_runner/XCTestInject.swift");
+
+const XCTEST_HOST_INJECT_CTOR_C_SOURCE: &str =
+    include_str!("swift_testing_runner/XCTestInjectCtor.c");
+
 fn runner_target_triple(platform: ApplePlatform) -> Option<&'static str> {
     let host_arch = if cfg!(target_arch = "aarch64") {
         "arm64"
@@ -135,7 +141,13 @@ pub(crate) fn ensure_swift_testing_runner_bin(
         .arg(&usr_lib_dir)
         .arg("-L")
         .arg(&usr_lib_dir)
-        .args(["-framework", "Testing", "-parse-as-library"])
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            "Testing",
+            "-parse-as-library",
+        ])
         .arg(&src_path)
         .arg("-o")
         .arg(&tmp_bin)
@@ -193,32 +205,37 @@ pub(crate) fn swift_testing_inject_cache_key(
     digest[..16].to_string()
 }
 
-/// Compile (once per toolchain + platform) and return a cached self-contained `.dylib` that can be
-/// injected into a `TEST_HOST` app process via `DYLD_INSERT_LIBRARIES` to `dlopen` an `.xctest`
-/// Mach-O binary (`XCLOOM_TEST_BUNDLE_PATH`) and execute filtered Swift Testing `@Test` cases via
-/// `Testing.__swiftPMEntryPoint(passing:)` using `XCLOOM_ST_FILTERS`.
-pub(crate) fn ensure_swift_testing_inject_dylib(
+struct InjectDylibSpec<'a> {
+    label: &'a str,
+    required_framework: &'a str,
+    dylib_prefix: &'a str,
+    swift_stem: &'a str,
+    ctor_stem: &'a str,
+    swift_source: &'a str,
+    ctor_source: &'a str,
+    link_framework: &'a str,
+    add_private_frameworks_rpath: bool,
+}
+
+fn ensure_cached_inject_dylib(
     tc: &MacosDirectToolchain,
     cache_dir: &Path,
+    key: &str,
+    spec: &InjectDylibSpec<'_>,
 ) -> Result<Option<PathBuf>> {
     let Some(triple) = runner_target_triple(tc.platform) else {
         return Ok(None);
     };
-    let testing_fw = tc
+    let req_fw = tc
         .platform_dev_dir
-        .join("Library/Frameworks/Testing.framework");
-    if !testing_fw.exists() {
+        .join("Library/Frameworks")
+        .join(spec.required_framework);
+    if !req_fw.exists() {
         return Ok(None);
     }
 
-    let key = swift_testing_inject_cache_key(
-        tc.platform,
-        triple,
-        &tc.swift_version,
-        &tc.sdk_build_version,
-    );
     let runner_dir = cache_dir.join("swift-testing-runner");
-    let dylib_path = runner_dir.join(format!("libxcloom-st-inject-{key}.dylib"));
+    let dylib_path = runner_dir.join(format!("{}-{key}.dylib", spec.dylib_prefix));
     if dylib_path.is_file() {
         return Ok(Some(dylib_path));
     }
@@ -226,20 +243,21 @@ pub(crate) fn ensure_swift_testing_inject_dylib(
     fs::create_dir_all(&runner_dir)
         .with_context(|| format!("creating {}", runner_dir.display()))?;
     let pid = std::process::id();
-    let swift_src = runner_dir.join(format!("Inject-{key}-{pid}.swift"));
-    let ctor_src = runner_dir.join(format!("InjectCtor-{key}-{pid}.c"));
-    let swift_obj = runner_dir.join(format!("Inject-{key}-{pid}.swift.o"));
-    let ctor_obj = runner_dir.join(format!("InjectCtor-{key}-{pid}.c.o"));
-    let tmp_dylib = runner_dir.join(format!("libxcloom-st-inject-{key}-{pid}.tmp.dylib"));
+    let swift_src = runner_dir.join(format!("{}-{key}-{pid}.swift", spec.swift_stem));
+    let ctor_src = runner_dir.join(format!("{}-{key}-{pid}.c", spec.ctor_stem));
+    let swift_obj = runner_dir.join(format!("{}-{key}-{pid}.swift.o", spec.swift_stem));
+    let ctor_obj = runner_dir.join(format!("{}-{key}-{pid}.c.o", spec.ctor_stem));
+    let tmp_dylib = runner_dir.join(format!("{}-{key}-{pid}.tmp.dylib", spec.dylib_prefix));
 
-    fs::write(&swift_src, SWIFT_TESTING_INJECT_SWIFT_SOURCE)
+    fs::write(&swift_src, spec.swift_source)
         .with_context(|| format!("writing {}", swift_src.display()))?;
-    fs::write(&ctor_src, SWIFT_TESTING_INJECT_CTOR_C_SOURCE)
+    fs::write(&ctor_src, spec.ctor_source)
         .with_context(|| format!("writing {}", ctor_src.display()))?;
 
     let fw_dir = tc.platform_dev_dir.join("Library/Frameworks");
+    let pfw_dir = tc.platform_dev_dir.join("Library/PrivateFrameworks");
     let usr_lib_dir = tc.platform_dev_dir.join("usr/lib");
-    let (_, plat_subdir) = super::toolchain::platform_sdk_relpath(tc.platform);
+    let plat_subdir = tc.sdk_target().sdk_platform_name();
     let tc_swift_plat_lib = tc.toolchain_usr_dir.join("lib/swift").join(plat_subdir);
 
     let cleanup = || {
@@ -263,11 +281,12 @@ pub(crate) fn ensure_swift_testing_inject_dylib(
         .arg("-o")
         .arg(&swift_obj)
         .output()
-        .context("compiling cached XCLoomSwiftTestingInject Swift object")?;
+        .with_context(|| format!("compiling cached {} Swift object", spec.label))?;
     if !swift_out.status.success() {
         cleanup();
         bail!(
-            "compiling XCLoomSwiftTestingInject Swift object for {triple} failed: {}",
+            "compiling {} Swift object for {triple} failed: {}",
+            spec.label,
             String::from_utf8_lossy(&swift_out.stderr).trim()
         );
     }
@@ -282,11 +301,12 @@ pub(crate) fn ensure_swift_testing_inject_dylib(
         .arg("-o")
         .arg(&ctor_obj)
         .output()
-        .context("compiling cached XCLoomSwiftTestingInject constructor object")?;
+        .with_context(|| format!("compiling cached {} constructor object", spec.label))?;
     if !c_out.status.success() {
         cleanup();
         bail!(
-            "compiling XCLoomSwiftTestingInject constructor for {triple} failed: {}",
+            "compiling {} constructor for {triple} failed: {}",
+            spec.label,
             String::from_utf8_lossy(&c_out.stderr).trim()
         );
     }
@@ -303,9 +323,11 @@ pub(crate) fn ensure_swift_testing_inject_dylib(
     if tc_swift_plat_lib.is_dir() {
         link_cmd.arg("-L").arg(&tc_swift_plat_lib);
     }
+    link_cmd.arg("-F").arg(&fw_dir);
+    if spec.add_private_frameworks_rpath && pfw_dir.is_dir() {
+        link_cmd.arg("-F").arg(&pfw_dir);
+    }
     link_cmd
-        .arg("-F")
-        .arg(&fw_dir)
         .arg("-L")
         .arg(&usr_lib_dir)
         .args([
@@ -317,22 +339,34 @@ pub(crate) fn ensure_swift_testing_inject_dylib(
             "-rpath",
             "-Xlinker",
         ])
-        .arg(&fw_dir)
+        .arg(&fw_dir);
+    if spec.add_private_frameworks_rpath && pfw_dir.is_dir() {
+        link_cmd
+            .args(["-Xlinker", "-rpath", "-Xlinker"])
+            .arg(&pfw_dir);
+    }
+    link_cmd
         .args(["-Xlinker", "-rpath", "-Xlinker"])
         .arg(&usr_lib_dir)
-        .args(["-framework", "Foundation", "-framework", "Testing"])
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            spec.link_framework,
+        ])
         .arg(&swift_obj)
         .arg(&ctor_obj)
         .arg("-o")
         .arg(&tmp_dylib);
     let link_out = link_cmd
         .output()
-        .context("linking cached XCLoomSwiftTestingInject dylib")?;
+        .with_context(|| format!("linking cached {} dylib", spec.label))?;
     cleanup();
     if !link_out.status.success() {
         let _ = fs::remove_file(&tmp_dylib);
         bail!(
-            "linking XCLoomSwiftTestingInject dylib for {triple} failed: {}",
+            "linking {} dylib for {triple} failed: {}",
+            spec.label,
             String::from_utf8_lossy(&link_out.stderr).trim()
         );
     }
@@ -349,12 +383,109 @@ pub(crate) fn ensure_swift_testing_inject_dylib(
         }
         return Err(err).with_context(|| {
             format!(
-                "installing cached Swift Testing inject dylib {}",
+                "installing cached {} dylib {}",
+                spec.label,
                 dylib_path.display()
             )
         });
     }
     Ok(Some(dylib_path))
+}
+
+/// Compile (once per toolchain + platform) and return a cached self-contained `.dylib` that can be
+/// injected into a `TEST_HOST` app process via `DYLD_INSERT_LIBRARIES` to `dlopen` an `.xctest`
+/// Mach-O binary (`XCLOOM_TEST_BUNDLE_PATH`) and execute filtered Swift Testing `@Test` cases via
+/// `Testing.__swiftPMEntryPoint(passing:)` using `XCLOOM_ST_FILTERS`.
+pub(crate) fn ensure_swift_testing_inject_dylib(
+    tc: &MacosDirectToolchain,
+    cache_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(triple) = runner_target_triple(tc.platform) else {
+        return Ok(None);
+    };
+    let key = swift_testing_inject_cache_key(
+        tc.platform,
+        triple,
+        &tc.swift_version,
+        &tc.sdk_build_version,
+    );
+    ensure_cached_inject_dylib(
+        tc,
+        cache_dir,
+        &key,
+        &InjectDylibSpec {
+            label: "XCLoomSwiftTestingInject",
+            required_framework: "Testing.framework",
+            dylib_prefix: "libxcloom-st-inject",
+            swift_stem: "Inject",
+            ctor_stem: "InjectCtor",
+            swift_source: SWIFT_TESTING_INJECT_SWIFT_SOURCE,
+            ctor_source: SWIFT_TESTING_INJECT_CTOR_C_SOURCE,
+            link_framework: "Testing",
+            add_private_frameworks_rpath: false,
+        },
+    )
+}
+
+pub(crate) fn xctest_host_inject_cache_key(
+    platform: ApplePlatform,
+    triple: &str,
+    swift_version: &str,
+    sdk_build_version: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"xcloom-xctest-host-inject-v1\0");
+    h.update(platform.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(triple.as_bytes());
+    h.update(b"\0");
+    h.update(swift_version.as_bytes());
+    h.update(b"\0");
+    h.update(sdk_build_version.as_bytes());
+    h.update(b"\0");
+    h.update(XCTEST_HOST_INJECT_SWIFT_SOURCE.as_bytes());
+    h.update(b"\0");
+    h.update(XCTEST_HOST_INJECT_CTOR_C_SOURCE.as_bytes());
+    let digest = hex::encode(h.finalize());
+    digest[..16].to_string()
+}
+
+/// Compile (once per toolchain + platform) and return a cached `.dylib` injected into a hosted
+/// iOS Simulator `TEST_HOST` app launched via `xcrun simctl launch --console`.
+///
+/// Waits for `UIApplicationDidBecomeActiveNotification` (with bounded fallback for headless hosts)
+/// so foreground scenes and `keyWindow` match `xcodebuild test`, observes exact `XCTestCase`
+/// pass/fail/skip counts via `XCTestObservationCenter`, atomically writes the structured status
+/// JSON to `XCLOOM_HOSTED_TEST_STATUS_PATH`, and runs `_XCTestMain`.
+pub(crate) fn ensure_xctest_host_inject_dylib(
+    tc: &MacosDirectToolchain,
+    cache_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(triple) = runner_target_triple(tc.platform) else {
+        return Ok(None);
+    };
+    let key = xctest_host_inject_cache_key(
+        tc.platform,
+        triple,
+        &tc.swift_version,
+        &tc.sdk_build_version,
+    );
+    ensure_cached_inject_dylib(
+        tc,
+        cache_dir,
+        &key,
+        &InjectDylibSpec {
+            label: "XCLoomXCTestHostInject",
+            required_framework: "XCTest.framework",
+            dylib_prefix: "libxcloom-xctest-inject",
+            swift_stem: "XCTestInject",
+            ctor_stem: "XCTestInjectCtor",
+            swift_source: XCTEST_HOST_INJECT_SWIFT_SOURCE,
+            ctor_source: XCTEST_HOST_INJECT_CTOR_C_SOURCE,
+            link_framework: "XCTest",
+            add_private_frameworks_rpath: true,
+        },
+    )
 }
 
 /// Convert a canonical XCLoom test filter (`Target/Suite/func()`, `Suite/func`, `Target/func()`,

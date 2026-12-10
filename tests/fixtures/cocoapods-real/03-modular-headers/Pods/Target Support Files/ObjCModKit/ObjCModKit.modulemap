@@ -1,0 +1,6 @@
+module ObjCModKit {
+  umbrella header "ObjCModKit-umbrella.h"
+
+  export *
+  module * { export * }
+}

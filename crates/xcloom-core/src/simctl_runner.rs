@@ -138,6 +138,27 @@ impl SimctlCommand {
         )
     }
 
+    /// `xcrun simctl launch --console --terminate-running-process <udid> <bundle_id>`
+    ///
+    /// Runs a hosted app test process under SpringBoard/FrontBoard with stdout/stderr attached to
+    /// the command pipes and a test-suite timeout (`DEFAULT_SPAWN_TIMEOUT`). Note that `simctl
+    /// launch --console` exits 0 even when the app exits non-zero or crashes; callers MUST read
+    /// the structured hosted status file written by the injected test runner to determine pass,
+    /// fail, zero-match, or crash.
+    pub fn launch_console_terminating(udid: &str, bundle_id: &str) -> Self {
+        Self::new(
+            "xcrun simctl launch --console --terminate-running-process",
+            DEFAULT_SPAWN_TIMEOUT,
+            &[
+                "launch",
+                "--console",
+                "--terminate-running-process",
+                udid,
+                bundle_id,
+            ],
+        )
+    }
+
     /// `xcrun simctl terminate <udid> <bundle_id>`
     pub fn terminate(udid: &str, bundle_id: &str) -> Self {
         Self::new(
@@ -365,6 +386,21 @@ mod tests {
                 "com.example.demo"
             ]
         );
+
+        let console_launch =
+            SimctlCommand::launch_console_terminating("UDID-1", "com.example.demo");
+        assert_eq!(
+            argv_strs(&console_launch),
+            [
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+                "UDID-1",
+                "com.example.demo"
+            ]
+        );
+        assert_eq!(console_launch.configured_timeout(), DEFAULT_SPAWN_TIMEOUT);
 
         let term = SimctlCommand::terminate("UDID-1", "com.example.demo");
         assert_eq!(

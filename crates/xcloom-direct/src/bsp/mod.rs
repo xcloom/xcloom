@@ -135,6 +135,7 @@ pub(super) struct BspTargetRecord {
     pub(super) sources: Vec<PbxSourceFile>,
     pub(super) generated_sources: Vec<PathBuf>,
     pub(super) source_dirs: Vec<PathBuf>,
+    pub(super) exclude_paths: Vec<PathBuf>,
     pub(super) header_search_dirs: Vec<PathBuf>,
     pub(super) framework_search_dirs: Vec<PathBuf>,
     pub(super) bridging_header: Option<PathBuf>,
@@ -903,20 +904,17 @@ pub(crate) fn discover_bsp_work_dir_with(
     cache_base: &Path,
 ) -> PathBuf {
     let repo_id = repo_id_for_dir(root);
-    let mut primary: Vec<PathBuf> = Vec::with_capacity(2);
+    let mut dd_roots: Vec<PathBuf> = Vec::with_capacity(2);
     if let Some(dd) = dd_override.filter(|p| !p.as_os_str().is_empty()) {
-        primary.push(dd.join("direct-build"));
+        dd_roots.push(dd.to_path_buf());
     }
-    primary.push(
-        cache_base
-            .join("derived-data")
-            .join(&repo_id)
-            .join("direct-build"),
-    );
+    dd_roots.push(cache_base.join("derived-data").join(&repo_id));
 
-    for cand in &primary {
-        if has_direct_bsp_artifacts(cand) {
-            return cand.clone();
+    for dd in &dd_roots {
+        for cand in crate::direct_macos::candidate_direct_work_dirs(dd, false) {
+            if has_direct_bsp_artifacts(&cand) {
+                return cand;
+            }
         }
     }
 
@@ -931,10 +929,10 @@ pub(crate) fn discover_bsp_work_dir_with(
         }
     }
 
-    primary
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| root.join(".xcloom/direct-build"))
+    crate::direct_macos::direct_build_work_dir(
+        &dd_roots[0],
+        &crate::direct_macos::BuildVariant::plain(),
+    )
 }
 
 fn probe_sdk_for_bsp_platform(platform: BspTargetPlatform) -> Option<PathBuf> {

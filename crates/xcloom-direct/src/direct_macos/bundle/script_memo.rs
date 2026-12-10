@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub(in crate::direct_macos) struct ScriptPhaseEnv<'a> {
     pub(in crate::direct_macos) target: &'a ResolvedPbxTarget,
     pub(in crate::direct_macos) source_root: &'a Path,
+    pub(in crate::direct_macos) project_path: Option<&'a Path>,
     pub(in crate::direct_macos) target_work_dir: &'a Path,
     pub(in crate::direct_macos) products_dir: &'a Path,
     pub(in crate::direct_macos) bundle_dir: &'a Path,
@@ -37,14 +38,56 @@ pub(super) struct CachedScriptStamp {
     pub(super) output_digests: BTreeMap<String, String>,
 }
 
+pub(super) fn normalize_lexical_script_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
 pub(super) fn resolve_script_path(source_root: &Path, expanded: &str) -> PathBuf {
     let trimmed = expanded.trim();
     let p = Path::new(trimmed);
-    if p.is_absolute() {
+    let joined = if p.is_absolute() {
         p.to_path_buf()
     } else {
         source_root.join(p)
+    };
+    normalize_lexical_script_path(&joined)
+}
+
+pub(super) fn write_resolved_xcfilelist(
+    dest_dir: &Path,
+    file_name: &str,
+    entries: &[PathBuf],
+) -> Result<PathBuf> {
+    fs::create_dir_all(dest_dir)?;
+    let out_path = dest_dir.join(file_name);
+    let mut body = String::new();
+    for entry in entries {
+        body.push_str(&entry.display().to_string());
+        body.push('\n');
     }
+    let unchanged = fs::read_to_string(&out_path).is_ok_and(|prev| prev == body);
+    if !unchanged {
+        fs::write(&out_path, body.as_bytes())
+            .with_context(|| format!("writing resolved xcfilelist {}", out_path.display()))?;
+    }
+    Ok(out_path)
 }
 
 pub(super) fn read_xcfilelist_paths(

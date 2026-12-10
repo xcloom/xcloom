@@ -2,16 +2,15 @@
 //! the running app and rebuilds when an edit cannot be patched.
 
 use super::{
-    collect_repo_xcassets, derived_products_subdir, dev_replay, dev_tunnel,
-    discover_swift_search_flags, finalize_layout_rebuild_report, has_explicit_xcode_container,
-    infer_swift_module_name, keychain_sign, lease_sim_for_run_with_plan, physical_device_selector,
-    prepare_dev_hot_agent_env, prepare_dev_tunnel, push_dev_patch_over_tunnel,
-    resolve_sdk_and_triple_for_target, run_helpers, snapshot_source_digests, ChildKillGuard,
-    DevTunnel,
+    derived_products_subdir, dev_replay, dev_tunnel, discover_swift_search_flags,
+    finalize_layout_rebuild_report, has_explicit_xcode_container, infer_swift_module_name,
+    is_watchable_resource_path, keychain_sign, lease_sim_for_run_with_plan,
+    physical_device_selector, prepare_dev_hot_agent_env, prepare_dev_tunnel,
+    push_dev_patch_over_tunnel, resolve_sdk_and_triple_for_target, run_helpers,
+    snapshot_source_digests, snapshot_xcstrings_bytes, ChildKillGuard, DevTunnel,
 };
 
 use super::sim_delta_install::{self, InstallReport};
-use crate::hot_reload_cli::hot_opaque_stage::run_hot_ready_build;
 use crate::hot_reload_cli::HotSessionState;
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -283,15 +282,64 @@ pub fn classify_dev_swift_change(old_swift: Option<&str>, new_swift: &str) -> De
     DevSwiftChangeRoute::HotPatchDylib
 }
 
-/// The direct engine has the last word on an edit the source diff let through: when it reports
-/// `requires_full_rebuild` (a layout change against the indexed build, an untestable target), the
-/// edit goes to the rebuild-and-relaunch route instead of being reported as a failed patch.
-pub fn escalate_dev_route(
-    route: DevSwiftChangeRoute,
+/// Tracks the confirmed `LC_UUID` of the running `xcloom dev` host binary and whether a
+/// rebuilt binary on disk failed to install/relaunch onto that host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevHostBaselineState {
+    pub running_host_uuid: Option<xcloom_core::edge_tunnel::patch_chain::BaselineUuid>,
+    pub relaunch_pending: bool,
+}
+
+impl DevHostBaselineState {
+    pub fn record_host_launched(
+        &mut self,
+        uuid: Option<xcloom_core::edge_tunnel::patch_chain::BaselineUuid>,
+    ) {
+        self.running_host_uuid = uuid;
+        self.relaunch_pending = false;
+    }
+
+    pub fn record_rebuild_outcome(
+        &mut self,
+        report: &dev_tunnel::LayoutRebuildReport,
+        rebuilt_uuid: Option<xcloom_core::edge_tunnel::patch_chain::BaselineUuid>,
+    ) {
+        if report.applied {
+            self.running_host_uuid = rebuilt_uuid;
+            self.relaunch_pending = false;
+        } else if report.rebuilt {
+            // Rebuild updated on-disk artifacts / hot-index.json while the running host remained
+            // on the previous binary (`running_host_uuid` unchanged): block hot patches until a
+            // rebuild + install + relaunch succeeds.
+            self.relaunch_pending = true;
+        }
+    }
+}
+
+/// Decide the edit route with the Direct Engine's compiler + Mach-O binary ABI verifier taking
+/// precedence whenever a Direct hot index covers the file and matches the running host's `LC_UUID`.
+/// When a prior rebuild failed to install/relaunch (`host_state.relaunch_pending`), all edits
+/// route to `FullRebuildAndReplay` so a hot patch compiled against the rebuilt binary is never
+/// pushed into a stale running host. Pre-compile CST layout comparison (`classify_dev_swift_change`)
+/// runs only when no matching Direct hot index covered the file (`direct == None`).
+pub fn resolve_dev_swift_route(
+    old_swift: Option<&str>,
+    new_swift: &str,
     direct: Option<&Result<DirectHotPatchResult>>,
+    host_state: &DevHostBaselineState,
 ) -> DevSwiftChangeRoute {
-    match (route, direct) {
-        (DevSwiftChangeRoute::HotPatchDylib, Some(Ok(dr))) if dr.requires_full_rebuild => {
+    if host_state.relaunch_pending {
+        return DevSwiftChangeRoute::FullRebuildAndReplay(StoredLayoutCheck {
+            requires_full_rebuild: true,
+            reason: Some(
+                "previous rebuild did not install/relaunch onto the running host; full rebuild and relaunch required"
+                    .to_string(),
+            ),
+            ..StoredLayoutCheck::default()
+        });
+    }
+    match direct {
+        Some(Ok(dr)) if dr.requires_full_rebuild => {
             DevSwiftChangeRoute::FullRebuildAndReplay(StoredLayoutCheck {
                 requires_full_rebuild: true,
                 reason: Some(dr.rebuild_reason.clone().unwrap_or_else(|| {
@@ -300,7 +348,8 @@ pub fn escalate_dev_route(
                 ..StoredLayoutCheck::default()
             })
         }
-        (route, _) => route,
+        Some(Ok(_)) | Some(Err(_)) => DevSwiftChangeRoute::HotPatchDylib,
+        None => classify_dev_swift_change(old_swift, new_swift),
     }
 }
 
@@ -413,6 +462,7 @@ pub(crate) fn build_dev_local_build_options(
         cert_chain_path: args.chain.clone(),
         adhoc_inspect,
         extra_xcode_args: crate::hot_reload_cli::hot_ready_extra_xcode_args(),
+        hot_ready: true,
         quiet: args.json,
         ..Default::default()
     }
@@ -458,13 +508,19 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
     let scheme_hint = (!args.scheme.trim().is_empty())
         .then_some(args.scheme.trim())
         .or_else(|| (!vcfg.scheme.trim().is_empty()).then_some(vcfg.scheme.trim()));
+    let confine_root = run_helpers::resolve_cli_confine_root(
+        &repo_real,
+        container_path.as_deref(),
+        Some(&vcfg),
+        false,
+    );
     let effective_configuration = run_helpers::resolve_cli_configuration(
         &args.configuration,
         Some(&vcfg),
         container_path.as_deref(),
         scheme_hint,
         "build",
-        Some(&repo_real),
+        Some(&confine_root),
     );
 
     let (sdk_path, target_triple) = resolve_sdk_and_triple_for_target(is_macos_target);
@@ -533,6 +589,7 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
         }
     }
 
+    let mut host_baseline = DevHostBaselineState::default();
     if !args.skip_initial_build && std::env::consts::OS == "macos" {
         if is_pure_spm {
             let built = build_pure_spm(args, &repo_real, effective_configuration.clone()).await;
@@ -564,6 +621,11 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                     spawn_pure_spm(&built, &repo_real, &args.scheme, sdk_opt_ref, args.hot_port)?
                 {
                     _bg_child_guard = Some(ChildKillGuard { child });
+                    host_baseline.record_host_launched(
+                        built_app_dir
+                            .as_deref()
+                            .and_then(crate::hot_reload_cli::resolve_app_or_exec_uuid),
+                    );
                     refresh_hot_session(&repo_real, built_app_dir.as_deref(), || {
                         pure_spm_session(args)
                     });
@@ -586,7 +648,7 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                 && args.p12.is_none()
                 && args.cert.is_none()
                 && keychain_sign::is_local_keychain_ios_fallback_candidate(dev_team_hint);
-            let (res, _built_from) = run_hot_ready_build(build_dev_local_build_options(
+            let res = xcloom_worker::run_local_pipeline(build_dev_local_build_options(
                 args,
                 &repo_real,
                 build_plat,
@@ -700,6 +762,14 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                         bail!("simctl launch failed for {bundle_id} on {udid}");
                     }
                 }
+                let dev_build_variant = build_dev_local_build_options(
+                    args,
+                    &repo_real,
+                    build_plat,
+                    effective_configuration.clone(),
+                    false,
+                )
+                .effective_build_variant();
                 crate::hot_reload_cli::save_hot_session_state(
                     &repo_real,
                     &crate::hot_reload_cli::HotSessionState {
@@ -712,11 +782,20 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                         room_id: dev_tunnel.as_ref().map(|t| t.room_id.clone()),
                         updated_unix: 0,
                         sim_lease_token: None,
+                        build_variant: Some(dev_build_variant),
+                        ..Default::default()
                     },
                 );
+                host_baseline
+                    .record_host_launched(crate::hot_reload_cli::resolve_app_or_exec_uuid(&app_p));
                 built_app_dir = Some(app_p);
             }
         }
+    } else if args.skip_initial_build {
+        host_baseline.running_host_uuid = crate::hot_reload_cli::load_hot_session_state(&repo_real)
+            .and_then(|s| s.app_path)
+            .as_deref()
+            .and_then(crate::hot_reload_cli::resolve_app_or_exec_uuid);
     }
 
     if args.canvas {
@@ -764,6 +843,8 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
 
     let mut baseline = snapshot_source_digests(&repo_real);
     let mut swift_contents = snapshot_swift_sources(&repo_real, &baseline);
+    let mut resource_watch =
+        dev_replay::DevResourceWatchState::new(snapshot_xcstrings_bytes(&repo_real, &baseline));
     let physical_signing: Option<keychain_sign::DevPhysicalSigning> = if is_physical_device {
         Some(keychain_sign::resolve_dev_physical_signing(args, &vcfg)?)
     } else {
@@ -805,27 +886,53 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
 
         let current = snapshot_source_digests(&repo_real);
         let mut changed_swift = Vec::new();
+        let mut changed_resources: Vec<xcloom_direct::DirectResourceChangeFile> = Vec::new();
         let mut changed_xcassets = false;
 
         for (path, digest) in &current {
             if baseline.get(path) != Some(digest) {
-                let s = path.to_string_lossy();
-                if s.contains(".xcassets/") {
-                    changed_xcassets = true;
-                } else if path.extension().and_then(|e| e.to_str()) == Some("swift") {
+                if path.extension().and_then(|e| e.to_str()) == Some("swift") {
                     changed_swift.push(path.clone());
+                } else if is_watchable_resource_path(path) {
+                    if path.to_string_lossy().contains(".xcassets/") {
+                        changed_xcassets = true;
+                    }
+                    changed_resources.push(xcloom_direct::DirectResourceChangeFile {
+                        path: path.clone(),
+                        is_deletion: false,
+                        previous_xcstrings_json: None,
+                    });
                 }
             }
         }
-        baseline = current;
+        for old_path in baseline.keys() {
+            if !current.contains_key(old_path) && is_watchable_resource_path(old_path) {
+                if old_path.to_string_lossy().contains(".xcassets/") {
+                    changed_xcassets = true;
+                }
+                changed_resources.push(xcloom_direct::DirectResourceChangeFile {
+                    path: old_path.clone(),
+                    is_deletion: true,
+                    previous_xcstrings_json: None,
+                });
+            }
+        }
+        // Advance `baseline` immediately for non-resource changes (Swift, etc.), but hold
+        // `changed_resources` entries at their prior baseline until resource delivery or rebuild
+        // confirms they took effect.
+        let mut next_baseline = current.clone();
+        for ch in &changed_resources {
+            if let Some(old_digest) = baseline.get(&ch.path) {
+                next_baseline.insert(ch.path.clone(), *old_digest);
+            } else {
+                next_baseline.remove(&ch.path);
+            }
+        }
+        baseline = next_baseline;
 
         for swift_file in changed_swift {
             patch_gen += 1;
             let new_src = fs::read_to_string(&swift_file).unwrap_or_default();
-            let route = classify_dev_swift_change(
-                swift_contents.get(&swift_file).map(String::as_str),
-                &new_src,
-            );
             let mut patch_succeeded = false;
 
             let file_module = infer_swift_module_name(
@@ -837,36 +944,62 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
             let mirrored = extract_mirrored_swift_flags(&repo_real, &swift_file);
             let merged_flags = merge_dev_swift_flags(&extra_search_flags, &mirrored);
 
-            // Compile through the direct engine's hot index first: its verdict can still send
-            // the edit to the rebuild route (`escalate_dev_route`).
+            // Compile through the direct engine's hot index first whenever one covers this file
+            // so the real compiler + Mach-O binary ABI verifier decides `requires_full_rebuild`
+            // without pre-compile CST heuristics short-circuiting everyday SwiftUI edits.
             let t_direct = Instant::now();
-            let mut direct_res: Option<Result<DirectHotPatchResult>> = None;
-            if matches!(route, DevSwiftChangeRoute::HotPatchDylib) {
-                let (direct_plat, team, signing) = match physical_signing {
-                    Some(ref ps) => (
-                        "ios",
-                        ps.team_id().to_string(),
-                        ps.compile_signing_material(),
-                    ),
-                    None if is_macos_target => {
-                        ("macos", args.team_id.clone(), SigningMaterial::AdHoc)
-                    }
-                    None => (
-                        "ios-simulator",
-                        args.team_id.clone(),
-                        SigningMaterial::AdHoc,
-                    ),
-                };
-                direct_res = crate::hot_reload_cli::try_compile_via_direct_hot_index(
-                    &repo_real,
-                    &swift_file,
-                    &args.scheme,
-                    direct_plat,
-                    &team,
-                    signing,
-                );
-            }
-            let route = escalate_dev_route(route, direct_res.as_ref());
+            let (direct_plat, team, signing) = match physical_signing {
+                Some(ref ps) => (
+                    "ios",
+                    ps.team_id().to_string(),
+                    ps.compile_signing_material(),
+                ),
+                None if is_macos_target => ("macos", args.team_id.clone(), SigningMaterial::AdHoc),
+                None => (
+                    "ios-simulator",
+                    args.team_id.clone(),
+                    SigningMaterial::AdHoc,
+                ),
+            };
+            let preferred_variant = if !args.skip_initial_build {
+                Some(
+                    build_dev_local_build_options(
+                        args,
+                        &repo_real,
+                        direct_plat,
+                        effective_configuration.clone(),
+                        false,
+                    )
+                    .effective_build_variant(),
+                )
+            } else {
+                crate::hot_reload_cli::load_hot_session_state(&repo_real)
+                    .and_then(|s| s.build_variant)
+            };
+            let mut direct_res = if host_baseline.relaunch_pending
+                || (!args.skip_initial_build && host_baseline.running_host_uuid.is_none())
+            {
+                None
+            } else {
+                crate::hot_reload_cli::try_compile_via_direct_hot_index(
+                    crate::hot_reload_cli::DirectHotIndexCompileRequest {
+                        repo_real: &repo_real,
+                        swift_file: &swift_file,
+                        scheme: &args.scheme,
+                        platform: direct_plat,
+                        team_id: &team,
+                        signing_material: signing,
+                        preferred_variant: preferred_variant.as_ref(),
+                        expected_host_uuid: host_baseline.running_host_uuid.as_ref(),
+                    },
+                )
+            };
+            let route = resolve_dev_swift_route(
+                swift_contents.get(&swift_file).map(String::as_str),
+                &new_src,
+                direct_res.as_ref(),
+                &host_baseline,
+            );
 
             if let DevSwiftChangeRoute::FullRebuildAndReplay(layout_check) = route {
                 let t_reb = Instant::now();
@@ -938,8 +1071,8 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                             physical_signing,
                             Some(keychain_sign::DevPhysicalSigning::MacOsKeychain { .. })
                         );
-                        if let Ok((res, _built_from)) =
-                            run_hot_ready_build(build_dev_local_build_options(
+                        if let Ok(res) =
+                            xcloom_worker::run_local_pipeline(build_dev_local_build_options(
                                 args,
                                 &repo_real,
                                 build_plat,
@@ -1001,6 +1134,12 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
                 // A relaunched tunnel app re-pairs with its persisted device key, so the host session
                 // (and its nonce state) continues unchanged.
                 patch_succeeded = report.applied;
+                host_baseline.record_rebuild_outcome(
+                    &report,
+                    built_app_dir
+                        .as_deref()
+                        .and_then(crate::hot_reload_cli::resolve_app_or_exec_uuid),
+                );
                 if report.applied {
                     refresh_hot_session(&repo_real, built_app_dir.as_deref(), || {
                         pure_spm_session(args)
@@ -1401,37 +1540,38 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
             }
         }
 
-        if changed_xcassets {
-            let catalogs = collect_repo_xcassets(&repo_real);
-            let ctx = dev_replay::DevAppRelaunchContext {
-                args,
-                repo_real: &repo_real,
-                is_physical_device,
-                is_tunnel_device,
-                is_macos_target,
-                dev_lower: &dev_lower,
-                active_sim_udid: active_sim_udid.as_deref(),
-                active_bundle_id: &active_bundle_id,
-                sdk_opt_ref,
-                physical_signing: physical_signing.as_ref(),
-                tunnel_launch_env: &tunnel_launch_env,
-                persistent_device_client: persistent_device_client.as_ref(),
-                dev_tunnel: dev_tunnel.as_ref(),
-            };
-            if dev_replay::handle_dev_xcassets_change(
-                &ctx,
-                &catalogs,
-                built_app_dir.as_deref(),
-                &patch_out_dir,
+        if resource_watch.should_attempt(&changed_resources, &current) {
+            patch_gen += 1;
+            if dev_replay::handle_dev_resource_watch_batch(
+                dev_replay::DevResourceLoopInputs {
+                    args,
+                    repo_real: &repo_real,
+                    effective_configuration: effective_configuration.clone(),
+                    has_xcode_proj,
+                    is_physical_device,
+                    is_tunnel_device,
+                    is_macos_target,
+                    dev_lower: &dev_lower,
+                    active_sim_udid: active_sim_udid.as_deref(),
+                    active_bundle_id: &active_bundle_id,
+                    sdk_opt_ref,
+                    physical_signing: physical_signing.as_ref(),
+                    tunnel_launch_env: &tunnel_launch_env,
+                    persistent_device_client: persistent_device_client.as_ref(),
+                    patch_out_dir: &patch_out_dir,
+                    changed_resources: &changed_resources,
+                    changed_xcassets,
+                    current: &current,
+                    patch_gen,
+                },
+                &mut resource_watch,
+                &mut baseline,
+                &mut host_baseline,
+                &mut built_app_dir,
+                dev_tunnel.as_mut(),
             )
             .await?
             {
-                // A reinstall relaunched the app with a new agent token.
-                refresh_hot_session(
-                    &repo_real,
-                    built_app_dir.as_deref(),
-                    HotSessionState::default,
-                );
                 events_handled += 1;
             }
         }
@@ -1448,7 +1588,7 @@ pub async fn run_dev_options(args: &DevOptions) -> Result<()> {
 /// Rewrite `.xcloom/hot-session.json` after this process (re)started the app: the agent runs with
 /// a new token, which later patches, Canvas replays and `xcloom hot` read from there, together
 /// with the app's path. `fresh` is the session to start from when there is none yet.
-fn refresh_hot_session(
+pub(super) fn refresh_hot_session(
     repo_real: &Path,
     app_path: Option<&Path>,
     fresh: impl FnOnce() -> HotSessionState,
@@ -1467,6 +1607,7 @@ fn pure_spm_session(args: &DevOptions) -> HotSessionState {
         scheme: args.scheme.clone(),
         platform: "macos".to_string(),
         hot_port: args.hot_port,
+        build_variant: Some(xcloom_direct::BuildVariant::hot_ready_only()),
         ..HotSessionState::default()
     }
 }
@@ -1557,7 +1698,7 @@ fn spawn_pure_spm(
 
 /// Put a rebuilt app on the dev simulator (a delta over the installed bundle when only file
 /// contents changed, else `simctl install`), relaunch it and replay Canvas actions.
-async fn delta_install_and_relaunch(
+pub(super) async fn delta_install_and_relaunch(
     ctx: &dev_replay::DevAppRelaunchContext<'_>,
     udid: &str,
     app_p: &Path,

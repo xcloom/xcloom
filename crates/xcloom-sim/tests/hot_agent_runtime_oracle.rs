@@ -543,7 +543,16 @@ async fn plain_patches_stay_on_the_branch_and_code_switches_need_an_explicit_gea
         .push_payload_bytes(TunnelPayloadKind::HotDylib, &marker_dylib("p7_one"))
         .await
         .expect("plain hot patch is acknowledged");
-    assert_eq!(m.device_ack.unwrap().kind, "dylib_reloaded");
+    let receipt = m.device_ack.unwrap();
+    assert_eq!(receipt.kind, "dylib_reloaded");
+    // The receipt carries the device's own timing segments for `preview --live`.
+    let fetch = receipt
+        .device_fetch_ms
+        .expect("receipt has device_fetch_ms");
+    let rebind = receipt.rebind_ms.expect("receipt has rebind_ms");
+    assert!(fetch.is_finite() && fetch >= 0.0, "device_fetch_ms {fetch}");
+    assert!(rebind.is_finite() && rebind >= 0.0, "rebind_ms {rebind}");
+    assert_eq!(receipt.rebind_ms, receipt.dlopen_ms);
     assert_eq!(current_branch(&mut dev).await, "baseline");
     assert!(!dirs.branches.join("active_state.json").exists());
 

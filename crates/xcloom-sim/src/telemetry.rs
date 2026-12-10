@@ -1422,29 +1422,32 @@ Binary Images:
         bad_cmd
             .args(["-c", "echo 'invalid predicate syntax' >&2; exit 2"])
             .stdin(Stdio::null());
-        let err = run_log_show_command_with_timeout(&mut bad_cmd, Duration::from_secs(2), "SIM-1")
+        // Each limit below is far above what a loaded host needs: only the hung command must
+        // reach its own.
+        let err = run_log_show_command_with_timeout(&mut bad_cmd, Duration::from_secs(60), "SIM-1")
             .expect_err("non-zero exit from log show must fail closed");
         let msg = format!("{err:#}");
         assert!(msg.contains("Some(2)"), "{msg}");
         assert!(msg.contains("invalid predicate syntax"), "{msg}");
 
         // Hung command (blocks reading piped stdin, zero sleep()) must hit bounded timeout and die.
-        let mut hang_cmd = Command::new("/bin/cat");
-        hang_cmd.stdin(Stdio::piped());
-        let t0 = Instant::now();
-        let timeout_err = run_log_show_command_with_timeout(
-            &mut hang_cmd,
-            Duration::from_millis(25),
-            "SIM-TIMEOUT",
-        )
-        .expect_err("hung log show must time out");
-        let timeout_msg = format!("{timeout_err:#}");
-        assert!(timeout_msg.contains("timed out"), "{timeout_msg}");
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "timeout enforcement took too long: {:?}",
-            t0.elapsed()
+        // Without the timeout `cat` waits forever, so the guard turns that hang into a failure.
+        let timeout_msg = xcloom_test_support::hang_guard(
+            Duration::from_secs(60),
+            "log show past its 25 ms timeout",
+            || {
+                let mut hang_cmd = Command::new("/bin/cat");
+                hang_cmd.stdin(Stdio::piped());
+                let err = run_log_show_command_with_timeout(
+                    &mut hang_cmd,
+                    Duration::from_millis(25),
+                    "SIM-TIMEOUT",
+                )
+                .expect_err("hung log show must time out");
+                format!("{err:#}")
+            },
         );
+        assert!(timeout_msg.contains("timed out"), "{timeout_msg}");
 
         // Successful exit returns stdout ready for compact line parsing.
         let mut ok_cmd = Command::new("/bin/sh");
@@ -1455,7 +1458,7 @@ Binary Images:
             ])
             .stdin(Stdio::null());
         let stdout =
-            run_log_show_command_with_timeout(&mut ok_cmd, Duration::from_secs(2), "SIM-OK")
+            run_log_show_command_with_timeout(&mut ok_cmd, Duration::from_secs(60), "SIM-OK")
                 .unwrap();
         assert_eq!(
             parse_recent_log_lines(&stdout),

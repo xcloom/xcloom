@@ -77,7 +77,10 @@ pub(crate) fn decode_png_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>
     let mut reader = decoder
         .read_info()
         .with_context(|| format!("reading PNG header {}", path.display()))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow::anyhow!("PNG output buffer size overflow {}", path.display()))?;
+    let mut buf = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut buf)
         .with_context(|| format!("decoding PNG pixel data {}", path.display()))?;

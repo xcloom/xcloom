@@ -461,6 +461,33 @@ fn wait_until_pid_dead(pid: libc::pid_t, timeout: Duration) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+struct SigactionRestoreGuard {
+    signum: libc::c_int,
+    prev: libc::sigaction,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SigactionRestoreGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _rc = libc::sigaction(self.signum, &self.prev, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct JoinOnDrop(Option<thread::JoinHandle<()>>);
+
+#[cfg(target_os = "macos")]
+impl Drop for JoinOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn cancellable_pgid_command_mcp_preserves_host_signals_and_cli_reraises_sigint() {
     let _sig_lock = TEST_SIGNAL_LOCK.lock().unwrap();
@@ -469,71 +496,74 @@ fn cancellable_pgid_command_mcp_preserves_host_signals_and_cli_reraises_sigint()
     // Test 1: MCP / cooperative-cancel mode (`Some(cancel)`) MUST NOT install process-wide
     // sigaction or swallow SIGTERM, while still reaping child + grandchild on cancel.
     TEST_CAPTURED_SIGNAL.store(0, Ordering::SeqCst);
-    let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
     let expected_handler = test_capture_signal_handler as *const () as usize;
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = expected_handler;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        assert_eq!(libc::sigaction(libc::SIGTERM, &sa, &mut prev_term), 0);
-    }
-
     let pid_file_a = td.path().join("grandchild_a.pid");
-    let cancel_a = Arc::new(AtomicBool::new(false));
-    let cancel_trigger = Arc::clone(&cancel_a);
-    let pid_file_poll = pid_file_a.clone();
+    let _kill_a = xcloom_test_support::KillPidFileOnDrop::on_failure(&pid_file_a);
     let handler_unmodified = Arc::new(AtomicBool::new(false));
-    let handler_unmodified_t = Arc::clone(&handler_unmodified);
-    let trigger_handle = thread::spawn(move || {
-        assert!(
-            wait_for_file_non_empty(&pid_file_poll, Duration::from_secs(5)),
-            "grandchild_a.pid was not written"
-        );
-        // Verify process-wide SIGTERM handler was NOT overwritten by LaunchSignalGuard.
-        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-        unsafe {
-            assert_eq!(
-                libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut current),
-                0
-            );
-        }
-        if current.sa_sigaction == expected_handler {
-            handler_unmodified_t.store(true, Ordering::SeqCst);
-        }
-        // Raise SIGTERM: host handler must receive it directly (not swallowed by launch guard).
-        unsafe {
-            let _rc = libc::raise(libc::SIGTERM);
-        }
-        cancel_trigger.store(true, Ordering::SeqCst);
-    });
-
-    let mut cmd_a = Command::new("/bin/sh");
-    cmd_a.args([
-        "-c",
-        &format!(
-            "/usr/bin/tail -f /dev/null >/dev/null 2>&1 & GPID=$!; echo $GPID > '{}'; wait",
-            pid_file_a.display()
-        ),
-    ]);
     let stopped_a = Arc::new(AtomicBool::new(false));
-    let stopped_a_cb = Arc::clone(&stopped_a);
-    let out_a = run_cancellable_pgid_command(
-        cmd_a,
-        Duration::from_secs(10),
-        Some(cancel_a),
-        None,
-        None,
-        move || {
-            stopped_a_cb.store(true, Ordering::SeqCst);
-        },
-        || {},
-    )
-    .expect("cooperative cancel run");
-    let _ = trigger_handle.join();
-    unsafe {
-        let _rc = libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
-    }
+    let out_a = {
+        let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = expected_handler;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            assert_eq!(libc::sigaction(libc::SIGTERM, &sa, &mut prev_term), 0);
+        }
+        let _restore_term = SigactionRestoreGuard {
+            signum: libc::SIGTERM,
+            prev: prev_term,
+        };
+
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_a);
+        let pid_file_poll = pid_file_a.clone();
+        let handler_unmodified_t = Arc::clone(&handler_unmodified);
+        let _trigger_join = JoinOnDrop(Some(thread::spawn(move || {
+            assert!(
+                wait_for_file_non_empty(&pid_file_poll, Duration::from_secs(5)),
+                "grandchild_a.pid was not written"
+            );
+            // Verify process-wide SIGTERM handler was NOT overwritten by LaunchSignalGuard.
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                assert_eq!(
+                    libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut current),
+                    0
+                );
+            }
+            if current.sa_sigaction == expected_handler {
+                handler_unmodified_t.store(true, Ordering::SeqCst);
+            }
+            // Raise SIGTERM: host handler must receive it directly (not swallowed by launch guard).
+            unsafe {
+                let _rc = libc::raise(libc::SIGTERM);
+            }
+            cancel_trigger.store(true, Ordering::SeqCst);
+        })));
+
+        let mut cmd_a = Command::new("/bin/sh");
+        cmd_a.args([
+            "-c",
+            &format!(
+                "/usr/bin/tail -f /dev/null >/dev/null 2>&1 & GPID=$!; echo $GPID > '{}'; wait",
+                pid_file_a.display()
+            ),
+        ]);
+        let stopped_a_cb = Arc::clone(&stopped_a);
+        run_cancellable_pgid_command(
+            cmd_a,
+            Duration::from_secs(10),
+            Some(cancel_a),
+            None,
+            None,
+            move || {
+                stopped_a_cb.store(true, Ordering::SeqCst);
+            },
+            || {},
+        )
+        .expect("cooperative cancel run")
+    };
 
     assert!(
         handler_unmodified.load(Ordering::Acquire),
@@ -565,53 +595,56 @@ fn cancellable_pgid_command_mcp_preserves_host_signals_and_cli_reraises_sigint()
     // Test 2: CLI mode (`None`) catches SIGINT, cleans up child pgid, restores previous
     // handler, and re-raises SIGINT to the host handler rather than swallowing it.
     TEST_CAPTURED_SIGNAL.store(0, Ordering::SeqCst);
-    let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = expected_handler;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        assert_eq!(libc::sigaction(libc::SIGINT, &sa, &mut prev_int), 0);
-    }
-
     let pid_file_b = td.path().join("grandchild_b.pid");
-    let pid_file_b_poll = pid_file_b.clone();
-    let sig_handle = thread::spawn(move || {
-        assert!(
-            wait_for_file_non_empty(&pid_file_b_poll, Duration::from_secs(5)),
-            "grandchild_b.pid was not written"
-        );
-        unsafe {
-            let _rc = libc::raise(libc::SIGINT);
-        }
-    });
-
-    let mut cmd_b = Command::new("/bin/sh");
-    cmd_b.args([
-        "-c",
-        &format!(
-            "/usr/bin/tail -f /dev/null >/dev/null 2>&1 & GPID=$!; echo $GPID > '{}'; wait",
-            pid_file_b.display()
-        ),
-    ]);
+    let _kill_b = xcloom_test_support::KillPidFileOnDrop::on_failure(&pid_file_b);
     let stopped_b = Arc::new(AtomicBool::new(false));
-    let stopped_b_cb = Arc::clone(&stopped_b);
-    let out_b = run_cancellable_pgid_command(
-        cmd_b,
-        Duration::from_secs(10),
-        None,
-        None,
-        None,
-        move || {
-            stopped_b_cb.store(true, Ordering::SeqCst);
-        },
-        || {},
-    )
-    .expect("sigint run");
-    let _ = sig_handle.join();
-    unsafe {
-        let _rc = libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
-    }
+    let out_b = {
+        let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = expected_handler;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            assert_eq!(libc::sigaction(libc::SIGINT, &sa, &mut prev_int), 0);
+        }
+        let _restore_int = SigactionRestoreGuard {
+            signum: libc::SIGINT,
+            prev: prev_int,
+        };
+
+        let pid_file_b_poll = pid_file_b.clone();
+        let _sig_join = JoinOnDrop(Some(thread::spawn(move || {
+            assert!(
+                wait_for_file_non_empty(&pid_file_b_poll, Duration::from_secs(5)),
+                "grandchild_b.pid was not written"
+            );
+            unsafe {
+                let _rc = libc::raise(libc::SIGINT);
+            }
+        })));
+
+        let mut cmd_b = Command::new("/bin/sh");
+        cmd_b.args([
+            "-c",
+            &format!(
+                "/usr/bin/tail -f /dev/null >/dev/null 2>&1 & GPID=$!; echo $GPID > '{}'; wait",
+                pid_file_b.display()
+            ),
+        ]);
+        let stopped_b_cb = Arc::clone(&stopped_b);
+        run_cancellable_pgid_command(
+            cmd_b,
+            Duration::from_secs(10),
+            None,
+            None,
+            None,
+            move || {
+                stopped_b_cb.store(true, Ordering::SeqCst);
+            },
+            || {},
+        )
+        .expect("sigint run")
+    };
 
     assert!(
         out_b
@@ -734,7 +767,7 @@ impl Drop for TestPgidChildGuard {
                 let _ = cv.wait_timeout(g, Duration::from_millis(10));
             }
             let _ = child.kill();
-            let _ = child.try_wait();
+            let _ = child.wait();
         }
     }
 }
@@ -761,6 +794,12 @@ fn cli_sighup_and_parent_sigkill_watchdog_leave_zero_orphans() {
     // Subtest A: Real SIGHUP (with SIG_DFL as in an interactive terminal) terminates CLI
     // parent with SIGHUP (not swallowed), runs cleanup, and leaves 0 orphan processes.
     let td_hup = tempfile::tempdir().unwrap();
+    // Register PID-file cleanup BEFORE spawning so even a timeout/panic before parsing PIDs
+    // reaps both child and grandchild process groups before `td_hup` drops.
+    let _hup_child_file_guard =
+        xcloom_test_support::KillPidFileOnDrop::on_failure(td_hup.path().join("child.pid"));
+    let _hup_grandchild_file_guard =
+        xcloom_test_support::KillPidFileOnDrop::on_failure(td_hup.path().join("grandchild.pid"));
     let mut helper_hup = Command::new(&exe);
     helper_hup
         .args([
@@ -841,6 +880,10 @@ fn cli_sighup_and_parent_sigkill_watchdog_leave_zero_orphans() {
     // Subtest B: Real SIGKILL of parent process group (`kill -9 -<pgid>`) triggers the
     // pipe-EOF parent-death watchdog, reaping isolated-pgid child + grandchild with 0 orphans.
     let td_kill = tempfile::tempdir().unwrap();
+    let _kill_child_file_guard =
+        xcloom_test_support::KillPidFileOnDrop::on_failure(td_kill.path().join("child.pid"));
+    let _kill_grandchild_file_guard =
+        xcloom_test_support::KillPidFileOnDrop::on_failure(td_kill.path().join("grandchild.pid"));
     let mut helper_kill = Command::new(&exe);
     helper_kill
         .args([
@@ -907,10 +950,16 @@ fn cancellable_pgid_command_detects_app_crash_and_exit_signal() {
     // exits immediately with status 1 while the wrapper stays open (no core-dumping signal,
     // avoiding macOS `.ips` crash reports). We must detect the dead app PID early during
     // polling without waiting the full 10s timeout.
+    let td_dead = tempfile::tempdir().unwrap();
+    let dead_pid_file = td_dead.path().join("wrapper.pid");
+    let _kill_dead_wrapper = xcloom_test_support::KillPidFileOnDrop::on_failure(&dead_pid_file);
     let mut cmd_dead_app = Command::new("/bin/sh");
     cmd_dead_app.args([
         "-c",
-        "(/bin/sh -c 'exit 1') & APID=$!; wait $APID 2>/dev/null || true; echo \"com.test.CrashApp: $APID\"; /usr/bin/tail -f /dev/null >/dev/null 2>&1",
+        &format!(
+            "echo $$ > '{}'; (/bin/sh -c 'exit 1') & APID=$!; wait $APID 2>/dev/null || true; echo \"com.test.CrashApp: $APID\"; exec /usr/bin/tail -f /dev/null >/dev/null 2>&1",
+            dead_pid_file.display()
+        ),
     ]);
     let out_dead = run_cancellable_pgid_command(
         cmd_dead_app,
@@ -929,9 +978,11 @@ fn cancellable_pgid_command_detects_app_crash_and_exit_signal() {
     );
     assert_eq!(out_dead.app_alive_at_end, Some(false));
     assert!(out_dead.observed_app_pid.is_some());
+    // The wrapper never exits, so the run ends either when polling sees the dead app or at the
+    // deadline, which sets `timed_out` (and also marks the app dead).
     assert!(
-        out_dead.elapsed_ms < 5000,
-        "should detect dead app PID before 10s timeout (elapsed={}ms)",
+        !out_dead.timed_out,
+        "dead app PID must be detected before the 10s timeout (elapsed={}ms)",
         out_dead.elapsed_ms
     );
 

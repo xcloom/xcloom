@@ -1187,7 +1187,10 @@ fn decode_png_bytes_to_sandbox_rgba(bytes: &[u8]) -> Result<SandboxRgbaFrame> {
     let info = reader.info();
     let width = info.width;
     let height = info.height;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow::anyhow!("PNG output buffer size overflow"))?;
+    let mut buf = vec![0u8; out_size];
     let frame_info = reader
         .next_frame(&mut buf)
         .context("decoding surface PNG pixel buffer")?;
@@ -1228,7 +1231,10 @@ fn encode_sandbox_rgba_compressed_png(frame: &SandboxRgbaFrame) -> Result<Vec<u8
         let mut enc = png::Encoder::new(&mut out, frame.width, frame.height);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
+        // `png 0.18`'s `Compression::Fast` defaults to `Filter::Adaptive`; pin `Filter::Sub`
+        // to preserve `png 0.17` frame-encoding latency and byte size on live captures.
         enc.set_compression(png::Compression::Fast);
+        enc.set_filter(png::Filter::Sub);
         let mut writer = enc
             .write_header()
             .context("writing compressed surface PNG header")?;

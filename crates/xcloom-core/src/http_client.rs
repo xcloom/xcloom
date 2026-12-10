@@ -21,7 +21,9 @@
 //! (`add_root_certificate`, `min_tls_version`, `http1_only`'s ALPN, `danger_*`) are ignored.
 //! Code that needs its own TLS settings starts from `reqwest::Client::builder()` instead.
 
+use anyhow::{bail, Context, Result as AnyResult};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -77,6 +79,76 @@ pub fn loopback_client() -> reqwest::Client {
                 .expect("a client without TLS roots or proxies always builds")
         })
         .clone()
+}
+
+/// Outbound HTTP client that refuses redirects (so auth headers never cross origins), uses
+/// `TCP_NODELAY`, a 10 s connect timeout, and `timeout` overall. Shares a process-wide client for
+/// the common 10 s timeout.
+pub fn no_redirect_client(timeout: Duration) -> AnyResult<reqwest::Client> {
+    if timeout == Duration::from_secs(10) {
+        static CLIENT_10S: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+        let res = CLIENT_10S.get_or_init(|| {
+            builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .tcp_nodelay(true)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())
+        });
+        return match res {
+            Ok(c) => Ok(c.clone()),
+            Err(msg) => bail!("building no-redirect HTTP client: {msg}"),
+        };
+    }
+    builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .build()
+        .context("building no-redirect HTTP client")
+}
+
+/// Read at most `limit` bytes of a response body and decode it as JSON; larger bodies fail
+/// instead of growing memory without bound.
+pub async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+    limit: usize,
+    what: &str,
+) -> AnyResult<T> {
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        bail!("{what} response is larger than {limit} bytes");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("reading {what} response"))?
+    {
+        if body.len() + chunk.len() > limit {
+            bail!("{what} response is larger than {limit} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).with_context(|| format!("decoding {what} response"))
+}
+
+/// Read at most `limit` bytes of an HTTP error response body as lossy UTF-8 text so an oversized
+/// error body from a misbehaving server cannot exhaust memory.
+pub async fn read_error_text_capped(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let room = limit.saturating_sub(body.len());
+        if room == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() >= limit {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// The provider reqwest itself picks: an installed process default, else `ring`.

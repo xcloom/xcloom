@@ -513,6 +513,7 @@ fn mcp_arguments_reach_the_same_options_structs_as_the_cli() {
         "chain": "certs/chain.pem",
         "extension_profile": ["a.mobileprovision", "/abs/b.mobileprovision"],
         "adhoc_inspect": true,
+        "hot_ready": true,
         "locked_packages": true,
         "archive_out": "out/App.xcarchive",
         "build_number": "42",
@@ -531,11 +532,14 @@ fn mcp_arguments_reach_the_same_options_structs_as_the_cli() {
     );
     assert!(
         b.adhoc_inspect
+            && b.hot_ready
             && b.locked_packages
             && b.xcode_export
             && b.auto_bump_closed_train
             && b.no_warm_slots
     );
+    assert!(crate::build_flow::validate_build_mode_flag_compatibility(&b, true).is_ok());
+    assert!(crate::build_flow::validate_build_mode_flag_compatibility(&b, false).is_err());
     assert_eq!(
         b.archive_out,
         Some(PathBuf::from("/tmp/app/out/App.xcarchive"))
@@ -544,8 +548,15 @@ fn mcp_arguments_reach_the_same_options_structs_as_the_cli() {
     assert!(crate::mcp_server::build_args_from_mcp(&json!({"extension_profile": "x"})).is_err());
     assert!(crate::mcp_server::build_args_from_mcp(&json!({"overwrite": "yes"})).is_err());
     assert!(crate::mcp_server::build_args_from_mcp(&json!({"no_warm_slots": "yes"})).is_err());
+    assert!(crate::mcp_server::build_args_from_mcp(&json!({"hot_ready": "yes"})).is_err());
 
     use clap::Parser;
+    let parsed_hot = Cli::try_parse_from(["xcloom", "build", "--local", "--hot-ready"])
+        .expect("CLI `build --local --hot-ready` must parse");
+    match parsed_hot.cmd {
+        crate::Commands::Build(a) => assert!(a.hot_ready && a.to_build_args(false).hot_ready),
+        _ => unreachable!(),
+    }
     for sub in ["build", "archive", "testflight"] {
         let parsed = Cli::try_parse_from(["xcloom", sub, "--no-warm-slots"])
             .unwrap_or_else(|e| panic!("CLI `{sub} --no-warm-slots` failed to parse: {e}"));

@@ -66,6 +66,7 @@ fn key_for_checkout(root: &Path, map_mat_dir: bool, generated_body: &str) -> Str
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &ctx,
     )
     .unwrap()
@@ -389,6 +390,7 @@ fn cross_machine_restore_gives_hot_reload_complete_local_args() {
         default_platform: "ios-simulator".into(),
         shared_module_cache: fx.inc_dir.join("mc"),
         targets: Vec::new(),
+        ..DirectHotIndex::default()
     };
     let entry = DirectHotTargetEntry {
         base_flags: out.base_flags.clone(),
@@ -600,4 +602,623 @@ fn objc_header_restore_rejects_non_digest_keys_and_damaged_entries() {
     assert!(src.is_file());
     assert!(restore_swift_objc_header_cas(&cache_dir, None, &key, &dst));
     assert_eq!(fs::read(&dst).unwrap(), body);
+}
+
+struct RelocatedActionSample {
+    argv: Vec<String>,
+    breakdown: ActionKeyBreakdown,
+    roots: NormalizationRoots,
+}
+
+/// Build the 5 Layer-A-touched actions directly through the live production pure builders
+/// (`build_clang_flags_pure`, `compute_clang_cache_key_pure`, `build_xcode_swift_base_flags_pure`,
+/// `lower_swiftc_to_frontend_common`, `build_swift_frontend_emit_module_args_pure`,
+/// `build_spm_swift_common_args_pure`, `build_hot_frontend_common_args_pure`,
+/// `build_link_flags_and_key_flags_pure`, and `compute_link_cache_key_pure`) anchored at `wt_root`
+/// with zero filesystem I/O.
+fn build_production_actions_at(wt_root: &Path) -> Vec<RelocatedActionSample> {
+    let source_root = wt_root.join("repo");
+    let work_root = wt_root.join("work/direct-build");
+    let cache_dir = wt_root.join("cache");
+    let shared_mc = wt_root.join("modcache");
+    let tc = ToolchainFacts {
+        platform: xcloom_core::config::ApplePlatform::IosSimulator,
+        sdk_target: xcloom_core::config::SdkTarget::from_platform(
+            xcloom_core::config::ApplePlatform::IosSimulator,
+        ),
+        developer_dir: PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+        sdk_path: PathBuf::from(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator18.2.sdk",
+        ),
+        sdk_version: "18.2".to_string(),
+        toolchain_usr_dir: PathBuf::from(
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr",
+        ),
+        platform_dev_dir: PathBuf::from(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer",
+        ),
+        swift_version: "Apple Swift version 6.2".to_string(),
+        clang_version: "Apple clang version 17.0.0".to_string(),
+        tc_domain: [0x5Au8; 32],
+        swift_concurrency_min_target: Some("15.0.0".to_string()),
+        frontend_plugin_args: vec![
+            "-plugin-path".to_string(),
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins".to_string(),
+        ],
+        session_file: None,
+        has_swift_frontend: true,
+        has_tc_swift_plat_lib: true,
+        has_plat_private_frameworks: false,
+        has_plat_usr_lib: false,
+        has_xctest_swift_support: false,
+        has_swift_testing_framework: false,
+        testing_swift_flags: Vec::new(),
+        test_framework_search_dirs: Vec::new(),
+    };
+    let tool_ver = tc.tool_version_string();
+    let norm_roots = NormalizationRoots::from_lexical_roots(NormalizationRootPaths {
+        source_root: Some(&source_root),
+        work_root: Some(&work_root),
+        cache_dir: Some(&cache_dir),
+        shared_module_cache: Some(&shared_mc),
+        ..Default::default()
+    });
+
+    // 1. Live production Clang compile builder + key + breakdown.
+    let mut clang_settings = BTreeMap::new();
+    clang_settings.insert("CLANG_ENABLE_MODULES".to_string(), "YES".to_string());
+    clang_settings.insert("CLANG_MODULES_AUTOLINK".to_string(), "NO".to_string());
+    let eff_hdrs = vec![source_root.join("Sources/Include")];
+    let fw_dirs = vec![work_root.join("Products/fw")];
+    let mm_facts = vec![FileExistenceFact::new(
+        work_root.join("deps/module.modulemap"),
+        true,
+    )];
+    let extra_c_defs = vec!["-DREL_TEST=1".to_string()];
+    let extra_cflags = vec![format!("-I{}", source_root.join("Vendor").display())];
+    let layer_a_flags = vec!["-fno-autolink".to_string()];
+    let (clang_hashed, clang_unhashed, clang_hdr_fp) = build_clang_flags_pure(
+        &ClangFlagsSpec {
+            build_settings: &clang_settings,
+            language: &crate::pbxproj_build::SourceLanguage::ObjC,
+            per_file_flags: &[],
+            triple: "arm64-apple-ios17.0-simulator",
+            is_debug: true,
+            is_appex: false,
+            emit_debug_info: true,
+            source_root: &source_root,
+            shared_module_cache: &shared_mc,
+            generated_hdr_dir: None,
+            effective_header_dirs: &eff_hdrs,
+            framework_dirs: &fw_dirs,
+            dep_modulemaps: &mm_facts,
+            own_framework_module_name: None,
+            extra_c_defs: &extra_c_defs,
+            extra_cflags: &extra_cflags,
+            extra_cxxflags: &[],
+            xcf_clang_flags: &[],
+            extra_pre_flags: &[],
+            layer_a_flags: &layer_a_flags,
+            prefix_header: None,
+            hdr_fp_with_pch: [0x22u8; 32],
+            hdr_fp_without_pch: [0x33u8; 32],
+        },
+        &tc.sdk_path,
+    );
+    let clang_key = compute_clang_cache_key_pure(&ClangCacheKeyInput {
+        rel: "Sources/Bridge.m",
+        norm_roots: &norm_roots,
+        flags: &clang_hashed,
+        tc_domain: &tc.tc_domain,
+        hdr_fingerprint: &clang_hdr_fp,
+        source_len: 128,
+        source_digest: &[0x11u8; 32],
+        cocoapods_state_digest: None,
+    });
+    let clang_bd = build_clang_action_breakdown(ClangBreakdownSpec {
+        target_name: "DemoApp",
+        rel: "Sources/Bridge.m",
+        source_digest: [0x11u8; 32],
+        hdr_fingerprint: clang_hdr_fp,
+        flags: &clang_hashed,
+        roots: &norm_roots,
+        tool_ver: tool_ver.clone(),
+        cocoapods_state_digest: None,
+        key: clang_key,
+        outcome: ActionCacheOutcome::Planned,
+    });
+    let clang_action = RelocatedActionSample {
+        argv: build_clang_single_file_argv_pure(
+            &source_root.join("Sources/Bridge.m"),
+            &cache_dir.join("clang/unit.o"),
+            Some(&cache_dir.join("clang/unit.d")),
+            &clang_hashed,
+            &clang_unhashed,
+            None,
+            true,
+        ),
+        breakdown: clang_bd,
+        roots: norm_roots.clone(),
+    };
+
+    // 2. Live production Xcode Swift builder + lowering + emit-module + breakdown.
+    let mut swift_settings = BTreeMap::new();
+    swift_settings.insert("SWIFT_VERSION".to_string(), "5.0".to_string());
+    swift_settings.insert(
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS".to_string(),
+        "DEBUG".to_string(),
+    );
+    let app_swift_src = SwiftSourceInput::from_virtual(
+        source_root.join("Sources/App.swift"),
+        "Sources/App.swift".to_string(),
+        "base",
+        b"import Foundation\npublic struct App {}\n".to_vec(),
+    );
+    let filtered_other_sf = vec![
+        "-I".to_string(),
+        source_root
+            .join("Vendor/SwiftIncludes")
+            .display()
+            .to_string(),
+    ];
+    let swift_base = build_xcode_swift_base_flags_pure(&XcodeSwiftBaseFlagsSpec {
+        triple: "arm64-apple-ios17.0-simulator",
+        sdk_path: &tc.sdk_path,
+        developer_dir: None,
+        module_name: "DemoApp",
+        build_settings: &swift_settings,
+        opt_flag: "-Onone",
+        llvm_lto: LlvmLtoMode::Off,
+        emit_debug_info: true,
+        enable_testing: true,
+        app_ext_api_only: false,
+        is_unit_test: false,
+        is_lib: false,
+        has_main_swift: false,
+        testing_swift_flags: &[],
+        filtered_other_swift_flags: &filtered_other_sf,
+        extra_c_defs: &extra_c_defs,
+        xcf_swiftc_flags: &[],
+        host_plugin_flags: &[],
+        macro_plugin_flags: &[],
+    });
+    let mut driver_common = swift_base.clone();
+    driver_common.extend([
+        "-file-compilation-dir".to_string(),
+        source_root.display().to_string(),
+        "-module-cache-path".to_string(),
+        shared_mc.display().to_string(),
+        "-I".to_string(),
+        "../.wt/Sources/Include".to_string(),
+        "-I".to_string(),
+        cache_dir.join("inc-deps/k1").display().to_string(),
+    ]);
+    let fe_common = lower_swiftc_to_frontend_common(
+        &driver_common,
+        tc.sdk_target,
+        &tc.sdk_version,
+        true,
+        tc.session_file.as_deref(),
+        &tc.frontend_plugin_args,
+    );
+    let sw_inputs = vec![app_swift_src.rel_path.clone()];
+    let sw_argv = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
+        mod_dst: &work_root.join("targets/DemoApp/swiftmod/DemoApp.swiftmodule"),
+        abi_dst: Some(&work_root.join("targets/DemoApp/swiftmod/DemoApp.abi.json")),
+        objc_header_arg: None,
+        force_enable_testing: false,
+        objc_header_before_skip_bodies: false,
+        fe_common: &fe_common,
+        input_args: &sw_inputs,
+    });
+    let sw_bd = build_swift_action_breakdown(SwiftBreakdownSpec {
+        action_id: "swift:DemoApp:DemoApp".to_string(),
+        target_name: "DemoApp",
+        kind: ActionKind::SwiftFrontendEmitModule,
+        tool_ver: tool_ver.clone(),
+        argv_for_key: &swift_base,
+        roots: &norm_roots,
+        source_inputs: BTreeMap::from([(
+            app_swift_src.rel_path.clone(),
+            app_swift_src.digest_hex(),
+        )]),
+        upstream_abi: BTreeMap::from([(
+            "dep_swiftmodule:CoreKit".to_string(),
+            "aabbcc".to_string(),
+        )]),
+        pcm_hash: None,
+        precomputed_digest: None,
+        outcome: ActionCacheOutcome::Planned,
+    });
+    let swift_action = RelocatedActionSample {
+        argv: sw_argv,
+        breakdown: sw_bd,
+        roots: norm_roots.clone(),
+    };
+
+    // 3. Live production SwiftPM Swift builder + lowering + breakdown.
+    let spm_pkg_root = source_root.join("Packages/CoreKit");
+    let spm_hdrs = vec![spm_pkg_root.join("Sources/CHelper/include")];
+    let spm_common = build_spm_swift_common_args_pure(&SpmSwiftCommonFlagsSpec {
+        triple: "arm64-apple-ios17.0-simulator",
+        sdk_path: &tc.sdk_path,
+        module_name: "CoreKit",
+        swift_language_mode: "5",
+        is_executable_with_main_swift: false,
+        swift_opt_flag: "-Onone",
+        shared_module_cache: &shared_mc,
+        swift_lto: LlvmLtoMode::Off,
+        package_access: false,
+        package_c99: "corekit",
+        is_debug: true,
+        enable_spm_testing: true,
+        enable_spm_hot_ready: false,
+        has_resource_bundle: false,
+        swift_flags: &[],
+        hdr_dirs: &spm_hdrs,
+        swift_xcc_flags: &[],
+        xcf_swiftc_flags: &[],
+        host_plugin_flags: &[],
+        macro_plugin_flags: &[],
+        uses_testing_frameworks: false,
+        testing_swift_flags: &[],
+        dep_search_entries: &[],
+    });
+    let spm_roots = NormalizationRoots::from_lexical_roots(NormalizationRootPaths {
+        source_root: Some(&spm_pkg_root),
+        repo_root: Some(&source_root),
+        work_root: Some(&work_root),
+        shared_module_cache: Some(&shared_mc),
+        ..Default::default()
+    });
+    let spm_src = SwiftSourceInput::from_virtual(
+        spm_pkg_root.join("Sources/CoreKit/Core.swift"),
+        "Sources/CoreKit/Core.swift".to_string(),
+        "base",
+        b"public let coreVersion = 1\n".to_vec(),
+    );
+    let spm_bd = build_swift_action_breakdown(SwiftBreakdownSpec {
+        action_id: "swift_spm:CoreKit:CoreKit".to_string(),
+        target_name: "CoreKit",
+        kind: ActionKind::SwiftFrontendEmitModule,
+        tool_ver: tool_ver.clone(),
+        argv_for_key: &spm_common,
+        roots: &spm_roots,
+        source_inputs: BTreeMap::from([(spm_src.rel_path.clone(), spm_src.digest_hex())]),
+        upstream_abi: BTreeMap::new(),
+        pcm_hash: None,
+        precomputed_digest: None,
+        outcome: ActionCacheOutcome::Planned,
+    });
+    let spm_fe = lower_swiftc_to_frontend_common(
+        &spm_common,
+        tc.sdk_target,
+        &tc.sdk_version,
+        true,
+        tc.session_file.as_deref(),
+        &tc.frontend_plugin_args,
+    );
+    let spm_action = RelocatedActionSample {
+        argv: build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
+            mod_dst: &work_root.join("spm/CoreKit/swiftmod/CoreKit.swiftmodule"),
+            abi_dst: Some(&work_root.join("spm/CoreKit/swiftmod/CoreKit.abi.json")),
+            objc_header_arg: Some(
+                &work_root
+                    .join("spm/CoreKit/objc/CoreKit-Swift.h")
+                    .display()
+                    .to_string(),
+            ),
+            force_enable_testing: false,
+            objc_header_before_skip_bodies: true,
+            fe_common: &spm_fe,
+            input_args: &[spm_src.real_path.display().to_string()],
+        }),
+        breakdown: spm_bd,
+        roots: spm_roots,
+    };
+
+    // 4. Live production hot-patch frontend common builder + breakdown.
+    let hot_base = vec![
+        "-target".to_string(),
+        "arm64-apple-ios17.0-simulator".to_string(),
+        "-module-name".to_string(),
+        "DemoApp".to_string(),
+        "-I".to_string(),
+        source_root
+            .join("Vendor/SwiftIncludes")
+            .display()
+            .to_string(),
+    ];
+    let hot_fe = build_hot_frontend_common_args_pure(&HotFrontendCommonArgsSpec {
+        base_flags: &hot_base,
+        platform: tc.platform,
+        sdk_version: &tc.sdk_version,
+        session_file: None,
+        frontend_plugin_args: &[],
+        shared_module_cache: &shared_mc,
+        refreshed_smod_dir: None,
+        reuse_inc_args: false,
+        header_and_bridge_args: &[],
+        dep_search_args: &[],
+        bridging_header: None,
+        header_dirs: &eff_hdrs,
+        dep_swiftmodule_dirs: &[],
+        dep_modulemaps: &[],
+    });
+    let hot_bd = build_swift_action_breakdown(SwiftBreakdownSpec {
+        action_id: "swift_hot:DemoApp:DemoApp".to_string(),
+        target_name: "DemoApp",
+        kind: ActionKind::SwiftHotPatch,
+        tool_ver: tool_ver.clone(),
+        argv_for_key: &hot_fe,
+        roots: &norm_roots,
+        source_inputs: BTreeMap::from([(
+            app_swift_src.rel_path.clone(),
+            app_swift_src.digest_hex(),
+        )]),
+        upstream_abi: BTreeMap::new(),
+        pcm_hash: None,
+        precomputed_digest: None,
+        outcome: ActionCacheOutcome::Planned,
+    });
+    let hot_action = RelocatedActionSample {
+        argv: hot_fe,
+        breakdown: hot_bd,
+        roots: norm_roots.clone(),
+    };
+
+    // 5. Live production Link flag/argv/key/breakdown builders.
+    let mut link_target = crate::pbxproj_build::ResolvedPbxTarget {
+        id: "T_APP".to_string(),
+        name: "DemoApp".to_string(),
+        product_name: "DemoApp".to_string(),
+        module_name: "DemoApp".to_string(),
+        bundle_id: "com.example.DemoApp".to_string(),
+        product_type: "com.apple.product-type.application".to_string(),
+        deployment_target: "17.0".to_string(),
+        explicit_deployment_target: None,
+        marketing_version: "1.0".to_string(),
+        current_project_version: "1".to_string(),
+        infoplist_file: None,
+        info_plist_properties: plist::Dictionary::new(),
+        generate_infoplist: true,
+        code_sign_entitlements: None,
+        inline_entitlements: None,
+        bridging_header: None,
+        prefix_header: None,
+        modulemap_file: None,
+        public_headers: Vec::new(),
+        private_headers: Vec::new(),
+        project_headers: Vec::new(),
+        build_settings: BTreeMap::new(),
+        sources: vec![crate::pbxproj_build::PbxSourceFile {
+            path: source_root.join("Sources/App.swift"),
+            language: crate::pbxproj_build::SourceLanguage::Swift,
+            compiler_flags: Vec::new(),
+        }],
+        resources: Vec::new(),
+        interface_builder_files: Vec::new(),
+        metal_sources: Vec::new(),
+        icon_bundles: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        intent_definitions: Vec::new(),
+        ml_models: Vec::new(),
+        scn_assets: Vec::new(),
+        sprite_atlases: Vec::new(),
+        build_rules: Vec::new(),
+        extra_build_rule_inputs: Vec::new(),
+        copy_files: Vec::new(),
+        legacy_target: None,
+        header_search_dirs: Vec::new(),
+        system_frameworks: vec!["Foundation".to_string()],
+        system_libraries: Vec::new(),
+        xcframeworks: Vec::new(),
+        dependency_target_ids: Vec::new(),
+        dep_embed_subdirs: BTreeMap::new(),
+        dep_keep_headers: Vec::new(),
+        swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
+        shell_script_phases: Vec::new(),
+        settings_diagnostics: Vec::new(),
+    };
+    let ld_flag = format!("-L{}", source_root.join("Libs").display());
+    link_target
+        .build_settings
+        .insert("OTHER_LDFLAGS".to_string(), ld_flag.clone());
+    let filtered_other_ldflags = vec![ld_flag];
+    let (link_flags, dep_link_flags, key_flags) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &link_target,
+            is_dylib: false,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: None,
+            triple: "arm64-apple-ios17.0-simulator",
+            filtered_other_ldflags: &filtered_other_ldflags,
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: &[],
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    let link_objs = vec![work_root.join("objs/App.o"), cache_dir.join("clang/unit.o")];
+    let link_clang_args = build_link_clang_args_pure(&LinkClangArgsSpec {
+        target: &link_target,
+        is_debug: true,
+        object_files: &link_objs,
+        spm_deps: &[],
+        linked_deps: &[],
+        link_flags: &link_flags,
+        dep_link_flags: &dep_link_flags,
+        output_path: &work_root.join("Products/DemoApp.app/DemoApp"),
+        sim_ent_paths: None,
+        llvm_lto: LlvmLtoMode::Off,
+        lto_obj_path: None,
+        lto_cache_dir: None,
+    });
+    let link_key = compute_link_cache_key_pure(&LinkCacheKeyPureInput {
+        tc_domain: &tc.tc_domain,
+        triple: "arm64-apple-ios17.0-simulator",
+        is_dylib: false,
+        is_appex: false,
+        is_debug: true,
+        install_name: None,
+        norm_roots: &norm_roots,
+        key_flags: &key_flags,
+        ordered_input_digests: &[[0x71u8; 32], [0x72u8; 32]],
+        cocoapods_state_digest: None,
+    });
+    let link_bd = build_link_action_breakdown(LinkBreakdownSpec {
+        target_name: "DemoApp",
+        product_name: "DemoApp",
+        key_flags: &key_flags,
+        roots: &norm_roots,
+        tool_ver,
+        source_inputs: BTreeMap::from([
+            (
+                norm_roots.normalize_breakdown_arg(&link_objs[0].display().to_string()),
+                hex::encode([0x71u8; 32]),
+            ),
+            (
+                norm_roots.normalize_breakdown_arg(&link_objs[1].display().to_string()),
+                hex::encode([0x72u8; 32]),
+            ),
+        ]),
+        upstream_abi: BTreeMap::new(),
+        link_key,
+        outcome: ActionCacheOutcome::Planned,
+    });
+    let link_action = RelocatedActionSample {
+        argv: link_clang_args,
+        breakdown: link_bd,
+        roots: norm_roots,
+    };
+
+    vec![
+        clang_action,
+        swift_action,
+        spm_action,
+        hot_action,
+        link_action,
+    ]
+}
+
+#[test]
+fn t0_live_pure_builders_and_plan_dynamic_are_byte_identical_across_worktree_relocations() {
+    let wt_a = Path::new("/tmp/wt-a");
+    let wt_b = Path::new("/tmp/wt-b");
+
+    let actions_a = build_production_actions_at(wt_a);
+    let actions_b = build_production_actions_at(wt_b);
+    assert_eq!(actions_a.len(), 5);
+    assert_eq!(actions_a.len(), actions_b.len());
+
+    for (a, b) in actions_a.iter().zip(&actions_b) {
+        assert!(
+            !a.breakdown.normalized_argv.is_empty(),
+            "normalized_argv must be non-empty for {}",
+            a.breakdown.action_id
+        );
+        assert_eq!(
+            a.breakdown.normalized_argv, b.breakdown.normalized_argv,
+            "normalized_argv diverged across /tmp/wt-a vs /tmp/wt-b for {}",
+            a.breakdown.action_id
+        );
+        assert_eq!(
+            a.breakdown.digest, b.breakdown.digest,
+            "digest diverged across /tmp/wt-a vs /tmp/wt-b for {}",
+            a.breakdown.action_id
+        );
+        assert_eq!(
+            a.breakdown, b.breakdown,
+            "ActionKeyBreakdown diverged across /tmp/wt-a vs /tmp/wt-b for {}",
+            a.breakdown.action_id
+        );
+        let serialized = serde_json::to_string(&a.breakdown).unwrap();
+        assert!(
+            !serialized.contains("/tmp/wt-a") && !serialized.contains("/tmp/wt-b"),
+            "worktree path leaked into breakdown for {}: {serialized}",
+            a.breakdown.action_id
+        );
+    }
+
+    // Verify real production `plan_dynamic_swift_argv_for_prepared` produces byte-identical
+    // normalized explicit-module argv across /tmp/wt-a vs /tmp/wt-b.
+    let make_prep = |wt: &Path| super::explicit_modules::PreparedExplicitModules {
+        frontend_args: vec![
+            "-disable-implicit-swift-modules".to_string(),
+            "-explicit-swift-module-map-file".to_string(),
+            wt.join("work/direct-build/explicit/map.json")
+                .display()
+                .to_string(),
+            "-Xcc".to_string(),
+            "-fno-implicit-modules".to_string(),
+            "-Xcc".to_string(),
+            format!(
+                "-fmodule-file=Foundation={}",
+                wt.join("cache/explicit-modules/deadbeef.pcm").display()
+            ),
+        ],
+        bridging_pch_path: None,
+    };
+
+    let sw_a = &actions_a[1];
+    let sw_b = &actions_b[1];
+    assert_eq!(sw_a.breakdown.kind, ActionKind::SwiftFrontendEmitModule);
+    let prep_a = make_prep(wt_a);
+    let prep_b = make_prep(wt_b);
+    let dyn_argv_a =
+        plan_dynamic_swift_argv_for_prepared(ToolKind::SwiftFrontend, sw_a.argv.clone(), &prep_a);
+    let dyn_argv_b =
+        plan_dynamic_swift_argv_for_prepared(ToolKind::SwiftFrontend, sw_b.argv.clone(), &prep_b);
+    assert!(
+        dyn_argv_a
+            .iter()
+            .any(|arg| arg == "-disable-implicit-swift-modules"),
+        "plan_dynamic_swift_argv_for_prepared must rewrite Swift argv: {dyn_argv_a:?}"
+    );
+    let norm_dyn_a = normalize_breakdown_argv(&dyn_argv_a, &sw_a.roots);
+    let norm_dyn_b = normalize_breakdown_argv(&dyn_argv_b, &sw_b.roots);
+    assert_eq!(
+        norm_dyn_a, norm_dyn_b,
+        "normalized explicit-module argv diverged across /tmp/wt-a vs /tmp/wt-b"
+    );
+    for tok in &norm_dyn_a {
+        assert!(
+            !tok.contains("/tmp/wt-a") && !tok.contains("/tmp/wt-b"),
+            "worktree path leaked into normalized explicit-module argv token: {tok}"
+        );
+    }
+
+    // Verify live `compute_explicit_args_pcm_hash` produces identical hashes across worktrees
+    // both with and without a content-addressed bridging PCH path, and distinguishes PCH changes.
+    let pch_a = wt_a.join("cache/explicit-modules/bridging-c0ffee42.pch");
+    let pch_b = wt_b.join("cache/explicit-modules/bridging-c0ffee42.pch");
+    let pch_other = wt_b.join("cache/explicit-modules/bridging-99999999.pch");
+    let pcm_hash_a = compute_explicit_args_pcm_hash(&prep_a.frontend_args, Some(&pch_a));
+    let pcm_hash_b = compute_explicit_args_pcm_hash(&prep_b.frontend_args, Some(&pch_b));
+    assert_eq!(
+        pcm_hash_a, pcm_hash_b,
+        "compute_explicit_args_pcm_hash diverged across /tmp/wt-a vs /tmp/wt-b"
+    );
+    assert_ne!(
+        pcm_hash_a,
+        compute_explicit_args_pcm_hash(&prep_a.frontend_args, None),
+        "compute_explicit_args_pcm_hash must include bridging_pch_path when present"
+    );
+    assert_ne!(
+        pcm_hash_a,
+        compute_explicit_args_pcm_hash(&prep_b.frontend_args, Some(&pch_other)),
+        "compute_explicit_args_pcm_hash must change when bridging PCH digest changes"
+    );
 }

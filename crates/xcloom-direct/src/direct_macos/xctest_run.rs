@@ -1,12 +1,12 @@
 use super::*;
 use crate::pbxproj_build::LinuxProjectKind;
+use crate::xctestplan::{
+    DirectSwiftTestingPassRequest, DirectTestPassContext, DirectXctestPassRequest,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::Instant;
 use xcloom_core::config::ApplePlatform;
-use xcloom_core::simctl_runner::SimctlCommand;
 use xcloom_sim::boot::{
     boot_device_with, list_simulators_with, BootOptions, CommandRunner, SimPlatformFamily,
     SimulatorDevice,
@@ -20,6 +20,10 @@ pub struct DirectXctestRunResult {
     pub engine: String,
     pub project_kind: LinuxProjectKind,
     pub platform: String,
+    /// Hosted iOS Simulator launch mechanism (`"launch"` via `simctl launch --console`) when any
+    /// hosted iOS Simulator test bundle executed; `None` for unhosted or macOS runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_launch: Option<String>,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
@@ -202,357 +206,225 @@ pub fn run_direct_macos_xctest(
         built.products_dir.display()
     );
 
+    let pass_ctx = DirectTestPassContext {
+        built: &built,
+        sim_udid: sim_guard.as_ref().map(|g| g.udid.as_str()),
+        fw_path: &fw_path_val,
+        lib_path: &lib_path_val,
+        untrusted_env: None,
+    };
+
     let filter_trimmed = filter.map(str::trim).unwrap_or("");
     let mut combined_output = String::new();
     let mut all_ok = true;
+    let mut host_launch: Option<String> = None;
 
     for bundle in &built.bundles {
-        let is_hosted = bundle.test_host_app_path.is_some();
-        let can_run_st_filter = !filter_trimmed.is_empty()
-            && bundle.uses_swift_testing
-            && if is_hosted {
-                built.swift_testing_inject_dylib.is_some()
-            } else {
-                built.swift_testing_runner_bin.is_some()
-            };
-        if !filter_trimmed.is_empty()
-            && bundle.uses_swift_testing
-            && !bundle.uses_xctest
-            && !can_run_st_filter
-        {
+        let bundle_stem = bundle
+            .xctest_bundle_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let aliases = (
+            bundle_stem,
+            bundle.target_name.as_str(),
+            bundle.module_name.as_str(),
+        );
+        let (xct_skips_raw, st_skips) = crate::xctestplan::partition_selection_ids_for_bundle(
+            &bundle.skipped_tests,
+            aliases,
+            bundle.uses_xctest,
+            bundle.uses_swift_testing,
+        );
+        let (xct_selected, st_selected) = if bundle.selection_is_allowlist {
+            crate::xctestplan::partition_selection_ids_for_bundle(
+                &bundle.selected_tests,
+                aliases,
+                bundle.uses_xctest,
+                bundle.uses_swift_testing,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let cli_xct_tokens: Vec<String> = if !filter_trimmed.is_empty() {
+            filter_trimmed
+                .split(',')
+                .map(|s| crate::xctestplan::normalize_target_relative_test_id(s, aliases))
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cli_st_tokens: Vec<String> = if !filter_trimmed.is_empty() {
+            filter_trimmed
+                .split(',')
+                .map(format_swift_testing_filter_regex)
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let effective_xct_run: Option<Vec<String>> = if !cli_xct_tokens.is_empty() {
+            Some(cli_xct_tokens.clone())
+        } else if bundle.selection_is_allowlist {
+            Some(xct_selected.clone())
+        } else {
+            None
+        };
+        // Verified empirically on Xcode 27.2: `-only-testing` / `--filter` overrides
+        // `<SelectedTests>` allowlists, while `<SkippedTests>` / `.xctestplan` `skippedTests`
+        // remain active (filtering to a skipped test runs 0 tests, matching Swift Testing).
+        let effective_xct_skip: Option<Vec<String>> =
+            (!xct_skips_raw.is_empty()).then_some(xct_skips_raw);
+        let effective_st_filters: Vec<String> = if !cli_st_tokens.is_empty() {
+            cli_st_tokens
+        } else if bundle.selection_is_allowlist {
+            st_selected
+        } else {
+            Vec::new()
+        };
+
+        let has_st_runner = pass_ctx.runs_swift_testing_separately(bundle);
+        let needs_st_selection = !effective_st_filters.is_empty()
+            || !st_skips.is_empty()
+            || bundle.selection_is_allowlist;
+        let can_run_st_pass = bundle.uses_swift_testing && needs_st_selection && has_st_runner;
+        if bundle.uses_swift_testing && needs_st_selection && !has_st_runner {
             bail!(
-                "Direct Engine cannot filter Swift Testing bundle '{}' because Testing.framework runner support is unavailable; pass --engine xcodebuild instead of running unfiltered tests",
+                "Direct Engine cannot enforce Swift Testing selection/skip rules on bundle '{}' because Testing.framework runner support is unavailable; pass --engine xcodebuild instead of running unfiltered tests",
                 bundle.xctest_bundle_path.display()
             );
         }
-        let filter_looks_st_only = filter_trimmed.ends_with("()") || filter_trimmed.contains("()/");
-        let run_xctest_pass = filter_trimmed.is_empty()
-            || (bundle.uses_xctest && !(can_run_st_filter && filter_looks_st_only));
+        let filter_looks_st_only = !filter_trimmed.is_empty()
+            && (filter_trimmed.ends_with("()") || filter_trimmed.contains("()/"));
+        let run_st_pass = can_run_st_pass
+            && (!bundle.selection_is_allowlist
+                || !effective_st_filters.is_empty()
+                || !filter_trimmed.is_empty());
+        let xct_allowlist_empty =
+            bundle.selection_is_allowlist && filter_trimmed.is_empty() && xct_selected.is_empty();
+        let disable_swift_testing_in_xctest =
+            run_st_pass || (bundle.uses_swift_testing && needs_st_selection);
+        let run_xctest_pass = if xct_allowlist_empty {
+            false
+        } else if filter_trimmed.is_empty() {
+            bundle.uses_xctest || !run_st_pass
+        } else {
+            bundle.uses_xctest && !(run_st_pass && filter_looks_st_only)
+        };
 
         let mut xctest_outcome: Option<DirectTestPassOutcome> = None;
         let mut swift_testing_outcome: Option<DirectTestPassOutcome> = None;
-        let mut installed_host_exec: Option<PathBuf> = None;
+        let mut installed_bid: Option<String> = None;
 
         if run_xctest_pass {
-            let out = if let Some(ref sim) = sim_guard {
-                if let (Some(host_app), Some(host_bid), Some(host_exec)) = (
-                    &bundle.test_host_app_path,
-                    &bundle.test_host_bundle_id,
-                    &bundle.test_host_executable_path,
-                ) {
-                    let inst = SimctlCommand::install(&sim.udid, host_app)
-                        .output()
-                        .context("installing TEST_HOST app onto iOS Simulator")?;
-                    if !inst.status.success() {
-                        bail!(
-                            "xcrun simctl install failed for TEST_HOST {}: {}",
-                            host_app.display(),
-                            String::from_utf8_lossy(&inst.stderr).trim()
-                        );
-                    }
-                    let cont_out =
-                        SimctlCommand::get_app_container(&sim.udid, host_bid, "app").output()?;
-                    let installed_exec = if cont_out.status.success() {
-                        let cont = PathBuf::from(String::from_utf8_lossy(&cont_out.stdout).trim());
-                        cont.join(host_exec.file_name().unwrap())
-                    } else {
-                        host_exec.clone()
-                    };
-                    if let Some(ref sk_path) = bundle.storekit_configuration_path {
-                        let _ = xcloom_sim::storekit::stage_storekit_configuration_for_simulator(
-                            &sim.udid, host_bid, sk_path,
-                        );
-                    }
-                    installed_host_exec = Some(installed_exec.clone());
-                    let inject_lib = built
-                        .platform_usr_lib_dir
-                        .join("libXCTestBundleInject.dylib");
-                    let mut cmd = SimctlCommand::spawn(&sim.udid, &installed_exec);
-                    cmd.env("SIMCTL_CHILD_DYLD_FRAMEWORK_PATH", &fw_path_val)
-                        .env("SIMCTL_CHILD_DYLD_LIBRARY_PATH", &lib_path_val)
-                        .env("SIMCTL_CHILD_DYLD_FALLBACK_FRAMEWORK_PATH", &fw_path_val)
-                        .env("SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH", &lib_path_val)
-                        .env("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", &inject_lib)
-                        .env("SIMCTL_CHILD_XCInjectBundleInto", &installed_exec)
-                        .env("SIMCTL_CHILD_XCTestBundlePath", &bundle.xctest_bundle_path);
-                    if !filter_trimmed.is_empty() {
-                        cmd.args(["-XCTest", filter_trimmed]);
-                    }
-                    cmd.output()
-                        .context("running hosted .xctest via simctl spawn")?
-                } else {
-                    let mut cmd = SimctlCommand::spawn(&sim.udid, &built.xctest_agent_bin);
-                    cmd.env("SIMCTL_CHILD_DYLD_FRAMEWORK_PATH", &fw_path_val)
-                        .env("SIMCTL_CHILD_DYLD_LIBRARY_PATH", &lib_path_val)
-                        .env("SIMCTL_CHILD_DYLD_FALLBACK_FRAMEWORK_PATH", &fw_path_val)
-                        .env("SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH", &lib_path_val);
-                    if !filter_trimmed.is_empty() {
-                        cmd.args(["-XCTest", filter_trimmed]);
-                    }
-                    cmd.arg(&bundle.xctest_bundle_path);
-                    cmd.output()
-                        .context("running .xctest via simctl spawn xctest")?
-                }
-            } else {
-                let mut bundle_fw_paths = vec![fw_path_val.clone()];
-                let mut bundle_lib_paths = vec![lib_path_val.clone()];
-                let xctest_fws = bundle.xctest_bundle_path.join("Contents/Frameworks");
-                if xctest_fws.is_dir() {
-                    let s = xctest_fws.display().to_string();
-                    bundle_fw_paths.push(s.clone());
-                    bundle_lib_paths.push(s);
-                }
-                if let (Some(host_app), Some(host_exec)) = (
-                    &bundle.test_host_app_path,
-                    &bundle.test_host_executable_path,
-                ) {
-                    for host_fws in [
-                        host_app.join("Contents/Frameworks"),
-                        host_app.join("Frameworks"),
-                    ] {
-                        if host_fws.is_dir() {
-                            let s = host_fws.display().to_string();
-                            bundle_fw_paths.push(s.clone());
-                            bundle_lib_paths.push(s);
-                        }
-                    }
-                    let inject_lib = built
-                        .platform_usr_lib_dir
-                        .join("libXCTestBundleInject.dylib");
-                    let eff_fw = bundle_fw_paths.join(":");
-                    let eff_lib = bundle_lib_paths.join(":");
-                    let mut cmd = Command::new(host_exec);
-                    cmd.env("DYLD_FRAMEWORK_PATH", &eff_fw)
-                        .env("DYLD_LIBRARY_PATH", &eff_lib)
-                        .env("DYLD_FALLBACK_FRAMEWORK_PATH", &eff_fw)
-                        .env("DYLD_FALLBACK_LIBRARY_PATH", &eff_lib)
-                        .env("DYLD_INSERT_LIBRARIES", &inject_lib)
-                        .env("XCInjectBundleInto", host_exec)
-                        .env("XCTestBundlePath", &bundle.xctest_bundle_path);
-                    if !filter_trimmed.is_empty() {
-                        cmd.args(["-XCTest", filter_trimmed]);
-                    }
-                    cmd.output()
-                        .context("running hosted .xctest via macOS TEST_HOST")?
-                } else {
-                    let eff_fw = bundle_fw_paths.join(":");
-                    let eff_lib = bundle_lib_paths.join(":");
-                    let mut cmd = Command::new(&built.xctest_agent_bin);
-                    cmd.env("DYLD_FRAMEWORK_PATH", &eff_fw)
-                        .env("DYLD_LIBRARY_PATH", &eff_lib);
-                    if !filter_trimmed.is_empty() {
-                        cmd.args(["-XCTest", filter_trimmed]);
-                    }
-                    cmd.arg(&bundle.xctest_bundle_path);
-                    cmd.output().context("running .xctest via macOS xctest")?
-                }
-            };
-            let mut pass_txt = format!(
-                "{}\n{}\n",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let (p, f, s) = count_direct_test_output_lines(&pass_txt);
-            let crashed_or_fatal =
-                out.status.code().is_none() || output_indicates_crash_or_launch_failure(&pass_txt);
+            let pass = pass_ctx.run_xctest_pass(
+                &DirectXctestPassRequest {
+                    bundle,
+                    stem: bundle_stem,
+                    tests_to_run: effective_xct_run.as_deref(),
+                    tests_to_skip: effective_xct_skip.as_deref(),
+                    swift_testing_elsewhere: disable_swift_testing_in_xctest,
+                },
+                &mut installed_bid,
+                &mut host_launch,
+                |cmd, label| {
+                    xcloom_core::process_guard::output_within(
+                        cmd,
+                        xcloom_core::simctl_runner::DEFAULT_SPAWN_TIMEOUT,
+                        true,
+                        label,
+                    )
+                },
+            )?;
+            let mut pass_txt = format!("{}\n{}", pass.combined, pass.extra_log);
             xctest_outcome = Some(DirectTestPassOutcome {
                 ran: true,
-                succeeded: out.status.success(),
-                exit_code: out.status.code(),
-                passed: p,
-                failed: f,
-                skipped: s,
-                crashed_or_fatal,
+                succeeded: pass.succeeded,
+                exit_code: pass.exit_code,
+                passed: pass.passed,
+                failed: pass.failed,
+                skipped: pass.skipped,
+                crashed_or_fatal: pass.crashed_or_fatal,
             });
-            if !out.status.success() {
+            append_security_policy_signing_hint(&mut pass_txt, pass.succeeded);
+            combined_output.push_str(&pass_txt);
+        }
+
+        if run_st_pass
+            && let Some(pass) = pass_ctx.run_swift_testing_pass(
+                &DirectSwiftTestingPassRequest {
+                    bundle,
+                    stem: bundle_stem,
+                    filters: &effective_st_filters,
+                    skips: &st_skips,
+                    event_stream_path: None,
+                },
+                &mut installed_bid,
+                &mut host_launch,
+                |cmd, label| {
+                    xcloom_core::process_guard::output_within(
+                        cmd,
+                        xcloom_core::simctl_runner::DEFAULT_SPAWN_TIMEOUT,
+                        true,
+                        label,
+                    )
+                },
+            )?
+        {
+            let mut pass_txt = format!("{}\n{}", pass.combined, pass.extra_log);
+            swift_testing_outcome = Some(DirectTestPassOutcome {
+                ran: true,
+                succeeded: pass.succeeded,
+                exit_code: pass.exit_code,
+                passed: pass.passed,
+                failed: pass.failed,
+                skipped: pass.skipped,
+                crashed_or_fatal: pass.crashed_or_fatal,
+            });
+            if !pass.succeeded && !pass.is_swift_testing_no_match {
                 append_security_policy_signing_hint(&mut pass_txt, false);
             }
             combined_output.push_str(&pass_txt);
         }
 
-        if can_run_st_filter {
-            let filter_tokens: Vec<String> = filter_trimmed
-                .split(',')
-                .map(format_swift_testing_filter_regex)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !filter_tokens.is_empty() {
-                let st_out = if is_hosted {
-                    let inject_dylib = built
-                        .swift_testing_inject_dylib
-                        .as_ref()
-                        .expect("can_run_st_filter requires inject dylib for hosted bundles");
-                    let filters_json = serde_json::to_string(&filter_tokens)?;
-                    if let Some(ref sim) = sim_guard {
-                        let installed_exec = if let Some(existing) = installed_host_exec {
-                            existing
-                        } else if let (Some(host_app), Some(host_bid), Some(host_exec)) = (
-                            &bundle.test_host_app_path,
-                            &bundle.test_host_bundle_id,
-                            &bundle.test_host_executable_path,
-                        ) {
-                            let inst = SimctlCommand::install(&sim.udid, host_app)
-                                .output()
-                                .context("installing TEST_HOST app onto iOS Simulator")?;
-                            if !inst.status.success() {
-                                bail!(
-                                    "xcrun simctl install failed for TEST_HOST {}: {}",
-                                    host_app.display(),
-                                    String::from_utf8_lossy(&inst.stderr).trim()
-                                );
-                            }
-                            let cont_out =
-                                SimctlCommand::get_app_container(&sim.udid, host_bid, "app")
-                                    .output()?;
-                            let installed = if cont_out.status.success() {
-                                let cont =
-                                    PathBuf::from(String::from_utf8_lossy(&cont_out.stdout).trim());
-                                cont.join(host_exec.file_name().unwrap())
-                            } else {
-                                host_exec.clone()
-                            };
-                            if let Some(ref sk_path) = bundle.storekit_configuration_path {
-                                let _ =
-                                    xcloom_sim::storekit::stage_storekit_configuration_for_simulator(
-                                        &sim.udid,
-                                        host_bid,
-                                        sk_path,
-                                    );
-                            }
-                            installed
-                        } else {
-                            bail!("hosted test bundle missing TEST_HOST executable metadata");
-                        };
-                        let mut cmd = SimctlCommand::spawn(&sim.udid, &installed_exec);
-                        cmd.env("SIMCTL_CHILD_DYLD_FRAMEWORK_PATH", &fw_path_val)
-                            .env("SIMCTL_CHILD_DYLD_LIBRARY_PATH", &lib_path_val)
-                            .env("SIMCTL_CHILD_DYLD_FALLBACK_FRAMEWORK_PATH", &fw_path_val)
-                            .env("SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH", &lib_path_val)
-                            .env("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", inject_dylib)
-                            .env(
-                                format!("SIMCTL_CHILD_{XCLOOM_TEST_BUNDLE_PATH_ENV}"),
-                                &bundle.xctest_executable_path,
-                            )
-                            .env(
-                                format!("SIMCTL_CHILD_{XCLOOM_ST_FILTERS_ENV}"),
-                                &filters_json,
-                            );
-                        Some(
-                            cmd.output().context(
-                                "running filtered hosted Swift Testing via simctl spawn",
-                            )?,
-                        )
-                    } else if let (Some(host_app), Some(host_exec)) = (
-                        &bundle.test_host_app_path,
-                        &bundle.test_host_executable_path,
-                    ) {
-                        let mut bundle_fw_paths = vec![fw_path_val.clone()];
-                        let mut bundle_lib_paths = vec![lib_path_val.clone()];
-                        for fws in [
-                            bundle.xctest_bundle_path.join("Contents/Frameworks"),
-                            host_app.join("Contents/Frameworks"),
-                            host_app.join("Frameworks"),
-                        ] {
-                            if fws.is_dir() {
-                                let s = fws.display().to_string();
-                                bundle_fw_paths.push(s.clone());
-                                bundle_lib_paths.push(s);
-                            }
-                        }
-                        let eff_fw = bundle_fw_paths.join(":");
-                        let eff_lib = bundle_lib_paths.join(":");
-                        let mut cmd = Command::new(host_exec);
-                        cmd.env("DYLD_FRAMEWORK_PATH", &eff_fw)
-                            .env("DYLD_LIBRARY_PATH", &eff_lib)
-                            .env("DYLD_FALLBACK_FRAMEWORK_PATH", &eff_fw)
-                            .env("DYLD_FALLBACK_LIBRARY_PATH", &eff_lib)
-                            .env("DYLD_INSERT_LIBRARIES", inject_dylib)
-                            .env(XCLOOM_TEST_BUNDLE_PATH_ENV, &bundle.xctest_executable_path)
-                            .env(XCLOOM_ST_FILTERS_ENV, &filters_json);
-                        Some(
-                            cmd.output().context(
-                                "running filtered hosted Swift Testing via macOS TEST_HOST",
-                            )?,
-                        )
-                    } else {
-                        None
-                    }
-                } else if let Some(ref st_runner) = built.swift_testing_runner_bin {
-                    let out = if let Some(ref sim) = sim_guard {
-                        let mut cmd = SimctlCommand::spawn(&sim.udid, st_runner);
-                        cmd.env("SIMCTL_CHILD_DYLD_FRAMEWORK_PATH", &fw_path_val)
-                            .env("SIMCTL_CHILD_DYLD_LIBRARY_PATH", &lib_path_val)
-                            .env("SIMCTL_CHILD_DYLD_FALLBACK_FRAMEWORK_PATH", &fw_path_val)
-                            .env("SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH", &lib_path_val)
-                            .env(
-                                format!("SIMCTL_CHILD_{XCLOOM_TEST_BUNDLE_PATH_ENV}"),
-                                &bundle.xctest_executable_path,
-                            )
-                            .arg("--verbose");
-                        for pat in &filter_tokens {
-                            cmd.args(["--filter", pat]);
-                        }
-                        cmd.output()
-                            .context("running filtered Swift Testing via simctl spawn")?
-                    } else {
-                        let mut cmd = Command::new(st_runner);
-                        cmd.env("DYLD_FRAMEWORK_PATH", &fw_path_val)
-                            .env("DYLD_LIBRARY_PATH", &lib_path_val)
-                            .env(XCLOOM_TEST_BUNDLE_PATH_ENV, &bundle.xctest_executable_path)
-                            .arg("--verbose");
-                        for pat in &filter_tokens {
-                            cmd.args(["--filter", pat]);
-                        }
-                        cmd.output()
-                            .context("running filtered Swift Testing via macOS runner")?
-                    };
-                    Some(out)
-                } else {
-                    None
-                };
-                if let Some(out) = st_out {
-                    let mut pass_txt = format!(
-                        "{}\n{}\n",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    let (p, f, s) = count_direct_test_output_lines(&pass_txt);
-                    let crashed_or_fatal = out.status.code().is_none()
-                        || output_indicates_crash_or_launch_failure(&pass_txt);
-                    let is_no_match = out.status.code() == Some(SWIFT_TESTING_NO_MATCH_EXIT_CODE);
-                    swift_testing_outcome = Some(DirectTestPassOutcome {
-                        ran: true,
-                        succeeded: out.status.success(),
-                        exit_code: out.status.code(),
-                        passed: p,
-                        failed: f,
-                        skipped: s,
-                        crashed_or_fatal,
-                    });
-                    if !out.status.success() && !is_no_match {
-                        append_security_policy_signing_hint(&mut pass_txt, false);
-                    }
-                    combined_output.push_str(&pass_txt);
-                }
-            }
-        }
-
         if !evaluate_mixed_bundle_passed(
-            !filter_trimmed.is_empty(),
+            !filter_trimmed.is_empty() || bundle.selection_is_allowlist || !st_skips.is_empty(),
             xctest_outcome,
             swift_testing_outcome,
         ) {
             all_ok = false;
         }
+        if bundle.selection_is_allowlist && filter_trimmed.is_empty() {
+            let bundle_matched = xctest_outcome.is_some_and(|x| x.matched_any())
+                || swift_testing_outcome.is_some_and(|s| s.matched_any());
+            if !bundle_matched {
+                all_ok = false;
+                combined_output.push_str(&format!(
+                    "xcloom: scheme/test-plan selectedTests allowlist for '{}' matched 0 tests.\n",
+                    bundle.target_name
+                ));
+            }
+        }
     }
 
     let (passed, failed, skipped) = count_direct_test_output_lines(&combined_output);
+    let filter_zero_match = !filter_trimmed.is_empty() && passed + failed + skipped == 0;
+    if filter_zero_match {
+        all_ok = false;
+        combined_output.push_str(&format!(
+            "xcloom: filter '{filter_trimmed}' matched 0 tests.\n"
+        ));
+    }
 
     Ok(DirectXctestRunResult {
         ok: all_ok && failed == 0,
         engine: "direct".to_string(),
         project_kind: built.project_kind,
         platform: built.platform,
+        host_launch,
         passed,
         failed,
         skipped,
@@ -582,26 +454,6 @@ impl DirectTestPassOutcome {
     fn matched_any(&self) -> bool {
         self.passed + self.failed + self.skipped > 0
     }
-}
-
-fn output_indicates_crash_or_launch_failure(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("fatal error:")
-        || lower.contains("security policy issue")
-        || lower.contains("broken signature")
-        || lower.contains("code signature invalid")
-        || lower.contains("dyld:")
-        || lower.contains("library not loaded:")
-        || lower.contains("dlopen(")
-        || lower.contains("segmentation fault")
-        || lower.contains("abort trap")
-        || lower.contains("terminated due to signal")
-        || lower.contains("exc_bad_access")
-        || lower.contains("sigabrt")
-        || lower.contains("sigsegv")
-        || lower.contains("sigtrap")
-        || lower.contains("sigill")
-        || lower.contains("sigbus")
 }
 
 /// Evaluate whether a single test bundle succeeded across its XCTest and Swift Testing passes.

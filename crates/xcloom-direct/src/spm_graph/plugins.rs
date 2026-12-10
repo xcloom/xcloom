@@ -1,16 +1,263 @@
 use super::*;
 use crate::pbxproj_build::{
-    display_rel, finish_checked_output, unique_cache_tmp_path, SourceLanguage,
+    display_rel, ensure_path_confined_to_source_root, ensure_single_path_confined_to_source_root,
+    finish_checked_output, unique_cache_tmp_path, SourceLanguage,
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use xcloom_core::fs_clone::clone_or_copy_entry;
+use xcloom_core::fs_safe::read_bounded_regular_bytes;
+
+const MAX_ARTIFACT_WALK_DEPTH: usize = 16;
+const MAX_ARTIFACTBUNDLE_INFO_BYTES: u64 = 1024 * 1024;
+
+pub(super) fn collect_preseeded_spm_roots(
+    explicit_dirs: &[PathBuf],
+    source_root: &Path,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for d in explicit_dirs {
+        if d.is_dir() && !roots.contains(d) {
+            roots.push(d.clone());
+        }
+    }
+    if let Ok(env_dir) = std::env::var("XCLOOM_SPM_SOURCE_PACKAGES_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    for cand in [
+        source_root.join(".build"),
+        source_root.join("SourcePackages"),
+    ] {
+        let is_real_dir =
+            fs::symlink_metadata(&cand).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        if is_real_dir
+            && ensure_single_path_confined_to_source_root(
+                &cand,
+                source_root,
+                "SwiftPM pre-seeded directory",
+            )
+            .is_ok()
+            && !roots.contains(&cand)
+        {
+            roots.push(cand);
+        }
+    }
+    roots
+}
+
+pub(super) fn index_artifact_dirs_recursive(
+    root: &Path,
+    dir: &Path,
+    target_ext: &str,
+    depth: usize,
+    out: &mut BTreeMap<(String, String), PathBuf>,
+) {
+    if depth > MAX_ARTIFACT_WALK_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        let Ok(sm) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if sm.file_type().is_symlink() || !sm.is_dir() {
+            continue;
+        }
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case(target_ext) {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let comps: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                    .collect();
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(pkg) = comps.first() {
+                    out.entry((pkg.clone(), stem.clone()))
+                        .or_insert_with(|| p.clone());
+                    if comps.len() >= 2 {
+                        out.entry((pkg.clone(), comps[1].clone()))
+                            .or_insert_with(|| p.clone());
+                    }
+                }
+                out.entry((String::new(), stem))
+                    .or_insert_with(|| p.clone());
+            }
+        } else if ext.eq_ignore_ascii_case("xcframework")
+            || ext.eq_ignore_ascii_case("artifactbundle")
+            || ext.eq_ignore_ascii_case("framework")
+            || ext.eq_ignore_ascii_case("dSYM")
+        {
+            continue;
+        } else {
+            index_artifact_dirs_recursive(root, &p, target_ext, depth + 1, out);
+        }
+    }
+}
+
+/// Discover SE-0305 `.artifactbundle` host-tool directories under pre-seeded `SourcePackages/artifacts/`.
+pub(super) fn discover_preseeded_artifact_bundles(
+    explicit_dirs: &[PathBuf],
+    source_root: &Path,
+) -> BTreeMap<(String, String), PathBuf> {
+    let mut bundles: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
+    for root in collect_preseeded_spm_roots(explicit_dirs, source_root) {
+        let art_dir = root.join("artifacts");
+        if fs::symlink_metadata(&art_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+            index_artifact_dirs_recursive(&art_dir, &art_dir, "artifactbundle", 0, &mut bundles);
+        }
+    }
+    bundles
+}
+
+fn host_macos_artifact_triple_matches(triple: &str) -> bool {
+    let low = triple.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    let is_macos = low.contains("apple-macosx") || low.contains("apple-macos");
+    if !is_macos {
+        return false;
+    }
+    let host_arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    low.starts_with(host_arch) || (host_arch == "arm64" && low.starts_with("aarch64"))
+}
+
+/// Parse an SE-0305 `.artifactbundle/info.json` manifest and return `{ tool_name -> executable_path }`
+/// for every host-compatible `executable` artifact, enforcing path confinement inside `bundle_dir`.
+pub(super) fn parse_artifactbundle_host_tools(
+    bundle_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let bundle_meta = fs::symlink_metadata(bundle_dir).with_context(|| {
+        format!(
+            "inspecting SE-0305 artifactbundle directory {}",
+            bundle_dir.display()
+        )
+    })?;
+    if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
+        bail!(
+            "SE-0305 artifactbundle must be a real directory, not a symlink: {}",
+            bundle_dir.display()
+        );
+    }
+    let info_path = bundle_dir.join("info.json");
+    let raw_bytes =
+        read_bounded_regular_bytes(&info_path, MAX_ARTIFACTBUNDLE_INFO_BYTES, Some(bundle_dir))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "reading SE-0305 artifactbundle manifest {}: {e:?}",
+                    info_path.display()
+                )
+            })?;
+    let val: serde_json::Value = serde_json::from_slice(&raw_bytes).with_context(|| {
+        format!(
+            "parsing SE-0305 artifactbundle manifest {}",
+            info_path.display()
+        )
+    })?;
+    let Some(artifacts) = val.get("artifacts").and_then(|v| v.as_object()) else {
+        bail!(
+            "artifactbundle {} missing 'artifacts' object",
+            bundle_dir.display()
+        );
+    };
+    let mut tools = BTreeMap::new();
+    for (tool_name, entry) in artifacts {
+        let artifact_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !artifact_type.eq_ignore_ascii_case("executable") {
+            continue;
+        }
+        let Some(variants) = entry.get("variants").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut chosen: Option<PathBuf> = None;
+        for var in variants {
+            let Some(rel) = var
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let triples = var.get("supportedTriples").and_then(|v| v.as_array());
+            let matches_host = match triples {
+                None => true,
+                Some(arr) if arr.is_empty() => true,
+                Some(arr) => arr
+                    .iter()
+                    .filter_map(|t| t.as_str())
+                    .any(host_macos_artifact_triple_matches),
+            };
+            if !matches_host {
+                continue;
+            }
+            let cand = bundle_dir.join(rel);
+            ensure_path_confined_to_source_root(
+                &cand,
+                bundle_dir,
+                "SwiftPM artifactbundle executable",
+            )?;
+            if cand.is_file() {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        if let Some(exe) = chosen {
+            tools.insert(tool_name.clone(), exe);
+        }
+    }
+    if tools.is_empty() {
+        bail!(
+            "artifactbundle {} contains no executable variant for host macOS ({})",
+            bundle_dir.display(),
+            std::env::consts::ARCH
+        );
+    }
+    Ok(tools)
+}
+
+fn resolve_binary_plugin_tool_bundle(
+    tool_tgt: &ResolvedSpmTarget,
+    graph: &FullSpmGraph,
+) -> Option<PathBuf> {
+    if tool_tgt.target_dir.is_dir()
+        && tool_tgt
+            .target_dir
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("artifactbundle"))
+    {
+        return Some(tool_tgt.target_dir.clone());
+    }
+    let pkg_name_ident = normalize_spm_identity(&tool_tgt.package_name);
+    graph
+        .artifact_bundle_path(
+            &tool_tgt.package_identity,
+            Some(&pkg_name_ident),
+            &tool_tgt.name,
+        )
+        .map(Path::to_path_buf)
+}
 
 static PLUGIN_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -271,6 +518,41 @@ pub(crate) fn compute_spm_plugin_out_key(
                     h.update(&b);
                 }
             }
+            if tool_tgt.target_type == SpmTargetType::Binary
+                && let Some(bundle_dir) = resolve_binary_plugin_tool_bundle(tool_tgt, graph)
+                && let Ok(info_bytes) = read_bounded_regular_bytes(
+                    &bundle_dir.join("info.json"),
+                    MAX_ARTIFACTBUNDLE_INFO_BYTES,
+                    Some(&bundle_dir),
+                )
+            {
+                h.update(b"ab\0");
+                h.update((info_bytes.len() as u64).to_le_bytes());
+                h.update(&info_bytes);
+                if let Ok(tools) = parse_artifactbundle_host_tools(&bundle_dir) {
+                    for (tname, exe) in tools {
+                        h.update(tname.as_bytes());
+                        h.update(b"\0");
+                        if let Ok(mut f) = fs::File::open(&exe) {
+                            let mut exe_hasher = Sha256::new();
+                            let mut total_len = 0u64;
+                            let mut buf = [0u8; 64 * 1024];
+                            loop {
+                                match f.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        total_len += n as u64;
+                                        exe_hasher.update(&buf[..n]);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            h.update(total_len.to_le_bytes());
+                            h.update(exe_hasher.finalize());
+                        }
+                    }
+                }
+            }
         }
     }
     hex::encode(&h.finalize()[..20])
@@ -335,6 +617,12 @@ public struct SourceModuleTarget: Target, Sendable {
         self.directory = Path(directory)
         self.directoryURL = URL(fileURLWithPath: directory)
         self.sourceFiles = FileList(files.map(File.init))
+    }
+    public func sourceFiles(withSuffix suffix: String) -> FileList {
+        let dotSuffix = suffix.hasPrefix(".") ? suffix : "." + suffix
+        return FileList(sourceFiles.files.filter {
+            $0.path.string.hasSuffix(dotSuffix) || $0.path.string.hasSuffix(suffix)
+        })
     }
 }
 
@@ -430,6 +718,19 @@ public struct Command: Codable, Sendable {
     public static func prebuildCommand(
         displayName: String?,
         executable: Path,
+        arguments: [String],
+        environment: [String: String] = [:],
+        outputFilesDirectory: Path
+    ) -> Command {
+        Command(kind: "prebuild", displayName: displayName, executable: executable.string,
+                arguments: arguments,
+                environment: environment,
+                outputFiles: [outputFilesDirectory.string])
+    }
+
+    public static func prebuildCommand(
+        displayName: String?,
+        executable: Path,
         arguments: [CustomStringConvertible],
         environment: [String: CustomStringConvertible] = [:],
         outputFilesDirectory: Path
@@ -489,7 +790,7 @@ fn ensure_host_plugin_shim(
     cache_dir: &Path,
 ) -> Result<(PathBuf, PathBuf)> {
     let mut h = Sha256::new();
-    h.update(b"xcloom-plugin-shim-v1\0");
+    h.update(b"xcloom-plugin-shim-v2\0");
     h.update(swift_version.as_bytes());
     h.update(PACKAGE_PLUGIN_HOST_SHIM.as_bytes());
     let key = hex::encode(&h.finalize()[..16]);
@@ -620,11 +921,12 @@ pub fn run_spm_build_tool_plugins_cached(
         return Ok(Vec::new());
     }
     if !allow_untrusted_plugins {
-        bail!(
-            "XCLOOM-DIRECT-UNSUPPORTED: SwiftPM build-tool plugin(s) {:?} on target '{}' refused when allow_untrusted_plugins=false",
+        return Err(crate::unsupported::DirectUnsupportedError::prefixed(format!(
+            "SwiftPM build-tool plugin(s) {:?} on target '{}' refused when allow_untrusted_plugins=false",
             target.plugin_usages,
             target.name
-        );
+        ))
+        .into());
     }
 
     let macos_sdk = developer_dir.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
@@ -693,8 +995,21 @@ pub fn run_spm_build_tool_plugins_cached(
             })
             .collect();
 
+        let mut prebuilt_tools: BTreeMap<String, String> = BTreeMap::new();
+        for dkey in &plugin_target.dependency_keys {
+            if let Some(tool_tgt) = graph.targets.get(dkey)
+                && tool_tgt.target_type == SpmTargetType::Binary
+                && let Some(bundle_dir) = resolve_binary_plugin_tool_bundle(tool_tgt, graph)
+            {
+                let ab_tools = parse_artifactbundle_host_tools(&bundle_dir)?;
+                for (tname, exe_path) in ab_tools {
+                    prebuilt_tools.insert(tname, exe_path.display().to_string());
+                }
+            }
+        }
+
         let macos_sdk_ref = &macos_sdk;
-        let (tool_map, (shim_dir, shim_obj)) = std::thread::scope(
+        let (mut tool_map, (shim_dir, shim_obj)) = std::thread::scope(
             |s| -> Result<(BTreeMap<String, String>, (PathBuf, PathBuf))> {
                 let shim_handle = s.spawn(|| {
                     ensure_host_plugin_shim(
@@ -732,6 +1047,9 @@ pub fn run_spm_build_tool_plugins_cached(
                 Ok((tmap, shim))
             },
         )?;
+        for (k, v) in prebuilt_tools {
+            tool_map.entry(k).or_insert(v);
+        }
 
         let plugin_srcs: Vec<PathBuf> = plugin_target
             .sources

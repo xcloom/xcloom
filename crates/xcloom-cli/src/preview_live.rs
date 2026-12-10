@@ -6,21 +6,23 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use xcloom_core::edge_tunnel::patch_chain::{BaselineUuid, DeviceState, PatchChainMeta};
 use xcloom_core::process_guard::{CancelToken, Canceled};
 use xcloom_direct::{
-    build_direct_hot_dylib, commit_hot_index_additions, DirectHotIndex, DirectHotPatchOptions,
-    HotIndexAddition, HotRunControl,
+    build_direct_hot_dylib, commit_hot_index_additions, DirectHotPatchOptions,
+    DirectResourceChangeFile, HotIndexAddition, HotRunControl,
 };
 use xcloom_pack::live_preview::full_ota::OtaFailPhase;
 use xcloom_pack::live_preview::session_ipc::LiveSessionPaths;
 use xcloom_pack::live_preview::{
     render_live_preview_banner, ChainPatch, ChangedFilesBatch, DeliveryReport, ErrorPhase,
-    FileChangeKind, FullRebuildOutcome, LinkAck, LinkRejection, LiveCompileOutcome, LiveEvent,
-    LiveEventKind, LivePreviewConfig, LivePreviewSession, LivePreviewStats, LiveReloadBackend,
+    FileChangeKind, FsNotifyLiveWatcher, FullRebuildOutcome, LinkAck, LinkRejection,
+    LiveCompileOutcome, LiveEvent, LiveEventKind, LivePreviewConfig, LivePreviewSession,
+    LivePreviewStats, LiveReloadBackend, PatchSegments,
 };
 use xcloom_sign::SigningMaterial;
 use xcloom_sim::tunnel_client::DEFAULT_DEVICE_ACK_TIMEOUT;
@@ -37,10 +39,29 @@ use output::{render_artifacts, render_events, LoopRecord, Rendered};
 #[path = "preview_live_feedback_inbox.rs"]
 pub(crate) mod feedback_inbox;
 use crate::tunnel_cli::status_wait;
+#[path = "preview_live_resources.rs"]
+mod resources;
+use resources::{refresh_xcstrings_snapshots, snapshot_repo_xcstrings};
 #[path = "preview_live_symbols.rs"]
 pub(crate) mod symbols;
 #[path = "preview_live_upgrade.rs"]
 pub(crate) mod upgrade;
+
+/// File-watcher backend for `xcloom preview --live`.
+/// Production runs use [`Self::NATIVE`] (`poll_interval: None`, native OS watcher); tests may
+/// supply `poll_interval: Some(interval)` so the session still constructs its watcher lazily
+/// against the canonicalized, rebased `cfg.repo_root` and `cfg.watch_extensions` without
+/// triggering macOS `fseventsd` teardown stalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveWatcherSpec {
+    pub(crate) poll_interval: Option<Duration>,
+}
+
+impl LiveWatcherSpec {
+    pub(crate) const NATIVE: Self = Self {
+        poll_interval: None,
+    };
+}
 
 /// Parameters passed from `xcloom preview` into the `--live` watch-and-hot-reload loop.
 pub(crate) struct LivePreviewSessionParams {
@@ -61,9 +82,9 @@ pub(crate) struct LivePreviewSessionParams {
     pub(crate) startup_warning: Option<String>,
     /// Directory where incoming device artifacts (`voice_pin`, `repro_blackbox_xclr`) are stored.
     pub(crate) artifacts_dir: Option<PathBuf>,
-    /// Shadow staged repo when `--source-tags` is enabled; watched edits in `repo_dir` are
-    /// re-staged into this tree before hot compilation so user sources are never mutated.
-    pub(crate) source_tags_staged_repo: Option<PathBuf>,
+    /// Build variant whose Direct Engine `hot-index.json` backs live hot-patches (isolated per
+    /// 3D `variant_id`, zero repo mirroring).
+    pub(crate) build_variant: xcloom_direct::BuildVariant,
     /// Optional local preview hub `/v1/preview/needs-full-ota` wiring for structural edits.
     pub(crate) full_ota_upgrade: Option<upgrade::LiveFullOtaUpgradeConfig>,
     pub(crate) debounce_ms: u64,
@@ -82,6 +103,8 @@ pub(crate) struct LivePreviewSessionParams {
     pub(crate) on_feedback: Option<String>,
     /// `--device-udid`: the device whose system crash reports are matched to a `.dev` crash.
     pub(crate) device_udid: Option<String>,
+    /// Watcher backend constructed lazily once `cfg.repo_root` is canonicalized and rebased.
+    pub(crate) watcher_spec: LiveWatcherSpec,
 }
 
 /// Approval gate for the device paired with the preview room: a patch is pushed only after the
@@ -98,15 +121,7 @@ pub(crate) struct LiveDeviceGate {
 
 /// The direct-engine work dir (holding `hot-index.json`) for a repository.
 pub(crate) fn resolve_direct_hot_work_dir(repo_real: &Path) -> PathBuf {
-    let repo_id = xcloom_core::config::repo_id_for_dir(repo_real);
-    let cache_base = xcloom_core::cache_root::cache_root();
-    let dd_dir = std::env::var("XCLOOM_LOCAL_DERIVED_DATA_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cache_base.join("derived-data").join(&repo_id));
-    dd_dir.join("direct-build")
+    crate::hot_reload_cli::resolve_direct_hot_work_dir(repo_real)
 }
 
 /// The live session directory (`state.json`, `events.ndjson`, `apply.trigger`, the patch chain)
@@ -128,20 +143,17 @@ pub(crate) fn live_session_paths_for(
     ))
 }
 
-/// The iOS app executable a direct build recorded in `<work_dir>/hot-index.json`.
-pub(crate) fn hot_index_app_executable(work_dir: &Path) -> Result<PathBuf> {
+/// `(app_bundle_path, executable_path)` for the iOS app target a direct build recorded in
+/// `<work_dir>/hot-index.json`.
+fn hot_index_app_target(work_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let index_path = work_dir.join("hot-index.json");
-    let index: DirectHotIndex = serde_json::from_str(
-        &fs::read_to_string(&index_path)
-            .with_context(|| format!("reading {}", index_path.display()))?,
-    )
-    .with_context(|| format!("parsing {}", index_path.display()))?;
+    let index = xcloom_direct::read_hot_index_json(&index_path)?;
     index
         .targets
         .iter()
         .filter(|t| t.platform.eq_ignore_ascii_case("ios"))
         .find(|t| !t.is_appex && !t.is_local_spm && !t.app_bundle_path.as_os_str().is_empty())
-        .map(|t| t.executable_path.clone())
+        .map(|t| (t.app_bundle_path.clone(), t.executable_path.clone()))
         .with_context(|| {
             format!(
                 "{} lists no iOS app target; run `xcloom preview --live` to build one",
@@ -150,42 +162,101 @@ pub(crate) fn hot_index_app_executable(work_dir: &Path) -> Result<PathBuf> {
         })
 }
 
-/// `LC_UUID` of the app executable a direct build recorded in `<work_dir>/hot-index.json`: the
-/// build hot patches are compiled against.
-pub(crate) fn hot_index_baseline_uuid(work_dir: &Path) -> Result<BaselineUuid> {
-    let exe = hot_index_app_executable(work_dir)?;
-    let uuids = xcloom_core::macho::parse_macho_uuids(&exe)
-        .with_context(|| format!("reading LC_UUID of {}", exe.display()))?;
-    let chosen = uuids
-        .iter()
-        .find(|u| u.arch == "arm64" || u.arch == "arm64e")
-        .or_else(|| uuids.first())
-        .with_context(|| format!("{} has no LC_UUID", exe.display()))?;
-    BaselineUuid::parse(&chosen.uuid).map_err(anyhow::Error::from)
+/// Resolve the iOS app target in `<work_dir>/hot-index.json` via `from_app`, falling back to
+/// `from_exe` only when the bundle directory has no `Info.plist` (minimal fixture bundles).
+fn with_hot_index_app_or_exe<T>(
+    work_dir: &Path,
+    from_app: impl FnOnce(&Path) -> Result<T>,
+    from_exe: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let (app_bundle, exe) = hot_index_app_target(work_dir)?;
+    match from_app(&app_bundle) {
+        Ok(value) => Ok(value),
+        Err(err)
+            if matches!(
+                err.downcast_ref::<xcloom_core::macho::CodeIdentityError>(),
+                Some(xcloom_core::macho::CodeIdentityError::MissingInfoPlist(_))
+            ) =>
+        {
+            from_exe(&exe)
+        }
+        Err(err) => Err(err),
+    }
 }
 
-/// Classified plan for one scheduled [`ChangedFilesBatch`]. The scheduler only hands hot Swift
-/// files to the backend; other edits become a pending full rebuild there.
+/// Distinct Mach-O binaries (launch executable and active code image) for the iOS app target
+/// recorded in `<work_dir>/hot-index.json`.
+pub(crate) fn hot_index_app_binaries(work_dir: &Path) -> Result<Vec<PathBuf>> {
+    let observed = with_hot_index_app_or_exe(
+        work_dir,
+        xcloom_core::macho::observe_app_layout,
+        xcloom_core::macho::observe_executable_code_image,
+    )?;
+    Ok(observed
+        .all_macho_binaries()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect())
+}
+
+/// Canonical `LC_UUID` of the active code image for the iOS app a direct build recorded in
+/// `<work_dir>/hot-index.json`: the baseline hot patches are compiled against.
+pub(crate) fn hot_index_baseline_uuid(work_dir: &Path) -> Result<BaselineUuid> {
+    with_hot_index_app_or_exe(
+        work_dir,
+        xcloom_core::macho::resolve_app_code_uuid,
+        xcloom_core::macho::resolve_executable_code_uuid,
+    )?
+    .baseline_uuid()
+}
+
+/// Classified plan for one scheduled [`ChangedFilesBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LiveReloadBatchPlan {
     /// One or more `.swift` files were deleted; pass the deleted path through to
-    /// `build_direct_hot_dylib` so its index-aware `requires_full_rebuild` path handles it.
+    /// `build_direct_hot_dylib` so its index-aware `requires_full_rebuild` path handles it, while
+    /// still classifying any co-occurring resource edits (fail closed if any resource blocks).
     DeletedSwift {
         primary_abs_path: PathBuf,
         rel_paths: Vec<String>,
+        resource_files: Vec<DirectResourceChangeFile>,
     },
     /// Compile modified/created Swift files (single explicit path or auto-detected multi-file set).
     CompileSwift { target_file: PathBuf },
+    /// Build and push an incremental C-1 resource patch (`XCLRP1`) without touching the code chain.
+    ResourcePatch {
+        resource_files: Vec<DirectResourceChangeFile>,
+    },
+    /// Batch contains both modified Swift files and C-1 resource candidates: validate and package
+    /// the resources first (fail closed to full rebuild if blocked), compile Swift, and deliver both.
+    MixedSwiftAndResources {
+        target_file: PathBuf,
+        resource_files: Vec<DirectResourceChangeFile>,
+    },
 }
 
 pub(crate) fn classify_live_reload_batch(batch: &ChangedFilesBatch) -> LiveReloadBatchPlan {
     let mut deleted_swift: Vec<(PathBuf, String)> = Vec::new();
     let mut active_swift = Vec::new();
-    for entry in batch.files.iter().filter(|e| e.is_hot_swift()) {
-        if entry.kind == FileChangeKind::Deleted {
-            deleted_swift.push((entry.abs_path.clone(), entry.rel_path.clone()));
-        } else {
-            active_swift.push(entry.abs_path.clone());
+    let mut resource_files: Vec<DirectResourceChangeFile> = Vec::new();
+    for entry in &batch.files {
+        if entry.is_hot_swift() {
+            if entry.kind == FileChangeKind::Deleted {
+                deleted_swift.push((entry.abs_path.clone(), entry.rel_path.clone()));
+            } else {
+                active_swift.push(entry.abs_path.clone());
+            }
+        } else if entry.is_hot_resource_candidate() {
+            let abs = if entry.abs_path.as_os_str().is_empty() {
+                PathBuf::from(&entry.rel_path)
+            } else {
+                entry.abs_path.clone()
+            };
+            resource_files.push(DirectResourceChangeFile {
+                path: abs,
+                is_deletion: entry.kind == FileChangeKind::Deleted,
+                previous_xcstrings_json: None,
+            });
         }
     }
 
@@ -194,7 +265,12 @@ pub(crate) fn classify_live_reload_batch(batch: &ChangedFilesBatch) -> LiveReloa
         return LiveReloadBatchPlan::DeletedSwift {
             primary_abs_path,
             rel_paths,
+            resource_files,
         };
+    }
+
+    if active_swift.is_empty() && !resource_files.is_empty() {
+        return LiveReloadBatchPlan::ResourcePatch { resource_files };
     }
 
     // When a single Swift file changed, pass it explicitly; otherwise let `build_direct_hot_dylib`
@@ -204,6 +280,12 @@ pub(crate) fn classify_live_reload_batch(batch: &ChangedFilesBatch) -> LiveReloa
     } else {
         PathBuf::new()
     };
+    if !resource_files.is_empty() {
+        return LiveReloadBatchPlan::MixedSwiftAndResources {
+            target_file,
+            resource_files,
+        };
+    }
     LiveReloadBatchPlan::CompileSwift { target_file }
 }
 
@@ -239,6 +321,16 @@ pub(crate) fn parse_device_answer(plain: &[u8]) -> Result<DeviceAnswer> {
     Ok(DeviceAnswer { ack, device, phase })
 }
 
+/// A device-reported duration in whole milliseconds; a negative or non-finite value (a broken
+/// device clock) counts as 0.
+fn device_ms(ms: f64) -> u64 {
+    if ms.is_finite() && ms > 0.0 {
+        ms.round() as u64
+    } else {
+        0
+    }
+}
+
 /// A device state the `.dev` app sent on its own (a `hello`, `heartbeat` or `state_sync`
 /// message: a `device_state` object and no `ack_seq`, or `ack_seq` 0), or `None` for any other
 /// payload.
@@ -255,7 +347,6 @@ pub(crate) fn parse_device_state_payload(plain: &[u8]) -> Option<Result<DeviceSt
 /// delivering signed `.dylib` chain links over an authenticated E2EE `EdgeTunnelHostClient`.
 pub(crate) struct PreviewHotTunnelBackend {
     repo_real: PathBuf,
-    source_tags_staged_repo: Option<PathBuf>,
     work_dir: PathBuf,
     artifacts_dir: PathBuf,
     full_ota_upgrade: Option<upgrade::LiveFullOtaUpgradeConfig>,
@@ -282,6 +373,35 @@ pub(crate) struct PreviewHotTunnelBackend {
     /// Where crash reports find the device's system crash reports.
     device_udid: Option<String>,
     bundle_id: Option<String>,
+    /// A full OTA published to the relay room, recorded on the room once the device installs it
+    /// so a restart reuses the room (`preview_cli::room_reuse`).
+    room_build_published: Option<crate::preview_cli::room_reuse::RoomBuild>,
+    /// Last applied `.xcstrings` bytes keyed by absolute file path, used by C-1 source-language
+    /// edit detection (`xcstrings_edit_touches_source_language`).
+    xcstrings_snapshots: BTreeMap<PathBuf, Vec<u8>>,
+    /// Session-wide applied resource paths (`path -> is_deletion`) so `resource_stack_full`
+    /// recovery can reset and push one cumulative patch.
+    session_modified_resources: BTreeMap<PathBuf, bool>,
+    /// Set whenever a reset was attempted without a succeeding cumulative push or full rebuild;
+    /// forces subsequent resource deliveries to include the full cumulative session union.
+    needs_cumulative_repush: bool,
+    /// Unapplied resource files from transient mixed-batch delivery failures or rejected Swift
+    /// links; cloned (never dropped) at compile entry and removed per-path only after delivery succeeds.
+    unapplied_resource_files: BTreeMap<PathBuf, DirectResourceChangeFile>,
+    /// Files belonging to the pure-resource patch currently staged for delivery (recorded into
+    /// `session_modified_resources` and removed from `unapplied_resource_files` only once delivery succeeds).
+    staged_resource_batch: Option<(u64, Vec<DirectResourceChangeFile>)>,
+    /// Stashed C-1 resource bundle built alongside a mixed Swift + resource batch, delivered right
+    /// after the matching Swift code generation link succeeds (retained on transient delivery error
+    /// up to `MAX_RESOURCE_DELIVERY_RETRIES`).
+    pending_mixed_resource: Option<PendingMixedResource>,
+}
+
+pub(super) struct PendingMixedResource {
+    pub(super) generation: u64,
+    pub(super) bytes: Vec<u8>,
+    pub(super) files: Vec<DirectResourceChangeFile>,
+    pub(super) retries: u32,
 }
 
 const DEVICE_INBOX_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -301,9 +421,8 @@ impl PreviewHotTunnelBackend {
     ) -> Self {
         Self {
             repo_real: repo_real.to_path_buf(),
-            source_tags_staged_repo: None,
             work_dir: resolve_direct_hot_work_dir(repo_real),
-            artifacts_dir: repo_real.join(".xcloom").join("preview-artifacts"),
+            artifacts_dir: preview_artifacts_dir_for_repo(repo_real),
             full_ota_upgrade: None,
             scheme,
             team_id,
@@ -324,6 +443,13 @@ impl PreviewHotTunnelBackend {
             feedback_command: None,
             device_udid: None,
             bundle_id: None,
+            room_build_published: None,
+            xcstrings_snapshots: snapshot_repo_xcstrings(repo_real),
+            session_modified_resources: BTreeMap::new(),
+            needs_cumulative_repush: false,
+            unapplied_resource_files: BTreeMap::new(),
+            staged_resource_batch: None,
+            pending_mixed_resource: None,
         }
     }
 
@@ -364,11 +490,11 @@ impl PreviewHotTunnelBackend {
         self
     }
 
-    pub(crate) fn with_source_tags_staged_repo(mut self, staged: Option<PathBuf>) -> Self {
-        if let Some(ref staged_dir) = staged {
-            self.work_dir = resolve_direct_hot_work_dir(staged_dir);
-        }
-        self.source_tags_staged_repo = staged;
+    pub(crate) fn with_build_variant(mut self, variant: xcloom_direct::BuildVariant) -> Self {
+        self.work_dir = crate::hot_reload_cli::resolve_direct_hot_work_dir_for_variant(
+            &self.repo_real,
+            &variant,
+        );
         self
     }
 
@@ -395,6 +521,28 @@ impl PreviewHotTunnelBackend {
     /// Device artifacts (voice pins, repro capsules) read since the last call.
     pub(crate) fn take_device_artifacts(&mut self) -> Vec<artifacts::DevicePayloadDisposition> {
         std::mem::take(&mut self.polled_artifacts)
+    }
+
+    /// The published full OTA build once `ota` reports it installed, with the room (followed
+    /// through R-5 rotations) to record it on. Returns it once.
+    fn take_installed_room_build(
+        &mut self,
+        ota: &xcloom_pack::live_preview::full_ota::FullOtaState,
+    ) -> Option<(
+        crate::tunnel_cli::TunnelStatePaths,
+        String,
+        crate::preview_cli::room_reuse::RoomBuild,
+    )> {
+        crate::preview_cli::room_reuse::installed_room_build(
+            self.room_build_published.as_ref(),
+            ota,
+        )?;
+        let build = self.room_build_published.take()?;
+        Some((
+            self.device_gate.state_paths.clone(),
+            self.device_gate.room_id.clone(),
+            build,
+        ))
     }
 
     fn record_active_room_id(&mut self, new_room_id: String) {
@@ -498,6 +646,7 @@ impl PreviewHotTunnelBackend {
     /// published: the session marks the reinstall done when the device reports the new build.
     fn rebuild_and_publish(&mut self, reason: String) -> FullRebuildOutcome {
         self.last_full_ota = None;
+        self.room_build_published = None;
         let Some(cfg) = self.full_ota_upgrade.clone() else {
             return FullRebuildOutcome::Failed {
                 phase: OtaFailPhase::Build,
@@ -552,6 +701,15 @@ impl PreviewHotTunnelBackend {
                 };
                 let manifest_url = ota.manifest_url.clone();
                 let new_bundle_build_id = ota.target_bundle_build_id.clone();
+                // Only relay rooms are reused across restarts.
+                let relay_room = matches!(cfg.target, upgrade::FullOtaTarget::Relay(_));
+                self.room_build_published = relay_room.then(|| {
+                    crate::preview_cli::room_reuse::RoomBuild::new(
+                        new_baseline.clone(),
+                        &ota.bundle_id,
+                        self.device_udid.as_deref(),
+                    )
+                });
                 self.last_full_ota = Some(ota);
                 FullRebuildOutcome::Published {
                     new_baseline_uuid: new_baseline,
@@ -683,8 +841,14 @@ impl PreviewHotTunnelBackend {
         self.take_device_artifacts()
     }
 
-    /// Push one chain link and wait for the device's answer to it.
-    async fn push_link(&mut self, meta: &PatchChainMeta, bytes: &[u8]) -> Result<DeviceAnswer> {
+    /// Push one encrypted tunnel payload (`HotDylib` or `ResourcePatch`) and wait for the device's
+    /// answer to it.
+    async fn push_tunnel_payload(
+        &mut self,
+        kind: TunnelPayloadKind,
+        meta: Option<&PatchChainMeta>,
+        bytes: &[u8],
+    ) -> Result<(DeviceAnswer, PatchSegments)> {
         self.try_follow_sibling_rotation().await;
         if !self.tunnel_client.is_paired() {
             self.tunnel_client
@@ -753,16 +917,16 @@ impl PreviewHotTunnelBackend {
         .ok_or_else(|| anyhow::anyhow!("no generation reserved for room {active_room_id}"))?;
         if let Some(sess) = self.tunnel_client.session_mut() {
             sess.set_tx_payload_generation(Some(generation));
-            sess.set_tx_patch_chain(Some(meta.clone()));
+            sess.set_tx_patch_chain(meta.cloned());
         }
-        let pushed = self
-            .tunnel_client
-            .push_payload_bytes(TunnelPayloadKind::HotDylib, bytes)
-            .await;
+        let upload_started = Instant::now();
+        let pushed = self.tunnel_client.push_payload_bytes(kind, bytes).await;
+        let upload_ms = upload_started.elapsed().as_millis() as u64;
         if let Some(sess) = self.tunnel_client.session_mut() {
             sess.set_tx_patch_chain(None);
         }
         let metrics = pushed?;
+        let receipt_started = Instant::now();
         let _ = crate::tunnel_cli::sync_attached_tunnel_room_state_at(
             &self.device_gate.state_paths.rooms_dir,
             &self.device_gate.state_paths.active_file,
@@ -780,7 +944,24 @@ impl PreviewHotTunnelBackend {
             Some(&self.artifacts_dir),
         )
         .await?;
-        parse_device_answer(&plain)
+        let answer = parse_device_answer(&plain)?;
+        let segments = PatchSegments::for_delivery(
+            upload_ms,
+            receipt_started.elapsed().as_millis() as u64,
+            answer.ack.device_fetch_ms.map(device_ms),
+            answer.ack.rebind_ms.map(device_ms),
+        );
+        Ok((answer, segments))
+    }
+
+    /// Push one chain link and wait for the device's answer to it.
+    async fn push_link(
+        &mut self,
+        meta: &PatchChainMeta,
+        bytes: &[u8],
+    ) -> Result<(DeviceAnswer, PatchSegments)> {
+        self.push_tunnel_payload(TunnelPayloadKind::HotDylib, Some(meta), bytes)
+            .await
     }
 
     /// Deliver `links` in order; stop at the first that does not load or does not arrive.
@@ -803,7 +984,7 @@ impl PreviewHotTunnelBackend {
                     report.failure = Some((phase, msg));
                     break;
                 }
-                Ok(answer) => {
+                Ok((answer, segments)) => {
                     if answer.device.is_some() {
                         report.device = answer.device.clone();
                     } else {
@@ -839,8 +1020,73 @@ impl PreviewHotTunnelBackend {
                         generation: meta.generation,
                         rebound_swift: answer.ack.rebound_swift,
                         rebound_objc: answer.ack.rebound_objc,
+                        segments,
                     });
                 }
+            }
+        }
+        if let Some(ref rej) = report.rejected
+            && self
+                .pending_mixed_resource
+                .as_ref()
+                .is_some_and(|p| p.generation >= rej.generation)
+        {
+            // Keep pending on timeout rejections (DesiredChain keeps the link for retry); on
+            // non-timeout rejections (`DesiredChain::drop_from` drops `rej.generation` and every
+            // subsequent link), move pending files into `unapplied_resource_files` and request a
+            // resource-only requeue so valid resource edits are never dropped.
+            if rej.phase != ErrorPhase::Timeout
+                && let Some(pending) = self.pending_mixed_resource.take()
+            {
+                for ch in pending.files {
+                    self.unapplied_resource_files.insert(ch.path.clone(), ch);
+                }
+                report.retry_mixed_resources = true;
+                report.retry_resource_files =
+                    self.unapplied_resource_files.keys().cloned().collect();
+            }
+        }
+        if report.failure.is_none()
+            && report.rejected.is_none()
+            && self
+                .pending_mixed_resource
+                .as_ref()
+                .is_some_and(|p| report.acks.iter().any(|a| a.generation == p.generation))
+            && let Some(mut pending) = self.pending_mixed_resource.take()
+        {
+            let res_rep = self
+                .deliver_resource_bundle(pending.generation, &pending.bytes, &pending.files)
+                .await;
+            if let Some((phase, msg)) = res_rep.resource_failure.or(res_rep.failure) {
+                // Keep resource failures strictly isolated from `report.rejected` so a failed
+                // resource push NEVER evicts an already-loaded Swift code link from `DesiredChain`.
+                report.resource_failure = Some((phase, msg.clone()));
+                report.resource_needs_full_rebuild = res_rep.resource_needs_full_rebuild;
+                let next_retries = pending.retries.saturating_add(1);
+                if next_retries < xcloom_pack::live_preview::MAX_RESOURCE_DELIVERY_RETRIES
+                    && xcloom_pack::live_preview::is_transient_resource_delivery_error(
+                        phase,
+                        &msg,
+                        report.resource_needs_full_rebuild.is_some(),
+                    )
+                {
+                    for ch in &pending.files {
+                        self.unapplied_resource_files
+                            .insert(ch.path.clone(), ch.clone());
+                    }
+                    pending.retries = next_retries;
+                    self.pending_mixed_resource = Some(pending);
+                    report.retry_mixed_resources = true;
+                    report.retry_resource_files =
+                        self.unapplied_resource_files.keys().cloned().collect();
+                }
+            } else {
+                let touched: Vec<PathBuf> = pending.files.iter().map(|c| c.path.clone()).collect();
+                refresh_xcstrings_snapshots(
+                    &self.repo_real,
+                    &mut self.xcstrings_snapshots,
+                    &touched,
+                );
             }
         }
         report.roundtrip_ms = t0.elapsed().as_millis() as u64;
@@ -856,17 +1102,23 @@ async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// A signed hot-patch dylib, the Swift files it adds to `hot-index.json` once loaded, and the
-/// objects it was linked from.
+/// A signed hot-patch dylib (or a C-1 `XCLRP1` resource wire bundle), the Swift files it adds to
+/// `hot-index.json` once loaded, and the objects it was linked from.
 pub(crate) struct ReadyHotPatch {
     dylib_bytes: Vec<u8>,
     index_additions: Vec<HotIndexAddition>,
     objects: PatchObjectFiles,
+    is_resource_patch: bool,
+    touched_xcstrings: Vec<PathBuf>,
 }
 
 impl ChainPatch for ReadyHotPatch {
     fn bytes(&self) -> &[u8] {
         &self.dylib_bytes
+    }
+
+    fn is_resource_patch(&self) -> bool {
+        self.is_resource_patch
     }
 
     /// The session writes the sidecar only when the patch joins the chain; from then on the
@@ -878,6 +1130,7 @@ impl ChainPatch for ReadyHotPatch {
         serde_json::to_value(PatchSidecar {
             index_additions: self.index_additions.clone(),
             owned_files: self.objects.paths.clone(),
+            touched_xcstrings: self.touched_xcstrings.clone(),
         })
         .unwrap_or(serde_json::Value::Null)
     }
@@ -919,6 +1172,9 @@ struct PatchSidecar {
     /// Deleted with the generation ([`xcloom_pack::live_preview::chain_store::ChainStore::prune`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owned_files: Vec<PathBuf>,
+    /// `.xcstrings` files touched by a C-1 resource patch so `on_applied` refreshes snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    touched_xcstrings: Vec<PathBuf>,
 }
 
 /// Scheduling priority increment for live hot-patch compiler children, so a save loop yields to
@@ -940,6 +1196,36 @@ fn compile_failed(
     }
 }
 
+fn compile_resource_failed(
+    compile_ms: u64,
+    phase: ErrorPhase,
+    error: String,
+    repo: &Path,
+) -> LiveCompileOutcome<ReadyHotPatch> {
+    let diagnostics = xcloom_core::diagnostics::parse_xcode_diagnostics(&error, Some(repo), 25);
+    LiveCompileOutcome::ResourceFailed {
+        compile_ms,
+        phase,
+        error,
+        diagnostics,
+    }
+}
+
+impl PreviewHotTunnelBackend {
+    fn clear_pending_mixed_resource_for_gen(&mut self, generation: u64) {
+        if self
+            .pending_mixed_resource
+            .as_ref()
+            .is_some_and(|p| p.generation == generation)
+            && let Some(pending) = self.pending_mixed_resource.take()
+        {
+            for ch in pending.files {
+                self.unapplied_resource_files.insert(ch.path.clone(), ch);
+            }
+        }
+    }
+}
+
 impl LiveReloadBackend for PreviewHotTunnelBackend {
     type Patch = ReadyHotPatch;
 
@@ -947,55 +1233,148 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
         hot_index_baseline_uuid(&self.work_dir)
     }
 
+    fn supports_resource_hot_routing(&self) -> bool {
+        true
+    }
+
     fn compile(
         &mut self,
-        _generation: u64,
+        generation: u64,
         batch: &ChangedFilesBatch,
         cancel: &CancelToken,
     ) -> LiveCompileOutcome<ReadyHotPatch> {
-        let (mut target_file, deleted_rel_paths) = match classify_live_reload_batch(batch) {
+        let compile_t0 = Instant::now();
+        let repo = self.repo_real.clone();
+        let (target_file, deleted_rel_paths) = match classify_live_reload_batch(batch) {
             LiveReloadBatchPlan::DeletedSwift {
                 primary_abs_path,
                 rel_paths,
-            } => (primary_abs_path, Some(rel_paths)),
-            LiveReloadBatchPlan::CompileSwift { target_file } => (target_file, None),
-        };
-        let repo = self.repo_real.clone();
-
-        if let Some(ref staged_root) = self.source_tags_staged_repo
-            && deleted_rel_paths.is_none()
-        {
-            let to_stage: Vec<PathBuf> = if target_file.as_os_str().is_empty() {
-                batch
-                    .files
-                    .iter()
-                    .filter(|e| e.kind != FileChangeKind::Deleted && e.is_hot_swift())
-                    .map(|e| e.abs_path.clone())
-                    .collect()
-            } else {
-                vec![target_file.clone()]
-            };
-            for src in to_stage {
-                match upgrade::stage_single_swift_file_for_live(&self.repo_real, staged_root, &src)
+                resource_files,
+            } => {
+                if let Some(outcome) =
+                    self.stage_mixed_resource_batch(generation, resource_files, compile_t0)
                 {
-                    Ok(staged) if src == target_file => target_file = staged,
-                    Ok(_) => {}
-                    Err(err) => {
-                        return compile_failed(
-                            0,
-                            ErrorPhase::Compile,
-                            format!(
-                                "staging the --source-tags copy of {} failed: {err:#}",
-                                src.display()
-                            ),
-                            &repo,
-                        );
-                    }
+                    return outcome;
                 }
+                (primary_abs_path, Some(rel_paths))
             }
-        }
+            LiveReloadBatchPlan::CompileSwift { target_file } => (target_file, None),
+            LiveReloadBatchPlan::ResourcePatch { resource_files } => {
+                return self.compile_resource_only_batch(
+                    generation,
+                    resource_files,
+                    cancel,
+                    compile_t0,
+                );
+            }
+            LiveReloadBatchPlan::MixedSwiftAndResources {
+                target_file,
+                resource_files,
+            } => {
+                if let Some(outcome) =
+                    self.stage_mixed_resource_batch(generation, resource_files, compile_t0)
+                {
+                    return outcome;
+                }
+                (target_file, None)
+            }
+        };
 
-        let compile_t0 = Instant::now();
+        let outcome = self.compile_swift_after_resource_stage(
+            target_file,
+            deleted_rel_paths,
+            cancel,
+            compile_t0,
+            &repo,
+        );
+        if !matches!(outcome, LiveCompileOutcome::Ready { .. }) {
+            self.clear_pending_mixed_resource_for_gen(generation);
+        }
+        outcome
+    }
+
+    fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+        let mut cancel_rx = self.cancel_rx.clone();
+        let rt_handle = self.rt_handle.clone();
+        rt_handle.block_on(async {
+            tokio::select! {
+                report = self.deliver_links(links) => report,
+                _ = wait_for_cancel(&mut cancel_rx) => DeliveryReport {
+                    failure: Some((ErrorPhase::Delivery, "delivery stopped by shutdown".into())),
+                    ..DeliveryReport::default()
+                },
+            }
+        })
+    }
+
+    fn deliver_resource_patch(&mut self, generation: u64, bytes: &[u8]) -> DeliveryReport {
+        let mut cancel_rx = self.cancel_rx.clone();
+        let rt_handle = self.rt_handle.clone();
+        let staged_files = self
+            .staged_resource_batch
+            .take()
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, files)| files)
+            .unwrap_or_default();
+        rt_handle.block_on(async {
+            tokio::select! {
+                report = self.deliver_resource_bundle(generation, bytes, &staged_files) => report,
+                _ = wait_for_cancel(&mut cancel_rx) => DeliveryReport {
+                    failure: Some((ErrorPhase::Delivery, "delivery stopped by shutdown".into())),
+                    ..DeliveryReport::default()
+                },
+            }
+        })
+    }
+
+    fn on_applied(&mut self, _generation: u64, sidecar: &serde_json::Value) -> Result<()> {
+        // Only a patch the device loaded makes its new files part of the baseline; otherwise the
+        // next patch compiles them again.
+        let sidecar: PatchSidecar =
+            serde_json::from_value(sidecar.clone()).context("reading the patch sidecar")?;
+        if !sidecar.touched_xcstrings.is_empty() {
+            refresh_xcstrings_snapshots(
+                &self.repo_real,
+                &mut self.xcstrings_snapshots,
+                &sidecar.touched_xcstrings,
+            );
+        }
+        commit_hot_index_additions(&self.work_dir, &sidecar.index_additions)
+    }
+
+    fn supports_full_rebuild(&self) -> bool {
+        self.full_ota_upgrade.is_some()
+    }
+
+    fn full_rebuild(&mut self, reasons: &[String]) -> FullRebuildOutcome {
+        let outcome =
+            self.rebuild_and_publish(format!("full .dev rebuild for: {}", reasons.join(", ")));
+        if matches!(outcome, FullRebuildOutcome::Published { .. }) {
+            self.xcstrings_snapshots = snapshot_repo_xcstrings(&self.repo_real);
+            self.staged_resource_batch = None;
+            self.pending_mixed_resource = None;
+            self.unapplied_resource_files.clear();
+            self.session_modified_resources.clear();
+            self.needs_cumulative_repush = false;
+        }
+        outcome
+    }
+
+    fn poll_device(&mut self) -> Vec<DeviceState> {
+        self.drain_inbox();
+        std::mem::take(&mut self.polled_states)
+    }
+}
+
+impl PreviewHotTunnelBackend {
+    fn compile_swift_after_resource_stage(
+        &mut self,
+        target_file: PathBuf,
+        deleted_rel_paths: Option<Vec<String>>,
+        cancel: &CancelToken,
+        compile_t0: Instant,
+        repo: &Path,
+    ) -> LiveCompileOutcome<ReadyHotPatch> {
         let compiled = match build_direct_hot_dylib(&DirectHotPatchOptions {
             run: HotRunControl {
                 cancel: Some(cancel.clone()),
@@ -1040,7 +1419,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                     )
                     | None => ErrorPhase::Compile,
                 };
-                return compile_failed(elapsed_ms, phase, msg, &repo);
+                return compile_failed(elapsed_ms, phase, msg, repo);
             }
         };
         let compile_ms = compile_t0.elapsed().as_millis() as u64;
@@ -1084,7 +1463,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                                 "codesign failed re-signing the hot patch with Keychain identity {sha1}: {}; unlock login.keychain or run `xcloom sign import-keychain`",
                                 String::from_utf8_lossy(&o.stderr).trim()
                             ),
-                            &repo,
+                            repo,
                         );
                     }
                     Err(err) if Canceled::find(&err).is_some() => {
@@ -1095,7 +1474,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                             compile_ms,
                             ErrorPhase::Sign,
                             format!("running /usr/bin/codesign failed: {err:#}"),
-                            &repo,
+                            repo,
                         );
                     }
                 }
@@ -1114,7 +1493,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                         "compiled hot patch '{}' is empty",
                         compiled.dylib_path.display()
                     ),
-                    &repo,
+                    repo,
                 );
             }
             Err(err) => {
@@ -1125,7 +1504,7 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                         "reading compiled hot patch '{}' failed: {err}",
                         compiled.dylib_path.display()
                     ),
-                    &repo,
+                    repo,
                 );
             }
         };
@@ -1140,43 +1519,10 @@ impl LiveReloadBackend for PreviewHotTunnelBackend {
                 dylib_bytes,
                 index_additions: compiled.pending_index_additions,
                 objects,
+                is_resource_patch: false,
+                touched_xcstrings: Vec::new(),
             },
         }
-    }
-
-    fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
-        let mut cancel_rx = self.cancel_rx.clone();
-        let rt_handle = self.rt_handle.clone();
-        rt_handle.block_on(async {
-            tokio::select! {
-                report = self.deliver_links(links) => report,
-                _ = wait_for_cancel(&mut cancel_rx) => DeliveryReport {
-                    failure: Some((ErrorPhase::Delivery, "delivery stopped by shutdown".into())),
-                    ..DeliveryReport::default()
-                },
-            }
-        })
-    }
-
-    fn on_applied(&mut self, _generation: u64, sidecar: &serde_json::Value) -> Result<()> {
-        // Only a patch the device loaded makes its new files part of the baseline; otherwise the
-        // next patch compiles them again.
-        let sidecar: PatchSidecar =
-            serde_json::from_value(sidecar.clone()).context("reading the patch sidecar")?;
-        commit_hot_index_additions(&self.work_dir, &sidecar.index_additions)
-    }
-
-    fn supports_full_rebuild(&self) -> bool {
-        self.full_ota_upgrade.is_some()
-    }
-
-    fn full_rebuild(&mut self, reasons: &[String]) -> FullRebuildOutcome {
-        self.rebuild_and_publish(format!("full .dev rebuild for: {}", reasons.join(", ")))
-    }
-
-    fn poll_device(&mut self) -> Vec<DeviceState> {
-        self.drain_inbox();
-        std::mem::take(&mut self.polled_states)
     }
 }
 
@@ -1230,6 +1576,35 @@ fn pump_session(
     }
 }
 
+/// Once the device installs a full OTA rebuild published to the relay, record the new build on
+/// the room so a restart of `preview --live` reuses it. A failure only costs that reuse: it is
+/// reported (in text output) and the session goes on.
+async fn record_installed_room_build(
+    session: &mut LivePreviewSession<PreviewHotTunnelBackend>,
+    output: &LiveOutput,
+) {
+    if !matches!(
+        session.ota_state(),
+        xcloom_pack::live_preview::full_ota::FullOtaState::Installed { .. }
+    ) {
+        return;
+    }
+    let ota = session.ota_state().clone();
+    let Some((paths, room_id, build)) = session
+        .backend_mut()
+        .and_then(|b| b.take_installed_room_build(&ota))
+    else {
+        return;
+    };
+    crate::preview_cli::room_reuse::record_for_live_preview(
+        &paths,
+        Some(&room_id),
+        Some(&build),
+        *output != LiveOutput::Text,
+    )
+    .await;
+}
+
 /// Run one live preview watch loop until `shutdown` resolves, `--once` has its answer, or the
 /// failure limit is reached.
 ///
@@ -1276,6 +1651,7 @@ where
             }
         };
         session = returned;
+        record_installed_room_build(&mut session, &output).await;
         let step = render_artifacts(&mut session, batch.artifacts, &output, &mut record)
             .and(batch.events)
             .and_then(|events| {
@@ -1315,14 +1691,51 @@ where
     })
 }
 
-/// Where a live session for `repo_dir` saves device artifacts and `events.jsonl` by default:
-/// `<repo, or its native ios/ folder>/.xcloom/preview-artifacts`.
+/// Whose device artifacts a directory holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ArtifactsOwner<'a> {
+    /// A project, by `xcloom_core::config::repo_id_for_dir`.
+    Repo(&'a str),
+    /// A relay room, by its sanitized id.
+    Room(&'a str),
+}
+
+/// `<root>/preview-artifacts/repos/<repo_id>` or `<root>/preview-artifacts/rooms/<room>`, with
+/// `root` the cache root or a custom tunnel state folder. Projects and rooms have separate
+/// namespaces, so a project's directory and a room's never coincide whatever the ids look like.
+/// Pure.
+pub(crate) fn artifacts_dir_under(root: &Path, owner: ArtifactsOwner<'_>) -> PathBuf {
+    let (namespace, id) = match owner {
+        ArtifactsOwner::Repo(id) => ("repos", id),
+        ArtifactsOwner::Room(id) => ("rooms", id),
+    };
+    root.join("preview-artifacts").join(namespace).join(id)
+}
+
+/// `<cache_root>/preview-artifacts/repos/<repo_id>` for the project at `repo_real` (already
+/// rebased to its native `ios/` folder): the only place a live session keeps device artifacts
+/// and `events.jsonl` unless a caller passes its own directory. Outside the repository, so a
+/// preview leaves `git status` clean. Pure.
+pub(crate) fn preview_artifacts_dir_in(cache_root: &Path, repo_real: &Path) -> PathBuf {
+    artifacts_dir_under(
+        cache_root,
+        ArtifactsOwner::Repo(&xcloom_core::config::repo_id_for_dir(repo_real)),
+    )
+}
+
+/// [`preview_artifacts_dir_in`] under this user's cache root.
+pub(crate) fn preview_artifacts_dir_for_repo(repo_real: &Path) -> PathBuf {
+    preview_artifacts_dir_in(&xcloom_core::cache_root::cache_root(), repo_real)
+}
+
+/// Where a live session for `repo_dir` saves device artifacts and `events.jsonl` by default
+/// ([`preview_artifacts_dir_for_repo`] of the repo, or of its native `ios/` folder).
 pub(crate) fn default_artifacts_dir(repo_dir: &Path) -> Result<PathBuf> {
     let repo = fs::canonicalize(repo_dir)
         .with_context(|| format!("resolving repo {}", repo_dir.display()))?;
-    Ok(crate::project_detect::rebase_to_native_ios_subdir(repo)
-        .join(".xcloom")
-        .join("preview-artifacts"))
+    Ok(preview_artifacts_dir_for_repo(
+        &crate::project_detect::rebase_to_native_ios_subdir(repo),
+    ))
 }
 
 /// Append a closing `summary` event for a session that ended on `err` to `events.ndjson`. A
@@ -1376,7 +1789,7 @@ pub(crate) async fn run_live_preview_loop(
         cloudflared,
         startup_warning,
         artifacts_dir,
-        source_tags_staged_repo,
+        build_variant,
         full_ota_upgrade,
         once,
         manual_apply,
@@ -1386,12 +1799,12 @@ pub(crate) async fn run_live_preview_loop(
         session_lock,
         device_udid,
         bundle_id,
+        watcher_spec,
         ..
     } = params;
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let artifacts_dir =
-        artifacts_dir.unwrap_or_else(|| repo_real.join(".xcloom").join("preview-artifacts"));
+    let artifacts_dir = artifacts_dir.unwrap_or_else(|| preview_artifacts_dir_for_repo(&repo_real));
     artifacts::record_room_artifacts_dir_or_warn(&device_gate, &artifacts_dir).await;
     let room_id = device_gate.room_id.clone();
     let backend = PreviewHotTunnelBackend::new(
@@ -1407,13 +1820,28 @@ pub(crate) async fn run_live_preview_loop(
     )
     .with_artifacts_dir(artifacts_dir)
     .with_feedback_command(on_feedback)
-    .with_source_tags_staged_repo(source_tags_staged_repo)
+    .with_build_variant(build_variant)
     .with_full_ota_upgrade(full_ota_upgrade)
     .with_crash_device(device_udid, Some(bundle_id));
     let ipc = live_session_paths_for_repo(&repo_real);
-    let session = match session_lock {
-        Some(lock) => LivePreviewSession::with_fs_notify_holding(cfg, backend, ipc, lock)?,
-        None => LivePreviewSession::with_fs_notify(cfg, backend, ipc)?,
+    let session = match watcher_spec.poll_interval {
+        None => match session_lock {
+            Some(lock) => LivePreviewSession::with_fs_notify_holding(cfg, backend, ipc, lock)?,
+            None => LivePreviewSession::with_fs_notify(cfg, backend, ipc)?,
+        },
+        Some(interval) => {
+            let watcher = FsNotifyLiveWatcher::with_poll_watcher_with_extensions(
+                &cfg.repo_root,
+                &cfg.watch_extensions,
+                interval,
+            )?;
+            match session_lock {
+                Some(lock) => LivePreviewSession::with_fs_notify_watcher_holding(
+                    cfg, watcher, backend, ipc, lock,
+                )?,
+                None => LivePreviewSession::with_fs_notify_watcher(cfg, watcher, backend, ipc)?,
+            }
+        }
     };
     if output == LiveOutput::Text {
         print!("{}", render_live_preview_banner(session.config()));

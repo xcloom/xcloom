@@ -675,9 +675,208 @@ pub(crate) fn run_stamp_archive_cmd(s: StampArchiveArgs, _out: Output) -> Result
     Ok(())
 }
 
+pub(crate) struct ResolvedProvisionInputs {
+    pub(crate) prov_opts: ProvisionOptions,
+    pub(crate) dev_discovery: Option<xcloom_asc::DevProvisionDiscoverySummary>,
+    pub(crate) manual_checklist: Vec<xcloom_asc::ManualChecklistItem>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProvisionInputParams {
+    pub(crate) bundle_ids: Vec<String>,
+    pub(crate) dev_for: Option<PathBuf>,
+    pub(crate) scheme: Option<String>,
+    pub(crate) bundle_id_suffix: Option<String>,
+    pub(crate) profile_type: Option<String>,
+    pub(crate) cert_type: Option<String>,
+    pub(crate) team_id: Option<String>,
+    pub(crate) devices: Vec<String>,
+    pub(crate) entitlements: Vec<String>,
+    pub(crate) revoke_expired: bool,
+    pub(crate) revoke_certificates: Vec<String>,
+    pub(crate) keys: Vec<PathBuf>,
+    pub(crate) p12s: Vec<PathBuf>,
+    pub(crate) p12_password: Option<String>,
+    pub(crate) p12_password_env: String,
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) force_refresh: bool,
+    pub(crate) has_asc_api_credentials: bool,
+    pub(crate) is_mcp: bool,
+}
+
+pub(crate) fn missing_asc_credentials_error(
+    dev_discovery: Option<&xcloom_asc::DevProvisionDiscoverySummary>,
+) -> anyhow::Error {
+    if let Some(disc) = dev_discovery {
+        let ids: Vec<&str> = disc
+            .targets
+            .iter()
+            .map(|t| t.dev_bundle_id.as_str())
+            .collect();
+        anyhow::anyhow!(
+            "missing local ~/.appstoreconnect credentials (set ASC_KEY_ID, ASC_ISSUER_ID, and AuthKey_<ID>.p8). Free Apple ID accounts do not have App Store Connect API keys and cannot register [{}] automatically; use a paid Apple Developer Program API key or sign via Xcode Personal Team.",
+            ids.join(", ")
+        )
+    } else {
+        anyhow::anyhow!(
+            "missing local ~/.appstoreconnect credentials (set ASC_KEY_ID, ASC_ISSUER_ID, and AuthKey_<ID>.p8)"
+        )
+    }
+}
+
+pub(crate) fn resolve_provision_inputs(
+    params: ProvisionInputParams,
+) -> Result<ResolvedProvisionInputs> {
+    let ProvisionInputParams {
+        bundle_ids,
+        dev_for,
+        scheme,
+        bundle_id_suffix,
+        profile_type,
+        cert_type,
+        team_id,
+        devices,
+        entitlements,
+        revoke_expired,
+        revoke_certificates,
+        keys,
+        p12s,
+        p12_password,
+        p12_password_env,
+        cache_dir,
+        force_refresh,
+        has_asc_api_credentials,
+        is_mcp,
+    } = params;
+    let p12_password_env = if p12_password_env.trim().is_empty() {
+        "XCLOOM_P12_PASSWORD"
+    } else {
+        p12_password_env.as_str()
+    };
+    let cert_type = cert_type.as_deref();
+    let clean_bundle_ids: Vec<String> = bundle_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let dev_for_path = dev_for.filter(|p| !p.as_os_str().is_empty());
+    let scheme_clean = scheme
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let suffix_clean = bundle_id_suffix
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if clean_bundle_ids.is_empty() && dev_for_path.is_none() {
+        let msg = if is_mcp {
+            "xcloom_provision requires `dev_for` or `bundle_ids`"
+        } else {
+            "xcloom provision requires `--bundle-id <IDS>` or `--dev-for <REPO_OR_APP>`"
+        };
+        return Err(crate::output::CliError::err("usage_error", msg));
+    }
+    if !clean_bundle_ids.is_empty() && dev_for_path.is_some() {
+        let msg = if is_mcp {
+            "xcloom_provision cannot combine `bundle_ids` and `dev_for`; pass `dev_for` to discover `.dev` bundle IDs automatically or `bundle_ids` to specify them explicitly"
+        } else {
+            "`--bundle-id` and `--dev-for` cannot be combined; pass `--dev-for <REPO_OR_APP>` to discover `.dev` bundle IDs automatically or `--bundle-id` to specify them explicitly"
+        };
+        return Err(crate::output::CliError::err("usage_error", msg));
+    }
+    if dev_for_path.is_none() && (scheme_clean.is_some() || suffix_clean.is_some()) {
+        let msg = if is_mcp {
+            "xcloom_provision arguments `scheme` and `bundle_id_suffix` require `dev_for`"
+        } else {
+            "`--scheme` and `--bundle-id-suffix` are only valid together with `--dev-for <REPO_OR_APP>`"
+        };
+        return Err(crate::output::CliError::err("usage_error", msg));
+    }
+
+    let (eff_bundle_ids, eff_profile_type, eff_team_id, discovered_entitlements, dev_discovery) =
+        if let Some(ref target_path) = dev_for_path {
+            let suffix = suffix_clean
+                .as_deref()
+                .unwrap_or(xcloom_worker::DEFAULT_DEV_BUNDLE_ID_SUFFIX);
+            let discovery = xcloom_worker::discover_dev_provision_targets(
+                target_path,
+                scheme_clean.as_deref(),
+                suffix,
+            )?;
+            let ids = discovery.dev_bundle_ids();
+            let ents = discovery.entitlements_by_dev_bundle_id();
+            let summary = discovery.summary();
+            let default_profile_type = if discovery.is_macos {
+                "mac-app-development"
+            } else {
+                "ios-app-development"
+            };
+            let ptype = profile_type
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_profile_type.to_string());
+            let tid = team_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or(discovery.team_id);
+            (ids, ptype, tid, ents, Some(summary))
+        } else {
+            let ptype = profile_type
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "ios-app-store".to_string());
+            (clean_bundle_ids, ptype, team_id, BTreeMap::new(), None)
+        };
+
+    let mut prov_opts = build_provision_options(
+        eff_bundle_ids,
+        &eff_profile_type,
+        cert_type,
+        eff_team_id,
+        devices,
+        entitlements,
+        revoke_expired,
+        revoke_certificates,
+        keys,
+        p12s,
+        p12_password,
+        p12_password_env,
+        cache_dir,
+        force_refresh,
+    )?;
+    // Discovered entitlements supply defaults; explicit `--entitlements` flags override per bundle ID.
+    for (bid, dict) in discovered_entitlements {
+        prov_opts
+            .entitlements_by_bundle_id
+            .entry(bid)
+            .or_insert(dict);
+    }
+    let manual_checklist = if dev_discovery.is_some() {
+        let suffix = suffix_clean
+            .as_deref()
+            .unwrap_or(xcloom_worker::DEFAULT_DEV_BUNDLE_ID_SUFFIX);
+        xcloom_asc::compute_dev_manual_checklist(
+            &prov_opts.request.bundle_ids,
+            &prov_opts.entitlements_by_bundle_id,
+            has_asc_api_credentials,
+            suffix,
+        )
+    } else {
+        Vec::new()
+    };
+
+    Ok(ResolvedProvisionInputs {
+        prov_opts,
+        dev_discovery,
+        manual_checklist,
+    })
+}
+
 pub(crate) async fn run_provision_cmd(p: ProvisionArgs, out: Output) -> Result<()> {
     let ProvisionArgs {
         bundle_ids,
+        dev_for,
+        scheme,
+        bundle_id_suffix,
         profile_type,
         cert_type,
         team_id,
@@ -695,12 +894,13 @@ pub(crate) async fn run_provision_cmd(p: ProvisionArgs, out: Output) -> Result<(
         json: sub_json,
     } = p;
     let as_json = out.json_with(sub_json);
-    let creds = AscCredentials::discover_local()
-        .ok_or_else(|| anyhow::anyhow!("missing local ~/.appstoreconnect credentials (set ASC_KEY_ID, ASC_ISSUER_ID, and AuthKey_<ID>.p8)"))?;
-    let prov_opts = build_provision_options(
+    let resolved = resolve_provision_inputs(ProvisionInputParams {
         bundle_ids,
-        &profile_type,
-        cert_type.as_deref(),
+        dev_for,
+        scheme,
+        bundle_id_suffix,
+        profile_type,
+        cert_type,
         team_id,
         devices,
         entitlements,
@@ -709,13 +909,22 @@ pub(crate) async fn run_provision_cmd(p: ProvisionArgs, out: Output) -> Result<(
         keys,
         p12s,
         p12_password,
-        &p12_password_env,
+        p12_password_env,
         cache_dir,
         force_refresh,
-    )?;
+        has_asc_api_credentials: true,
+        is_mcp: false,
+    })?;
+    let creds = AscCredentials::discover_local()
+        .ok_or_else(|| missing_asc_credentials_error(resolved.dev_discovery.as_ref()))?;
     let client = AscUploadClient::new(creds, None, 4)?;
     if dry_run {
-        let plan = client.plan_signing_assets(&prov_opts).await?;
+        let mut plan = client.plan_signing_assets(&resolved.prov_opts).await?;
+        if let Some(ref disc) = resolved.dev_discovery {
+            plan.warnings.extend(disc.warnings.iter().cloned());
+        }
+        plan.dev_discovery = resolved.dev_discovery;
+        plan.manual_checklist = resolved.manual_checklist;
         if as_json {
             crate::emit_json_line(serde_json::to_string_pretty(&plan)?);
         } else {
@@ -723,9 +932,14 @@ pub(crate) async fn run_provision_cmd(p: ProvisionArgs, out: Output) -> Result<(
         }
         return Ok(());
     }
-    let assets = client
-        .ensure_signing_assets_with_options(&prov_opts)
+    let mut assets = client
+        .ensure_signing_assets_with_options(&resolved.prov_opts)
         .await?;
+    if let Some(ref disc) = resolved.dev_discovery {
+        assets.warnings.extend(disc.warnings.iter().cloned());
+    }
+    assets.dev_discovery = resolved.dev_discovery;
+    assets.manual_checklist = resolved.manual_checklist;
     if as_json {
         crate::emit_json_line(serde_json::to_string_pretty(&assets)?);
     } else {
@@ -737,6 +951,26 @@ pub(crate) async fn run_provision_cmd(p: ProvisionArgs, out: Output) -> Result<(
             assets.cache_hit,
             assets.reused_existing_cert
         );
+        if let Some(ref disc) = assets.dev_discovery {
+            println!(
+                "  Discovered (.dev): {} ({}, {} target(s))",
+                disc.source_path,
+                disc.source_kind,
+                disc.targets.len()
+            );
+            for t in &disc.targets {
+                println!(
+                    "    - [{}] {} -> {}",
+                    t.kind, t.original_bundle_id, t.dev_bundle_id
+                );
+            }
+            if !disc.unresolved_targets.is_empty() {
+                println!(
+                    "  Unresolved targets: {}",
+                    disc.unresolved_targets.join(", ")
+                );
+            }
+        }
         println!("  PKCS#12 keystore : {}", assets.p12_path.display());
         if let Some(ref pw_path) = assets.p12_password_path {
             println!(
@@ -756,6 +990,16 @@ pub(crate) async fn run_provision_cmd(p: ProvisionArgs, out: Output) -> Result<(
         }
         for (bid, caps) in &assets.synced_capabilities_by_bundle_id {
             println!("  Synced ASC caps  : {bid} -> {}", caps.join(", "));
+        }
+        for w in &assets.warnings {
+            println!("  Warning          : {w}");
+        }
+        if !assets.manual_checklist.is_empty() {
+            println!("  Manual checklist (cannot be automated via ASC API v1):");
+            for item in &assets.manual_checklist {
+                println!("    - [{}] {}", item.category, item.title);
+                println!("      {}", item.detail);
+            }
         }
     }
 
@@ -1384,29 +1628,59 @@ pub(crate) fn testflight_release_options(
 pub(crate) fn format_provision_plan(plan: &xcloom_asc::ProvisionPlan) -> String {
     let mut out = String::new();
     out.push_str("xcloom provision --dry-run: no changes were made.\n");
+    if let Some(ref disc) = plan.dev_discovery {
+        out.push_str(&format!(
+            "  Discovered (.dev): {} ({}, {} target(s))\n",
+            disc.source_path,
+            disc.source_kind,
+            disc.targets.len()
+        ));
+        for t in &disc.targets {
+            out.push_str(&format!(
+                "    - [{}] {} -> {}\n",
+                t.kind, t.original_bundle_id, t.dev_bundle_id
+            ));
+        }
+        if !disc.unresolved_targets.is_empty() {
+            out.push_str(&format!(
+                "  Unresolved targets: {}\n",
+                disc.unresolved_targets.join(", ")
+            ));
+        }
+    }
     if plan.cache_hit {
         out.push_str(&format!(
             "  Local cache already satisfies the request ({}); a real run makes no App Store Connect changes.\n",
             plan.certificate
         ));
-        return out;
+    } else {
+        out.push_str(&format!("  Certificate: {}\n", plan.certificate));
+        if plan.changes.is_empty() {
+            out.push_str("  No App Store Connect changes needed.\n");
+        }
+        for c in &plan.changes {
+            out.push_str(&format!(
+                "  {}{} {} ({})\n",
+                if c.only_if_quota_full {
+                    "[only if quota is full] "
+                } else {
+                    ""
+                },
+                c.action,
+                c.target,
+                c.detail
+            ));
+        }
     }
-    out.push_str(&format!("  Certificate: {}\n", plan.certificate));
-    if plan.changes.is_empty() {
-        out.push_str("  No App Store Connect changes needed.\n");
+    for w in &plan.warnings {
+        out.push_str(&format!("  Warning: {w}\n"));
     }
-    for c in &plan.changes {
-        out.push_str(&format!(
-            "  {}{} {} ({})\n",
-            if c.only_if_quota_full {
-                "[only if quota is full] "
-            } else {
-                ""
-            },
-            c.action,
-            c.target,
-            c.detail
-        ));
+    if !plan.manual_checklist.is_empty() {
+        out.push_str("  Manual checklist (cannot be automated via ASC API v1):\n");
+        for item in &plan.manual_checklist {
+            out.push_str(&format!("    - [{}] {}\n", item.category, item.title));
+            out.push_str(&format!("      {}\n", item.detail));
+        }
     }
     out
 }
@@ -1619,3 +1893,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "provision_dev_for_tests.rs"]
+mod provision_dev_for_tests;

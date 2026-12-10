@@ -1,0 +1,7 @@
+condition	status	targets	summary
+1_exported_symbols_list_dead_strip	PASS	ios_sim+ios_dev	unpatched rc=0 stderr=<empty> exports=_keep_helper; patched rc=0 exports=_keep_helper,_xcloom_app_main dead_stripped=True
+2_executable_only_linker_flags	PASS	ios_sim+ios_dev	dylib rc: stack_size=1, pagezero_size=1, pie=0 (warn), sectcreate_info_plist=0 (embeds=True); stub delta over baseline: stacksize 0->16777216, __info_plist False->True; clean dylib has_info_plist=False
+3_custom_entry_point	PASS	ios_sim+ios_dev+macos+sim_dyld	alias_offset_equal=True (raw -e rc=0 warn=True); macos_rc=0, sim_dyld_rc=0
+4_fail_closed_mach_header_and_missing_main	PASS	ios_sim+ios_dev	nm_u(__mh_execute_header)=True ld_rc=1; nm_u(__NSGetMachExecuteHeader)=True ld_rc=0; nm_gU(missing_main)=True ld_rc=1
+5_three_shell_forms_no_parse_as_library	PASS	ios_sim+ios_dev+macos+sim_dyld	3/3 forms passed without forced -parse-as-library; zero_appcode_lc_load_dylib=True; single_file_at_main_rc=1
+6_code_identity_lc_uuid_and_gen_swap	PASS	ios_sim+ios_dev+macos+sim_dyld	3/3 targets distinct_lc_uuids=True stub_unchanged=True

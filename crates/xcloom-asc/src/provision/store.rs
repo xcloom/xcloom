@@ -9,7 +9,7 @@ use plist::Dictionary;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xcloom_sign::der_cms::{
@@ -165,7 +165,7 @@ impl std::error::Error for AmbiguousTeamError {}
 
 /// Advisory exclusive file lock (`flock`) on `<cache_root>/.provision.lock`.
 pub struct ProvisionLock {
-    _file: File,
+    _lock: xcloom_core::fs_safe::LockedFile,
 }
 
 impl ProvisionLock {
@@ -186,31 +186,9 @@ impl ProvisionLock {
             .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("opening advisory lock {}", lock_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                let io_err = std::io::Error::last_os_error();
-                bail!(
-                    "acquiring exclusive flock on {}: {io_err}",
-                    lock_path.display()
-                );
-            }
-        }
-        Ok(Self { _file: file })
-    }
-}
-
-impl Drop for ProvisionLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        let lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(file)
+            .with_context(|| format!("acquiring exclusive lock on {}", lock_path.display()))?;
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -945,6 +923,149 @@ pub fn resolve_local_signing_bundle_simple(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveStoreMode {
+    /// Authoritative resolution: migrates a pending legacy flat store and quarantines corrupt manifests.
+    MigrateAndQuarantine,
+    /// Strictly read-only: never creates files/dirs/locks, never migrates, and never quarantines.
+    /// Reads pending v1 legacy flat stores in memory with the same attribution and matching rules.
+    ReadOnly,
+}
+
+#[derive(Default)]
+struct LegacyTeamEntries {
+    certs: Vec<CachedCertEntry>,
+    profiles: Vec<(PathBuf, ProvisioningProfileMeta)>,
+}
+
+const MAX_LEGACY_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LEGACY_CERT_BYTES: u64 = 1024 * 1024;
+
+/// Strictly read-only in-memory attribution of a pending legacy v1 flat store
+/// (`<cache_root>/manifest.json`) by Apple Team ID, mirroring [`migrate_legacy_flat_store`]
+/// without creating locks, directories, copies, or quarantines on disk.
+fn load_legacy_flat_store_by_team_readonly(
+    cache_root: &Path,
+) -> Result<BTreeMap<String, LegacyTeamEntries>> {
+    let legacy_manifest_path = cache_root.join("manifest.json");
+    let raw_bytes = xcloom_core::fs_safe::read_bounded_regular_bytes(
+        &legacy_manifest_path,
+        MAX_LEGACY_MANIFEST_BYTES,
+        Some(cache_root),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "reading legacy manifest {}: {e:?}",
+            legacy_manifest_path.display()
+        )
+    })?;
+    let raw = String::from_utf8(raw_bytes).with_context(|| {
+        format!(
+            "legacy manifest {} is not valid UTF-8",
+            legacy_manifest_path.display()
+        )
+    })?;
+    let legacy: LegacyFlatManifest = serde_json::from_str(&raw).map_err(|e| {
+        anyhow::anyhow!(
+            "XCLOOM-SIGN-MANIFEST-CORRUPT: legacy provisioning manifest '{}' is corrupted ({e}); left untouched in read-only mode",
+            legacy_manifest_path.display()
+        )
+    })?;
+
+    // 1. Parse profiles first so certificates without subject OU correlate via cert SHA-256.
+    let mut parsed_profiles: Vec<(PathBuf, ProvisioningProfileMeta)> = Vec::new();
+    let mut cert_sha256_to_team: BTreeMap<String, String> = BTreeMap::new();
+    for pfile in legacy.profiles.values() {
+        let Some(src_p) = safe_store_rel_path(cache_root, pfile) else {
+            continue;
+        };
+        if !src_p.is_file() {
+            continue;
+        }
+        if let Ok(pm) = ProvisioningProfileMeta::from_file(&src_p)
+            && !pm.team_id.is_empty()
+            && sanitize_team_dir_name(&pm.team_id).is_ok()
+        {
+            for fp in &pm.cert_sha256s {
+                cert_sha256_to_team
+                    .entry(fp.clone())
+                    .or_insert_with(|| pm.team_id.clone());
+            }
+            parsed_profiles.push((src_p, pm));
+        }
+    }
+
+    let mut by_team: BTreeMap<String, LegacyTeamEntries> = BTreeMap::new();
+
+    // 2. Attribute certificates by X.509 OU team ID or correlated profile SHA-256.
+    for ce in &legacy.certs {
+        let Some(src_cer) = safe_store_rel_path(cache_root, &ce.cert_file) else {
+            continue;
+        };
+        if (!ce.key_file.trim().is_empty()
+            && safe_store_rel_path(cache_root, &ce.key_file).is_none())
+            || (!ce.p12_file.trim().is_empty()
+                && safe_store_rel_path(cache_root, &ce.p12_file).is_none())
+            || ce
+                .p12_password_file
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|pw| !pw.is_empty() && safe_store_rel_path(cache_root, pw).is_none())
+        {
+            continue;
+        }
+        let cert_der = xcloom_core::fs_safe::read_bounded_regular_bytes(
+            &src_cer,
+            MAX_LEGACY_CERT_BYTES,
+            Some(cache_root),
+        )
+        .ok()
+        .and_then(|raw| parse_certificates_pem_or_der(&raw).ok())
+        .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)));
+        let Some(der) = cert_der else {
+            continue;
+        };
+        let attributed_team = extract_x509_cert_details(&der).ok().and_then(|details| {
+            details
+                .team_id
+                .filter(|t| sanitize_team_dir_name(t).is_ok())
+                .or_else(|| cert_sha256_to_team.get(&details.sha256_hex).cloned())
+        });
+        let Some(team_id) = attributed_team else {
+            continue;
+        };
+        if let Ok(entry) = build_cached_cert_entry(
+            ce.certificate_id.clone(),
+            &der,
+            ce.certificate_type.clone(),
+            &team_id,
+            CertSource::AscIssued,
+            &[],
+            ce.cert_file.clone(),
+            ce.key_file.clone(),
+            ce.p12_file.clone(),
+            ce.p12_password_file.clone(),
+        ) {
+            let bucket = by_team.entry(team_id).or_default();
+            bucket
+                .certs
+                .retain(|c| c.sha256_fingerprint != entry.sha256_fingerprint && c.id != entry.id);
+            bucket.certs.push(entry);
+        }
+    }
+
+    // 3. Bucket attributed profiles by team ID.
+    for (pp, pm) in parsed_profiles {
+        by_team
+            .entry(pm.team_id.clone())
+            .or_default()
+            .profiles
+            .push((pp, pm));
+    }
+
+    Ok(by_team)
+}
+
 /// Resolve a complete, team-isolated signing certificate + per-bundle provisioning profiles
 /// strictly from `<cache_root>/<team_id>/manifest.json`.
 ///
@@ -961,6 +1082,23 @@ pub fn resolve_local_signing_bundle_simple(
 pub fn resolve_local_signing_bundle(
     req: &LocalSigningResolveRequest,
 ) -> Result<ResolvedSigningBundle> {
+    resolve_local_signing_bundle_inner(req, ResolveStoreMode::MigrateAndQuarantine)
+}
+
+/// Strictly read-only variant of [`resolve_local_signing_bundle`]: uses the exact same matching
+/// and validation rules over `<cache_root>/<team_id>/manifest.json` (and any pending legacy flat
+/// `<cache_root>/manifest.json` evaluated strictly in memory), while never creating directories or
+/// lock files, never migrating files, and never quarantining corrupt manifests on disk.
+pub fn resolve_local_signing_bundle_readonly(
+    req: &LocalSigningResolveRequest,
+) -> Result<ResolvedSigningBundle> {
+    resolve_local_signing_bundle_inner(req, ResolveStoreMode::ReadOnly)
+}
+
+fn resolve_local_signing_bundle_inner(
+    req: &LocalSigningResolveRequest,
+    mode: ResolveStoreMode,
+) -> Result<ResolvedSigningBundle> {
     if req.bundle_ids.is_empty() {
         bail!("resolve_local_signing_bundle requires at least one bundle_id");
     }
@@ -971,7 +1109,32 @@ pub fn resolve_local_signing_bundle(
         );
     }
 
-    let _ = migrate_legacy_flat_store(&req.cache_root)?;
+    let mut legacy_load_err: Option<anyhow::Error> = None;
+    let mut legacy_by_team: BTreeMap<String, LegacyTeamEntries> = match mode {
+        ResolveStoreMode::MigrateAndQuarantine => {
+            if let Err(e) = migrate_legacy_flat_store(&req.cache_root) {
+                if format!("{e:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT") {
+                    legacy_load_err = Some(e);
+                } else {
+                    return Err(e);
+                }
+            }
+            BTreeMap::new()
+        }
+        ResolveStoreMode::ReadOnly => {
+            if legacy_flat_store_pending(&req.cache_root) {
+                match load_legacy_flat_store_by_team_readonly(&req.cache_root) {
+                    Ok(map) => map,
+                    Err(e) => {
+                        legacy_load_err = Some(e);
+                        BTreeMap::new()
+                    }
+                }
+            } else {
+                BTreeMap::new()
+            }
+        }
+    };
 
     let team_id = match req
         .team_id
@@ -981,12 +1144,23 @@ pub fn resolve_local_signing_bundle(
     {
         Some(explicit) => sanitize_team_dir_name(explicit)?,
         None => {
-            let teams = list_cached_team_ids(&req.cache_root)?;
+            let mut teams = scan_cached_team_ids(&req.cache_root)?;
+            for legacy_team in legacy_by_team.keys() {
+                if !teams.contains(legacy_team) {
+                    teams.push(legacy_team.clone());
+                }
+            }
+            teams.sort();
             match teams.len() {
-                0 => bail!(
-                    "no cached Apple teams found under {}",
-                    req.cache_root.display()
-                ),
+                0 => {
+                    if let Some(err) = legacy_load_err {
+                        return Err(err);
+                    }
+                    bail!(
+                        "no cached Apple teams found under {}",
+                        req.cache_root.display()
+                    )
+                }
                 1 => teams.into_iter().next().unwrap(),
                 _ => {
                     return Err(AmbiguousTeamError {
@@ -998,13 +1172,42 @@ pub fn resolve_local_signing_bundle(
         }
     };
 
-    let manifest = load_team_manifest(&req.cache_root, &team_id)?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "no provisioning manifest cached for team '{team_id}' under {}",
-            req.cache_root.display()
-        )
-    })?;
-    if !manifest.team_id.is_empty() && manifest.team_id != team_id {
+    let legacy_entries = legacy_by_team.remove(&team_id);
+    let partitioned_manifest: Option<TeamProvisionManifest> = match mode {
+        ResolveStoreMode::MigrateAndQuarantine => Some(
+            load_team_manifest(&req.cache_root, &team_id)?.ok_or_else(|| {
+                legacy_load_err.take().unwrap_or_else(|| {
+                    anyhow::anyhow!(
+                        "no provisioning manifest cached for team '{team_id}' under {}",
+                        req.cache_root.display()
+                    )
+                })
+            })?,
+        ),
+        ResolveStoreMode::ReadOnly => match read_team_manifest(&req.cache_root, &team_id)? {
+            TeamManifestRead::Missing => {
+                if legacy_entries.is_none() {
+                    if let Some(err) = legacy_load_err {
+                        return Err(err);
+                    }
+                    bail!(
+                        "no provisioning manifest cached for team '{team_id}' under {}",
+                        req.cache_root.display()
+                    );
+                }
+                None
+            }
+            TeamManifestRead::Corrupt(path, parse_err) => bail!(
+                "XCLOOM-SIGN-MANIFEST-CORRUPT: provisioning manifest '{}' is corrupted ({parse_err}); left untouched in read-only mode",
+                path.display()
+            ),
+            TeamManifestRead::Loaded(m) => Some(*m),
+        },
+    };
+    if let Some(ref manifest) = partitioned_manifest
+        && !manifest.team_id.is_empty()
+        && manifest.team_id != team_id
+    {
         bail!(
             "manifest team_id '{}' does not match directory team '{team_id}'",
             manifest.team_id
@@ -1018,19 +1221,47 @@ pub fn resolve_local_signing_bundle(
         .unwrap_or_else(|| AscCertificateType::for_profile_channel(req.channel));
     let compat_types = cert_type.compatible_type_strings();
 
+    // Combine partitioned team certs (`base_dir = tdir`) with any in-memory pending legacy certs
+    // (`base_dir = req.cache_root`), mirroring `migrate_legacy_flat_store` deduplication.
+    let mut cert_sources: Vec<(PathBuf, CachedCertEntry)> = partitioned_manifest
+        .as_ref()
+        .map(|m| {
+            m.certs
+                .iter()
+                .cloned()
+                .map(|ce| (tdir.clone(), ce))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(ref leg) = legacy_entries {
+        for ce in &leg.certs {
+            cert_sources.retain(|(_, existing)| {
+                existing.sha256_fingerprint != ce.sha256_fingerprint && existing.id != ce.id
+            });
+            cert_sources.push((req.cache_root.clone(), ce.clone()));
+        }
+    }
+
     // Collect all matching, unexpired certificates strictly belonging to `team_id` in preference
     // order (exact type match first, then latest `not_after_unix`, deterministic tie-break on id),
     // then select `(cert, profiles)` jointly so a newer cert with no matching profile does not
     // shadow an older cert that already has valid cached profiles.
-    type CertCandidate<'a> = (bool, i64, &'a CachedCertEntry, Vec<u8>, Zeroizing<String>);
-    let mut cert_candidates: Vec<CertCandidate<'_>> = Vec::new();
-    for ce in &manifest.certs {
+    type CertCandidate = (
+        bool,
+        i64,
+        CachedCertEntry,
+        PathBuf,
+        Vec<u8>,
+        Zeroizing<String>,
+    );
+    let mut cert_candidates: Vec<CertCandidate> = Vec::new();
+    for (base_dir, ce) in cert_sources {
         let exact_type = ce.cert_type == cert_type.as_str();
         let compat_type = exact_type || compat_types.contains(&ce.cert_type.as_str());
         if !compat_type {
             continue;
         }
-        let Some((c_der, _pk, k_pem)) = load_cached_cert_key_and_der(&tdir, ce) else {
+        let Some((c_der, _pk, k_pem)) = load_cached_cert_key_and_der(&base_dir, &ce) else {
             continue;
         };
         let Ok(details) = extract_x509_cert_details(&c_der) else {
@@ -1053,10 +1284,13 @@ pub fn resolve_local_signing_bundle(
         if effective_not_after > 0 && effective_not_after <= now {
             continue;
         }
-        cert_candidates.push((exact_type, effective_not_after, ce, c_der, k_pem));
+        cert_candidates.push((exact_type, effective_not_after, ce, base_dir, c_der, k_pem));
     }
 
     if cert_candidates.is_empty() {
+        if let Some(err) = legacy_load_err {
+            return Err(err);
+        }
         bail!(
             "no valid unexpired {} certificate cached for team '{team_id}' in {}",
             cert_type.as_str(),
@@ -1069,16 +1303,26 @@ pub fn resolve_local_signing_bundle(
             .then_with(|| a.2.id.cmp(&b.2.id))
     });
 
-    // Load all candidate profiles belonging strictly to `<cache_root>/<team_id>/`.
+    // Load all candidate profiles belonging strictly to `<cache_root>/<team_id>/` (plus any
+    // team-attributed legacy profiles in read-only mode).
     let mut loaded_profiles: Vec<(PathBuf, ProvisioningProfileMeta)> = Vec::new();
     let mut seen_paths = std::collections::BTreeSet::new();
-    for pe in manifest.profiles.values() {
-        let pp = tdir.join(&pe.profile_file);
-        if pp.is_file()
-            && seen_paths.insert(pp.clone())
-            && let Ok(pm) = ProvisioningProfileMeta::from_file(&pp)
-        {
-            loaded_profiles.push((pp, pm));
+    if let Some(ref manifest) = partitioned_manifest {
+        for pe in manifest.profiles.values() {
+            let pp = tdir.join(&pe.profile_file);
+            if pp.is_file()
+                && seen_paths.insert(pp.clone())
+                && let Ok(pm) = ProvisioningProfileMeta::from_file(&pp)
+            {
+                loaded_profiles.push((pp, pm));
+            }
+        }
+    }
+    if let Some(leg) = legacy_entries {
+        for (pp, pm) in leg.profiles {
+            if seen_paths.insert(pp.clone()) {
+                loaded_profiles.push((pp, pm));
+            }
         }
     }
     if let Ok(entries) = fs::read_dir(&tdir) {
@@ -1108,8 +1352,11 @@ pub fn resolve_local_signing_bundle(
     let total_cert_candidates = cert_candidates.len();
     let mut first_candidate_err: Option<anyhow::Error> = None;
 
-    for (_, cert_not_after, cert_entry_ref, cert_der, key_pem) in cert_candidates {
+    for (_, cert_not_after, cert_entry_ref, base_dir, cert_der, key_pem) in cert_candidates {
         let mut warnings = Vec::new();
+        if let Some(ref err) = legacy_load_err {
+            warnings.push(format!("{err}"));
+        }
         let mut needs_refresh = false;
 
         if cert_not_after > 0 && cert_not_after < now.saturating_add(EXPIRY_REFRESH_MARGIN_SECS) {
@@ -1254,19 +1501,22 @@ pub fn resolve_local_signing_bundle(
         let key_path = if cert_entry.key_file.trim().is_empty() {
             PathBuf::new()
         } else {
-            tdir.join(&cert_entry.key_file)
+            base_dir.join(&cert_entry.key_file)
         };
         let p12_path = if cert_entry.p12_file.trim().is_empty() {
             PathBuf::new()
         } else {
-            tdir.join(&cert_entry.p12_file)
+            base_dir.join(&cert_entry.p12_file)
         };
         return Ok(ResolvedSigningBundle {
             team_id,
-            cert_path: tdir.join(&cert_entry.cert_file),
+            cert_path: base_dir.join(&cert_entry.cert_file),
             key_path,
             p12_path,
-            p12_password_path: cert_entry.p12_password_file.as_ref().map(|f| tdir.join(f)),
+            p12_password_path: cert_entry
+                .p12_password_file
+                .as_ref()
+                .map(|f| base_dir.join(f)),
             cert_entry,
             cert_der,
             key_pem: Zeroizing::new(key_pem.to_string()),
@@ -1413,7 +1663,336 @@ pub(crate) fn try_load_cached_signing_assets_inner(
             reused_existing_cert: true,
             revoked_certificate_ids: Vec::new(),
             synced_capabilities_by_bundle_id: BTreeMap::new(),
+            warnings: Vec::new(),
+            manual_checklist: Vec::new(),
+            dev_discovery: None,
         },
         resolved.warnings,
     )))
+}
+
+/// Outcome of matching a cached signing certificate in `<cache_root>/<team>/` against an explicit
+/// `--profile` file without consulting the macOS Keychain.
+pub enum ExplicitProfileStoreLookup {
+    Matched {
+        team_id: String,
+        material: SigningMaterial,
+    },
+    Mismatched {
+        detail: String,
+    },
+    /// Read-only probe encountered a pending legacy flat store or corrupt manifest and deferred
+    /// without mutating disk so the authoritative signing resolver fails closed.
+    ReadOnlyDefer,
+    Missing,
+}
+
+fn safe_store_rel_path(team_dir: &Path, raw_name: &str) -> Option<PathBuf> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || !p
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(team_dir.join(p))
+}
+
+fn read_cached_cert_leaf_der(team_dir: &Path, ce: &CachedCertEntry) -> Option<Vec<u8>> {
+    let cert_path = safe_store_rel_path(team_dir, &ce.cert_file).unwrap_or_default();
+    let key_path = safe_store_rel_path(team_dir, &ce.key_file).unwrap_or_default();
+    let p12_path = safe_store_rel_path(team_dir, &ce.p12_file).unwrap_or_default();
+    let p12_pw_path = ce
+        .p12_password_file
+        .as_deref()
+        .and_then(|f| safe_store_rel_path(team_dir, f));
+    if !(key_path.is_file() || p12_path.is_file()) {
+        return None;
+    }
+    if cert_path.is_file() {
+        let raw = fs::read(&cert_path).ok()?;
+        return parse_certificates_pem_or_der(&raw)
+            .ok()
+            .and_then(|certs| certs.into_iter().next());
+    }
+    load_signing_material_from_store_paths(
+        &cert_path,
+        &key_path,
+        &p12_path,
+        p12_pw_path.as_deref(),
+        None,
+    )
+    .ok()
+    .and_then(|mat| match mat {
+        SigningMaterial::Certificate { certs_der, .. } => certs_der.into_iter().next(),
+        SigningMaterial::AdHoc => None,
+    })
+}
+
+fn match_cached_cert_for_explicit_profile_inner(
+    cache_root: &Path,
+    team_hint: Option<&str>,
+    explicit_profile: &ProvisioningProfileMeta,
+    read_only: bool,
+) -> Result<ExplicitProfileStoreLookup> {
+    if !cache_root.is_dir() {
+        return Ok(ExplicitProfileStoreLookup::Missing);
+    }
+    if read_only {
+        if legacy_flat_store_pending(cache_root) {
+            return Ok(ExplicitProfileStoreLookup::ReadOnlyDefer);
+        }
+    } else {
+        let _ = migrate_legacy_flat_store(cache_root)?;
+    }
+
+    let team_id = match team_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!explicit_profile.team_id.trim().is_empty()).then_some(explicit_profile.team_id.trim())
+        }) {
+        Some(t) => t.to_string(),
+        None => {
+            let teams = if read_only {
+                scan_cached_team_ids(cache_root)?
+            } else {
+                list_cached_team_ids(cache_root)?
+            };
+            match teams.len() {
+                0 => return Ok(ExplicitProfileStoreLookup::Missing),
+                1 => teams.into_iter().next().unwrap(),
+                _ => {
+                    return Err(AmbiguousTeamError {
+                        cached_team_ids: teams,
+                    }
+                    .into());
+                }
+            }
+        }
+    };
+
+    let manifest = if read_only {
+        match read_team_manifest(cache_root, &team_id)? {
+            TeamManifestRead::Missing => return Ok(ExplicitProfileStoreLookup::Missing),
+            TeamManifestRead::Corrupt(_, _) => {
+                return Ok(ExplicitProfileStoreLookup::ReadOnlyDefer)
+            }
+            TeamManifestRead::Loaded(m) => *m,
+        }
+    } else {
+        let Some(m) = load_team_manifest(cache_root, &team_id)? else {
+            return Ok(ExplicitProfileStoreLookup::Missing);
+        };
+        m
+    };
+    if !manifest.team_id.is_empty() && manifest.team_id != team_id {
+        bail!(
+            "manifest team_id '{}' does not match directory team '{team_id}'",
+            manifest.team_id
+        );
+    }
+
+    let tdir = cache_root.join(&team_id);
+    let now = unix_now_secs();
+    let cert_type = AscCertificateType::for_profile_channel(explicit_profile.profile_channel);
+    let compat_types = cert_type.compatible_type_strings();
+
+    type MatchedCertEntry<'a> = (bool, i64, &'a CachedCertEntry);
+    let mut matched_entries: Vec<MatchedCertEntry<'_>> = Vec::new();
+    let mut mismatched_fps: Vec<String> = Vec::new();
+
+    for ce in &manifest.certs {
+        let exact_type = ce.cert_type == cert_type.as_str();
+        let compat_type = exact_type || compat_types.contains(&ce.cert_type.as_str());
+        if !compat_type {
+            continue;
+        }
+        if !ce.team_id.is_empty() && ce.team_id != team_id {
+            continue;
+        }
+        let Some(c_der) = read_cached_cert_leaf_der(&tdir, ce) else {
+            continue;
+        };
+        let Ok(details) = extract_x509_cert_details(&c_der) else {
+            continue;
+        };
+        if let Some(ref cert_ou_team) = details.team_id
+            && cert_ou_team != &team_id
+        {
+            continue;
+        }
+        let effective_not_after = if details.not_after_unix > 0 {
+            details.not_after_unix
+        } else {
+            ce.not_after_unix
+        };
+        if effective_not_after > 0 && effective_not_after <= now {
+            continue;
+        }
+        if explicit_profile.contains_cert_sha256(&details.sha256_hex) {
+            matched_entries.push((exact_type, effective_not_after, ce));
+        } else {
+            mismatched_fps.push(details.sha256_hex);
+        }
+    }
+
+    matched_entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+
+    for (_, _, ce) in matched_entries {
+        let cert_path = safe_store_rel_path(&tdir, &ce.cert_file).unwrap_or_default();
+        let key_path = safe_store_rel_path(&tdir, &ce.key_file).unwrap_or_default();
+        let p12_path = safe_store_rel_path(&tdir, &ce.p12_file).unwrap_or_default();
+        let p12_pw_path = ce
+            .p12_password_file
+            .as_deref()
+            .and_then(|f| safe_store_rel_path(&tdir, f));
+        if let Ok(mat) = load_signing_material_from_store_paths(
+            &cert_path,
+            &key_path,
+            &p12_path,
+            p12_pw_path.as_deref(),
+            None,
+        ) {
+            let leaf_ok = match &mat {
+                SigningMaterial::Certificate { certs_der, .. } => certs_der
+                    .first()
+                    .is_some_and(|leaf| explicit_profile.contains_cert_der(leaf)),
+                SigningMaterial::AdHoc => false,
+            };
+            if leaf_ok {
+                return Ok(ExplicitProfileStoreLookup::Matched {
+                    team_id,
+                    material: mat,
+                });
+            }
+        }
+    }
+
+    if !mismatched_fps.is_empty() {
+        return Ok(ExplicitProfileStoreLookup::Mismatched {
+            detail: format!(
+                "cached signing certificate(s) for team '{team_id}' ({}) are not listed in explicit provisioning profile '{}' DeveloperCertificates",
+                mismatched_fps.join(", "),
+                explicit_profile.name
+            ),
+        });
+    }
+    Ok(ExplicitProfileStoreLookup::Missing)
+}
+
+/// Authoritative lookup of a cached signing certificate in `cache_root` matching `explicit_profile`.
+pub fn match_cached_cert_for_explicit_profile(
+    cache_root: &Path,
+    team_hint: Option<&str>,
+    explicit_profile: &ProvisioningProfileMeta,
+) -> Result<ExplicitProfileStoreLookup> {
+    match_cached_cert_for_explicit_profile_inner(cache_root, team_hint, explicit_profile, false)
+}
+
+/// Strictly read-only variant of [`match_cached_cert_for_explicit_profile`] (never migrates or
+/// quarantines manifests on disk).
+pub fn match_cached_cert_for_explicit_profile_readonly(
+    cache_root: &Path,
+    team_hint: Option<&str>,
+    explicit_profile: &ProvisioningProfileMeta,
+) -> Result<ExplicitProfileStoreLookup> {
+    match_cached_cert_for_explicit_profile_inner(cache_root, team_hint, explicit_profile, true)
+}
+
+/// Strictly read-only check whether `cache_root` contains at least one unexpired signing
+/// certificate and matching cached provisioning profile (by cert SHA-256) for `team_hint`
+/// across `channels`. Returns `true` without mutating disk when a pending legacy store,
+/// ambiguous multi-team cache, or corrupt manifest needs the authoritative resolver to run.
+pub fn provisioning_cache_has_usable_cert_readonly(
+    cache_root: &Path,
+    team_hint: Option<&str>,
+    channels: &[ProfileChannel],
+) -> bool {
+    if !cache_root.is_dir() {
+        return false;
+    }
+    if legacy_flat_store_pending(cache_root) {
+        return true;
+    }
+    let team_id = match team_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => match scan_cached_team_ids(cache_root) {
+            Ok(teams) if teams.is_empty() => return false,
+            Ok(mut teams) if teams.len() == 1 => teams.remove(0),
+            Ok(_) | Err(_) => return true,
+        },
+    };
+    let manifest = match read_team_manifest(cache_root, &team_id) {
+        Ok(TeamManifestRead::Missing) => return false,
+        Ok(TeamManifestRead::Corrupt(_, _)) | Err(_) => return true,
+        Ok(TeamManifestRead::Loaded(m)) => *m,
+    };
+    let tdir = cache_root.join(&team_id);
+    let now = unix_now_secs();
+    for &ch in channels {
+        let cert_type = AscCertificateType::for_profile_channel(ch);
+        let compat_types = cert_type.compatible_type_strings();
+        let mut usable_cert_fps: Vec<String> = Vec::new();
+        for ce in &manifest.certs {
+            let compat =
+                ce.cert_type == cert_type.as_str() || compat_types.contains(&ce.cert_type.as_str());
+            if !compat || (!ce.team_id.is_empty() && ce.team_id != team_id) {
+                continue;
+            }
+            let Some(c_der) = read_cached_cert_leaf_der(&tdir, ce) else {
+                continue;
+            };
+            let Ok(details) = extract_x509_cert_details(&c_der) else {
+                continue;
+            };
+            if let Some(ref cert_ou_team) = details.team_id
+                && cert_ou_team != &team_id
+            {
+                continue;
+            }
+            let not_after = if details.not_after_unix > 0 {
+                details.not_after_unix
+            } else {
+                ce.not_after_unix
+            };
+            if not_after > 0 && not_after <= now {
+                continue;
+            }
+            usable_cert_fps.push(details.sha256_hex);
+        }
+        if usable_cert_fps.is_empty() {
+            continue;
+        }
+        let has_matching_profile = manifest.profiles.values().any(|pe| {
+            if pe.profile_channel != ch {
+                return false;
+            }
+            if pe.expiration_unix > 0 && pe.expiration_unix <= now {
+                return false;
+            }
+            let Some(pp) = safe_store_rel_path(&tdir, &pe.profile_file) else {
+                return false;
+            };
+            pp.is_file()
+                && usable_cert_fps.iter().any(|fp| {
+                    pe.cert_sha256s
+                        .iter()
+                        .any(|pfp| pfp.eq_ignore_ascii_case(fp))
+                })
+        });
+        if has_matching_profile {
+            return true;
+        }
+    }
+    false
 }

@@ -12,9 +12,10 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use xcloom_core::fs_safe::read_bounded_regular_bytes;
 
 const PLUTIL_BIN: &str = "/usr/bin/plutil";
 const PLUTIL_CACHE_SUBDIR: &str = "plutil-pbxproj-v1";
@@ -23,42 +24,8 @@ const PLUTIL_CACHE_SUBDIR: &str = "plutil-pbxproj-v1";
 pub const MAX_PBXPROJ_BYTES: usize = 64 * 1024 * 1024;
 
 fn read_pbxproj_bytes_bounded(pbxproj_path: &Path) -> Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(pbxproj_path)
-        .with_context(|| format!("stat {}", pbxproj_path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "refusing to read symlinked project.pbxproj at {}",
-            pbxproj_path.display()
-        );
-    }
-    if !meta.file_type().is_file() {
-        bail!(
-            "project.pbxproj path is not a regular file: {}",
-            pbxproj_path.display()
-        );
-    }
-    if meta.len() > MAX_PBXPROJ_BYTES as u64 {
-        bail!(
-            "project.pbxproj '{}' exceeds {} byte limit ({} bytes)",
-            pbxproj_path.display(),
-            MAX_PBXPROJ_BYTES,
-            meta.len()
-        );
-    }
-    let file = fs::File::open(pbxproj_path)
-        .with_context(|| format!("opening {}", pbxproj_path.display()))?;
-    let mut raw_bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
-    file.take(MAX_PBXPROJ_BYTES as u64 + 1)
-        .read_to_end(&mut raw_bytes)
-        .with_context(|| format!("reading {}", pbxproj_path.display()))?;
-    if raw_bytes.len() > MAX_PBXPROJ_BYTES {
-        bail!(
-            "project.pbxproj '{}' exceeds {} byte limit",
-            pbxproj_path.display(),
-            MAX_PBXPROJ_BYTES
-        );
-    }
-    Ok(raw_bytes)
+    read_bounded_regular_bytes(pbxproj_path, MAX_PBXPROJ_BYTES as u64, None)
+        .map_err(|err| err.into_anyhow("project.pbxproj", pbxproj_path, None, None))
 }
 
 /// Convert a JSON value emitted by `/usr/bin/plutil -convert json` into a [`PbxValue`] AST
@@ -160,11 +127,42 @@ fn parse_pbxproj_via_plutil_cached_bytes(
             plutil.display()
         );
     }
-    let out = Command::new(plutil)
-        .args(["-convert", "json", "-o", "-"])
-        .arg(pbxproj_path)
-        .output()
-        .with_context(|| format!("running plutil -convert json on {}", pbxproj_path.display()))?;
+    let mut child = Command::new(plutil)
+        .args(["-convert", "json", "-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "spawning plutil -convert json for {}",
+                pbxproj_path.display()
+            )
+        })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        anyhow::anyhow!(
+            "plutil stdin pipe unavailable for {}",
+            pbxproj_path.display()
+        )
+    })?;
+    let (write_res, out_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            let res = stdin.write_all(raw_bytes);
+            drop(stdin);
+            res
+        });
+        let out_res = child.wait_with_output();
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("plutil stdin writer thread panicked")));
+        (write_res, out_res)
+    });
+    let out = out_res.with_context(|| {
+        format!(
+            "waiting for plutil -convert json on {}",
+            pbxproj_path.display()
+        )
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
@@ -174,6 +172,12 @@ fn parse_pbxproj_via_plutil_cached_bytes(
             stderr.trim()
         );
     }
+    write_res.with_context(|| {
+        format!(
+            "writing project.pbxproj bytes to plutil stdin for {}",
+            pbxproj_path.display()
+        )
+    })?;
     let json: JsonValue = serde_json::from_slice(&out.stdout)
         .with_context(|| format!("parsing plutil JSON output for {}", pbxproj_path.display()))?;
     let pbx = json_value_to_pbx_value(&json)?;
@@ -279,7 +283,8 @@ pub(crate) fn parse_pbxproj_root_ref_with_plutil_fallback<'a>(
         Ok(root) if root.as_dict().is_some() => Ok(root),
         first_res => {
             if cfg!(target_os = "macos")
-                && let Some(path) = pbxproj_path.filter(|p| p.is_file())
+                && raw.len() <= MAX_PBXPROJ_BYTES
+                && let Some(path) = pbxproj_path
             {
                 let owned_default = if cache_dir.is_none() {
                     default_plutil_cache_dir()
@@ -287,7 +292,8 @@ pub(crate) fn parse_pbxproj_root_ref_with_plutil_fallback<'a>(
                     None
                 };
                 let eff_cache = cache_dir.or(owned_default.as_deref());
-                if let Ok((pbx, _)) = parse_pbxproj_via_plutil_cached(path, eff_cache)
+                if let Ok((pbx, _)) =
+                    parse_pbxproj_via_plutil_cached_bytes(path, raw.as_bytes(), eff_cache)
                     && pbx.as_dict().is_some()
                 {
                     return Ok(PbxValueRef::from_owned(pbx));
@@ -317,10 +323,12 @@ pub fn crosscheck_pbxproj_with_plutil(
     pbxproj_path: &Path,
     cache_dir: Option<&Path>,
 ) -> Result<bool> {
-    let raw = fs::read_to_string(pbxproj_path)
-        .with_context(|| format!("reading {}", pbxproj_path.display()))?;
+    let raw_bytes = read_pbxproj_bytes_bounded(pbxproj_path)?;
+    let raw = String::from_utf8(raw_bytes)
+        .with_context(|| format!("non-UTF8 project.pbxproj '{}'", pbxproj_path.display()))?;
     let rust_root = OpenStepParser::new(&raw).parse_root()?;
-    let (plutil_root, _) = parse_pbxproj_via_plutil_cached(pbxproj_path, cache_dir)?;
+    let (plutil_root, _) =
+        parse_pbxproj_via_plutil_cached_bytes(pbxproj_path, raw.as_bytes(), cache_dir)?;
     let rust_root_id = rust_root.get_str("rootObject");
     let plutil_root_id = plutil_root.get_str("rootObject");
     if rust_root_id != plutil_root_id {
@@ -524,5 +532,128 @@ mod tests {
         let err = parse_pbxproj_file_with_plutil_fallback(&link, None)
             .expect_err("symlinked pbxproj must be refused");
         assert!(err.to_string().contains("symlink"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pbxproj_file_fallback_rejects_fifo_and_oversized() {
+        use std::time::Duration;
+        use xcloom_test_support::{hang_guard, mkfifo};
+
+        let td = tempfile::tempdir().unwrap();
+        let fifo = td.path().join("fifo.pbxproj");
+        mkfifo(&fifo);
+
+        let fp = fifo.clone();
+        let err = hang_guard(
+            Duration::from_secs(30),
+            "parse_pbxproj_file_with_plutil_fallback on FIFO",
+            move || {
+                parse_pbxproj_file_with_plutil_fallback(&fp, None).map_err(|e| format!("{e:#}"))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("refusing non-regular project.pbxproj"),
+            "{err}"
+        );
+
+        let big = td.path().join("big.pbxproj");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len((MAX_PBXPROJ_BYTES as u64) + 1)
+            .unwrap();
+        let big_err = format!(
+            "{:#}",
+            parse_pbxproj_file_with_plutil_fallback(&big, None).unwrap_err()
+        );
+        assert!(
+            big_err.contains("refusing oversized project.pbxproj"),
+            "{big_err}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plutil_pipes_already_read_bytes_via_stdin_without_reopening_path() {
+        use std::time::Duration;
+        use xcloom_test_support::{hang_guard, mkfifo};
+
+        let td = tempfile::tempdir().unwrap();
+        let cache = td.path().join("cas");
+        // Point `pbxproj_path` at a live FIFO with no writer: if `plutil` ever reopened the
+        // filesystem path instead of reading `raw_bytes` from stdin, it would hang or fail.
+        let fifo_path = td.path().join("toctou.pbxproj");
+        mkfifo(&fifo_path);
+
+        let xml_pbx = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>archiveVersion</key><string>1</string>
+    <key>objectVersion</key><string>56</string>
+    <key>rootObject</key><string>STDIN_PROJ</string>
+    <key>objects</key>
+    <dict>
+        <key>STDIN_PROJ</key>
+        <dict>
+            <key>isa</key><string>PBXProject</string>
+            <key>targets</key><array/>
+        </dict>
+    </dict>
+</dict>
+</plist>
+"#;
+        let fp = fifo_path.clone();
+        let cp = cache.clone();
+        let (pbx, hit) = hang_guard(
+            Duration::from_secs(30),
+            "parse_pbxproj_via_plutil_cached_bytes on FIFO path with XML bytes",
+            move || parse_pbxproj_via_plutil_cached_bytes(&fp, xml_pbx, Some(&cp)),
+        )
+        .expect("plutil must parse piped XML bytes without reopening pbxproj_path");
+        assert!(!hit);
+        assert_eq!(pbx.get_str("rootObject"), Some("STDIN_PROJ"));
+
+        // Also exercise binary1 plist bytes (non-UTF-8) piped via stdin against the same FIFO path.
+        let xml_tmp = td.path().join("src.xml.pbxproj");
+        let bin_tmp = td.path().join("src.bin.pbxproj");
+        fs::write(&xml_tmp, xml_pbx).unwrap();
+        let status = Command::new(PLUTIL_BIN)
+            .args(["-convert", "binary1", "-o"])
+            .arg(&bin_tmp)
+            .arg(&xml_tmp)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bin_bytes = fs::read(&bin_tmp).unwrap();
+        assert!(bin_bytes.starts_with(b"bplist00"));
+
+        let fp2 = fifo_path.clone();
+        let cp2 = cache.clone();
+        let (bin_pbx, bin_hit) = hang_guard(
+            Duration::from_secs(30),
+            "parse_pbxproj_via_plutil_cached_bytes on FIFO path with binary1 bytes",
+            move || parse_pbxproj_via_plutil_cached_bytes(&fp2, &bin_bytes, Some(&cp2)),
+        )
+        .expect("plutil must parse piped binary1 bytes without reopening pbxproj_path");
+        assert!(!bin_hit);
+        assert_eq!(bin_pbx.get_str("rootObject"), Some("STDIN_PROJ"));
+
+        // Malformed bytes must surface plutil's failure cleanly (not hang or mask stderr).
+        let fp3 = fifo_path.clone();
+        let bad_err = hang_guard(
+            Duration::from_secs(30),
+            "parse_pbxproj_via_plutil_cached_bytes on malformed bytes",
+            move || {
+                parse_pbxproj_via_plutil_cached_bytes(&fp3, b"not a valid plist {{{", None)
+                    .map_err(|e| format!("{e:#}"))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            bad_err.contains("plutil -convert json failed"),
+            "expected plutil stderr failure, got: {bad_err}"
+        );
     }
 }

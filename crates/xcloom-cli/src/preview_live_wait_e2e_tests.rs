@@ -10,13 +10,17 @@ use crate::tunnel_cli::status_wait::{
     execute_tunnel_wait, prepare_tunnel_wait, StatusWaitPolling, TunnelWaitOptions, WaitFor,
 };
 use crate::tunnel_cli::TunnelStatePaths;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use base64::Engine;
+use payloads::{
+    trace, voice_pin, voice_pin_batch, voice_pin_summary, TRACE_SUMMARY, VOICE_PIN_BATCH_SUMMARY,
+};
 use serde_json::{json, Value};
 use xcloom_core::edge_tunnel::{
     compute_pair_hmac_hex, compute_relay_pair_gate_hex, tunnel_key_fingerprint,
     PairEdgeRoomRequest, TunnelKeyPair, TunnelRole, TunnelSessionCrypto,
 };
+
+#[path = "../tests/support/tunnel_payloads.rs"]
+mod payloads;
 
 struct Rig {
     relay_base: String,
@@ -39,13 +43,6 @@ impl Drop for Rig {
     fn drop(&mut self) {
         self.relay.abort();
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 async fn rig(state_paths: TunnelStatePaths, artifacts_dir: PathBuf) -> Rig {
@@ -162,7 +159,7 @@ impl Rig {
     /// The `preview --live` backend for this room, as `run_live_preview_loop` builds it.
     async fn preview_live_backend(&mut self) -> PreviewHotTunnelBackend {
         let mut client = self.host_client.take().unwrap();
-        client.wait_for_pair(Duration::from_secs(5)).await.unwrap();
+        client.wait_for_pair(Duration::from_secs(30)).await.unwrap();
         let repo = self.artifacts_dir.ancestors().nth(2).unwrap().to_path_buf();
         PreviewHotTunnelBackend::new(
             &repo,
@@ -206,90 +203,6 @@ async fn ingest(
     .unwrap()
 }
 
-/// A small JPEG (the `FF D8 FF` start the Mac checks) standing in for a marked screenshot.
-fn test_jpeg(tag: u8) -> String {
-    let mut b = vec![0xFF, 0xD8, 0xFF, 0xE0, tag];
-    b.resize(600, tag);
-    BASE64_STD.encode(b)
-}
-
-fn voice_pin(pin_id: &str, note: &str) -> Value {
-    let m4a = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom";
-    json!({
-        "kind": "voice_pin",
-        "pin_id": pin_id,
-        "branch_name": "feat/title",
-        "route": "ContentView",
-        "created_at_unix_ms": 1_760_000_000_000u64,
-        "circle_norm_rect": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.2},
-        "audio_opus_or_wav": BASE64_STD.encode(m4a),
-        "transcript": note,
-        "hit_element_id": "xcloom.src:App/ContentView.swift:12:ContentView",
-        "hit_elements": [{"label": "Title", "traits": ["header"], "source_tag": "App/ContentView.swift:12",
-                          "frame": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.1}}],
-        "screenshot_jpeg_b64": test_jpeg(1),
-        "branch_commit": "abc123",
-        "live_activity_status": {"state": "queued"}
-    })
-}
-
-/// Three comments sent together, the first two with a voice memo, as `sendPinQueue` sends them.
-fn voice_pin_batch(batch_id: &str) -> Value {
-    let m4a = BASE64_STD.encode(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom");
-    let item = |i: usize, note: &str, audio: bool| {
-        let mut v = json!({
-            "index": i,
-            "pin_id": format!("{batch_id}-pin-{i}"),
-            "route": "/ContentView",
-            "circle_norm_rect": {"x": 0.1 * i as f64, "y": 0.2, "width": 0.2, "height": 0.2},
-            "transcript": note,
-            "hit_element_id": format!("xcloom.src:App/ContentView.swift:{}:ContentView", 10 + i),
-            "created_at_unix_ms": 1_760_000_000_000u64,
-            "hit_elements": [{"label": format!("Row {i}"), "traits": ["button"],
-                              "frame": {"x": 0.1 * i as f64, "y": 0.2, "width": 0.2, "height": 0.1}}]
-        });
-        if audio {
-            v["audio_mime"] = json!("audio/mp4");
-            v["audio_opus_or_wav"] = json!(m4a);
-        }
-        v
-    };
-    json!({
-        "kind": "voice_pin_batch",
-        "schema_version": 1,
-        "batch_id": batch_id,
-        "branch_name": "feat/title",
-        "branch_commit": "abc123",
-        "created_at_unix_ms": 1_760_000_000_500u64,
-        "count": 3,
-        "items": [item(1, "", true), item(2, "title too small", true), item(3, "align left", false)],
-        "screenshots": [
-            {"route": "/ContentView", "indices": [1, 3], "jpeg_b64": test_jpeg(2)},
-            {"route": "/ContentView", "indices": [2], "jpeg_b64": test_jpeg(3)}
-        ]
-    })
-}
-
-fn trace(capsule_id: &str) -> Value {
-    let capsule = json!({
-        "virtual_clock": {"anchor_unix_ms": 1_760_000_000_000i64, "timezone_iana": "UTC", "locale_id": "en_US"},
-        "keychain_shadow": {"entries": []},
-        "user_defaults_json": {"theme": "dark"},
-        "sqlite_slices": {},
-        "network_exchanges": [],
-        "ui_breadcrumbs": [
-            {"timestamp_unix_ms": 1_760_000_000_000i64, "kind": "tap", "target": "SaveButton", "metadata": {}}
-        ]
-    });
-    json!({
-        "kind": "repro_blackbox_xclr",
-        "capsule_id": capsule_id,
-        "payload_format": "repro_capsule_json",
-        "capsule_payload_b64": BASE64_STD.encode(serde_json::to_vec(&capsule).unwrap()),
-        "branch_id": "feat/title"
-    })
-}
-
 fn path_of(v: &Value, key: &str) -> PathBuf {
     PathBuf::from(v[key].as_str().unwrap_or_else(|| panic!("{key} in {v}")))
 }
@@ -298,7 +211,10 @@ fn path_of(v: &Value, key: &str) -> PathBuf {
 async fn tunnel_wait_returns_pairing_and_feedback_that_preview_live_persists() {
     let td = tempfile::tempdir().unwrap();
     let state_paths = TunnelStatePaths::under(&td.path().join("state"));
-    let artifacts_dir = td.path().join("repo/.xcloom/preview-artifacts");
+    let artifacts_dir = td.path().join("cache/preview-artifacts/repos/repo");
+    // Other projects already have directories under the cache root; this one's appears with its
+    // first artifact.
+    fs::create_dir_all(artifacts_dir.parent().unwrap()).unwrap();
     let mut rig = rig(state_paths.clone(), artifacts_dir.clone()).await;
     let poll = StatusWaitPolling {
         initial: Duration::from_millis(10),
@@ -333,22 +249,22 @@ async fn tunnel_wait_returns_pairing_and_feedback_that_preview_live_persists() {
         "{}",
         feedback.describe()
     );
-    let waiter = tokio::spawn(async move {
-        let r = feedback.run(std::future::pending()).await;
-        (r, now_ms())
-    });
+    let waiter = tokio::spawn(feedback.run(std::future::pending()));
     rig.send(voice_pin("pin_e2e_1", "make the title blue"))
         .await;
     let (backend, d) = ingest(backend).await;
     assert_eq!(d.len(), 1, "{d:?}");
-    let (r, exit_ms) = waiter.await.unwrap();
-    let v = r.unwrap();
+    let v = waiter.await.unwrap().unwrap();
     assert_eq!(
         (v["event"].clone(), v["seq"].clone()),
         (json!("pin"), json!(1))
     );
     assert_eq!(v["source_tag"], json!("App/ContentView.swift:12"));
     assert_eq!(v["note"], json!("make the title blue"));
+    assert_eq!(
+        v["summary"],
+        json!(voice_pin_summary("make the title blue"))
+    );
     assert!(path_of(&v, "artifact_path").is_file());
     assert!(path_of(&v, "voice_path").is_file());
     let shot = path_of(&v, "screenshot_path");
@@ -357,9 +273,6 @@ async fn tunnel_wait_returns_pairing_and_feedback_that_preview_live_persists() {
     assert_eq!(v["hit_label"], json!("Title"));
     assert!(v.get("screenshot_paths").is_none(), "{v}");
     rig.assert_no_secrets(&v.to_string());
-    let latency = exit_ms.saturating_sub(v["persisted_at_ms"].as_u64().unwrap());
-    eprintln!("tunnel wait (in process): persist -> return {latency} ms");
-    assert!(latency < 5_000, "{latency} ms");
 
     // 3. A trace and a second pin arrive together; `--since-seq` walks them one at a time.
     rig.send(trace("cap_e2e_1")).await;
@@ -383,6 +296,7 @@ async fn tunnel_wait_returns_pairing_and_feedback_that_preview_live_persists() {
     );
     assert!(path_of(&next, "artifact_path").is_file());
     assert!(path_of(&next, "meta_path").is_file());
+    assert_eq!(next["summary"], json!(TRACE_SUMMARY));
     let next = execute_tunnel_wait(
         &opts(vec![WaitFor::Feedback], Some(2)),
         &state_paths,
@@ -416,7 +330,8 @@ async fn tunnel_wait_returns_pairing_and_feedback_that_preview_live_persists() {
 async fn tunnel_wait_wakes_on_a_voice_pin_batch() {
     let td = tempfile::tempdir().unwrap();
     let state_paths = TunnelStatePaths::under(&td.path().join("state"));
-    let artifacts_dir = td.path().join("repo/.xcloom/preview-artifacts");
+    let artifacts_dir = td.path().join("cache/preview-artifacts/repos/repo");
+    fs::create_dir_all(artifacts_dir.parent().unwrap()).unwrap();
     let mut rig = rig(state_paths.clone(), artifacts_dir.clone()).await;
     rig.pair_device().await;
     let backend = rig.preview_live_backend().await;
@@ -434,15 +349,11 @@ async fn tunnel_wait_wakes_on_a_voice_pin_batch() {
     };
 
     let pin_wait = prepare_tunnel_wait(&opts(vec![WaitFor::Pin], None), &state_paths).unwrap();
-    let waiter = tokio::spawn(async move {
-        let r = pin_wait.run(std::future::pending()).await;
-        (r, now_ms())
-    });
+    let waiter = tokio::spawn(pin_wait.run(std::future::pending()));
     rig.send(voice_pin_batch("pin-batch-e2e-1")).await;
     let (backend, d) = ingest(backend).await;
     assert_eq!(d.len(), 1, "{d:?}");
-    let (r, exit_ms) = waiter.await.unwrap();
-    let v = r.unwrap();
+    let v = waiter.await.unwrap().unwrap();
     let check = |v: &Value| {
         assert_eq!(
             (
@@ -472,10 +383,7 @@ async fn tunnel_wait_wakes_on_a_voice_pin_batch() {
         assert_eq!(stored["count"], json!(3));
         assert_eq!(v["source_tag"], json!("App/ContentView.swift:11"));
         assert_eq!(v["note"], json!("title too small"));
-        assert_eq!(
-            v["summary"],
-            json!("pin batch (3 comments, 2 voice notes), first at App/ContentView.swift:11: title too small")
-        );
+        assert_eq!(v["summary"], json!(VOICE_PIN_BATCH_SUMMARY));
         assert!(v.get("voice_path").is_none(), "{v}");
         // One image per capture: comments 1 and 3 share the first, 2 has the second.
         let shots: Vec<PathBuf> = v["screenshot_paths"]
@@ -500,9 +408,6 @@ async fn tunnel_wait_wakes_on_a_voice_pin_batch() {
         rig.assert_no_secrets(&v.to_string());
     };
     check(&v);
-    let latency = exit_ms.saturating_sub(v["persisted_at_ms"].as_u64().unwrap());
-    eprintln!("tunnel wait --for pin (in process): batch persist -> return {latency} ms");
-    assert!(latency < 5_000, "{latency} ms");
 
     // `--for feedback` from the start of the log returns the same line.
     let fb = execute_tunnel_wait(

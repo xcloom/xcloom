@@ -43,7 +43,8 @@ mod repo_config_error;
 pub use build_configuration::{is_valid_configuration_name, MAX_CONFIGURATION_NAME_LEN};
 pub use export_method::{deserialize_export_method_name, ExportMethod, UnknownExportMethod};
 pub use platform::{
-    canonical_platform_name, deserialize_platform_name, ApplePlatform, UnknownPlatform,
+    canonical_platform_name, deserialize_platform_name, ApplePlatform, SdkEnv, SdkTarget,
+    UnknownPlatform,
 };
 pub use repo_config_error::{parse_repo_config, InvalidRepoConfig, RepoConfigProblem};
 
@@ -176,6 +177,17 @@ pub struct MatrixRepoConfig {
     pub capture: Option<String>,
 }
 
+/// Optional `xcloom preview` settings in `.xcloom.json` (`"preview": { ... }`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PreviewRepoConfig {
+    /// Files a side-by-side `.dev` bundle gets in place of the app's own: path inside the `.app`
+    /// (`GoogleService-Info.plist`, `PlugIns/Share.appex/GoogleService-Info.plist`) -> file in
+    /// this repository. At most 64 entries, each source a regular non-Mach-O file of at most
+    /// 16 MiB (`xcloom_pack::ota::overlay_files`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overlay_files: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct XCLoomRepoConfig {
     #[serde(default)]
@@ -252,6 +264,8 @@ pub struct XCLoomRepoConfig {
     pub sim: SimRepoConfig,
     #[serde(default)]
     pub matrix: MatrixRepoConfig,
+    #[serde(default)]
+    pub preview: PreviewRepoConfig,
 }
 
 pub type VeloxRepoConfig = XCLoomRepoConfig;

@@ -329,10 +329,14 @@ async fn tunnel_hot_reload_dylib_compiles_signs_and_streams_over_e2ee_relay() {
             generation: Some(1),
             loaded_path: Some("/tmp/patch_1.dylib".into()),
             dlopen_ms: Some(1.1),
+            device_fetch_ms: Some(4.0),
+            rebind_ms: Some(1.1),
             rebound_swift: 2,
             rebound_objc: 0,
             raw_len: Some(opened_dylib.len()),
             plaintext_sha256: None,
+            persisted_clear: None,
+            error_kind: None,
             error: None,
         };
         let sealed_ack = dev_sess

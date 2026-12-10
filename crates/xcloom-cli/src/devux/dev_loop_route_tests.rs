@@ -19,9 +19,11 @@ fn direct_result(requires_full_rebuild: bool, reason: Option<&str>) -> DirectHot
 
 #[test]
 fn a_direct_requires_full_rebuild_turns_a_patch_into_a_rebuild() {
+    let src = "struct Card { let title: String }\n";
+    let host = DevHostBaselineState::default();
     let reason = "stored property layout changed in 'App/Card.swift' (target 'App'): Card";
     let rebuild = direct_result(true, Some(reason));
-    match escalate_dev_route(DevSwiftChangeRoute::HotPatchDylib, Some(&Ok(rebuild))) {
+    match resolve_dev_swift_route(Some(src), src, Some(&Ok(rebuild)), &host) {
         DevSwiftChangeRoute::FullRebuildAndReplay(check) => {
             assert!(check.requires_full_rebuild);
             assert_eq!(check.reason.as_deref(), Some(reason));
@@ -31,40 +33,35 @@ fn a_direct_requires_full_rebuild_turns_a_patch_into_a_rebuild() {
     // No reason given: still a rebuild, with a generic one.
     let bare = direct_result(true, None);
     assert!(matches!(
-        escalate_dev_route(DevSwiftChangeRoute::HotPatchDylib, Some(&Ok(bare))),
+        resolve_dev_swift_route(Some(src), src, Some(&Ok(bare)), &host),
         DevSwiftChangeRoute::FullRebuildAndReplay(c) if c.reason.is_some()
     ));
 }
 
 #[test]
 fn patches_compile_errors_and_missing_indexes_keep_their_route() {
+    let src = "struct Card { let title: String }\n";
+    let host = DevHostBaselineState::default();
     let ok = direct_result(false, None);
     assert_eq!(
-        escalate_dev_route(DevSwiftChangeRoute::HotPatchDylib, Some(&Ok(ok))),
+        resolve_dev_swift_route(Some(src), src, Some(&Ok(ok)), &host),
         DevSwiftChangeRoute::HotPatchDylib
     );
     // A compile error is reported as a failed patch, not rebuilt over.
     let err: Result<DirectHotPatchResult> = Err(anyhow::anyhow!("error: cannot find 'Txt'"));
     assert_eq!(
-        escalate_dev_route(DevSwiftChangeRoute::HotPatchDylib, Some(&err)),
+        resolve_dev_swift_route(Some(src), src, Some(&err), &host),
         DevSwiftChangeRoute::HotPatchDylib
     );
     assert_eq!(
-        escalate_dev_route(DevSwiftChangeRoute::HotPatchDylib, None),
+        resolve_dev_swift_route(Some(src), src, None, &host),
         DevSwiftChangeRoute::HotPatchDylib
     );
-    let already = DevSwiftChangeRoute::FullRebuildAndReplay(StoredLayoutCheck {
-        requires_full_rebuild: true,
-        reason: Some("source diff".into()),
-        ..StoredLayoutCheck::default()
-    });
-    assert_eq!(
-        escalate_dev_route(
-            already.clone(),
-            Some(&Ok(direct_result(true, Some("index"))))
-        ),
-        already
-    );
+    let added = "struct Card { let title: String\n var extra: Int }\n";
+    assert!(matches!(
+        resolve_dev_swift_route(Some(src), added, None, &host),
+        DevSwiftChangeRoute::FullRebuildAndReplay(c) if c.requires_full_rebuild
+    ));
 }
 
 #[test]
@@ -113,5 +110,101 @@ fn dev_explicit_udid_ignores_repo_runtime_and_min_os_defaults() {
     assert_eq!(
         resolve_dev_sim_lease_params(udid, &exp_defaults),
         (udid, None, None, false)
+    );
+}
+
+#[test]
+fn resolve_dev_swift_route_lets_direct_binary_abi_override_cst_fallback() {
+    let host = DevHostBaselineState::default();
+    let old_src = "struct CounterView: View {\n    var helper = makeHelper(1)\n    var body: some View { Text(\"a\") }\n}\n";
+    let new_src = "struct CounterView: View {\n    var helper = makeHelper(2)\n    var body: some View { Text(\"b\") }\n}\n";
+
+    // Without a Direct hot index (`None`), conservative CST fallback flags unannotated call edits.
+    assert!(matches!(
+        resolve_dev_swift_route(Some(old_src), new_src, None, &host),
+        DevSwiftChangeRoute::FullRebuildAndReplay(_)
+    ));
+
+    // When Direct binary ABI verification succeeds, it is authoritative (`HotPatchDylib`).
+    let ok = direct_result(false, None);
+    assert_eq!(
+        resolve_dev_swift_route(Some(old_src), new_src, Some(&Ok(ok)), &host),
+        DevSwiftChangeRoute::HotPatchDylib
+    );
+
+    // When Direct binary ABI rejects an edit, it routes to FullRebuildAndReplay with its reason.
+    let bin_reject = direct_result(true, Some("XCLOOM-HOT-ABI-CHANGED: CounterView"));
+    match resolve_dev_swift_route(Some(old_src), old_src, Some(&Ok(bin_reject)), &host) {
+        DevSwiftChangeRoute::FullRebuildAndReplay(chk) => {
+            assert!(chk.requires_full_rebuild);
+            assert_eq!(
+                chk.reason.as_deref(),
+                Some("XCLOOM-HOT-ABI-CHANGED: CounterView")
+            );
+        }
+        other => panic!("expected FullRebuildAndReplay, got {other:?}"),
+    }
+}
+
+#[test]
+fn failed_rebuild_relaunch_blocks_subsequent_body_hot_patches_against_stale_host() {
+    let v0_uuid = xcloom_core::edge_tunnel::patch_chain::BaselineUuid::parse(
+        "00000000-0000-0000-0000-000000000001",
+    )
+    .unwrap();
+    let v1_uuid = xcloom_core::edge_tunnel::patch_chain::BaselineUuid::parse(
+        "00000000-0000-0000-0000-000000000002",
+    )
+    .unwrap();
+    let mut host = DevHostBaselineState::default();
+    host.record_host_launched(Some(v0_uuid.clone()));
+    assert_eq!(host.running_host_uuid.as_ref(), Some(&v0_uuid));
+    assert!(!host.relaunch_pending);
+
+    // Rebuild succeeded (hot-index.json moved to v1), but install/relaunch FAILED so the running
+    // host stays at v0.
+    let failed_relaunch = finalize_layout_rebuild_report(
+        true,
+        true,
+        Some(Ok(())),
+        Some(Err("simctl launch failed".to_string())),
+    );
+    assert!(failed_relaunch.rebuilt && !failed_relaunch.applied);
+    host.record_rebuild_outcome(&failed_relaunch, Some(v1_uuid.clone()));
+    assert_eq!(
+        host.running_host_uuid.as_ref(),
+        Some(&v0_uuid),
+        "failed relaunch must keep running_host_uuid pinned at v0"
+    );
+    assert!(host.relaunch_pending);
+
+    // A subsequent body-only edit MUST NOT push a hot patch against the stale v0 host, even if a
+    // direct build result claims no ABI diff against v1.
+    let body_v1 = "struct Card { func label() -> String { \"a\" } }\n";
+    let body_v2 = "struct Card { func label() -> String { \"b\" } }\n";
+    let ok = direct_result(false, None);
+    assert!(
+        matches!(
+            resolve_dev_swift_route(Some(body_v1), body_v2, Some(&Ok(ok.clone())), &host),
+            DevSwiftChangeRoute::FullRebuildAndReplay(c)
+                if c.requires_full_rebuild
+                    && c.reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("previous rebuild did not install/relaunch")
+        ),
+        "body-only edit after failed relaunch must route to FullRebuildAndReplay"
+    );
+
+    // Once a subsequent rebuild + install + relaunch succeeds, host advances to v1 and body edits
+    // resume hot-patching cleanly.
+    let applied = finalize_layout_rebuild_report(true, true, Some(Ok(())), Some(Ok(())));
+    assert!(applied.applied);
+    host.record_rebuild_outcome(&applied, Some(v1_uuid.clone()));
+    assert_eq!(host.running_host_uuid.as_ref(), Some(&v1_uuid));
+    assert!(!host.relaunch_pending);
+    assert_eq!(
+        resolve_dev_swift_route(Some(body_v1), body_v2, Some(&Ok(ok)), &host),
+        DevSwiftChangeRoute::HotPatchDylib
     );
 }

@@ -1,5 +1,6 @@
 use super::*;
 use xcloom_direct::{LinuxProjectKind, MacosDirectPhaseTimingsMs};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 fn base_direct_result() -> MacosDirectBuildResult {
     MacosDirectBuildResult {
@@ -51,12 +52,31 @@ fn base_direct_result() -> MacosDirectBuildResult {
         used_global_cas_entries: Vec::new(),
         trace_spans: Vec::new(),
         perf_audit: Default::default(),
+        always_run_scripts: Vec::new(),
+        receipt_skip_reason: None,
+        receipt_skip_path: None,
+        action_key_breakdowns: Vec::new(),
+        action_breakdowns_truncated: 0,
+        variant_id: None,
+        transformed_swift_files: 0,
+        source_tagged_sites: 0,
     }
 }
 
 #[test]
 fn direct_build_and_archive_reports_surface_scan_cache_hits_and_delegated_targets() {
-    let res = base_direct_result();
+    let mut res = base_direct_result();
+    let fallback = xcloom_direct::perf_audit::DirectFallback {
+        target: "LegacyRuleTarget".into(),
+        category: xcloom_direct::perf_audit::DirectFallbackCategory::DelegatedTarget,
+        reason: "built with xcodebuild: [build-rule] Gen.y".into(),
+    };
+    res.perf_audit.direct_fallbacks = vec![fallback];
+    let want_fallbacks = json!([{
+        "target": "LegacyRuleTarget",
+        "category": "delegated_target",
+        "reason": "built with xcodebuild: [build-rule] Gen.y",
+    }]);
     let pull = DirectCasSyncStats::default();
     let push = DirectCasSyncStats::default();
 
@@ -74,6 +94,7 @@ fn direct_build_and_archive_reports_surface_scan_cache_hits_and_delegated_target
     assert_eq!(build_doc["configuration"], json!("Debug"));
     assert_eq!(build_doc["explicit_scan_cache_hits"], json!(3));
     assert_eq!(build_doc["delegated_targets"], json!(["LegacyRuleTarget"]));
+    assert_eq!(build_doc["fallbacks"], want_fallbacks);
 
     let arch_doc = assemble_direct_archive_report(DirectArchiveReportInput {
         engine_requested: LocalBuildEngine::Direct,
@@ -96,9 +117,11 @@ fn direct_build_and_archive_reports_surface_scan_cache_hits_and_delegated_target
     assert_eq!(arch_doc["configuration"], json!("Release"));
     assert_eq!(arch_doc["explicit_scan_cache_hits"], json!(3));
     assert_eq!(arch_doc["delegated_targets"], json!(["LegacyRuleTarget"]));
+    assert_eq!(arch_doc["fallbacks"], want_fallbacks);
 
     let mut clean = res;
     clean.delegated_targets.clear();
+    clean.perf_audit.direct_fallbacks.clear();
     let clean_doc = assemble_direct_build_report(&DirectBuildReportInput {
         engine_requested: LocalBuildEngine::Auto,
         mode: "build",
@@ -112,6 +135,11 @@ fn direct_build_and_archive_reports_surface_scan_cache_hits_and_delegated_target
     assert_eq!(clean_doc["scheme"], json!("DemoApp"));
     assert_eq!(clean_doc["configuration"], json!("Debug"));
     assert!(clean_doc.get("delegated_targets").is_none());
+    assert_eq!(
+        clean_doc["fallbacks"],
+        json!([]),
+        "present and empty: none fell back"
+    );
     assert!(
         build_doc.get("archive_seconds").is_none(),
         "plain direct build JSON must omit archive_seconds: {build_doc}"
@@ -418,7 +446,7 @@ fn bundle_id_comes_from_the_built_app_when_the_engine_left_it_out() {
     info.insert("CFBundleIdentifier".into(), "org.example.demo".into());
     info.insert("CFBundleVersion".into(), "7".into());
     plist::Value::Dictionary(info)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let app_path = app.to_string_lossy().into_owned();
 
@@ -738,4 +766,268 @@ fn host_outbox_staging_is_reported_as_staged_and_never_as_pushed() {
             .any(|d| d.as_str().unwrap_or("").contains("pushed")),
         "{setup}"
     );
+}
+
+#[test]
+fn direct_report_surfaces_always_run_scripts_receipt_skip_and_additive_timings() {
+    let mut res = base_direct_result();
+    res.phase_timings_ms = MacosDirectPhaseTimingsMs {
+        plan_ms: 120,
+        spm_ms: 80,
+        scripts_ms: 450,
+        compile_ms: 300,
+        assets_ms: 20,
+        link_ms: 150,
+        bundle_sign_ms: 40,
+        dsym_ms: 0,
+        finalize_ms: 15,
+        receipt_ms: 10,
+    };
+    res.always_run_scripts = vec![
+        xcloom_direct::DirectAlwaysRunScriptPhase {
+            target: "Swiftfin iOS".to_string(),
+            name: "Generate Strings".to_string(),
+            stage: xcloom_direct::PbxScriptStage::PreCompile,
+            duration_ms: 350,
+            memo_hit: false,
+        },
+        xcloom_direct::DirectAlwaysRunScriptPhase {
+            target: "Swiftfin iOS".to_string(),
+            name: "Write Git Branch".to_string(),
+            stage: xcloom_direct::PbxScriptStage::PostLink,
+            duration_ms: 100,
+            memo_hit: true,
+        },
+    ];
+    res.receipt_skip_reason = Some(xcloom_direct::ReceiptSkipReason::InputMtimeAfterBuildStart);
+    res.receipt_skip_path = Some("Sources/Marker.swift".to_string());
+
+    let pull = DirectCasSyncStats::default();
+    let push = DirectCasSyncStats::default();
+    let mut doc = assemble_direct_build_report(&DirectBuildReportInput {
+        engine_requested: LocalBuildEngine::Direct,
+        mode: "build",
+        scheme: Some("Swiftfin"),
+        configuration: "Debug",
+        res: &res,
+        total_seconds: 1.2,
+        pull_stats: &pull,
+        push_stats: &push,
+    });
+    attach_direct_pipeline_timings(
+        &mut doc,
+        &res,
+        1.2,
+        &DirectPipelineWallInput {
+            pre_direct_wall_ms: 10,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(doc["always_run_scripts"]["count"], json!(2));
+    assert_eq!(doc["always_run_scripts"]["total_ms"], json!(450));
+    assert_eq!(
+        doc["always_run_scripts"]["names"],
+        json!(["Generate Strings", "Write Git Branch"])
+    );
+    assert_eq!(
+        doc["always_run_scripts"]["phases"][0]["stage"],
+        json!("pre_compile")
+    );
+    assert_eq!(
+        doc["always_run_scripts"]["phases"][1]["stage"],
+        json!("post_link")
+    );
+    assert_eq!(
+        doc["receipt_skip_reason"],
+        json!("input_mtime_after_build_start")
+    );
+    assert_eq!(doc["receipt_skip_path"], json!("Sources/Marker.swift"));
+    assert_eq!(doc["phase_timings_ms"]["scripts_ms"], json!(450));
+    assert_eq!(doc["phase_timings_ms"]["finalize_ms"], json!(15));
+    assert_eq!(doc["phase_timings_ms"]["receipt_ms"], json!(10));
+    assert_eq!(doc["phase_timings_ms"]["pipeline_ms"], json!(10));
+    // Sum of additive phases: 120 + 80 + 450 + 300 + 20 + 150 + 40 + 0 + 15 + 10 + 10 = 1195 <= 1200.
+    assert_eq!(doc["phase_timings_ms"]["unattributed_ms"], json!(5));
+
+    // When no always-run scripts ran and no receipt skip occurred, keys are omitted for backward compatibility.
+    let clean = base_direct_result();
+    let clean_doc = assemble_direct_build_report(&DirectBuildReportInput {
+        engine_requested: LocalBuildEngine::Direct,
+        mode: "build",
+        scheme: Some("DemoApp"),
+        configuration: "Debug",
+        res: &clean,
+        total_seconds: 1.0,
+        pull_stats: &pull,
+        push_stats: &push,
+    });
+    assert!(clean_doc.get("always_run_scripts").is_none());
+    assert!(clean_doc.get("receipt_skip_reason").is_none());
+    assert!(clean_doc.get("receipt_skip_path").is_none());
+}
+
+#[test]
+fn compute_direct_pipeline_handles_overlapped_push_export_outbox_and_pre_t_start_prewarm() {
+    // 1. Prewarmed hydration/pull ran BEFORE `t_start` (`execute.rs`), so
+    //    `stage_hydrate_in_branch_ms == 0` and `pull_in_branch_ms == 0` even though `pull_stats`
+    //    and `stage_summary` carry non-zero totals. Meanwhile a background remote CAS push
+    //    (`remote_cas_push_ms = 500`) overlapped `host_outbox_ms = 100` and `export_ms = 400`,
+    //    blocking the caller for only `push_wait_ms = 50` out of `post_direct_wall_ms = 600`
+    //    (leaving `50 ms` of `.xcarchive` staging overhead in `pipeline_ms`).
+    let wall = DirectPipelineWallInput {
+        pre_direct_wall_ms: 25,
+        post_direct_wall_ms: 600,
+        stage_hydrate_in_branch_ms: 0,
+        pull_in_branch_ms: 0,
+        push_wait_ms: 50,
+        host_outbox_ms: 100,
+        export_ms: 400,
+    };
+    let (pipeline_ms, extra_ms) = compute_direct_pipeline_and_extra_ms(&wall);
+    assert_eq!(
+        extra_ms, 550,
+        "only non-overlapped wait + outbox + export count as extra"
+    );
+    assert_eq!(
+        pipeline_ms, 75,
+        "25 ms pre-direct + 50 ms post-direct staging must be preserved without pre-t_start over-subtraction"
+    );
+
+    // Plug into `attach_direct_pipeline_timings`: `direct = 1000 ms`, `total = 1640 ms`
+    // -> `1000 + 75 + 550 = 1625 ms`, leaving exact `15 ms` unattributed, and recording
+    // `remote_cas_push_wait_ms = 50` (not the full overlapped `500 ms`) for additive phase views.
+    let mut res = base_direct_result();
+    res.phase_timings_ms = MacosDirectPhaseTimingsMs {
+        plan_ms: 100,
+        spm_ms: 200,
+        scripts_ms: 100,
+        compile_ms: 400,
+        assets_ms: 50,
+        link_ms: 100,
+        bundle_sign_ms: 40,
+        dsym_ms: 0,
+        finalize_ms: 5,
+        receipt_ms: 5,
+    };
+    let pull = DirectCasSyncStats {
+        remote_cas_pulled: 12,
+        remote_cas_pull_ms: 900, // happened before `t_start`!
+        ..Default::default()
+    };
+    let push = DirectCasSyncStats {
+        remote_cas_pushed: 5,
+        remote_cas_push_ms: 500, // overlapped with outbox + export!
+        ..Default::default()
+    };
+    let mut doc = assemble_direct_build_report(&DirectBuildReportInput {
+        engine_requested: LocalBuildEngine::Direct,
+        mode: "archive",
+        scheme: Some("DemoApp"),
+        configuration: "Release",
+        res: &res,
+        total_seconds: 1.64,
+        pull_stats: &pull,
+        push_stats: &push,
+    });
+    // `assemble_direct_build_report` itself does not write preliminary `pipeline_ms`;
+    // `attach_direct_pipeline_timings` is the single canonical owner.
+    assert!(doc["phase_timings_ms"].get("pipeline_ms").is_none());
+    attach_direct_pipeline_timings(&mut doc, &res, 1.64, &wall);
+    assert_eq!(doc["phase_timings_ms"]["pipeline_ms"], json!(75));
+    assert_eq!(doc["phase_timings_ms"]["unattributed_ms"], json!(15));
+    assert_eq!(doc["remote_cas_push_ms"], json!(500));
+    assert_eq!(doc["remote_cas_push_wait_ms"], json!(50));
+
+    // When a background push completes entirely during archive/export (`push_wait_ms = 0`),
+    // `remote_cas_push_wait_ms` is recorded as `0` so downstream phase views omit duplicate push time.
+    let mut doc_zero_wait = assemble_direct_build_report(&DirectBuildReportInput {
+        engine_requested: LocalBuildEngine::Direct,
+        mode: "archive",
+        scheme: Some("DemoApp"),
+        configuration: "Release",
+        res: &res,
+        total_seconds: 1.64,
+        pull_stats: &pull,
+        push_stats: &push,
+    });
+    attach_direct_pipeline_timings(
+        &mut doc_zero_wait,
+        &res,
+        1.64,
+        &DirectPipelineWallInput {
+            push_wait_ms: 0,
+            ..wall
+        },
+    );
+    assert_eq!(doc_zero_wait["remote_cas_push_wait_ms"], json!(0));
+
+    // Deferred/overlapped remote worker pushes (`remote_cas_push_ms = null`) omit `remote_cas_push_wait_ms`.
+    let mut doc_deferred = assemble_direct_build_report(&DirectBuildReportInput {
+        engine_requested: LocalBuildEngine::Direct,
+        mode: "build",
+        scheme: Some("DemoApp"),
+        configuration: "Debug",
+        res: &res,
+        total_seconds: 1.1,
+        pull_stats: &pull,
+        push_stats: &push,
+    });
+    doc_deferred["remote_cas_push_ms"] = Value::Null;
+    attach_direct_pipeline_timings(
+        &mut doc_deferred,
+        &res,
+        1.1,
+        &DirectPipelineWallInput::default(),
+    );
+    assert!(doc_deferred.get("remote_cas_push_wait_ms").is_none());
+
+    // When a remote CAS push fails (`remote_cas_push_ms = 0`) after blocking `wait_for_cas_push`,
+    // keep the blocking wait inside `pipeline_ms` rather than dropping it from every bucket.
+    let mut doc_failed_push = assemble_direct_build_report(&DirectBuildReportInput {
+        engine_requested: LocalBuildEngine::Direct,
+        mode: "build",
+        scheme: Some("DemoApp"),
+        configuration: "Debug",
+        res: &res,
+        total_seconds: 1.12,
+        pull_stats: &DirectCasSyncStats::default(),
+        push_stats: &DirectCasSyncStats::default(),
+    });
+    attach_direct_pipeline_timings(
+        &mut doc_failed_push,
+        &res,
+        1.12,
+        &DirectPipelineWallInput {
+            pre_direct_wall_ms: 0,
+            post_direct_wall_ms: 120,
+            stage_hydrate_in_branch_ms: 0,
+            pull_in_branch_ms: 0,
+            push_wait_ms: 120,
+            host_outbox_ms: 0,
+            export_ms: 0,
+        },
+    );
+    assert!(doc_failed_push.get("remote_cas_push_wait_ms").is_none());
+    assert_eq!(
+        doc_failed_push["phase_timings_ms"]["pipeline_ms"],
+        json!(120)
+    );
+    assert_eq!(
+        doc_failed_push["phase_timings_ms"]["unattributed_ms"],
+        json!(0)
+    );
+
+    // 2. When hydration and pull run INSIDE the branch, both are bounded by `pre_direct_wall_ms`.
+    let (pipeline_in, extra_in) = compute_direct_pipeline_and_extra_ms(&DirectPipelineWallInput {
+        pre_direct_wall_ms: 350,
+        post_direct_wall_ms: 40,
+        stage_hydrate_in_branch_ms: 120,
+        pull_in_branch_ms: 200,
+        push_wait_ms: 0,
+        host_outbox_ms: 30,
+        export_ms: 0,
+    });
+    assert_eq!(extra_in, 350);
+    assert_eq!(pipeline_in, 40);
 }

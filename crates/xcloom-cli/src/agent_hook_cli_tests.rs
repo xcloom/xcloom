@@ -378,19 +378,26 @@ fn a_hung_reload_is_cut_off_at_the_ceiling() {
     let (_app, port) = running_app();
     let dir = project(Some(port));
     let (release, wait) = mpsc::channel::<()>();
-    let started = std::time::Instant::now();
-    let out = run_with(
-        Some(&event(EDITED, dir.path())),
-        Some(dir.path()),
-        &no_rooms(),
-        Duration::from_millis(50),
-        move |_, _| {
-            let _ = wait.recv();
-            Ok(resp())
+    let (input, root) = (event(EDITED, dir.path()), dir.path().to_path_buf());
+    // The reload returns only once `release` is dropped, after `run_with` has returned: a hook
+    // that waited for it would never finish.
+    let out = xcloom_test_support::hang_guard(
+        Duration::from_secs(60),
+        "the hook waiting for a hung reload",
+        move || {
+            run_with(
+                Some(&input),
+                Some(&root),
+                &no_rooms(),
+                Duration::from_millis(50),
+                move |_, _| {
+                    let _ = wait.recv();
+                    Ok(resp())
+                },
+            )
         },
     )
     .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(5));
     drop(release);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
@@ -587,7 +594,9 @@ fn hook_with_rooms(dir: &Path, rooms: &TunnelStatePaths) -> (Option<String>, boo
 
 /// A device session left behind by an earlier `xcloom dev` (no room, no saved room state, its
 /// loopback relay gone, or a relay that no longer has the room) is removed on the first edit,
-/// quickly and without output; later edits skip the project without any probe.
+/// without waiting out the probe timeout and without output; later edits skip the project
+/// without any probe. A probe that timed out would answer `DeviceRoom::NotNow` and keep the
+/// session, so the removal shows each case was decided by an answer, not by the timeout.
 #[test]
 fn a_stale_device_session_is_removed_quietly() {
     let dead_relay = format!("http://127.0.0.1:{}", dead_port());
@@ -604,16 +613,10 @@ fn a_stale_device_session_is_removed_quietly() {
         let dir = project(None);
         device_session(dir.path(), room);
         let session = dir.path().join(".xcloom/hot-session.json");
-        let started = std::time::Instant::now();
         let (out, reloaded) = hook_with_rooms(dir.path(), rooms);
         assert_eq!(out, None, "{name}");
         assert!(!reloaded, "{name}: reload started");
         assert!(!session.exists(), "{name}: stale session kept");
-        assert!(
-            started.elapsed() < DEVICE_PROBE_TIMEOUT,
-            "{name}: {:?}",
-            started.elapsed()
-        );
         // The next edit finds no session at all.
         assert_eq!(hook_with_rooms(dir.path(), rooms), (None, false), "{name}");
     }

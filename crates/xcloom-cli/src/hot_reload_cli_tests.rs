@@ -1,9 +1,11 @@
 use super::*;
 use std::net::TcpListener;
 
+/// The non-Swift skip is the first check of `--hook`: it answers before the repo or any session
+/// file is read. The repo here does not exist, so reaching those steps would fail with
+/// `repo_not_found` instead of returning this skip.
 #[tokio::test]
-async fn hook_mode_fast_skips_non_swift_file_in_under_20ms_without_disk_scan() {
-    let t0 = Instant::now();
+async fn hook_mode_skips_non_swift_file_before_reading_the_repo() {
     let req = HotReloadRequest {
         repo: PathBuf::from("/nonexistent/path/that/must/not/be/touched"),
         file: None,
@@ -30,14 +32,9 @@ async fn hook_mode_fast_skips_non_swift_file_in_under_20ms_without_disk_scan() {
     )
     .await
     .unwrap();
-    let elapsed = t0.elapsed();
     assert!(resp.ok, "hook response must exit 0: {resp:?}");
     assert!(resp.skipped, "non-swift edit must skip: {resp:?}");
     assert_eq!(resp.reason.as_deref(), Some("non-swift file"));
-    assert!(
-        elapsed < Duration::from_millis(20),
-        "hook non-swift fast-exit took {elapsed:?} (must be < 20ms)"
-    );
 }
 
 #[tokio::test]
@@ -96,6 +93,8 @@ async fn hook_mode_returns_exit_zero_with_diagnostics_when_active_session_has_mi
             room_id: None,
             updated_unix: 0,
             sim_lease_token: None,
+            build_variant: None,
+            ..Default::default()
         },
     );
     let req = HotReloadRequest {
@@ -147,6 +146,8 @@ fn save_hot_session_persists_token_0600_and_send_loopback_sends_bearer_header() 
             room_id: None,
             updated_unix: 0,
             sim_lease_token: None,
+            build_variant: None,
+            ..Default::default()
         },
     );
     #[cfg(unix)]
@@ -417,39 +418,98 @@ fn run_session_records_kept_simulator_and_token_survives_rebuild_on_it() {
         token: xcloom_sim::lease::LeaseToken::parse("ab12").unwrap(),
     };
     let app = repo.join("Demo.app");
-    save_run_hot_session(&repo, "Demo", "com.acme.demo", &app, &kept);
+    save_run_hot_session(
+        &repo,
+        "Demo",
+        "com.acme.demo",
+        &app,
+        &kept,
+        xcloom_direct::BuildVariant::hot_ready_only(),
+    );
     let s = load_hot_session_state(&repo).unwrap();
     assert_eq!(s.udid.as_deref(), Some("KEPT-UDID"));
     assert_eq!(s.sim_lease_token.as_deref(), Some("ab12"));
     assert_eq!(s.platform, "ios-simulator");
     assert_eq!(s.app_path.as_deref(), Some(app.as_path()));
+    assert_eq!(
+        s.build_variant,
+        Some(xcloom_direct::BuildVariant::hot_ready_only())
+    );
 
     let same = build_fallback_hot_session_state(
-        &repo,
-        "Demo",
-        "ios-simulator",
-        "com.acme.demo".into(),
-        None,
-        Some("KEPT-UDID".into()),
-        DEFAULT_HOT_AGENT_PORT,
+        Some(&s),
+        true,
+        FallbackHotSessionMeta {
+            scheme: "Demo",
+            build_plat: "ios-simulator",
+            bundle_id: "com.acme.demo".into(),
+            app_path: None,
+            udid: Some("KEPT-UDID".into()),
+            hot_port: DEFAULT_HOT_AGENT_PORT,
+        },
     );
     assert_eq!(same.sim_lease_token.as_deref(), Some("ab12"));
     let other = build_fallback_hot_session_state(
-        &repo,
-        "Demo",
-        "ios-simulator",
-        "com.acme.demo".into(),
-        None,
-        Some("OTHER".into()),
-        DEFAULT_HOT_AGENT_PORT,
+        Some(&s),
+        true,
+        FallbackHotSessionMeta {
+            scheme: "Demo",
+            build_plat: "ios-simulator",
+            bundle_id: "com.acme.demo".into(),
+            app_path: None,
+            udid: Some("OTHER".into()),
+            hot_port: DEFAULT_HOT_AGENT_PORT,
+        },
     );
     assert_eq!(other.sim_lease_token, None);
+
+    // I-4: When overlay reset is NOT confirmed, fallback session preserves prior modified
+    // resources and forces `needs_cumulative_repush = true`; only `reset_confirmed = true` clears.
+    let mut prior_with_res = s.clone();
+    prior_with_res.resource_patch_gen = 5;
+    prior_with_res
+        .session_modified_resources
+        .insert(repo.join("App/en.lproj/Localizable.strings"), false);
+    let unconfirmed = build_fallback_hot_session_state(
+        Some(&prior_with_res),
+        false,
+        FallbackHotSessionMeta {
+            scheme: "Demo",
+            build_plat: "ios-simulator",
+            bundle_id: "com.acme.demo".into(),
+            app_path: Some(app.clone()),
+            udid: Some("KEPT-UDID".into()),
+            hot_port: DEFAULT_HOT_AGENT_PORT,
+        },
+    );
+    assert!(unconfirmed.needs_cumulative_repush);
+    assert_eq!(unconfirmed.resource_patch_gen, 5);
+    assert_eq!(
+        unconfirmed.session_modified_resources,
+        prior_with_res.session_modified_resources
+    );
+    let confirmed = build_fallback_hot_session_state(
+        Some(&prior_with_res),
+        true,
+        FallbackHotSessionMeta {
+            scheme: "Demo",
+            build_plat: "ios-simulator",
+            bundle_id: "com.acme.demo".into(),
+            app_path: Some(app),
+            udid: Some("KEPT-UDID".into()),
+            hot_port: DEFAULT_HOT_AGENT_PORT,
+        },
+    );
+    assert!(!confirmed.needs_cumulative_repush);
+    assert_eq!(confirmed.resource_patch_gen, 0);
+    assert!(confirmed.session_modified_resources.is_empty());
 }
 
-/// A stored-property layout change in hook mode reports `requires_full_rebuild` (the flag the
-/// agent hook turns into "rebuild with `xcloom hot --reload`") and does not rebuild.
+/// When `hot-index.json` has no resolvable baseline binary, hook mode fails closed with
+/// `requires_full_rebuild` (the flag the agent hook turns into "rebuild with `xcloom hot --reload`")
+/// and does not rebuild on its own.
 #[tokio::test]
-async fn hook_mode_marks_a_stored_property_layout_change_as_requiring_a_rebuild() {
+async fn hook_mode_fails_closed_when_baseline_binary_is_missing() {
     let td = tempfile::tempdir().unwrap();
     let repo = fs::canonicalize(td.path()).unwrap();
     let rel = "App/Model.swift".to_string();
@@ -468,11 +528,10 @@ async fn hook_mode_marks_a_stored_property_layout_change_as_requiring_a_rebuild(
             ..HotSessionState::default()
         },
     );
-    // The index records a different layout for the file than the one on disk.
-    let baseline =
-        std::collections::BTreeMap::from([("Model".to_string(), vec!["a: Int".to_string()])]);
+    // The index has no resolvable baseline binary, so binary ABI verification fails closed
+    // (`XCLOOM-HOT-ABI-CHANGED` -> `requires_full_rebuild: true`).
     let idx = xcloom_direct::DirectHotIndex {
-        version: 1,
+        version: 3,
         source_root: repo.clone(),
         developer_dir: repo.join("Dev"),
         sdk_path: repo.join("SDK"),
@@ -485,11 +544,12 @@ async fn hook_mode_marks_a_stored_property_layout_change_as_requiring_a_rebuild(
             triple: "arm64-apple-ios18.0-simulator".into(),
             platform: "ios-simulator".into(),
             min_os: "18.0".into(),
+            enable_testability: true,
             swift_files_rel: vec![rel.clone()],
             file_hashes: std::collections::BTreeMap::from([(rel.clone(), "0".repeat(64))]),
-            stored_props_by_file: std::collections::BTreeMap::from([(rel.clone(), baseline)]),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let work_dir = resolve_direct_hot_work_dir(&repo);
     fs::create_dir_all(&work_dir).unwrap();
@@ -528,7 +588,7 @@ async fn hook_mode_marks_a_stored_property_layout_change_as_requiring_a_rebuild(
         resp.reason
             .as_deref()
             .unwrap_or("")
-            .contains("stored property layout changed"),
+            .contains("XCLOOM-HOT-ABI-CHANGED"),
         "{resp:?}"
     );
     let json = serde_json::to_value(&resp).unwrap();
@@ -648,5 +708,220 @@ fn captures_for_a_device_or_mac_app_never_look_up_a_simulator() {
     assert_eq!(
         capture_simulator_udid(true, Some("SIM-1"), || panic!("given wins")),
         Some("SIM-1".to_string())
+    );
+}
+
+#[test]
+fn non_hot_ready_message_names_actual_non_ready_targets() {
+    let mut single_dep = hot_patch("/Users/dev/p.dylib", None);
+    single_dep.target_name = "MixedFwApp".into();
+    single_dep.hot_ready = false;
+    single_dep.non_hot_ready_targets = vec!["MyFw".into()];
+    let msg_one = format_non_hot_ready_message(&single_dep);
+    assert!(
+        msg_one.starts_with("target 'MyFw' was not built"),
+        "expected offending dependency MyFw instead of primary MixedFwApp: {msg_one}"
+    );
+    assert!(!msg_one.contains("MixedFwApp"), "{msg_one}");
+
+    let mut multi = single_dep.clone();
+    multi.non_hot_ready_targets = vec!["CoreKit".into(), "MyFw".into()];
+    let msg_multi = format_non_hot_ready_message(&multi);
+    assert!(
+        msg_multi.starts_with("targets 'CoreKit', 'MyFw' were not built"),
+        "{msg_multi}"
+    );
+
+    let mut legacy = single_dep;
+    legacy.non_hot_ready_targets.clear();
+    let msg_legacy = format_non_hot_ready_message(&legacy);
+    assert!(
+        msg_legacy.starts_with("target 'MixedFwApp' was not built"),
+        "{msg_legacy}"
+    );
+}
+
+#[test]
+fn active_direct_hot_work_dir_selects_hot_ready_variant_deterministically() {
+    let td = tempfile::tempdir().unwrap();
+    let dd = td.path();
+
+    let plain_dir = xcloom_direct::direct_build_work_dir(dd, &xcloom_direct::BuildVariant::plain());
+    let hot_dir =
+        xcloom_direct::direct_build_work_dir(dd, &xcloom_direct::BuildVariant::hot_ready_only());
+    let tagged_hot_dir =
+        xcloom_direct::direct_build_work_dir(dd, &xcloom_direct::BuildVariant::preview(true, true));
+    assert_ne!(plain_dir, hot_dir);
+    assert_ne!(hot_dir, tagged_hot_dir);
+
+    // Before any hot_ready index exists, fall back to plain direct-build.
+    assert_eq!(resolve_active_direct_hot_work_dir_in_dd(dd), plain_dir);
+
+    // Once the hot_ready variant index exists, it is selected deterministically even when a
+    // plain index also exists (no mtime comparison).
+    fs::create_dir_all(&hot_dir).unwrap();
+    fs::write(hot_dir.join("hot-index.json"), b"{}").unwrap();
+    fs::create_dir_all(&plain_dir).unwrap();
+    fs::write(plain_dir.join("hot-index.json"), b"{}").unwrap();
+    assert_eq!(resolve_active_direct_hot_work_dir_in_dd(dd), hot_dir);
+
+    // Tagged hot_ready variant has highest priority when present (unfiltered lookup).
+    fs::create_dir_all(&tagged_hot_dir).unwrap();
+    fs::write(tagged_hot_dir.join("hot-index.json"), b"{}").unwrap();
+    assert_eq!(resolve_active_direct_hot_work_dir_in_dd(dd), tagged_hot_dir);
+}
+
+#[test]
+fn active_direct_hot_work_dir_avoids_cross_platform_and_stale_variant_shadowing() {
+    let td = tempfile::tempdir().unwrap();
+    let dd = td.path();
+
+    let hot_v = xcloom_direct::BuildVariant::hot_ready_only();
+    let tagged_v = xcloom_direct::BuildVariant::preview(true, true);
+    let hot_dir = xcloom_direct::direct_build_work_dir(dd, &hot_v);
+    let tagged_dir = xcloom_direct::direct_build_work_dir(dd, &tagged_v);
+    fs::create_dir_all(&hot_dir).unwrap();
+    fs::create_dir_all(&tagged_dir).unwrap();
+
+    let write_idx = |dir: &Path, platform: &str, variant: xcloom_direct::BuildVariant| {
+        let idx = xcloom_direct::DirectHotIndex {
+            version: 1,
+            default_platform: platform.to_string(),
+            variant,
+            targets: vec![xcloom_direct::DirectHotTargetEntry {
+                target_name: "Demo".into(),
+                module_name: "Demo".into(),
+                platform: platform.to_string(),
+                hot_ready: variant.hot_ready,
+                ..xcloom_direct::DirectHotTargetEntry::default()
+            }],
+            ..xcloom_direct::DirectHotIndex::default()
+        };
+        fs::write(
+            dir.join("hot-index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // (a) `preview --live` produced `tagged_hot` for physical `ios`, while `dev`/`run` produced
+    // `hot_only` for `ios-simulator`: `ios-simulator` callers must NEVER pick `tagged_hot` (`ios`).
+    write_idx(&tagged_dir, "ios", tagged_v);
+    write_idx(&hot_dir, "ios-simulator", hot_v);
+    assert_eq!(
+        resolve_active_direct_hot_work_dir_in_dd_for_platform(dd, None, Some("ios-simulator")),
+        hot_dir
+    );
+    assert_eq!(
+        resolve_active_direct_hot_work_dir_in_dd_for_platform(dd, None, Some("ios")),
+        tagged_dir
+    );
+
+    // (b) Same-platform `ios-simulator` build with explicit session/dev `build_variant = hot_only`
+    // must select `hot_dir` over a stale `tagged_hot` index.
+    write_idx(&tagged_dir, "ios-simulator", tagged_v);
+    assert_eq!(
+        resolve_active_direct_hot_work_dir_in_dd_for_platform(
+            dd,
+            Some(&hot_v),
+            Some("ios-simulator")
+        ),
+        hot_dir
+    );
+}
+
+#[test]
+fn try_compile_via_direct_hot_index_guards_file_coverage_and_host_lc_uuid() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = fs::canonicalize(td.path()).unwrap();
+    let work = repo.join("direct-build");
+    let app = work.join("Demo.app");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(repo.join("App")).unwrap();
+    fs::create_dir_all(repo.join("OtherTarget")).unwrap();
+    let covered_file = repo.join("App/Card.swift");
+    let uncovered_file = repo.join("OtherTarget/Helper.swift");
+    fs::write(&covered_file, "struct Card {}\n").unwrap();
+    fs::write(&uncovered_file, "struct Helper {}\n").unwrap();
+
+    // Write a minimal 64-bit Mach-O executable with LC_UUID = [0xaa; 16] (v1).
+    let mut macho = Vec::new();
+    for word in [0xfeed_facf_u32, 0x0100_000c, 0, 2, 1, 24, 0, 0, 0x1b, 24] {
+        macho.extend_from_slice(&word.to_le_bytes());
+    }
+    macho.extend_from_slice(&[0xaa; 16]);
+    let exe = app.join("Demo");
+    fs::write(&exe, &macho).unwrap();
+
+    let idx = xcloom_direct::DirectHotIndex {
+        version: 4,
+        source_root: repo.clone(),
+        developer_dir: repo.join("Dev"),
+        sdk_path: repo.join("SDK"),
+        sdk_version: "18.0".into(),
+        default_platform: "ios-simulator".into(),
+        shared_module_cache: repo.join("mc"),
+        targets: vec![xcloom_direct::DirectHotTargetEntry {
+            target_name: "Demo".into(),
+            module_name: "Demo".into(),
+            platform: "ios-simulator".into(),
+            swift_files_rel: vec!["App/Card.swift".into()],
+            app_bundle_path: app,
+            executable_path: exe,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    fs::write(
+        work.join("hot-index.json"),
+        serde_json::to_vec(&idx).unwrap(),
+    )
+    .unwrap();
+
+    let v1_uuid = hot_index_baseline_uuid_for_platform(&idx, Some("ios-simulator"))
+        .expect("resolved v1 LC_UUID");
+    assert_eq!(v1_uuid.as_str(), "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA");
+    let v0_uuid = xcloom_core::edge_tunnel::patch_chain::BaselineUuid::parse(
+        "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+    )
+    .unwrap();
+
+    // (a) Uncovered file outside indexed targets must return None so caller falls back to CST.
+    assert!(
+        try_compile_via_direct_hot_index_in_work_dir(
+            &work,
+            DirectHotIndexCompileRequest {
+                repo_real: &repo,
+                swift_file: &uncovered_file,
+                scheme: "Demo",
+                platform: "ios-simulator",
+                team_id: "",
+                signing_material: SigningMaterial::AdHoc,
+                preferred_variant: None,
+                expected_host_uuid: Some(&v1_uuid),
+            },
+        )
+        .is_none(),
+        "uncovered file must skip Direct hot index"
+    );
+
+    // (b) Running host at v0 while hot-index.json moved to v1 must return None (never compile
+    //     or push a v1 patch into a v0 host).
+    assert!(
+        try_compile_via_direct_hot_index_in_work_dir(
+            &work,
+            DirectHotIndexCompileRequest {
+                repo_real: &repo,
+                swift_file: &covered_file,
+                scheme: "Demo",
+                platform: "ios-simulator",
+                team_id: "",
+                signing_material: SigningMaterial::AdHoc,
+                preferred_variant: None,
+                expected_host_uuid: Some(&v0_uuid),
+            },
+        )
+        .is_none(),
+        "mismatched host LC_UUID must skip Direct hot index"
     );
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::output::{
     error_exit_code, finish_json_text, json_error_document, render_cli_error_json, CliError,
 };
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 
@@ -46,9 +46,15 @@ fn assert_parses(next: &str) {
     if !next.starts_with("xcloom ") {
         return;
     }
+    static CLI_CMD: std::sync::OnceLock<clap::Command> = std::sync::OnceLock::new();
     let words = shlex::split(next).unwrap_or_else(|| panic!("not shell words: {next}"));
-    if let Err(e) = crate::Cli::try_parse_from(&words) {
-        panic!("next_command `{next}` does not parse: {e}");
+    let cmd = CLI_CMD.get_or_init(crate::Cli::command);
+    let matches = match cmd.clone().try_get_matches_from(&words) {
+        Ok(m) => m,
+        Err(e) => panic!("next_command `{next}` does not parse: {e}"),
+    };
+    if let Err(e) = crate::Cli::from_arg_matches(&matches) {
+        panic!("next_command `{next}` does not convert to Cli: {e}");
     }
 }
 
@@ -457,6 +463,7 @@ fn missing_mcp_argument_names_it_and_gives_the_call_to_make() {
 fn every_catalog_command_runs_as_is() {
     let fill = |cmd: &str| cmd.replace(['<', '>'], "");
     let mut checked = 0;
+    let mut parsed_cache = std::collections::HashSet::new();
     for example in xcloom_core::explain::catalog_example_lines() {
         let report = xcloom_core::explain::explain_error_text(example, None);
         for d in &report.diagnoses {
@@ -469,14 +476,20 @@ fn every_catalog_command_runs_as_is() {
                     "{}: `{step}` starts like a command but is not runnable shell words",
                     d.id
                 );
-                assert_parses(&fill(step));
+                let filled = fill(step);
+                if parsed_cache.insert(filled.clone()) {
+                    assert_parses(&filled);
+                }
                 checked += 1;
             }
         }
         let next = guidance("runtime_error", example, &ErrorFacts::default(), None).next_command;
         if next.starts_with(|c: char| c.is_ascii_lowercase()) {
             assert!(is_command(&next), "`{next}` for `{example}`");
-            assert_parses(&fill(&next));
+            let filled = fill(&next);
+            if parsed_cache.insert(filled.clone()) {
+                assert_parses(&filled);
+            }
         }
     }
     assert!(checked > 150, "only {checked} catalog commands checked");
@@ -845,4 +858,70 @@ fn required_remote_cache_failure_gets_no_whoami_hint() {
     let message = crate::output::render_error_message(&err);
     let footer = crate::explain_cli::format_cli_error_footer(&message, "remote_cache_unreachable");
     assert!(footer.is_none(), "{footer:?}");
+}
+
+#[test]
+fn preview_quota_exceeded_suggests_cloudflare_tunnel_and_insufficient_scope_suggests_whoami() {
+    let quota_body = json!({
+        "code": "preview_quota_exceeded",
+        "detail": "Monthly hosted preview limit reached (10/10). It resets on the 1st (00:00 UTC). Drop `--persist` and run `xcloom preview --tunnel cloudflare` to serve OTA installs via a local cloudflared tunnel without using hosted preview quota."
+    })
+    .to_string();
+    let quota_err = crate::cloud_auth::format_cloud_http_error(
+        "POST /v1/previews",
+        reqwest::StatusCode::PAYMENT_REQUIRED,
+        &quota_body,
+    );
+    let quota_json = cli_error(&quota_err, "preview");
+    assert_eq!(quota_json["code"], "preview_quota_exceeded");
+    assert_eq!(
+        quota_json["next_command"], "xcloom preview --tunnel cloudflare",
+        "{quota_json:#}"
+    );
+    assert!(
+        quota_json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("xcloom preview --tunnel cloudflare"),
+        "{quota_json:#}"
+    );
+    assert_parses(quota_json["next_command"].as_str().unwrap());
+
+    // Even when a server omits prose detail, code-based classification still suggests cloudflare.
+    let bare_quota_body = json!({ "code": "preview_quota_exceeded", "detail": "" }).to_string();
+    let bare_quota_err = crate::cloud_auth::format_cloud_http_error(
+        "POST /v1/previews",
+        reqwest::StatusCode::PAYMENT_REQUIRED,
+        &bare_quota_body,
+    );
+    let bare_quota_json = cli_error(&bare_quota_err, "preview");
+    assert_eq!(
+        bare_quota_json["next_command"],
+        "xcloom preview --tunnel cloudflare"
+    );
+
+    let scope_body = json!({
+        "code": "insufficient_scope",
+        "detail": "credential lacks the capability this endpoint needs (BillingRead)"
+    })
+    .to_string();
+    let scope_err = crate::cloud_api::api_error(
+        "GET /v1/billing/summary",
+        reqwest::StatusCode::FORBIDDEN,
+        &scope_body,
+    );
+    let scope_json = cli_error(&scope_err, "usage");
+    assert_eq!(scope_json["code"], "insufficient_scope", "{scope_json:#}");
+    assert_eq!(
+        scope_json["next_command"], "xcloom whoami",
+        "{scope_json:#}"
+    );
+    assert!(
+        scope_json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("BillingRead"),
+        "{scope_json:#}"
+    );
+    assert_parses(scope_json["next_command"].as_str().unwrap());
 }

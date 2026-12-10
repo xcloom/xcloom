@@ -10,7 +10,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rand::Rng;
+use rand::RngExt;
 use serde_json::json;
 use std::time::{Duration, Instant};
 use xcloom_core::edge_tunnel::constant_time_eq_bytes;
@@ -23,7 +23,8 @@ pub(crate) const PAIR_CODE_TTL: Duration = Duration::from_secs(86_400);
 /// A fresh 6-digit pairing code (`000000..=999999`) from the OS CSPRNG, for the relay code
 /// `xcloom preview --tunnel relay --live` registers.
 pub(crate) fn generate_pair_code_digits() -> String {
-    let n: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
+    let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
+    let n: u32 = rng.random_range(0..1_000_000);
     format!("{n:06}")
 }
 

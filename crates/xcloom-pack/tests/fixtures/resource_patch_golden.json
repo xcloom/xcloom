@@ -1,0 +1,638 @@
+{
+  "constants": {
+    "schema_version": 1,
+    "max_manifest_bytes": 1048576,
+    "max_entries": 4096,
+    "max_tombstones": 4096,
+    "max_files": 512,
+    "max_file_bytes": 134217728,
+    "max_localized_key_bytes": 4096,
+    "max_layers": 64,
+    "max_stack_bytes": 134217728
+  },
+  "error_kinds": [
+    "unsupported_schema_version",
+    "invalid_generation",
+    "invalid_sha256",
+    "invalid_baseline_code_uuid",
+    "invalid_source_bundle_id",
+    "invalid_compiled_name",
+    "invalid_localized_key",
+    "invalid_rel_path",
+    "invalid_locale",
+    "invalid_table",
+    "duplicate_key",
+    "conflicting_updated_and_deleted_key",
+    "missing_file_digest",
+    "missing_file_size",
+    "file_size_too_large",
+    "unreferenced_file_digest",
+    "case_folded_path_collision",
+    "unregistered_car_artifact",
+    "cross_bundle_car_mismatch",
+    "lproj_artifact_mismatch",
+    "resource_stack_full",
+    "invalid_schema"
+  ],
+  "manifests": [
+    {
+      "name": "valid_multi_bundle_with_tombstone",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": true
+    },
+    {
+      "name": "valid_tombstone_only_generation",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 3,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\"\n    }\n  ],\n  \"lproj_rel_paths\": [],\n  \"file_sha256\": {},\n  \"file_sizes\": {}\n}",
+      "expect_valid": true
+    },
+    {
+      "name": "valid_table_scope_and_tombstone",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 4,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Localizable\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"es-419\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"table\",\n      \"artifact_rel_path\": \"es-419.lproj/Localizable.strings\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Other\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Other\",\n      \"format\": \"strings\",\n      \"scope\": \"table\"\n    }\n  ],\n  \"lproj_rel_paths\": [\n    \"es-419.lproj/Localizable.strings\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Info.plist\": \"8888888888888888888888888888888888888888888888888888888888888888\",\n    \"es-419.lproj/Localizable.strings\": \"7777777777777777777777777777777777777777777777777777777777777777\"\n  },\n  \"file_sizes\": {\n    \"Info.plist\": 320,\n    \"es-419.lproj/Localizable.strings\": 96\n  }\n}",
+      "expect_valid": true
+    },
+    {
+      "name": "reject_table_scope_compiled_name_mismatch",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 4,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"WrongTableName\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"es-419\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"table\",\n      \"artifact_rel_path\": \"es-419.lproj/Localizable.strings\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Other\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Other\",\n      \"format\": \"strings\",\n      \"scope\": \"table\"\n    }\n  ],\n  \"lproj_rel_paths\": [\n    \"es-419.lproj/Localizable.strings\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Info.plist\": \"8888888888888888888888888888888888888888888888888888888888888888\",\n    \"es-419.lproj/Localizable.strings\": \"7777777777777777777777777777777777777777777777777777777777777777\"\n  },\n  \"file_sizes\": {\n    \"Info.plist\": 320,\n    \"es-419.lproj/Localizable.strings\": 96\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_schema"
+    },
+    {
+      "name": "reject_table_scope_duplicate_key",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 4,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Localizable\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"es-419\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"table\",\n      \"artifact_rel_path\": \"es-419.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Localizable\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"es-419\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"table\",\n      \"artifact_rel_path\": \"es-419.lproj/Localizable.strings\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Other\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Other\",\n      \"format\": \"strings\",\n      \"scope\": \"table\"\n    }\n  ],\n  \"lproj_rel_paths\": [\n    \"es-419.lproj/Localizable.strings\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Info.plist\": \"8888888888888888888888888888888888888888888888888888888888888888\",\n    \"es-419.lproj/Localizable.strings\": \"7777777777777777777777777777777777777777777777777777777777777777\"\n  },\n  \"file_sizes\": {\n    \"Info.plist\": 320,\n    \"es-419.lproj/Localizable.strings\": 96\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "duplicate_key"
+    },
+    {
+      "name": "reject_table_scope_conflicting_updated_and_deleted",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 4,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Localizable\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"es-419\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"table\",\n      \"artifact_rel_path\": \"es-419.lproj/Localizable.strings\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Other\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Other\",\n      \"format\": \"strings\",\n      \"scope\": \"table\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Localizable\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"es-419\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"table\"\n    }\n  ],\n  \"lproj_rel_paths\": [\n    \"es-419.lproj/Localizable.strings\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Info.plist\": \"8888888888888888888888888888888888888888888888888888888888888888\",\n    \"es-419.lproj/Localizable.strings\": \"7777777777777777777777777777777777777777777777777777777777777777\"\n  },\n  \"file_sizes\": {\n    \"Info.plist\": 320,\n    \"es-419.lproj/Localizable.strings\": 96\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "conflicting_updated_and_deleted_key"
+    },
+    {
+      "name": "reject_unsupported_schema_version",
+      "raw_json": "{\n  \"schema_version\": 99,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "unsupported_schema_version"
+    },
+    {
+      "name": "reject_generation_zero",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 0,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_generation"
+    },
+    {
+      "name": "reject_lowercase_baseline_code_uuid",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-aabbccddeeff\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_baseline_code_uuid"
+    },
+    {
+      "name": "reject_path_traversal_car",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"../escape/Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"../escape/Assets.car\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"../escape/Assets.car\": 64,\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_rel_path"
+    },
+    {
+      "name": "reject_uppercase_sha256",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_sha256"
+    },
+    {
+      "name": "reject_missing_file_digest",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "missing_file_digest"
+    },
+    {
+      "name": "reject_missing_file_size",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "missing_file_size"
+    },
+    {
+      "name": "reject_duplicate_updated_key",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "duplicate_key"
+    },
+    {
+      "name": "reject_duplicate_deleted_key",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "duplicate_key"
+    },
+    {
+      "name": "reject_same_key_updated_and_deleted",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "conflicting_updated_and_deleted_key"
+    },
+    {
+      "name": "reject_invalid_source_bundle_id",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"bad/../bundle\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_source_bundle_id"
+    },
+    {
+      "name": "reject_asset_compiled_name_traversal",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"../EscapeIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "invalid_compiled_name"
+    },
+    {
+      "name": "reject_lproj_locale_table_mismatch",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "lproj_artifact_mismatch"
+    },
+    {
+      "name": "reject_unregistered_car_reference",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "unregistered_car_artifact"
+    },
+    {
+      "name": "reject_cross_bundle_car_mismatch",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "cross_bundle_car_mismatch"
+    },
+    {
+      "name": "reject_unreferenced_extra_file_sha256",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"orphan.bin\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"orphan.bin\": 16,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "unreferenced_file_digest"
+    },
+    {
+      "name": "reject_apfs_case_folded_path_collision",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\",\n    \"EN.lproj/Localizable.strings\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"EN.lproj/Localizable.strings\": \"9999999999999999999999999999999999999999999999999999999999999999\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 4096,\n    \"EN.lproj/Localizable.strings\": 64,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "case_folded_path_collision"
+    },
+    {
+      "name": "reject_oversize_file_bytes",
+      "raw_json": "{\n  \"schema_version\": 1,\n  \"generation\": 2,\n  \"baseline_code_uuid\": \"11111111-2222-3333-4444-AABBCCDDEEFF\",\n  \"updated\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"HeroIcon\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"BrandBg\",\n      \"kind\": \"color_asset\",\n      \"artifact_rel_path\": \"Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"refereekit.RefereeKit.resources\",\n      \"compiled_name\": \"SpmBadge\",\n      \"kind\": \"image_asset\",\n      \"artifact_rel_path\": \"bundles/refereekit/Assets.car\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"Hello\\nhttps://xcloom.dev/welcome\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"en.lproj/Localizable.strings\"\n    },\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"items_count\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"zh-Hans\",\n      \"table\": \"Localizable\",\n      \"format\": \"stringsdict\",\n      \"scope\": \"key\",\n      \"artifact_rel_path\": \"zh-Hans.lproj/Localizable.stringsdict\"\n    }\n  ],\n  \"deleted\": [\n    {\n      \"source_bundle_id\": \"dev.xcloom.app\",\n      \"compiled_name\": \"removable_tip\",\n      \"kind\": \"localized_strings\",\n      \"locale\": \"en\",\n      \"table\": \"Localizable\",\n      \"format\": \"strings\",\n      \"scope\": \"key\"\n    }\n  ],\n  \"patch_car_rel_path\": \"Assets.car\",\n  \"bundle_patch_car_rel_paths\": {\n    \"refereekit.RefereeKit.resources\": \"bundles/refereekit/Assets.car\"\n  },\n  \"lproj_rel_paths\": [\n    \"en.lproj/Localizable.strings\",\n    \"zh-Hans.lproj/Localizable.stringsdict\"\n  ],\n  \"bundle_info_plist_rel_paths\": [\n    \"Info.plist\",\n    \"bundles/refereekit/Info.plist\"\n  ],\n  \"file_sha256\": {\n    \"Assets.car\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n    \"Info.plist\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n    \"bundles/refereekit/Assets.car\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n    \"bundles/refereekit/Info.plist\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n    \"en.lproj/Localizable.strings\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n    \"zh-Hans.lproj/Localizable.stringsdict\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n  },\n  \"file_sizes\": {\n    \"Assets.car\": 134217729,\n    \"Info.plist\": 320,\n    \"bundles/refereekit/Assets.car\": 2048,\n    \"bundles/refereekit/Info.plist\": 320,\n    \"en.lproj/Localizable.strings\": 128,\n    \"zh-Hans.lproj/Localizable.stringsdict\": 512\n  }\n}",
+      "expect_valid": false,
+      "expected_error": "file_size_too_large"
+    }
+  ],
+  "allowlist": [
+    {
+      "name": "allow_imageset",
+      "input": {
+        "rel_path": "Assets.xcassets/HeroIcon.imageset/hero.png",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "hot_reloadable",
+        "source_bundle_id": "dev.xcloom.app",
+        "target_kind": "image_asset",
+        "compiled_name": "HeroIcon",
+        "is_deletion": false
+      }
+    },
+    {
+      "name": "allow_colorset",
+      "input": {
+        "rel_path": "Assets.xcassets/BrandBg.colorset/Contents.json",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "hot_reloadable",
+        "source_bundle_id": "dev.xcloom.app",
+        "target_kind": "color_asset",
+        "compiled_name": "BrandBg",
+        "is_deletion": false
+      }
+    },
+    {
+      "name": "allow_lproj_strings",
+      "input": {
+        "rel_path": "en.lproj/Localizable.strings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "hot_reloadable",
+        "source_bundle_id": "dev.xcloom.app",
+        "target_kind": "localized_table",
+        "locale": "en",
+        "table": "Localizable",
+        "format": "strings",
+        "is_deletion": false
+      }
+    },
+    {
+      "name": "allow_lproj_stringsdict",
+      "input": {
+        "rel_path": "zh-Hans.lproj/Localizable.stringsdict",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "hot_reloadable",
+        "source_bundle_id": "dev.xcloom.app",
+        "target_kind": "localized_table",
+        "locale": "zh-Hans",
+        "table": "Localizable",
+        "format": "stringsdict",
+        "is_deletion": false
+      }
+    },
+    {
+      "name": "allow_xcstrings_translation_only_with_symbols",
+      "input": {
+        "rel_path": "Localizable.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "xcstrings_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": true,
+        "touches_source_language": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "hot_reloadable",
+        "source_bundle_id": "dev.xcloom.app",
+        "target_kind": "string_catalog",
+        "table": "Localizable",
+        "is_deletion": false
+      }
+    },
+    {
+      "name": "block_accent_color",
+      "input": {
+        "rel_path": "Assets.xcassets/AccentColor.colorset/Contents.json",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "accent_color",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_app_icon",
+      "input": {
+        "rel_path": "Assets.xcassets/AppIcon.appiconset/icon.png",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "app_icon",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_widget_background",
+      "input": {
+        "rel_path": "Assets.xcassets/WidgetBackground.colorset/Contents.json",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "widget_background_color",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_launch_screen_storyboard",
+      "input": {
+        "rel_path": "Base.lproj/LaunchScreen.storyboard",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "launch_screen",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_launch_screen_strings",
+      "input": {
+        "rel_path": "en.lproj/LaunchScreen.strings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "launch_screen",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_launch_image_name",
+      "input": {
+        "rel_path": "Assets.xcassets/SplashLogo.imageset/logo.png",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "launch_image_name": "SplashLogo",
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "launch_screen",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_xib",
+      "input": {
+        "rel_path": "Views/ProfileCard.xib",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "interface_builder",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_main_storyboard_companion_strings",
+      "input": {
+        "rel_path": "en.lproj/Main.strings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "interface_builder",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_appex_target",
+      "input": {
+        "rel_path": "Assets.xcassets/WidgetHero.imageset/hero.png",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": true,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "app_extension_resource",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_dataset",
+      "input": {
+        "rel_path": "Assets.xcassets/ModelWeights.dataset/weights.bin",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "data_asset",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_infoplist_strings",
+      "input": {
+        "rel_path": "en.lproj/InfoPlist.strings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "info_plist_strings",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_appshortcuts_xcstrings",
+      "input": {
+        "rel_path": "AppShortcuts.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "info_plist_strings",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_settings_bundle",
+      "input": {
+        "rel_path": "Settings.bundle/Root.plist",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "settings_bundle",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_xcstrings_source_lang_with_symbols",
+      "input": {
+        "rel_path": "Localizable.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "xcstrings_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": true,
+        "touches_source_language": true,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "string_catalog_source_language_symbols",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_xcstrings_delete_with_symbols",
+      "input": {
+        "rel_path": "Localizable.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": true,
+        "touches_source_language": false,
+        "is_deletion": true
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "string_catalog_source_language_symbols",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_xcstrings_delete_without_symbols",
+      "input": {
+        "rel_path": "Localizable.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en"
+        ],
+        "string_catalog_generate_symbols": false,
+        "is_deletion": true
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "unsupported_resource_kind",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_specialized_imagestack_ancestor",
+      "input": {
+        "rel_path": "Assets.xcassets/Hero.imagestack/Layer.imagestacklayer/Content.imageset/a.png",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "unsupported_resource_kind",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_lproj_missing_baseline_locales",
+      "input": {
+        "rel_path": "en.lproj/Localizable.strings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "new_locale_not_in_baseline",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_new_locale_not_in_baseline",
+      "input": {
+        "rel_path": "fr.lproj/Localizable.strings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "new_locale_not_in_baseline",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_xcstrings_new_locale_not_in_baseline",
+      "input": {
+        "rel_path": "Localizable.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "xcstrings_locales": [
+          "en",
+          "zh-Hans",
+          "fr"
+        ],
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "new_locale_not_in_baseline",
+        "detail": ""
+      }
+    },
+    {
+      "name": "block_xcstrings_missing_locales_fail_closed",
+      "input": {
+        "rel_path": "Localizable.xcstrings",
+        "source_bundle_id": "dev.xcloom.app",
+        "is_app_extension_target": false,
+        "baseline_locales": [
+          "en",
+          "zh-Hans"
+        ],
+        "string_catalog_generate_symbols": false,
+        "is_deletion": false
+      },
+      "expected": {
+        "decision": "requires_full_rebuild",
+        "reason": "new_locale_not_in_baseline",
+        "detail": ""
+      }
+    }
+  ]
+}

@@ -210,7 +210,10 @@ fn decode_png_to_sandbox_rgba(bytes: &[u8]) -> Result<SandboxRgbaFrame, EngineEr
         )));
     }
 
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let out_size = reader.output_buffer_size().ok_or_else(|| {
+        EngineError::PayloadTooLarge("PNG decoded surface buffer size overflow".into())
+    })?;
+    let mut raw = vec![0u8; out_size];
     let frame_info = reader
         .next_frame(&mut raw)
         .map_err(|e| map_png_decode_error("decoding surface PNG", e))?;

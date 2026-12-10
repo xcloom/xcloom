@@ -42,7 +42,9 @@ pub(crate) const CORE_GROUPS: &[(&str, &[&str])] = &[
     ("Set up", &["doctor", "init"]),
     (
         "Build & run",
-        &["build", "run", "dev", "hot", "test", "clean", "cache"],
+        &[
+            "build", "run", "dev", "hot", "test", "verify", "clean", "cache",
+        ],
     ),
     ("Simulators & devices", &["sim", "device", "preview"]),
     ("Release", &["archive", "testflight", "preflight"]),
@@ -85,6 +87,7 @@ pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
             "diff-ui",
             "xray",
             "preflight",
+            "verify",
             "explain",
             "trace",
             "feel",
@@ -138,11 +141,8 @@ pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
 
 /// Low-level commands left out of `xcloom --help` (still callable, listed by `help --all`).
 /// `car` stays here: `build` and `dev` compile asset catalogs through the same code, so it is a
-/// building block for scripts and Linux toolchains rather than a daily command. `verify` compares
-/// two archives or runs a repository's reliability checklist, both CI steps; it made room for
-/// `tunnel` on the main page, which keeps the root list at 57 commands.
+/// building block for scripts and Linux toolchains rather than a daily command.
 pub(crate) const LOW_LEVEL: &[&str] = &[
-    "verify",
     "xcodebuild",
     "bsp",
     "canvas",
@@ -289,6 +289,7 @@ pub(crate) const BUILD_HELP_HEADINGS: &[(&str, &[&str])] = &[
         "Cache & engine",
         &[
             "engine",
+            "hot_ready",
             "explain_cache",
             "no_warm_slots",
             "cloned_source_packages_dir",

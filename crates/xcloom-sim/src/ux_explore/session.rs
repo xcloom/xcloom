@@ -3,7 +3,7 @@
 //!
 //! Gives coding agents step-by-step interactive control (`start`, `step`, `checkpoint`,
 //! `backtrack`, `status`, `stop`) over an iOS Simulator app while maintaining:
-//! - Exclusive (`LOCK_EX | LOCK_NB`) and shared (`LOCK_SH | LOCK_NB`) per-session `flock` guards
+//! - Exclusive (`File::try_lock`) and shared (`File::try_lock_shared`) per-session file locks
 //! - Identity-pinned simulator lease renewal and ownership-verified release on shared Macs
 //! - Atomic `O_NOFOLLOW` persistence of `<session_dir>/session.json` and `<session_dir>/ux-graph.json`
 //! - Named APFS `clonefile(2)` + `cfprefsd` container checkpoints under `<session_dir>/snapshots/`
@@ -48,7 +48,7 @@ use crate::udid::validate_strict_sim_udid;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -300,14 +300,11 @@ fn resolve_existing_session_dir(session_dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("canonicalizing session_dir '{}'", session_dir.display()))
 }
 
-/// Non-blocking `flock` guard (`LOCK_EX | LOCK_NB` for mutators, `LOCK_SH | LOCK_NB` for status
+/// Non-blocking file lock guard (`File::try_lock` for mutators, `File::try_lock_shared` for status
 /// readers) protecting `<session_dir>/session.json` and `<session_dir>/ux-graph.json` from
 /// concurrent mutation races and torn reads.
 pub(crate) struct SessionFileLock {
-    #[cfg(unix)]
-    file: File,
-    #[cfg(not(unix))]
-    _lock_path: PathBuf,
+    _lock: xcloom_core::fs_safe::LockedFile,
 }
 
 impl SessionFileLock {
@@ -329,56 +326,29 @@ impl SessionFileLock {
                 bail!("session lock path '{}' is a directory", lock_path.display());
             }
         }
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
-
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&lock_path)
-                .with_context(|| format!("opening session lock {}", lock_path.display()))?;
-            let flags = if exclusive {
-                libc::LOCK_EX | libc::LOCK_NB
-            } else {
-                libc::LOCK_SH | libc::LOCK_NB
-            };
-            let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                {
-                    bail!(
-                        "UX session '{}' is currently locked by another active operation (concurrent access refused)",
-                        canon_session_dir.display()
-                    );
-                }
-                return Err(err)
-                    .with_context(|| format!("acquiring flock on {}", lock_path.display()));
-            }
-            Ok(Self { file })
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-        #[cfg(not(unix))]
-        {
-            let _ = exclusive;
-            Ok(Self {
-                _lock_path: lock_path,
-            })
+        let file = opts
+            .open(&lock_path)
+            .with_context(|| format!("opening session lock {}", lock_path.display()))?;
+        let acquired = if exclusive {
+            xcloom_core::fs_safe::LockedFile::try_lock_exclusive(file)
+        } else {
+            xcloom_core::fs_safe::LockedFile::try_lock_shared(file)
         }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SessionFileLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        .with_context(|| format!("acquiring lock on {}", lock_path.display()))?;
+        let Some(lock) = acquired else {
+            bail!(
+                "UX session '{}' is currently locked by another active operation (concurrent access refused)",
+                canon_session_dir.display()
+            );
+        };
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -2572,7 +2542,7 @@ fn ux_session_backtrack_locked<B: UxExploreBackend>(
 }
 
 /// Pure read-only inspection of `<session_dir>/session.json` and `<session_dir>/ux-graph.json`
-/// protected by a non-blocking shared `flock(LOCK_SH | LOCK_NB)`.
+/// protected by a non-blocking shared file lock (`std::fs::File::try_lock_shared`).
 pub fn ux_session_status(session_dir: &Path) -> Result<UxSessionStatusResult> {
     let canon_session_dir = resolve_existing_session_dir(session_dir)?;
     let _lock = SessionFileLock::acquire_shared(&canon_session_dir)?;

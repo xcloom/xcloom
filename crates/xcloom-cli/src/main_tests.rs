@@ -25,6 +25,7 @@ use xcloom_core::config::XCLoomRepoConfig;
 use xcloom_pack::zip_parallel::pack_directory_to_ipa_zip;
 use xcloom_sign::sign_app_tree_with_settings;
 use xcloom_sign::{SignSettings, SigningMaterial};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 #[cfg(feature = "embedded-server")]
 #[tokio::test]
@@ -771,7 +772,7 @@ fn provision_options_builder_maps_per_bundle_entitlements() {
         plist::Value::String("production".into()),
     );
     plist::Value::Dictionary(dict)
-        .to_file_xml(&ent_file)
+        .write_xml_nosync(&ent_file)
         .unwrap();
 
     let opts = build_provision_options(
@@ -918,6 +919,9 @@ fn cli_release_and_provision_safety_flags_are_explicit_and_mcp_schema_matches() 
             detail: "IOS_DISTRIBUTION expired".into(),
             only_if_quota_full: true,
         }],
+        warnings: Vec::new(),
+        manual_checklist: Vec::new(),
+        dev_discovery: None,
     });
     assert!(plan_txt.contains("no changes were made"));
     assert!(plan_txt.contains("[only if quota is full] revoke_certificate C_OLD"));
@@ -1599,7 +1603,7 @@ fn verify_252_hard_gate_cannot_be_bypassed() {
         plist::Value::String("https://relay.example.com".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
 
     let mut ent = plist::Dictionary::new();
@@ -1660,7 +1664,7 @@ fn verify_252_false_positive_and_differential_archive_oracle() {
         }
         let pl = make_clean_info_plist_fixture("com.example.cleanapp", machine);
         plist::Value::Dictionary(pl)
-            .to_file_xml(app.join("Info.plist"))
+            .write_xml_nosync(app.join("Info.plist"))
             .unwrap();
         if with_ssu {
             fs::create_dir_all(app.join("Metadata.appintents")).unwrap();
@@ -1698,6 +1702,7 @@ fn verify_252_false_positive_and_differential_archive_oracle() {
         &xcloom_pack::ArchiveDiffOptions {
             ignore_plist_keys: Vec::new(),
             verify_codesign: false,
+            self_diff_baseline: None,
         },
     )
     .unwrap();
@@ -1733,6 +1738,7 @@ fn verify_252_false_positive_and_differential_archive_oracle() {
         &xcloom_pack::ArchiveDiffOptions {
             ignore_plist_keys: vec!["BuildMachineOSBuild".to_string()],
             verify_codesign: false,
+            self_diff_baseline: None,
         },
     )
     .unwrap();
@@ -1755,7 +1761,7 @@ async fn mcp_v10_tools_ota_tunnel_skill_and_verify_roundtrip() {
     }
     let pl = make_clean_info_plist_fixture("com.example.otaapp", "24D60");
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     sign_app_tree_with_settings(
         &app,
@@ -1935,7 +1941,7 @@ async fn init_workflow_injection_hardening_linux_testflight_gate_and_duo_sim_cli
     }
     let pl = make_clean_info_plist_fixture("com.example.linuxtf", "24D60");
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     sign_app_tree_with_settings(
         &app,

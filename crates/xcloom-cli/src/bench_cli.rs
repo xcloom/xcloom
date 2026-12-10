@@ -688,7 +688,7 @@ fn collect_compiled_target_swift_files(
     };
     let blueprint_hint = ws_target_hint.or_else(|| {
         if kind == "-project" {
-            resolve_scheme_blueprint_name(&container_abs, scheme)
+            resolve_scheme_blueprint_name(&container_abs, scheme, Some(worktree))
         } else {
             None
         }

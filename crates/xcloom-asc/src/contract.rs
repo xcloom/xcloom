@@ -482,7 +482,9 @@ pub(crate) static ENDPOINTS: &[Endpoint] = &[
         doc: "get-v1-bundleids-_id_-bundleidcapabilities",
         body: Body_::None,
         query: &[q("cursor", &[])],
-        limit_max: Some(200),
+        // Apple's live ASC API v1 rejects `limit` on this nested relationship endpoint with
+        // HTTP 400 PARAMETER_ERROR.ILLEGAL even though the generated OpenAPI doc lists it.
+        limit_max: None,
     },
     Endpoint {
         method: "POST",
@@ -1050,5 +1052,27 @@ mod tests {
         )
         .is_empty());
         assert_eq!(pct_decode("filter%5Bapp%5D"), "filter[app]");
+    }
+
+    #[test]
+    fn contract_rejects_limit_on_bundle_id_capabilities_relationship() {
+        let errs = validate(
+            "GET",
+            "/v1/bundleIds/BID123/bundleIdCapabilities",
+            &[("limit".into(), "200".into())],
+            b"",
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("limit")),
+            "expected contract error rejecting `limit` on bundleIdCapabilities, got {errs:?}"
+        );
+        assert!(validate("GET", "/v1/bundleIds/BID123/bundleIdCapabilities", &[], b"").is_empty());
+        assert!(validate(
+            "GET",
+            "/v1/bundleIds/BID123/bundleIdCapabilities",
+            &[("cursor".into(), "page2".into())],
+            b""
+        )
+        .is_empty());
     }
 }

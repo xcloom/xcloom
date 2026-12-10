@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -447,8 +446,9 @@ pub const LEASE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Longest XCLoom waits for the device state it changed to be put back before a shutdown.
 pub(crate) const LEASE_RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Short-held exclusive `flock(LOCK_EX)` over `<lease_dir>/.boot-gate.lock` coordinating pool
-/// capacity checks, boot-slot reservations, and dead-PID slot reaping across processes.
+/// Short-held exclusive file lock (`std::fs::File::try_lock`) over `<lease_dir>/.boot-gate.lock`
+/// coordinating pool capacity checks, boot-slot reservations, and dead-PID slot reaping across
+/// processes.
 pub(crate) struct BootGateFileLock {
     file: fs::File,
 }
@@ -478,22 +478,12 @@ impl BootGateFileLock {
     }
 
     fn try_lock_nonblocking(file: &fs::File, lock_path: &Path) -> Result<bool> {
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(true);
-            }
-            let err = std::io::Error::last_os_error();
-            let raw = err.raw_os_error();
-            if raw == Some(libc::EINTR) {
-                continue;
-            }
-            if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
-                return Ok(false);
-            }
-            return Err(err)
-                .with_context(|| format!("flock(LOCK_EX | LOCK_NB) on {}", lock_path.display()));
-        }
+        xcloom_core::fs_safe::try_lock_file_exclusive(file).with_context(|| {
+            format!(
+                "acquiring non-blocking exclusive lock on {}",
+                lock_path.display()
+            )
+        })
     }
 
     /// Waits for the lock up to [`BOOT_GATE_LOCK_MIN_WAIT_SECS`], then fails with who holds it.
@@ -562,9 +552,7 @@ impl BootGateFileLock {
 impl Drop for BootGateFileLock {
     fn drop(&mut self) {
         let _ = self.file.set_len(0);
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        xcloom_core::fs_safe::unlock_file(&self.file);
     }
 }
 
@@ -919,11 +907,13 @@ pub fn run_reap_daemon(poll_interval_ms: u64) -> Result<usize> {
         .create(true)
         .write(true)
         .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)?;
-    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
+    let Some(_reaper_lock) = xcloom_core::fs_safe::LockedFile::try_lock_exclusive(lock_file)
+        .with_context(|| format!("locking {}", lock_path.display()))?
+    else {
         return Ok(0);
-    }
+    };
 
     let step = Duration::from_millis(poll_interval_ms.clamp(200, 5000));
     let mut total_reaped = 0usize;
@@ -944,9 +934,6 @@ pub fn run_reap_daemon(poll_interval_ms: u64) -> Result<usize> {
         thread::sleep(step);
     }
 
-    unsafe {
-        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
-    }
     Ok(total_reaped)
 }
 
@@ -1023,6 +1010,27 @@ pub trait SimHost {
     /// Bring the newly leased device `udid` to the clean-room baseline (see
     /// [`crate::device_state::reset_to_clean_baseline`]). Every lease goes through it.
     fn reset_to_clean_baseline(&mut self, udid: &str) -> ResetReport;
+    /// Snapshot live `launchd_sim` instance info for `udid` before starting a cold boot so an
+    /// already-running foreign simulator is never adopted or shut down on race.
+    fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        None
+    }
+}
+
+/// Convert a completed boot report's slim plan into the summary passed to [`lease_slim_from_boot`].
+/// When the effective boot ran stock (`!opts_slim`, including `XCLOOM_SIM_NO_SLIM=1` overriding a
+/// slim lease request), return an empty observed summary so the committed lease records
+/// `slim = false` and `slim_plan = None`.
+pub(crate) fn applied_plan_for_boot_report(
+    opts_slim: bool,
+    report_slim_plan: Option<SlimPlanSummary>,
+) -> Option<SlimPlanSummary> {
+    if !opts_slim {
+        return Some(crate::boot::observed_slim_summary(
+            &std::collections::BTreeSet::new(),
+        ));
+    }
+    report_slim_plan
 }
 
 /// [`SimHost`] backed by `xcrun simctl` (and `XCLOOM_SIM_BOOT_CMD` when set).
@@ -1059,7 +1067,7 @@ impl SimHost for SystemSimHost {
         opts.reject_already_booted = true;
         opts.slim_plan = slim_plan.cloned();
         let report = boot_device_with(&mut SystemCommandRunner, dev, &opts)?;
-        Ok(report.slim_plan)
+        Ok(applied_plan_for_boot_report(opts.slim, report.slim_plan))
     }
 
     fn shutdown(&mut self, udid: &str) -> Result<()> {
@@ -1079,6 +1087,10 @@ impl SimHost for SystemSimHost {
             errors: vec![format!("{err:#}")],
             ..ResetReport::default()
         })
+    }
+
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        crate::boot::query_sim_boot_instance_info(udid)
     }
 }
 
@@ -2464,37 +2476,47 @@ fn try_lease_once(
             // `max_concurrent_boots` proceed in parallel. On any boot error/timeout we issue
             // best-effort shutdown (unless another process already owned the boot) and clean up or
             // expire the provisional lease so no untracked simulator leaks.
-            let applied_slim_plan =
-                match host.boot_with_plan_applied(&chosen, req.slim, req.slim_plan.as_ref()) {
-                    Ok(plan) => plan,
-                    Err(boot_err) => {
-                        let raced_foreign = is_raced_already_booted_error(&boot_err);
-                        let shutdown_ok = if raced_foreign {
-                            true
-                        } else {
-                            host.shutdown(&chosen.udid).is_ok()
-                        };
-                        if let Ok(_gate) = BootGateFileLock::acquire(dir) {
-                            if shutdown_ok {
-                                if let Some(cur) = read_lease_file(&provisional_path)
-                                    && cur.matches_identity(&provisional_lease)
-                                {
-                                    let _ = fs::remove_file(&provisional_path);
-                                }
-                            } else {
-                                let mut expired_prov = provisional_lease;
-                                expired_prov.expires_at_epoch_secs =
-                                    expired_prov.acquired_at_epoch_secs;
-                                let _ = write_lease_atomic(dir, &expired_prov);
+            let pre_boot_instance = host.sim_boot_instance_info(&chosen.udid);
+            let boot_result = if pre_boot_instance.is_some() {
+                Err(anyhow::anyhow!(
+                    "simulator '{}' ({}) was already booted by another process (launchd_sim already running); refusing to adopt or shut it down",
+                    chosen.name,
+                    chosen.udid
+                ))
+            } else {
+                host.boot_with_plan_applied(&chosen, req.slim, req.slim_plan.as_ref())
+            };
+            let applied_slim_plan = match boot_result {
+                Ok(plan) => plan,
+                Err(boot_err) => {
+                    let raced_foreign =
+                        pre_boot_instance.is_some() || is_raced_already_booted_error(&boot_err);
+                    let shutdown_ok = if raced_foreign {
+                        true
+                    } else {
+                        host.shutdown(&chosen.udid).is_ok()
+                    };
+                    if let Ok(_gate) = BootGateFileLock::acquire(dir) {
+                        if shutdown_ok {
+                            if let Some(cur) = read_lease_file(&provisional_path)
+                                && cur.matches_identity(&provisional_lease)
+                            {
+                                let _ = fs::remove_file(&provisional_path);
                             }
-                            boot_guard.release();
                         } else {
-                            boot_guard.release();
+                            let mut expired_prov = provisional_lease;
+                            expired_prov.expires_at_epoch_secs =
+                                expired_prov.acquired_at_epoch_secs;
+                            let _ = write_lease_atomic(dir, &expired_prov);
                         }
-                        drop(boot_lock);
-                        return Err(LeaseAttemptError::Fatal(boot_err));
+                        boot_guard.release();
+                    } else {
+                        boot_guard.release();
                     }
-                };
+                    drop(boot_lock);
+                    return Err(LeaseAttemptError::Fatal(boot_err));
+                }
+            };
             let commit_now = clock.now_epoch_secs();
             let mut lease = new_lease_record(
                 &chosen,

@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Canonical 8-byte wire magic header for `XCLRP1` incremental resource-patch bundles.
+pub const RESOURCE_PATCH_BUNDLE_MAGIC: &[u8; 8] = b"XCLRP1\0\0";
+
+/// Typed device-side error kind returned when the resource overlay stack exceeds its layer count
+/// or cumulative byte budget after superseding compaction.
+pub const RESOURCE_STACK_FULL_ERROR_KIND: &str = "resource_stack_full";
+
+/// True when `bytes` starts with an `XCLRP1\0\0` incremental resource-patch wire bundle header.
+pub fn is_resource_patch_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[..8] == RESOURCE_PATCH_BUNDLE_MAGIC
+}
+
 /// Wire compression mode compatible with Apple `Compression` (`COMPRESSION_ZLIB` `0x205` raw RFC 1951 deflate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PayloadEncoding {

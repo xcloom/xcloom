@@ -205,67 +205,88 @@ fn collect_warm_slot_lock_paths(pool_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         let lock_path = slot_path.join("slot.lock");
-        let Ok(lm) = std::fs::symlink_metadata(&lock_path) else {
-            continue;
-        };
-        if lm.file_type().is_symlink() || !lm.file_type().is_file() {
-            continue;
+        match std::fs::symlink_metadata(&lock_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // Include regular files as well as symlinks / unexpected entries / unreadable metadata
+            // so `open_warm_slot_lock_readonly` fails closed instead of silently skipping them.
+            Ok(_) | Err(_) => paths.push(lock_path),
         }
-        paths.push(lock_path);
     }
+    paths.sort();
     paths
 }
 
+/// RAII guard holding non-blocking exclusive locks on every `slot-*/slot.lock` in a warm build
+/// slot pool. Every element is a [`crate::fs_safe::LockedFile`] that explicitly unlocks on drop
+/// so a concurrently `fork()`ed child cannot retain any lock across its pre-`exec()` window.
+#[derive(Debug)]
+pub(crate) struct WarmSlotPoolLockGuard {
+    held: Vec<crate::fs_safe::LockedFile>,
+}
+
+fn open_warm_slot_lock_readonly(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // `O_NONBLOCK` prevents blocking indefinitely if an attacker or stale tool swaps a FIFO
+        // into `slot.lock`; it has no effect on regular-file `flock(2)`.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(lock_path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "warm slot lock path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Returns `true` if any `slot-*/slot.lock` inside a warm build slot pool directory is currently
-/// held by an active build (`flock(LOCK_EX | LOCK_NB)` fails).
+/// held by an active build (`std::fs::File::try_lock` fails) or cannot be safely opened (e.g.
+/// symlink swap / permission error).
 ///
-/// Probes one slot lock at a time and releases it immediately so read-only `disk audit` never
-/// holds every slot lock in the pool simultaneously against concurrent builds.
+/// Probes one slot lock at a time and explicitly unlocks it before dropping so read-only
+/// `disk audit` never holds every slot lock in the pool simultaneously against concurrent builds.
 pub(crate) fn warm_slot_pool_is_locked(pool_dir: &Path) -> bool {
     for lock_path in collect_warm_slot_lock_paths(pool_dir) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
-            let Ok(f) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&lock_path)
-            else {
-                continue;
-            };
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return true;
-            }
-            drop(f);
+        let f = match open_warm_slot_lock_readonly(&lock_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        match crate::fs_safe::LockedFile::try_lock_exclusive(f) {
+            Ok(Some(lock)) => drop(lock),
+            Ok(None) | Err(_) => return true,
         }
     }
     false
 }
 
-/// Acquire non-blocking exclusive `flock(2)` locks on every `slot-*/slot.lock` in `pool_dir`
-/// right before deleting the pool (`disk prune`). Returns `None` (releasing any already-acquired
-/// locks) if any slot became actively locked concurrently.
-pub(crate) fn try_lock_warm_slot_pool(pool_dir: &Path) -> Option<Vec<std::fs::File>> {
-    let mut held: Vec<std::fs::File> = Vec::new();
+/// Acquire non-blocking exclusive locks (`std::fs::File::try_lock`) on every `slot-*/slot.lock`
+/// in `pool_dir` right before deleting the pool (`disk prune`). Returns `None` (explicitly
+/// unlocking any already-acquired locks) if any slot became actively locked concurrently or
+/// failed safety checks (e.g. symlink swap / permission error).
+pub(crate) fn try_lock_warm_slot_pool(pool_dir: &Path) -> Option<WarmSlotPoolLockGuard> {
+    let mut guard = WarmSlotPoolLockGuard { held: Vec::new() };
     for lock_path in collect_warm_slot_lock_paths(pool_dir) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
-            let Ok(f) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&lock_path)
-            else {
-                continue;
-            };
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                drop(held);
+        let f = match open_warm_slot_lock_readonly(&lock_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                drop(guard);
                 return None;
             }
-            held.push(f);
+        };
+        match crate::fs_safe::LockedFile::try_lock_exclusive(f) {
+            Ok(Some(lock)) => guard.held.push(lock),
+            Ok(None) | Err(_) => {
+                drop(guard);
+                return None;
+            }
         }
     }
-    Some(held)
+    Some(guard)
 }

@@ -10,6 +10,24 @@ use std::collections::BTreeSet;
 pub use tree_sitter;
 use tree_sitter::{Node, Parser, Tree};
 
+#[path = "swift_syntax_layout.rs"]
+mod layout;
+pub use layout::{
+    changed_swift_type_skeletons, extract_swift_branch_safety_surface,
+    swift_source_has_appex_entry_point, SwiftBranchSafetySurface,
+};
+
+#[path = "swift_syntax_resource.rs"]
+mod resource;
+#[cfg(test)]
+#[path = "swift_syntax_resource_tests.rs"]
+mod resource_tests;
+pub use resource::{
+    detect_swiftui_resource_init_conflicts, extract_generated_asset_symbol_bindings,
+    scan_generated_asset_symbols, GeneratedAssetSymbolBinding, GeneratedAssetSymbolKind,
+    GeneratedAssetSymbolsScan, SwiftUiResourceInitConflict, SwiftUiResourceInitTarget,
+};
+
 /// Upper bound on input Swift source size accepted by [`parse_swift_cst`] (8 MiB).
 pub const MAX_SWIFT_CST_BYTES: usize = 8 * 1024 * 1024;
 
@@ -413,8 +431,18 @@ struct DeclModifierInfo {
     has_objc: bool,
     has_final: bool,
     has_static: bool,
+    has_class: bool,
+    has_private: bool,
+    has_convenience: bool,
+    has_required: bool,
     has_any_attribute: bool,
     has_unknown_attached_macro_attr: bool,
+}
+
+impl DeclModifierInfo {
+    fn preserves_body(&self) -> bool {
+        self.has_abi_erased_attr || self.has_unknown_attached_macro_attr
+    }
 }
 
 fn scan_modifier_node(node: Node<'_>, source: &str, info: &mut DeclModifierInfo) {
@@ -452,19 +480,29 @@ fn scan_modifier_node(node: Node<'_>, source: &str, info: &mut DeclModifierInfo)
                 info.has_final = true;
             }
         }
-        "property_modifier" => {
-            if source[node.byte_range()].trim() == "static" {
-                info.has_static = true;
+        "property_modifier" | "member_modifier" | "function_modifier" => {
+            match source[node.byte_range()].trim() {
+                "static" => info.has_static = true,
+                "class" => info.has_class = true,
+                "convenience" => info.has_convenience = true,
+                "required" => info.has_required = true,
+                _ => {}
             }
         }
-        _ => {
-            let text = source[node.byte_range()].trim();
-            if text == "final" {
-                info.has_final = true;
-            } else if text == "static" {
-                info.has_static = true;
+        "visibility_modifier" => {
+            if matches!(source[node.byte_range()].trim(), "private" | "fileprivate") {
+                info.has_private = true;
             }
         }
+        _ => match source[node.byte_range()].trim() {
+            "final" => info.has_final = true,
+            "static" => info.has_static = true,
+            "class" => info.has_class = true,
+            "convenience" => info.has_convenience = true,
+            "required" => info.has_required = true,
+            "private" | "fileprivate" => info.has_private = true,
+            _ => {}
+        },
     }
 }
 
@@ -714,6 +752,27 @@ fn type_node_is_concrete_for_init_skip(node: Node<'_>, source: &str) -> bool {
             }
             saw_type
         }
+        "function_type" => {
+            let mut saw_return = false;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                let raw = source[child.byte_range()].trim();
+                if is_comment_kind(child.kind())
+                    || matches!(
+                        raw,
+                        "(" | ")" | "," | "->" | "throws" | "async" | "rethrows"
+                    )
+                    || matches!(child.kind(), "attribute" | "modifiers")
+                {
+                    continue;
+                }
+                saw_return = true;
+                if !type_node_is_concrete_for_init_skip(child, source) {
+                    return false;
+                }
+            }
+            saw_return
+        }
         "user_type" => {
             let mut segments: Vec<Node<'_>> = Vec::new();
             let mut type_args: Vec<Node<'_>> = Vec::new();
@@ -764,7 +823,113 @@ fn type_node_is_concrete_for_init_skip(node: Node<'_>, source: &str) -> bool {
     }
 }
 
-fn classify_computed_property_block(block: Node<'_>) -> ComputedBlockKind {
+struct PropertyDeclInfo<'a> {
+    is_var: bool,
+    type_ann_node: Option<Node<'a>>,
+    pattern_count: usize,
+    computed_block: Option<Node<'a>>,
+    block_kind: Option<ComputedBlockKind>,
+    willset_block: Option<Node<'a>>,
+    init_value: Option<Node<'a>>,
+    is_stored: bool,
+}
+
+/// Canonical stored-vs-computed property classifier shared by [`AbiSurfaceExtractor`] and
+/// [`layout::extract_swift_branch_safety_surface`].
+fn classify_property_decl<'a>(node: Node<'a>, source: &str) -> PropertyDeclInfo<'a> {
+    let mut is_var = false;
+    let mut type_ann_node: Option<Node<'a>> = None;
+    let mut pattern_count = 0usize;
+    let mut computed_block = None;
+    let mut willset_block = None;
+    let mut init_value = None;
+    let mut cursor = node.walk();
+    for (idx, child) in node.children(&mut cursor).enumerate() {
+        match child.kind() {
+            "value_binding_pattern" => {
+                if source[child.byte_range()]
+                    .split_whitespace()
+                    .any(|w| w == "var")
+                {
+                    is_var = true;
+                }
+            }
+            "type_annotation" => type_ann_node = Some(child),
+            "pattern" => {
+                pattern_count += 1;
+                let mut pc = child.walk();
+                for sub in child.children(&mut pc) {
+                    if sub.kind() == "type_annotation" {
+                        type_ann_node = Some(sub);
+                    }
+                }
+            }
+            "computed_property" => computed_block = Some(child),
+            "willset_didset_block" => willset_block = Some(child),
+            _ => {
+                if node.field_name_for_child(idx as u32) == Some("value") {
+                    init_value = Some(child);
+                }
+            }
+        }
+    }
+    let block_kind = computed_block.map(|b| classify_computed_property_block(b, source));
+    let is_stored = init_value.is_some()
+        || willset_block.is_some()
+        || computed_block.is_none()
+        || matches!(
+            block_kind,
+            Some(ComputedBlockKind::ObserverOnly | ComputedBlockKind::UnknownOrDirective)
+        );
+    PropertyDeclInfo {
+        is_var,
+        type_ann_node,
+        pattern_count,
+        computed_block,
+        block_kind,
+        willset_block,
+        init_value,
+        is_stored,
+    }
+}
+
+fn statements_has_directive_and_accessor_or_observer(statements: Node<'_>, source: &str) -> bool {
+    let mut saw_directive = false;
+    let mut saw_accessor_or_observer = false;
+    let mut sc = statements.walk();
+    for stmt in statements.children(&mut sc) {
+        match stmt.kind() {
+            "directive" => saw_directive = true,
+            "willset_clause"
+            | "didset_clause"
+            | "willset_didset_block"
+            | "computed_getter"
+            | "computed_setter"
+            | "computed_modify" => saw_accessor_or_observer = true,
+            "call_expression" | "simple_identifier" => {
+                let first_ident = if stmt.kind() == "simple_identifier" {
+                    Some(source[stmt.byte_range()].trim())
+                } else {
+                    let mut cc = stmt.walk();
+                    stmt.children(&mut cc)
+                        .find(|ch| !is_comment_kind(ch.kind()))
+                        .filter(|ch| ch.kind() == "simple_identifier")
+                        .map(|ch| source[ch.byte_range()].trim())
+                };
+                if matches!(
+                    first_ident,
+                    Some("get" | "set" | "_modify" | "_read" | "willSet" | "didSet")
+                ) {
+                    saw_accessor_or_observer = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_directive && saw_accessor_or_observer
+}
+
+fn classify_computed_property_block(block: Node<'_>, source: &str) -> ComputedBlockKind {
     let mut saw_observer = false;
     let mut saw_accessor = false;
     let mut saw_shorthand = false;
@@ -778,6 +943,12 @@ fn classify_computed_property_block(block: Node<'_>) -> ComputedBlockKind {
             }
             "computed_getter" | "computed_setter" | "computed_modify" => {
                 saw_accessor = true;
+            }
+            "statements" => {
+                if statements_has_directive_and_accessor_or_observer(child, source) {
+                    return ComputedBlockKind::UnknownOrDirective;
+                }
+                saw_shorthand = true;
             }
             _ => {
                 saw_shorthand = true;
@@ -1132,67 +1303,23 @@ impl<'a> AbiSurfaceExtractor<'a> {
                     self.out.push('\n');
                     return;
                 }
-                let mut is_var = false;
-                let mut type_ann_node: Option<Node<'_>> = None;
-                let mut pattern_count = 0usize;
-                let mut computed_block = None;
-                let mut willset_block = None;
-                let mut init_value = None;
-                let mut cursor = node.walk();
-                for (idx, child) in node.children(&mut cursor).enumerate() {
-                    match child.kind() {
-                        "value_binding_pattern" => {
-                            if self.source[child.byte_range()]
-                                .split_whitespace()
-                                .any(|w| w == "var")
-                            {
-                                is_var = true;
-                            }
-                        }
-                        "type_annotation" => type_ann_node = Some(child),
-                        "pattern" => {
-                            pattern_count += 1;
-                            let mut pc = child.walk();
-                            for sub in child.children(&mut pc) {
-                                if sub.kind() == "type_annotation" {
-                                    type_ann_node = Some(sub);
-                                }
-                            }
-                        }
-                        "computed_property" => computed_block = Some(child),
-                        "willset_didset_block" => willset_block = Some(child),
-                        _ => {
-                            if node.field_name_for_child(idx as u32) == Some("value") {
-                                init_value = Some(child);
-                            }
-                        }
-                    }
-                }
-                let block_kind = computed_block.map(classify_computed_property_block);
-                let is_stored = init_value.is_some()
-                    || willset_block.is_some()
-                    || computed_block.is_none()
-                    || matches!(
-                        block_kind,
-                        Some(
-                            ComputedBlockKind::ObserverOnly | ComputedBlockKind::UnknownOrDirective
-                        )
-                    );
+                let prop = classify_property_decl(node, self.source);
                 let is_vtable_var = scope == ContainerScope::NonFinalClass
-                    && is_var
+                    && prop.is_var
                     && !mods.has_final
                     && !mods.has_static;
-                let concrete_explicit_type = pattern_count <= 1
-                    && type_ann_node
+                let concrete_explicit_type = prop.pattern_count <= 1
+                    && prop
+                        .type_ann_node
                         .is_some_and(|ta| type_node_is_concrete_for_init_skip(ta, self.source));
-                if is_vtable_var || is_stored || scope == ContainerScope::Protocol {
+                if is_vtable_var || prop.is_stored || scope == ContainerScope::Protocol {
                     let mut skip_ids = Vec::new();
-                    if let Some(b) = computed_block
-                        && block_kind != Some(ComputedBlockKind::UnknownOrDirective)
+                    if let Some(b) = prop.computed_block
+                        && prop.block_kind != Some(ComputedBlockKind::UnknownOrDirective)
                     {
                         skip_ids.push(b.id());
                     }
-                    if let Some(b) = willset_block {
+                    if let Some(b) = prop.willset_block {
                         skip_ids.push(b.id());
                     }
                     // For single-binding stored properties whose type annotation is unambiguously
@@ -1207,9 +1334,10 @@ impl<'a> AbiSurfaceExtractor<'a> {
                     //   property-wrapped properties hash their full initializer tokens!
                     let can_skip_init_rhs = concrete_explicit_type
                         && !mods.has_any_attribute
-                        && init_value
+                        && prop
+                            .init_value
                             .is_some_and(|v| !node_contains_magic_default_ident(v, self.source));
-                    if can_skip_init_rhs && let Some(v) = init_value {
+                    if can_skip_init_rhs && let Some(v) = prop.init_value {
                         skip_ids.push(v.id());
                     }
                     let tag = if is_vtable_var {
@@ -1223,15 +1351,15 @@ impl<'a> AbiSurfaceExtractor<'a> {
                     push_canonical_tokens_excluding(node, self.source, &skip_ids, &mut self.out);
                     self.out.push('\n');
                 }
-                if let Some(block) = computed_block
-                    && block_kind != Some(ComputedBlockKind::UnknownOrDirective)
+                if let Some(block) = prop.computed_block
+                    && prop.block_kind != Some(ComputedBlockKind::UnknownOrDirective)
                 {
-                    let emit_skeleton = (is_vtable_var && init_value.is_none())
-                        || is_stored
+                    let emit_skeleton = (is_vtable_var && prop.init_value.is_none())
+                        || prop.is_stored
                         || scope == ContainerScope::Protocol;
                     self.walk_accessor_block(block, emit_skeleton);
                 }
-                if let Some(block) = willset_block {
+                if let Some(block) = prop.willset_block {
                     self.walk_accessor_block(block, true);
                 }
             }

@@ -268,7 +268,10 @@ pub fn decode_png_rgba(raw: &[u8]) -> Result<RgbaImage> {
         .read_info()
         .map_err(|e| anyhow::anyhow!("decoding PNG header: {e}"))?;
 
-    let mut frame = vec![0u8; reader.output_buffer_size()];
+    let out_buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow::anyhow!("PNG output buffer size overflow"))?;
+    let mut frame = vec![0u8; out_buf_size];
     let info = reader.next_frame(&mut frame).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("excess") || msg.contains("extra") || msg.contains("limit") {
@@ -375,7 +378,7 @@ pub fn encode_png_rgba(img: &RgbaImage) -> Result<Vec<u8>> {
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::FilterType::Sub);
+        encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder
             .write_header()
             .map_err(|e| anyhow::anyhow!("writing PNG header: {e}"))?;

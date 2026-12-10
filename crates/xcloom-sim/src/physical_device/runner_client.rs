@@ -2,7 +2,8 @@
 
 use super::wireframe::{is_secure_masked_blank_png, render_wireframe_png};
 use super::{
-    DeviceActRequest, DeviceActResponse, DeviceReloadDylibResponse, DeviceScreenshot, RunnerStatus,
+    DeviceActRequest, DeviceActResponse, DeviceReloadDylibResponse, DeviceReloadResourcesResponse,
+    DeviceScreenshot, RunnerStatus,
 };
 use crate::tree::{
     format_compact_tree, invalidate_tree_cache, load_tree_cache, parse_ax_json_to_snapshot,
@@ -452,6 +453,102 @@ impl DeviceRunnerClient {
                 .unwrap_or("reloaded signed dylib on main thread")
                 .to_string(),
         })
+    }
+
+    /// Stream an `XCLRP1` incremental resource-patch wire bundle over Keep-Alive HTTP/1.1
+    /// (`POST /reload_resources`) into `XCLoomResourceRouter`, returning exact apply status.
+    pub fn push_and_reload_resources(
+        &self,
+        bundle_bytes: &[u8],
+    ) -> Result<DeviceReloadResourcesResponse> {
+        if !xcloom_core::edge_tunnel::is_resource_patch_bytes(bundle_bytes) {
+            bail!(
+                "resource patch payload ({} bytes) does not start with XCLRP1 magic header",
+                bundle_bytes.len()
+            );
+        }
+        let t0 = Instant::now();
+        let resp = self.request_bytes(
+            "POST",
+            "/reload_resources",
+            "application/octet-stream",
+            &[],
+            Some(bundle_bytes),
+        )?;
+        let push_reload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if resp.status_code >= 300 {
+            let parsed = serde_json::from_slice::<Value>(&resp.body).ok();
+            let err_kind = parsed
+                .as_ref()
+                .and_then(|v| v.get("error_kind").and_then(|s| s.as_str()))
+                .unwrap_or("rejected");
+            let err_txt = parsed
+                .as_ref()
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("detail"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).trim().to_string());
+            bail!(
+                "DeviceRunner /reload_resources failed (HTTP {}, {}): {}",
+                resp.status_code,
+                err_kind,
+                err_txt
+            );
+        }
+
+        let v: Value = serde_json::from_slice(&resp.body)
+            .context("decoding /reload_resources JSON response")?;
+        let ok = runner_reply_ok(&v, "/reload_resources")?;
+        if !ok {
+            let err_kind = v["error_kind"].as_str().unwrap_or("rejected");
+            let detail = v["error"]
+                .as_str()
+                .or_else(|| v["detail"].as_str())
+                .unwrap_or("resource reload rejected");
+            bail!("DeviceRunner /reload_resources rejected bundle ({err_kind}): {detail}");
+        }
+        invalidate_tree_cache(&self.target_cache_key());
+
+        Ok(DeviceReloadResourcesResponse {
+            ok,
+            generation: v["generation"].as_u64().unwrap_or(0),
+            active_layers: v["active_layers"].as_u64().unwrap_or(0) as usize,
+            updated_assets: v["updated_assets"].as_u64().unwrap_or(0) as usize,
+            updated_localized: v["updated_localized"].as_u64().unwrap_or(0) as usize,
+            tombstones: v["tombstones"].as_u64().unwrap_or(0) as usize,
+            apply_ms: v["apply_ms"].as_f64().unwrap_or(0.0),
+            push_reload_ms,
+            persisted: v["persisted"].as_bool().unwrap_or(false),
+            store_gen_id: v["store_gen_id"].as_u64(),
+            resource_object_sha: v["resource_object_sha"].as_str().map(str::to_string),
+            pid: v["pid"].as_i64(),
+        })
+    }
+
+    /// Reset active resource overlays back to Gen 0 via `POST /reload_resources` (`{"reset":true}`).
+    pub fn reset_resources(&self) -> Result<()> {
+        let resp = self.request("POST", "/reload_resources", Some(&json!({"reset": true})))?;
+        if resp.status_code >= 300 {
+            bail!(
+                "DeviceRunner /reload_resources reset failed (HTTP {}): {}",
+                resp.status_code,
+                String::from_utf8_lossy(&resp.body).trim()
+            );
+        }
+        let v: Value = serde_json::from_slice(&resp.body)
+            .context("decoding /reload_resources reset JSON response")?;
+        if !runner_reply_ok(&v, "/reload_resources")? {
+            bail!("DeviceRunner /reload_resources reset returned ok=false");
+        }
+        if v["persisted_clear"].as_bool() != Some(true) {
+            bail!("DeviceRunner /reload_resources reset did not confirm persisted_clear=true: {v}");
+        }
+        invalidate_tree_cache(&self.target_cache_key());
+        Ok(())
     }
 
     fn ensure_wda_session(&self) -> Result<String> {

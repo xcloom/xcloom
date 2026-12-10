@@ -846,3 +846,122 @@ fn pin_hit_and_payload_survive_non_finite_rects_chrome_and_bad_durations() {
     let passed = stdout.lines().filter(|l| l.starts_with("ok ")).count();
     assert_eq!(passed, 20, "{stdout}");
 }
+
+const R4_CURTAIN_CONTRAST_BACKDROP_DRIVER: &str = r#"
+@main
+struct R4CurtainContrastBackdropOracle {
+    nonisolated(unsafe) static var failures = 0
+
+    static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+        if ok {
+            print("ok \(name)")
+        } else {
+            failures += 1
+            print("FAIL \(name) \(detail())")
+        }
+    }
+
+    static func main() {
+        typealias C = XCLoomDevCompareCurtain
+
+        // 1. Portrait safe area with top chips & bottom control bar.
+        let portraitSafe = CGRect(x: 0, y: 59, width: 402, height: 781)
+        let portraitKnob = C.knobFrame(dividerX: 201, safeRegion: portraitSafe, topClearY: 120, bottomClearY: 770)
+        check("knob-portrait-hit-target", portraitKnob.width >= 44 && portraitKnob.height >= 44, "\(portraitKnob)")
+        check("knob-portrait-in-safe", portraitSafe.contains(portraitKnob), "\(portraitKnob)")
+        check("knob-portrait-clear-bars", portraitKnob.minY >= 120 && portraitKnob.maxY <= 770, "\(portraitKnob)")
+        check("knob-portrait-centered-x", abs(portraitKnob.midX - 201) < 1e-6, "\(portraitKnob)")
+
+        // 2. Landscape with Dynamic Island + home indicator safe insets: divider at extremes stays inside safe area.
+        let landSafe = CGRect(x: 62, y: 0, width: 750, height: 381)
+        let leftEdgeKnob = C.knobFrame(dividerX: 0, safeRegion: landSafe, topClearY: 60, bottomClearY: 315)
+        check("knob-landscape-left-clamped", leftEdgeKnob.minX == landSafe.minX && landSafe.contains(leftEdgeKnob), "\(leftEdgeKnob)")
+        let rightEdgeKnob = C.knobFrame(dividerX: 874, safeRegion: landSafe, topClearY: 60, bottomClearY: 315)
+        check("knob-landscape-right-clamped", rightEdgeKnob.maxX == landSafe.maxX && landSafe.contains(rightEdgeKnob), "\(rightEdgeKnob)")
+        check("knob-landscape-clear-bars", leftEdgeKnob.minY >= 60 && leftEdgeKnob.maxY <= 315, "\(leftEdgeKnob)")
+
+        // 3. Compact clearance fallback & non-finite inputs remain >= 44x44 and inside safeRegion.
+        let tightKnob = C.knobFrame(dividerX: 200, safeRegion: landSafe, topClearY: 200, bottomClearY: 210, hitSize: 32)
+        check("knob-tight-min-44", tightKnob.width == 44 && tightKnob.height == 44 && landSafe.contains(tightKnob), "\(tightKnob)")
+        let nanKnob = C.knobFrame(dividerX: 200, safeRegion: landSafe, topClearY: .nan, bottomClearY: .infinity, hitSize: .nan)
+        check("knob-nonfinite-safe", nanKnob.width >= 44 && nanKnob.height >= 44 && landSafe.contains(nanKnob), "\(nanKnob)")
+
+        // 4. WCAG 2.1 AA contrast ratios: black/white reference + old systemBlue failure + all Send button modes.
+        let bw = XCLoomDevContrast.contrastRatio(.init(r: 0, g: 0, b: 0), .init(r: 1, g: 1, b: 1))
+        check("wcag-black-white-21", abs(bw - 21.0) < 0.01, "\(bw)")
+        let oldTint = XCLoomDevContrast.contrastRatio(.init(r: 0, g: 122.0 / 255.0, b: 1.0), .init(r: 1, g: 1, b: 1))
+        check("wcag-old-ios-tint-fails-aa", oldTint < XCLoomDevContrast.minimumAARatio, "\(oldTint)")
+        for (label, dark, hc, minRatio) in [
+            ("send-light", false, false, 4.5),
+            ("send-dark", true, false, 4.5),
+            ("send-light-hc", false, true, 7.0),
+            ("send-dark-hc", true, true, 7.0),
+        ] {
+            let pair = XCLoomDevContrast.sendButtonColors(dark: dark, highContrast: hc)
+            let ratio = XCLoomDevContrast.contrastRatio(pair.fg, pair.bg)
+            check(label, ratio >= minRatio, "ratio=\(ratio)")
+        }
+        let lightInkRatio = XCLoomDevContrast.contrastRatio(
+            XCLoomDevContrast.accentInk(dark: false, highContrast: false),
+            .init(r: 1, g: 1, b: 1)
+        )
+        check("accent-ink-light-aa", lightInkRatio >= 4.5, "ratio=\(lightInkRatio)")
+        let darkInkRatio = XCLoomDevContrast.contrastRatio(
+            XCLoomDevContrast.accentInk(dark: true, highContrast: false),
+            .init(r: 0x1C / 255.0, g: 0x1C / 255.0, b: 0x1E / 255.0)
+        )
+        check("accent-ink-dark-aa", darkInkRatio >= 4.5, "ratio=\(darkInkRatio)")
+
+        // 5. AX3 / High Contrast / Reduce Transparency backdrop policy prevents 50% tint ghosting.
+        check("backdrop-normal-glass",
+              XCLoomDevBackdropPolicy.sheetMode(usesGlass: true, isAccessibilitySize: false, isHighContrast: false, isReduceTransparency: false) == .liquidGlass
+              && !XCLoomDevBackdropPolicy.elevatedSurfaceOpaque(usesGlass: true, isAccessibilitySize: false, isHighContrast: false, isReduceTransparency: false))
+        check("backdrop-ax3-opaque",
+              XCLoomDevBackdropPolicy.sheetMode(usesGlass: true, isAccessibilitySize: true, isHighContrast: false, isReduceTransparency: false) == .opaqueGrouped
+              && XCLoomDevBackdropPolicy.elevatedSurfaceOpaque(usesGlass: true, isAccessibilitySize: true, isHighContrast: false, isReduceTransparency: false))
+        check("backdrop-high-contrast-opaque",
+              XCLoomDevBackdropPolicy.sheetMode(usesGlass: true, isAccessibilitySize: false, isHighContrast: true, isReduceTransparency: false) == .opaqueGrouped
+              && XCLoomDevBackdropPolicy.elevatedSurfaceOpaque(usesGlass: true, isAccessibilitySize: false, isHighContrast: true, isReduceTransparency: false))
+        check("backdrop-reduce-transparency-opaque",
+              XCLoomDevBackdropPolicy.sheetMode(usesGlass: true, isAccessibilitySize: false, isHighContrast: false, isReduceTransparency: true) == .opaqueGrouped
+              && XCLoomDevBackdropPolicy.elevatedSurfaceOpaque(usesGlass: true, isAccessibilitySize: false, isHighContrast: false, isReduceTransparency: true))
+        check("backdrop-non-glass-opaque",
+              XCLoomDevBackdropPolicy.sheetMode(usesGlass: false, isAccessibilitySize: false, isHighContrast: false, isReduceTransparency: false) == .opaqueGrouped
+              && XCLoomDevBackdropPolicy.elevatedSurfaceOpaque(usesGlass: false, isAccessibilitySize: false, isHighContrast: false, isReduceTransparency: false))
+
+        // 6. Branch-switch failure formatter: multi-entry `tried:` takes first entry's balanced
+        //    reason, and ANY error redacts host/container paths.
+        let multiTried = """
+        dlopen(/Users/dev/Library/Developer/CoreSimulator/Devices/ABC/data/patch.dylib, 0x0002): tried: '/Users/dev/Library/Developer/CoreSimulator/Devices/ABC/data/patch.dylib' (not a mach-o file (wrong magic)), '/usr/lib/patch.dylib' (no such file)
+        """
+        let s1 = XCLoomDevErrorFormatter.summarizeSwitchFailure(multiTried)
+        check("error-fmt-first-tried-balanced",
+              s1 == "Incompatible branch binary (not a mach-o file (wrong magic))",
+              "got=\(s1)")
+        let rawPathErr = "failed reading /private/var/mobile/Containers/Data/Application/XYZ/patch.dylib: permission denied"
+        let s2 = XCLoomDevErrorFormatter.summarizeSwitchFailure(rawPathErr)
+        check("error-fmt-redacts-non-dlopen-paths",
+              !s2.contains("/private/") && !s2.contains("/var/") && s2.contains("permission denied"),
+              "got=\(s2)")
+        let rawUserErr = "missing manifest at /Users/alice/Library/CoreSimulator/Devices/123/meta.json"
+        let s3 = XCLoomDevErrorFormatter.summarizeSwitchFailure(rawUserErr)
+        check("error-fmt-redacts-users-and-coresim",
+              !s3.contains("/Users/") && !s3.contains("/Library/") && !s3.contains("CoreSimulator"),
+              "got=\(s3)")
+
+        if failures > 0 {
+            exit(1)
+        }
+    }
+}
+"#;
+
+#[test]
+fn compare_curtain_safe_area_contrast_and_ax3_backdrop_policy() {
+    let stdout = run_with_driver(
+        "r4_curtain_contrast_backdrop_oracle",
+        R4_CURTAIN_CONTRAST_BACKDROP_DRIVER,
+    );
+    let passed = stdout.lines().filter(|l| l.starts_with("ok ")).count();
+    assert_eq!(passed, 25, "{stdout}");
+}

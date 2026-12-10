@@ -1,0 +1,31 @@
+[direct-profile] pipeline_pre prereq_ms=0 gen_ms=0 preflight_ms=4 total_pre_ms=4
+[direct-profile] spm_dump pkg=WMFTestKitchen mode=local-cas ms=0
+[direct-profile] spm_dump pkg=WMFLocalizations mode=local-cas ms=0
+[direct-profile] spm_dump pkg=WMFData mode=local-cas ms=0
+[direct-profile] spm_dump pkg=WMFComponents mode=local-cas ms=0
+[direct-profile] spm_dump pkg=CocoaLumberjack mode=local-cas ms=0
+[direct-profile] spm_dump pkg=rive-ios mode=local-cas ms=0
+[direct-profile] spm_dump pkg=HCaptcha-ios-sdk mode=local-cas ms=0
+[direct-profile] spm_dump pkg=SDWebImage mode=local-cas ms=0
+[direct-profile] plan_breakdown total_ms=206 tc_ms=22 pbx_and_setup_ms=120 graph_ms=59 prewarm_async=false
+[direct-profile] xcode_overlapped target=Wikipedia_Stickers wait_iface=0ms assets=14ms compile=35ms end=61ms
+[direct-profile] script_memo target=Wikipedia phase='SwiftLint' hit=true replayed_changes=false ms=0
+[direct-profile] script_phase target=WMF phase='Update Localizations' stage=PreCompile ms=1825
+[direct-profile] xcode_overlapped target=ContinueReadingWidget wait_iface=2029ms assets=0ms compile=27ms end=2068ms
+[direct-profile] xcode_overlapped target=NotificationServiceExtension wait_iface=2029ms assets=0ms compile=114ms end=2155ms
+[direct-profile] xcode_overlapped target=WidgetsExtension wait_iface=2012ms assets=17ms compile=121ms end=2163ms
+[direct-profile] xcode_overlapped target=WMF wait_iface=0ms assets=16ms compile=136ms end=2168ms
+[direct-profile] xcode_overlapped target=Wikipedia wait_iface=1927ms assets=20ms compile=199ms end=2240ms
+[direct-profile] spm_summary wall_ms=2240 targets=10 sum_plugin=4 sum_res=0 sum_c=0 sum_emit=0 sum_codegen=0 sum_ar=0 sum_cas=0
+[direct-profile] spm_top25_active:
+[direct-profile] spm_top20_tail_end_ms:
+[direct-profile] xcode_non_app target=WMF assets=28ms compile=136ms link=4ms bundle_sign=0ms
+[direct-profile] xcode_non_app target=ContinueReadingWidget assets=0ms compile=27ms link=2ms bundle_sign=0ms
+[direct-profile] xcode_non_app target=Wikipedia_Stickers assets=20ms compile=35ms link=0ms bundle_sign=1ms
+[direct-profile] xcode_non_app target=WidgetsExtension assets=19ms compile=121ms link=2ms bundle_sign=0ms
+[direct-profile] xcode_non_app target=NotificationServiceExtension assets=0ms compile=114ms link=1ms bundle_sign=0ms
+[direct-profile] xcode_app target=Wikipedia precompiled_overlapped=true (compile=199ms assets=20ms)
+[direct-profile] app_bundle_sign total_ms=344 scripts_ms=161 sign_ms=179 sign_path=presigned-appex+single-app already_signed=false info_changed=false binary_changed=false res_changed=false nested_changed=false scripts_mut_ne=false presigned_touched=false
+[direct-profile] build_phases stat_load_ms=4 plan_ms=206 sign_plan_ms=0 pods_ms=0 hot_ms=12 bg_join_ms=0 stat_save_ms=1 total_ms=2940
+[direct-profile] build_receipt save_skip reason=input_mtime_after_build_start path=WMFLocalizations/Sources/WMFNativeLocalizations/Resources/ab.lproj/Localizable.stringsdict
+[direct-profile] pipeline_direct script_env_ms=0 build_macos_direct_ms=3097 post_direct_ms=1 total_ms=3104

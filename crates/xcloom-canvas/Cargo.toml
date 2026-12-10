@@ -31,14 +31,14 @@ futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
 libc.workspace = true
-png = "0.17"
+png.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-stream.workspace = true
-uuid = { version = "1.10", features = ["v4", "serde"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
 xcloom-branches.workspace = true
 xcloom-core = { workspace = true, features = ["http-client"] }
 xcloom-direct.workspace = true
@@ -54,6 +54,8 @@ aes-gcm.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 tower = { workspace = true, features = ["util"] }
+# Fixtures assume the host Xcode matches the xcspec table (`test_specs::assume_matched`).
+xcloom-direct = { workspace = true, features = ["test-support"] }
 xcloom-test-support.workspace = true
 zstd.workspace = true
 

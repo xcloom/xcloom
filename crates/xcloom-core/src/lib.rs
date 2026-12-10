@@ -18,6 +18,8 @@ pub mod http_client;
 pub mod job_branch;
 pub mod macho;
 pub mod opt_trace;
+pub mod parity_types;
+pub mod pbxproj_cocoapods;
 pub mod plist_ext;
 pub mod process_guard;
 pub mod proxy_env;
@@ -35,21 +37,83 @@ pub mod units;
 pub mod zip_read;
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+/// Fixed RFC 4122 UUID v4 sentinel attached to anonymous telemetry events when enabled solely via
+/// `XCLOOM_TELEMETRY=1` without a persisted `~/.config/xcloom/telemetry.json`.
+///
+/// Shared across `xcloom-cli`, `xcloom-server`, and the Cloudflare edge contract fixture so
+/// ephemeral env-only runs conform to the strict lowercase UUID v4 wire schema while being
+/// excluded from distinct-install (DAU/WAU/MAU) counts and shared per-install rate limits.
+pub const EPHEMERAL_ENV_INSTALL_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+/// Stream `reader` into a SHA-256 digest using a 64 KiB heap buffer, retrying `EINTR`
+/// (`ErrorKind::Interrupted`) identically to `std::io::copy`.
+pub fn sha256_reader_bytes(mut reader: impl std::io::Read) -> std::io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Stream `reader` into a lowercase hex SHA-256 digest (heap-buffered, retries `EINTR`).
+pub fn sha256_reader_hex(reader: impl std::io::Read) -> std::io::Result<String> {
+    Ok(hex::encode(sha256_reader_bytes(reader)?))
+}
 
 /// Generate a random RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
 pub fn generate_uuid_v4() -> String {
     let mut b = [0u8; 16];
-    OsRng.fill_bytes(&mut b);
+    SysRng.try_fill_bytes(&mut b).expect("OS CSPRNG failed");
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
     )
+}
+
+/// Validate a lowercase RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`).
+pub fn is_valid_uuid_v4(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &c) in bytes.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if c != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if c != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(c, b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !matches!(c, b'0'..=b'9' | b'a'..=b'f') {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) remain unencoded;
@@ -391,5 +455,52 @@ mod tests {
             sanitize_sdk_build_version("\x1b]8;;https://evil\x1b\\ok"),
             "ok"
         );
+    }
+
+    #[test]
+    fn sha256_reader_retries_eintr_and_matches_digest() {
+        use sha2::Digest as _;
+        struct FlakyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupt_next: bool,
+        }
+        impl std::io::Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "synthetic EINTR",
+                    ));
+                }
+                self.interrupt_next = true;
+                let n = (self.data.len() - self.pos).min(7).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let payload = b"the quick brown fox jumps over the lazy dog across multiple EINTR chunks";
+        let expected_bytes: [u8; 32] = super::Sha256::digest(payload).into();
+        let got_bytes = super::sha256_reader_bytes(FlakyReader {
+            data: payload,
+            pos: 0,
+            interrupt_next: true,
+        })
+        .expect("sha256_reader_bytes must retry EINTR");
+        assert_eq!(got_bytes, expected_bytes);
+
+        let got_hex = super::sha256_reader_hex(FlakyReader {
+            data: payload,
+            pos: 0,
+            interrupt_next: true,
+        })
+        .expect("sha256_reader_hex must retry EINTR");
+        assert_eq!(got_hex, hex::encode(expected_bytes));
     }
 }

@@ -4,45 +4,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-#[cfg(unix)]
-fn flock_retry(fd: std::os::unix::io::RawFd, op: libc::c_int) -> std::io::Result<()> {
-    loop {
-        let rc = unsafe { libc::flock(fd, op) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    }
-}
-
-#[cfg(unix)]
-struct FlockGuard(fs::File);
-
-#[cfg(unix)]
-impl FlockGuard {
-    fn lock_exclusive(file: fs::File) -> std::io::Result<Self> {
-        use std::os::unix::io::AsRawFd;
-        flock_retry(file.as_raw_fd(), libc::LOCK_EX)?;
-        Ok(Self(file))
-    }
-
-    fn file_mut(&mut self) -> &mut fs::File {
-        &mut self.0
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        let _ = flock_retry(self.0.as_raw_fd(), libc::LOCK_UN);
-    }
-}
-
 /// Generate a strictly monotonic 12-digit build number (UTC `YYYYMMDDHHMM`, or `prev + 1` on rapid
 /// retries / when the clock or a previous local-time sequence is ahead) in `< 1 ms` using advisory
 /// `flock` without ever sleeping 60+ seconds.
@@ -129,13 +90,9 @@ pub fn try_next_monotonic_build_number_in_cache_at(
         .open(&seq_path)
         .with_context(|| format!("opening build-seq file {}", seq_path.display()))?;
 
-    #[cfg(unix)]
-    let mut lock = FlockGuard::lock_exclusive(f)
+    let mut lock = crate::fs_safe::LockedFile::lock_exclusive(f)
         .with_context(|| format!("locking build-seq file {}", seq_path.display()))?;
-    #[cfg(unix)]
     let f = lock.file_mut();
-    #[cfg(not(unix))]
-    let mut f = f;
 
     let mut prev_txt = String::new();
     f.read_to_string(&mut prev_txt)
@@ -314,11 +271,36 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn flock_retry_propagates_bad_fd_error() {
-        let err = flock_retry(-1, libc::LOCK_EX).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    fn flock_guard_enforces_exclusion_and_unlocks_before_drop() {
+        let td = tempfile::tempdir().unwrap();
+        let seq_path = td.path().join("guard.seq");
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&seq_path)
+                .unwrap()
+        };
+
+        let guard = crate::fs_safe::LockedFile::lock_exclusive(open()).unwrap();
+        let dup = guard.file().try_clone().unwrap();
+
+        let probe = open();
+        assert!(
+            !crate::fs_safe::try_lock_file_exclusive(&probe).unwrap(),
+            "LockedFile must hold exclusive lock against competing handles"
+        );
+
+        drop(guard);
+        assert!(
+            crate::fs_safe::try_lock_file_exclusive(&probe).unwrap(),
+            "LockedFile::drop must explicitly unlock even if a duplicated fd remains open"
+        );
+        crate::fs_safe::unlock_file(&probe);
+        drop(dup);
     }
 
     #[test]

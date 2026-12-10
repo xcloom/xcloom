@@ -5,8 +5,8 @@
 //! 2. Resolves signing from explicit flags or Multi-Team store (`resolve_local_signing_bundle`),
 //!    emitting `XCLOOM-SIGN-KEYCHAIN-UNIMPORTED` with exact `xcloom sign import-keychain --team-id ...`
 //!    if unimported, and verifying `--device-udid` + `DeveloperCertificates` against `.mobileprovision`.
-//! 3. Compiles `iphoneos` `libXCLoomRuntime.dylib` (real `XCLoomHotAgent` E2EE + SwiftUI redraw
-//!    dylib), clones `.dev` with `LC_LOAD_DYLIB` injection, the non-secret `XCLoomHostPubkey`
+//! 3. Compiles `iphoneos` `libXCLoomHotKernel.dylib` (E2EE hot agent + SwiftUI redraw) and, unless
+//!    `--no-overlay`, `libXCLoomDevOverlay.dylib`, clones `.dev` with `LC_LOAD_DYLIB` injection, the non-secret `XCLoomHostPubkey`
 //!    `Info.plist` key and `NSMicrophoneUsageDescription`, and signs nested-first. The room token
 //!    and pair secret never enter the IPA: they are delivered by the pairing link printed on this
 //!    host (and saved to `0600` files), and patches go only to a device whose key is approved.
@@ -40,23 +40,98 @@ use xcloom_pack::ota::{
 mod hub;
 #[path = "preview_cli_pair_code.rs"]
 pub(crate) mod pair_code;
-#[path = "preview_relay_auth.rs"]
-pub(crate) mod relay_auth;
+pub(crate) use xcloom_sim::tunnel_room::relay_auth;
 mod repackage;
 use repackage::handle_needs_full_ota_repackage;
 pub(crate) use repackage::{republish_full_ota_to_relay, RelayFullOta};
 mod signing;
 mod signing_defaults;
 mod source_app;
+pub(crate) use source_app::extract_preview_built_app_path;
 mod tunnel_plan;
 pub(crate) use signing::probe_has_matching_cached_signing_readonly;
 #[cfg(test)]
 pub(crate) use signing::resolve_preview_signing_with_overrides;
+mod install_gate;
+mod live_handoff;
 mod relay_pair;
+pub(crate) mod room_reuse {
+    use xcloom_pack::live_preview::full_ota::FullOtaState;
+    pub(crate) use xcloom_sim::tunnel_room::reuse::{
+        app_baseline_uuid, record_room_baseline, RoomBuild,
+    };
+
+    /// The build to record on the room after a full OTA: the published build once the install
+    /// tracker reports exactly its baseline installed. Pure.
+    pub(crate) fn installed_room_build<'a>(
+        published: Option<&'a RoomBuild>,
+        ota: &FullOtaState,
+    ) -> Option<&'a RoomBuild> {
+        let FullOtaState::Installed { baseline_uuid, .. } = ota else {
+            return None;
+        };
+        published.filter(|b| b.baseline_uuid == *baseline_uuid)
+    }
+
+    /// Save `build` on `room_id`; a failure is only a warning, because a later restart will simply
+    /// create a fresh room instead of reusing this one.
+    pub(crate) async fn record_for_live_preview(
+        paths: &crate::tunnel_cli::TunnelStatePaths,
+        room_id: Option<&str>,
+        build: Option<&RoomBuild>,
+        quiet: bool,
+    ) {
+        let (Some(room_id), Some(build)) = (room_id, build) else {
+            return;
+        };
+        if let Err(err) = record_room_baseline(paths, room_id, build).await
+            && !quiet
+        {
+            eprintln!(
+                "xcloom preview --live: could not record the build of relay room {room_id}: {err:#}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use xcloom_core::edge_tunnel::patch_chain::BaselineUuid;
+        use xcloom_pack::live_preview::full_ota::PendingInstall;
+
+        #[test]
+        fn a_full_ota_build_is_recorded_once_installed() {
+            const UUID_A: &str = "1A2B3C4D-0000-1111-2222-333344445555";
+            const UUID_B: &str = "9F8E7D6C-0000-1111-2222-333344445555";
+            let a = RoomBuild::new(
+                BaselineUuid::parse(UUID_A).unwrap(),
+                "com.example.app.dev",
+                None,
+            );
+            let installed = |uuid: &str| FullOtaState::Installed {
+                install_id: "install-1".into(),
+                baseline_uuid: BaselineUuid::parse(uuid).unwrap(),
+                bundle_build_id: None,
+            };
+            let published = FullOtaState::Published {
+                epoch: 1,
+                pending: PendingInstall {
+                    new_baseline_uuid: a.baseline_uuid.clone(),
+                    new_bundle_build_id: None,
+                    manifest_url: "https://relay.example/manifest.plist".into(),
+                },
+                since_ms: 0,
+            };
+            assert_eq!(installed_room_build(Some(&a), &installed(UUID_A)), Some(&a));
+            assert_eq!(installed_room_build(Some(&a), &installed(UUID_B)), None);
+            assert_eq!(installed_room_build(None, &installed(UUID_A)), None);
+            assert_eq!(installed_room_build(Some(&a), &published), None);
+            assert_eq!(installed_room_build(Some(&a), &FullOtaState::Idle), None);
+        }
+    }
+}
 mod session;
 use relay_auth::resolve_relay_upload_token;
-#[cfg(test)]
-use relay_auth::resolve_relay_upload_token_with;
 use session::check_live_preview_exit_status;
 pub use session::execute_preview;
 pub(crate) use session::preview_url_schemes;
@@ -113,11 +188,8 @@ fn default_repo_dir() -> PathBuf {
 fn default_p12_pw_env() -> String {
     "XCLOOM_P12_PASSWORD".to_string()
 }
-fn default_bundle_suffix() -> String {
-    ".dev".to_string()
-}
-fn default_entitlements_mode() -> String {
-    "auto".to_string()
+fn default_install_mode() -> String {
+    "side-by-side".to_string()
 }
 fn default_tunnel_mode() -> String {
     "auto".to_string()
@@ -149,8 +221,20 @@ pub struct PreviewOptions {
     pub profile: Option<PathBuf>,
     #[serde(default, alias = "extension_profiles")]
     pub extension_profile: Vec<PathBuf>,
-    pub bundle_id_suffix: String,
+    /// Side-by-side bundle ID suffix (`.dev` when unset); refused with `in-place`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id_suffix: Option<String>,
+    /// `auto`, `verify`, `rewrite` or `strip`; empty takes the install mode's default.
     pub entitlements: String,
+    /// `side-by-side` (default) or `in-place`.
+    pub install_mode: String,
+    /// `--yes-share-container`: confirm an `in-place` install without a prompt. Over MCP it also
+    /// needs `XCLOOM_ALLOW_MCP_IN_PLACE=1` in the server's environment.
+    #[serde(default)]
+    pub yes_share_container: bool,
+    /// `--no-badge`: no `"DEV"` icon badge and no `" Dev"` display-name suffix.
+    #[serde(default)]
+    pub no_badge: bool,
     pub tunnel: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
@@ -216,8 +300,11 @@ impl Default for PreviewOptions {
             chain: None,
             profile: None,
             extension_profile: Vec::new(),
-            bundle_id_suffix: default_bundle_suffix(),
-            entitlements: default_entitlements_mode(),
+            bundle_id_suffix: None,
+            entitlements: String::new(),
+            install_mode: default_install_mode(),
+            yes_share_container: false,
+            no_badge: false,
             tunnel: default_tunnel_mode(),
             relay_url: None,
             relay_token: None,
@@ -283,12 +370,21 @@ pub struct PreviewArgs {
     /// Provisioning profile(s) for nested `.appex` / Watch bundles
     #[arg(long = "extension-profile")]
     pub extension_profile: Vec<PathBuf>,
-    /// Bundle ID suffix applied to the side-by-side `.dev` clone
-    #[arg(long = "bundle-id-suffix", default_value = ".dev")]
-    pub bundle_id_suffix: String,
-    /// Entitlements of the `.dev` build: `auto` keeps what each bundle's profile grants and reports what it drops; `verify` keeps all and fails the install check on any the profile lacks; `rewrite` suffixes shared-data identifiers; `strip` removes them
-    #[arg(long, default_value = "auto", value_parser = ["auto", "verify", "rewrite", "strip"])]
-    pub entitlements: String,
+    /// Bundle ID suffix applied to the side-by-side `.dev` clone (default `.dev`; not accepted with `--install-mode in-place`)
+    #[arg(long = "bundle-id-suffix")]
+    pub bundle_id_suffix: Option<String>,
+    /// Entitlements of the `.dev` build (default `auto` side by side, `verify` in place): `auto` keeps what each bundle's profile grants and stops with XCLOOM-PREVIEW-ENTITLEMENT-LOSS when an App Group, iCloud container, Keychain group, push, Sign in with Apple or Associated Domains entitlement would be lost; `verify` keeps all and fails the install check on any the profile lacks; `rewrite` suffixes shared-data identifiers; `strip` removes them
+    #[arg(long, value_parser = ["auto", "verify", "rewrite", "strip"])]
+    pub entitlements: Option<String>,
+    /// `side-by-side` installs a separate `.dev` app; `in-place` replaces the installed app under its own bundle ID with your team's Development profile (same data container and Keychain; needs confirmation or --yes-share-container)
+    #[arg(long = "install-mode", default_value = "side-by-side", value_parser = ["side-by-side", "in-place"])]
+    pub install_mode: String,
+    /// Confirm `--install-mode in-place` (shared data container and Keychain, development push and CloudKit) without a prompt; only with `--install-mode in-place`
+    #[arg(long = "yes-share-container")]
+    pub yes_share_container: bool,
+    /// No "DEV" icon badge and no " Dev" display-name suffix
+    #[arg(long = "no-badge")]
+    pub no_badge: bool,
     /// Public HTTPS transport: `auto` (the XCLoom relay when signed in with `xcloom login`, else a local Cloudflare quick tunnel; falls back to the tunnel if the relay refuses), `relay` (the XCLoom relay, or `--relay-url`; never falls back), or `cloudflare`
     #[arg(long, default_value = "auto", value_parser = ["auto", "relay", "cloudflare"])]
     pub tunnel: String,
@@ -298,7 +394,7 @@ pub struct PreviewArgs {
     /// Optional Bearer token when uploading to an external `--relay-url`
     #[arg(long = "relay-token")]
     pub relay_token: Option<String>,
-    /// Optional prebuilt `iphoneos` `libXCLoomRuntime.dylib` (auto-compiled when omitted)
+    /// Optional prebuilt `iphoneos` `libXCLoomHotKernel.dylib` (`xcloom branch build-runtime --platform ios`), injected without the overlay; compiled and cached when omitted
     #[arg(long = "runtime-dylib")]
     pub runtime_dylib: Option<PathBuf>,
     /// Stage `.dev` `.app`, `.ipa`, `manifest.plist`, and QR into `<OUT_DIR>` and exit without serving
@@ -346,7 +442,7 @@ pub struct PreviewArgs {
     /// Generate a fresh one-off host keypair instead of reusing this Mac's persistent host identity
     #[arg(long = "ephemeral-host-key")]
     pub ephemeral_host_key: bool,
-    /// Stage SwiftUI `var body: some View` files in a shadow copy with `XCLoomSourceTag` (`#fileID:#line`) metadata when building from `--repo` (on by default with `--live`; a failed tagged build then stops the run instead of building again without tags)
+    /// Inject line-preserving SwiftUI source tags via `-vfsoverlay` (`use-external-names: false`) when building from `--repo` (on by default with `--live`; a failed tagged build then stops the run instead of building again without tags)
     #[arg(long = "source-tags", conflicts_with = "no_source_tags")]
     pub source_tags: bool,
     /// With `--live`, build without SwiftUI source tags (Circle & Pin then reports no file:line)
@@ -379,7 +475,10 @@ impl From<&PreviewArgs> for PreviewOptions {
             profile: a.profile.clone(),
             extension_profile: a.extension_profile.clone(),
             bundle_id_suffix: a.bundle_id_suffix.clone(),
-            entitlements: a.entitlements.clone(),
+            entitlements: a.entitlements.clone().unwrap_or_default(),
+            install_mode: a.install_mode.clone(),
+            yes_share_container: a.yes_share_container,
+            no_badge: a.no_badge,
             tunnel: a.tunnel.clone(),
             relay_url: a.relay_url.clone(),
             relay_token: a.relay_token.clone(),
@@ -447,11 +546,13 @@ pub struct PreviewResignContext {
     pub stage_dir: PathBuf,
     pub team_id: String,
     pub bundle_id_suffix: String,
+    /// Install mode, badge, overlay files and stripped entitlements of the first package.
+    pub packaging: xcloom_pack::ota::install_mode::PreviewPackaging,
     pub entitlements_policy: EntitlementsPolicy,
     pub profile_path: PathBuf,
     pub extra_profile_paths: Vec<PathBuf>,
     pub runtime_dylibs: Vec<xcloom_pack::ota::RuntimeDylibInjection>,
-    pub include_overlay: bool,
+    pub verified_runtime_dylibs: Vec<xcloom_pack::ota::prebuilt_runtime::VerifiedRuntimeDylib>,
     pub tunnel_pairing_plist: BTreeMap<String, String>,
     pub signing_material: SigningMaterial,
     pub keychain_plan: Option<LocalKeychainSigningPlan>,

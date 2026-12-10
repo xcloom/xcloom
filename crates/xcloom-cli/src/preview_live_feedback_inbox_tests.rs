@@ -38,10 +38,17 @@ fn write_log(dir: &Path, events: &[ArtifactEventLine]) {
 fn each_event_reaches_the_agent_once() {
     let td = tempfile::tempdir().unwrap();
     let root = td.path();
-    assert!(take_unread_in(root).is_empty(), "no artifacts dir yet");
-    let dir = root.join(".xcloom/preview-artifacts");
+    let cache = td.path().join("cache");
+    assert!(
+        take_unread_in_dirs(&project_artifacts_dirs_in(&cache, root)).is_empty(),
+        "no artifacts dir yet"
+    );
+    let dir = crate::preview_live::preview_artifacts_dir_in(&cache, root);
     fs::create_dir_all(&dir).unwrap();
-    assert!(take_unread_in(root).is_empty(), "no log yet");
+    assert!(
+        take_unread_in_dirs(&project_artifacts_dirs_in(&cache, root)).is_empty(),
+        "no log yet"
+    );
 
     write_log(
         &dir,
@@ -52,14 +59,17 @@ fn each_event_reaches_the_agent_once() {
             Some("voice-pins/pin_1.jpg"),
         )],
     );
-    let first = take_unread_in(root);
+    let first = take_unread_in_dirs(&project_artifacts_dirs_in(&cache, root));
     assert_eq!(first.len(), 1);
     assert_eq!(
         first[0].events.iter().map(|e| e.seq).collect::<Vec<_>>(),
         [1]
     );
     assert_eq!(read_seen(&dir), 1);
-    assert!(take_unread_in(root).is_empty(), "already shown");
+    assert!(
+        take_unread_in_dirs(&project_artifacts_dirs_in(&cache, root)).is_empty(),
+        "already shown"
+    );
 
     write_log(
         &dir,
@@ -69,7 +79,7 @@ fn each_event_reaches_the_agent_once() {
             ev(3, "pin three", None, None),
         ],
     );
-    let next = take_unread_in(root);
+    let next = take_unread_in_dirs(&project_artifacts_dirs_in(&cache, root));
     assert_eq!(
         next[0].events.iter().map(|e| e.seq).collect::<Vec<_>>(),
         [2, 3]
@@ -97,7 +107,7 @@ fn many_unread_show_the_newest_and_count_the_rest() {
 
 #[test]
 fn the_context_names_the_note_the_screenshot_and_the_next_command() {
-    let dir = Path::new("/proj/.xcloom/preview-artifacts");
+    let dir = Path::new("/cache/preview-artifacts/repos/proj-1a2b3c4d");
     let u = UnreadFeedback {
         artifacts_dir: dir.to_path_buf(),
         events: vec![
@@ -122,7 +132,9 @@ fn the_context_names_the_note_the_screenshot_and_the_next_command() {
         "{text}"
     );
     assert!(
-        text.contains("screenshot: /proj/.xcloom/preview-artifacts/voice-pins/pin_4.jpg"),
+        text.contains(
+            "screenshot: /cache/preview-artifacts/repos/proj-1a2b3c4d/voice-pins/pin_4.jpg"
+        ),
         "{text}"
     );
     assert!(
@@ -136,7 +148,7 @@ fn the_context_names_the_note_the_screenshot_and_the_next_command() {
     );
     assert!(text.contains("(1 older unread not shown)"));
     assert!(text.contains(
-        "xcloom tunnel wait --artifacts-dir /proj/.xcloom/preview-artifacts --for feedback --since-seq 5 --json"
+        "xcloom tunnel wait --artifacts-dir /cache/preview-artifacts/repos/proj-1a2b3c4d --for feedback --since-seq 5 --json"
     ));
     assert_eq!(render_context(&[]), None);
     let j = summary_json(std::slice::from_ref(&u));
@@ -200,13 +212,18 @@ fn concurrent_takers_each_get_distinct_events_and_the_cursor_never_goes_back() {
 fn peek_leaves_the_cursor_and_delivery_moves_it() {
     let td = tempfile::tempdir().unwrap();
     let root = td.path();
-    let dir = root.join(".xcloom/preview-artifacts");
+    let cache = td.path().join("cache");
+    let dir = crate::preview_live::preview_artifacts_dir_in(&cache, root);
     fs::create_dir_all(&dir).unwrap();
     write_log(&dir, &[ev(1, "a", None, None), ev(2, "b", None, None)]);
-    let peeked = peek_unread_in(root);
+    let peeked = peek_unread_in_dirs(&project_artifacts_dirs_in(&cache, root));
     assert_eq!(peeked[0].seen_through, 2);
     assert_eq!(read_seen(&dir), 0, "peeking moves nothing");
-    assert_eq!(peek_unread_in(root).len(), 1, "still unread");
+    assert_eq!(
+        peek_unread_in_dirs(&project_artifacts_dirs_in(&cache, root)).len(),
+        1,
+        "still unread"
+    );
 
     // The reply lost its feedback (compacted or capped): nothing moves.
     assert_eq!(mark_delivered(r#"{"ok":false}"#), 0);
@@ -218,7 +235,7 @@ fn peek_leaves_the_cursor_and_delivery_moves_it() {
             .unwrap();
     assert_eq!(mark_delivered(&final_text), 1);
     assert_eq!(read_seen(&dir), 2);
-    assert!(peek_unread_in(root).is_empty());
+    assert!(peek_unread_in_dirs(&project_artifacts_dirs_in(&cache, root)).is_empty());
 }
 
 /// A reply whose arrays were capped keeps the oldest events; the cursor moves only past those,
@@ -227,7 +244,8 @@ fn peek_leaves_the_cursor_and_delivery_moves_it() {
 fn a_capped_reply_moves_the_cursor_only_past_what_it_kept() {
     let td = tempfile::tempdir().unwrap();
     let root = td.path();
-    let dir = root.join(".xcloom/preview-artifacts");
+    let cache = td.path().join("cache");
+    let dir = crate::preview_live::preview_artifacts_dir_in(&cache, root);
     fs::create_dir_all(&dir).unwrap();
     write_log(
         &dir,
@@ -235,14 +253,14 @@ fn a_capped_reply_moves_the_cursor_only_past_what_it_kept() {
             .map(|n| ev(n, "pin", None, None))
             .collect::<Vec<_>>(),
     );
-    let mut reply = json!({"ok": true, "device_feedback": summary_json(&peek_unread_in(root))});
+    let mut reply = json!({"ok": true, "device_feedback": summary_json(&peek_unread_in_dirs(&project_artifacts_dirs_in(&cache, root)))});
     reply["device_feedback"][0]["events"]
         .as_array_mut()
         .unwrap()
         .truncate(2);
     assert_eq!(mark_delivered(&reply.to_string()), 1);
     assert_eq!(read_seen(&dir), 2);
-    let again = peek_unread_in(root);
+    let again = peek_unread_in_dirs(&project_artifacts_dirs_in(&cache, root));
     assert_eq!(
         again[0].events.iter().map(|e| e.seq).collect::<Vec<_>>(),
         [3, 4]

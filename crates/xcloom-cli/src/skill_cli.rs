@@ -816,6 +816,9 @@ pub fn check_skill_spec(
     mcp_schema_drift.extend(mcp_schema_check::check_nested_cli_subcommands(
         &primary_combined,
     ));
+    mcp_schema_drift.extend(mcp_schema_check::check_fallback_attribution_skill_parity(
+        &primary_combined,
+    ));
     primary.errors.extend(mcp_schema_drift.iter().cloned());
     primary.ok = primary.errors.is_empty();
 

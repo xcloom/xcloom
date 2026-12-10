@@ -1,33 +1,43 @@
 # Anonymous CLI Telemetry
 
-XCLoom CLI telemetry is **opt-out** (`enabled: true` by default on interactive developer machines, **disabled by default in CI**). On your first run, XCLoom prints a one-line notice to `stderr` (never on `--json` or MCP stdio) and sends **zero** events on that first invocation so you can opt out before any telemetry request leaves your machine.
+XCLoom CLI telemetry is **opt-in** (`enabled: false` by default on both interactive developer machines and CI). Fresh installs send **zero** events, print no notice to `stderr`, and do not create `~/.config/xcloom/telemetry.json`.
 
-When enabled, XCLoom collects a strict 32-field allowlist of anonymous command and build-performance statistics so maintainers can see which subcommands are used, how often Direct Engine succeeds versus falling back to `xcodebuild`, how compilation caches perform, and which structured error codes occur in the field.
+When explicitly enabled, XCLoom collects a strict 32-field allowlist of anonymous command and build-performance statistics so maintainers can see which subcommands are used, how often Direct Engine succeeds versus falling back to `xcodebuild`, how compilation caches perform, and which structured error codes occur in the field.
 
-The entire client implementation lives in a single file: [crates/xcloom-cli/src/telemetry.rs](../crates/xcloom-cli/src/telemetry.rs). You can audit every field, every opt-out check, and the exact HTTP payload in that file.
+The entire client implementation lives in a single file: [crates/xcloom-cli/src/telemetry.rs](../crates/xcloom-cli/src/telemetry.rs). You can audit every field, every opt-in and disable check, and the exact HTTP payload in that file.
 
-## How to Opt Out or Inspect State
+## How to Opt In, Opt Out, or Inspect State
 
 Inspecting status is strictly read-only and never writes `~/.config/xcloom/telemetry.json`, the local diagnostic log, or an `install_id` on disk.
 
 ```sh
 xcloom telemetry status [--json]   # read-only: show enabled/disabled state, local log path, and collected fields (writes nothing to disk)
+xcloom telemetry on [--json]       # opt in persistently (writes ~/.config/xcloom/telemetry.json with 0600 permissions)
 xcloom telemetry off [--json]      # disable persistently (writes ~/.config/xcloom/telemetry.json with 0600 permissions)
-xcloom telemetry on [--json]       # re-enable persistently
 ```
 
-Telemetry can be disabled immediately in three standard ways:
+Telemetry stays disabled unless you explicitly enable it in one of two ways:
 
-1. Run `xcloom telemetry off` (persists `"enabled": false` in `~/.config/xcloom/telemetry.json` with `0600` permissions).
+1. Run `xcloom telemetry on` (persists `"enabled": true` with `"consent_version": 2` in `~/.config/xcloom/telemetry.json` with `0600` permissions). Legacy `telemetry.json` files auto-created by earlier opt-out releases without `consent_version: 2` remain disabled until you run `xcloom telemetry on` or set `XCLOOM_TELEMETRY=1`.
+2. Set `XCLOOM_TELEMETRY=1` (or `true`, `yes`, `on`) for a session when `telemetry.json` is absent (or not explicitly disabled and readable). When no `telemetry.json` file exists, events carry the fixed sentinel `install_id` `00000000-0000-4000-8000-000000000000` so transient runs neither write to disk nor inflate distinct-install counts.
+
+Disable controls and fail-closed config guards always take precedence over every opt-in source (including `xcloom telemetry on` and `XCLOOM_TELEMETRY=1`):
+
+1. Run `xcloom telemetry off` (persists `"enabled": false` in `~/.config/xcloom/telemetry.json` with `0600` permissions, blocking even `XCLOOM_TELEMETRY=1`).
 2. Set `DO_NOT_TRACK=1` (any non-empty value other than `0`).
 3. Set `XCLOOM_NO_TELEMETRY=1` (any non-empty value other than `0`).
+4. Set `XCLOOM_TELEMETRY=0` (or `false`, `no`, `off`) to override persisted opt-in for a command or session (unset or empty is neutral).
+5. CI environments (`CI=true`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`, `BITRISE_IO`, `TRAVIS`, `JENKINS_URL`, `TEAMCITY_VERSION`, `TF_BUILD`, `XCODE_CLOUD`, `CI_XCODE_CLOUD`) unconditionally stay disabled and send zero telemetry requests without creating a config file.
+6. Invalid or unreadable `telemetry.json` files (corrupt JSON, symlinks, non-regular files, permission errors, or files over `64 KiB`) fail closed and disable telemetry unconditionally, even when `XCLOOM_TELEMETRY=1` is set.
 
-CI environments (`CI=true`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`, `BITRISE_IO`, `TRAVIS`, `JENKINS_URL`, `TEAMCITY_VERSION`, `TF_BUILD`, `XCODE_CLOUD`, `CI_XCODE_CLOUD`) are **disabled by default** and send zero telemetry requests without creating a config file.
+## Investigating Direct Engine Fallbacks Without Telemetry
 
-## First-Run Transparency Notice
+- Fresh installs emit no `stderr` telemetry notice and never alter `--json` or MCP stdio output.
+- If you want to inspect why a repository fell back from the Direct Engine to `xcodebuild` and share a sanitized report without enabling telemetry, run:
 
-- On the first interactive (non-`--json`, non-MCP-stdio, non-CI) command on a fresh install, XCLoom prints a single one-line notice to `stderr` explaining what is collected and how to disable it, and **does not send a telemetry event on that first run**.
-- Machine-readable `--json` output and MCP stdio JSON-RPC streams are never modified by telemetry notices. Because they never print the notice, `--json` and MCP stdio runs send nothing until an interactive command has shown it once (or you ran `xcloom telemetry on`).
+```sh
+xcloom verify parity --redact-report <file>
+```
 
 ## Strict 32-Field Allowlist
 
@@ -36,7 +46,7 @@ Every event emitted by the official CLI uses schema version `1` and contains onl
 | Field | Type / Values | Purpose |
 | --- | --- | --- |
 | `schema_version` | integer (`1`) | Wire format version |
-| `install_id` | UUID v4 string | Random local identifier generated in `~/.config/xcloom/telemetry.json` on first run |
+| `install_id` | UUID v4 string | Random local identifier created in `~/.config/xcloom/telemetry.json` when you run `xcloom telemetry on`, or the fixed sentinel UUID v4 `00000000-0000-4000-8000-000000000000` under `XCLOOM_TELEMETRY=1` when no config file exists |
 | `event_ts` | Unix timestamp (seconds) | Event time |
 | `xcloom_version` | string | CLI version (e.g. `0.10.0`) |
 | `os` | `macos`, `linux`, `windows`, `freebsd`, `other` | Host operating system |
@@ -80,11 +90,11 @@ XCLoom never collects or transmits:
 - **Ingestion endpoint**: `https://telemetry.xcloom.dev/v1/telemetry` (`POST`, JSON body capped at `32 KiB`, isolated from `cloud.xcloom.dev`). The legacy control-plane endpoint (`https://cloud.xcloom.dev/v1/telemetry`) remains active for older `v0.10.0` 20-field clients (`4 KiB` cap, strict `deny_unknown_fields`); pointing `XCLOOM_TELEMETRY_URL` at a legacy control-plane endpoint with the 32-field CLI returns HTTP `422`.
 - **Storage**: validated events are recorded in Cloudflare Workers Analytics Engine and flushed in batches to private R2 bucket `xcloom-observability` (`cli_telemetry/` prefix) with no client IP, hostname, or user-agent columns.
 - **Retention**: raw telemetry objects in R2 are automatically expired after `90` days by bucket lifecycle rules.
-- **Local diagnostic log**: when telemetry is enabled, the CLI also appends the exact same allowlisted JSON event to `<cache_root>/telemetry/events.jsonl` (`0600` permissions, atomic `O_APPEND` writes, `flock` rotation capped at a small rotating budget). Nothing is written when telemetry is disabled (`xcloom telemetry off`, `DO_NOT_TRACK=1`, `XCLOOM_NO_TELEMETRY=1`, or CI). `xcloom telemetry status` displays the log path without creating or modifying it.
+- **Local diagnostic log**: when telemetry is opted in, the CLI also appends the exact same allowlisted JSON event to `<cache_root>/telemetry/events.jsonl` (`0600` permissions, atomic `O_APPEND` writes, `flock` rotation capped at a small rotating budget). Nothing is written when telemetry is disabled (the default, `xcloom telemetry off`, `DO_NOT_TRACK=1`, `XCLOOM_NO_TELEMETRY=1`, or CI). `xcloom telemetry status` displays the log path without creating or modifying it.
 
 ## Zero-Blocking Behavior
 
-- When enabled, CLI invocations (after the initial notice run) hand the single serialized event to a detached short-lived `xcloom __telemetry-send` helper subprocess and exit immediately without waiting on network I/O; MCP tool events dispatch asynchronously after the JSON-RPC response is queued.
+- When opted in, CLI invocations hand the single serialized event to a detached short-lived `xcloom __telemetry-send` helper subprocess and exit immediately without waiting on network I/O; MCP tool events dispatch asynchronously after the JSON-RPC response is queued.
 - Outbound delivery uses a `150ms` connect timeout and a `300ms` total request timeout, so the detached helper always terminates promptly.
 - Offline hosts, corporate firewalls, DNS failures, and HTTP errors are dropped silently without altering command output or exit codes.
 - Cargo unit tests disable outbound telemetry by default unless `XCLOOM_TELEMETRY_URL` is explicitly set (for example, pointing to a local loopback server during end-to-end verification).

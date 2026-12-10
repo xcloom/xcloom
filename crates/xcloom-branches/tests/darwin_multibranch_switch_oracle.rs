@@ -1251,7 +1251,7 @@ public struct CheckoutSummaryCard: View {
     }
 }
 "#;
-    let tagged = xcloom_branches::rewrite_swiftui_opaque_bodies_with_source_tags(
+    let tagged = xcloom_branches::rewrite_swiftui_source_tags_line_preserving(
         raw,
         Some("Features/Checkout/CheckoutSummaryCard.swift"),
     )

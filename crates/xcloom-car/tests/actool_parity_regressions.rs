@@ -1567,3 +1567,216 @@ fn extension_encoding_and_svg_pdf_comment_match_actool() {
         &cdiffs,
     );
 }
+
+/// Real Apple toolchain oracle for `xcloom_car::badge`: both `xcrun actool --compress-pngs`
+/// (which emits Apple `CgBI` + `iDOT` + multi-`IDAT` app icons in Xcode device builds) and
+/// `xcrun pngcrush -iphone` produce `CgBI` PNGs that `badge_png_bytes` must decode byte-identically
+/// to Apple ImageIO (`sips`) outside the bottom-right badge region, badge cleanly, and re-badge
+/// idempotently.
+#[test]
+fn badge_handles_real_xcode_actool_compress_pngs_and_pngcrush_cgbi_icons() {
+    let tmp = TempDir::new().unwrap();
+    let xc = tmp.path().join("CgbiBadge.xcassets");
+    let iconset = xc.join("AppIcon.appiconset");
+    fs::create_dir_all(&iconset).unwrap();
+    fs::write(
+        xc.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    let src_icon = iconset.join("icon.png");
+    // Two-band gradient source icon so top (`iDOT` strip 0) and bottom (`iDOT` strip 1) carry
+    // distinct colors and alpha values across every pixel.
+    write_png(&src_icon, 1024, 1024, |x, y| {
+        let r = ((x * 255) / 1023) as u8;
+        let g = ((y * 255) / 1023) as u8;
+        let b = if y < 512 { 50 } else { 210 };
+        let a = if y < 512 { 255 } else { 180 };
+        [r, g, b, a]
+    });
+    fs::write(
+        iconset.join("Contents.json"),
+        r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+
+    let out_dir = tmp.path().join("actool-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    run(
+        Command::new("/usr/bin/xcrun")
+            .args(["actool", "--compile"])
+            .arg(&out_dir)
+            .args([
+                "--platform",
+                "iphoneos",
+                "--minimum-deployment-target",
+                "17.0",
+                "--app-icon",
+                "AppIcon",
+                "--compress-pngs",
+                "--output-partial-info-plist",
+            ])
+            .arg(tmp.path().join("partial.plist"))
+            .arg(&xc),
+        "actool --compress-pngs",
+    );
+
+    let actool_icon = out_dir.join("AppIcon60x60@2x.png");
+    let raw_actool = fs::read(&actool_icon).expect("actool must emit AppIcon60x60@2x.png");
+    assert_eq!(
+        &raw_actool[12..16],
+        b"CgBI",
+        "real actool --compress-pngs must emit CgBI PNG"
+    );
+    // Verify the fixture actually exercises `iDOT` + multi-`IDAT` from real `actool --compress-pngs`.
+    let mut chunk_types: Vec<[u8; 4]> = Vec::new();
+    let mut cpos = 8usize;
+    while cpos + 12 <= raw_actool.len() {
+        let len = u32::from_be_bytes([
+            raw_actool[cpos],
+            raw_actool[cpos + 1],
+            raw_actool[cpos + 2],
+            raw_actool[cpos + 3],
+        ]) as usize;
+        chunk_types.push([
+            raw_actool[cpos + 4],
+            raw_actool[cpos + 5],
+            raw_actool[cpos + 6],
+            raw_actool[cpos + 7],
+        ]);
+        cpos += 12 + len;
+    }
+    assert!(
+        chunk_types.contains(b"iDOT"),
+        "expected iDOT chunk in real actool --compress-pngs output: {chunk_types:?}"
+    );
+    let idat_count = chunk_types.iter().filter(|t| *t == b"IDAT").count();
+    assert!(
+        idat_count >= 2,
+        "expected >= 2 IDAT chunks in real actool --compress-pngs output, got {idat_count}"
+    );
+
+    // Decode the exact same CgBI icon through Apple's own ImageIO (`sips`) as ground truth.
+    let sips_actool = tmp.path().join("actool-sips.png");
+    run(
+        Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&actool_icon)
+            .arg("--out")
+            .arg(&sips_actool),
+        "sips decode actool CgBI",
+    );
+    let decode_rgba = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let frame = &buf[..info.buffer_size()];
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => frame.to_vec(),
+            png::ColorType::Rgb => frame
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            other => panic!("unexpected sips/badged PNG color type: {other:?}"),
+        };
+        (info.width, info.height, rgba)
+    };
+
+    let badged_actool = xcloom_car::badge_png_bytes(&raw_actool, "DEV")
+        .expect("badge_png_bytes must badge real actool CgBI PNG");
+    assert!(xcloom_car::has_badge_marker(&badged_actool, "DEV"));
+    assert_eq!(
+        xcloom_car::badge_png_bytes(&badged_actool, "DEV").unwrap(),
+        badged_actool
+    );
+
+    let (bw, bh, badged_rgba) = decode_rgba(&badged_actool);
+    let (sw, sh, sips_rgba) = decode_rgba(&fs::read(&sips_actool).unwrap());
+    assert_eq!((bw, bh), (120, 120));
+    assert_eq!((sw, sh), (120, 120));
+
+    // Top 60% (`iDOT` strip 0) AND bottom-left quadrant (`iDOT` strip 1, outside bottom-right badge)
+    // must match Apple ImageIO (`sips`) with zero pixel differences.
+    let mut diffs = 0usize;
+    for y in 0..bh {
+        for x in 0..bw {
+            let in_strip0 = y < (bh * 6) / 10;
+            let in_strip1_left = y >= (bh * 6) / 10 && x < bw / 4;
+            if in_strip0 || in_strip1_left {
+                let idx = ((y * bw + x) as usize) * 4;
+                if badged_rgba[idx..idx + 4] != sips_rgba[idx..idx + 4] {
+                    diffs += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        diffs, 0,
+        "decoded CgBI pixels outside badge must match Apple ImageIO (sips) across both iDOT strips"
+    );
+    // Bottom-right corner must actually carry the rendered DEV badge overlay.
+    let mut badge_changed = 0usize;
+    for y in (bh * 3) / 4..bh {
+        for x in (bw * 3) / 4..bw {
+            let idx = ((y * bw + x) as usize) * 4;
+            if badged_rgba[idx..idx + 4] != sips_rgba[idx..idx + 4] {
+                badge_changed += 1;
+            }
+        }
+    }
+    assert!(
+        badge_changed > 20,
+        "expected badge overlay to modify bottom-right pixels, only {badge_changed} changed"
+    );
+
+    // Also test real `xcrun pngcrush -iphone` across all 256 alpha values against Apple ImageIO.
+    let raw_semi = tmp.path().join("semi.png");
+    let crushed_semi = tmp.path().join("semi-cgbi.png");
+    let sips_semi = tmp.path().join("semi-sips.png");
+    write_png(&raw_semi, 64, 64, |x, y| {
+        let a = ((y * 4) + (x / 16)) as u8;
+        [200, 100, 50, a]
+    });
+    run(
+        Command::new("/usr/bin/xcrun")
+            .args(["pngcrush", "-iphone", "-q"])
+            .arg(&raw_semi)
+            .arg(&crushed_semi),
+        "pngcrush -iphone",
+    );
+    let raw_crushed = fs::read(&crushed_semi).unwrap();
+    assert_eq!(
+        &raw_crushed[12..16],
+        b"CgBI",
+        "real pngcrush -iphone must emit CgBI PNG"
+    );
+    run(
+        Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&crushed_semi)
+            .arg("--out")
+            .arg(&sips_semi),
+        "sips decode pngcrush CgBI",
+    );
+    let badged_semi = xcloom_car::badge_png_bytes(&raw_crushed, "DEV")
+        .expect("badge_png_bytes must badge real pngcrush -iphone CgBI PNG");
+    let (bw2, bh2, badged_semi_rgba) = decode_rgba(&badged_semi);
+    let (_, _, sips_semi_rgba) = decode_rgba(&fs::read(&sips_semi).unwrap());
+    let mut semi_diffs = 0usize;
+    for y in 0..(bh2 / 2) {
+        for x in 0..bw2 {
+            let idx = ((y * bw2 + x) as usize) * 4;
+            if badged_semi_rgba[idx..idx + 4] != sips_semi_rgba[idx..idx + 4] {
+                semi_diffs += 1;
+            }
+        }
+    }
+    assert_eq!(
+        semi_diffs, 0,
+        "semi-transparent pngcrush -iphone CgBI decode must match Apple ImageIO pixel-for-pixel"
+    );
+}

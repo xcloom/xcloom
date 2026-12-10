@@ -40,16 +40,26 @@ pub(crate) struct UnreadFeedback {
     pub(crate) seen_through: u64,
 }
 
-/// The artifacts directories `xcloom preview --live` uses for a project at `root`: its own and
-/// its native `ios/` directory's (`<dir>/.xcloom/preview-artifacts`), those that exist.
-pub(crate) fn project_artifacts_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![root.join(".xcloom").join("preview-artifacts")];
+/// The artifacts directories `xcloom preview --live` uses for a project at `root` under
+/// `cache_root`: the project's own and its native `ios/` directory's
+/// (`<cache_root>/preview-artifacts/repos/<repo_id>`), those that exist.
+pub(crate) fn project_artifacts_dirs_in(cache_root: &Path, root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![crate::preview_live::preview_artifacts_dir_in(
+        cache_root, root,
+    )];
     if let Some(ios) = crate::project_detect::native_ios_subdir(root) {
-        dirs.push(ios.join(".xcloom").join("preview-artifacts"));
+        dirs.push(crate::preview_live::preview_artifacts_dir_in(
+            cache_root, &ios,
+        ));
     }
     dirs.retain(|d| d.is_dir());
     dirs.dedup();
     dirs
+}
+
+/// [`project_artifacts_dirs_in`] under this user's cache root.
+pub(crate) fn project_artifacts_dirs(root: &Path) -> Vec<PathBuf> {
+    project_artifacts_dirs_in(&xcloom_core::cache_root::cache_root(), root)
 }
 
 /// The cursor of `dir` (0 when absent or unreadable).
@@ -130,18 +140,22 @@ pub(crate) fn take_unread(dir: &Path) -> Option<UnreadFeedback> {
 
 /// [`take_unread`] for every artifacts directory of the project at `root`.
 pub(crate) fn take_unread_in(root: &Path) -> Vec<UnreadFeedback> {
-    project_artifacts_dirs(root)
-        .iter()
-        .filter_map(|d| take_unread(d))
-        .collect()
+    take_unread_in_dirs(&project_artifacts_dirs(root))
+}
+
+/// [`take_unread`] for each of `dirs`.
+pub(crate) fn take_unread_in_dirs(dirs: &[PathBuf]) -> Vec<UnreadFeedback> {
+    dirs.iter().filter_map(|d| take_unread(d)).collect()
 }
 
 /// [`peek_unread`] for every artifacts directory of the project at `root`.
 pub(crate) fn peek_unread_in(root: &Path) -> Vec<UnreadFeedback> {
-    project_artifacts_dirs(root)
-        .iter()
-        .filter_map(|d| peek_unread(d))
-        .collect()
+    peek_unread_in_dirs(&project_artifacts_dirs(root))
+}
+
+/// [`peek_unread`] for each of `dirs`.
+pub(crate) fn peek_unread_in_dirs(dirs: &[PathBuf]) -> Vec<UnreadFeedback> {
+    dirs.iter().filter_map(|d| peek_unread(d)).collect()
 }
 
 /// How far the cursor of one `device_feedback` entry may move: to the newest event the entry

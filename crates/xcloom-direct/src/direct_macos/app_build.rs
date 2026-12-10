@@ -13,8 +13,10 @@ use crate::spm_graph::{collect_and_reconcile_pbx_spm_seeds, FullSpmGraph, StatHa
 use crate::spm_macros::{
     discover_host_swift_plugin_dirs, enforce_zero_trust_spm_tree, swiftc_host_plugin_args,
 };
-use crate::unsupported::{enforce_supported_inputs, PRODUCT_TYPE_AGGREGATE};
-use crate::xcodegen::parse_xcodegen_file;
+use crate::unsupported::{enforce_supported_inputs, UnsupportedInput, PRODUCT_TYPE_AGGREGATE};
+use crate::xcodegen::{
+    parse_xcodegen_file, xcodegen_resolve_scheme_target_hint, xcodegen_scheme_unsupported_inputs,
+};
 use crate::xcscheme::resolve_scheme_blueprint_name;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -26,6 +28,29 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use xcloom_core::config::{ApplePlatform, XCLoomRepoConfig};
 use xcloom_sign::{ProvisioningProfileMeta, SigningMaterial};
+
+fn make_direct_trace_span(
+    name: impl Into<String>,
+    category: &str,
+    target: &str,
+    start_ms: f64,
+    duration_ms: f64,
+    cached: bool,
+) -> xcloom_core::trace::BuildTraceSpan {
+    xcloom_core::trace::BuildTraceSpan {
+        id: String::new(),
+        name: name.into(),
+        category: category.to_string(),
+        target: target.to_string(),
+        file: None,
+        start_ms,
+        duration_ms,
+        cached,
+        lane: 0,
+        max_rss_bytes: None,
+        cpu_time_ms: None,
+    }
+}
 
 /// Return true when `shared_module_cache` contains no warmed Clang PCM hash bucket subdirectory
 /// yet. Must be checked BEFORE writing `Session.modulevalidation` (otherwise a directory listing
@@ -116,15 +141,20 @@ struct LoadedAppProject {
     resolved_project_path: PathBuf,
     proj: PbxProject,
     effective_target_hint: Option<String>,
+    /// The `.xcscheme` the scheme resolved to (`None` for XcodeGen or a bare target name).
+    scheme_file: Option<PathBuf>,
+    /// The parsed `.xcworkspace` of a workspace build.
+    workspace: Option<crate::xcworkspace::ParsedXcWorkspace>,
     repo_cfg: Option<XCLoomRepoConfig>,
     /// Root every project path must stay under (the trusted repository root, or the project).
     confine_root: PathBuf,
 }
 
-fn load_app_project(
+fn load_app_project_with_cache_mode(
     opts: &MacosDirectBuildOptions,
     tc: &MacosDirectToolchain,
     stat_cache: &StatHashCache,
+    bypass_pbx_cache: bool,
 ) -> Result<LoadedAppProject> {
     let (resolved_kind, resolved_project_path) =
         detect_project_kind(&opts.project_path, opts.project_kind)?;
@@ -174,7 +204,7 @@ fn load_app_project(
         }
     }
 
-    let (proj, effective_target_hint, confine_root) = match resolved_kind {
+    let (proj, effective_target_hint, scheme_file, workspace, confine_root) = match resolved_kind {
         LinuxProjectKind::XcWorkspace => {
             let confine_root = opts.workspace_confine_root.clone().or_else(|| {
                 let ws_root = super::preflight::resolve_workspace_confine_root(
@@ -206,19 +236,48 @@ fn load_app_project(
                     !opts.allow_run_scripts,
                 ))
             });
-            let ws = super::preflight::load_or_parse_xcworkspace_cached_confined(
-                &resolved_project_path,
-                confine_root.as_deref(),
-                opts.scheme_or_target.as_deref(),
-                &opts.configuration,
-                opts.platform,
-                &tc.sdk_version,
-                &effective_extra_settings,
-                &opts.cache_dir,
-                stat_cache,
-            )?;
+            let ws = if bypass_pbx_cache {
+                let ws_real = fs::canonicalize(&resolved_project_path)
+                    .unwrap_or_else(|_| resolved_project_path.clone());
+                let confine_canon = confine_root
+                    .as_deref()
+                    .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+                crate::pbxproj_build::parse_xcworkspace_project_graph(
+                    &ws_real,
+                    confine_canon.as_deref(),
+                    opts.scheme_or_target.as_deref(),
+                    |xcodeproj_dir, member_confine| {
+                        PbxProject::parse_xcodeproj_for_platform_confined(
+                            xcodeproj_dir,
+                            &opts.configuration,
+                            opts.platform,
+                            Some(&tc.sdk_version),
+                            &effective_extra_settings,
+                            member_confine,
+                        )
+                    },
+                )?
+            } else {
+                super::preflight::load_or_parse_xcworkspace_cached_confined(
+                    &resolved_project_path,
+                    confine_root.as_deref(),
+                    opts.scheme_or_target.as_deref(),
+                    &opts.configuration,
+                    opts.platform,
+                    &tc.sdk_version,
+                    &effective_extra_settings,
+                    &opts.cache_dir,
+                    stat_cache,
+                )?
+            };
             let confine = confine_root.unwrap_or_else(|| ws.merged_project.source_root.clone());
-            (ws.merged_project, ws.effective_target_hint, confine)
+            (
+                ws.merged_project,
+                ws.effective_target_hint,
+                ws.scheme_file,
+                Some(ws.workspace),
+                confine,
+            )
         }
         LinuxProjectKind::XcodeProj => {
             let xcodeproj_dir = if resolved_project_path.file_name().and_then(|s| s.to_str())
@@ -252,19 +311,31 @@ fn load_app_project(
                 &resolved_project_path,
                 confine_root.as_deref(),
                 |xp_dir, member_confine| {
-                    super::preflight::load_or_parse_xcodeproj_cached_confined(
-                        xp_dir,
-                        &opts.configuration,
-                        opts.platform,
-                        &tc.sdk_version,
-                        &effective_extra_settings,
-                        &opts.cache_dir,
-                        stat_cache,
-                        Some(member_confine),
-                    )
+                    if bypass_pbx_cache {
+                        PbxProject::parse_xcodeproj_for_platform_confined(
+                            xp_dir,
+                            &opts.configuration,
+                            opts.platform,
+                            Some(&tc.sdk_version),
+                            &effective_extra_settings,
+                            member_confine,
+                        )
+                    } else {
+                        super::preflight::load_or_parse_xcodeproj_cached_confined(
+                            xp_dir,
+                            &opts.configuration,
+                            opts.platform,
+                            &tc.sdk_version,
+                            &effective_extra_settings,
+                            &opts.cache_dir,
+                            stat_cache,
+                            Some(member_confine),
+                        )
+                    }
                 },
             )
             .map_err(|e| anyhow::anyhow!(super::preflight::explain_confine_root_error(&e)))?;
+            let confine = confine_root.unwrap_or_else(|| proj.source_root.clone());
             let scheme_hint = opts.scheme_or_target.as_deref().map(|s| {
                 if proj
                     .targets
@@ -273,12 +344,15 @@ fn load_app_project(
                 {
                     s.to_string()
                 } else {
-                    resolve_scheme_blueprint_name(&xcodeproj_dir, s)
+                    resolve_scheme_blueprint_name(&xcodeproj_dir, s, Some(&confine))
                         .unwrap_or_else(|| s.to_string())
                 }
             });
-            let confine = confine_root.unwrap_or_else(|| proj.source_root.clone());
-            (proj, scheme_hint, confine)
+            let scheme_file = opts
+                .scheme_or_target
+                .as_deref()
+                .and_then(|s| crate::xcscheme::xcodeproj_scheme_file(&xcodeproj_dir, s));
+            (proj, scheme_hint, scheme_file, None, confine)
         }
         LinuxProjectKind::XcodeGen => {
             let mut proj = parse_xcodegen_file(
@@ -288,7 +362,19 @@ fn load_app_project(
             )?;
             apply_extra_build_settings_to_targets(&mut proj, &effective_extra_settings)?;
             let confine = proj.source_root.clone();
-            (proj, opts.scheme_or_target.clone(), confine)
+            let hint = opts
+                .scheme_or_target
+                .as_deref()
+                .and_then(|s| {
+                    xcodegen_resolve_scheme_target_hint(
+                        &resolved_project_path,
+                        &proj.source_root,
+                        s,
+                        &proj,
+                    )
+                })
+                .or_else(|| opts.scheme_or_target.clone());
+            (proj, hint, None, None, confine)
         }
         LinuxProjectKind::SwiftPackage => {
             bail!(
@@ -319,6 +405,8 @@ fn load_app_project(
         resolved_project_path,
         proj,
         effective_target_hint,
+        scheme_file,
+        workspace,
         repo_cfg,
         confine_root,
     })
@@ -329,6 +417,8 @@ struct PlannedAppTargets<'a> {
     build_order: Vec<&'a ResolvedPbxTarget>,
     watchos_companion_apps: Vec<&'a ResolvedPbxTarget>,
     delegated_target_ids: BTreeSet<String>,
+    /// Why each delegated target goes to xcodebuild.
+    delegated_issues: Vec<UnsupportedInput>,
     warnings: Vec<String>,
 }
 
@@ -338,8 +428,10 @@ fn plan_app_targets_and_validate<'a>(
     resolved_kind: LinuxProjectKind,
     resolved_project_path: &Path,
     effective_target_hint: Option<&str>,
-    trusted_scripts: bool,
+    scheme_issues: Vec<UnsupportedInput>,
+    specs: &crate::product_spec::live::ActiveXcodeSpecs,
 ) -> Result<PlannedAppTargets<'a>> {
+    let trusted_scripts = opts.allow_untrusted_plugins && opts.allow_run_scripts;
     if let Some(reason) = super::preflight::detect_unknown_configuration_error(
         resolved_kind,
         resolved_project_path,
@@ -365,30 +457,11 @@ fn plan_app_targets_and_validate<'a>(
     let full_build_order = proj.topological_build_order(&app_target.id)?;
     let mut warnings: Vec<String> = Vec::new();
 
-    // On physical iOS builds (`ApplePlatform::Ios`), detect embedded watchOS companion app targets
-    // so we compile them against `WatchOS.sdk`, embed under `<App>.app/Watch/`, sign with Watch
-    // provisioning profiles/entitlements, and emit matching universal `.dSYM`s.
-    let mut watchos_companion_apps: Vec<&ResolvedPbxTarget> = Vec::new();
-    let mut watchos_owned_ids: BTreeSet<&str> = BTreeSet::new();
-    if opts.platform == ApplePlatform::Ios {
-        for dep_id in &app_target.dependency_target_ids {
-            if let Some(dep_t) = proj.targets.iter().find(|t| &t.id == dep_id)
-                && (dep_t.product_type == "com.apple.product-type.application"
-                    || dep_t.is_watch_app())
-                && target_supports_platform(dep_t, ApplePlatform::WatchOs)
-                && !target_supports_platform(dep_t, ApplePlatform::Ios)
-            {
-                watchos_companion_apps.push(dep_t);
-                if let Ok(w_order) = proj.topological_build_order(&dep_t.id) {
-                    for wt in w_order {
-                        if target_supports_platform(wt, ApplePlatform::WatchOs) {
-                            watchos_owned_ids.insert(wt.id.as_str());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // On iOS and iOS Simulator builds, detect embedded watchOS companion app targets so we
+    // compile them against `WatchOS.sdk` / `WatchSimulator.sdk`, embed under `<App>.app/Watch/`,
+    // sign appropriately, and emit matching `.dSYM`s.
+    let (watchos_companion_apps, watchos_owned_ids) =
+        collect_watchos_companion_targets(proj, app_target, opts.platform);
 
     // Filter out cross-platform companion targets (e.g. watchOS targets on iOS Simulator builds).
     let mut build_order: Vec<&ResolvedPbxTarget> = Vec::new();
@@ -406,26 +479,40 @@ fn plan_app_targets_and_validate<'a>(
         build_order.push(t);
     }
 
-    let mut plan_targets_with_watch = build_order.clone();
-    for &wid in &watchos_owned_ids {
-        if let Some(wt) = proj.targets.iter().find(|t| t.id == wid)
-            && !plan_targets_with_watch.iter().any(|x| x.id == wt.id)
-        {
-            plan_targets_with_watch.push(wt);
-        }
-    }
-    let plan_issues = filter_direct_plan_unsupported_inputs(
+    let plan_targets_with_watch =
+        extend_plan_targets_with_watch(proj, &build_order, &watchos_owned_ids);
+    let untrusted_source_build = opts.untrusted_pr
+        || !opts.allow_untrusted_plugins
+        || xcloom_core::config::is_untrusted_pr_env();
+    let mut plan_issues = filter_direct_plan_unsupported_inputs(
         proj,
         app_target,
         &plan_targets_with_watch,
         trusted_scripts,
         opts.platform,
+        specs,
+        super::eligibility::EligibilityContext {
+            untrusted_source_build,
+            developer_dir: opts.developer_dir.as_deref(),
+        },
     );
+    plan_issues.extend(scheme_issues);
+    if resolved_kind == LinuxProjectKind::XcodeGen {
+        let scheme_use = opts.scheme_use.unwrap_or(crate::xcscheme::SchemeUse::Build);
+        plan_issues.extend(xcodegen_scheme_unsupported_inputs(
+            resolved_project_path,
+            &proj.source_root,
+            opts.scheme_or_target.as_deref().unwrap_or(""),
+            &build_order,
+            scheme_use,
+        ));
+    }
 
     // Layer 2: Per-Target Hybrid Delegation isolates exotic dependency targets rather than
     // failing the entire build when `trusted_scripts` is enabled on `.xcodeproj`/`.xcworkspace`.
     let DelegationPlan {
         delegated_ids: delegated_target_ids,
+        delegated_issues,
         remaining: remaining_issues,
     } = plan_hybrid_delegation(
         &[app_target],
@@ -461,6 +548,7 @@ fn plan_app_targets_and_validate<'a>(
         build_order,
         watchos_companion_apps,
         delegated_target_ids,
+        delegated_issues,
         warnings,
     })
 }
@@ -634,6 +722,7 @@ fn prepare_pcm_prewarm_and_spm_graph(
 fn build_spm_and_watch_companions(
     opts: &MacosDirectBuildOptions,
     proj: &PbxProject,
+    resolved_project_path: &Path,
     app_target: &ResolvedPbxTarget,
     build_order: &[&ResolvedPbxTarget],
     delegated_target_ids: &BTreeSet<String>,
@@ -651,94 +740,112 @@ fn build_spm_and_watch_companions(
     pcm_gate: &super::toolchain::PcmPrewarmGate,
     prewarm_handle: &mut Option<std::thread::JoinHandle<u64>>,
     pcm_prewarm_needed: bool,
-) -> Result<(CompiledSpmGraphOut, Vec<BuiltWatchCompanion>, u64)> {
+) -> Result<(
+    CompiledSpmGraphOut,
+    Vec<BuiltWatchCompanion>,
+    phase_timing::OverlappedPhaseMs,
+)> {
+    let t_p2 = Instant::now();
     let target_arch =
         macos_direct_target_arch(base_build_ctx.tc.platform, &opts.extra_build_settings);
     let spm_tuning =
         SpmBuildTuning::from_build_settings(&opts.extra_build_settings, is_debug, &target_arch)
-            .with_hot_ready(opts.hot_ready);
+            .with_hot_ready(opts.hot_ready)
+            .with_generate_dsyms(opts.generate_dsyms);
+    let watch_mod_cache_name = if opts.platform == ApplePlatform::IosSimulator {
+        "watchsimulator-module-cache"
+    } else {
+        "watchos-module-cache"
+    };
     let watch_shared_module_cache = resolve_build_module_cache_dir(
         &opts.cache_dir,
         opts.global_cache_dir.as_deref(),
         opts.allow_untrusted_plugins,
-        "watchos-module-cache",
+        watch_mod_cache_name,
     );
     if !watchos_companion_apps.is_empty() {
         fs::create_dir_all(&watch_shared_module_cache)?;
     }
 
-    let t_spm = Instant::now();
-    let (spm_res, watch_res): (
-        Result<CompiledSpmGraphOut>,
-        Result<Vec<BuiltWatchCompanion>>,
-    ) = std::thread::scope(|s| {
-        let watch_handle = if !watchos_companion_apps.is_empty() {
-            let watch_ctx = DirectBuildCtx {
-                shared_module_cache: &watch_shared_module_cache,
-                ..base_build_ctx
+    type WatchThreadOut = (Vec<BuiltWatchCompanion>, u64, u64);
+    let (spm_res, watch_res): (Result<CompiledSpmGraphOut>, Result<Option<WatchThreadOut>>) =
+        std::thread::scope(|s| {
+            let watch_handle = if !watchos_companion_apps.is_empty() {
+                let watch_ctx = DirectBuildCtx {
+                    shared_module_cache: &watch_shared_module_cache,
+                    ..base_build_ctx
+                };
+                Some(s.spawn(move || -> Result<WatchThreadOut> {
+                    let w_start_us = t_p2.elapsed().as_micros() as u64;
+                    let mut out = Vec::with_capacity(watchos_companion_apps.len());
+                    for wapp in watchos_companion_apps {
+                        let built_w = build_embedded_watchos_companion_direct(
+                            wapp,
+                            proj,
+                            resolved_project_path,
+                            opts,
+                            resolved_signing_material,
+                            candidate_profiles,
+                            watch_team,
+                            is_debug,
+                            &watch_ctx,
+                        )?;
+                        out.push(built_w);
+                    }
+                    let w_end_us = t_p2.elapsed().as_micros() as u64;
+                    Ok((out, w_start_us, w_end_us))
+                }))
+            } else {
+                None
             };
-            Some(s.spawn(move || -> Result<Vec<BuiltWatchCompanion>> {
-                let mut out = Vec::with_capacity(watchos_companion_apps.len());
-                for wapp in watchos_companion_apps {
-                    let built_w = build_embedded_watchos_companion_direct(
-                        wapp,
-                        proj,
-                        opts,
-                        resolved_signing_material,
-                        candidate_profiles,
-                        watch_team,
+
+            let ios_spm_res = if has_spm_deps {
+                let spm_ctx = base_build_ctx.with_pcm_gate(Some(pcm_gate));
+                compile_full_spm_graph_direct(
+                    spm_graph_loaded,
+                    &SpmGraphCompileSpec {
+                        pbx_targets: build_order,
+                        delegated_target_ids,
+                        extra_spm_roots: &[],
+                        app_target_id: &app_target.id,
+                        project_path: Some(resolved_project_path),
+                        source_root: &proj.source_root,
+                        work_root: &opts.work_dir,
+                        min_os: default_min_os,
+                        repo_min_dt,
                         is_debug,
-                        &watch_ctx,
-                    )?;
-                    out.push(built_w);
-                }
-                Ok(out)
-            }))
-        } else {
-            None
-        };
+                        tuning: &spm_tuning,
+                        allow_untrusted_plugins: opts.allow_untrusted_plugins,
+                        trusted_scripts: opts.allow_untrusted_plugins && opts.allow_run_scripts,
+                        configuration: &opts.configuration,
+                        generate_dsyms: opts.generate_dsyms,
+                        script_env: &opts.script_env,
+                        host_plugin_flags,
+                        phase2_origin: Some(t_p2),
+                    },
+                    &spm_ctx,
+                )
+            } else {
+                Ok(CompiledSpmGraphOut::default())
+            };
 
-        let ios_spm_res = if has_spm_deps {
-            let spm_ctx = base_build_ctx.with_pcm_gate(Some(pcm_gate));
-            compile_full_spm_graph_direct(
-                spm_graph_loaded,
-                &SpmGraphCompileSpec {
-                    pbx_targets: build_order,
-                    delegated_target_ids,
-                    extra_spm_roots: &[],
-                    app_target_id: &app_target.id,
-                    source_root: &proj.source_root,
-                    work_root: &opts.work_dir,
-                    min_os: default_min_os,
-                    repo_min_dt,
-                    is_debug,
-                    tuning: &spm_tuning,
-                    allow_untrusted_plugins: opts.allow_untrusted_plugins,
-                    trusted_scripts: opts.allow_untrusted_plugins && opts.allow_run_scripts,
-                    configuration: &opts.configuration,
-                    generate_dsyms: opts.generate_dsyms,
-                    script_env: &opts.script_env,
-                    host_plugin_flags,
-                },
-                &spm_ctx,
-            )
-        } else {
-            Ok(CompiledSpmGraphOut::default())
-        };
+            let watch_out = match watch_handle {
+                Some(h) => h
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("watchOS companion build panicked")))
+                    .map(Some),
+                None => Ok(None),
+            };
+            (ios_spm_res, watch_out)
+        });
 
-        let watch_out = match watch_handle {
-            Some(h) => h
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("watchOS companion build panicked"))),
-            None => Ok(Vec::new()),
-        };
-        (ios_spm_res, watch_out)
-    });
-
+    let pw_join_start_us = t_p2.elapsed().as_micros() as u64;
+    let had_prewarm_handle = prewarm_handle.is_some();
     let prewarm_ms = prewarm_handle
         .take()
         .and_then(|h| h.join().ok())
         .unwrap_or(0);
+    let pw_join_end_us = t_p2.elapsed().as_micros() as u64;
     if direct_profile_enabled() && pcm_prewarm_needed {
         eprintln!("[direct-profile] pcm_prewarm_async_ms={prewarm_ms}");
     }
@@ -752,17 +859,46 @@ fn build_spm_and_watch_companions(
     {
         pcm.prewarm_ms = prewarm_ms;
     }
-    let _ = t_spm;
     let spm_out = spm_res?;
-    let watch_out = watch_res?;
-    let spm_only_ms = spm_out.spm_only_ms;
-    Ok((spm_out, watch_out, spm_only_ms))
+    let watch_out_opt = watch_res?;
+    let mut intervals = spm_out.phase2_intervals.clone();
+    let watch_out = if let Some((companions, w_start_us, w_end_us)) = watch_out_opt {
+        if w_end_us > w_start_us {
+            intervals.push(phase_timing::WallInterval {
+                start_us: w_start_us,
+                end_us: w_end_us,
+                bucket: phase_timing::PhaseBucket::Compile,
+            });
+        }
+        companions
+    } else {
+        Vec::new()
+    };
+    if had_prewarm_handle && pw_join_end_us > pw_join_start_us {
+        intervals.push(phase_timing::WallInterval {
+            start_us: pw_join_start_us,
+            end_us: pw_join_end_us,
+            bucket: if has_spm_deps {
+                phase_timing::PhaseBucket::Spm
+            } else {
+                phase_timing::PhaseBucket::Compile
+            },
+        });
+    }
+    let p2_elapsed = t_p2.elapsed();
+    let p2_wall_ms = p2_elapsed.as_millis() as u64;
+    let p2_wall_us = p2_elapsed.as_micros() as u64;
+    let p2_timings = phase_timing::attribute_overlapped_wall_ms(p2_wall_ms, p2_wall_us, &intervals);
+    Ok((spm_out, watch_out, p2_timings))
 }
+
+type PreprocessedPlistUpdates = BTreeMap<String, (Option<PathBuf>, String)>;
 
 type DepWaveOutcome = (
     BTreeMap<String, BuiltDirectTarget>,
     Option<ActoolResult>,
     Vec<String>,
+    PreprocessedPlistUpdates,
 );
 
 /// Execute an arbitrary DAG of `node_deps.len()` nodes using a dynamic ready-queue worker pool.
@@ -934,10 +1070,13 @@ where
 #[allow(clippy::too_many_arguments)]
 fn build_non_app_dependency_waves(
     proj: &PbxProject,
+    resolved_project_path: &Path,
     opts: &MacosDirectBuildOptions,
     app_target: &ResolvedPbxTarget,
     build_order: &[&ResolvedPbxTarget],
     delegated_target_ids: &BTreeSet<String>,
+    deferred_plist_ids: &BTreeSet<String>,
+    preprocess_env: &super::infoplist_preprocess::PreprocessEnv<'_>,
     spm_compiled: &CompiledSpmGraphOut,
     resolved_signing_material: &SigningMaterial,
     candidate_profiles: &[ProvisioningProfileMeta],
@@ -957,7 +1096,7 @@ fn build_non_app_dependency_waves(
         .filter(|t| t.id != app_target.id && builds_as_dependency(t, delegated_target_ids))
         .collect();
     if non_app_targets.is_empty() {
-        return Ok((BTreeMap::new(), None, Vec::new()));
+        return Ok((BTreeMap::new(), None, Vec::new(), BTreeMap::new()));
     }
 
     let has_aggregate_dep = non_app_targets.iter().any(|t| {
@@ -1002,6 +1141,7 @@ fn build_non_app_dependency_waves(
     };
     let dynamic_max_jobs = effective_jobs().max(1);
     let built_deps_shared: Mutex<BTreeMap<String, BuiltDirectTarget>> = Mutex::new(BTreeMap::new());
+    let preprocessed_plists_shared: Mutex<PreprocessedPlistUpdates> = Mutex::new(BTreeMap::new());
 
     type DagTargetOut = (
         String,
@@ -1010,12 +1150,14 @@ fn build_non_app_dependency_waves(
         f64,
         f64,
     );
+    type PrefetchedActoolOut = Option<Result<(ActoolResult, u64)>>;
     let t_dag = Instant::now();
-    let (dag_res, pref_res): (Result<Vec<DagTargetOut>>, Option<Result<ActoolResult>>) =
+    let (dag_res, pref_res): (Result<Vec<DagTargetOut>>, PrefetchedActoolOut) =
         std::thread::scope(|s| {
             let app_actool_handle = if do_prefetch_app_actool {
                 let act_ctx = dag_ctx.with_cache_dir(dag_ctx.effective_signed_cas_root());
-                Some(s.spawn(move || -> Result<ActoolResult> {
+                Some(s.spawn(move || -> Result<(ActoolResult, u64)> {
+                    let t_act_pref = Instant::now();
                     let app_min_os = resolve_target_min_os(app_target, act_ctx.tc, repo_min_dt)?;
                     let app_dev_lang = app_target
                         .build_settings
@@ -1031,8 +1173,6 @@ fn build_non_app_dependency_waves(
                     );
                     let cats = target_asset_catalogs(app_target);
                     let app_icon = resolve_target_app_icon_name(app_target, &cats);
-                    let (include_all_app_icons, alternate_app_icon_names) =
-                        resolve_target_alternate_app_icons(app_target, &cats);
                     let accent = app_target
                         .build_settings
                         .get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
@@ -1045,7 +1185,8 @@ fn build_non_app_dependency_waves(
                         .filter(|s| !s.is_empty());
                     let asset_optimization =
                         resolve_asset_catalog_optimization(&app_target.build_settings);
-                    compile_xcassets_actool_cached_with_alternate_icons(
+                    let res = compile_target_xcassets_actool_cached(
+                        app_target,
                         &ActoolRequest {
                             catalogs: &cats,
                             source_root: &proj.source_root,
@@ -1059,12 +1200,13 @@ fn build_non_app_dependency_waves(
                             generate_swift_asset_symbols: target_generates_swift_asset_symbols(
                                 app_target,
                             ),
+                            generate_swift_asset_symbol_extensions:
+                                target_generates_swift_asset_symbol_extensions(app_target),
                             asset_optimization,
                         },
-                        include_all_app_icons,
-                        &alternate_app_icon_names,
                         &act_ctx,
-                    )
+                    )?;
+                    Ok((res, t_act_pref.elapsed().as_millis() as u64))
                 }))
             } else {
                 None
@@ -1074,11 +1216,32 @@ fn build_non_app_dependency_waves(
                 let target = non_app_targets[idx];
                 let dep_snapshot = built_deps_shared.lock().unwrap().clone();
                 let is_delegated = delegated_target_ids.contains(&target.id);
+                let mut preprocessed_target_owned: Option<ResolvedPbxTarget> = None;
+                if !is_delegated && deferred_plist_ids.contains(&target.id) {
+                    let mut owned = target.clone();
+                    super::infoplist_preprocess::preprocess_target_info_plist(
+                        &mut owned,
+                        &proj.source_root,
+                        preprocess_env,
+                    )?;
+                    if let Some(from) = owned
+                        .build_settings
+                        .get(super::infoplist_preprocess::PREPROCESSED_FROM_KEY)
+                    {
+                        preprocessed_plists_shared.lock().unwrap().insert(
+                            owned.id.clone(),
+                            (owned.infoplist_file.clone(), from.clone()),
+                        );
+                        preprocessed_target_owned = Some(owned);
+                    }
+                }
+                let effective_target = preprocessed_target_owned.as_ref().unwrap_or(target);
                 let t_start_ms = build_origin.elapsed().as_secs_f64() * 1000.0;
                 let (art, tms) = build_dependency_target(
                     &NonAppTargetBuildSpec {
-                        target,
+                        target: effective_target,
                         proj,
+                        resolved_project_path,
                         built_deps: &dep_snapshot,
                         spm_compiled,
                         opts,
@@ -1089,7 +1252,7 @@ fn build_non_app_dependency_waves(
                         is_debug,
                         state_root,
                         host_plugin_flags,
-                        jobs_override: dynamic_max_jobs,
+                        jobs_override: Some(dynamic_max_jobs),
                     },
                     is_delegated,
                     &dag_ctx,
@@ -1111,21 +1274,20 @@ fn build_non_app_dependency_waves(
 
     let dag_wall_ms = t_dag.elapsed().as_millis() as u64;
     let dag_results = dag_res?;
-    let prefetched_app_actool = pref_res.transpose()?;
+    let (prefetched_app_actool, pref_actool_ms) = match pref_res.transpose()? {
+        Some((res, ms)) => (Some(res), ms),
+        None => (None, 0),
+    };
 
     let mut built_deps: BTreeMap<String, BuiltDirectTarget> = BTreeMap::new();
     let mut delegated_names: Vec<String> = Vec::new();
-    let mut dag_has_precompiled = false;
-    let mut sum_assets = 0u64;
+    let mut sum_scripts = 0u64;
+    let mut sum_assets = pref_actool_ms;
     let mut sum_compile = 0u64;
     let mut sum_link = 0u64;
     let mut sum_bundle = 0u64;
 
     for (tid, art, tms, t_start_ms, t_end_ms) in dag_results {
-        let is_precomp = spm_compiled.precompiled_pbx.contains_key(&tid);
-        if is_precomp {
-            dag_has_precompiled = true;
-        }
         if delegated_target_ids.contains(&tid)
             && let Some(t) = build_order.iter().find(|t| t.id == tid)
         {
@@ -1133,96 +1295,89 @@ fn build_non_app_dependency_waves(
         }
         let mut dep_cursor = t_start_ms;
         let before_len = trace_spans.len();
-        if !is_precomp && tms.assets_ms > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Compile assets {}", art.module_name),
-                category: "resource".to_string(),
-                target: art.module_name.clone(),
-                file: None,
-                start_ms: dep_cursor,
-                duration_ms: tms.assets_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+        if tms.scripts_ms > 0 {
+            trace_spans.push(make_direct_trace_span(
+                format!("Scripts {}", art.module_name),
+                "other",
+                &art.module_name,
+                dep_cursor,
+                tms.scripts_ms as f64,
+                false,
+            ));
+            dep_cursor += tms.scripts_ms as f64;
+        }
+        if tms.assets_ms > 0 {
+            trace_spans.push(make_direct_trace_span(
+                format!("Compile assets {}", art.module_name),
+                "resource",
+                &art.module_name,
+                dep_cursor,
+                tms.assets_ms as f64,
+                false,
+            ));
             dep_cursor += tms.assets_ms as f64;
         }
-        if !is_precomp && tms.compile_ms > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Compile {}", art.module_name),
-                category: "compile-swift".to_string(),
-                target: art.module_name.clone(),
-                file: None,
-                start_ms: dep_cursor,
-                duration_ms: tms.compile_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+        if tms.compile_ms > 0 {
+            trace_spans.push(make_direct_trace_span(
+                format!("Compile {}", art.module_name),
+                "compile-swift",
+                &art.module_name,
+                dep_cursor,
+                tms.compile_ms as f64,
+                false,
+            ));
             dep_cursor += tms.compile_ms as f64;
         }
         if tms.link_ms > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Link {}", art.module_name),
-                category: "link".to_string(),
-                target: art.module_name.clone(),
-                file: None,
-                start_ms: dep_cursor,
-                duration_ms: tms.link_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Link {}", art.module_name),
+                "link",
+                &art.module_name,
+                dep_cursor,
+                tms.link_ms as f64,
+                false,
+            ));
             dep_cursor += tms.link_ms as f64;
         }
         if tms.bundle_sign_ms > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Bundle & sign {}", art.module_name),
-                category: "codesign".to_string(),
-                target: art.module_name.clone(),
-                file: None,
-                start_ms: dep_cursor,
-                duration_ms: tms.bundle_sign_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Bundle & sign {}", art.module_name),
+                "codesign",
+                &art.module_name,
+                dep_cursor,
+                tms.bundle_sign_ms as f64,
+                false,
+            ));
         }
         if trace_spans.len() == before_len {
             let wall = (t_end_ms - t_start_ms).max(0.1);
             let is_cached = !art.swift_recompiled_this_build;
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: if is_cached {
-                    format!("Cached {}", art.module_name)
-                } else {
-                    format!("Build {}", art.module_name)
-                },
-                category: "target".to_string(),
-                target: art.module_name.clone(),
-                file: None,
-                start_ms: t_start_ms,
-                duration_ms: wall,
-                cached: is_cached,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            let name = if is_cached {
+                format!("Cached {}", art.module_name)
+            } else {
+                format!("Build {}", art.module_name)
+            };
+            trace_spans.push(make_direct_trace_span(
+                name,
+                "target",
+                &art.module_name,
+                t_start_ms,
+                wall,
+                is_cached,
+            ));
         }
         if direct_profile_enabled() {
             eprintln!(
-                "[direct-profile] xcode_non_app target={} assets={}ms compile={}ms link={}ms bundle_sign={}ms",
-                art.module_name, tms.assets_ms, tms.compile_ms, tms.link_ms, tms.bundle_sign_ms
+                "[direct-profile] xcode_non_app target={} scripts={}ms assets={}ms compile={}ms link={}ms bundle_sign={}ms",
+                art.module_name,
+                tms.scripts_ms,
+                tms.assets_ms,
+                tms.compile_ms,
+                tms.link_ms,
+                tms.bundle_sign_ms
             );
         }
+        sum_scripts += tms.scripts_ms;
         sum_assets += tms.assets_ms;
         sum_compile += tms.compile_ms;
         sum_link += tms.link_ms;
@@ -1230,14 +1385,16 @@ fn build_non_app_dependency_waves(
         built_deps.insert(tid, art);
     }
 
-    let sum_total = sum_assets + sum_compile + sum_link + sum_bundle;
-    if sum_total > 0 && non_app_targets.len() > 1 && !dag_has_precompiled {
-        let scale = (dag_wall_ms as f64 / sum_total as f64).min(1.0);
+    let sum_total = sum_scripts + sum_assets + sum_compile + sum_link + sum_bundle;
+    if sum_total > dag_wall_ms && sum_total > 0 {
+        let scale = dag_wall_ms as f64 / sum_total as f64;
+        timings.scripts_ms += (sum_scripts as f64 * scale) as u64;
         timings.assets_ms += (sum_assets as f64 * scale) as u64;
         timings.compile_ms += (sum_compile as f64 * scale) as u64;
         timings.link_ms += (sum_link as f64 * scale) as u64;
         timings.bundle_sign_ms += (sum_bundle as f64 * scale) as u64;
     } else {
+        timings.scripts_ms += sum_scripts;
         timings.assets_ms += sum_assets;
         timings.compile_ms += sum_compile;
         timings.link_ms += sum_link;
@@ -1246,13 +1403,19 @@ fn build_non_app_dependency_waves(
 
     delegated_names.sort();
     delegated_names.dedup();
-    Ok((built_deps, prefetched_app_actool, delegated_names))
+    Ok((
+        built_deps,
+        prefetched_app_actool,
+        delegated_names,
+        preprocessed_plists_shared.into_inner().unwrap(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compile_main_app_objects(
     target: &ResolvedPbxTarget,
     proj: &PbxProject,
+    resolved_project_path: &Path,
     opts: &MacosDirectBuildOptions,
     spm_compiled: &CompiledSpmGraphOut,
     inputs: &TargetCompileInputs,
@@ -1276,11 +1439,11 @@ fn compile_main_app_objects(
         .get(&target.id)
         .filter(|p| !opts.emit_app_swiftmodule || p.swiftmodule_dir.is_some())
     {
-        timings.compile_ms += precomp.compile_ms;
-        timings.assets_ms += precomp.assets_ms;
+        // Phase-2 wall-clock attribution already accounted for overlapped precompiled targets
+        // via `attribute_overlapped_wall_ms`; do not double-count `precomp.compile_ms` / `assets_ms`.
         if direct_profile_enabled() {
             eprintln!(
-                "[direct-profile] xcode_app target={} precompiled_overlapped=true (compile={}ms assets={}ms)",
+                "[direct-profile] xcode_app target={} precompiled_overlapped=true (phase2 compile={}ms assets={}ms)",
                 target.module_name, precomp.compile_ms, precomp.assets_ms
             );
         }
@@ -1313,12 +1476,14 @@ fn compile_main_app_objects(
     let mut swift_header_and_bridge_args: Vec<String> = Vec::new();
 
     if trusted_scripts && !target.shell_script_phases.is_empty() {
+        let t_pre_scripts = Instant::now();
         let pre_out = run_trusted_shell_script_phases(
             &target.shell_script_phases,
             PbxScriptStage::PreCompile,
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(resolved_project_path),
                 target_work_dir,
                 products_dir,
                 bundle_dir: app_dir,
@@ -1331,6 +1496,7 @@ fn compile_main_app_objects(
             },
             app_ctx,
         )?;
+        timings.scripts_ms += t_pre_scripts.elapsed().as_millis() as u64;
         for gen_sf in pre_out.output_swift_files {
             if !swift_files.iter().any(|s| s.path == gen_sf)
                 && !extra_generated_swift.contains(&gen_sf)
@@ -1348,8 +1514,6 @@ fn compile_main_app_objects(
     } else if !catalogs.is_empty() {
         let t_assets = Instant::now();
         let app_icon = resolve_target_app_icon_name(target, &catalogs);
-        let (include_all_app_icons, alternate_app_icon_names) =
-            resolve_target_alternate_app_icons(target, &catalogs);
         let accent = target
             .build_settings
             .get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
@@ -1361,7 +1525,8 @@ fn compile_main_app_objects(
             .map(String::as_str)
             .filter(|s| !s.is_empty());
         let asset_optimization = resolve_asset_catalog_optimization(&target.build_settings);
-        let act = compile_xcassets_actool_cached_with_alternate_icons(
+        let act = compile_target_xcassets_actool_cached(
+            target,
             &ActoolRequest {
                 catalogs: &catalogs,
                 source_root: &proj.source_root,
@@ -1373,10 +1538,10 @@ fn compile_main_app_objects(
                 device_families: &inputs.device_families,
                 dev_lang: &inputs.dev_lang,
                 generate_swift_asset_symbols: target_generates_swift_asset_symbols(target),
+                generate_swift_asset_symbol_extensions:
+                    target_generates_swift_asset_symbol_extensions(target),
                 asset_optimization,
             },
-            include_all_app_icons,
-            &alternate_app_icon_names,
             app_ctx,
         )?;
         if let Some(sym) = act.generated_symbols_swift {
@@ -1455,10 +1620,12 @@ fn compile_main_app_objects(
 
     let mut own_gen_hdr_dirs = model_gen.objc_header_dirs.clone();
     if trusted_scripts && !target.build_rules.is_empty() {
+        let t_rules = Instant::now();
         let rule_out = run_custom_pbx_build_rules_cached(
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(resolved_project_path),
                 target_work_dir,
                 products_dir,
                 bundle_dir: app_dir,
@@ -1471,6 +1638,7 @@ fn compile_main_app_objects(
             },
             app_ctx,
         )?;
+        timings.scripts_ms += t_rules.elapsed().as_millis() as u64;
         for sf in rule_out.swift_files {
             if !extra_generated_swift.contains(&sf) {
                 extra_generated_swift.push(sf);
@@ -1501,6 +1669,24 @@ fn compile_main_app_objects(
     let mut generated_hdr_dir: Option<PathBuf> = None;
 
     if !swift_files.is_empty() || !extra_generated_swift.is_empty() {
+        apply_pbx_resource_hot_routing(
+            ResourceHotGateInputs {
+                is_debug,
+                explicit_hot_ready: opts.hot_ready,
+                generate_dsyms: opts.generate_dsyms,
+                is_appex: false,
+                is_test_bundle: false,
+                is_external_pkg: false,
+                disabled_by_env: resource_hot_disabled_from_process_env(),
+                swift_at_least_6_2: swift_version_at_least(&tc.swift_version, 6, 2),
+                platform: tc.platform,
+            },
+            min_os,
+            final_bundle_id,
+            app_ctx.cache_dir,
+            swift_files,
+            &mut extra_generated_swift,
+        )?;
         let swift_out = compile_swift_target_direct(
             &SwiftTargetCompileSpec {
                 target,
@@ -1584,6 +1770,7 @@ fn compile_main_app_objects(
                         src,
                         triple,
                         sdk_path: &tc.sdk_path,
+                        developer_dir: Some(tc.developer_dir.as_path()),
                         is_debug,
                         is_appex: false,
                         emit_debug_info,
@@ -1601,7 +1788,8 @@ fn compile_main_app_objects(
                         extra_pre_flags: &[],
                         hdr_fps: &hdr_fps,
                     });
-                compile_c_file_cached_direct(
+                compile_c_file_cached_direct_for_target(
+                    &target.name,
                     &CCompileSpec {
                         src: &src.path,
                         source_root: &proj.source_root,
@@ -1633,12 +1821,14 @@ fn compile_main_app_objects(
     }
 
     if trusted_scripts && !target.shell_script_phases.is_empty() {
+        let t_post_scripts = Instant::now();
         let _ = run_trusted_shell_script_phases(
             &target.shell_script_phases,
             PbxScriptStage::PostCompile,
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(resolved_project_path),
                 target_work_dir,
                 products_dir,
                 bundle_dir: app_dir,
@@ -1651,6 +1841,7 @@ fn compile_main_app_objects(
             },
             app_ctx,
         )?;
+        timings.scripts_ms += t_post_scripts.elapsed().as_millis() as u64;
     }
 
     Ok(CompiledMainAppObjects {
@@ -1682,13 +1873,13 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     let recompute_before = xcloom_core::cas_entry::recompute_totals();
     let build_start_time = std::time::SystemTime::now();
     let mut timings = MacosDirectPhaseTimingsMs::default();
-    let counters = CasCounters::with_progress(opts.progress.clone());
+    let mut counters = CasCounters::with_progress(opts.progress.clone());
+    counters.variant = opts.effective_variant();
 
     fs::create_dir_all(&opts.work_dir)?;
     fs::create_dir_all(&opts.cache_dir)?;
 
     // Phase 1: Toolchain probe (memoized in-process + disk) and top-level build receipt check.
-    let t_plan = Instant::now();
     let t_tc = Instant::now();
     let tc = probe_macos_direct_toolchain_with_cache(
         opts.platform,
@@ -1698,11 +1889,29 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     let tc_ms = t_tc.elapsed().as_millis() as u64;
 
     let receipt_req_digest = compute_direct_build_request_digest(opts, &tc);
-    if let Some(hit_result) =
-        try_validate_direct_build_receipt(&opts.work_dir, &receipt_req_digest, t_total)
+    let pre_receipt_plan_ms = t_total.elapsed().as_millis() as u64;
+    let receipt_check_start_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let t_receipt_check = Instant::now();
+    // Schemes with `BuildAction` `<PreActions>` or `<PostActions>` always bypass the top-level
+    // receipt fast path so side-effecting scheme hooks run on every build (per-file CAS inside
+    // the build still keeps rebuilds fast).
+    let scheme_has_build_actions = opts.scheme_pre_actions_already_ran
+        || super::bundle::quick_resolve_scheme_has_build_actions(opts);
+    if !scheme_has_build_actions
+        && let Some(hit_result) = try_validate_direct_build_receipt(
+            &opts.work_dir,
+            &receipt_req_digest,
+            pre_receipt_plan_ms,
+            t_total,
+        )
     {
         return Ok(hit_result);
     }
+    let receipt_check_ms = t_receipt_check.elapsed().as_millis() as u64;
+    timings.receipt_ms = timings.receipt_ms.saturating_add(receipt_check_ms);
+
+    let plan_rest_start_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let t_plan = Instant::now();
 
     let t_stat_load = Instant::now();
     let stat_cache = StatHashCache::load(&opts.cache_dir);
@@ -1719,11 +1928,92 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
             &stat_cache,
             &hdr_dir_cache,
             t_total,
+            receipt_check_ms,
         );
     }
 
     let t_pbx = Instant::now();
-    let loaded = load_app_project(opts, &tc, &stat_cache)?;
+    let mut loaded = load_app_project_with_cache_mode(
+        opts,
+        &tc,
+        &stat_cache,
+        opts.scheme_pre_actions_already_ran,
+    )?;
+    let trusted_scripts = opts.allow_untrusted_plugins
+        && opts.allow_run_scripts
+        && !opts.untrusted_pr
+        && !xcloom_core::config::is_untrusted_pr_env();
+    let active_specs = crate::product_spec::live::check_active_xcode(
+        Some(&tc.developer_dir),
+        Some(&opts.cache_dir),
+    );
+    let scheme_issues = opts
+        .scheme_use
+        .map(|use_| {
+            crate::xcscheme::scheme_file_unsupported_inputs_for_build(
+                loaded.scheme_file.as_deref(),
+                Some(&loaded.confine_root),
+                use_,
+                trusted_scripts,
+            )
+        })
+        .unwrap_or_default();
+    let build_scheme_actions = if trusted_scripts && opts.scheme_use.is_some() {
+        super::bundle::load_build_scheme_actions(
+            loaded.scheme_file.as_deref(),
+            Some(&loaded.confine_root),
+        )
+    } else {
+        None
+    };
+
+    // Validate scheme guard, configuration, and target selection BEFORE running any scheme
+    // `<PreActions>`, then execute trusted `BuildAction` `<PreActions>` (unless the caller already
+    // ran them before SwiftPM resolution for this invocation) and reload the project fresh so
+    // generated Swift sources, `.xcframework`s, and local SwiftPM packages are visible.
+    let config_scope = opts.platform.products_dir_name(&opts.configuration);
+    let products_dir = opts.work_dir.join("Products").join(&config_scope);
+    if let Some(ref sa) = build_scheme_actions
+        && !sa.pre_actions.is_empty()
+        && !opts.scheme_pre_actions_already_ran
+    {
+        {
+            let initial_plan = plan_app_targets_and_validate(
+                &loaded.proj,
+                opts,
+                loaded.resolved_kind,
+                &loaded.resolved_project_path,
+                loaded.effective_target_hint.as_deref(),
+                scheme_issues.clone(),
+                &active_specs,
+            )?;
+            let t_pre_act = Instant::now();
+            super::bundle::run_trusted_scheme_build_actions(
+                &sa.pre_actions,
+                &super::bundle::SchemeBuildActionEnv {
+                    scheme_name: &sa.scheme_name,
+                    phase_label: "PreActions",
+                    proj: &loaded.proj,
+                    app_target: initial_plan.app_target,
+                    resolved_project_path: &loaded.resolved_project_path,
+                    products_dir: &products_dir,
+                    work_dir: &opts.work_dir,
+                    configuration: &opts.configuration,
+                    is_archive: opts.generate_dsyms,
+                    tc: &tc,
+                    script_env: &opts.script_env,
+                    source_packages_dirs: &opts.cloned_source_packages_dirs,
+                    trusted: trusted_scripts,
+                },
+            )?;
+            timings.scripts_ms = timings
+                .scripts_ms
+                .saturating_add(t_pre_act.elapsed().as_millis() as u64);
+        }
+        stat_cache.clear_build_memos();
+        loaded = load_app_project_with_cache_mode(opts, &tc, &stat_cache, true)?;
+    }
+
     let resolved_kind = loaded.resolved_kind;
     let resolved_project_path = loaded.resolved_project_path;
     let mut proj = loaded.proj;
@@ -1755,33 +2045,40 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         &tc,
     )?;
     // Only the targets this build touches (planning reports a bad target selection itself).
+    // Defer `INFOPLIST_PREPROCESS = YES` for any target that depends on a `PBXAggregateTarget` or
+    // `PBXLegacyTarget` so generated `INFOPLIST_PREFIX_HEADER` files (such as `version.h`) exist
+    // after Phase 3 executes those aggregate/legacy dependencies.
     let graph_ids = proj
         .select_application_target(loaded.effective_target_hint.as_deref())
         .map(|app| proj.build_graph_ids(&[app]))
         .unwrap_or_default();
+    let deferred_plist_ids =
+        super::infoplist_preprocess::target_ids_depending_on_script_targets(&proj, &graph_ids);
+    let eager_plist_ids: BTreeSet<String> =
+        graph_ids.difference(&deferred_plist_ids).cloned().collect();
+    let preprocess_env = super::infoplist_preprocess::PreprocessEnv {
+        tc: &tc,
+        work_dir: &opts.work_dir,
+        confine_root: &loaded.confine_root,
+        sandbox: Some(&sandbox),
+        flag_policy: Some(&flag_policy),
+    };
     super::infoplist_preprocess::preprocess_info_plists(
         &mut proj,
-        &graph_ids,
-        &super::infoplist_preprocess::PreprocessEnv {
-            tc: &tc,
-            work_dir: &opts.work_dir,
-            confine_root: &loaded.confine_root,
-            sandbox: Some(&sandbox),
-            flag_policy: Some(&flag_policy),
-        },
+        &eager_plist_ids,
+        &preprocess_env,
     )?;
-    let proj = proj;
     let repo_min_dt = loaded
         .repo_cfg
         .as_ref()
         .and_then(|c| c.minimum_deployment_target.as_deref());
 
-    let trusted_scripts = opts.allow_untrusted_plugins && opts.allow_run_scripts;
     let PlannedAppTargets {
         app_target,
         build_order,
         watchos_companion_apps,
         delegated_target_ids,
+        delegated_issues,
         mut warnings,
     } = plan_app_targets_and_validate(
         &proj,
@@ -1789,8 +2086,21 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         resolved_kind,
         &resolved_project_path,
         loaded.effective_target_hint.as_deref(),
-        trusted_scripts,
+        scheme_issues,
+        &active_specs,
     )?;
+    let app_target_id = app_target.id.clone();
+    let build_order_ids: Vec<String> = build_order.iter().map(|t| t.id.clone()).collect();
+    let has_watch_companions = !watchos_companion_apps.is_empty();
+    for issue in &delegated_issues {
+        if let Some(target) = issue.target.as_deref() {
+            counters.record_fallback(
+                target,
+                crate::perf_audit::DirectFallbackCategory::DelegatedTarget,
+                format!("built with xcodebuild: [{}] {}", issue.category, issue.item),
+            );
+        }
+    }
 
     let cache_is_cold = is_module_cache_cold(&shared_module_cache);
     let session_file = opts.work_dir.join("Session.modulevalidation");
@@ -1846,30 +2156,14 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     }
     if direct_profile_enabled() {
         eprintln!(
-            "[direct-profile] plan_breakdown total_ms={} tc_ms={} pbx_and_setup_ms={} graph_ms={} prewarm_async={}",
-            t_plan.elapsed().as_millis(),
+            "[direct-profile] plan_breakdown total_ms={} tc_ms={} receipt_check_ms={} pbx_and_setup_ms={} graph_ms={} prewarm_async={}",
+            pre_receipt_plan_ms + t_plan.elapsed().as_millis() as u64,
             tc_ms,
+            receipt_check_ms,
             (t_pbx.elapsed().as_millis() as u64).saturating_sub(graph_ms),
             graph_ms,
             pcm_prewarm_needed
         );
-    }
-    timings.plan_ms = t_plan.elapsed().as_millis() as u64;
-    let mut trace_spans: Vec<xcloom_core::trace::BuildTraceSpan> = Vec::new();
-    if timings.plan_ms > 0 {
-        trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-            id: String::new(),
-            name: "Plan build graph".to_string(),
-            category: "other".to_string(),
-            target: app_target.name.clone(),
-            file: None,
-            start_ms: 0.0,
-            duration_ms: timings.plan_ms as f64,
-            cached: false,
-            lane: 0,
-            max_rss_bytes: None,
-            cpu_time_ms: None,
-        });
     }
 
     let t_sign_plan = Instant::now();
@@ -1895,6 +2189,39 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     if let Some(ref isp) = local_index_store_path {
         fs::create_dir_all(isp)?;
     }
+    let plan_rest_ms = t_plan.elapsed().as_millis() as u64;
+    timings.plan_ms = pre_receipt_plan_ms.saturating_add(plan_rest_ms);
+    let mut trace_spans: Vec<xcloom_core::trace::BuildTraceSpan> = Vec::new();
+    if pre_receipt_plan_ms > 0 {
+        trace_spans.push(make_direct_trace_span(
+            "Probe toolchain",
+            "other",
+            &app_target.name,
+            0.0,
+            pre_receipt_plan_ms as f64,
+            false,
+        ));
+    }
+    if receipt_check_ms > 0 {
+        trace_spans.push(make_direct_trace_span(
+            "Check build receipt",
+            "other",
+            &app_target.name,
+            receipt_check_start_ms,
+            receipt_check_ms as f64,
+            false,
+        ));
+    }
+    if plan_rest_ms > 0 {
+        trace_spans.push(make_direct_trace_span(
+            "Plan build graph",
+            "other",
+            &app_target.name,
+            plan_rest_start_ms,
+            plan_rest_ms as f64,
+            false,
+        ));
+    }
     let mat_dir = opts.work_dir.join("cas-mat");
     let base_build_ctx = DirectBuildCtx {
         tc: &tc,
@@ -1918,9 +2245,10 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
 
     // Phase 2: Unified SwiftPM DAG overlapped with watchOS companion builds.
     let spm_origin_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-    let (spm_compiled, built_watch_companions, spm_ms) = build_spm_and_watch_companions(
+    let (spm_compiled, built_watch_companions, p2_timings) = build_spm_and_watch_companions(
         opts,
         &proj,
+        &resolved_project_path,
         app_target,
         &build_order,
         &delegated_target_ids,
@@ -1939,7 +2267,10 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         &mut prewarm_handle,
         pcm_prewarm_needed,
     )?;
-    timings.spm_ms = spm_ms;
+    timings.spm_ms = timings.spm_ms.saturating_add(p2_timings.spm_ms);
+    timings.scripts_ms = timings.scripts_ms.saturating_add(p2_timings.scripts_ms);
+    timings.assets_ms = timings.assets_ms.saturating_add(p2_timings.assets_ms);
+    timings.compile_ms = timings.compile_ms.saturating_add(p2_timings.compile_ms);
     for sp in &spm_compiled.trace_spans {
         let mut shifted = sp.clone();
         shifted.start_ms += spm_origin_ms;
@@ -1947,19 +2278,20 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     }
 
     // Phase 3: Non-app dependency targets in topological waves overlapped with app `actool`.
-    let config_scope = opts.platform.products_dir_name(&opts.configuration);
-    let products_dir = opts.work_dir.join("Products").join(&config_scope);
     fs::create_dir_all(&products_dir)?;
     let state_root = opts.work_dir.join("state").join(&config_scope);
     fs::create_dir_all(&state_root)?;
 
-    let (built_deps, mut prefetched_app_actool, delegated_targets) =
+    let (built_deps, mut prefetched_app_actool, delegated_targets, preprocessed_dep_plists) =
         build_non_app_dependency_waves(
             &proj,
+            &resolved_project_path,
             opts,
             app_target,
             &build_order,
             &delegated_target_ids,
+            &deferred_plist_ids,
+            &preprocess_env,
             &spm_compiled,
             &signing_plan.signing_material,
             &signing_plan.candidate_profiles,
@@ -1974,7 +2306,47 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
             &mut trace_spans,
         )?;
 
+    // Propagate deferred Info.plist preprocessing metadata computed during Phase 3 waves back
+    // onto `proj.targets` (so receipts hash the preprocessed sources and we never re-run clang -E),
+    // then run deferred preprocessing for remaining targets (such as the main app target).
+    if !preprocessed_dep_plists.is_empty() {
+        for t in &mut proj.targets {
+            if let Some((plist_file, from)) = preprocessed_dep_plists.get(&t.id) {
+                t.infoplist_file = plist_file.clone();
+                t.build_settings.insert(
+                    super::infoplist_preprocess::PREPROCESSED_FROM_KEY.to_string(),
+                    from.clone(),
+                );
+            }
+        }
+    }
+    let remaining_deferred_plists: BTreeSet<String> = deferred_plist_ids
+        .iter()
+        .filter(|id| {
+            !delegated_target_ids.contains(*id) && !preprocessed_dep_plists.contains_key(*id)
+        })
+        .cloned()
+        .collect();
+    if !remaining_deferred_plists.is_empty() {
+        super::infoplist_preprocess::preprocess_info_plists(
+            &mut proj,
+            &remaining_deferred_plists,
+            &preprocess_env,
+        )?;
+    }
+    let proj = proj;
+    let build_order: Vec<&ResolvedPbxTarget> = build_order_ids
+        .iter()
+        .filter_map(|id| proj.targets.iter().find(|t| t.id == *id))
+        .collect();
+    let app_target = proj
+        .targets
+        .iter()
+        .find(|t| t.id == app_target_id)
+        .ok_or_else(|| anyhow::anyhow!("internal: app target '{app_target_id}' disappeared"))?;
+
     // Phase 4: Compile main application target objects.
+    let t_p4_prep = Instant::now();
     let target = app_target;
     let min_os = resolve_target_min_os(target, &tc, repo_min_dt)?;
     let triple = macos_direct_target_triple_for_arch(tc.platform, &target_arch, &min_os);
@@ -1992,15 +2364,16 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         .join(&target.module_name);
     fs::create_dir_all(&target_work_dir)?;
 
-    let inputs = collect_target_compile_inputs(
+    let inputs = collect_target_compile_inputs(&TargetCompileInputsRequest {
         target,
-        &proj,
-        &built_deps,
-        &spm_compiled,
-        &tc,
-        &target_arch,
-        base_build_ctx.flag_policy,
-    )?;
+        proj: &proj,
+        built_deps: &built_deps,
+        spm_compiled: &spm_compiled,
+        tc: &tc,
+        arch: &target_arch,
+        flag_policy: base_build_ctx.flag_policy,
+        source_packages_dirs: base_build_ctx.source_packages_dirs,
+    })?;
     let bundle_state_path = state_root.join(format!("{}.json", target.module_name));
     let prev_bstate = load_bundle_state(&bundle_state_path);
     let swift_files: Vec<&PbxSourceFile> = target
@@ -2027,15 +2400,20 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     // cold prewarm) has been joined by now, so buckets that appear during Phase 4 are the app
     // target's own. When the app compiled inside the SwiftPM graph, that worker measured it.
     let buckets_before_app = module_cache_bucket_names(&shared_module_cache);
+    timings.plan_ms = timings
+        .plan_ms
+        .saturating_add(t_p4_prep.elapsed().as_millis() as u64);
     let phase4_start_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     if let Some(ref prog) = opts.progress {
         prog.set_active_target(Some(&target.name));
     }
+    let pre_p4_scripts = timings.scripts_ms;
     let pre_p4_assets = timings.assets_ms;
     let pre_p4_compile = timings.compile_ms;
     let compiled = compile_main_app_objects(
         target,
         &proj,
+        &resolved_project_path,
         opts,
         &spm_compiled,
         &inputs,
@@ -2068,38 +2446,40 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     };
     if !main_precompiled {
         let mut p4_cursor = phase4_start_ms;
+        let d_scripts = timings.scripts_ms.saturating_sub(pre_p4_scripts);
+        if d_scripts > 0 {
+            trace_spans.push(make_direct_trace_span(
+                format!("Scripts {}", target.module_name),
+                "other",
+                &target.module_name,
+                p4_cursor,
+                d_scripts as f64,
+                false,
+            ));
+            p4_cursor += d_scripts as f64;
+        }
         let d_assets = timings.assets_ms.saturating_sub(pre_p4_assets);
         if d_assets > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Compile assets {}", target.module_name),
-                category: "resource".to_string(),
-                target: target.module_name.clone(),
-                file: None,
-                start_ms: p4_cursor,
-                duration_ms: d_assets as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Compile assets {}", target.module_name),
+                "resource",
+                &target.module_name,
+                p4_cursor,
+                d_assets as f64,
+                false,
+            ));
             p4_cursor += d_assets as f64;
         }
         let d_compile = timings.compile_ms.saturating_sub(pre_p4_compile);
         if d_compile > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Compile {}", target.module_name),
-                category: "compile-swift".to_string(),
-                target: target.module_name.clone(),
-                file: None,
-                start_ms: p4_cursor,
-                duration_ms: d_compile as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Compile {}", target.module_name),
+                "compile-swift",
+                &target.module_name,
+                p4_cursor,
+                d_compile as f64,
+                false,
+            ));
         }
     }
     if compiled.object_files.is_empty() {
@@ -2113,12 +2493,15 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     // Phase 5: Link, embed nested items, generate dSYMs/AppIntents, run scripts, and sign.
     let phase5_start_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let pre_p5_link = timings.link_ms;
+    let pre_p5_assets = timings.assets_ms;
+    let pre_p5_scripts = timings.scripts_ms;
     let pre_p5_sign = timings.bundle_sign_ms;
     let pre_p5_dsym = timings.dsym_ms;
     let assembled = assemble_and_sign_app_bundle(
         &AppBundleAssembleSpec {
             target,
             proj: &proj,
+            resolved_project_path: &resolved_project_path,
             opts,
             built_deps: &built_deps,
             built_watch_companions: &built_watch_companions,
@@ -2148,66 +2531,123 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         let mut p5_cursor = phase5_start_ms;
         let d_link = timings.link_ms.saturating_sub(pre_p5_link);
         if d_link > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Link {}", target.module_name),
-                category: "link".to_string(),
-                target: target.module_name.clone(),
-                file: None,
-                start_ms: p5_cursor,
-                duration_ms: d_link as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Link {}", target.module_name),
+                "link",
+                &target.module_name,
+                p5_cursor,
+                d_link as f64,
+                false,
+            ));
             p5_cursor += d_link as f64;
+        }
+        let d_assets = timings.assets_ms.saturating_sub(pre_p5_assets);
+        if d_assets > 0 {
+            trace_spans.push(make_direct_trace_span(
+                format!("Stage resources {}", target.module_name),
+                "resource",
+                &target.module_name,
+                p5_cursor,
+                d_assets as f64,
+                false,
+            ));
+            p5_cursor += d_assets as f64;
+        }
+        let d_scripts = timings.scripts_ms.saturating_sub(pre_p5_scripts);
+        if d_scripts > 0 {
+            trace_spans.push(make_direct_trace_span(
+                format!("Scripts (bundle) {}", target.module_name),
+                "other",
+                &target.module_name,
+                p5_cursor,
+                d_scripts as f64,
+                false,
+            ));
+            p5_cursor += d_scripts as f64;
         }
         let d_sign = timings.bundle_sign_ms.saturating_sub(pre_p5_sign);
         if d_sign > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Bundle & code sign {}", target.module_name),
-                category: "codesign".to_string(),
-                target: target.module_name.clone(),
-                file: None,
-                start_ms: p5_cursor,
-                duration_ms: d_sign as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Bundle & code sign {}", target.module_name),
+                "codesign",
+                &target.module_name,
+                p5_cursor,
+                d_sign as f64,
+                false,
+            ));
             p5_cursor += d_sign as f64;
         }
         let d_dsym = timings.dsym_ms.saturating_sub(pre_p5_dsym);
         if d_dsym > 0 {
-            trace_spans.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Generate dSYMs {}", target.module_name),
-                category: "other".to_string(),
-                target: target.module_name.clone(),
-                file: None,
-                start_ms: p5_cursor,
-                duration_ms: d_dsym as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
+            trace_spans.push(make_direct_trace_span(
+                format!("Generate dSYMs {}", target.module_name),
+                "other",
+                &target.module_name,
+                p5_cursor,
+                d_dsym as f64,
+                false,
+            ));
         }
     }
-    trace_spans.sort_by(|a, b| {
-        a.start_ms
-            .total_cmp(&b.start_ms)
-            .then_with(|| a.target.cmp(&b.target))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    for (idx, sp) in trace_spans.iter_mut().enumerate() {
-        sp.id = format!("direct-{:03}", idx + 1);
+
+    if let Some(ref sa) = build_scheme_actions
+        && !sa.post_actions.is_empty()
+    {
+        let post_before = dir_tree_stat_signature_excluding(&app_dir, &["_CodeSignature"]);
+        let nested_before = snapshot_nested_code_items(&app_dir);
+        let t_post_act = Instant::now();
+        super::bundle::run_trusted_scheme_build_actions(
+            &sa.post_actions,
+            &super::bundle::SchemeBuildActionEnv {
+                scheme_name: &sa.scheme_name,
+                phase_label: "PostActions",
+                proj: &proj,
+                app_target: target,
+                resolved_project_path: &resolved_project_path,
+                products_dir: &products_dir,
+                work_dir: &opts.work_dir,
+                configuration: &opts.configuration,
+                is_archive: opts.generate_dsyms,
+                tc: &tc,
+                script_env: &opts.script_env,
+                source_packages_dirs: &opts.cloned_source_packages_dirs,
+                trusted: trusted_scripts,
+            },
+        )?;
+        timings.scripts_ms = timings
+            .scripts_ms
+            .saturating_add(t_post_act.elapsed().as_millis() as u64);
+        let post_after = dir_tree_stat_signature_excluding(&app_dir, &["_CodeSignature"]);
+        let nested_after = snapshot_nested_code_items(&app_dir);
+        let nested_mutated = nested_after != nested_before;
+        if opts.code_sign && (post_after != post_before || nested_mutated) {
+            let t_resign = Instant::now();
+            if nested_mutated {
+                xcloom_sign::sign_app_tree_preserving_entitlements(
+                    &app_dir,
+                    &assembled.effective_team,
+                    &assembled.entitlements_map,
+                    &signing_plan.signing_material,
+                    &assembled.sign_settings,
+                )?;
+            } else {
+                xcloom_sign::sign_single_item_with_settings(
+                    &app_dir,
+                    &assembled.effective_team,
+                    assembled.app_entitlements.clone(),
+                    &signing_plan.signing_material,
+                    &assembled.sign_settings,
+                )?;
+            }
+            timings.bundle_sign_ms = timings
+                .bundle_sign_ms
+                .saturating_add(t_resign.elapsed().as_millis() as u64);
+        }
     }
 
-    // Phase 6: Persist Debug hot-index and pack optional IPA.
+    // Phase 6: Persist Debug hot-index, pack optional IPA, join background CAS, flush stat cache.
+    let finalize_start_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let t_finalize = Instant::now();
     let app_swiftmodule_dir = compiled.swiftmodule_dir.clone();
     let t_hot = Instant::now();
     if is_debug {
@@ -2224,7 +2664,7 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
             &min_os,
             &triple,
             &app_dir,
-            &assembled.app_exec_path,
+            &assembled.code_image_path,
         );
     }
     let hot_ms = t_hot.elapsed().as_millis();
@@ -2239,20 +2679,6 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
     let t_stat_save = Instant::now();
     stat_cache.save_if_dirty();
     let stat_save_ms = t_stat_save.elapsed().as_millis();
-    if direct_profile_enabled() {
-        eprintln!(
-            "[direct-profile] build_phases stat_load_ms={} plan_ms={} sign_plan_ms={} pods_ms={} hot_ms={} bg_join_ms={} stat_save_ms={} total_ms={}",
-            stat_load_ms,
-            timings.plan_ms,
-            signing_plan_ms,
-            cocoapods_ms,
-            hot_ms,
-            bg_join_ms,
-            stat_save_ms,
-            t_total.elapsed().as_millis()
-        );
-    }
-
     if let Ok(mut g) = counters.pcm_audit.lock()
         && let Some(pcm) = g.as_mut()
     {
@@ -2261,10 +2687,36 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
             .count();
         pcm.record_buckets_built(total, primary_buckets_built);
     }
+    let finalize_ms = t_finalize.elapsed().as_millis() as u64;
+    timings.finalize_ms = timings.finalize_ms.saturating_add(finalize_ms);
+    if finalize_ms > 0 {
+        trace_spans.push(make_direct_trace_span(
+            "Finalize build",
+            "other",
+            &target.name,
+            finalize_start_ms,
+            finalize_ms as f64,
+            false,
+        ));
+    }
+    if direct_profile_enabled() {
+        eprintln!(
+            "[direct-profile] build_phases stat_load_ms={} plan_ms={} sign_plan_ms={} pods_ms={} hot_ms={} bg_join_ms={} stat_save_ms={} finalize_ms={} total_ms={}",
+            stat_load_ms,
+            timings.plan_ms,
+            signing_plan_ms,
+            cocoapods_ms,
+            hot_ms,
+            bg_join_ms,
+            stat_save_ms,
+            finalize_ms,
+            t_total.elapsed().as_millis()
+        );
+    }
+
     let has_delegated = !delegated_targets.is_empty();
-    let has_watch_companions = !watchos_companion_apps.is_empty();
     let recompute = xcloom_core::cas_entry::recompute_totals().since(recompute_before);
-    let result = MacosDirectBuildResult {
+    let mut result = MacosDirectBuildResult {
         engine: "direct".to_string(),
         project_kind: resolved_kind,
         target_name: target.name.clone(),
@@ -2314,19 +2766,59 @@ pub fn build_macos_direct(opts: &MacosDirectBuildOptions) -> Result<MacosDirectB
         used_global_cas_entries: counters.take_used_global_entries(),
         trace_spans,
         perf_audit: counters.perf_audit(),
+        always_run_scripts: counters.take_always_run_scripts(),
+        receipt_skip_reason: None,
+        receipt_skip_path: None,
+        action_key_breakdowns: counters.take_action_breakdowns(),
+        action_breakdowns_truncated: counters.take_action_breakdowns_truncated(),
+        variant_id: Some(opts.effective_variant().id().to_string()),
+        transformed_swift_files: counters.transformed_swift_files.load(Ordering::Relaxed),
+        source_tagged_sites: counters.source_tagged_sites.load(Ordering::Relaxed),
     };
-    maybe_save_direct_build_receipt(SaveDirectReceiptInput {
+    let receipt_save_start_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let t_receipt_save = Instant::now();
+    let receipt_outcome = maybe_save_direct_build_receipt(SaveDirectReceiptInput {
         opts,
         request_digest: &receipt_req_digest,
         build_start_time,
         resolved_project_path: &resolved_project_path,
+        scheme_file: loaded.scheme_file.as_deref(),
+        workspace: loaded.workspace.as_ref(),
         proj: &proj,
         build_order: &build_order,
         trusted_scripts,
         has_delegated,
         has_watch_companions,
+        has_scheme_build_actions: build_scheme_actions.is_some(),
         stat_cache: &stat_cache,
         result: &result,
     });
+    let receipt_save_ms = t_receipt_save.elapsed().as_millis() as u64;
+    result.phase_timings_ms.receipt_ms = result
+        .phase_timings_ms
+        .receipt_ms
+        .saturating_add(receipt_save_ms);
+    result.receipt_skip_reason = receipt_outcome.skip_reason();
+    result.receipt_skip_path = receipt_outcome.offending_path().map(str::to_string);
+    if receipt_save_ms > 0 {
+        result.trace_spans.push(make_direct_trace_span(
+            "Save build receipt",
+            "other",
+            &target.name,
+            receipt_save_start_ms,
+            receipt_save_ms as f64,
+            false,
+        ));
+    }
+    result.trace_spans.sort_by(|a, b| {
+        a.start_ms
+            .total_cmp(&b.start_ms)
+            .then_with(|| a.target.cmp(&b.target))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for (idx, sp) in result.trace_spans.iter_mut().enumerate() {
+        sp.id = format!("direct-{:03}", idx + 1);
+    }
+    result.total_seconds = t_total.elapsed().as_secs_f64();
     Ok(result)
 }

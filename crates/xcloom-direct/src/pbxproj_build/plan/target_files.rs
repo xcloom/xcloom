@@ -124,7 +124,7 @@ pub fn classify_build_file(path: &Path, explicit_file_type: Option<&str>) -> Bui
 impl BuildFileKind {
     /// The unsupported-input category the Linux builder reports for this kind (the Direct
     /// engine compiles them and filters these categories out).
-    fn linux_category(&self) -> Option<&'static str> {
+    pub(crate) fn linux_category(&self) -> Option<&'static str> {
         match self {
             Self::InterfaceBuilder => Some("interface-builder"),
             Self::CoreDataModel | Self::CoreDataMappingModel => Some("core-data-model"),
@@ -178,7 +178,7 @@ pub struct FileIssues<'a> {
 }
 
 impl FileIssues<'_> {
-    fn push(&mut self, category: &str, path: &Path) {
+    pub(crate) fn push(&mut self, category: &str, path: &Path) {
         let input = UnsupportedInput::new(
             category,
             Some(self.target_name),

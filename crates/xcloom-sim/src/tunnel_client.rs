@@ -58,10 +58,12 @@ pub struct PreparedRoomRotation {
 
 /// Host keypair together with its private scalar for persistence.
 pub fn generate_recoverable_host_keypair() -> ([u8; 32], TunnelKeyPair) {
-    use rand::RngCore;
+    use rand::TryRng;
     loop {
         let mut scalar = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut scalar);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut scalar)
+            .expect("OS CSPRNG failed");
         if let Ok(kp) = TunnelKeyPair::from_secret_scalar_bytes(&scalar) {
             return (scalar, kp);
         }
@@ -79,23 +81,23 @@ impl fmt::Debug for RoomRotation {
 
 pub const DEFAULT_DEVICE_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 pub const ACK_KIND_DYLIB_RELOADED: &str = "dylib_reloaded";
+pub const ACK_KIND_RESOURCES_RELOADED: &str = "resources_reloaded";
+pub use xcloom_core::edge_tunnel::is_resource_patch_bytes as looks_like_resource_patch_bundle;
 
 /// True when `bytes` starts with a Mach-O (thin 32/64-bit, either endianness) or fat header.
 pub fn looks_like_macho_image(bytes: &[u8]) -> bool {
-    if bytes.len() < 32 {
-        return false;
-    }
-    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    matches!(
-        magic,
-        0xfeed_facf | 0xcffa_edfe | 0xfeed_face | 0xcefa_edfe | 0xcafe_babe | 0xbeba_feca
-    )
+    bytes.len() >= 32
+        && matches!(
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            0xfeed_facf | 0xcffa_edfe | 0xfeed_face | 0xcefa_edfe | 0xcafe_babe | 0xbeba_feca
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelPayloadKind {
     HotDylib,
+    ResourcePatch,
     ControlJson,
     RawBytes,
 }
@@ -104,6 +106,7 @@ impl TunnelPayloadKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HotDylib => "hot_dylib",
+            Self::ResourcePatch => "resource_patch",
             Self::ControlJson => "control_json",
             Self::RawBytes => "raw_bytes",
         }
@@ -126,6 +129,7 @@ impl From<&str> for TunnelPayloadKind {
     fn from(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "dylib" | "hot_dylib" | "hot-dylib" | "patch" => Self::HotDylib,
+            "resource" | "resources" | "resource_patch" | "resource-patch" => Self::ResourcePatch,
             "json" | "control" | "control_json" | "cmd" => Self::ControlJson,
             _ => Self::RawBytes,
         }
@@ -220,6 +224,12 @@ pub struct TunnelDeviceAck {
     pub loaded_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dlopen_ms: Option<f64>,
+    /// Device-measured fetch+decrypt time in ms (absent from older runtimes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_fetch_ms: Option<f64>,
+    /// Device-measured `dlopen` + rebind time in ms (absent from older runtimes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebind_ms: Option<f64>,
     #[serde(default)]
     pub rebound_swift: usize,
     #[serde(default)]
@@ -228,6 +238,10 @@ pub struct TunnelDeviceAck {
     pub raw_len: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plaintext_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_clear: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1007,9 +1021,19 @@ impl EdgeTunnelHostClient {
         payload_kind: TunnelPayloadKind,
         payload_bytes: &[u8],
     ) -> Result<TunnelPushMetrics> {
-        if payload_kind == TunnelPayloadKind::HotDylib && !looks_like_macho_image(payload_bytes) {
+        if let Some(reason) = match payload_kind {
+            TunnelPayloadKind::HotDylib if !looks_like_macho_image(payload_bytes) => {
+                Some("hot-patch dylib: payload is not a Mach-O image")
+            }
+            TunnelPayloadKind::ResourcePatch
+                if !looks_like_resource_patch_bundle(payload_bytes) =>
+            {
+                Some("resource patch: payload does not start with XCLRP1 magic")
+            }
+            _ => None,
+        } {
             bail!(
-                "refusing to push {} bytes as a hot-patch dylib: payload is not a Mach-O image",
+                "refusing to push {} bytes as a {reason}",
                 payload_bytes.len()
             );
         }
@@ -1895,19 +1919,26 @@ pub fn ensure_ack_matches_payload_kind(
             ack.error.as_deref().unwrap_or("unknown error")
         );
     }
-    if kind == TunnelPayloadKind::HotDylib && ack.kind != ACK_KIND_DYLIB_RELOADED {
+    let expected = match kind {
+        TunnelPayloadKind::HotDylib => (ACK_KIND_DYLIB_RELOADED, "load the dylib"),
+        TunnelPayloadKind::ResourcePatch => {
+            (ACK_KIND_RESOURCES_RELOADED, "apply the resource patch")
+        }
+        _ => return Ok(()),
+    };
+    if ack.kind != expected.0 {
         bail!(
-            "device did not load the dylib for seq {seq}: receipt kind '{}' (expected '{ACK_KIND_DYLIB_RELOADED}')",
-            ack.kind
+            "device did not {} for seq {seq}: receipt kind '{}' (expected '{}')",
+            expected.1,
+            ack.kind,
+            expected.0
         );
     }
     Ok(())
 }
 
-/// End-to-end cross-network E2EE iPhone hot-reload: compiles `.swift` + Mach-O `TX`/ObjC rebind
-/// constructor via `compile_and_sign_device_hot_patch`, pushes the CMS-signed `patch_<gen>.dylib`
-/// over `EdgeTunnelHostClient` (with 512 KiB chunk deduplication + 16-stream HTTP/2 upload),
-/// and optionally awaits the encrypted device `dlopen` receipt!
+/// Compile, CMS-sign, and push `patch_<gen>.dylib` over `EdgeTunnelHostClient`, optionally
+/// awaiting the encrypted device `dlopen` receipt.
 pub async fn tunnel_hot_reload_dylib(
     tunnel: &mut EdgeTunnelHostClient,
     opts: &DeviceHotPatchOptions,
@@ -1927,8 +1958,7 @@ pub async fn tunnel_hot_reload_dylib(
         .push_payload_bytes(TunnelPayloadKind::HotDylib, &signed.dylib_bytes)
         .await?;
 
-    // `None` means "use the client's receipt policy" (default: wait); only a client explicitly
-    // configured with `with_ack_timeout(None)` skips the receipt.
+    // `None` means use client receipt policy (default: wait).
     if let Some(wait_dur) = ack_timeout.or(tunnel.ack_timeout())
         && push_metrics.device_ack.is_none()
     {

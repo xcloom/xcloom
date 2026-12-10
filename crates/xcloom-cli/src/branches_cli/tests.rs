@@ -2162,7 +2162,7 @@ fn switch_sim_threads_api_rewrite_hosts_and_erase_opaque_supports_source_tags() 
     assert_eq!(tagged["tagged_sites"][0]["view_type"], "CheckoutView");
     assert_eq!(tagged["tagged_sites"][0]["file_id"], "CheckoutView.swift");
     let staged_src = fs::read_to_string(&out_swift).unwrap();
-    assert!(staged_src.contains("XCLoomSourceTag.attach"));
+    assert!(staged_src.contains("_xcloomSourceTagOverlay"));
     assert!(staged_src.contains("xcloom.src:"));
     // Original source file must never be mutated.
     assert!(!fs::read_to_string(&src_swift)

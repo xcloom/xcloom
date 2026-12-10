@@ -1,5 +1,6 @@
 use super::*;
 use crate::der_cms::{build_self_signed_x509_cert_with_ou_der, CodeSignPrivateKey};
+use crate::profile::resolve_entitlements_intersected_with_profile;
 
 fn make_test_profile(
     team_id: &str,
@@ -528,15 +529,14 @@ fn prepare_macos_codesign_bundle_plans_embeds_per_appex_profile_and_entitlements
     ))
     .unwrap();
 
+    let ext_profiles = std::slice::from_ref(&ext_prof);
     let plans = prepare_macos_codesign_bundle_plans(
         &app_dir,
-        &host_prof,
-        std::slice::from_ref(&ext_prof),
-        "TEAM123456",
-        "com.example.Host",
-        None,
-        Some("UDID-1"),
-        Some(&details.sha256_hex),
+        &CodesignPlanRequest {
+            required_device_udid: Some("UDID-1"),
+            cert_sha256: Some(&details.sha256_hex),
+            ..CodesignPlanRequest::auto(&host_prof, ext_profiles, "TEAM123456", "com.example.Host")
+        },
     )
     .unwrap();
 
@@ -576,13 +576,11 @@ fn prepare_macos_codesign_bundle_plans_embeds_per_appex_profile_and_entitlements
     // Missing extension profile when host profile is exact (non-wildcard) must fail clearly.
     let err = prepare_macos_codesign_bundle_plans(
         &app_dir,
-        &host_prof,
-        &[],
-        "TEAM123456",
-        "com.example.Host",
-        None,
-        Some("UDID-1"),
-        Some(&details.sha256_hex),
+        &CodesignPlanRequest {
+            required_device_udid: Some("UDID-1"),
+            cert_sha256: Some(&details.sha256_hex),
+            ..CodesignPlanRequest::auto(&host_prof, &[], "TEAM123456", "com.example.Host")
+        },
     )
     .unwrap_err()
     .to_string();
@@ -996,7 +994,7 @@ fn apple_system_keychain_group_keeps_its_name_and_needs_the_profile_grant() {
 }
 
 /// Each bundle plan notes what intersecting its entitlements with its profile removed: the
-/// nested `.appex` from its own compiled entitlements, the app from the override.
+/// nested `.appex` from its own compiled entitlements, the app from the compiled snapshot.
 #[test]
 fn bundle_plans_note_the_entitlements_their_profiles_do_not_grant() {
     let td = tempfile::tempdir().unwrap();
@@ -1051,15 +1049,19 @@ fn bundle_plans_note_the_entitlements_their_profiles_do_not_grant() {
         ))
         .unwrap()
     };
+    let (host, widget) = (
+        prof("TEAM123456.com.example.Host"),
+        [prof("TEAM123456.com.example.Host.Widget")],
+    );
+    // The app's entitlements come from the snapshot; the extension, which it does not list, is
+    // read from its executable.
+    let snapshot = crate::CompiledEntitlements::from([(PathBuf::new(), weatherkit())]);
     let plans = prepare_macos_codesign_bundle_plans(
         &app_dir,
-        &prof("TEAM123456.com.example.Host"),
-        &[prof("TEAM123456.com.example.Host.Widget")],
-        "TEAM123456",
-        "com.example.Host",
-        Some(&weatherkit()),
-        None,
-        None,
+        &CodesignPlanRequest {
+            compiled: Some(&snapshot),
+            ..CodesignPlanRequest::auto(&host, &widget, "TEAM123456", "com.example.Host")
+        },
     )
     .unwrap();
     for plan in &plans {
@@ -1154,4 +1156,114 @@ fn entitlement_notes_report_removals_changes_and_additions_truthfully() {
         crate::entitlement_narrowing_notes(&Dictionary::new(), &after, "P").is_empty(),
         "an unsigned build asked for nothing, so nothing was removed"
     );
+}
+
+/// The Keychain plan builder applies `--entitlements` to the app and to every nested bundle the
+/// way the pure signer does: `verify` keeps what was built, `auto` keeps what each profile
+/// grants, `rewrite` suffixes the App Group first, `strip` removes it.
+#[test]
+fn bundle_plans_apply_the_entitlements_policy_to_the_app_and_every_extension() {
+    let td = tempfile::tempdir().unwrap();
+    let app_dir = td.path().join("Host.app");
+    let appex_dir = app_dir.join("PlugIns/Widget.appex");
+    fs::create_dir_all(&appex_dir).unwrap();
+    let macho = crate::tests::synth_macho_64(0x0100_000c, 2);
+    for (dir, bid, exec) in [
+        (&app_dir, "com.example.Host.dev", "Host"),
+        (&appex_dir, "com.example.Host.dev.Widget", "Widget"),
+    ] {
+        let mut pl = Dictionary::new();
+        pl.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(bid.into()),
+        );
+        pl.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String(exec.into()),
+        );
+        plist::Value::Dictionary(pl)
+            .to_file_xml(dir.join("Info.plist"))
+            .unwrap();
+        fs::write(dir.join(exec), &macho).unwrap();
+    }
+    let group = |g: &str| plist::Value::Array(vec![plist::Value::String(g.into())]);
+    let mut built = Dictionary::new();
+    built.insert(
+        "com.apple.security.application-groups".into(),
+        group("group.com.example.Host"),
+    );
+    built.insert(
+        "com.apple.developer.weatherkit".into(),
+        plist::Value::Boolean(true),
+    );
+    let compiled = BTreeMap::from([(app_dir.clone(), built.clone()), (appex_dir.clone(), built)]);
+    crate::sign_app_tree_pure(
+        &app_dir,
+        "TEAM123456",
+        &compiled,
+        &crate::SigningMaterial::AdHoc,
+    )
+    .unwrap();
+
+    // Each `.dev` profile grants only the suffixed App Group.
+    let prof = |app_id: &str| {
+        let mut meta = ProvisioningProfileMeta::from_bytes(make_test_profile(
+            "TEAM123456",
+            app_id,
+            &["UDID-1"],
+            &[],
+        ))
+        .unwrap();
+        meta.entitlements.insert(
+            "com.apple.security.application-groups".into(),
+            group("group.com.example.Host.dev"),
+        );
+        meta
+    };
+    let host = prof("TEAM123456.com.example.Host.dev");
+    let widget = [prof("TEAM123456.com.example.Host.dev.Widget")];
+    for policy in [
+        EntitlementsPolicy::Verify,
+        EntitlementsPolicy::Auto,
+        EntitlementsPolicy::Rewrite,
+        EntitlementsPolicy::Strip,
+    ] {
+        let plans = prepare_macos_codesign_bundle_plans(
+            &app_dir,
+            &CodesignPlanRequest {
+                policy,
+                bundle_id_suffix: ".dev",
+                root_rename: Some(("com.example.Host", "com.example.Host.dev")),
+                ..CodesignPlanRequest::auto(&host, &widget, "TEAM123456", "com.example.Host.dev")
+            },
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 2);
+        for plan in &plans {
+            let ent = &plan.entitlements;
+            let groups = ent.get("com.apple.security.application-groups");
+            let weatherkit = ent.contains_key("com.apple.developer.weatherkit");
+            let what = format!("{policy:?} {}: {ent:?}", plan.bundle_path.display());
+            match policy {
+                EntitlementsPolicy::Verify => {
+                    assert_eq!(groups, Some(&group("group.com.example.Host")), "{what}");
+                    assert!(weatherkit, "{what}");
+                }
+                EntitlementsPolicy::Auto | EntitlementsPolicy::Strip => {
+                    assert_eq!(groups, None, "{what}");
+                    assert!(!weatherkit, "{what}");
+                }
+                EntitlementsPolicy::Rewrite => {
+                    assert_eq!(groups, Some(&group("group.com.example.Host.dev")), "{what}");
+                    assert!(!weatherkit, "{what}");
+                }
+            }
+            assert_eq!(
+                ent.get("application-identifier")
+                    .and_then(plist::Value::as_string),
+                Some(format!("TEAM123456.{}", plan.bundle_id).as_str()),
+                "{what}"
+            );
+        }
+    }
 }

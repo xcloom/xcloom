@@ -1,4 +1,5 @@
 mod agent_swift;
+mod layout_check;
 
 use crate::modifiers::{skip_nested_block_comment, skip_swift_string_literal, try_skip_raw_string};
 use anyhow::{bail, Context, Result};
@@ -13,13 +14,15 @@ use xcloom_core::config::home_dir;
 use xcloom_core::diagnostics::{
     format_diagnostics_human, parse_xcode_diagnostics, CompilerDiagnostic,
 };
-use xcloom_direct::DirectHotIndex;
 
 pub use agent_swift::{
     lookup_hot_agent_token, register_hot_agent_token, resolve_hot_agent_token,
-    unregister_hot_agent_token, XCLOOM_HOT_AGENT_SWIFT,
+    send_loopback_reload_resources_request, send_loopback_reload_resources_request_with_token,
+    send_loopback_reset_resources_request_with_token, unregister_hot_agent_token,
+    XCLOOM_HOT_AGENT_SWIFT,
 };
 use agent_swift::{loopback_reload_reply_ok, send_loopback_reload_request};
+pub use layout_check::detect_stored_property_layout_change;
 
 /// Host Swift compiler flags enabling universal `<symbol>TX` `DynamicReplacementChainEntry` slots
 /// across `internal`, `private`, and `public` functions, structs, classes, and SwiftUI `body` getters.
@@ -51,7 +54,8 @@ pub fn hot_ready_build_settings() -> [(&'static str, &'static str); 2] {
 /// re-exported from [`xcloom_core::macho::XCLOOM_HOT_REBIND_C`] as the single workspace source of truth.
 pub use xcloom_core::macho::XCLOOM_HOT_REBIND_C;
 
-/// Result of lexer-aware Swift stored-property layout comparison (`detect_stored_property_layout_change`).
+/// Result of pre-compile `tree-sitter-swift` CST stored-property layout comparison
+/// (`detect_stored_property_layout_change`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StoredLayoutCheck {
     pub requires_full_rebuild: bool,
@@ -1108,118 +1112,6 @@ fn swift_source_has_rebindable_declarations(source: &str) -> bool {
             "func" | "struct" | "class" | "enum" | "actor" | "extension" | "var"
         )
     })
-}
-
-/// Layout diff between two versions of a Swift file, on the same rule `xcloom hot` and
-/// `xcloom dev` use (`DirectHotIndex::swift_layout_signatures` and `changed_layout_types` in
-/// `xcloom-direct`): stored properties (comma lists, wrappers, `lazy`/`weak`/`unowned`, inferred
-/// initializer types), enum cases, non-final class vtable entries and protocol requirements.
-/// Only types in both versions are compared, so a new type added to the file still hot-reloads.
-/// Comments, string literals, computed properties, `static` members, extensions and types local
-/// to a function body are ignored.
-pub fn detect_stored_property_layout_change(old_swift: &str, new_swift: &str) -> StoredLayoutCheck {
-    let old_map = DirectHotIndex::swift_layout_signatures(old_swift);
-    let new_map = DirectHotIndex::swift_layout_signatures(new_swift);
-    let changed_types = DirectHotIndex::changed_layout_types(&old_map, &new_map);
-    if changed_types.is_empty() {
-        return StoredLayoutCheck::default();
-    }
-    let mut added_fields = Vec::new();
-    let mut removed_fields = Vec::new();
-    let mut modified_fields = Vec::new();
-    let mut reasons = Vec::new();
-    for type_name in &changed_types {
-        let (old_sigs, new_sigs) = (&old_map[type_name], &new_map[type_name]);
-        let old_by_key: BTreeMap<String, &String> =
-            old_sigs.iter().map(|s| (layout_member_key(s), s)).collect();
-        let new_by_key: BTreeMap<String, &String> =
-            new_sigs.iter().map(|s| (layout_member_key(s), s)).collect();
-        let before = reasons.len();
-        for sig in new_sigs {
-            let key = layout_member_key(sig);
-            match old_by_key.get(&key) {
-                None => {
-                    added_fields.push(format!("{type_name}.{key}"));
-                    reasons.push(format!("added '{sig}' on {type_name}"));
-                }
-                Some(old) if *old != sig => {
-                    modified_fields.push(format!("{type_name}.{key}"));
-                    let tag = if storage_modifiers(old) != storage_modifiers(sig) {
-                        " [modifier_changed]"
-                    } else {
-                        ""
-                    };
-                    reasons.push(format!(
-                        "modified stored property '{type_name}.{key}' ({old} -> {sig}){tag}"
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-        for sig in old_sigs {
-            let key = layout_member_key(sig);
-            if !new_by_key.contains_key(&key) {
-                removed_fields.push(format!("{type_name}.{key}"));
-                reasons.push(format!("removed '{sig}' from {type_name}"));
-            }
-        }
-        // Same members, other order: the memory layout (or table order) still moved.
-        if reasons.len() == before {
-            let order = |sigs: &[String]| {
-                sigs.iter()
-                    .map(|s| layout_member_key(s))
-                    .collect::<Vec<_>>()
-            };
-            modified_fields.push(format!("{type_name}.<field-order>"));
-            reasons.push(format!(
-                "reordered members of {type_name} ({:?} -> {:?})",
-                order(old_sigs),
-                order(new_sigs)
-            ));
-        }
-    }
-    StoredLayoutCheck {
-        requires_full_rebuild: true,
-        reason: Some(format!(
-            "stored property memory layout changed (full rebuild required): {}",
-            reasons.join("; ")
-        )),
-        changed_types,
-        added_fields,
-        removed_fields,
-        modified_fields,
-    }
-}
-
-/// The member a layout signature describes: the property name for `let`/`var`, `case <name>`
-/// for an enum case, the whole signature otherwise (vtable entries, protocol requirements, type
-/// attributes), so a changed one reads as removed and added.
-fn layout_member_key(sig: &str) -> String {
-    let words: Vec<&str> = sig.split_whitespace().collect();
-    if let Some(pos) = words.iter().position(|w| *w == "let" || *w == "var")
-        && !matches!(words.first(), Some(&"vtable" | &"witness"))
-        && let Some(name) = words.get(pos + 1)
-    {
-        return name.trim_end_matches(':').to_string();
-    }
-    if let Some(pos) = words.iter().position(|w| *w == "case")
-        && let Some(name) = words.get(pos + 1)
-    {
-        let name: String = name
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        return format!("case {name}");
-    }
-    sig.to_string()
-}
-
-/// `lazy`, `weak`, `unowned(...)` before `let`/`var`: changing them changes the backing storage.
-fn storage_modifiers(sig: &str) -> Vec<&str> {
-    sig.split_whitespace()
-        .take_while(|w| *w != "let" && *w != "var")
-        .filter(|w| !w.starts_with('@'))
-        .collect()
 }
 
 fn lex_swift_tokens(source: &str) -> Vec<String> {

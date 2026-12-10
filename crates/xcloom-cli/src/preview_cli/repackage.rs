@@ -16,20 +16,35 @@ use axum::Json;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use xcloom_branches::XCLOOM_BRANCH_RUNTIME_C;
 use xcloom_core::edge_tunnel::constant_time_eq_bytes;
+use xcloom_pack::ota::prebuilt_runtime::{
+    discover_prebuilt_ios_runtime_dir, load_verified_prebuilt_ios_runtime,
+    prebuilt_runtime_only_enabled, VerifiedPrebuiltIosRuntime, VerifiedRuntimeDylib,
+    CODE_PREBUILT_RUNTIME_INVALID, DEV_OVERLAY_DYLIB_NAME, HOT_KERNEL_DYLIB_NAME,
+    PREBUILT_RUNTIME_DIR_ENV, PREBUILT_RUNTIME_MANIFEST_FILENAME, RUNTIME_MIN_IOS_VERSION,
+};
 use xcloom_pack::ota::{
     check_device_installability, prepare_side_by_side_app, signing_leaf_certificate, OtaArtifact,
     RuntimeDylibInjection, SideBySideOptions,
 };
 use xcloom_pack::zip_parallel::pack_directory_to_ipa_zip;
+use xcloom_sim::device_agent_sources::{
+    cached_ios_runtime_toolchain_versions, ios_runtime_sources_sha256,
+    validate_repro_staticlib_path, IosRuntimeToolchainVersions, MAX_REPRO_STATICLIB_BYTES,
+    XCLOOM_CRASH_RECORDER_C,
+};
 
 #[derive(Debug)]
-enum RepackageError {
+pub(super) enum RepackageError {
     UnregisteredTarget(String),
     InvalidBranchId(String),
+    /// The entitlement gate refused the rebuilt app (the block message).
+    EntitlementGate(String),
     NotInstallable(String),
     Internal(anyhow::Error),
 }
@@ -41,6 +56,7 @@ impl std::fmt::Display for RepackageError {
                 write!(f, "target '{id}' is not in the preview re-sign allowlist")
             }
             Self::InvalidBranchId(b) => write!(f, "invalid branch_id '{b}'"),
+            Self::EntitlementGate(msg) => write!(f, "{msg}"),
             Self::NotInstallable(msg) => {
                 write!(
                     f,
@@ -53,6 +69,37 @@ impl std::fmt::Display for RepackageError {
 }
 
 impl std::error::Error for RepackageError {}
+
+impl RepackageError {
+    /// The status and JSON body `POST /v1/preview/needs-full-ota` answers with. Only the
+    /// entitlement gate's message goes out (`code: reason` and the impact table, which name
+    /// bundles, keys and profiles, never host paths); the other errors send their code alone.
+    pub(super) fn http_response(&self) -> (StatusCode, Value) {
+        let code = |error: &str| json!({"ok": false, "error": error});
+        match self {
+            Self::UnregisteredTarget(_) => {
+                (StatusCode::FORBIDDEN, code("unregistered_preview_target"))
+            }
+            Self::InvalidBranchId(_) => (StatusCode::BAD_REQUEST, code("invalid_branch_id")),
+            Self::EntitlementGate(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "repackaged_bundle_entitlement_gate",
+                    "detail": msg,
+                }),
+            ),
+            Self::NotInstallable(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code("repackaged_bundle_not_installable"),
+            ),
+            Self::Internal(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code("preview_repackage_failed"),
+            ),
+        }
+    }
+}
 
 fn validate_branch_id(
     branch_id: Option<&str>,
@@ -70,43 +117,265 @@ fn validate_branch_id(
     Ok(Some(trimmed.to_string()))
 }
 
-pub(super) fn cached_ios_hot_kernel_source_hash() -> String {
+/// Pure inputs determining the content-addressed cache key for `libXCLoomHotKernel.dylib`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HotKernelCacheKeyInputs<'a> {
+    pub(super) hot_kernel_swift: &'a str,
+    pub(super) bootstrap_c: &'a str,
+    pub(super) crash_recorder_c: &'a str,
+    pub(super) branch_runtime_c: &'a str,
+    pub(super) toolchain: &'a IosRuntimeToolchainVersions,
+    pub(super) repro_staticlib_sha256: Option<&'a str>,
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
+    hasher.update(tag);
+    hasher.update((data.len() as u64).to_le_bytes());
+    hasher.update(data);
+    hasher.update(b"\0");
+}
+
+/// Stream-hash a regular, non-symlink file into lowercase hex SHA-256 without loading the whole
+/// archive into memory or following a leaf symlink.
+pub(super) fn sha256_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting staticlib {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlinked staticlib {}", path.display());
+    }
+    if !meta.is_file() {
+        bail!("staticlib is not a regular file: {}", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "staticlib {} exceeds maximum size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        );
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("opening staticlib {}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .with_context(|| format!("inspecting opened staticlib {}", path.display()))?;
+    if !opened_meta.is_file() {
+        bail!("opened staticlib is not a regular file: {}", path.display());
+    }
+    #[cfg(unix)]
+    if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+        bail!("staticlib {} changed while opening", path.display());
+    }
+
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-ios-hot-kernel-v1\0");
-    hasher.update(xcloom_sim::XCLOOM_HOT_KERNEL_SWIFT.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(xcloom_sim::XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(XCLOOM_BRANCH_RUNTIME_C.as_bytes());
-    hasher.update(b"\0");
-    if let Ok(staticlib) = std::env::var("XCLOOM_REPRO_IOS_STATICLIB") {
-        let trimmed = staticlib.trim();
-        if !trimmed.is_empty() {
-            hasher.update(b"repro-staticlib:");
-            hasher.update(trimmed.as_bytes());
-            if let Ok(meta) = fs::metadata(trimmed) {
-                hasher.update(meta.len().to_le_bytes());
-                if let Ok(mt) = meta.modified()
-                    && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
-                {
-                    hasher.update(dur.as_nanos().to_le_bytes());
-                }
-            }
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading staticlib {}", path.display()))?;
+        if n == 0 {
+            break;
         }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            bail!(
+                "staticlib {} exceeded maximum size ({max_bytes} bytes) while reading",
+                path.display()
+            );
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Compute the deterministic SHA-256 cache key for `libXCLoomHotKernel.dylib` across all embedded
+/// Swift/C sources (including `xcloom_crash_recorder.c`), compiler + Apple SDK versions, and the
+/// content-addressed SHA-256 of any optional `XCLOOM_REPRO_IOS_STATICLIB` archive.
+pub(super) fn compute_ios_hot_kernel_cache_key(inputs: &HotKernelCacheKeyInputs<'_>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xcloom-ios-hot-kernel-v2\0");
+    update_len_prefixed(
+        &mut hasher,
+        b"hot_kernel_swift:",
+        inputs.hot_kernel_swift.as_bytes(),
+    );
+    update_len_prefixed(&mut hasher, b"bootstrap_c:", inputs.bootstrap_c.as_bytes());
+    update_len_prefixed(
+        &mut hasher,
+        b"crash_recorder_c:",
+        inputs.crash_recorder_c.as_bytes(),
+    );
+    update_len_prefixed(
+        &mut hasher,
+        b"branch_runtime_c:",
+        inputs.branch_runtime_c.as_bytes(),
+    );
+    update_len_prefixed(
+        &mut hasher,
+        b"swift_version:",
+        inputs.toolchain.swift_version.as_bytes(),
+    );
+    update_len_prefixed(
+        &mut hasher,
+        b"clang_version:",
+        inputs.toolchain.clang_version.as_bytes(),
+    );
+    update_len_prefixed(
+        &mut hasher,
+        b"sdk_version:",
+        inputs.toolchain.sdk_version.as_bytes(),
+    );
+    update_len_prefixed(
+        &mut hasher,
+        b"sdk_build_version:",
+        inputs.toolchain.sdk_build_version.as_bytes(),
+    );
+    if let Some(repro_sha) = inputs.repro_staticlib_sha256 {
+        update_len_prefixed(
+            &mut hasher,
+            b"repro_staticlib_sha256:",
+            repro_sha.as_bytes(),
+        );
     }
     hex::encode(hasher.finalize())
 }
 
+fn cached_ios_hot_kernel_source_hash_checked() -> Result<String> {
+    let repro_sha = match std::env::var("XCLOOM_REPRO_IOS_STATICLIB") {
+        Ok(raw) => match validate_repro_staticlib_path(&raw)? {
+            Some(p) => Some(sha256_regular_file_bounded(&p, MAX_REPRO_STATICLIB_BYTES)?),
+            None => None,
+        },
+        Err(_) => None,
+    };
+    let toolchain = cached_ios_runtime_toolchain_versions()?;
+    Ok(compute_ios_hot_kernel_cache_key(&HotKernelCacheKeyInputs {
+        hot_kernel_swift: xcloom_sim::XCLOOM_HOT_KERNEL_SWIFT,
+        bootstrap_c: xcloom_sim::XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
+        crash_recorder_c: XCLOOM_CRASH_RECORDER_C,
+        branch_runtime_c: XCLOOM_BRANCH_RUNTIME_C,
+        toolchain: &toolchain,
+        repro_staticlib_sha256: repro_sha.as_deref(),
+    }))
+}
+
 pub(super) fn cached_ios_dev_overlay_source_hash(kernel_hash: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-ios-dev-overlay-v1\0");
-    hasher.update(kernel_hash.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(xcloom_sim::XCLOOM_DEV_OVERLAY_SWIFT.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(xcloom_sim::XCLOOM_DEV_OVERLAY_BOOTSTRAP_C.as_bytes());
+    hasher.update(b"xcloom-ios-dev-overlay-v2\0");
+    update_len_prefixed(&mut hasher, b"kernel_hash:", kernel_hash.as_bytes());
+    update_len_prefixed(
+        &mut hasher,
+        b"dev_overlay_swift:",
+        xcloom_sim::XCLOOM_DEV_OVERLAY_SWIFT.as_bytes(),
+    );
+    update_len_prefixed(
+        &mut hasher,
+        b"dev_overlay_bootstrap_c:",
+        xcloom_sim::XCLOOM_DEV_OVERLAY_BOOTSTRAP_C.as_bytes(),
+    );
     hex::encode(hasher.finalize())
 }
+
+/// Resolved runtime dylibs for `xcloom preview`: path references plus (when loaded from a
+/// prebuilt bundle) already-verified in-memory bytes and the runtime's minimum iOS version.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ResolvedPreviewRuntime {
+    pub(super) injections: Vec<RuntimeDylibInjection>,
+    pub(super) verified_dylibs: Vec<VerifiedRuntimeDylib>,
+    pub(super) min_ios: Option<String>,
+}
+
+/// Resolve and SHA-256-verify prebuilt split iOS runtime dylibs WITHOUT invoking `xcrun` or
+/// `swiftc`, enforcing that `manifest.source_sha256` matches the runtime sources embedded in this
+/// `xcloom` binary (preventing silent stale-ABI dylib injection).
+pub(super) fn resolve_ios_hot_runtime_dylibs_prebuilt_only_verified(
+    explicit_dir: Option<&Path>,
+    want_overlay: bool,
+) -> Result<VerifiedPrebuiltIosRuntime> {
+    let dir = discover_prebuilt_ios_runtime_dir(explicit_dir)?.ok_or_else(|| {
+        anyhow!(
+            "{CODE_PREBUILT_RUNTIME_INVALID}: no prebuilt iOS split runtime found (set \
+             {PREBUILT_RUNTIME_DIR_ENV}=<dir> containing {PREBUILT_RUNTIME_MANIFEST_FILENAME} + \
+             {HOT_KERNEL_DYLIB_NAME} + {DEV_OVERLAY_DYLIB_NAME}, bundle runtime/ios next to \
+             xcloom, or pass `--no-runtime` for static OTA preview)"
+        )
+    })?;
+    let expected_src_sha = ios_runtime_sources_sha256(XCLOOM_BRANCH_RUNTIME_C);
+    load_verified_prebuilt_ios_runtime(&dir, want_overlay, Some(&expected_src_sha))
+}
+
+/// Convenience wrapper returning path-based [`RuntimeDylibInjection`] descriptors for the verified
+/// prebuilt runtime pair.
+#[cfg(test)]
+pub(super) fn resolve_ios_hot_runtime_dylibs_prebuilt_only(
+    explicit_dir: Option<&Path>,
+    want_overlay: bool,
+) -> Result<Vec<RuntimeDylibInjection>> {
+    resolve_ios_hot_runtime_dylibs_prebuilt_only_verified(explicit_dir, want_overlay)
+        .map(|v| v.injections)
+}
+
+/// Evaluate an auto-discovered bundled `runtime/ios/` directory on macOS:
+/// - Always verifies manifest schema, byte sizes, SHA-256 digests, and `MH_DYLIB` headers first
+///   so a corrupted or tampered bundled runtime directory ALWAYS fails closed.
+/// - Returns `Ok(Some(verified))` when `manifest.source_sha256` matches `expected_src_sha`.
+/// - Returns `Ok(None)` when the bundled runtime is intact but built from an older source tree,
+///   allowing macOS source-tree development runs to fall through cleanly to compiling from source.
+pub(super) fn resolve_bundled_runtime_on_macos(
+    bundled_dir: &Path,
+    want_overlay: bool,
+    expected_src_sha: &str,
+) -> Result<Option<VerifiedPrebuiltIosRuntime>> {
+    let verified = load_verified_prebuilt_ios_runtime(bundled_dir, want_overlay, None)?;
+    if verified.manifest.source_sha256 == expected_src_sha {
+        Ok(Some(verified))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Guard against combining `XCLOOM_REPRO_IOS_STATICLIB` with prebuilt-only runtime resolution.
+pub(super) fn check_repro_prebuilt_conflict(
+    has_repro_staticlib: bool,
+    force_prebuilt_only: bool,
+) -> Result<()> {
+    if has_repro_staticlib && force_prebuilt_only {
+        bail!(
+            "{CODE_PREBUILT_RUNTIME_INVALID}: XCLOOM_REPRO_IOS_STATICLIB cannot be combined with \
+             prebuilt-only runtime mode ({PREBUILT_RUNTIME_DIR_ENV}, XCLOOM_PREBUILT_RUNTIME_ONLY, \
+             or a non-macOS host); unset XCLOOM_REPRO_IOS_STATICLIB or compile from source on macOS"
+        );
+    }
+    Ok(())
+}
+
+/// Removes temporary files on drop unless disarmed after atomic rename succeeds.
+struct RemoveFilesOnDrop(Vec<PathBuf>);
+
+impl RemoveFilesOnDrop {
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for RemoveFilesOnDrop {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+static RUNTIME_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn is_valid_cached_ios_arm64_dylib(path: &Path) -> bool {
     path.is_file()
@@ -116,60 +385,191 @@ fn is_valid_cached_ios_arm64_dylib(path: &Path) -> bool {
         })
 }
 
-/// Resolve and content-hash cache the split iOS `.dev` runtime dylibs:
-/// - `include_overlay == false` (`--no-overlay`): ONLY `[libXCLoomHotKernel.dylib]`
-/// - `include_overlay == true` (default): `[libXCLoomHotKernel.dylib, libXCLoomDevOverlay.dylib]`
-pub(super) fn ensure_cached_ios_hot_runtime_dylibs(
+/// Whether `dylibs` embeds the dev overlay. Everything the overlay serves (the microphone and
+/// camera usage descriptions, the approval sheet, Pair with Mac) follows this list, not the
+/// `--no-overlay` flag: an explicit `--runtime-dylib` embeds the kernel alone.
+pub(super) fn runtime_includes_overlay(dylibs: &[RuntimeDylibInjection]) -> bool {
+    dylibs
+        .iter()
+        .any(|d| d.bundle_filename == xcloom_sim::XCLOOM_DEV_OVERLAY_DYLIB_NAME)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stand-ins for the compiled kernel and overlay, which need the iOS SDK: a test that sets
+    /// them gets them from [`resolve_preview_ios_runtime_dylibs`] on its own thread when no
+    /// `--runtime-dylib` is given (the overlay only when it is wanted).
+    pub(crate) static FIXTURE_RUNTIME_DYLIBS: std::cell::RefCell<Option<Vec<RuntimeDylibInjection>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn has_test_fixture_runtime_dylibs() -> bool {
+    #[cfg(test)]
+    {
+        FIXTURE_RUNTIME_DYLIBS.with(|f| f.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Resolve and content-hash cache the split iOS `.dev` runtime dylibs, returning both path
+/// descriptors and (for prebuilt bundles) already-verified in-memory dylib bytes so bundle
+/// assembly never reopens the prebuilt dylibs from disk.
+pub(super) fn resolve_preview_ios_runtime_dylibs(
     explicit: Option<&Path>,
-    include_overlay: bool,
-) -> Result<Vec<RuntimeDylibInjection>> {
+    want_overlay: bool,
+) -> Result<ResolvedPreviewRuntime> {
     if let Some(p) = explicit {
         if !p.is_file() {
             bail!("--runtime-dylib does not exist: {}", p.display());
         }
         let canon =
             fs::canonicalize(p).with_context(|| format!("canonicalizing {}", p.display()))?;
-        let fname = canon
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| s.ends_with(".dylib"))
-            .unwrap_or(xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME)
-            .to_string();
-        return Ok(vec![RuntimeDylibInjection {
-            source: canon,
-            bundle_filename: fname,
-        }]);
+        let min_ios = xcloom_core::macho::macho_file_build_versions(&canon)
+            .ok()
+            .and_then(|bvs| {
+                bvs.into_iter()
+                    .find(|bv| bv.platform_id == xcloom_core::macho::PLATFORM_IOS)
+                    .map(|bv| bv.minos)
+            });
+        // A prebuilt kernel (`xcloom branch build-runtime --platform ios`) is embedded under the
+        // name its install name and the overlay's load command expect, whatever the file is called.
+        return Ok(ResolvedPreviewRuntime {
+            injections: vec![RuntimeDylibInjection {
+                source: canon,
+                bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
+            }],
+            verified_dylibs: Vec::new(),
+            min_ios,
+        });
     }
+    #[cfg(test)]
+    if let Some(fixture) = FIXTURE_RUNTIME_DYLIBS.with(|f| f.borrow().clone()) {
+        let injections: Vec<RuntimeDylibInjection> = fixture
+            .into_iter()
+            .filter(|d| {
+                want_overlay || d.bundle_filename != xcloom_sim::XCLOOM_DEV_OVERLAY_DYLIB_NAME
+            })
+            .collect();
+        return Ok(ResolvedPreviewRuntime {
+            injections,
+            verified_dylibs: Vec::new(),
+            min_ios: None,
+        });
+    }
+    let has_explicit_prebuilt_env = std::env::var(PREBUILT_RUNTIME_DIR_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_repro_staticlib = std::env::var("XCLOOM_REPRO_IOS_STATICLIB")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let force_prebuilt_only =
+        has_explicit_prebuilt_env || prebuilt_runtime_only_enabled() || !cfg!(target_os = "macos");
+    check_repro_prebuilt_conflict(has_repro_staticlib, force_prebuilt_only)?;
+    if force_prebuilt_only {
+        let verified = resolve_ios_hot_runtime_dylibs_prebuilt_only_verified(None, want_overlay)?;
+        return Ok(ResolvedPreviewRuntime {
+            min_ios: Some(verified.manifest.min_ios),
+            injections: verified.injections,
+            verified_dylibs: verified.verified_dylibs,
+        });
+    }
+
+    if !has_repro_staticlib && let Some(bundled_dir) = discover_prebuilt_ios_runtime_dir(None)? {
+        let expected_src_sha = ios_runtime_sources_sha256(XCLOOM_BRANCH_RUNTIME_C);
+        if let Some(verified) =
+            resolve_bundled_runtime_on_macos(&bundled_dir, want_overlay, &expected_src_sha)?
+        {
+            return Ok(ResolvedPreviewRuntime {
+                min_ios: Some(verified.manifest.min_ios),
+                injections: verified.injections,
+                verified_dylibs: verified.verified_dylibs,
+            });
+        }
+    }
+
     let cache_dir = xcloom_core::cache_root::local_state_dir().join("preview-runtime-ios");
     fs::create_dir_all(&cache_dir).with_context(|| format!("creating {}", cache_dir.display()))?;
-    let kernel_hash = cached_ios_hot_kernel_source_hash();
+    let kernel_hash = cached_ios_hot_kernel_source_hash_checked()?;
     let kernel_path = cache_dir.join(format!("libXCLoomHotKernel-{}.dylib", &kernel_hash[..16]));
     let overlay_hash = cached_ios_dev_overlay_source_hash(&kernel_hash);
     let overlay_path = cache_dir.join(format!("libXCLoomDevOverlay-{}.dylib", &overlay_hash[..16]));
 
     let kernel_cached = is_valid_cached_ios_arm64_dylib(&kernel_path);
-    let overlay_cached = !include_overlay || is_valid_cached_ios_arm64_dylib(&overlay_path);
+    let overlay_cached = !want_overlay || is_valid_cached_ios_arm64_dylib(&overlay_path);
 
     if !(kernel_cached && overlay_cached) {
+        let seq = RUNTIME_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_kernel = cache_dir.join(format!(
+            ".libXCLoomHotKernel-{}.{pid}.{seq}.tmp.dylib",
+            &kernel_hash[..16]
+        ));
+        let tmp_overlay = want_overlay.then(|| {
+            cache_dir.join(format!(
+                ".libXCLoomDevOverlay-{}.{pid}.{seq}.tmp.dylib",
+                &overlay_hash[..16]
+            ))
+        });
+        let mut cleanup = RemoveFilesOnDrop(
+            std::iter::once(tmp_kernel.clone())
+                .chain(tmp_overlay.clone())
+                .collect(),
+        );
         let extra_c = [("xcloom_branch_runtime.c", XCLOOM_BRANCH_RUNTIME_C)];
         let _ = xcloom_sim::compile_ios_hot_runtime_dylibs(
-            &kernel_path,
-            include_overlay.then_some(overlay_path.as_path()),
+            &tmp_kernel,
+            tmp_overlay.as_deref(),
             &extra_c,
         )?;
+        fs::rename(&tmp_kernel, &kernel_path).with_context(|| {
+            format!(
+                "atomically installing cached kernel dylib {}",
+                kernel_path.display()
+            )
+        })?;
+        if let Some(ref tmp_ov) = tmp_overlay {
+            fs::rename(tmp_ov, &overlay_path).with_context(|| {
+                format!(
+                    "atomically installing cached overlay dylib {}",
+                    overlay_path.display()
+                )
+            })?;
+        }
+        cleanup.disarm();
     }
 
     let mut out = vec![RuntimeDylibInjection {
         source: kernel_path,
         bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
     }];
-    if include_overlay {
+    if want_overlay {
         out.push(RuntimeDylibInjection {
             source: overlay_path,
             bundle_filename: xcloom_sim::XCLOOM_DEV_OVERLAY_DYLIB_NAME.to_string(),
         });
     }
-    Ok(out)
+    Ok(ResolvedPreviewRuntime {
+        injections: out,
+        verified_dylibs: Vec::new(),
+        min_ios: Some(RUNTIME_MIN_IOS_VERSION.to_string()),
+    })
+}
+
+/// Resolve and content-hash cache the split iOS `.dev` runtime dylibs (path view):
+/// - `explicit` (`--runtime-dylib`): ONLY that file, as `[libXCLoomHotKernel.dylib]`
+/// - `want_overlay == false` (`--no-overlay`): ONLY `[libXCLoomHotKernel.dylib]`
+/// - `want_overlay == true` (default): `[libXCLoomHotKernel.dylib, libXCLoomDevOverlay.dylib]`
+///
+/// Callers decide what the overlay brings with [`runtime_includes_overlay`] on the result.
+#[cfg(test)]
+pub(super) fn ensure_cached_ios_hot_runtime_dylibs(
+    explicit: Option<&Path>,
+    want_overlay: bool,
+) -> Result<Vec<RuntimeDylibInjection>> {
+    resolve_preview_ios_runtime_dylibs(explicit, want_overlay).map(|r| r.injections)
 }
 
 /// A `.dev` IPA re-signed from a registered target.
@@ -233,14 +633,15 @@ fn repackage_dev_ipa(
         pairing.insert("XCLoomBranchId".to_string(), bid.to_string());
     }
     let has_runtime = !ctx.runtime_dylibs.is_empty();
-    let include_overlay = has_runtime && ctx.include_overlay;
-    let sbs_opts = SideBySideOptions {
+    let include_overlay = runtime_includes_overlay(&ctx.runtime_dylibs);
+    let mut sbs_opts = SideBySideOptions {
         bundle_id_suffix: ctx.bundle_id_suffix.clone(),
         team_id: ctx.team_id.clone(),
         profile_path: Some(ctx.profile_path.clone()),
         extra_profile_paths: ctx.extra_profile_paths.clone(),
         entitlements_policy: ctx.entitlements_policy,
         inject_runtime_dylibs: ctx.runtime_dylibs.clone(),
+        verified_runtime_dylibs: ctx.verified_runtime_dylibs.clone(),
         tunnel_pairing_plist: pairing,
         register_url_schemes: preview_url_schemes(!has_runtime),
         inject_mic_usage_description: include_overlay.then(|| DEFAULT_MIC_USAGE_DESC.to_string()),
@@ -248,6 +649,11 @@ fn repackage_dev_ipa(
             .then(|| DEFAULT_CAMERA_USAGE_DESC.to_string()),
         ..SideBySideOptions::default()
     };
+    // A rebuilt branch can ask for entitlements the first package did not: decide again.
+    let packaging = super::install_gate::recheck_for_repackage(ctx, &canonical_src)
+        .map_err(RepackageError::Internal)?
+        .map_err(RepackageError::EntitlementGate)?;
+    packaging.apply(&mut sbs_opts);
     let (rep, leaf_der) = if let Some(ref plan) = ctx.keychain_plan {
         let mut sbs_rep = prepare_side_by_side_app(&canonical_src, &dst_app, &sbs_opts, None)
             .map_err(RepackageError::Internal)?;
@@ -548,27 +954,14 @@ pub(super) async fn handle_needs_full_ota_repackage(
         )
     })
     .await;
-    match join_res {
-        Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
-        Ok(Err(RepackageError::UnregisteredTarget(_))) => (
-            StatusCode::FORBIDDEN,
-            Json(json!({"ok": false, "error": "unregistered_preview_target"})),
-        )
-            .into_response(),
-        Ok(Err(RepackageError::InvalidBranchId(_))) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "invalid_branch_id"})),
-        )
-            .into_response(),
-        Ok(Err(RepackageError::NotInstallable(_))) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"ok": false, "error": "repackaged_bundle_not_installable"})),
-        )
-            .into_response(),
-        Ok(Err(RepackageError::Internal(_))) | Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": "preview_repackage_failed"})),
-        )
-            .into_response(),
-    }
+    let (status, body) = match join_res {
+        Ok(Ok(val)) => (StatusCode::OK, val),
+        Ok(Err(err)) => err.http_response(),
+        Err(join) => RepackageError::Internal(join.into()).http_response(),
+    };
+    (status, Json(body)).into_response()
 }
+
+#[cfg(test)]
+#[path = "repackage_tests.rs"]
+mod tests;

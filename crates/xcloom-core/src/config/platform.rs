@@ -217,6 +217,213 @@ impl ApplePlatform {
     }
 }
 
+/// Execution environment for an Apple SDK (`Device` vs `Simulator`), replacing ad-hoc
+/// `is_watch_simulator` / `is_simulator` booleans when compiling nested simulator companions
+/// such as `WatchSimulator.sdk` during `ios-simulator` builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SdkEnv {
+    #[default]
+    Device,
+    Simulator,
+}
+
+/// Discriminated `(ApplePlatform, SdkEnv)` pair serving as the single source of truth for SDK
+/// relative path, `DTPlatformName`, `CFBundleSupportedPlatforms`, compiler triple, Metal min-OS
+/// flag, `.xcframework` slice matching, and signing environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdkTarget {
+    pub platform: ApplePlatform,
+    pub env: SdkEnv,
+}
+
+impl SdkTarget {
+    pub const fn from_platform(platform: ApplePlatform) -> Self {
+        let env = match platform {
+            ApplePlatform::IosSimulator => SdkEnv::Simulator,
+            _ => SdkEnv::Device,
+        };
+        Self { platform, env }
+    }
+
+    pub const fn watch_simulator() -> Self {
+        Self {
+            platform: ApplePlatform::WatchOs,
+            env: SdkEnv::Simulator,
+        }
+    }
+
+    pub fn from_platform_and_sdk_name(platform: ApplePlatform, sdk_platform_name: &str) -> Self {
+        let lower = sdk_platform_name.trim().to_ascii_lowercase();
+        let env = if matches!(platform, ApplePlatform::IosSimulator) || lower.ends_with("simulator")
+        {
+            SdkEnv::Simulator
+        } else {
+            SdkEnv::Device
+        };
+        Self { platform, env }
+    }
+
+    pub fn from_platform_and_triple(platform: ApplePlatform, triple: &str) -> Self {
+        let env =
+            if matches!(platform, ApplePlatform::IosSimulator) || triple.contains("-simulator") {
+                SdkEnv::Simulator
+            } else {
+                SdkEnv::Device
+            };
+        Self { platform, env }
+    }
+
+    pub const fn is_simulator(self) -> bool {
+        matches!(self.env, SdkEnv::Simulator)
+            || matches!(self.platform, ApplePlatform::IosSimulator)
+    }
+
+    pub const fn is_watch_simulator(self) -> bool {
+        matches!(self.platform, ApplePlatform::WatchOs) && matches!(self.env, SdkEnv::Simulator)
+    }
+
+    /// Canonical Apple `DTPlatformName` / toolchain `lib/swift/<platform>` / `actool --platform`
+    /// identifier (e.g. `"watchsimulator"` vs `"watchos"`).
+    pub const fn sdk_platform_name(self) -> &'static str {
+        match (self.platform, self.env) {
+            (ApplePlatform::Ios, SdkEnv::Simulator) | (ApplePlatform::IosSimulator, _) => {
+                "iphonesimulator"
+            }
+            (ApplePlatform::Ios, SdkEnv::Device) => "iphoneos",
+            (ApplePlatform::MacOs, _) => "macosx",
+            (ApplePlatform::WatchOs, SdkEnv::Simulator) => "watchsimulator",
+            (ApplePlatform::WatchOs, SdkEnv::Device) => "watchos",
+            (ApplePlatform::TvOs, SdkEnv::Simulator) => "appletvsimulator",
+            (ApplePlatform::TvOs, SdkEnv::Device) => "appletvos",
+            (ApplePlatform::VisionOs, SdkEnv::Simulator) => "xrsimulator",
+            (ApplePlatform::VisionOs, SdkEnv::Device) => "xros",
+        }
+    }
+
+    /// Relative path under `DEVELOPER_DIR` to the `.sdk` directory.
+    pub const fn sdk_relpath(self) -> &'static str {
+        match (self.platform, self.env) {
+            (ApplePlatform::Ios, SdkEnv::Simulator) | (ApplePlatform::IosSimulator, _) => {
+                "Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk"
+            }
+            (ApplePlatform::Ios, SdkEnv::Device) => {
+                "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+            }
+            (ApplePlatform::MacOs, _) => "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            (ApplePlatform::WatchOs, SdkEnv::Simulator) => {
+                "Platforms/WatchSimulator.platform/Developer/SDKs/WatchSimulator.sdk"
+            }
+            (ApplePlatform::WatchOs, SdkEnv::Device) => {
+                "Platforms/WatchOS.platform/Developer/SDKs/WatchOS.sdk"
+            }
+            (ApplePlatform::TvOs, SdkEnv::Simulator) => {
+                "Platforms/AppleTVSimulator.platform/Developer/SDKs/AppleTVSimulator.sdk"
+            }
+            (ApplePlatform::TvOs, SdkEnv::Device) => {
+                "Platforms/AppleTVOS.platform/Developer/SDKs/AppleTVOS.sdk"
+            }
+            (ApplePlatform::VisionOs, SdkEnv::Simulator) => {
+                "Platforms/XRSimulator.platform/Developer/SDKs/XRSimulator.sdk"
+            }
+            (ApplePlatform::VisionOs, SdkEnv::Device) => {
+                "Platforms/XROS.platform/Developer/SDKs/XROS.sdk"
+            }
+        }
+    }
+
+    /// `CFBundleSupportedPlatforms` entry written into bundle `Info.plist` files.
+    pub const fn cf_bundle_supported_platform(self) -> &'static str {
+        match (self.platform, self.env) {
+            (ApplePlatform::Ios, SdkEnv::Simulator) | (ApplePlatform::IosSimulator, _) => {
+                "iPhoneSimulator"
+            }
+            (ApplePlatform::Ios, SdkEnv::Device) => "iPhoneOS",
+            (ApplePlatform::MacOs, _) => "MacOSX",
+            (ApplePlatform::WatchOs, SdkEnv::Simulator) => "WatchSimulator",
+            (ApplePlatform::WatchOs, SdkEnv::Device) => "WatchOS",
+            (ApplePlatform::TvOs, SdkEnv::Simulator) => "AppleTVSimulator",
+            (ApplePlatform::TvOs, SdkEnv::Device) => "AppleTVOS",
+            (ApplePlatform::VisionOs, SdkEnv::Simulator) => "XRSimulator",
+            (ApplePlatform::VisionOs, SdkEnv::Device) => "XROS",
+        }
+    }
+
+    /// LLVM/Swift/Clang target triple for `(arch, min_os)`.
+    pub fn target_triple(self, arch: &str, min_os: &str) -> String {
+        match (self.platform, self.env) {
+            (ApplePlatform::Ios, SdkEnv::Simulator) | (ApplePlatform::IosSimulator, _) => {
+                format!("{arch}-apple-ios{min_os}-simulator")
+            }
+            (ApplePlatform::Ios, SdkEnv::Device) => format!("{arch}-apple-ios{min_os}"),
+            (ApplePlatform::MacOs, _) => format!("{arch}-apple-macos{min_os}"),
+            (ApplePlatform::WatchOs, SdkEnv::Simulator) => {
+                format!("{arch}-apple-watchos{min_os}-simulator")
+            }
+            (ApplePlatform::WatchOs, SdkEnv::Device) => format!("{arch}-apple-watchos{min_os}"),
+            (ApplePlatform::TvOs, SdkEnv::Simulator) => {
+                format!("{arch}-apple-tvos{min_os}-simulator")
+            }
+            (ApplePlatform::TvOs, SdkEnv::Device) => format!("{arch}-apple-tvos{min_os}"),
+            (ApplePlatform::VisionOs, SdkEnv::Simulator) => {
+                format!("{arch}-apple-xros{min_os}-simulator")
+            }
+            (ApplePlatform::VisionOs, SdkEnv::Device) => format!("{arch}-apple-xros{min_os}"),
+        }
+    }
+
+    /// Metal compiler deployment-target flag.
+    pub fn metal_min_os_flag(self, min_os: &str) -> String {
+        match (self.platform, self.env) {
+            (ApplePlatform::Ios, SdkEnv::Simulator) | (ApplePlatform::IosSimulator, _) => {
+                format!("-mios-simulator-version-min={min_os}")
+            }
+            (ApplePlatform::Ios, SdkEnv::Device) => format!("-miphoneos-version-min={min_os}"),
+            (ApplePlatform::MacOs, _) => format!("-mmacosx-version-min={min_os}"),
+            (ApplePlatform::WatchOs, SdkEnv::Simulator) => {
+                format!("-mwatchos-simulator-version-min={min_os}")
+            }
+            (ApplePlatform::WatchOs, SdkEnv::Device) => format!("-mwatchos-version-min={min_os}"),
+            (ApplePlatform::TvOs, SdkEnv::Simulator) => {
+                format!("-mtvos-simulator-version-min={min_os}")
+            }
+            (ApplePlatform::TvOs, SdkEnv::Device) => format!("-mtvos-version-min={min_os}"),
+            (ApplePlatform::VisionOs, SdkEnv::Simulator) => {
+                format!("-mxros-simulator-version-min={min_os}")
+            }
+            (ApplePlatform::VisionOs, SdkEnv::Device) => format!("-mxros-version-min={min_os}"),
+        }
+    }
+
+    /// `.xcframework` `Info.plist` `(SupportedPlatform aliases, SupportedPlatformVariant)` matcher.
+    pub const fn xcframework_platform_and_variant(
+        self,
+    ) -> (&'static [&'static str], Option<&'static str>) {
+        let variant = if self.is_simulator() {
+            Some("simulator")
+        } else {
+            None
+        };
+        let plats: &'static [&'static str] = match self.platform {
+            ApplePlatform::Ios | ApplePlatform::IosSimulator => &["ios"],
+            ApplePlatform::MacOs => &["macos"],
+            ApplePlatform::TvOs => &["tvos"],
+            ApplePlatform::WatchOs => &["watchos"],
+            ApplePlatform::VisionOs => &["xros", "visionos"],
+        };
+        (plats, variant)
+    }
+
+    /// Platform token passed into profile/entitlement staging (`IosSimulator` for simulator SDKs
+    /// so no device provisioning profile is required).
+    pub const fn signing_platform(self) -> ApplePlatform {
+        if self.is_simulator() {
+            ApplePlatform::IosSimulator
+        } else {
+            self.platform
+        }
+    }
+}
+
 impl FromStr for ApplePlatform {
     type Err = UnknownPlatform;
 

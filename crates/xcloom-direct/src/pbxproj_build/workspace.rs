@@ -1,5 +1,8 @@
 //! Multi-`.xcodeproj` `.xcworkspace` dependency graph resolver and project container detector.
 
+use super::platform_family::{
+    declared_platform_families, infer_target_platform_family, PlatformFamily,
+};
 use super::*;
 use crate::spm_macros::{dir_has_any_spm_manifest, is_spm_manifest_filename};
 use crate::unsupported::{is_supported_product_type, UnsupportedInput, PRODUCT_TYPE_AGGREGATE};
@@ -19,6 +22,8 @@ pub struct ResolvedWorkspaceGraph {
     pub merged_project: PbxProject,
     pub effective_target_hint: Option<String>,
     pub testable_names: Vec<String>,
+    /// The `.xcscheme` file the scheme resolved to (workspace or member project), if any.
+    pub scheme_file: Option<PathBuf>,
 }
 
 pub fn detect_project_kind(
@@ -214,7 +219,7 @@ struct RawCrossProjectEdge {
     remote_name: Option<String>,
     product_file_name: Option<String>,
     emits_unsupported_marker: bool,
-    copy_files_dst: Option<(String, String)>,
+    copy_files_dst: Option<(Result<String, String>, String)>,
 }
 
 fn target_platform_from_settings(t: &ResolvedPbxTarget) -> ApplePlatform {
@@ -236,12 +241,15 @@ fn target_platform_from_settings(t: &ResolvedPbxTarget) -> ApplePlatform {
 fn apply_cross_project_copy_files_edge(
     host: &mut ResolvedPbxTarget,
     up: &MemberTargetMeta,
-    copy_files_dst: &(String, String),
+    copy_files_dst: &(Result<String, String>, String),
     unsupported_inputs: &mut Vec<UnsupportedInput>,
 ) {
-    let (dst_spec, dst_path) = copy_files_dst;
+    let (dst_spec_res, dst_path) = copy_files_dst;
     let platform = target_platform_from_settings(host);
-    let copy_dest = super::plan::classify_copy_files_destination(dst_spec, dst_path, platform);
+    let copy_dest = dst_spec_res
+        .as_deref()
+        .ok()
+        .and_then(|s| super::plan::classify_copy_files_destination(s, dst_path, platform));
     let is_appex_dep = is_embeddable_appex_product_type(&up.product_type);
     let dest_matches_dep = match copy_dest {
         Some(super::plan::CopyFilesEmbedDestination::Extensions) => is_appex_dep,
@@ -249,12 +257,14 @@ fn apply_cross_project_copy_files_edge(
         None => false,
     };
     if !dest_matches_dep {
+        let spec_label = match dst_spec_res {
+            Ok(dst_spec) => format!("dstSubfolderSpec={dst_spec}"),
+            Err(detail) => detail.clone(),
+        };
         let item = UnsupportedInput::new(
             "copy-files",
             Some(&host.name),
-            format!(
-                "dependency product copied to dstSubfolderSpec={dst_spec} dstPath='{dst_path}'"
-            ),
+            format!("dependency product copied to {spec_label} dstPath='{dst_path}'"),
         );
         if !unsupported_inputs.contains(&item) {
             unsupported_inputs.push(item);
@@ -290,9 +300,31 @@ struct MemberTargetMeta {
     name: String,
     product_name: String,
     product_type: String,
+    /// The platform families the target declares; empty when it declares none.
+    platform_families: Vec<PlatformFamily>,
 }
 
 impl MemberTargetMeta {
+    fn for_target(
+        member_idx: usize,
+        xcodeproj_norm: &Path,
+        t: &ResolvedPbxTarget,
+        orig_product_ref_id: Option<String>,
+        namespaced_id: String,
+    ) -> Self {
+        Self {
+            member_idx,
+            xcodeproj_norm: xcodeproj_norm.to_path_buf(),
+            orig_target_id: t.id.clone(),
+            orig_product_ref_id,
+            namespaced_id,
+            name: t.name.clone(),
+            product_name: t.product_name.clone(),
+            product_type: t.product_type.clone(),
+            platform_families: declared_platform_families(&t.build_settings, &t.name),
+        }
+    }
+
     fn expected_product_filename(&self) -> String {
         match self.product_type.as_str() {
             "com.apple.product-type.framework" => format!("{}.framework", self.product_name),
@@ -511,7 +543,8 @@ fn extract_pbxproj_cross_project_refs(
                         let phase_copy_files_dst =
                             (phase_isa == "PBXCopyFilesBuildPhase").then(|| {
                                 (
-                                    pobj.get_str("dstSubfolderSpec").unwrap_or("").to_string(),
+                                    super::plan::CopyFilesEmbedDestination::resolve_phase_dst_subfolder_spec(pobj)
+                                        .map(ToString::to_string),
                                     pobj.get_str("dstPath").unwrap_or("").to_string(),
                                 )
                             });
@@ -586,6 +619,196 @@ fn extract_pbxproj_cross_project_refs(
             edges_by_target,
         })
     })
+}
+
+/// What a cross-project edge names among the targets of the other members.
+#[derive(Debug)]
+enum EdgeMatch<'m> {
+    Unique(&'m MemberTargetMeta),
+    /// More than one target fits equally well; linking any of them would be a guess.
+    Ambiguous(Vec<&'m MemberTargetMeta>),
+    Unmatched,
+}
+
+/// One way an edge names a target: `None` when the edge carries no such name.
+type EdgeTier<'a> = &'a dyn Fn(&MemberTargetMeta) -> Option<bool>;
+
+/// The target `edge` (declared by a target of member `m_idx` building for `requester_platform`)
+/// names. With a container portal, the candidates are that project's targets, tried by remote
+/// id, then remote name, then product file name; without one, every other member's targets by
+/// product file name. The first tier with a hit decides. When it has several hits, only those
+/// that declare the requester's platform family or declare none stay; the edge links when one
+/// stays and is ambiguous otherwise, never first-match-wins.
+fn match_cross_project_edge<'m>(
+    metas: &'m [MemberTargetMeta],
+    m_idx: usize,
+    requester_platform: Option<PlatformFamily>,
+    edge: &RawCrossProjectEdge,
+) -> EdgeMatch<'m> {
+    let candidates: Vec<&MemberTargetMeta> = match &edge.portal_xcodeproj {
+        Some(portal) => {
+            let file_name_is_unique = metas
+                .iter()
+                .filter(|m| m.xcodeproj_norm.file_name() == portal.file_name())
+                .map(|m| &m.xcodeproj_norm)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 1;
+            metas
+                .iter()
+                .filter(|c| c.member_idx != m_idx)
+                .filter(|c| {
+                    paths_refer_to_same_xcodeproj(&c.xcodeproj_norm, portal)
+                        || (file_name_is_unique
+                            && c.xcodeproj_norm.file_name() == portal.file_name())
+                })
+                .collect()
+        }
+        None => metas.iter().filter(|c| c.member_idx != m_idx).collect(),
+    };
+    let has_portal = edge.portal_xcodeproj.is_some();
+    let by_id = edge.remote_id.as_ref().filter(|_| has_portal);
+    let by_name = edge.remote_name.as_ref().filter(|_| has_portal);
+    let tiers: [EdgeTier<'_>; 3] = [
+        &|c| {
+            by_id.map(|rid| &c.orig_target_id == rid || c.orig_product_ref_id.as_ref() == Some(rid))
+        },
+        &|c| by_name.map(|n| &c.name == n || &c.product_name == n),
+        &|c| {
+            edge.product_file_name
+                .as_ref()
+                .map(|pfn| c.matches_product_filename(pfn))
+        },
+    ];
+    for tier in tiers {
+        let hits: Vec<&MemberTargetMeta> = candidates
+            .iter()
+            .copied()
+            .filter(|c| tier(c) == Some(true))
+            .collect();
+        match hits.len() {
+            0 => continue,
+            1 => return EdgeMatch::Unique(hits[0]),
+            _ => return narrow_to_requester_platform(hits, requester_platform),
+        }
+    }
+    EdgeMatch::Unmatched
+}
+
+/// Several targets fit an edge equally well: keep those that can build for the requester's
+/// platform family (they declare it, or declare no platform). Exactly one left links; otherwise
+/// the edge stays ambiguous, listing the survivors (or every hit when none survive).
+fn narrow_to_requester_platform<'m>(
+    hits: Vec<&'m MemberTargetMeta>,
+    requester_platform: Option<PlatformFamily>,
+) -> EdgeMatch<'m> {
+    let Some(req) = requester_platform else {
+        return EdgeMatch::Ambiguous(hits);
+    };
+    let compatible: Vec<&MemberTargetMeta> = hits
+        .iter()
+        .copied()
+        .filter(|c| c.platform_families.is_empty() || c.platform_families.contains(&req))
+        .collect();
+    match compatible.len() {
+        1 => EdgeMatch::Unique(compatible[0]),
+        0 => EdgeMatch::Ambiguous(hits),
+        _ => EdgeMatch::Ambiguous(compatible),
+    }
+}
+
+/// Add the dependency `edge` names (`up`) to `t`: the dependency edge, a cross-project Copy Files
+/// destination, and dropping the product from `t`'s system frameworks or libraries.
+fn link_cross_project_dependency(
+    t: &mut ResolvedPbxTarget,
+    up: &MemberTargetMeta,
+    edge: &RawCrossProjectEdge,
+    unsupported_inputs: &mut Vec<UnsupportedInput>,
+) {
+    if !t.dependency_target_ids.contains(&up.namespaced_id) {
+        t.dependency_target_ids.push(up.namespaced_id.clone());
+    }
+    if let Some(ref copy_files_dst) = edge.copy_files_dst {
+        apply_cross_project_copy_files_edge(t, up, copy_files_dst, unsupported_inputs);
+    }
+    if up.product_type == "com.apple.product-type.framework" {
+        t.system_frameworks
+            .retain(|fw| fw != &up.product_name && fw != &up.name);
+    } else if matches!(
+        up.product_type.as_str(),
+        "com.apple.product-type.library.static" | "com.apple.product-type.library.dynamic"
+    ) {
+        let stripped = up
+            .product_name
+            .strip_prefix("lib")
+            .unwrap_or(&up.product_name);
+        t.system_libraries
+            .retain(|lib| lib != stripped && lib != &up.product_name);
+    }
+}
+
+/// Link every member target's cross-project edges to the targets they name. Returns the targets
+/// left with an unresolved proxy and one `cross-project-reference` input per ambiguous edge (an
+/// ambiguous edge is never linked: the build would fall back instead of guessing).
+fn link_cross_project_edges(
+    parsed_members: &mut [(PathBuf, PbxProject)],
+    metas: &[MemberTargetMeta],
+    raw_edges_by_ns_id: &BTreeMap<String, Vec<RawCrossProjectEdge>>,
+    display_root: &Path,
+) -> (BTreeSet<(usize, String)>, Vec<UnsupportedInput>) {
+    let mut unresolved: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut ambiguous: Vec<UnsupportedInput> = Vec::new();
+    for (m_idx, (_, mproj)) in parsed_members.iter_mut().enumerate() {
+        for t in &mut mproj.targets {
+            let Some(edges) = raw_edges_by_ns_id.get(&t.id) else {
+                continue;
+            };
+            let requester_platform = infer_target_platform_family(&t.build_settings, &t.name);
+            for edge in edges {
+                match match_cross_project_edge(metas, m_idx, requester_platform, edge) {
+                    EdgeMatch::Unique(up) => {
+                        link_cross_project_dependency(t, up, edge, &mut mproj.unsupported_inputs)
+                    }
+                    EdgeMatch::Ambiguous(hits) => {
+                        let named = edge
+                            .product_file_name
+                            .as_deref()
+                            .or(edge.remote_name.as_deref())
+                            .or(edge.remote_id.as_deref())
+                            .unwrap_or("?");
+                        let matches: Vec<String> = hits
+                            .iter()
+                            .map(|h| {
+                                format!(
+                                    "'{}' in {}",
+                                    h.name,
+                                    display_rel(&h.xcodeproj_norm, display_root)
+                                )
+                            })
+                            .collect();
+                        let item = UnsupportedInput::new(
+                            "cross-project-reference",
+                            Some(&t.name),
+                            format!(
+                                "ambiguous dependency '{named}' matches {} targets: {}",
+                                hits.len(),
+                                matches.join(", ")
+                            ),
+                        );
+                        if !ambiguous.contains(&item) {
+                            ambiguous.push(item);
+                        }
+                    }
+                    EdgeMatch::Unmatched => {
+                        if edge.emits_unsupported_marker {
+                            unresolved.insert((m_idx, t.name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (unresolved, ambiguous)
 }
 
 /// Generic multi-`.xcodeproj` `.xcworkspace` graph loader allowing callers (`direct_macos` vs
@@ -673,16 +896,13 @@ where
                 t.id.clone()
             };
             id_remap.insert(t.id.clone(), ns_id.clone());
-            metas.push(MemberTargetMeta {
-                member_idx: m_idx,
-                xcodeproj_norm: xp_norm.clone(),
-                orig_target_id: t.id.clone(),
-                orig_product_ref_id: prod_refs.get(&t.id).cloned().flatten(),
-                namespaced_id: ns_id.clone(),
-                name: t.name.clone(),
-                product_name: t.product_name.clone(),
-                product_type: t.product_type.clone(),
-            });
+            metas.push(MemberTargetMeta::for_target(
+                m_idx,
+                &xp_norm,
+                t,
+                prod_refs.get(&t.id).cloned().flatten(),
+                ns_id.clone(),
+            ));
             if let Some(edges) = raw_edges.get(&t.id) {
                 raw_edges_by_ns_id.insert(ns_id, edges.clone());
             }
@@ -712,94 +932,17 @@ where
                     .collect();
             }
         }
+        remap_test_target_ids(&mut mproj.test_target_ids, &id_remap);
         parsed_members.push((xp_norm, mproj));
     }
 
     // Resolve cross-project dependencies across sibling `.xcodeproj` members.
-    let mut targets_with_unresolved_proxy: BTreeSet<(usize, String)> = BTreeSet::new();
-    for (m_idx, (_, mproj)) in parsed_members.iter_mut().enumerate() {
-        for t in &mut mproj.targets {
-            let Some(edges) = raw_edges_by_ns_id.get(&t.id) else {
-                continue;
-            };
-            for edge in edges {
-                let matched = metas.iter().find(|cand| {
-                    if cand.member_idx == m_idx {
-                        return false;
-                    }
-                    if let Some(ref portal) = edge.portal_xcodeproj {
-                        let portal_match =
-                            paths_refer_to_same_xcodeproj(&cand.xcodeproj_norm, portal)
-                                || (cand.xcodeproj_norm.file_name() == portal.file_name()
-                                    && metas
-                                        .iter()
-                                        .filter(|m| {
-                                            m.xcodeproj_norm.file_name() == portal.file_name()
-                                        })
-                                        .map(|m| &m.xcodeproj_norm)
-                                        .collect::<BTreeSet<_>>()
-                                        .len()
-                                        == 1);
-                        if !portal_match {
-                            return false;
-                        }
-                        if let Some(ref rid) = edge.remote_id
-                            && (&cand.orig_target_id == rid
-                                || cand.orig_product_ref_id.as_ref() == Some(rid))
-                        {
-                            return true;
-                        }
-                        if let Some(ref rname) = edge.remote_name
-                            && (&cand.name == rname || &cand.product_name == rname)
-                        {
-                            return true;
-                        }
-                        if let Some(ref pfn) = edge.product_file_name
-                            && cand.matches_product_filename(pfn)
-                        {
-                            return true;
-                        }
-                        false
-                    } else if let Some(ref pfn) = edge.product_file_name {
-                        cand.matches_product_filename(pfn)
-                    } else {
-                        false
-                    }
-                });
-
-                if let Some(up) = matched {
-                    if !t.dependency_target_ids.contains(&up.namespaced_id) {
-                        t.dependency_target_ids.push(up.namespaced_id.clone());
-                    }
-                    if let Some(ref copy_files_dst) = edge.copy_files_dst {
-                        apply_cross_project_copy_files_edge(
-                            t,
-                            up,
-                            copy_files_dst,
-                            &mut mproj.unsupported_inputs,
-                        );
-                    }
-                    if up.product_type == "com.apple.product-type.framework" {
-                        t.system_frameworks
-                            .retain(|fw| fw != &up.product_name && fw != &up.name);
-                    } else if matches!(
-                        up.product_type.as_str(),
-                        "com.apple.product-type.library.static"
-                            | "com.apple.product-type.library.dynamic"
-                    ) {
-                        let stripped = up
-                            .product_name
-                            .strip_prefix("lib")
-                            .unwrap_or(&up.product_name);
-                        t.system_libraries
-                            .retain(|lib| lib != stripped && lib != &up.product_name);
-                    }
-                } else if edge.emits_unsupported_marker {
-                    targets_with_unresolved_proxy.insert((m_idx, t.name.clone()));
-                }
-            }
-        }
-    }
+    let (targets_with_unresolved_proxy, ambiguous_edges) = link_cross_project_edges(
+        &mut parsed_members,
+        &metas,
+        &raw_edges_by_ns_id,
+        &ws.workspace_root,
+    );
 
     if let (Some(p_idx), Some(pods_root)) = (pods_member_idx, verified_pods_root.as_ref()) {
         super::cocoapods::resolve_cocoapods_workspace_wiring(
@@ -843,6 +986,7 @@ where
         (_, Some(s)) => Some(s.to_string()),
         _ => None,
     };
+    let scheme_file = resolved_scheme.as_ref().map(|rs| rs.scheme_file.clone());
     let testable_names = resolved_scheme
         .map(|rs| rs.testable_names)
         .unwrap_or_default();
@@ -912,10 +1056,12 @@ where
         }
         all_targets.extend(mproj.targets.iter().cloned());
     }
+    merged_unsupported.extend(ambiguous_edges);
 
     let mut sync_group_roots: Vec<PathBuf> = Vec::new();
     let mut recursive_header_roots: Vec<PathBuf> = Vec::new();
     let mut available_configurations: Vec<String> = Vec::new();
+    let mut test_target_ids: BTreeMap<String, String> = BTreeMap::new();
     for (_, mproj) in &parsed_members {
         for c in &mproj.available_configurations {
             if !available_configurations.contains(c) {
@@ -932,6 +1078,9 @@ where
                 recursive_header_roots.push(r.clone());
             }
         }
+        for (tid, hid) in &mproj.test_target_ids {
+            test_target_ids.insert(tid.clone(), hid.clone());
+        }
     }
     sync_group_roots.sort();
     recursive_header_roots.sort();
@@ -947,6 +1096,7 @@ where
         recursive_header_roots,
         cocoapods_pods_root: verified_pods_root,
         available_configurations,
+        test_target_ids,
     };
 
     Ok(ResolvedWorkspaceGraph {
@@ -954,6 +1104,7 @@ where
         merged_project,
         effective_target_hint,
         testable_names,
+        scheme_file,
     })
 }
 
@@ -1041,16 +1192,13 @@ where
         for t in &mproj.targets {
             let ns_id = format!("{ns_prefix}::{}", t.id);
             id_remap.insert(t.id.clone(), ns_id.clone());
-            metas.push(MemberTargetMeta {
-                member_idx: m_idx,
-                xcodeproj_norm: xp_norm.clone(),
-                orig_target_id: t.id.clone(),
-                orig_product_ref_id: prod_refs.get(&t.id).cloned().flatten(),
-                namespaced_id: ns_id.clone(),
-                name: t.name.clone(),
-                product_name: t.product_name.clone(),
-                product_type: t.product_type.clone(),
-            });
+            metas.push(MemberTargetMeta::for_target(
+                m_idx,
+                &xp_norm,
+                t,
+                prod_refs.get(&t.id).cloned().flatten(),
+                ns_id.clone(),
+            ));
             if let Some(edges) = raw_edges.get(&t.id) {
                 raw_edges_by_ns_id.insert(ns_id, edges.clone());
             }
@@ -1079,92 +1227,16 @@ where
                     .collect();
             }
         }
+        remap_test_target_ids(&mut mproj.test_target_ids, &id_remap);
         parsed_members.push((xp_norm, mproj));
     }
 
-    let mut targets_with_unresolved_proxy: BTreeSet<(usize, String)> = BTreeSet::new();
-    for (m_idx, (_, mproj)) in parsed_members.iter_mut().enumerate() {
-        for t in &mut mproj.targets {
-            let Some(edges) = raw_edges_by_ns_id.get(&t.id) else {
-                continue;
-            };
-            for edge in edges {
-                let matched = metas.iter().find(|cand| {
-                    if cand.member_idx == m_idx {
-                        return false;
-                    }
-                    if let Some(ref portal) = edge.portal_xcodeproj {
-                        let portal_match =
-                            paths_refer_to_same_xcodeproj(&cand.xcodeproj_norm, portal)
-                                || (cand.xcodeproj_norm.file_name() == portal.file_name()
-                                    && metas
-                                        .iter()
-                                        .filter(|m| {
-                                            m.xcodeproj_norm.file_name() == portal.file_name()
-                                        })
-                                        .map(|m| &m.xcodeproj_norm)
-                                        .collect::<BTreeSet<_>>()
-                                        .len()
-                                        == 1);
-                        if !portal_match {
-                            return false;
-                        }
-                        if let Some(ref rid) = edge.remote_id
-                            && (&cand.orig_target_id == rid
-                                || cand.orig_product_ref_id.as_ref() == Some(rid))
-                        {
-                            return true;
-                        }
-                        if let Some(ref rname) = edge.remote_name
-                            && (&cand.name == rname || &cand.product_name == rname)
-                        {
-                            return true;
-                        }
-                        if let Some(ref pfn) = edge.product_file_name
-                            && cand.matches_product_filename(pfn)
-                        {
-                            return true;
-                        }
-                        false
-                    } else if let Some(ref pfn) = edge.product_file_name {
-                        cand.matches_product_filename(pfn)
-                    } else {
-                        false
-                    }
-                });
-                if let Some(up) = matched {
-                    if !t.dependency_target_ids.contains(&up.namespaced_id) {
-                        t.dependency_target_ids.push(up.namespaced_id.clone());
-                    }
-                    if let Some(ref copy_files_dst) = edge.copy_files_dst {
-                        apply_cross_project_copy_files_edge(
-                            t,
-                            up,
-                            copy_files_dst,
-                            &mut mproj.unsupported_inputs,
-                        );
-                    }
-                    if up.product_type == "com.apple.product-type.framework" {
-                        t.system_frameworks
-                            .retain(|fw| fw != &up.product_name && fw != &up.name);
-                    } else if matches!(
-                        up.product_type.as_str(),
-                        "com.apple.product-type.library.static"
-                            | "com.apple.product-type.library.dynamic"
-                    ) {
-                        let stripped = up
-                            .product_name
-                            .strip_prefix("lib")
-                            .unwrap_or(&up.product_name);
-                        t.system_libraries
-                            .retain(|lib| lib != stripped && lib != &up.product_name);
-                    }
-                } else if edge.emits_unsupported_marker {
-                    targets_with_unresolved_proxy.insert((m_idx, t.name.clone()));
-                }
-            }
-        }
-    }
+    let (targets_with_unresolved_proxy, ambiguous_edges) = link_cross_project_edges(
+        &mut parsed_members,
+        &metas,
+        &raw_edges_by_ns_id,
+        &confine_root,
+    );
 
     let primary_pbxproj_path = parsed_members[0].1.pbxproj_path.clone();
     let mut local_spm_packages = Vec::new();
@@ -1211,12 +1283,17 @@ where
         }
         all_targets.extend(mproj.targets.iter().cloned());
     }
+    merged_unsupported.extend(ambiguous_edges);
     let mut available_configurations: Vec<String> = Vec::new();
+    let mut test_target_ids: BTreeMap<String, String> = BTreeMap::new();
     for (_, mproj) in &parsed_members {
         for c in &mproj.available_configurations {
             if !available_configurations.contains(c) {
                 available_configurations.push(c.clone());
             }
+        }
+        for (tid, hid) in &mproj.test_target_ids {
+            test_target_ids.insert(tid.clone(), hid.clone());
         }
     }
     sync_group_roots.sort();
@@ -1233,5 +1310,27 @@ where
         recursive_header_roots,
         cocoapods_pods_root: None,
         available_configurations,
+        test_target_ids,
     })
 }
+
+fn remap_test_target_ids(
+    test_target_ids: &mut BTreeMap<String, String>,
+    id_remap: &BTreeMap<String, String>,
+) {
+    if test_target_ids.is_empty() {
+        return;
+    }
+    *test_target_ids = std::mem::take(test_target_ids)
+        .into_iter()
+        .filter_map(|(tid, hid)| {
+            let new_tid = id_remap.get(&tid)?.clone();
+            let new_hid = id_remap.get(&hid)?.clone();
+            Some((new_tid, new_hid))
+        })
+        .collect();
+}
+
+#[cfg(test)]
+#[path = "workspace_tests.rs"]
+mod tests;

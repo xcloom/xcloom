@@ -11,7 +11,7 @@
 use crate::output::Output;
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,17 +27,18 @@ use xcloom_canvas::matrix_act::{
     MatrixCellReport, MATRIX_FAILING_SEVERITY,
 };
 use xcloom_core::config::home_dir;
-use xcloom_sim::boot::{list_simulators, BootOptions};
+use xcloom_sim::boot::{list_simulators, sim_no_slim_env_enabled};
 use xcloom_sim::{
     default_duo_four_cell_matrix, ensure_matrix_probe_dylib_in_dir,
     execute_parallel_matrix_shards_with_cancel, format_device_type_short_name,
-    get_simulator_app_data_container, is_compact_device_type, list_active_leases,
-    plan_cell_captures, plan_parallel_matrix, run_matrix_sweep, runtime_device_type,
-    sim_install_app, CompactSimulatorInfo, MatrixCapturePolicy, MatrixCellCapture, MatrixCellSpec,
-    MatrixProbeClient, MatrixProbeDiscovery, MatrixRawCellCapture, MatrixShardRunner,
-    MatrixStateShard, MatrixSweepOptions, MatrixWindowGeometry, ParallelMatrixPlan,
-    ParallelMatrixPlanInput, ParallelMatrixTelemetry, SettleMode, SimLeaseGuard, SimLeaseTarget,
-    SlimPlanSummary, COMPACT_DEVICE_CLASS, DEFAULT_MATRIX_SETTLE_MS, DEFAULT_MAX_EFFECTIVE_WEIGHT,
+    get_simulator_app_data_container, group_matrix_cells_by_content_size, is_compact_device_type,
+    list_active_leases, plan_cell_captures, plan_parallel_matrix, run_matrix_sweep,
+    runtime_device_type, sim_install_app, CompactSimulatorInfo, MatrixCapturePolicy,
+    MatrixCellCapture, MatrixCellSpec, MatrixProbeClient, MatrixProbeDiscovery,
+    MatrixRawCellCapture, MatrixShardRunner, MatrixStateShard, MatrixSweepOptions,
+    MatrixWindowGeometry, ParallelMatrixPlan, ParallelMatrixPlanInput, ParallelMatrixTelemetry,
+    SettleMode, SimContentSizeGuard, SimLeaseGuard, SimLeaseTarget, SlimPlanSummary,
+    COMPACT_DEVICE_CLASS, DEFAULT_MATRIX_SETTLE_MS, DEFAULT_MAX_EFFECTIVE_WEIGHT,
     DEFAULT_MAX_HOST_LOAD, DEFAULT_MAX_PARALLEL_WORKERS, MATRIX_PROBE_DISCOVERY_FILENAME,
     MATRIX_SETTLE_QUIET_MS, SLIM_EFFECTIVE_WEIGHT, STOCK_EFFECTIVE_WEIGHT,
 };
@@ -65,13 +66,13 @@ pub struct MatrixArgs {
     /// Override `CFBundleIdentifier` read from `<app>/Info.plist`
     #[arg(long = "bundle-id")]
     pub bundle_id: Option<String>,
-    /// Accessibility identifier or element label to tap before capturing (repeatable for multi-step flows: `--tap A --tap B`)
+    /// Accessibility identifier or element label to tap before capturing (repeatable for multi-step flows: `--tap A --tap B`; replayed per Dynamic Type content-size relaunch group under `auto`/`screen` capture)
     #[arg(long)]
     pub tap: Vec<String>,
-    /// Optional deep link URL opened via `simctl openurl` after app launch and before `--tap` / capture
+    /// Optional deep link URL opened via `simctl openurl` after app launch and before `--tap` / capture (replayed per Dynamic Type content-size relaunch group under `auto`/`screen` capture)
     #[arg(long = "open-url", value_name = "URL")]
     pub open_url: Option<String>,
-    /// Optional accessibility identifier or element label to wait for before capturing
+    /// Optional accessibility identifier or element label to wait for before capturing (replayed per Dynamic Type content-size relaunch group under `auto`/`screen` capture)
     #[arg(long = "wait-for", value_name = "SELECTOR")]
     pub wait_for: Option<String>,
     /// Argument passed to the app at launch (repeatable, e.g. `--launch-arg=-skip-onboarding`)
@@ -521,6 +522,8 @@ pub struct MatrixCommandReport {
     pub devices_index_json: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_audit: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_size_sync_timed_out: bool,
     pub cells: Vec<MatrixCellReport>,
 }
 
@@ -709,7 +712,9 @@ pub use xcloom_sim::resolve_app_bundle_id;
 
 fn generate_runner_token() -> String {
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut raw)
+        .expect("OS CSPRNG failed");
     hex::encode(raw)
 }
 
@@ -780,7 +785,7 @@ impl ParallelCancelContext {
 /// Resolve whether simulator booting runs in slim mode (`1/3` waterline weight) vs stock mode
 /// (`1.0` waterline weight), honoring `XCLOOM_SIM_NO_SLIM=1`.
 pub(crate) fn resolve_effective_sim_slim() -> Result<bool> {
-    Ok(BootOptions::from_env(true, false)?.slim)
+    Ok(!sim_no_slim_env_enabled())
 }
 
 /// Validate `--parallel` bounds before starting slow build or worktree steps.
@@ -1184,6 +1189,19 @@ pub(crate) struct SimMatrixCapture {
     pub(crate) action_performed: bool,
     pub(crate) action_summary: Option<String>,
     pub(crate) settle_waited_ms: u64,
+    pub(crate) content_size_sync_timed_out: bool,
+}
+
+struct SingleLaunchMatrixGroupCtx<'a> {
+    udid: &'a str,
+    bundle_id: &'a str,
+    probe_dylib_path: &'a Path,
+    seed: Option<&'a str>,
+    open_url: Option<&'a str>,
+    taps: &'a [String],
+    wait_for: Option<&'a str>,
+    settings: &'a MatrixCaptureSettings,
+    cancel: &'a AtomicBool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1203,7 +1221,6 @@ pub(crate) async fn run_matrix_capture_on_sim(
     if cancel.load(Ordering::Acquire) {
         bail!("matrix capture canceled before app install on {udid}");
     }
-    let mut app_guard = xcloom_sim::SimAppRunGuard::new(udid.to_string(), bundle_id.to_string());
 
     sim_install_app(udid, app_path)
         .with_context(|| format!("installing {} onto simulator {udid}", app_path.display()))?;
@@ -1211,6 +1228,115 @@ pub(crate) async fn run_matrix_capture_on_sim(
     if cancel.load(Ordering::Acquire) {
         bail!("matrix capture canceled after app install on {udid}");
     }
+
+    let groups = group_matrix_cells_by_content_size(cells, settings.sweep.policy);
+    let mut content_size_guard = if settings.sweep.policy != MatrixCapturePolicy::Offscreen {
+        let udid_owned = udid.to_string();
+        Some(
+            tokio::task::spawn_blocking(move || SimContentSizeGuard::new(udid_owned))
+                .await
+                .context("joining simulator content_size reader")?,
+        )
+    } else {
+        None
+    };
+
+    let mut ordered_cells: Vec<Option<MatrixRawCellCapture>> = vec![None; cells.len()];
+    let mut action_performed = false;
+    let mut action_summary: Option<String> = None;
+    let mut settle_waited_ms = 0u64;
+    let mut content_size_sync_timed_out = false;
+    let group_ctx = SingleLaunchMatrixGroupCtx {
+        udid,
+        bundle_id,
+        probe_dylib_path,
+        seed,
+        open_url,
+        taps,
+        wait_for,
+        settings,
+        cancel,
+    };
+
+    let run_res: Result<()> = async {
+        for (target_content_size, group_entries) in groups {
+            if cancel.load(Ordering::Acquire) {
+                bail!(
+                    "matrix capture canceled before content_size group '{target_content_size}' on {udid}"
+                );
+            }
+            if let Some(mut guard) = content_size_guard.take() {
+                let target_owned = target_content_size.clone();
+                let (guard, set_res) = tokio::task::spawn_blocking(move || {
+                    let res = guard.set(&target_owned);
+                    (guard, res)
+                })
+                .await
+                .context("joining simulator content_size update")?;
+                content_size_guard = Some(guard);
+                let applied = set_res.with_context(|| {
+                    format!("setting simulator {udid} content_size to '{target_content_size}'")
+                })?;
+                if !applied {
+                    content_size_sync_timed_out = true;
+                }
+            }
+            let group_cells: Vec<MatrixCellSpec> =
+                group_entries.iter().map(|(_, c)| c.clone()).collect();
+            let cap = run_single_launch_matrix_group(&group_ctx, &group_cells).await?;
+            action_performed |= cap.action_performed;
+            if action_summary.is_none() {
+                action_summary = cap.action_summary;
+            }
+            settle_waited_ms += cap.settle_waited_ms;
+            content_size_sync_timed_out |= cap.content_size_sync_timed_out;
+            for ((orig_idx, _), captured) in group_entries.into_iter().zip(cap.cells) {
+                ordered_cells[orig_idx] = Some(captured);
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let restore_res = if let Some(mut guard) = content_size_guard {
+        tokio::task::spawn_blocking(move || guard.restore())
+            .await
+            .context("joining simulator content_size restore")?
+    } else {
+        Ok(())
+    };
+    run_res?;
+    restore_res.context("restoring simulator content_size after matrix capture")?;
+
+    let final_cells = ordered_cells
+        .into_iter()
+        .map(|c| c.context("matrix capture missing expected cell"))
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(SimMatrixCapture {
+        cells: final_cells,
+        action_performed,
+        action_summary,
+        settle_waited_ms,
+        content_size_sync_timed_out,
+    })
+}
+
+async fn run_single_launch_matrix_group(
+    ctx: &SingleLaunchMatrixGroupCtx<'_>,
+    cells: &[MatrixCellSpec],
+) -> Result<SimMatrixCapture> {
+    let udid = ctx.udid;
+    let bundle_id = ctx.bundle_id;
+    let probe_dylib_path = ctx.probe_dylib_path;
+    let seed = ctx.seed;
+    let open_url = ctx.open_url;
+    let taps = ctx.taps;
+    let wait_for = ctx.wait_for;
+    let settings = ctx.settings;
+    let cancel = ctx.cancel;
+
+    let mut app_guard = xcloom_sim::SimAppRunGuard::new(udid.to_string(), bundle_id.to_string());
 
     if let Some(seed_name) = seed.map(str::trim).filter(|s| !s.is_empty()) {
         let store = xcloom_sim::snapshot::SimSnapshotStore::open_default()?;
@@ -1243,20 +1369,39 @@ pub(crate) async fn run_matrix_capture_on_sim(
     }
 
     let runner_token = generate_runner_token();
-    let launch_out = xcloom_core::simctl_runner::SimctlCommand::launch(udid, bundle_id)
-        .args(&settings.launch_args)
-        .env("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", &injected_dylib)
-        .env("SIMCTL_CHILD_XCLOOM_MATRIX_PORT", "0")
-        .env("SIMCTL_CHILD_XCLOOM_MATRIX_READY_FILE", &disc_file)
-        .env("SIMCTL_CHILD_XCLOOM_RUNNER_TOKEN", &runner_token)
-        .output()
-        .with_context(|| format!("launching {bundle_id} with matrix probe on {udid}"))?;
-    if !launch_out.status.success() {
-        bail!(
-            "simctl launch {bundle_id} failed on {udid}: {}",
-            String::from_utf8_lossy(&launch_out.stderr).trim()
-        );
-    }
+    let launch_udid = udid.to_string();
+    let launch_bid = bundle_id.to_string();
+    let launch_args = settings.launch_args.clone();
+    let launch_env = vec![
+        (
+            "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES".to_string(),
+            injected_dylib.to_string_lossy().into_owned(),
+        ),
+        (
+            "SIMCTL_CHILD_XCLOOM_MATRIX_PORT".to_string(),
+            "0".to_string(),
+        ),
+        (
+            "SIMCTL_CHILD_XCLOOM_MATRIX_READY_FILE".to_string(),
+            disc_file.to_string_lossy().into_owned(),
+        ),
+        (
+            "SIMCTL_CHILD_XCLOOM_RUNNER_TOKEN".to_string(),
+            runner_token.clone(),
+        ),
+    ];
+    tokio::task::spawn_blocking(move || {
+        xcloom_sim::sim_launch_app_with_terminate(
+            &launch_udid,
+            &launch_bid,
+            &launch_args,
+            &launch_env,
+            true,
+        )
+    })
+    .await
+    .context("joining simulator launch worker")?
+    .with_context(|| format!("launching {bundle_id} with matrix probe on {udid}"))?;
 
     let mut poll = tokio::time::interval(Duration::from_millis(80));
     let mut ready: Option<(MatrixProbeClient, Value)> = None;
@@ -1417,6 +1562,7 @@ pub(crate) async fn run_matrix_capture_on_sim(
         action_performed,
         action_summary,
         settle_waited_ms: sweep.settle_waited_ms,
+        content_size_sync_timed_out: sweep.content_size_sync_timed_out,
     })
 }
 
@@ -1445,6 +1591,7 @@ struct ParallelSimMatrixRunner {
     action_info: std::sync::Mutex<(bool, Option<String>)>,
     /// Longest settle time spent by any shard.
     settle_waited_ms: AtomicU64,
+    content_size_sync_timed_out: AtomicBool,
 }
 
 impl MatrixShardRunner for ParallelSimMatrixRunner {
@@ -1522,6 +1669,10 @@ impl MatrixShardRunner for ParallelSimMatrixRunner {
         })?;
         self.settle_waited_ms
             .fetch_max(capture.settle_waited_ms, Ordering::AcqRel);
+        if capture.content_size_sync_timed_out {
+            self.content_size_sync_timed_out
+                .store(true, Ordering::Release);
+        }
         if capture.action_performed
             && let Ok(mut act) = self.action_info.lock()
         {
@@ -1675,13 +1826,19 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
                     .map(|c| c.scheme.trim())
                     .filter(|s| !s.is_empty())
             });
+        let confine_root = crate::devux::run_helpers::resolve_cli_confine_root(
+            &repo_real,
+            container_path.as_deref(),
+            vcfg.as_ref(),
+            false,
+        );
         let effective_configuration = crate::devux::run_helpers::resolve_cli_configuration(
             opts.configuration.as_deref().unwrap_or(""),
             vcfg.as_ref(),
             container_path.as_deref(),
             scheme_hint,
             "build",
-            Some(&repo_real),
+            Some(&confine_root),
         );
         let build_res = run_local_pipeline(LocalBuildOptions {
             repo_dir: repo_real.clone(),
@@ -1780,6 +1937,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
         let mut action_performed = false;
         let mut action_summary = None;
         let mut settle_waited_ms = 0u64;
+        let mut content_size_sync_timed_out = false;
         let mut all_ok = true;
 
         for (idx, dev_query) in opts.devices.iter().enumerate() {
@@ -1842,6 +2000,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
                 action_summary = dev_cap.action_summary.clone();
             }
             settle_waited_ms = settle_waited_ms.max(dev_cap.settle_waited_ms);
+            content_size_sync_timed_out |= dev_cap.content_size_sync_timed_out;
             if first_sim_info.is_none() {
                 first_sim_info = Some(MatrixSimulatorInfo {
                     udid: dev_udid.clone(),
@@ -1976,6 +2135,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             device_facets,
             devices_index_json,
             cloud_audit: None,
+            content_size_sync_timed_out,
             cells: act_resp.cells,
         });
     }
@@ -2044,6 +2204,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
         mut action_performed,
         mut action_summary,
         mut settle_waited_ms,
+        mut content_size_sync_timed_out,
         parallel_telemetry,
     ) = if main_specs.is_empty() {
         (
@@ -2055,6 +2216,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             false,
             None,
             0u64,
+            false,
             None,
         )
     } else if parallel_plan.actual_workers > 1 {
@@ -2078,11 +2240,12 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             leased_info: std::sync::Mutex::new(None),
             action_info: std::sync::Mutex::new((false, None)),
             settle_waited_ms: AtomicU64::new(0),
+            content_size_sync_timed_out: AtomicBool::new(false),
         };
         let plan_clone = parallel_plan.clone();
         let cancel_flag = Arc::clone(&cancel_ctx.cancel);
         let worker_guard = cancel_ctx.track_worker();
-        let (outcome, leased, act_performed, act_summary, waited) =
+        let (outcome, leased, act_performed, act_summary, waited, cs_timed_out) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let _worker_guard = worker_guard;
                 let outcome =
@@ -2108,7 +2271,15 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
                     .map(|g| g.clone())
                     .unwrap_or((false, None));
                 let waited = runner.settle_waited_ms.load(Ordering::Acquire);
-                Ok((outcome, leased, act_performed, act_summary, waited))
+                let cs_timed_out = runner.content_size_sync_timed_out.load(Ordering::Acquire);
+                Ok((
+                    outcome,
+                    leased,
+                    act_performed,
+                    act_summary,
+                    waited,
+                    cs_timed_out,
+                ))
             })
             .await
             .context("joining parallel matrix worker coordinator")??;
@@ -2128,6 +2299,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             act_performed,
             act_summary,
             waited,
+            cs_timed_out,
             Some(outcome.telemetry),
         )
     } else {
@@ -2172,6 +2344,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             capture.action_performed,
             capture.action_summary,
             capture.settle_waited_ms,
+            capture.content_size_sync_timed_out,
             None,
         )
     };
@@ -2217,6 +2390,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
             action_summary = compact_capture.action_summary;
         }
         settle_waited_ms = settle_waited_ms.max(compact_capture.settle_waited_ms);
+        content_size_sync_timed_out |= compact_capture.content_size_sync_timed_out;
         compact_out = compact_indexed
             .iter()
             .map(|(i, _)| *i)
@@ -2232,6 +2406,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
         action_performed,
         action_summary,
         settle_waited_ms,
+        content_size_sync_timed_out,
     };
 
     let out_opt = opts.out.clone();
@@ -2280,6 +2455,7 @@ pub(crate) async fn execute_standalone_matrix_with_cancel(
         device_facets: Vec::new(),
         devices_index_json: None,
         cloud_audit: None,
+        content_size_sync_timed_out: capture.content_size_sync_timed_out,
         cells: act_resp.cells,
     })
 }
@@ -3039,6 +3215,7 @@ mod tests {
             device_facets: Vec::new(),
             devices_index_json: None,
             cloud_audit: None,
+            content_size_sync_timed_out: false,
             cells: resp.cells,
         };
         let human = format_matrix_human_summary(&report);
@@ -3273,5 +3450,21 @@ mod tests {
         assert!(explicit.devices.is_empty());
         assert_eq!(explicit.states.as_deref(), Some("duo"));
         assert_eq!(explicit.effective_taps(), vec!["Continue"]);
+    }
+
+    #[test]
+    fn resolve_effective_sim_slim_honors_no_slim_via_canonical_helper() {
+        let mut env = xcloom_test_support::EnvGuard::new();
+        env.set("XCLOOM_SIM_NO_SLIM", "1");
+        env.set(
+            "XCLOOM_SIM_BOOT_CMD",
+            "[\"/nonexistent/missing-placeholder\"]",
+        );
+        assert!(
+            !resolve_effective_sim_slim().unwrap(),
+            "XCLOOM_SIM_NO_SLIM=1 must disable slim via sim_no_slim_env_enabled even with invalid boot hook"
+        );
+        env.remove("XCLOOM_SIM_NO_SLIM");
+        assert!(resolve_effective_sim_slim().unwrap());
     }
 }

@@ -45,6 +45,9 @@ pub(in crate::direct_macos) struct SwiftIncState {
     /// `.o` files written or restored by the previous 2-pass `swift-frontend` build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(in crate::direct_macos) obj_stamps: BTreeMap<String, LocalObjStamp>,
+    /// 3D [`BuildVariantId`] recorded when this incremental state was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::direct_macos) variant_id: Option<String>,
 }
 
 pub(super) fn whole_target_cas_entry(cache_dir: &Path, bucket: &str, whole_key: &str) -> PathBuf {
@@ -308,7 +311,7 @@ pub(super) fn build_and_save_swift_target_snapshot(
     let csts: Vec<Option<SwiftFileCstSummary>> = swift_abs_paths
         .par_iter()
         .map(|p| {
-            fs::read_to_string(p)
+            SwiftSourceReader::read_utf8(p)
                 .ok()
                 .and_then(|s| extract_swift_file_cst_summary(&s))
         })
@@ -704,6 +707,7 @@ where
         diagnostics: target_diagnostics,
         frontend_2pass_env_hex,
         obj_stamps,
+        variant_id: Some(ctx.variant().id().to_string()),
     };
     write_state_json_atomic(&inputs.state_path, &serde_json::to_string(&new_state)?)?;
 
@@ -909,8 +913,8 @@ pub(super) fn compute_target_env_key(
         eh.update(hn.as_bytes());
     }
     eh.update(b"\0");
-    for f in &inputs.base_flags {
-        eh.update(normalizer.normalize_flag_arg(f).as_bytes());
+    for f in normalizer.normalize_flag_argv(&inputs.base_flags) {
+        eh.update(f.as_bytes());
         eh.update(b"\0");
     }
     for md in &inputs.macro_digests {

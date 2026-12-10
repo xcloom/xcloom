@@ -106,14 +106,104 @@ fn verify_product_records_cross_version(records: &[super::xcspec::ParsedRecord])
     }
 }
 
-fn verify_tool_options_cross_version(opts: &[super::xcspec::ParsedToolOption]) {
+fn verify_tool_options_cross_version(specs: &super::xcspec::ParsedToolSpecs) {
     use std::collections::BTreeSet;
-    assert!(opts.len() > 300, "only {} tool options read", opts.len());
+    let opts = &specs.options;
+    let blocks = &specs.blocks;
+    assert!(opts.len() > 400, "only {} tool options read", opts.len());
+    assert!(
+        blocks.len() >= 10,
+        "only {} tool spec blocks read",
+        blocks.len()
+    );
     let tools: BTreeSet<&str> = opts.iter().map(|o| o.tool.as_str()).collect();
-    for required_tool in ["Clang", "Swift", "Ld", "Libtool"] {
+    for required_tool in [
+        "Clang",
+        "Swift",
+        "Ld",
+        "Libtool",
+        "AssetCatalogCompiler",
+        "MetalCompiler",
+        "MetalLinker",
+    ] {
         assert!(
             tools.contains(required_tool),
             "installed Xcode tool options missing tool '{required_tool}'"
+        );
+    }
+    for o in opts {
+        assert_eq!(
+            o.rule_hash.len(),
+            super::xcspec::RULE_HASH_HEX_LEN,
+            "unexpected rule_hash length for {}: {:?}",
+            o.name,
+            o.rule_hash
+        );
+        assert!(
+            o.rule_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "non-hex rule_hash for {}: {:?}",
+            o.name,
+            o.rule_hash
+        );
+    }
+    for b in blocks {
+        assert_eq!(
+            b.header_hash.len(),
+            super::xcspec::RULE_HASH_HEX_LEN,
+            "unexpected header_hash length for {} ({}): {:?}",
+            b.tool,
+            b.identifier,
+            b.header_hash
+        );
+        assert!(
+            b.header_hash
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "non-hex header_hash for {} ({}): {:?}",
+            b.tool,
+            b.identifier,
+            b.header_hash
+        );
+    }
+    let live_blocks: BTreeSet<(&str, &str, &str)> = blocks
+        .iter()
+        .map(|b| (b.tool.as_str(), b.identifier.as_str(), b.domain.as_str()))
+        .collect();
+    for required_block in [
+        ("Swift", "com.apple.xcode.tools.swift.compiler", ""),
+        ("Clang", "com.apple.compilers.llvm.clang.1_0", ""),
+        ("Ld", "com.apple.pbx.linkers.ld", ""),
+        ("Ld", "com.apple.pbx.linkers.ld", "embedded-simulator"),
+        ("Libtool", "com.apple.pbx.linkers.libtool", ""),
+        ("Libtool", "com.apple.pbx.linkers.libtool", "darwin"),
+        (
+            "AssetCatalogCompiler",
+            "com.apple.compilers.assetcatalog",
+            "darwin",
+        ),
+        (
+            "AssetCatalogCompiler",
+            "com.apple.compilers.assetcatalog",
+            "watchos-shared",
+        ),
+        (
+            "AssetCatalogCompiler",
+            "com.apple.compilers.assetcatalog",
+            "appletvos-shared",
+        ),
+        (
+            "AssetCatalogCompiler",
+            "com.apple.compilers.assetcatalog",
+            "xros-shared",
+        ),
+        ("MetalCompiler", "com.apple.compilers.metal", "darwin"),
+        ("MetalLinker", "com.apple.compilers.metal-linker", "darwin"),
+    ] {
+        assert!(
+            live_blocks.contains(&required_block),
+            "installed Xcode spec blocks missing core/domain block {required_block:?}"
         );
     }
     let live_keys: BTreeSet<(&str, &str)> = opts
@@ -123,11 +213,40 @@ fn verify_tool_options_cross_version(opts: &[super::xcspec::ParsedToolOption]) {
     for required in [
         ("ALL_OTHER_LDFLAGS", "Ld"),
         ("ALL_OTHER_LIBTOOLFLAGS", "Libtool"),
+        ("LIBTOOL_DEPLOYMENT_TARGET", "Libtool"),
+        ("LIBTOOL_NO_WARNING_FOR_NO_SYMBOLS", "Libtool"),
+        ("LD_ENTITLEMENTS_SECTION", "Ld"),
+        ("LD_ENTITLEMENTS_SECTION_DER", "Ld"),
         ("OTHER_SWIFT_FLAGS", "Swift"),
         ("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "Swift"),
         ("CLANG_ENABLE_MODULES", "Clang"),
         ("GCC_OPTIMIZATION_LEVEL", "Clang"),
         ("LD_RUNPATH_SEARCH_PATHS", "Ld"),
+        ("ASSETCATALOG_COMPILER_APPICON_NAME", "AssetCatalogCompiler"),
+        (
+            "ASSETCATALOG_COMPILER_COMPLICATION_NAME",
+            "AssetCatalogCompiler",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_LEADERBOARD_IDENTIFIER_PREFIX",
+            "AssetCatalogCompiler",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_FLATTENED_APP_ICON_PATH",
+            "AssetCatalogCompiler",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME",
+            "AssetCatalogCompiler",
+        ),
+        (
+            "ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE",
+            "AssetCatalogCompiler",
+        ),
+        ("MTL_MATH_MODE", "MetalCompiler"),
+        ("MTL_ENABLE_DEBUG_INFO", "MetalCompiler"),
+        ("MTLLINKER_FLAGS", "MetalLinker"),
+        ("MTLLINKER_INCLUDE_SOURCE", "MetalLinker"),
     ] {
         assert!(
             live_keys.contains(&required),
@@ -136,7 +255,7 @@ fn verify_tool_options_cross_version(opts: &[super::xcspec::ParsedToolOption]) {
     }
     let snap_keys: BTreeSet<(&str, &str)> = tool_options::TOOL_OPTIONS
         .iter()
-        .map(|(n, _, t)| (*n, *t))
+        .map(|(n, _, t, _, _)| (*n, *t))
         .collect();
     let shared = live_keys.intersection(&snap_keys).count();
     let min_shared = (live_keys.len() * 85) / 100;
@@ -327,14 +446,34 @@ fn stub_binary_paths_exist_in_the_installed_xcode() {
 }
 
 fn check_tool_options_snapshot(dd: &Path) {
-    use super::xcspec::{read_tool_options, render_tool_options};
-    let opts = read_tool_options(&spec_root(dd)).unwrap();
-    verify_tool_options_cross_version(&opts);
+    use super::xcspec::test_snapshot::{extract_rule_store_slice, render_rule_store_snapshot_json};
+    use super::xcspec::{read_tool_specs, render_tool_options};
+    let specs = read_tool_specs(&spec_root(dd)).unwrap();
+    verify_tool_options_cross_version(&specs);
     let build = xcode_build(dd);
-    let rendered = render_tool_options(&opts, &build);
+    let rendered = render_tool_options(&specs, &build);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/product_spec/tool_options.rs");
+    let mut layer_a_seeds: Vec<&str> = super::rule_eval::CERTIFIED_LAYER_A_ORDER_GROUPS
+        .iter()
+        .flat_map(|g| g.iter().copied())
+        .collect();
+    layer_a_seeds.extend([
+        "MTL_PREPROCESSOR_DEFINITIONS",
+        "MTL_LANGUAGE_REVISION_optgen",
+        "MTL_MATH_MODE",
+        "MTL_MATH_FP32_FUNCTIONS",
+        "MTL_ENABLE_MODULES",
+        "MTL_ENABLE_DEBUG_INFO",
+        "MTL_OPTIMIZATION_LEVEL",
+        "MTL_COMPILER_FLAGS",
+    ]);
+    let layer_a_slice = extract_rule_store_slice(&specs.rule_store, &layer_a_seeds);
+    let rendered_layer_a = render_rule_store_snapshot_json(&layer_a_slice);
+    let layer_a_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/product_spec/layer_a_test_snapshot.json");
     if std::env::var_os("XCLOOM_REGEN_PRODUCT_SPEC").is_some() {
         std::fs::write(&path, &rendered).unwrap();
+        std::fs::write(&layer_a_path, &rendered_layer_a).unwrap();
         return;
     }
     if tool_options::TOOL_OPTIONS_XCODE_BUILD != build && !strict_xcode_snapshot_check() {
@@ -343,9 +482,40 @@ fn check_tool_options_snapshot(dd: &Path) {
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         rendered,
-        "Xcode {build} compiler/linker options differ from tool_options.rs ({}); review and regenerate with XCLOOM_REGEN_PRODUCT_SPEC=1",
+        "Xcode {build} tool specifications differ from tool_options.rs ({}); review and regenerate with XCLOOM_REGEN_PRODUCT_SPEC=1",
         tool_options::TOOL_OPTIONS_XCODE_BUILD
     );
+    assert_eq!(
+        std::fs::read_to_string(&layer_a_path).unwrap(),
+        rendered_layer_a,
+        "Xcode {build} Layer A rule snapshot differs from layer_a_test_snapshot.json ({}); regenerate with XCLOOM_REGEN_PRODUCT_SPEC=1",
+        tool_options::TOOL_OPTIONS_XCODE_BUILD
+    );
+}
+
+#[test]
+fn spec_root_prefers_swiftbuild_ideplugin_then_xcbuild_then_swiftbuild_root() {
+    let td = tempfile::tempdir().unwrap();
+    let contents = td.path().join("Xcode.app/Contents");
+    let dd = contents.join("Developer");
+    let shared = contents.join("SharedFrameworks");
+    let swb_root = shared.join("SwiftBuild.framework");
+    let swb_ide = swb_root.join(
+        "Versions/A/PlugIns/SWBBuildService.bundle/Contents/PlugIns/XCBSpecifications.ideplugin",
+    );
+    let xcb_root = shared.join("XCBuild.framework");
+
+    // SwiftBuild-only (no ideplugin, no XCBuild): resolves to SwiftBuild.framework.
+    std::fs::create_dir_all(&swb_root).unwrap();
+    assert_eq!(spec_root(&dd), swb_root);
+
+    // XCBuild present without SwiftBuild ideplugin: prefers XCBuild.framework.
+    std::fs::create_dir_all(&xcb_root).unwrap();
+    assert_eq!(spec_root(&dd), xcb_root);
+
+    // SwiftBuild ideplugin present: prefers SwiftBuild's canonical ideplugin.
+    std::fs::create_dir_all(&swb_ide).unwrap();
+    assert_eq!(spec_root(&dd), swb_ide);
 }
 
 #[test]
@@ -381,4 +551,210 @@ fn capability_table_replaces_the_two_hand_written_lists() {
         Engine::Direct
     ));
     assert!(!supports_identifier("com.example.custom", Engine::Direct));
+}
+
+#[test]
+fn every_tool_option_condition_in_snapshot_parses_cleanly() {
+    let mut conditional_count = 0usize;
+    let mut condition_total = 0usize;
+    for &(name, _default, _tool, _hash, conditions) in tool_options::TOOL_OPTIONS {
+        if !conditions.is_empty() {
+            conditional_count += 1;
+        }
+        for cond in conditions {
+            condition_total += 1;
+            assert!(
+                condition::parses_cleanly(cond),
+                "snapshot condition on {name} failed to parse cleanly: {cond:?}"
+            );
+        }
+    }
+    assert!(
+        conditional_count >= 100,
+        "expected >= 100 conditional tool options in snapshot, got {conditional_count}"
+    );
+    assert!(
+        condition_total >= conditional_count,
+        "expected condition_total ({condition_total}) >= conditional_count ({conditional_count})"
+    );
+
+    let find = |key: &str| {
+        tool_options::TOOL_OPTIONS
+            .iter()
+            .find(|(n, ..)| *n == key)
+            .unwrap_or_else(|| panic!("missing {key} in TOOL_OPTIONS"))
+    };
+    assert_eq!(
+        find("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW").4,
+        &["$(CLANG_ADDRESS_SANITIZER)"]
+    );
+    assert_eq!(
+        find("CLANG_MODULES_AUTOLINK").4,
+        &["$(CLANG_ENABLE_MODULES)"]
+    );
+    // Multi-definition options where at least one command-line definition is unconditional, AND
+    // conditional options referenced outside `Condition` by another option (such as
+    // `CLANG_COVERAGE_MAPPING` referenced by `CLANG_COVERAGE_MAPPING_LINKER_ARGS`, or `SYSROOT`
+    // referenced by `CLANG_SYSROOT_LINKER_INPUT`), must record empty conditions so they stay active.
+    for uncond in [
+        "CLANG_INDEX_STORE_ENABLE",
+        "LIBRARY_SEARCH_PATHS",
+        "SDKROOT",
+        "CLANG_COVERAGE_MAPPING",
+        "SYSROOT",
+        "__INPUT_FILE_LIST_PATH__",
+    ] {
+        assert!(
+            find(uncond).4.is_empty(),
+            "{uncond} must stay unconditional: {:?}",
+            find(uncond).4
+        );
+    }
+}
+
+#[test]
+fn parse_tool_specs_merges_multi_definition_conditions_fail_closed() {
+    let swift = r#"(
+        {
+            Identifier = "com.example.swift";
+            Options = (
+                { Name = ONLY_COND; DefaultValue = NO; Condition = "$(GATE_A)"; CommandLineArgs = { YES = ("-a"); NO = (); }; },
+                { Name = MULTI_COND; DefaultValue = NO; Condition = "$(GATE_B)"; CommandLineArgs = { YES = ("-b"); NO = (); }; },
+                { Name = MIXED_COND; DefaultValue = NO; Condition = "$(GATE_C)"; CommandLineArgs = { YES = ("-c"); NO = (); }; },
+                { Name = HELPER_PLUS_COND; DefaultValue = NO; },
+                { Name = CROSS_REF_COND; DefaultValue = NO; Condition = "$(GATE_E)"; CommandLineArgs = { YES = ("-e"); NO = (); }; },
+            );
+        }
+    )"#;
+    let clang = r#"(
+        {
+            Identifier = "com.example.clang";
+            Options = (
+                { Name = MULTI_COND; DefaultValue = NO; Condition = "$(GATE_A)"; CommandLineArgs = { YES = ("-a"); NO = (); }; },
+                { Name = MIXED_COND; DefaultValue = NO; CommandLineArgs = { YES = ("-c2"); NO = (); }; },
+                { Name = HELPER_PLUS_COND; DefaultValue = NO; Condition = "$(GATE_D)"; CommandLineArgs = { YES = ("-d"); NO = (); }; },
+                { Name = CONSUMER_OPT; DefaultValue = "$(CROSS_REF_COND)"; CommandLineArgs = { YES = ("-f"); NO = (); }; },
+            );
+        }
+    )"#;
+    let empty = "()";
+    let p = Path::new("test.xcspec");
+    let mut inputs: Vec<(&Path, &str)> = vec![(p, empty); xcspec::TOOL_SPEC_FILES.len()];
+    inputs[0] = (p, swift);
+    inputs[1] = (p, clang);
+    let specs = xcspec::parse_tool_specs(inputs).unwrap();
+    let get = |name: &str| {
+        specs
+            .options
+            .iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .conditions
+            .clone()
+    };
+    assert_eq!(get("ONLY_COND"), vec!["$(GATE_A)"]);
+    // Sorted and deduplicated across blocks/tools.
+    assert_eq!(get("MULTI_COND"), vec!["$(GATE_A)", "$(GATE_B)"]);
+    // Mixed conditional + unconditional command-line definitions must fail closed (empty).
+    assert!(get("MIXED_COND").is_empty());
+    // Non-CLI helper definition without Condition does NOT erase the CLI definition's Condition.
+    assert_eq!(get("HELPER_PLUS_COND"), vec!["$(GATE_D)"]);
+    // A conditional option referenced outside `Condition` by another option must stay unconditional.
+    assert!(get("CROSS_REF_COND").is_empty());
+}
+
+#[test]
+fn product_type_defaults_cover_standalone_icon_behavior_and_odr() {
+    use ApplePlatform::*;
+
+    let clip_ios = resolve(
+        "com.apple.product-type.application.on-demand-install-capable",
+        Ios,
+    )
+    .unwrap();
+    assert_eq!(
+        clip_ios.effective_prop("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", Ios),
+        Some("none")
+    );
+    assert_eq!(
+        clip_ios.effective_prop("ENABLE_ON_DEMAND_RESOURCES", Ios),
+        Some("NO")
+    );
+
+    let app_ios = resolve("com.apple.product-type.application", Ios).unwrap();
+    assert_eq!(
+        app_ios.get("ENABLE_ON_DEMAND_RESOURCES"),
+        Some("$(__IS_NOT_MACOS)")
+    );
+    assert_eq!(
+        app_ios.effective_prop("ENABLE_ON_DEMAND_RESOURCES", Ios),
+        Some("YES")
+    );
+    assert_eq!(
+        app_ios.effective_prop("ENABLE_ON_DEMAND_RESOURCES", IosSimulator),
+        Some("YES")
+    );
+    let app_mac = resolve("com.apple.product-type.application", MacOs).unwrap();
+    assert_eq!(
+        app_mac.effective_prop("ENABLE_ON_DEMAND_RESOURCES", MacOs),
+        Some("NO")
+    );
+
+    let ext_ios = resolve("com.apple.product-type.app-extension", Ios).unwrap();
+    assert_eq!(
+        ext_ios.effective_prop("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", Ios),
+        Some("all")
+    );
+    // App Extension inherits from bundle (not application), so it leaves
+    // ENABLE_ON_DEMAND_RESOURCES to AssetCatalogCompiler.xcspec's default `NO`.
+    assert_eq!(
+        ext_ios.effective_prop("ENABLE_ON_DEMAND_RESOURCES", Ios),
+        None
+    );
+
+    let msg_ext = resolve("com.apple.product-type.app-extension.messages", Ios).unwrap();
+    assert_eq!(
+        msg_ext.effective_prop("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", Ios),
+        Some("default")
+    );
+}
+
+#[test]
+fn parse_tool_specs_classifies_blocks_by_identifier_before_filename() {
+    let empty_block = "()";
+    let watch_with_ld = r#"(
+        {
+            Type = Linker;
+            Identifier = com.apple.pbx.linkers.ld;
+            _Domain = watchos-shared;
+            Options = (
+                {
+                    Name = WATCH_LD_CUSTOM_FLAG;
+                    Type = String;
+                    CommandLineFlag = "-watch_ld_custom";
+                }
+            );
+        }
+    )"#;
+    let inputs: Vec<(&Path, &str)> = xcspec::TOOL_SPEC_FILES
+        .iter()
+        .map(|name| {
+            let text = if *name == "watchOSShared.xcspec" {
+                watch_with_ld
+            } else {
+                empty_block
+            };
+            (Path::new(*name), text)
+        })
+        .collect();
+    let parsed = xcspec::parse_tool_specs(inputs).unwrap();
+    let opt = parsed
+        .options
+        .iter()
+        .find(|o| o.name == "WATCH_LD_CUSTOM_FLAG")
+        .expect("option from watchOSShared.xcspec Ld block must be parsed");
+    assert_eq!(
+        opt.tool, "Ld",
+        "block with Identifier com.apple.pbx.linkers.ld inside watchOSShared.xcspec must classify as Ld, not AssetCatalogCompiler"
+    );
 }

@@ -814,22 +814,32 @@ fn normalize_rel_posix(rel: &Path) -> String {
         .join("/")
 }
 
-fn sha256_file_hex(path: &Path) -> Result<(u64, String)> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        hasher.update(&buf[..n]);
+/// Maximum directory recursion depth permitted while hashing a simulator snapshot tree.
+const MAX_SNAPSHOT_TREE_DEPTH: usize = 64;
+
+struct CountingReader<R> {
+    inner: R,
+    bytes: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
     }
-    Ok((total, hex::encode(hasher.finalize())))
+}
+
+fn sha256_file_hex(path: &Path) -> Result<(u64, String)> {
+    let (file, _) = xcloom_core::fs_safe::open_bounded_regular_file(path, None, None)
+        .map_err(|e| e.into_anyhow("snapshot file", path, None, None))?;
+    let mut reader = CountingReader {
+        inner: file,
+        bytes: 0,
+    };
+    let digest = xcloom_core::sha256_reader_hex(&mut reader)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok((reader.bytes, digest))
 }
 
 struct SnapshotTreeStats {
@@ -842,6 +852,7 @@ fn hash_tree_rec(
     root: &Path,
     prefix_label: &str,
     rel_prefix: &Path,
+    depth: usize,
     hasher: &mut Sha256,
     total_bytes: &mut u64,
     file_count: &mut usize,
@@ -851,6 +862,12 @@ fn hash_tree_rec(
     } else {
         root.join(rel_prefix)
     };
+    if depth >= MAX_SNAPSHOT_TREE_DEPTH {
+        bail!(
+            "snapshot tree '{}' is nested deeper than {MAX_SNAPSHOT_TREE_DEPTH} directories",
+            dir.display()
+        );
+    }
     let mut entries: Vec<_> = fs::read_dir(&dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -881,7 +898,15 @@ fn hash_tree_rec(
             hasher.update(b"/");
             hasher.update(norm.as_bytes());
             hasher.update(b"\n");
-            hash_tree_rec(root, prefix_label, &rel, hasher, total_bytes, file_count)?;
+            hash_tree_rec(
+                root,
+                prefix_label,
+                &rel,
+                depth + 1,
+                hasher,
+                total_bytes,
+                file_count,
+            )?;
         } else if ft.is_file() {
             let (len, file_hash) = sha256_file_hex(&full)?;
             *total_bytes += len;
@@ -916,6 +941,7 @@ fn compute_snapshot_tree_stats(
         data_dir,
         "data",
         Path::new(""),
+        0,
         &mut hasher,
         &mut total_bytes,
         &mut file_count,
@@ -925,6 +951,7 @@ fn compute_snapshot_tree_stats(
             kc_dir,
             "keychain",
             Path::new(""),
+            0,
             &mut hasher,
             &mut total_bytes,
             &mut file_count,
@@ -3050,5 +3077,77 @@ mod tests {
         );
         assert_eq!(val["snapshots"].as_array().map(Vec::len), Some(1));
         assert_eq!(val["snapshots"][0]["name"], serde_json::json!("ux_n0"));
+    }
+
+    #[test]
+    fn compute_snapshot_tree_stats_bounds_depth_and_hashes_deep_tree_on_small_stack() {
+        let td = tempfile::tempdir().unwrap();
+        let deep_root = td.path().join("deep");
+        fs::create_dir_all(&deep_root).unwrap();
+
+        let payload = b"snapshot-leaf-payload-across-64-levels";
+        let leaf_hex = xcloom_core::sha256_reader_hex(&payload[..]).unwrap();
+
+        // Build `MAX_SNAPSHOT_TREE_DEPTH - 1` nested subdirectories so the leaf file is hashed at
+        // depth `MAX_SNAPSHOT_TREE_DEPTH - 1` (the deepest allowed level).
+        let mut cur = deep_root.clone();
+        let mut expected_hasher = Sha256::new();
+        let mut rel_parts = Vec::new();
+        for lvl in 0..(MAX_SNAPSHOT_TREE_DEPTH - 1) {
+            let name = format!("d{lvl:02}");
+            cur = cur.join(&name);
+            fs::create_dir(&cur).unwrap();
+            rel_parts.push(name);
+            let norm = rel_parts.join("/");
+            expected_hasher.update(b"D\0data/");
+            expected_hasher.update(norm.as_bytes());
+            expected_hasher.update(b"\n");
+        }
+        let leaf_path = cur.join("leaf.bin");
+        fs::write(&leaf_path, payload).unwrap();
+        rel_parts.push("leaf.bin".to_string());
+        let leaf_norm = rel_parts.join("/");
+        expected_hasher.update(b"F\0data/");
+        expected_hasher.update(leaf_norm.as_bytes());
+        expected_hasher.update(b"\0");
+        expected_hasher.update(payload.len().to_string().as_bytes());
+        expected_hasher.update(b"\0");
+        expected_hasher.update(leaf_hex.as_bytes());
+        expected_hasher.update(b"\n");
+        let expected_digest = hex::encode(expected_hasher.finalize());
+
+        // Verify both the 64-directory depth cap and matching digest on a 2 MiB stack thread
+        // (confirming heap-buffered SHA-256 works cleanly across MAX_SNAPSHOT_TREE_DEPTH frames).
+        let deep_for_ok = deep_root.clone();
+        let stats = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || compute_snapshot_tree_stats(&deep_for_ok, None))
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("depth MAX_SNAPSHOT_TREE_DEPTH - 1 must succeed");
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.total_bytes, payload.len() as u64);
+        assert_eq!(stats.digest_sha256, expected_digest);
+
+        // One more nested directory crosses `MAX_SNAPSHOT_TREE_DEPTH` and must fail closed.
+        let too_deep = cur.join("too_deep");
+        fs::create_dir(&too_deep).unwrap();
+        let deep_for_err = deep_root.clone();
+        let err = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || compute_snapshot_tree_stats(&deep_for_err, None))
+            .unwrap()
+            .join()
+            .unwrap()
+            .err()
+            .expect("depth >= MAX_SNAPSHOT_TREE_DEPTH must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!(
+                "nested deeper than {MAX_SNAPSHOT_TREE_DEPTH} directories"
+            )),
+            "expected depth-cap error, got: {msg}"
+        );
     }
 }

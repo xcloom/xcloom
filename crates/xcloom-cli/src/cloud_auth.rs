@@ -149,6 +149,7 @@ const QUOTA_EXCEEDED_CODE: &str = "quota_exceeded";
 const ACCOUNT_SUSPENDED_CODE: &str = "account_suspended";
 const CAS_QUOTA_EXCEEDED_CODE: &str = "cas_quota_exceeded";
 const PREVIEW_QUOTA_EXCEEDED_CODE: &str = "preview_quota_exceeded";
+const INSUFFICIENT_SCOPE_CODE: &str = "insufficient_scope";
 const AUDIT_QUOTA_EXCEEDED_CODE: &str = "audit_quota_exceeded";
 const GLOBAL_DAILY_BUDGET_EXHAUSTED_CODE: &str = "global_daily_budget_exhausted";
 const PASSTHROUGH_REFUSAL_CODES: &[&str] = &[
@@ -156,7 +157,6 @@ const PASSTHROUGH_REFUSAL_CODES: &[&str] = &[
     QUOTA_EXCEEDED_CODE,
     ACCOUNT_SUSPENDED_CODE,
     CAS_QUOTA_EXCEEDED_CODE,
-    PREVIEW_QUOTA_EXCEEDED_CODE,
     AUDIT_QUOTA_EXCEEDED_CODE,
     GLOBAL_DAILY_BUDGET_EXHAUSTED_CODE,
 ];
@@ -253,6 +253,40 @@ pub(crate) fn classify_cloud_coded_error(
                 detail_clean.to_string()
             },
         )),
+        PREVIEW_QUOTA_EXCEEDED_CODE => {
+            let why = if detail_clean.is_empty() {
+                "monthly preview limit reached; drop `--persist` and run `xcloom preview --tunnel cloudflare` to serve OTA installs via a local cloudflared tunnel without using hosted preview quota"
+            } else {
+                detail_clean
+            };
+            Some(CliError::with_facts(
+                PREVIEW_QUOTA_EXCEEDED_CODE,
+                format!(
+                    "{action} refused ({PREVIEW_QUOTA_EXCEEDED_CODE}, {status_note}): {why}{billing_suffix}"
+                ),
+                crate::error_guidance::ErrorFacts {
+                    next_command: Some("xcloom preview --tunnel cloudflare".to_string()),
+                    ..Default::default()
+                },
+            ))
+        }
+        INSUFFICIENT_SCOPE_CODE => {
+            let why = if detail_clean.is_empty() {
+                "credential lacks the capability this endpoint needs"
+            } else {
+                detail_clean
+            };
+            Some(CliError::with_facts(
+                INSUFFICIENT_SCOPE_CODE,
+                format!(
+                    "{action} refused ({INSUFFICIENT_SCOPE_CODE}, {status_note}): {why}. Run `xcloom whoami` to inspect token scopes, or re-authenticate with `xcloom login` / a token that includes the required scope."
+                ),
+                crate::error_guidance::ErrorFacts {
+                    next_command: Some("xcloom whoami".to_string()),
+                    ..Default::default()
+                },
+            ))
+        }
         other => PASSTHROUGH_REFUSAL_CODES
             .iter()
             .find(|c| **c == other)

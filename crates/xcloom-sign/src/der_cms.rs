@@ -14,18 +14,18 @@ use p256::ecdsa::{
     DerSignature as P256DerSig, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
 };
 use p256::elliptic_curve::zeroize::{ZeroizeOnDrop, Zeroizing};
+use p256::elliptic_curve::Generate as _;
 use p256::pkcs8::{
     DecodePrivateKey as _, DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _,
     LineEnding,
 };
-use rand::rngs::OsRng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::{
     Signature as RsaPkcs1Sig, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
 };
 use rsa::signature::SignatureEncoding;
 use rsa::traits::PublicKeyParts;
-use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::sync::OnceLock;
@@ -73,15 +73,14 @@ const _: () = {
 impl CodeSignPrivateKey {
     /// Generate a fresh RSA-2048 private key in pure Rust (required by Apple ASC `/v1/certificates`).
     pub fn generate_rsa_2048() -> Result<Self> {
-        let mut rng = OsRng;
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let key = RsaPrivateKey::new(&mut rng, 2048).context("generating RSA-2048 key")?;
         Ok(Self::Rsa(Box::new(key)))
     }
 
     /// Generate a fresh ECDSA P-256 (`prime256v1`) private key in pure Rust.
     pub fn generate_p256() -> Self {
-        let process_rng = &mut p256::elliptic_curve::rand_core::OsRng;
-        let key = P256SigningKey::random(process_rng);
+        let key = P256SigningKey::generate();
         Self::P256(Box::new(key))
     }
 
@@ -142,8 +141,11 @@ impl CodeSignPrivateKey {
         let pair = KEYS.get_or_init(|| {
             let build_one = |p: &[u8; 128], q: &[u8; 128]| -> CodeSignPrivateKey {
                 let mut k = RsaPrivateKey::from_primes(
-                    vec![BigUint::from_bytes_be(p), BigUint::from_bytes_be(q)],
-                    BigUint::from(65537u32),
+                    vec![
+                        BoxedUint::from_be_slice(p, 1024).expect("1024-bit RSA prime p"),
+                        BoxedUint::from_be_slice(q, 1024).expect("1024-bit RSA prime q"),
+                    ],
+                    BoxedUint::from(65537u32),
                 )
                 .expect("valid 2048-bit RSA primes");
                 let _ = k.precompute();
@@ -247,12 +249,8 @@ impl CodeSignPrivateKey {
 
     pub fn public_key_spki_needle(&self) -> Vec<u8> {
         match self {
-            Self::Rsa(k) => k.n().to_bytes_be(),
-            Self::P256(k) => k
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes()
-                .to_vec(),
+            Self::Rsa(k) => k.n().to_be_bytes_trimmed_vartime().into_vec(),
+            Self::P256(k) => k.verifying_key().to_sec1_point(false).as_bytes().to_vec(),
         }
     }
 }

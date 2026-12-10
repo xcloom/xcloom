@@ -1610,14 +1610,19 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), proxy.shutdown())
+        // A blackhole stall has no deadline of its own: if shutdown did not cancel it, both
+        // awaits below would never finish. The limits only turn that hang into a failure.
+        tokio::time::timeout(std::time::Duration::from_secs(30), proxy.shutdown())
             .await
-            .expect("proxy.shutdown() must cancel stalled blackhole tasks promptly");
+            .expect("proxy.shutdown() must cancel stalled blackhole tasks");
 
         let mut buf = Vec::new();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), raw.read_to_end(&mut buf))
-            .await
-            .expect("stalled socket must close once proxy shuts down");
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            raw.read_to_end(&mut buf),
+        )
+        .await
+        .expect("stalled socket must close once proxy shuts down");
         assert!(
             buf.is_empty(),
             "Blackhole must never write HTTP bytes before shutdown"

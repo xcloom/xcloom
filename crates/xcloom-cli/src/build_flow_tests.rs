@@ -2,6 +2,7 @@ use super::artifact_download::download_and_unpack_unsigned_app_with_cap;
 use super::artifact_download::validate_presigned_download_url;
 use super::event_stream::{sse_reconnect_skips_backoff, SseParser};
 use super::*;
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 #[test]
 fn remote_requested_only_with_explicit_intent() {
@@ -753,6 +754,9 @@ fn build_status_is_success_for_wait_only_allows_queued_or_running_with_no_wait()
 #[tokio::test]
 async fn explicit_remote_url_without_token_fails_loudly_instead_of_local_fallback() {
     let td = tempfile::tempdir().unwrap();
+    // A host `XCLOOM_TOKEN` would be sent to the explicit URL instead of failing for want of one.
+    let mut env = xcloom_test_support::EnvGuard::new();
+    env.isolate_cloud(&td.path().join("cloud"));
     let repo = td.path().join("EmptyRepo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("App.swift"), "let x = 1\n").unwrap();
@@ -1854,7 +1858,7 @@ async fn linux_local_testflight_closed_train_auto_bump_and_export_app_id() {
         );
         pl.insert("CFBundleVersion".into(), plist::Value::String("77".into()));
         plist::Value::Dictionary(pl)
-            .to_file_xml(app.join("Info.plist"))
+            .write_xml_nosync(app.join("Info.plist"))
             .unwrap();
         let dist_key = xcloom_sign::der_cms::CodeSignPrivateKey::generate_p256();
         let dist_cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(

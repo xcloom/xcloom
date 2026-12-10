@@ -387,7 +387,66 @@ fn strip_xattrs_recursive(root: &Path) {
 }
 
 fn default_profile_dirs() -> Vec<PathBuf> {
-    xcloom_sign::default_local_profile_dirs(Some(&xcloom_asc::default_provisioning_cache_dir()))
+    let mut dirs = Vec::new();
+    let cache_prov = xcloom_core::cache_root::cache_root().join("provisioning");
+    if let Some(resolved) = xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_prov)) {
+        dirs.push(resolved);
+    }
+    for dir in
+        xcloom_sign::default_local_profile_dirs(Some(&xcloom_asc::default_provisioning_cache_dir()))
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Resolve the initial provisioning profile search directories for IPA packaging.
+///
+/// When `opts.provisioning_cache_dir` is `None` (no hermetic cache override) and `opts.profile_dirs`
+/// is empty, `default_dirs` (including `~/.cache/xcloom/provisioning` and Xcode's
+/// `~/Library/MobileDevice/Provisioning Profiles` / `~/Library/Developer/Xcode/UserData/Provisioning Profiles`)
+/// is searched so Xcode-managed profiles remain discoverable during `archive` / `testflight`.
+fn resolve_ipa_profile_search_dirs_with(
+    opts: &PackIpaOptions,
+    is_test: bool,
+    default_dirs: impl FnOnce() -> Vec<PathBuf>,
+    default_cache_dir: impl FnOnce() -> PathBuf,
+) -> Vec<PathBuf> {
+    let mut pdirs = opts.profile_dirs.clone();
+    if pdirs.is_empty() {
+        if let Some(ref override_cache) = opts.provisioning_cache_dir {
+            pdirs.push(override_cache.clone());
+        } else if !is_test && opts.explicit_profile.is_none() && opts.extension_profiles.is_empty()
+        {
+            pdirs = default_dirs();
+        }
+    } else if let Some(ref override_cache) = opts.provisioning_cache_dir {
+        if !pdirs.contains(override_cache) {
+            pdirs.push(override_cache.clone());
+        }
+    } else if !is_test {
+        let cache_pdir = default_cache_dir();
+        if !pdirs.contains(&cache_pdir) {
+            pdirs.push(cache_pdir);
+        }
+    }
+    if let Some(ref ep) = opts.explicit_profile
+        && let Some(parent) = ep.parent()
+        && !pdirs.contains(&parent.to_path_buf())
+    {
+        pdirs.insert(0, parent.to_path_buf());
+    }
+    for ext_p in &opts.extension_profiles {
+        if let Some(parent) = ext_p.parent() {
+            let pb = parent.to_path_buf();
+            if !pdirs.contains(&pb) {
+                pdirs.insert(0, pb);
+            }
+        }
+    }
+    pdirs
 }
 
 fn load_profiles(dirs: &[PathBuf]) -> Vec<ProvisioningProfileMeta> {
@@ -784,40 +843,12 @@ pub fn pack_ipa_from_archive_with_asc(
 
     // Build initial profile search directories (respecting `provisioning_cache_dir` override when set;
     // never touching host `$HOME/.cache/xcloom/provisioning` under `#[cfg(test)]`).
-    let mut pdirs = opts.profile_dirs.clone();
-    if pdirs.is_empty() {
-        if let Some(ref override_cache) = opts.provisioning_cache_dir {
-            pdirs.push(override_cache.clone());
-        } else if !cfg!(test)
-            && opts.explicit_profile.is_none()
-            && opts.extension_profiles.is_empty()
-        {
-            pdirs = default_profile_dirs();
-        }
-    } else if let Some(ref override_cache) = opts.provisioning_cache_dir {
-        if !pdirs.contains(override_cache) {
-            pdirs.push(override_cache.clone());
-        }
-    } else if !cfg!(test) {
-        let cache_pdir = xcloom_asc::default_provisioning_cache_dir();
-        if !pdirs.contains(&cache_pdir) {
-            pdirs.push(cache_pdir);
-        }
-    }
-    if let Some(ref ep) = opts.explicit_profile
-        && let Some(parent) = ep.parent()
-        && !pdirs.contains(&parent.to_path_buf())
-    {
-        pdirs.insert(0, parent.to_path_buf());
-    }
-    for ext_p in &opts.extension_profiles {
-        if let Some(parent) = ext_p.parent() {
-            let pb = parent.to_path_buf();
-            if !pdirs.contains(&pb) {
-                pdirs.insert(0, pb);
-            }
-        }
-    }
+    let mut pdirs = resolve_ipa_profile_search_dirs_with(
+        opts,
+        cfg!(test),
+        default_profile_dirs,
+        xcloom_asc::default_provisioning_cache_dir,
+    );
 
     let mut profiles = load_profiles(&pdirs);
     let effective_profile_method = if is_dist_cert {
@@ -1564,6 +1595,7 @@ mod tests {
         base64::engine::general_purpose::STANDARD as B64_STD,
         base64::Engine,
         p256::ecdsa::SigningKey as P256SigningKey,
+        p256::elliptic_curve::Generate as _,
         p256::pkcs8::{EncodePrivateKey, LineEnding},
         serde_json::json,
         std::sync::{Arc, Mutex},
@@ -1651,7 +1683,7 @@ mod tests {
         write_plist_with_format(&app_dir.join("Info.plist"), &info, PlistFormat::Xml).unwrap();
 
         // Start mock App Store Connect server to provision cert + App Store profile into `cache_dir`
-        let p8_key = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = P256SigningKey::generate();
         let p8_path = tmp.path().join("AuthKey_PACK1.p8");
         fs::write(
             &p8_path,
@@ -1786,8 +1818,11 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        // Pre-provision into `cache_dir`, then verify `pack_ipa_from_archive` picks up `.p12`/`.cer` + `.mobileprovision`
-        // with `allow_xcodebuild_fallback: false` and produces a signed `.ipa` in `PureRustKeychainlessPack` mode!
+        // Pre-provision into `cache_dir` (hardened store: private key lives only inside the
+        // password-protected `.p12` with its 0600 password file, never as a plaintext `.key.pem`),
+        // then verify `pack_ipa_from_archive` picks up the cached `.p12` + `.mobileprovision`
+        // automatically AND works with explicit `--p12`, both with `allow_xcodebuild_fallback: false`
+        // and producing a cryptographically verified `.ipa` in `PureRustKeychainlessPack` mode.
         let asc_client =
             AscUploadClient::new(creds.clone(), Some(format!("http://{addr}")), 4).unwrap();
         let mint_key = CodeSignPrivateKey::test_fixture_rsa_2048(0);
@@ -1808,11 +1843,109 @@ mod tests {
             .await
             .unwrap();
 
-        let out_ipa = tmp.path().join("Demo.ipa");
-        let packed = pack_ipa_from_archive(&PackIpaOptions {
+        assert!(
+            assets.key_path.as_os_str().is_empty(),
+            "provisioned cache must not write a plaintext .key.pem; got {:?}",
+            assets.key_path
+        );
+        assert!(assets.p12_path.is_file());
+        let pw_path = assets
+            .p12_password_path
+            .as_ref()
+            .expect("provisioned cache must write a 0600 .p12 password file");
+        assert!(pw_path.is_file());
+        let expected_cert_sha256 = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(&*minted_der.lock().unwrap()))
+        };
+
+        let unpack_and_verify_ipa = |ipa_path: &Path, stage_name: &str| {
+            let extract_root = tmp.path().join(stage_name);
+            crate::unpack_ipa_confined(ipa_path, &extract_root).unwrap();
+            let unpacked_app = extract_root.join("Payload/Demo.app");
+            assert!(
+                unpacked_app.join("embedded.mobileprovision").is_file(),
+                "packaged .ipa must contain Payload/Demo.app/embedded.mobileprovision"
+            );
+            assert!(
+                unpacked_app.join("_CodeSignature/CodeResources").is_file(),
+                "packaged .ipa must contain _CodeSignature/CodeResources"
+            );
+            let report = xcloom_sign::verify_signature_pure(&unpacked_app).unwrap();
+            assert!(!report.adhoc, "App Store .ipa must not be ad-hoc signed");
+            assert!(report.has_cms, "App Store .ipa must carry a CMS signature");
+            assert_eq!(report.team_id, "TEAMPACK99");
+            assert_eq!(report.identifier, "com.example.packdemo");
+            assert!(report.has_entitlements && report.has_der_entitlements);
+            assert_eq!(
+                report.signer_cert_sha256.as_deref(),
+                Some(expected_cert_sha256.as_str())
+            );
+        };
+
+        // 1) Auto-provision cache lookup: no explicit cert/key/p12/profile/team_id required.
+        let out_ipa_cached = tmp.path().join("Demo-cached.ipa");
+        let packed_cached = pack_ipa_from_archive(&PackIpaOptions {
+            archive_path: xcarchive.clone(),
+            output_ipa: out_ipa_cached.clone(),
+            team_id: String::new(), // auto-resolved from provisioned cache
+            signing_identity: "Apple Distribution".into(),
+            export_method: ExportMethod::AppStore,
+            internal_only: true,
+            upload_symbols: false,
+            provisioning_cache_dir: Some(cache_dir.clone()),
+            allow_xcodebuild_fallback: false,
+            pure_rust_sign: true,
+            ..PackIpaOptions::default()
+        })
+        .unwrap();
+
+        assert_eq!(packed_cached.method, PackMethod::PureRustKeychainlessPack);
+        assert!(packed_cached.asc_write_calls.is_empty());
+        assert!(out_ipa_cached.is_file());
+        unpack_and_verify_ipa(&out_ipa_cached, "verify-cached");
+
+        // 2) Explicit `.p12` + generated store password + explicit profile path.
+        let store_p12_pw = fs::read_to_string(pw_path)
+            .unwrap()
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        let out_ipa_p12 = tmp.path().join("Demo-p12.ipa");
+        let packed_p12 = pack_ipa_from_archive(&PackIpaOptions {
+            archive_path: xcarchive.clone(),
+            output_ipa: out_ipa_p12.clone(),
+            team_id: String::new(), // auto-resolved from explicit_profile
+            signing_identity: "Apple Distribution".into(),
+            export_method: ExportMethod::AppStore,
+            internal_only: true,
+            upload_symbols: false,
+            profile_dirs: vec![cache_dir.clone()],
+            allow_xcodebuild_fallback: false,
+            asc_auth_flags: Vec::new(),
+            cert_path: None,
+            key_path: None,
+            cert_chain_path: None,
+            p12_path: Some(assets.p12_path),
+            p12_password: store_p12_pw,
+            explicit_profile: Some(assets.primary_profile_path.clone()),
+            pure_rust_sign: true,
+            ..PackIpaOptions::default()
+        })
+        .unwrap();
+
+        assert_eq!(packed_p12.method, PackMethod::PureRustKeychainlessPack);
+        assert!(packed_p12.asc_write_calls.is_empty());
+        assert!(out_ipa_p12.is_file());
+        unpack_and_verify_ipa(&out_ipa_p12, "verify-p12");
+
+        // 3) Explicit `--cert` + `--key` PEM + explicit profile path.
+        let key_pem_path = tmp.path().join("explicit-mint.key.pem");
+        fs::write(&key_pem_path, mint_key.to_pkcs8_pem().unwrap().as_bytes()).unwrap();
+        let out_ipa_cert_key = tmp.path().join("Demo-cert-key.ipa");
+        let packed_cert_key = pack_ipa_from_archive(&PackIpaOptions {
             archive_path: xcarchive,
-            output_ipa: out_ipa.clone(),
-            team_id: String::new(), // auto-resolved from provisioned profile!
+            output_ipa: out_ipa_cert_key.clone(),
+            team_id: String::new(), // auto-resolved from explicit_profile
             signing_identity: "Apple Distribution".into(),
             export_method: ExportMethod::AppStore,
             internal_only: true,
@@ -1821,7 +1954,7 @@ mod tests {
             allow_xcodebuild_fallback: false,
             asc_auth_flags: Vec::new(),
             cert_path: Some(assets.cert_path),
-            key_path: Some(assets.key_path),
+            key_path: Some(key_pem_path),
             cert_chain_path: None,
             p12_path: None,
             p12_password: String::new(),
@@ -1831,22 +1964,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(packed.method, PackMethod::PureRustKeychainlessPack);
-        assert!(out_ipa.is_file());
-
-        let zr = ZipArchiveReader::open(&out_ipa).unwrap();
-        assert!(
-            zr.entries()
-                .iter()
-                .any(|e| e.name == "Payload/Demo.app/embedded.mobileprovision"),
-            "packaged .ipa must contain Payload/Demo.app/embedded.mobileprovision"
-        );
-        assert!(
-            zr.entries()
-                .iter()
-                .any(|e| e.name == "Payload/Demo.app/_CodeSignature/CodeResources"),
-            "packaged .ipa must contain _CodeSignature/CodeResources"
-        );
+        assert_eq!(packed_cert_key.method, PackMethod::PureRustKeychainlessPack);
+        assert!(packed_cert_key.asc_write_calls.is_empty());
+        assert!(out_ipa_cert_key.is_file());
+        unpack_and_verify_ipa(&out_ipa_cert_key, "verify-cert-key");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2612,6 +2733,7 @@ mod tests {
         use base64::engine::general_purpose::STANDARD as B64;
         use base64::Engine;
         use p256::ecdsa::SigningKey as P256SigningKey;
+        use p256::elliptic_curve::Generate as _;
         use p256::pkcs8::{EncodePrivateKey, LineEnding};
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
@@ -2638,7 +2760,7 @@ mod tests {
         );
         write_plist_with_format(&app.join("Info.plist"), &info, PlistFormat::Xml).unwrap();
 
-        let p8_key = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = P256SigningKey::generate();
         let p8 = tmp.path().join("AuthKey_MID1.p8");
         fs::write(&p8, p8_key.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
         let creds = xcloom_asc::AscCredentials {
@@ -2980,7 +3102,7 @@ mod tests {
     fn pack_ipa_loads_partitioned_provisioning_cache_read_only_without_allow_asc_writes() {
         use xcloom_sign::der_cms::{
             build_self_signed_x509_cert_with_ou_der, export_pkcs12_bundle,
-            extract_x509_cert_details, CodeSignPrivateKey,
+            extract_x509_cert_details,
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -3040,7 +3162,7 @@ mod tests {
         let cache = tmp.path().join("prov-cache");
         let tdir = cache.join("TEAMCACHE1");
         fs::create_dir_all(&tdir).unwrap();
-        let key = CodeSignPrivateKey::generate_p256();
+        let key = xcloom_sign::der_cms::CodeSignPrivateKey::generate_p256();
         let cert = build_self_signed_x509_cert_with_ou_der(
             &key,
             1,
@@ -3137,12 +3259,12 @@ mod tests {
         let out_ipa = tmp.path().join("CachedApp.ipa");
         let packed = pack_ipa_from_archive_with_asc(
             &PackIpaOptions {
-                archive_path: xc,
+                archive_path: xc.clone(),
                 output_ipa: out_ipa.clone(),
                 team_id: "TEAMCACHE1".into(),
                 signing_identity: "NonExistent Keychain Identity".into(),
                 export_method: ExportMethod::AppStore,
-                provisioning_cache_dir: Some(cache),
+                provisioning_cache_dir: Some(cache.clone()),
                 allow_asc_auto_provision: false,
                 allow_xcodebuild_fallback: false,
                 ..PackIpaOptions::default()
@@ -3154,6 +3276,150 @@ mod tests {
         assert_eq!(packed.method, PackMethod::PureRustKeychainlessPack);
         assert!(packed.asc_write_calls.is_empty());
         assert!(out_ipa.is_file());
+
+        // Also cover the hardened `.p12`-only cache layout (zero plaintext `.key.pem` on disk,
+        // `key_file == ""` in manifest) so T0 catches any regression in `.p12`-only loading.
+        fs::remove_file(tdir.join("dist.key.pem")).unwrap();
+        manifest.certs[0].key_file.clear();
+        xcloom_asc::save_team_manifest_locked(&cache, &manifest).unwrap();
+
+        let out_ipa_p12_only = tmp.path().join("CachedAppP12Only.ipa");
+        let packed_p12_only = pack_ipa_from_archive_with_asc(
+            &PackIpaOptions {
+                archive_path: xc,
+                output_ipa: out_ipa_p12_only.clone(),
+                team_id: "TEAMCACHE1".into(),
+                signing_identity: "NonExistent Keychain Identity".into(),
+                export_method: ExportMethod::AppStore,
+                provisioning_cache_dir: Some(cache),
+                allow_asc_auto_provision: false,
+                allow_xcodebuild_fallback: false,
+                pure_rust_sign: true,
+                ..PackIpaOptions::default()
+            },
+            None,
+            None,
+        )
+        .expect("read-only .p12-only partitioned cache must work without plaintext .key.pem");
+        assert_eq!(packed_p12_only.method, PackMethod::PureRustKeychainlessPack);
+        assert!(packed_p12_only.asc_write_calls.is_empty());
+        assert!(out_ipa_p12_only.is_file());
+
+        let extract_root = tmp.path().join("verify-p12-only");
+        crate::unpack_ipa_confined(&out_ipa_p12_only, &extract_root).unwrap();
+        let report =
+            xcloom_sign::verify_signature_pure(&extract_root.join("Payload/CachedApp.app"))
+                .unwrap();
+        assert!(!report.adhoc);
+        assert!(report.has_cms);
+        assert_eq!(report.team_id, "TEAMCACHE1");
+        assert_eq!(report.identifier, "com.example.cachedapp");
+    }
+
+    #[test]
+    fn resolve_ipa_profile_search_dirs_includes_xcode_managed_dirs_when_no_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prov_cache = tmp.path().join("xcloom-prov");
+        let xcode_mobile = tmp
+            .path()
+            .join("Library/MobileDevice/Provisioning Profiles");
+        let xcode_userdata = tmp
+            .path()
+            .join("Library/Developer/Xcode/UserData/Provisioning Profiles");
+        fs::create_dir_all(&prov_cache).unwrap();
+        fs::create_dir_all(&xcode_mobile).unwrap();
+        fs::create_dir_all(&xcode_userdata).unwrap();
+
+        let key = xcloom_sign::der_cms::CodeSignPrivateKey::generate_p256();
+        let cert = xcloom_sign::der_cms::build_self_signed_x509_cert_with_ou_der(
+            &key,
+            91,
+            "Apple Distribution: Xcode Managed (TEAMXC9999)",
+            "TEAMXC9999",
+            "US",
+            -3600,
+            86_400 * 30,
+        )
+        .unwrap();
+        let mut ent = Dictionary::new();
+        ent.insert(
+            "application-identifier".into(),
+            Value::String("TEAMXC9999.com.example.xcodemanaged".into()),
+        );
+        ent.insert(
+            "com.apple.developer.team-identifier".into(),
+            Value::String("TEAMXC9999".into()),
+        );
+        ent.insert("beta-reports-active".into(), Value::Boolean(true));
+        let mut root = Dictionary::new();
+        root.insert(
+            "UUID".into(),
+            Value::String("99999999-2222-3333-4444-555555555555".into()),
+        );
+        root.insert(
+            "Name".into(),
+            Value::String("Xcode Managed AppStore".into()),
+        );
+        root.insert(
+            "TeamIdentifier".into(),
+            Value::Array(vec![Value::String("TEAMXC9999".into())]),
+        );
+        root.insert(
+            "ApplicationIdentifierPrefix".into(),
+            Value::Array(vec![Value::String("TEAMXC9999".into())]),
+        );
+        root.insert("Entitlements".into(), Value::Dictionary(ent));
+        root.insert(
+            "ExpirationDate".into(),
+            Value::Date(plist::Date::from(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 86_400),
+            )),
+        );
+        root.insert(
+            "DeveloperCertificates".into(),
+            Value::Array(vec![Value::Data(cert)]),
+        );
+        let mut xml = Vec::new();
+        Value::Dictionary(root).to_writer_xml(&mut xml).unwrap();
+        let prof_cms = xcloom_test_support::cms_signed_data(&xml);
+        fs::write(
+            xcode_mobile.join("xcode-managed.mobileprovision"),
+            &prof_cms,
+        )
+        .unwrap();
+
+        let opts = PackIpaOptions {
+            provisioning_cache_dir: None,
+            ..PackIpaOptions::default()
+        };
+        let dirs = super::resolve_ipa_profile_search_dirs_with(
+            &opts,
+            false,
+            || {
+                vec![
+                    prov_cache.clone(),
+                    xcode_mobile.clone(),
+                    xcode_userdata.clone(),
+                ]
+            },
+            || prov_cache.clone(),
+        );
+        assert!(dirs.contains(&prov_cache));
+        assert!(dirs.contains(&xcode_mobile));
+        assert!(dirs.contains(&xcode_userdata));
+
+        let loaded = super::load_profiles(&dirs);
+        assert!(
+            super::match_profile(
+                &loaded,
+                "TEAMXC9999",
+                "com.example.xcodemanaged",
+                ExportMethod::AppStore,
+                true,
+            )
+            .is_some(),
+            "profile stored in Xcode-managed directory must still be found when provisioning_cache_dir is None"
+        );
     }
 }
 

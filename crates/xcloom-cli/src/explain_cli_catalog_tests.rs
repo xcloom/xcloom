@@ -494,10 +494,12 @@ fn cli_error_codes_in_sources() -> BTreeSet<String> {
     }
     let cli = sources("");
     let sim = sources("../xcloom-sim");
+    let pack = sources("../xcloom-pack");
     let mut consts = std::collections::BTreeMap::new();
     for text in cli
         .iter()
         .chain(&sim)
+        .chain(&pack)
         .chain(&sources("../xcloom-worker"))
         .chain(&sources("../xcloom-core"))
     {
@@ -532,12 +534,18 @@ fn cli_error_codes_in_sources() -> BTreeSet<String> {
             }
         }
     }
+    for text in &pack {
+        for piece in text.split("_CODE: &str =").skip(1) {
+            codes.extend(code_at(piece, &consts));
+        }
+    }
     for text in &sim {
         for piece in text.split("SimError::err(").skip(1) {
             codes.extend(code_at(piece, &consts));
         }
     }
-    // The typed errors `error_code` maps, and the codes `PreflightInputError::code` returns.
+    // The typed errors `error_code` maps, and the codes `PreflightInputError::code` /
+    // `TunnelWaitErrorKind::code` return.
     let output =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/output.rs"))
             .unwrap();
@@ -557,6 +565,32 @@ fn cli_error_codes_in_sources() -> BTreeSet<String> {
         .and_then(|s| s.split("\n}\n").next())
         .expect("PreflightInputError::code");
     codes_in_body(input_code_fn, &consts, &mut codes);
+    let wait_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../xcloom-sim/src/tunnel_room/wait.rs"),
+    )
+    .unwrap();
+    let wait_code_fn = wait_src
+        .split("impl TunnelWaitErrorKind {")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("TunnelWaitErrorKind::code");
+    let mut wait_codes = BTreeSet::new();
+    for piece in wait_code_fn.split('"').skip(1).step_by(2) {
+        if !piece.is_empty() && piece.chars().all(is_code_char) {
+            wait_codes.insert(piece.to_string());
+        }
+    }
+    // Prove the `wait.rs` scanner itself is non-vacuous rather than shadowed by other files.
+    let expected_wait_codes: BTreeSet<String> =
+        ["interrupted", "invalid_arguments", "timeout", "usage_error"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    assert_eq!(
+        wait_codes, expected_wait_codes,
+        "TunnelWaitErrorKind::code scan drifted"
+    );
+    codes.extend(wait_codes);
     // The code local build failures are normalised to.
     codes.insert("build_failed".into());
     codes
@@ -578,6 +612,14 @@ fn every_cli_error_code_is_explainable() {
         "invalid_config",
         "input_file_not_found",
         "project_not_found",
+        // Domain-owned error codes moved into `xcloom-pack` and `xcloom-sim`.
+        "signing_alignment_unavailable",
+        "parity_preview_failed",
+        "parity_incomplete",
+        "usage_error",
+        "invalid_arguments",
+        "timeout",
+        "interrupted",
     ] {
         assert!(
             codes.contains(expected),

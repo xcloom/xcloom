@@ -5,6 +5,7 @@
 mod cocoapods;
 mod lexer_parser;
 mod plan;
+pub(crate) mod platform_family;
 mod plutil_frontend;
 mod rules;
 pub(crate) mod setting_values;
@@ -25,7 +26,9 @@ pub(crate) use plan::xcodegen_destination_spec;
 pub use plan::{
     classify_build_file, collect_synchronized_folder, display_rel,
     is_embeddable_appex_product_type, is_mapc_model_path, is_momc_model_path,
-    is_safe_sdk_usr_include_path, is_xcstickers_path, push_header_search_path_token,
+    is_reserved_xcode_setting, is_safe_derived_source_packages_path, is_safe_sdk_usr_include_path,
+    is_xcstickers_path, parse_derived_source_packages_header_token, partition_header_search_dirs,
+    push_header_search_path_token, remap_header_search_dir, remap_sdk_usr_include,
     require_target_bundle_id, resolve_appex_embed_subdir_flat,
     resolve_appex_embed_subdir_for_platform, AppexEmbedSubdir, BuildFileKind, FileIssues,
     FilePhase, PbxCopyFile, PbxProject, PbxRemoteSwiftPackageRef, PbxResourceItem, PbxScriptStage,
@@ -72,10 +75,12 @@ pub use support::{
     finish_checked_output, finish_checked_output_captured, finish_checked_output_limited,
     is_executable_file, load_or_synthesize_sdk_manifest,
     maybe_stage_host_darwin_swift_resource_dir, normalize_cache_key_arg,
-    normalize_cache_key_arg_with_roots, product_link_flags, query_first_line,
-    resolve_effective_ios_deployment_target, run_checked_command_with_trust,
-    stage_darwin_swift_resource_dir, strip_untrusted_compiler_env, unique_cache_tmp_path,
-    verify_host_swift_sdk_compatibility, CompiledStringCatalog, LinuxProjectKind, ProductLinkFlags,
+    normalize_cache_key_arg_with_root_aliases, normalize_cache_key_arg_with_roots,
+    normalize_worktree_external_arg_lexically, product_link_flags, query_first_line,
+    replace_path_prefix_lexically, resolve_effective_ios_deployment_target,
+    run_checked_command_with_trust, stage_darwin_swift_resource_dir, strip_untrusted_compiler_env,
+    unique_cache_tmp_path, verify_host_swift_sdk_compatibility, CompiledStringCatalog,
+    LinuxProjectKind, ProductLinkFlags,
 };
 pub(crate) use workspace::find_xcodeproj_in_dir;
 pub use workspace::{

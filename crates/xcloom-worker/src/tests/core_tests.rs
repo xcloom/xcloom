@@ -16,6 +16,7 @@ use xcloom_core::config::WorkerRole;
 use xcloom_core::config::{ApplePlatform, XCLoomRepoConfig};
 use xcloom_core::plist_ext::{read_plist_preserving_format, write_plist_with_format};
 use xcloom_core::toolchain::{SdkManifest, ToolchainSelectionPolicy, XcodeInstall};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 #[test]
 pub(super) fn enforce_repo_plugin_policy_blocks_xcscheme_actions_legacy_targets_and_build_rules() {
@@ -85,6 +86,586 @@ pub(super) fn enforce_repo_plugin_policy_blocks_xcscheme_actions_legacy_targets_
     )
     .unwrap();
     enforce_repo_plugin_policy(&clean, false).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+pub(super) fn inspect_single_xcscheme_refuses_symlinks_fifos_oversized_nul_and_out_of_root() {
+    use crate::zero_trust::scan::{
+        inspect_single_xcscheme_for_untrusted_actions, MAX_XCSCHEME_SCAN_BYTES,
+    };
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+    use xcloom_test_support::{hang_guard, mkfifo};
+
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    let outside = td.path().join("outside");
+    let sdir = root.join("App.xcodeproj/xcshareddata/xcschemes");
+    fs::create_dir_all(&sdir).unwrap();
+    fs::create_dir_all(outside.join("xcshareddata/xcschemes")).unwrap();
+
+    // Valid plain scheme inside root passes.
+    let plain = sdir.join("Plain.xcscheme");
+    fs::write(&plain, "<Scheme><BuildAction/></Scheme>").unwrap();
+    inspect_single_xcscheme_for_untrusted_actions(&plain, &root).unwrap();
+
+    // Directory named `*.xcscheme` is skipped cleanly.
+    let dir_scheme = sdir.join("Dir.xcscheme");
+    fs::create_dir_all(&dir_scheme).unwrap();
+    inspect_single_xcscheme_for_untrusted_actions(&dir_scheme, &root).unwrap();
+
+    // Symlinked `.xcscheme` is refused with the exact zero-trust contract.
+    let link = sdir.join("Link.xcscheme");
+    symlink(&plain, &link).unwrap();
+    let err = inspect_single_xcscheme_for_untrusted_actions(&link, &root)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refusing symlinked .xcscheme"), "{err}");
+
+    // FIFO `.xcscheme` is refused immediately without blocking.
+    let fifo = sdir.join("Fifo.xcscheme");
+    mkfifo(&fifo);
+    let (fp, rp) = (fifo.clone(), root.clone());
+    let fifo_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcscheme_for_untrusted_actions on FIFO",
+        move || inspect_single_xcscheme_for_untrusted_actions(&fp, &rp).map_err(|e| e.to_string()),
+    )
+    .unwrap_err();
+    assert!(
+        fifo_err.contains("refusing non-regular .xcscheme"),
+        "{fifo_err}"
+    );
+
+    // Oversized (> MAX_XCSCHEME_SCAN_BYTES) `.xcscheme` is refused before reading.
+    let big = sdir.join("Big.xcscheme");
+    let f = fs::File::create(&big).unwrap();
+    f.set_len(MAX_XCSCHEME_SCAN_BYTES + 1).unwrap();
+    let big_err = inspect_single_xcscheme_for_untrusted_actions(&big, &root)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        big_err.contains("refusing oversized .xcscheme"),
+        "{big_err}"
+    );
+
+    // NUL byte inside valid UTF-8 is refused as non-text.
+    let nul = sdir.join("Nul.xcscheme");
+    fs::write(&nul, b"<Scheme>\0</Scheme>").unwrap();
+    let nul_err = inspect_single_xcscheme_for_untrusted_actions(&nul, &root)
+        .unwrap_err()
+        .to_string();
+    assert!(nul_err.contains("refusing non-text .xcscheme"), "{nul_err}");
+
+    // Non-UTF-8 bytes are refused with the `non-UTF8 .xcscheme` context.
+    let bad_utf8 = sdir.join("BadUtf8.xcscheme");
+    fs::write(&bad_utf8, b"<Scheme>\xff\xfe</Scheme>").unwrap();
+    let utf8_err = inspect_single_xcscheme_for_untrusted_actions(&bad_utf8, &root)
+        .unwrap_err()
+        .to_string();
+    assert!(utf8_err.contains("non-UTF8 .xcscheme"), "{utf8_err}");
+
+    // Out-of-root regular file reached through a symlinked `xcshareddata/` dir is refused.
+    let ext_file = outside.join("xcshareddata/xcschemes/Out.xcscheme");
+    fs::write(&ext_file, "<Scheme><BuildAction/></Scheme>").unwrap();
+    let linked_proj = root.join("Linked.xcodeproj");
+    fs::create_dir_all(&linked_proj).unwrap();
+    symlink(
+        outside.join("xcshareddata"),
+        linked_proj.join("xcshareddata"),
+    )
+    .unwrap();
+    let out_err = inspect_single_xcscheme_for_untrusted_actions(
+        &linked_proj.join("xcshareddata/xcschemes/Out.xcscheme"),
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(out_err.contains("outside confined root"), "{out_err}");
+}
+
+#[cfg(unix)]
+#[test]
+pub(super) fn zero_trust_scanners_refuse_fifos_symlinks_oversized_and_out_of_root_across_all_file_types(
+) {
+    use crate::zero_trust::scan::{
+        inspect_single_package_swift, inspect_single_pbxproj_confinement_only,
+        inspect_single_pbxproj_for_untrusted_phases, inspect_single_xcconfig_confinement_only,
+        inspect_single_xcconfig_for_untrusted_settings, inspect_single_xcodegen_yml,
+        inspect_single_xcodegen_yml_confinement_only, inspect_single_xcworkspacedata,
+        MAX_PACKAGE_SWIFT_MANIFEST_BYTES, MAX_PBXPROJ_SCAN_BYTES,
+    };
+    use std::os::unix::fs::symlink;
+    use xcloom_direct::{
+        MAX_PROJECT_YML_BYTES, MAX_XCCONFIG_FILE_BYTES, MAX_XCWORKSPACE_DATA_BYTES,
+    };
+    use xcloom_test_support::{hang_guard, mkfifo};
+
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    let esc_root = td.path().join("esc_repo");
+    let outside = td.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&esc_root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, esc_root.join("escaped_dir")).unwrap();
+
+    // --- 1. Package.swift ---
+    let ok_pkg = root.join("Package.swift");
+    fs::write(
+        &ok_pkg,
+        "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Ok\")\n",
+    )
+    .unwrap();
+    inspect_single_package_swift(&ok_pkg, &root, std::slice::from_ref(&root), "ctx").unwrap();
+
+    let fifo_pkg = root.join("FifoPkg");
+    fs::create_dir_all(&fifo_pkg).unwrap();
+    let fifo_manifest = fifo_pkg.join("Package.swift");
+    mkfifo(&fifo_manifest);
+    let (fm, rt) = (fifo_manifest.clone(), root.clone());
+    let err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_package_swift on FIFO",
+        move || {
+            inspect_single_package_swift(&fm, &rt, std::slice::from_ref(&rt), "ctx")
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("refusing non-regular Package.swift"), "{err}");
+
+    let sym_pkg = root.join("SymPkg/Package.swift");
+    fs::create_dir_all(sym_pkg.parent().unwrap()).unwrap();
+    symlink(&ok_pkg, &sym_pkg).unwrap();
+    let sym_err = format!(
+        "{:#}",
+        inspect_single_package_swift(&sym_pkg, &root, std::slice::from_ref(&root), "ctx")
+            .unwrap_err()
+    );
+    assert!(
+        sym_err.contains("refusing symlinked Package.swift"),
+        "{sym_err}"
+    );
+
+    let big_pkg = root.join("BigPkg/Package.swift");
+    fs::create_dir_all(big_pkg.parent().unwrap()).unwrap();
+    fs::File::create(&big_pkg)
+        .unwrap()
+        .set_len(MAX_PACKAGE_SWIFT_MANIFEST_BYTES + 1)
+        .unwrap();
+    let big_err = format!(
+        "{:#}",
+        inspect_single_package_swift(&big_pkg, &root, std::slice::from_ref(&root), "ctx")
+            .unwrap_err()
+    );
+    assert!(
+        big_err.contains("refusing oversized Package.swift"),
+        "{big_err}"
+    );
+
+    fs::write(
+        outside.join("Package.swift"),
+        "// swift-tools-version: 6.0\n",
+    )
+    .unwrap();
+    let out_err = format!(
+        "{:#}",
+        inspect_single_package_swift(
+            &esc_root.join("escaped_dir/Package.swift"),
+            &esc_root,
+            std::slice::from_ref(&esc_root),
+            "ctx"
+        )
+        .unwrap_err()
+    );
+    assert!(out_err.contains("outside confined root"), "{out_err}");
+
+    // --- 2. project.pbxproj (strict + confinement-only) ---
+    let ok_pbx = root.join("Good.xcodeproj/project.pbxproj");
+    fs::create_dir_all(ok_pbx.parent().unwrap()).unwrap();
+    fs::write(
+        &ok_pbx,
+        "// !$*UTF8*$!\n{ objects = { AA = { isa = PBXNativeTarget; name = Good; }; }; }\n",
+    )
+    .unwrap();
+    let mut dirs = vec![root.clone()];
+    let mut cfgs = Vec::new();
+    inspect_single_pbxproj_for_untrusted_phases(&ok_pbx, &root, &mut dirs, &mut cfgs).unwrap();
+    inspect_single_pbxproj_confinement_only(&ok_pbx, &root, &mut dirs, &mut cfgs, "ctx").unwrap();
+
+    let fifo_pbx = root.join("Fifo.xcodeproj/project.pbxproj");
+    fs::create_dir_all(fifo_pbx.parent().unwrap()).unwrap();
+    mkfifo(&fifo_pbx);
+    let (fp, rt) = (fifo_pbx.clone(), root.clone());
+    let err_strict = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_pbxproj_for_untrusted_phases on FIFO",
+        move || {
+            let mut d = vec![rt.clone()];
+            let mut c = Vec::new();
+            inspect_single_pbxproj_for_untrusted_phases(&fp, &rt, &mut d, &mut c)
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_strict.contains("refusing non-regular .pbxproj"),
+        "{err_strict}"
+    );
+
+    let (fp2, rt2) = (fifo_pbx.clone(), root.clone());
+    let err_conf = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_pbxproj_confinement_only on FIFO",
+        move || {
+            let mut d = vec![rt2.clone()];
+            let mut c = Vec::new();
+            inspect_single_pbxproj_confinement_only(&fp2, &rt2, &mut d, &mut c, "ctx")
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_conf.contains("refusing non-regular .pbxproj"),
+        "{err_conf}"
+    );
+
+    let sym_pbx = root.join("Sym.xcodeproj/project.pbxproj");
+    fs::create_dir_all(sym_pbx.parent().unwrap()).unwrap();
+    symlink(&ok_pbx, &sym_pbx).unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_pbxproj_for_untrusted_phases(&sym_pbx, &root, &mut dirs, &mut cfgs)
+            .unwrap_err()
+    )
+    .contains("refusing symlinked .pbxproj"));
+    assert!(format!(
+        "{:#}",
+        inspect_single_pbxproj_confinement_only(&sym_pbx, &root, &mut dirs, &mut cfgs, "ctx")
+            .unwrap_err()
+    )
+    .contains("refusing symlinked .pbxproj"));
+
+    let big_pbx = root.join("Big.xcodeproj/project.pbxproj");
+    fs::create_dir_all(big_pbx.parent().unwrap()).unwrap();
+    fs::File::create(&big_pbx)
+        .unwrap()
+        .set_len(MAX_PBXPROJ_SCAN_BYTES + 1)
+        .unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_pbxproj_for_untrusted_phases(&big_pbx, &root, &mut dirs, &mut cfgs)
+            .unwrap_err()
+    )
+    .contains("refusing oversized .pbxproj"));
+    assert!(format!(
+        "{:#}",
+        inspect_single_pbxproj_confinement_only(&big_pbx, &root, &mut dirs, &mut cfgs, "ctx")
+            .unwrap_err()
+    )
+    .contains("refusing oversized .pbxproj"));
+
+    fs::create_dir_all(outside.join("Ext.xcodeproj")).unwrap();
+    fs::write(
+        outside.join("Ext.xcodeproj/project.pbxproj"),
+        "// !$*UTF8*$!\n{}\n",
+    )
+    .unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_pbxproj_confinement_only(
+            &esc_root.join("escaped_dir/Ext.xcodeproj/project.pbxproj"),
+            &esc_root,
+            &mut dirs,
+            &mut cfgs,
+            "ctx"
+        )
+        .unwrap_err()
+    )
+    .contains("outside confined root"));
+
+    // --- 3. contents.xcworkspacedata ---
+    let ok_ws = root.join("Good.xcworkspace/contents.xcworkspacedata");
+    fs::create_dir_all(ok_ws.parent().unwrap()).unwrap();
+    fs::write(
+        &ok_ws,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Workspace version="1.0"><FileRef location="group:Good.xcodeproj"/></Workspace>"#,
+    )
+    .unwrap();
+    inspect_single_xcworkspacedata(&ok_ws, &root, "ctx").unwrap();
+
+    let fifo_ws = root.join("Fifo.xcworkspace/contents.xcworkspacedata");
+    fs::create_dir_all(fifo_ws.parent().unwrap()).unwrap();
+    mkfifo(&fifo_ws);
+    let (fw, rt) = (fifo_ws.clone(), root.clone());
+    let ws_fifo_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcworkspacedata on FIFO",
+        move || inspect_single_xcworkspacedata(&fw, &rt, "ctx").map_err(|e| format!("{e:#}")),
+    )
+    .unwrap_err();
+    assert!(
+        ws_fifo_err.contains("refusing non-regular contents.xcworkspacedata"),
+        "{ws_fifo_err}"
+    );
+
+    let sym_ws = root.join("Sym.xcworkspace/contents.xcworkspacedata");
+    fs::create_dir_all(sym_ws.parent().unwrap()).unwrap();
+    symlink(&ok_ws, &sym_ws).unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcworkspacedata(&sym_ws, &root, "ctx").unwrap_err()
+    )
+    .contains("refusing symlinked contents.xcworkspacedata"));
+
+    let big_ws = root.join("Big.xcworkspace/contents.xcworkspacedata");
+    fs::create_dir_all(big_ws.parent().unwrap()).unwrap();
+    fs::File::create(&big_ws)
+        .unwrap()
+        .set_len(MAX_XCWORKSPACE_DATA_BYTES + 1)
+        .unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcworkspacedata(&big_ws, &root, "ctx").unwrap_err()
+    )
+    .contains("refusing oversized contents.xcworkspacedata"));
+
+    // --- 4. .xcconfig (strict + confinement-only, root + #include) ---
+    let ok_xcc = root.join("Good.xcconfig");
+    fs::write(&ok_xcc, "SWIFT_VERSION = 6.0\n").unwrap();
+    inspect_single_xcconfig_for_untrusted_settings(&ok_xcc, &root, &dirs).unwrap();
+    inspect_single_xcconfig_confinement_only(&ok_xcc, &root).unwrap();
+
+    let fifo_xcc = root.join("Fifo.xcconfig");
+    mkfifo(&fifo_xcc);
+    let (fx, rt) = (fifo_xcc.clone(), root.clone());
+    let xcc_fifo_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcconfig_for_untrusted_settings on FIFO",
+        move || {
+            inspect_single_xcconfig_for_untrusted_settings(&fx, &rt, std::slice::from_ref(&rt))
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        xcc_fifo_err.contains("refusing non-regular .xcconfig"),
+        "{xcc_fifo_err}"
+    );
+
+    let (fx2, rt2) = (fifo_xcc.clone(), root.clone());
+    let xcc_conf_fifo_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcconfig_confinement_only on FIFO",
+        move || inspect_single_xcconfig_confinement_only(&fx2, &rt2).map_err(|e| format!("{e:#}")),
+    )
+    .unwrap_err();
+    assert!(
+        xcc_conf_fifo_err.contains("refusing non-regular .xcconfig"),
+        "{xcc_conf_fifo_err}"
+    );
+
+    let inc_fifo_xcc = root.join("IncFifo.xcconfig");
+    fs::write(&inc_fifo_xcc, "#include \"Fifo.xcconfig\"\n").unwrap();
+    let (ix, rt3) = (inc_fifo_xcc.clone(), root.clone());
+    let inc_fifo_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcconfig_for_untrusted_settings on #include FIFO",
+        move || {
+            inspect_single_xcconfig_for_untrusted_settings(&ix, &rt3, std::slice::from_ref(&rt3))
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        inc_fifo_err.contains("refusing non-regular .xcconfig"),
+        "{inc_fifo_err}"
+    );
+
+    let sym_xcc = root.join("Sym.xcconfig");
+    symlink(&ok_xcc, &sym_xcc).unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcconfig_for_untrusted_settings(&sym_xcc, &root, &dirs).unwrap_err()
+    )
+    .contains("refusing symlinked .xcconfig"));
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcconfig_confinement_only(&sym_xcc, &root).unwrap_err()
+    )
+    .contains("refusing symlinked .xcconfig"));
+
+    let big_xcc = root.join("Big.xcconfig");
+    fs::File::create(&big_xcc)
+        .unwrap()
+        .set_len(MAX_XCCONFIG_FILE_BYTES + 1)
+        .unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcconfig_for_untrusted_settings(&big_xcc, &root, &dirs).unwrap_err()
+    )
+    .contains("refusing oversized .xcconfig"));
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcconfig_confinement_only(&big_xcc, &root).unwrap_err()
+    )
+    .contains("refusing oversized .xcconfig"));
+
+    // --- 5. project.yml (strict + confinement-only, root + include + configFiles FIFO) ---
+    let ok_yml = root.join("project.yml");
+    fs::write(
+        &ok_yml,
+        "name: Good\ntargets:\n  App:\n    type: application\n    platform: iOS\n",
+    )
+    .unwrap();
+    inspect_single_xcodegen_yml(&ok_yml, &root, &dirs, "ctx").unwrap();
+    inspect_single_xcodegen_yml_confinement_only(&ok_yml, &root, "ctx").unwrap();
+
+    let fifo_yml = root.join("fifo_project.yml");
+    mkfifo(&fifo_yml);
+    let (fy, rt) = (fifo_yml.clone(), root.clone());
+    let yml_fifo_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcodegen_yml on FIFO",
+        move || {
+            inspect_single_xcodegen_yml(&fy, &rt, std::slice::from_ref(&rt), "ctx")
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        yml_fifo_err.contains("refusing non-regular project.yml"),
+        "{yml_fifo_err}"
+    );
+
+    let (fy2, rt2) = (fifo_yml.clone(), root.clone());
+    let yml_conf_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcodegen_yml_confinement_only on FIFO",
+        move || {
+            inspect_single_xcodegen_yml_confinement_only(&fy2, &rt2, "ctx")
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        yml_conf_err.contains("refusing non-regular project.yml"),
+        "{yml_conf_err}"
+    );
+
+    let yml_cfg_fifo = root.join("cfg_fifo_project.yml");
+    fs::write(
+        &yml_cfg_fifo,
+        "name: BadCfg\nconfigFiles:\n  Debug: Fifo.xcconfig\n",
+    )
+    .unwrap();
+    let (ycf, rt3) = (yml_cfg_fifo.clone(), root.clone());
+    let yml_cfg_err = hang_guard(
+        Duration::from_secs(30),
+        "inspect_single_xcodegen_yml_confinement_only on configFiles FIFO",
+        move || {
+            inspect_single_xcodegen_yml_confinement_only(&ycf, &rt3, "ctx")
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        yml_cfg_err.contains("refusing non-regular .xcconfig"),
+        "{yml_cfg_err}"
+    );
+
+    let big_yml = root.join("big_project.yml");
+    fs::File::create(&big_yml)
+        .unwrap()
+        .set_len((MAX_PROJECT_YML_BYTES as u64) + 1)
+        .unwrap();
+    assert!(format!(
+        "{:#}",
+        inspect_single_xcodegen_yml_confinement_only(&big_yml, &root, "ctx").unwrap_err()
+    )
+    .contains("refusing oversized project.yml"));
+
+    // --- 6. End-to-end enforce_repo_policy_with_mode in both StrictZeroTrust & HostedEphemeralVm ---
+    // Verify a FIFO at each scanned artifact (including non-.xcconfig baseConfigurationReference)
+    // fails immediately without hanging.
+    let e2e_cases: &[(&str, &str, bool)] = &[
+        ("pkg_fifo", "Package.swift", false),
+        ("pbx_fifo", "App.xcodeproj/project.pbxproj", true),
+        ("ws_fifo", "App.xcworkspace/contents.xcworkspacedata", true),
+        ("xcc_fifo", "Configs/App.xcconfig", true),
+        ("yml_fifo", "project.yml", true),
+    ];
+    for &(case_name, rel_fifo, also_check_hosted_vm) in e2e_cases {
+        let repo = td.path().join(format!("e2e_{case_name}"));
+        let target = repo.join(rel_fifo);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        mkfifo(&target);
+
+        let r1 = repo.clone();
+        let err1 = hang_guard(
+            Duration::from_secs(30),
+            &format!("StrictZeroTrust FIFO {case_name}"),
+            move || {
+                enforce_repo_policy_with_mode(&r1, RepoScanMode::StrictZeroTrust, "strict")
+                    .map_err(|e| format!("{e:#}"))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err1.contains("refusing") || err1.contains("not a regular file"),
+            "{case_name}: {err1}"
+        );
+
+        if also_check_hosted_vm {
+            let r2 = repo.clone();
+            let err2 = hang_guard(
+                Duration::from_secs(30),
+                &format!("HostedEphemeralVm FIFO {case_name}"),
+                move || {
+                    enforce_repo_policy_with_mode(&r2, RepoScanMode::HostedEphemeralVm, "hosted")
+                        .map_err(|e| format!("{e:#}"))
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err2.contains("refusing") || err2.contains("not a regular file"),
+                "{case_name} hosted: {err2}"
+            );
+        }
+    }
+
+    // Non-`.xcconfig` `baseConfigurationReference` pointing to a FIFO must also be caught and refused.
+    let base_cfg_repo = td.path().join("e2e_base_cfg_fifo");
+    fs::create_dir_all(base_cfg_repo.join("App.xcodeproj")).unwrap();
+    mkfifo(&base_cfg_repo.join("hidden.cfg"));
+    fs::write(
+        base_cfg_repo.join("App.xcodeproj/project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+  objects = {
+    F1 = { isa = PBXFileReference; path = "hidden.cfg"; sourceTree = "<group>"; };
+    C1 = { isa = XCBuildConfiguration; baseConfigurationReference = F1; buildSettings = {}; };
+  };
+}
+"#,
+    )
+    .unwrap();
+    let bcr = base_cfg_repo.clone();
+    let base_err = hang_guard(
+        Duration::from_secs(30),
+        "StrictZeroTrust baseConfigurationReference FIFO",
+        move || {
+            enforce_repo_policy_with_mode(&bcr, RepoScanMode::StrictZeroTrust, "strict")
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        base_err.contains("refusing non-regular .xcconfig"),
+        "{base_err}"
+    );
 }
 
 #[cfg(unix)]
@@ -647,7 +1228,7 @@ pub(super) fn make_fake_xcode_app(
         plist::Value::String(build_ver.into()),
     );
     plist::Value::Dictionary(vp)
-        .to_file_xml(contents.join("version.plist"))
+        .write_xml_nosync(contents.join("version.plist"))
         .unwrap();
 
     let mut ip = plist::Dictionary::new();
@@ -660,7 +1241,7 @@ pub(super) fn make_fake_xcode_app(
         plist::Value::String(display_name.into()),
     );
     plist::Value::Dictionary(ip)
-        .to_file_xml(contents.join("Info.plist"))
+        .write_xml_nosync(contents.join("Info.plist"))
         .unwrap();
 
     fs::write(
@@ -1792,12 +2373,16 @@ pub(super) fn inject_sdk_manifest_metadata_uses_ls_minimum_system_version_for_ma
         build_version_platform_id: 1,
         swift_interface_compiler_version: Some("6.4".into()),
         swift_concurrency_min_target: Some("12.0".into()),
+        swift_os_runtime_min_target: None,
+        swift_compat_not_needed_starting_in: std::collections::BTreeMap::new(),
     };
     let tmp = tempfile::tempdir().unwrap();
     let plist_p = tmp.path().join("MacInfo.plist");
     let mut d = plist::Dictionary::new();
     d.insert("CFBundleName".into(), plist::Value::String("MacApp".into()));
-    plist::Value::Dictionary(d).to_file_xml(&plist_p).unwrap();
+    plist::Value::Dictionary(d)
+        .write_xml_nosync(&plist_p)
+        .unwrap();
 
     let entries = inject_sdk_manifest_metadata(&mf, Some("14.4"), Some(&plist_p), None).unwrap();
     assert_eq!(

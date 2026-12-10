@@ -1,4 +1,6 @@
 use super::*;
+use std::fs;
+use std::io::Write;
 
 fn pin(seq: u64, id: &str, dir: &Path) -> ReceivedDeviceArtifactEvent {
     ReceivedDeviceArtifactEvent::VoicePin {

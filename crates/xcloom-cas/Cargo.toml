@@ -51,4 +51,5 @@ zstd.workspace = true
 hmac.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros"] }
+# `test-util` adds `tokio::time::pause` for the bounded-flush test.
+tokio = { workspace = true, features = ["io-util", "macros", "test-util"] }

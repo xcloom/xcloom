@@ -324,7 +324,7 @@ struct SelectedCertMaterial {
 
 enum ProvisionOutcome {
     Assets(Box<ProvisionedAssets>),
-    Plan(ProvisionPlan),
+    Plan(Box<ProvisionPlan>),
 }
 
 fn planned(action: &str, target: impl Into<String>, detail: impl Into<String>) -> PlannedChange {
@@ -429,6 +429,9 @@ impl AscUploadClient {
     }
 
     /// Query currently enabled `bundleIdCapabilities` (`GET /v1/bundleIds/{id}/bundleIdCapabilities`).
+    ///
+    /// Apple's live ASC API v1 rejects `limit` on this nested relationship endpoint with HTTP 400
+    /// `PARAMETER_ERROR.ILLEGAL: limit`, so no `limit` query parameter is sent.
     pub async fn list_bundle_id_capabilities(
         &self,
         bundle_id_resource_id: &str,
@@ -436,7 +439,7 @@ impl AscUploadClient {
         let items = self
             .get_all_pages(
                 &format!("/v1/bundleIds/{bundle_id_resource_id}/bundleIdCapabilities"),
-                &[("limit", "200".to_string())],
+                &[],
             )
             .await?;
         Ok(items
@@ -614,8 +617,20 @@ impl AscUploadClient {
         name: &str,
         platform: &str,
     ) -> Result<AscDevice> {
+        let (dev, _) = self
+            .register_device_with_created(udid, name, platform)
+            .await?;
+        Ok(dev)
+    }
+
+    async fn register_device_with_created(
+        &self,
+        udid: &str,
+        name: &str,
+        platform: &str,
+    ) -> Result<(AscDevice, bool)> {
         if let Some(d) = self.find_device(udid).await? {
-            return Ok(d);
+            return Ok((d, false));
         }
         let eff_name = if name.trim().is_empty() {
             format!("XCLoom Device {}", &udid[..udid.len().min(8)])
@@ -638,7 +653,7 @@ impl AscUploadClient {
             }
         });
         let body = self.post_json("/v1/devices", &payload).await?;
-        parse_asc_device(&body["data"])
+        Ok((parse_asc_device(&body["data"])?, true))
     }
 
     pub async fn list_profiles(
@@ -846,7 +861,7 @@ impl AscUploadClient {
         team_id: Option<&str>,
     ) -> Result<ProvisionPlan> {
         match self.provision_inner(opts, team_id, None, true).await? {
-            ProvisionOutcome::Plan(p) => Ok(p),
+            ProvisionOutcome::Plan(p) => Ok(*p),
             ProvisionOutcome::Assets(_) => unreachable!("assets returned in dry-run"),
         }
     }
@@ -874,11 +889,14 @@ impl AscUploadClient {
             try_load_cached_signing_assets_inner(opts, requested_team.as_deref(), true)?
         {
             if dry_run {
-                return Ok(ProvisionOutcome::Plan(ProvisionPlan {
+                return Ok(ProvisionOutcome::Plan(Box::new(ProvisionPlan {
                     cache_hit: true,
                     certificate: format!("cached:{}", hit.certificate_id),
                     changes: Vec::new(),
-                }));
+                    warnings: Vec::new(),
+                    manual_checklist: Vec::new(),
+                    dev_discovery: None,
+                })));
             }
             return Ok(ProvisionOutcome::Assets(Box::new(hit)));
         }
@@ -887,7 +905,7 @@ impl AscUploadClient {
             .cache_dir
             .clone()
             .unwrap_or_else(default_provisioning_cache_dir);
-        if cache_dir.is_dir() {
+        if !dry_run && cache_dir.is_dir() {
             let _ = migrate_legacy_flat_store(&cache_dir)?;
         }
         if !dry_run {
@@ -1149,19 +1167,35 @@ impl AscUploadClient {
         // 2. Register requested device UDIDs and collect device IDs for AdHoc / Development profiles.
         let bundle_plat = req.profile_type.bundle_platform();
         let mut planned_device_ids = Vec::new();
+        let mut newly_registered_udids = Vec::new();
         for (udid, dname) in &req.register_devices {
             if dry_run {
                 if self.find_device(udid).await?.is_none() {
                     changes.push(planned(
                         "register_device",
                         udid.clone(),
-                        format!("{bundle_plat} \"{dname}\""),
+                        format!(
+                            "{bundle_plat} \"{dname}\" (consumes 1 irreversible annual Apple device slot)"
+                        ),
                     ));
                     planned_device_ids.push(format!("<new device {udid}>"));
+                    newly_registered_udids.push(udid.clone());
                 }
             } else {
-                self.register_device(udid, dname, bundle_plat).await?;
+                let (_, created) = self
+                    .register_device_with_created(udid, dname, bundle_plat)
+                    .await?;
+                if created {
+                    newly_registered_udids.push(udid.clone());
+                }
             }
+        }
+        let mut warnings = Vec::new();
+        if !newly_registered_udids.is_empty() {
+            warnings.push(super::format_device_quota_warning(
+                &newly_registered_udids,
+                dry_run,
+            ));
         }
         let device_ids: Vec<String> = if req.profile_type.requires_devices() {
             let mut ids: Vec<String> = self
@@ -1343,11 +1377,14 @@ impl AscUploadClient {
         }
 
         if dry_run {
-            return Ok(ProvisionOutcome::Plan(ProvisionPlan {
+            return Ok(ProvisionOutcome::Plan(Box::new(ProvisionPlan {
                 cache_hit: false,
                 certificate: certificate_label,
                 changes,
-            }));
+                warnings,
+                manual_checklist: Vec::new(),
+                dev_discovery: None,
+            })));
         }
 
         // Strict team check before persisting into `<cache_root>/<team_id>/`.
@@ -1473,6 +1510,9 @@ impl AscUploadClient {
             reused_existing_cert,
             revoked_certificate_ids,
             synced_capabilities_by_bundle_id,
+            warnings,
+            manual_checklist: Vec::new(),
+            dev_discovery: None,
         })))
     }
 }

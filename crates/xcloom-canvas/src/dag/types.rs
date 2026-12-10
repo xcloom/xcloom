@@ -529,7 +529,7 @@ pub struct PreparedHotPatch {
 impl PreparedHotPatch {
     pub fn compile_and_diff(&self) -> Result<(HotPatchCompileResult, DiffStat)> {
         let direct_cas_dir = canvas_direct_cas_dir(&self.canvas_dir);
-        let mut res = match try_compile_canvas_hot_patch_via_direct(
+        let res = match try_compile_canvas_hot_patch_via_direct(
             &self.compile_req,
             &self.worktree_dir,
             &self.repo_root,
@@ -541,11 +541,19 @@ impl PreparedHotPatch {
             Some(direct_res) => direct_res,
             None => try_compile_hot_patch(&self.compile_req, Some(&self.worktree_dir))?,
         };
-        res.layout_check = Some(self.layout_check.clone());
         let stat =
             compute_node_diff_stat_standalone(&self.repo_root, &self.worktree_dir, self.is_root)?;
         Ok((res, stat))
     }
+}
+
+/// Preserve an authoritative Direct binary ABI `layout_check` produced during compilation
+/// instead of overwriting it with the pre-compile CST fallback check.
+pub(crate) fn merge_hot_patch_layout_check(
+    existing: Option<StoredLayoutCheck>,
+    fallback: &StoredLayoutCheck,
+) -> StoredLayoutCheck {
+    existing.unwrap_or_else(|| fallback.clone())
 }
 
 /// Staged node promotion unit so `git checkout`/`commit` and tree sync execute outside `CanvasWorkspace` lock.

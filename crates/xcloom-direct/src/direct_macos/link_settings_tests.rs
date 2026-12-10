@@ -205,3 +205,34 @@ fn link_inputs_are_the_symbol_lists_and_the_libraries_l_finds() {
         ]
     );
 }
+
+#[test]
+fn generate_profiling_code_accepts_no_and_fails_closed_on_yes_or_invalid() {
+    for ok_val in ["NO", "no", "false", "0", "", "$(inherited)"] {
+        let issues = link_setting_issues(&settings(&[("GENERATE_PROFILING_CODE", ok_val)]));
+        assert!(
+            issues.is_empty(),
+            "GENERATE_PROFILING_CODE={ok_val:?} must have no product effect, got {issues:?}"
+        );
+    }
+    assert!(link_setting_issues(&settings(&[])).is_empty());
+
+    for (bad_val, expected_reported) in [
+        ("YES", "YES"),
+        ("yes", "YES"),
+        ("1", "YES"),
+        ("true", "YES"),
+        ("$(PROF)", "$(PROF)"),
+        ("MAYBE", "MAYBE"),
+    ] {
+        let issues = link_setting_issues(&settings(&[("GENERATE_PROFILING_CODE", bad_val)]));
+        assert_eq!(
+            issues,
+            vec![(
+                "GENERATE_PROFILING_CODE".to_string(),
+                expected_reported.to_string()
+            )],
+            "GENERATE_PROFILING_CODE={bad_val:?} must fail closed"
+        );
+    }
+}

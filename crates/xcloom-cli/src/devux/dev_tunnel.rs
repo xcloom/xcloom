@@ -247,6 +247,8 @@ pub(crate) struct DevTunnelPushOutcome {
     pub push_ms: f64,
     /// Patch generation sealed into the payload metadata.
     pub generation: Option<u64>,
+    /// Reported by `reload_resources` `{"reset":true}` replies when A2 persisted clear succeeded.
+    pub persisted_clear: Option<bool>,
 }
 
 /// Push a signed patch to the paired device and return what the device reported. Sequence numbers
@@ -261,6 +263,52 @@ pub(crate) async fn push_dev_patch_over_tunnel(
     push_dev_patch_over_tunnel_at(tunnel, dylib, pair_wait, None).await
 }
 
+pub(crate) async fn push_dev_resource_patch_over_tunnel(
+    tunnel: &mut DevTunnel,
+    wire_bundle: &[u8],
+    pair_wait: Duration,
+) -> Result<DevTunnelPushOutcome> {
+    let paths = crate::edge_cli::TunnelStatePaths::home();
+    match push_dev_payload_to_room(
+        tunnel,
+        TunnelPayloadKind::ResourcePatch,
+        wire_bundle,
+        pair_wait,
+        &paths,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => Err(rebuild_gone_room(tunnel, &paths, err).await),
+    }
+}
+
+pub(crate) async fn reset_dev_resources_over_tunnel(
+    tunnel: &mut DevTunnel,
+    pair_wait: Duration,
+) -> Result<()> {
+    let paths = crate::edge_cli::TunnelStatePaths::home();
+    match push_dev_payload_to_room(
+        tunnel,
+        TunnelPayloadKind::ControlJson,
+        br#"{"cmd":"reload_resources","reset":true}"#,
+        pair_wait,
+        &paths,
+    )
+    .await
+    {
+        Ok(outcome) if outcome.reloaded == Some(true) && outcome.persisted_clear == Some(true) => {
+            Ok(())
+        }
+        Ok(outcome) => bail!(
+            "device did not confirm persisted resource overlay reset over tunnel (reloaded={:?}, persisted_clear={:?})",
+            outcome.reloaded,
+            outcome.persisted_clear
+        ),
+        Err(err) => Err(rebuild_gone_room(tunnel, &paths, err).await),
+    }
+}
+
 pub(crate) async fn push_dev_patch_over_tunnel_at(
     tunnel: &mut DevTunnel,
     dylib: &[u8],
@@ -273,7 +321,15 @@ pub(crate) async fn push_dev_patch_over_tunnel_at(
             active_file: a.to_path_buf(),
         }
     });
-    match push_dev_patch_to_room(tunnel, dylib, pair_wait, &paths).await {
+    match push_dev_payload_to_room(
+        tunnel,
+        TunnelPayloadKind::HotDylib,
+        dylib,
+        pair_wait,
+        &paths,
+    )
+    .await
+    {
         Ok(outcome) => Ok(outcome),
         Err(err) => Err(rebuild_gone_room(tunnel, &paths, err).await),
     }
@@ -333,9 +389,10 @@ async fn rebuild_gone_room(
     }
 }
 
-async fn push_dev_patch_to_room(
+async fn push_dev_payload_to_room(
     tunnel: &mut DevTunnel,
-    dylib: &[u8],
+    kind: TunnelPayloadKind,
+    payload: &[u8],
     pair_wait: Duration,
     paths: &crate::edge_cli::TunnelStatePaths,
 ) -> Result<DevTunnelPushOutcome> {
@@ -390,10 +447,7 @@ async fn push_dev_patch_to_room(
     if let Some(sess) = tunnel.client.session_mut() {
         sess.set_tx_payload_generation(generation);
     }
-    let pushed = tunnel
-        .client
-        .push_payload_bytes(TunnelPayloadKind::HotDylib, dylib)
-        .await;
+    let pushed = tunnel.client.push_payload_bytes(kind, payload).await;
     crate::edge_cli::sync_attached_tunnel_room_state_at(
         &rooms,
         &active,
@@ -404,6 +458,15 @@ async fn push_dev_patch_to_room(
     .await?;
     let pm = pushed?;
     Ok(match pm.device_ack {
+        Some(ack) if !ack.ok => {
+            let kind_str = ack.error_kind.as_deref().unwrap_or("rejected");
+            let detail = ack
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("device rejected payload");
+            anyhow::bail!("device rejected payload ({kind_str}): {detail}");
+        }
         Some(ack) => DevTunnelPushOutcome {
             reloaded: Some(true),
             rebound_swift: ack.rebound_swift,
@@ -411,6 +474,7 @@ async fn push_dev_patch_to_room(
             loaded_path: ack.loaded_path,
             push_ms: pm.elapsed_ms,
             generation,
+            persisted_clear: ack.persisted_clear,
         },
         None => DevTunnelPushOutcome {
             reloaded: None,
@@ -419,6 +483,7 @@ async fn push_dev_patch_to_room(
             loaded_path: None,
             push_ms: pm.elapsed_ms,
             generation,
+            persisted_clear: None,
         },
     })
 }

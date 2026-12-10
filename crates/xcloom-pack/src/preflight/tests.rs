@@ -10,6 +10,7 @@ use xcloom_core::macho::{PLATFORM_IOS, PLATFORM_IOSSIMULATOR};
 use xcloom_core::plist_ext::read_plist_preserving_format;
 use xcloom_sign::verify_signature_pure;
 use xcloom_sign::{sign_app_tree_pure, sign_single_item_pure, SigningMaterial};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 pub(super) const fn pack_apple_ver(major: u16, minor: u8, patch: u8) -> u32 {
     ((major as u32) << 16) | ((minor as u32) << 8) | (patch as u32)
@@ -350,7 +351,7 @@ fn cached_signed_valid_appstore_app() -> &'static [(PathBuf, Vec<u8>, u32)] {
             plist::Value::String("18.5".into()),
         );
         plist::Value::Dictionary(pl)
-            .to_file_xml(app.join("Info.plist"))
+            .write_xml_nosync(app.join("Info.plist"))
             .unwrap();
 
         write_fixture_profile(&app);
@@ -361,7 +362,7 @@ fn cached_signed_valid_appstore_app() -> &'static [(PathBuf, Vec<u8>, u32)] {
     })
 }
 
-pub(super) fn make_valid_appstore_app(parent: &Path, name: &str) -> PathBuf {
+pub(crate) fn make_valid_appstore_app(parent: &Path, name: &str) -> PathBuf {
     let app = parent.join(format!("{name}.app"));
     fs::create_dir_all(&app).unwrap();
     for (rel, bytes, mode) in cached_signed_valid_appstore_app() {
@@ -434,7 +435,7 @@ fn preflight_itms_90022_missing_icons_and_assets_car_fails_app_store() {
     );
     pl.insert("CFBundleIcons".into(), plist::Value::Dictionary(icons));
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
 
     let mut ent = plist::Dictionary::new();
@@ -484,7 +485,7 @@ fn preflight_itms_90057_invalid_or_unexpanded_bundle_id() {
         plist::Value::String("$(PRODUCT_BUNDLE_IDENTIFIER)".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90057");
@@ -500,7 +501,7 @@ fn preflight_itms_90059_invalid_or_missing_versions() {
         plist::Value::String("1.0-alpha".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90059");
@@ -632,7 +633,7 @@ fn preflight_itms_90111_missing_dtxcode_metadata_rejected() {
     pl.remove("DTXcode");
     pl.remove("DTXcodeBuild");
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90111");
@@ -648,7 +649,7 @@ fn preflight_itms_90111_beta_xcode_build_seed_rejected() {
         plist::Value::String("17A5241e".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90111");
@@ -662,7 +663,7 @@ fn preflight_itms_90725_missing_dtsdk_metadata_rejected() {
     pl.remove("DTSDKName");
     pl.remove("DTSDKBuild");
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90725");
@@ -678,7 +679,7 @@ fn preflight_itms_90208_info_plist_minos_mismatches_lc_build_version() {
         plist::Value::String("17.0".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90208");
@@ -724,7 +725,7 @@ fn preflight_itms_90208_framework_or_appex_minos_exceeds_host() {
         plist::Value::String("NewerKit".into()),
     );
     plist::Value::Dictionary(fw_pl)
-        .to_file_xml(fw_dir.join("Info.plist"))
+        .write_xml_nosync(fw_dir.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90208");
@@ -748,7 +749,7 @@ fn preflight_itms_90171_static_archive_in_frameworks_severity_by_method_and_fat_
         plist::Value::String("StaticLib".into()),
     );
     plist::Value::Dictionary(fw_pl)
-        .to_file_xml(fw_dir.join("Info.plist"))
+        .write_xml_nosync(fw_dir.join("Info.plist"))
         .unwrap();
 
     // App Store: ITMS-90171 must be an `error`, and FAT `ar` must NOT trigger `XCLOOM-252-MACHO`.
@@ -840,7 +841,7 @@ fn preflight_itms_90205_leftover_headers_and_modules_in_frameworks_rejected() {
         plist::Value::String("FeatureKit".into()),
     );
     plist::Value::Dictionary(fw_pl)
-        .to_file_xml(fw_dir.join("Info.plist"))
+        .write_xml_nosync(fw_dir.join("Info.plist"))
         .unwrap();
     let rep = preflight_artifact(&app, "app-store").unwrap();
     assert_preflight_has_code(&rep, "ITMS-90205");
@@ -875,7 +876,7 @@ fn preflight_itms_90347_appex_bundle_id_prefix_and_team_mismatch() {
         plist::Value::String("18.0".into()),
     );
     plist::Value::Dictionary(epl)
-        .to_file_xml(appex.join("Info.plist"))
+        .write_xml_nosync(appex.join("Info.plist"))
         .unwrap();
     sign_appstore_app_dir(&app, "TEAM123456", false, true);
     let rep = preflight_artifact(&app, "app-store").unwrap();
@@ -959,7 +960,7 @@ fn preflight_itms_90111_xcode_16_2_gm_16c5032a_passes_while_5xxx_seeds_fail() {
         plist::Value::String("16C5032a".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(gm_app.join("Info.plist"))
+        .write_xml_nosync(gm_app.join("Info.plist"))
         .unwrap();
     sign_appstore_app_dir(&gm_app, "TEAM123456", false, true);
     let rep = preflight_artifact(&gm_app, "app-store").unwrap();
@@ -977,7 +978,7 @@ fn preflight_itms_90111_xcode_16_2_gm_16c5032a_passes_while_5xxx_seeds_fail() {
             plist::Value::String(seed_build.into()),
         );
         plist::Value::Dictionary(spl)
-            .to_file_xml(seed_app.join("Info.plist"))
+            .write_xml_nosync(seed_app.join("Info.plist"))
             .unwrap();
         let srep = preflight_artifact(&seed_app, "app-store").unwrap();
         assert_preflight_has_code(&srep, "ITMS-90111");
@@ -996,7 +997,7 @@ fn preflight_rejects_cfbundleexecutable_traversal_and_directory_symlinks() {
         plist::Value::String("../Outside".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app_trav.join("Info.plist"))
+        .write_xml_nosync(app_trav.join("Info.plist"))
         .unwrap();
     let rep_trav = preflight_artifact(&app_trav, "development").unwrap();
     assert_preflight_has_code(&rep_trav, "ITMS-90086");
@@ -1058,7 +1059,7 @@ fn preflight_fat_multi_slice_catches_second_slice_minos_mismatch_and_mh_object()
         plist::Value::String("SneakyObj".into()),
     );
     plist::Value::Dictionary(fw_pl)
-        .to_file_xml(fw_dir.join("Info.plist"))
+        .write_xml_nosync(fw_dir.join("Info.plist"))
         .unwrap();
 
     let rep = preflight_artifact(&app, "app-store").unwrap();
@@ -1318,7 +1319,7 @@ fn appstore_252_scans_all_apps_in_multi_app_payload_and_xcarchive_dsyms() {
         plist::Value::String("https://relay.example.com".into()),
     );
     plist::Value::Dictionary(dpl)
-        .to_file_xml(dirty.join("Info.plist"))
+        .write_xml_nosync(dirty.join("Info.plist"))
         .unwrap();
 
     let multi_ipa = td.path().join("MultiApp.ipa");
@@ -1438,7 +1439,7 @@ fn preflight_xcloom_duo_001_always_warns_on_iphone_uirequiresfullscreen() {
     let (mut pl, _) = read_plist_preserving_format(&app.join("Info.plist")).unwrap();
     pl.insert("UIRequiresFullScreen".into(), plist::Value::Boolean(true));
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     sign_appstore_app_dir(&app, "TEAM123456", false, true);
 
@@ -1488,7 +1489,7 @@ fn preflight_xcloom_duo_001_always_warns_on_iphone_uirequiresfullscreen() {
         plist::Value::Array(vec![plist::Value::Integer(2.into())]),
     );
     plist::Value::Dictionary(ipl)
-        .to_file_xml(ipad_app.join("Info.plist"))
+        .write_xml_nosync(ipad_app.join("Info.plist"))
         .unwrap();
     sign_appstore_app_dir(&ipad_app, "TEAM123456", false, true);
     let rep_ipad = preflight_artifact(&ipad_app, "app-store").unwrap();
@@ -1809,10 +1810,10 @@ fn appstore_252_resource_plists_with_non_dictionary_roots_are_legal() {
     let td = tempfile::tempdir().unwrap();
     let app = make_valid_appstore_app(td.path(), "PlistRoots");
     plist::Value::Array(vec![plist::Value::String("level1".into())])
-        .to_file_xml(app.join("Levels.plist"))
+        .write_xml_nosync(app.join("Levels.plist"))
         .unwrap();
     plist::Value::Array(vec![plist::Value::Integer(7.into())])
-        .to_file_binary(app.join("Scores.plist"))
+        .write_binary_nosync(app.join("Scores.plist"))
         .unwrap();
     fs::write(app.join("Empty.plist"), b"").unwrap();
     let issues = collect_appstore_252_issues(&app, &app).unwrap();
@@ -1830,7 +1831,7 @@ fn appstore_252_resource_plists_with_non_dictionary_roots_are_legal() {
         .into_iter()
         .collect(),
     )])
-    .to_file_xml(app.join("Levels.plist"))
+    .write_xml_nosync(app.join("Levels.plist"))
     .unwrap();
     let issues = collect_appstore_252_issues(&app, &app).unwrap();
     assert!(
@@ -1843,10 +1844,10 @@ fn appstore_252_resource_plists_with_non_dictionary_roots_are_legal() {
     let app2 = make_valid_appstore_app(td2.path(), "PlistRoots2");
     fs::create_dir_all(app2.join("PlugIns/W.appex")).unwrap();
     plist::Value::Array(vec![])
-        .to_file_xml(app2.join("PlugIns/W.appex/Info.plist"))
+        .write_xml_nosync(app2.join("PlugIns/W.appex/Info.plist"))
         .unwrap();
     plist::Value::Array(vec![])
-        .to_file_xml(app2.join("Extra.entitlements"))
+        .write_xml_nosync(app2.join("Extra.entitlements"))
         .unwrap();
     let issues = collect_appstore_252_issues(&app2, &app2).unwrap();
     assert!(
@@ -2167,7 +2168,7 @@ mod macos_universal {
             d.insert((*k).into(), plist::Value::String((*v).into()));
         }
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        plist::Value::Dictionary(d).to_file_xml(p).unwrap();
+        plist::Value::Dictionary(d).write_xml_nosync(p).unwrap();
     }
 
     fn codesign(target: &Path) {
@@ -2427,7 +2428,7 @@ fn preflight_development_downgrades_linker_signed_simulator_itms_90035_but_keeps
             plist::Value::String("18.0".into()),
         );
         plist::Value::Dictionary(pl)
-            .to_file_xml(dir.join("Info.plist"))
+            .write_xml_nosync(dir.join("Info.plist"))
             .unwrap();
     };
 
@@ -2685,7 +2686,7 @@ fn simulator_precheck_keeps_appex_bundle_id_prefix_as_error_and_defers_team_mism
         plist::Value::String("Widgets".into()),
     );
     plist::Value::Dictionary(epl)
-        .to_file_xml(appex.join("Info.plist"))
+        .write_xml_nosync(appex.join("Info.plist"))
         .unwrap();
     write_exec_file(&appex.join("Widgets"), &sim_macho);
     let opts = PreflightOptions {
@@ -2901,7 +2902,7 @@ fn preflight_framework_and_appex_enforce_adhoc_apple_chain_team_id_and_expiry() 
         plist::Value::String("AdhocKit".into()),
     );
     plist::Value::Dictionary(fw_pl)
-        .to_file_xml(fw_adhoc.join("Info.plist"))
+        .write_xml_nosync(fw_adhoc.join("Info.plist"))
         .unwrap();
     sign_app_tree_pure(
         &fw_adhoc,
@@ -2925,7 +2926,7 @@ fn preflight_framework_and_appex_enforce_adhoc_apple_chain_team_id_and_expiry() 
         plist::Value::String("BadCertKit".into()),
     );
     plist::Value::Dictionary(fw_pl2)
-        .to_file_xml(fw_bad.join("Info.plist"))
+        .write_xml_nosync(fw_bad.join("Info.plist"))
         .unwrap();
     let other_key = CodeSignPrivateKey::generate_p256();
     let other_cert = build_self_signed_x509_cert_with_ou_der(
@@ -2959,7 +2960,7 @@ fn preflight_framework_and_appex_enforce_adhoc_apple_chain_team_id_and_expiry() 
         plist::Value::String("18.0".into()),
     );
     plist::Value::Dictionary(epl)
-        .to_file_xml(appex.join("Info.plist"))
+        .write_xml_nosync(appex.join("Info.plist"))
         .unwrap();
     let expired_cms = xcloom_test_support::cms_signed_data(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <plist version=\"1.0\"><dict><key>ExpirationDate</key><date>2020-01-01T00:00:00Z</date></dict></plist>");
@@ -3069,7 +3070,7 @@ fn preflight_framework_and_appex_enforce_adhoc_apple_chain_team_id_and_expiry() 
         plist::Value::String("MacExt".into()),
     );
     plist::Value::Dictionary(mpl)
-        .to_file_xml(mac_ext.join("Contents/Info.plist"))
+        .write_xml_nosync(mac_ext.join("Contents/Info.plist"))
         .unwrap();
     fs::write(
         mac_ext.join("Contents/embedded.provisionprofile"),
@@ -3127,7 +3128,7 @@ fn preflight_itms_90208_appex_newer_os_is_warning_not_hard_error() {
         plist::Value::String("18.4".into()),
     );
     plist::Value::Dictionary(epl)
-        .to_file_xml(appex.join("Info.plist"))
+        .write_xml_nosync(appex.join("Info.plist"))
         .unwrap();
     write_fixture_profile(&appex);
     sign_appstore_app_dir(&appex, "TEAM123456", false, true);
@@ -3357,7 +3358,7 @@ fn preflight_inspects_extensionkit_appex_inside_extensions_dir() {
         plist::Value::String("18.0".into()),
     );
     plist::Value::Dictionary(epl.clone())
-        .to_file_xml(appex.join("Info.plist"))
+        .write_xml_nosync(appex.join("Info.plist"))
         .unwrap();
     sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc).unwrap();
 
@@ -3392,7 +3393,7 @@ fn preflight_inspects_extensionkit_appex_inside_extensions_dir() {
         plist::Value::String("com.example.valid.capture".into()),
     );
     plist::Value::Dictionary(epl)
-        .to_file_xml(appex.join("Info.plist"))
+        .write_xml_nosync(appex.join("Info.plist"))
         .unwrap();
     sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc).unwrap();
 

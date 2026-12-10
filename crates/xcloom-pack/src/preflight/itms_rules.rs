@@ -1,10 +1,15 @@
 use super::guideline_252::collect_appstore_252_issues;
+use super::nested_versions::{
+    check_embedded_app_clips, check_embedded_watch_apps, check_nested_bundle_versions,
+    HostBundleIdentity, NestedBundleKind,
+};
 use super::privacy_manifest::audit_app_privacy_manifests_with_layout;
 use super::purpose_strings::{check_purpose_strings, PurposeUnit};
 use super::signing_checks::{
     check_appex_signing, check_bundle_signing_and_profile, check_framework_signing_appstore,
     is_pure_simulator_macho,
 };
+use super::third_party_sdks::audit_third_party_sdk_requirements;
 use super::{
     push_unique_preflight_issue, PreflightIssue, MAX_252_WALK_DEPTH, MAX_252_WALK_VISITED,
 };
@@ -31,6 +36,8 @@ pub(crate) struct SingleBundlePreflight {
     pub issues: Vec<PreflightIssue>,
     /// Every `LC_BUILD_VERSION` slice of the main executable targets a Simulator platform.
     pub is_simulator_build: bool,
+    /// `true` when the bundle uses the macOS `Contents/MacOS` layout.
+    pub is_macos_bundle: bool,
 }
 
 pub(crate) fn preflight_single_app_bundle(
@@ -79,6 +86,7 @@ pub(crate) fn preflight_single_app_bundle(
             checks_passed,
             issues,
             is_simulator_build: false,
+            is_macos_bundle,
         });
     }
 
@@ -107,6 +115,7 @@ pub(crate) fn preflight_single_app_bundle(
                 checks_passed,
                 issues,
                 is_simulator_build: false,
+                is_macos_bundle,
             });
         }
     };
@@ -808,7 +817,18 @@ pub(crate) fn preflight_single_app_bundle(
         }
     }
 
-    // Check 5b: Nested `PlugIns/*.appex` (& `Extensions/*.appex`) bundle-ID prefix, arm64, LC_BUILD_VERSION, signature & TeamIdentifier
+    // Check 5b: Nested `PlugIns/*.appex` (& `Extensions/*.appex`) bundle-ID prefix, version
+    // consistency (`ITMS-90473`), arm64, LC_BUILD_VERSION, signature & TeamIdentifier
+    let app_label = app_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let host_identity = HostBundleIdentity {
+        app_label: &app_label,
+        bundle_id: &bundle_id,
+        short_version: &short_version,
+        build_version: &build_version,
+    };
     let ext_parent_dirs = if is_macos_bundle {
         vec![
             app_dir.join("Contents").join("PlugIns"),
@@ -822,6 +842,11 @@ pub(crate) fn preflight_single_app_bundle(
         if !plugins_dir.is_dir() {
             continue;
         }
+        let parent_dir_name = plugins_dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if let Ok(entries) = fs::read_dir(&plugins_dir) {
             let mut sorted_ext: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             sorted_ext.sort();
@@ -834,6 +859,7 @@ pub(crate) fn preflight_single_app_bundle(
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
+                let ext_rel = format!("{parent_dir_name}/{ext_name}");
                 let ext_plist = if p.join("Info.plist").is_file() {
                     p.join("Info.plist")
                 } else {
@@ -859,6 +885,16 @@ pub(crate) fn preflight_single_app_bundle(
                     } else {
                         checks_passed += 1;
                     }
+
+                    check_nested_bundle_versions(
+                        &host_identity,
+                        NestedBundleKind::AppExtension,
+                        &ext_rel,
+                        &epl,
+                        is_app_store,
+                        &mut checks_passed,
+                        &mut issues,
+                    );
 
                     if let (Some(hmin), Some(ext_min_str)) = (
                         host_effective_min,
@@ -991,6 +1027,25 @@ pub(crate) fn preflight_single_app_bundle(
         }
     }
 
+    // Check 5b-watch & 5b-appclips: Companion `Watch/*.app` (and nested WatchKit `.appex`) and
+    // embedded `AppClips/*.app` bundle-ID & version consistency (`ITMS-90347` / `ITMS-90473`).
+    if !is_macos_bundle {
+        check_embedded_watch_apps(
+            app_dir,
+            &host_identity,
+            is_app_store,
+            &mut checks_passed,
+            &mut issues,
+        );
+        check_embedded_app_clips(
+            app_dir,
+            &host_identity,
+            is_app_store,
+            &mut checks_passed,
+            &mut issues,
+        );
+    }
+
     // Check 5c: Offline Apple `PrivacyInfo.xcprivacy` Required-Reason API Audit (`ITMS-91053` / `ITMS-91056`)
     let privacy_issues = audit_app_privacy_manifests_with_layout(app_dir, method, is_macos_bundle);
     if privacy_issues.is_empty() {
@@ -1001,16 +1056,24 @@ pub(crate) fn preflight_single_app_bundle(
         }
     }
 
+    // Check 5c-sdk: Commonly used third-party SDK privacy manifest (`ITMS-91061`).
+    // Vendor `.xcframework` signatures (`ITMS-91065`) are checked separately on `.xcarchive/Signatures/`
+    // and standalone `.xcframework` targets in `preflight_artifact_with_options`.
+    let sdk_issues = audit_third_party_sdk_requirements(app_dir, method, is_macos_bundle);
+    if sdk_issues.is_empty() {
+        checks_passed += 1;
+    } else {
+        for si in sdk_issues {
+            push_unique_preflight_issue(&mut issues, si);
+        }
+    }
+
     // Check 5d: Purpose strings for protected-resource APIs the binaries reference (`ITMS-90683`)
     let purpose_severity = if is_app_store && !is_macos_bundle {
         "error"
     } else {
         "warning"
     };
-    let app_label = app_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let mut purpose_issues = check_purpose_strings(
         &PurposeUnit {
             label: app_label,
@@ -1055,6 +1118,7 @@ pub(crate) fn preflight_single_app_bundle(
         checks_passed,
         issues,
         is_simulator_build: is_pure_simulator_macho(resolved_main_bin.as_deref()),
+        is_macos_bundle,
     })
 }
 

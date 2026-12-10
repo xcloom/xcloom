@@ -17,10 +17,15 @@ mod target;
 mod target_files;
 #[cfg(test)]
 mod tests;
+mod xcode_builtins;
 
 pub(crate) use build_phases::{classify_copy_files_destination, CopyFilesEmbedDestination};
 pub(crate) use copy_files::xcodegen_destination_spec;
-pub use header_search::{is_safe_sdk_usr_include_path, push_header_search_path_token};
+pub use header_search::{
+    is_safe_derived_source_packages_path, is_safe_sdk_usr_include_path,
+    parse_derived_source_packages_header_token, partition_header_search_dirs,
+    push_header_search_path_token, remap_header_search_dir, remap_sdk_usr_include,
+};
 pub(crate) use model::record_appex_embed_subdir;
 pub use model::{
     is_embeddable_appex_product_type, require_target_bundle_id, resolve_appex_embed_subdir_flat,
@@ -34,6 +39,7 @@ pub(super) use paths::{resolve_pbx_node_path, resolve_relative_to_root, walk_pbx
 pub use source_filter::SourceFileFilter;
 pub use sync_folder::{collect_synchronized_folder, SyncFolder, SyncSkipFiles};
 pub use target_files::{classify_build_file, BuildFileKind, FileIssues, FilePhase, TargetFiles};
+pub use xcode_builtins::is_reserved_xcode_setting;
 
 // Cross-submodule helpers shared with sibling modules via `use super::*;`.
 use header_search::{

@@ -54,15 +54,14 @@ pub fn direct_spm_resolve_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// Resolve `(["-workspace"|"-project", rel], project_path)` ONCE for preflight, `Package.resolved`
-/// lookup, SwiftPM auto-resolution, and the direct build branch — honoring explicit `-workspace`
-/// and `-project` overrides in `extra_xcode_args` (confined to `repo_real`), then `vcfg`, then
-/// automatic container detection.
-pub(crate) fn resolve_direct_container_args_and_path(
+/// Extract an explicit `-workspace` or `-project` container override from CLI `extra_xcode_args`
+/// (confined to `repo_real`) or `.xcloom.json` (`vcfg.workspace` / `vcfg.project`). Returns
+/// `Ok(None)` when neither explicitly selects a container.
+pub(crate) fn explicit_container_override(
     repo_real: &Path,
     vcfg: Option<&XCLoomRepoConfig>,
     extra_xcode_args: &[String],
-) -> Result<(Vec<String>, PathBuf)> {
+) -> Result<Option<(&'static str, PathBuf)>> {
     let mut cli_override: Option<(&'static str, PathBuf)> = None;
     let mut arg_idx = 0usize;
     while arg_idx + 1 < extra_xcode_args.len() {
@@ -93,7 +92,33 @@ pub(crate) fn resolve_direct_container_args_and_path(
         arg_idx += 1;
     }
 
-    if let Some((flag, path)) = cli_override {
+    if let Some(ov) = cli_override {
+        return Ok(Some(ov));
+    }
+
+    if let Some(cfg) = vcfg {
+        let ws = cfg.workspace.trim();
+        if !ws.is_empty() {
+            return Ok(Some(("-workspace", repo_real.join(ws))));
+        }
+        let pj = cfg.project.trim();
+        if !pj.is_empty() {
+            return Ok(Some(("-project", repo_real.join(pj))));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve `(["-workspace"|"-project", rel], project_path)` ONCE for preflight, `Package.resolved`
+/// lookup, SwiftPM auto-resolution, and the direct build branch — honoring explicit `-workspace`
+/// and `-project` overrides in `extra_xcode_args` (confined to `repo_real`), then `vcfg`, then
+/// automatic container detection.
+pub(crate) fn resolve_direct_container_args_and_path(
+    repo_real: &Path,
+    vcfg: Option<&XCLoomRepoConfig>,
+    extra_xcode_args: &[String],
+) -> Result<(Vec<String>, PathBuf)> {
+    if let Some((flag, path)) = explicit_container_override(repo_real, vcfg, extra_xcode_args)? {
         let rel = path
             .strip_prefix(repo_real)
             .unwrap_or(&path)
@@ -105,23 +130,6 @@ pub(crate) fn resolve_direct_container_args_and_path(
             vec![flag.to_string(), rel]
         };
         return Ok((args, path));
-    }
-
-    if let Some(cfg) = vcfg {
-        let ws = cfg.workspace.trim();
-        if !ws.is_empty() {
-            return Ok((
-                vec!["-workspace".to_string(), ws.to_string()],
-                repo_real.join(ws),
-            ));
-        }
-        let pj = cfg.project.trim();
-        if !pj.is_empty() {
-            return Ok((
-                vec!["-project".to_string(), pj.to_string()],
-                repo_real.join(pj),
-            ));
-        }
     }
 
     let args = match xcloom_direct::detect_project_kind(

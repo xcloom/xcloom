@@ -70,7 +70,7 @@ use crate::boot::{
     SimBootInstanceInfo,
 };
 use anyhow::{bail, Context, Result};
-use rand::RngCore;
+use rand::TryRng;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -96,7 +96,9 @@ pub(crate) use now_epoch_secs as current_unix_sec;
 /// Generate a unique 128-bit random hex lease identifier.
 pub fn generate_lease_id() -> String {
     let mut bytes = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS CSPRNG failed");
     hex::encode(bytes)
 }
 

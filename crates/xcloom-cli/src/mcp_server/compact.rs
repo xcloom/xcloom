@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn compaction_keeps_device_feedback() {
         let fb = json!([{
-            "artifacts_dir": "/p/.xcloom/preview-artifacts",
+            "artifacts_dir": "/cache/preview-artifacts/repos/p-1a2b3c4d",
             "seen_through": 7,
             "events": [{"seq": 7, "kind": "pin", "summary": "pin at A.swift:3: bigger"}],
             "not_shown": 1,

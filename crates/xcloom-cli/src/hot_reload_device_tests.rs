@@ -608,13 +608,16 @@ fn hot_session_room_id_persists_across_skip_initial_build_and_fallback_rebuild()
 
     // 2. Fallback incremental rebuild preserves the saved tunnel room_id instead of wiping it.
     let fallback = build_fallback_hot_session_state(
-        td.path(),
-        "Demo",
-        "ios",
-        "com.example.demo".to_string(),
-        Some(td.path().join("Demo.app")),
-        None,
-        8790,
+        Some(&after_skip),
+        true,
+        FallbackHotSessionMeta {
+            scheme: "Demo",
+            build_plat: "ios",
+            bundle_id: "com.example.demo".to_string(),
+            app_path: Some(td.path().join("Demo.app")),
+            udid: None,
+            hot_port: 8790,
+        },
     );
     save_hot_session_state(td.path(), &fallback);
     let after_fallback = load_hot_session_state(td.path()).expect("session preserved");

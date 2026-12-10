@@ -1468,7 +1468,7 @@ def run_cr(args, env=scrub_env, cwd=cr_empty, stdin_text=None):
         text=True,
     )
 
-# A) Core help, opt-out telemetry defaults (read-only status, first-run notice, CI disabled), & doctor in scrubbed env
+# A) Core help, opt-in telemetry defaults (read-only status, off by default, CI disabled), & doctor in scrubbed env
 assert run_cr(["--help"]).returncode == 0
 assert run_cr(["bench", "--help"]).returncode == 0
 
@@ -1479,26 +1479,25 @@ cr_no_net_env["XCLOOM_TELEMETRY_URL"] = "http://127.0.0.1:1/noop"
 tel_status_run = run_cr(["telemetry", "status", "--json"], env=cr_no_net_env)
 assert tel_status_run.returncode == 0, tel_status_run.stderr
 tel_status_doc = json.loads(tel_status_run.stdout)
-assert tel_status_doc["ok"] is True and tel_status_doc["enabled"] is True, tel_status_doc
+assert tel_status_doc["ok"] is True and tel_status_doc["enabled"] is False and tel_status_doc["mode"] == "opt-in", tel_status_doc
 assert not tel_cfg.exists(), "read-only telemetry status must not create telemetry.json"
 
 ci_env = dict(cr_no_net_env)
 ci_env["CI"] = "true"
+ci_env["XCLOOM_TELEMETRY"] = "1"
 tel_ci_status = run_cr(["telemetry", "status", "--json"], env=ci_env)
 assert tel_ci_status.returncode == 0 and json.loads(tel_ci_status.stdout)["enabled"] is False, tel_ci_status.stdout
 
 doc_human = run_cr(["doctor"], env=cr_no_net_env)
 assert doc_human.returncode in (0, 1) and "Command tools" in doc_human.stdout, doc_human.stdout + doc_human.stderr
-assert "xcloom telemetry off" in doc_human.stderr, f"expected one-time opt-out telemetry notice on stderr: {doc_human.stderr}"
-assert tel_cfg.is_file(), "first human command must persist telemetry.json with notice_shown=true"
+assert "xcloom telemetry off" not in doc_human.stderr, f"opt-in telemetry must not emit opt-out notice on stderr: {doc_human.stderr}"
+assert not tel_cfg.exists(), "fresh human command must not create telemetry.json under opt-in default"
 
-doc_human_2 = run_cr(["doctor"], env=cr_no_net_env)
-assert "xcloom telemetry off" not in doc_human_2.stderr, f"first-run telemetry notice must not repeat: {doc_human_2.stderr}"
-
-tel_off_run = run_cr(["telemetry", "off", "--json"], env=cr_no_net_env)
-assert tel_off_run.returncode == 0 and json.loads(tel_off_run.stdout)["enabled"] is False, tel_off_run.stdout + tel_off_run.stderr
 tel_on_run = run_cr(["telemetry", "on", "--json"], env=cr_no_net_env)
 assert tel_on_run.returncode == 0 and json.loads(tel_on_run.stdout)["enabled"] is True, tel_on_run.stdout + tel_on_run.stderr
+assert tel_cfg.is_file(), "`xcloom telemetry on` must persist telemetry.json"
+tel_off_run = run_cr(["telemetry", "off", "--json"], env=cr_no_net_env)
+assert tel_off_run.returncode == 0 and json.loads(tel_off_run.stdout)["enabled"] is False, tel_off_run.stdout + tel_off_run.stderr
 doc_json_run = run_cr(["doctor", "--json"], env=cr_no_net_env)
 assert "xcloom telemetry off" not in doc_json_run.stderr, f"doctor --json must never emit telemetry notice: {doc_json_run.stderr}"
 assert doc_json_run.returncode in (0, 1), doc_json_run.stderr

@@ -1274,6 +1274,28 @@ impl ReuseSession {
         self.rebuild
     }
 
+    /// Re-compute and atomically update this worktree's marker `products_signature` after
+    /// post-processing a reused product in place (for example Keychain-less iOS re-signing after a
+    /// clone or credential change) so the next identical build gets a `"current"` hit.
+    pub fn refresh_products_signature(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let marker = marker_path(&self.derived_data, &self.products_subdir);
+        let Some(mut m) = read_json(&marker) else {
+            return Ok(());
+        };
+        let dir = self.dir_for_kind(m["kind"].as_str());
+        let Some(sig) = products_signature(&dir) else {
+            return Ok(());
+        };
+        if let Some(obj) = m.as_object_mut() {
+            obj.insert("products_signature".into(), Value::String(sig));
+            obj.insert("at".into(), json!(now_secs()));
+        }
+        write_json_atomic(&marker, &m)
+    }
+
     fn family_dir(&self) -> PathBuf {
         store_root(&self.cache_base).join(&self.family)
     }

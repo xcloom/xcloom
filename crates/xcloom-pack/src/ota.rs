@@ -8,7 +8,6 @@ use axum::routing::get;
 use axum::Router;
 use plist::{Dictionary, Value};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::SeekFrom;
@@ -16,14 +15,58 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use xcloom_core::edge_tunnel::constant_time_eq_bytes;
+#[cfg(test)]
 use xcloom_core::fs_clone::clone_or_copy_entry;
+#[cfg(test)]
 use xcloom_core::plist_ext::{read_plist_preserving_format, write_plist_with_format};
 pub use xcloom_sign::profile::entitlement_violations;
-use xcloom_sign::profile::{
-    profile_app_id_matches, select_best_profile, ProfileChannel, ProfileSelectionCriteria,
+#[cfg(test)]
+use xcloom_sign::profile::ProfileChannel;
+use xcloom_sign::profile::{select_best_profile, ProfileSelectionCriteria};
+pub use xcloom_sign::{
+    apply_shared_data_entitlements_policy, drop_macos_only_entitlements, CompiledEntitlements,
+    EntitlementsPolicy, HIGH_RISK_ENTITLEMENT_KEYS, SHARED_DATA_ENTITLEMENT_KEYS,
 };
-use xcloom_sign::{
-    sign_app_tree_pure, verify_signature_pure, ProvisioningProfileMeta, SigningMaterial,
+#[cfg(test)]
+use xcloom_sign::{sign_app_tree_pure, verify_signature_pure};
+use xcloom_sign::{ProvisioningProfileMeta, SigningMaterial};
+
+pub(crate) mod apply;
+pub mod compat_audit;
+pub mod install_mode;
+mod installability;
+pub mod nested_bundles;
+pub mod overlay_files;
+pub(crate) mod plan;
+pub mod prebuilt_runtime;
+pub(crate) mod snapshot;
+
+#[cfg(test)]
+use apply::{apply_side_by_side_plan, sign_and_verify_staged_app, ApplyOutcome};
+pub(crate) use installability::rel_path_string;
+pub use installability::{
+    check_app_tree_device_platform, check_device_installability, itms_services_url_problem,
+    signing_leaf_certificate, BundleInstallCheck, InstallabilityReport,
+};
+pub use nested_bundles::{
+    dev_root_ids, plan_nested_bundles, rewrite_nested_bundle_id, validate_bundle_id_suffix,
+    NestedBundle, NestedBundleKind,
+};
+use plan::{
+    plan_side_by_side, RuntimePayloadInput, SideBySidePlanInput, SideBySidePlanOptions,
+    SigningPlanInput,
+};
+#[cfg(test)]
+use plan::{
+    PlannedIconBadge, PlannedPlistWrite, PlannedProfileAction, PlannedRuntimeInjection,
+    PlannedSignItem, ProfileAction,
+};
+pub(crate) use snapshot::profiled_bundles;
+#[cfg(test)]
+use snapshot::SignableItemKind;
+use snapshot::{
+    bundle_embedded_profile_path, ensure_not_symlink, find_bundle_info_plist_strict,
+    load_and_validate_profile, same_filesystem_path, BundleSnapshot, SnapshotReadOptions,
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -60,16 +103,15 @@ pub struct SideBySideOptions {
     /// URL schemes never to prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub url_scheme_exclude: Vec<String>,
-    /// Optional legacy single runtime dylib copied to `<App>.app/Frameworks/libXCLoomRuntime.dylib`
-    /// and injected via `LC_LOAD_DYLIB` (`@executable_path/Frameworks/libXCLoomRuntime.dylib`).
-    /// Prefer [`Self::inject_runtime_dylibs`] for split kernel + optional overlay injection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inject_runtime_dylib: Option<PathBuf>,
     /// Ordered list of runtime dylibs copied into `<App>.app/Frameworks/<bundle_filename>` and
     /// injected via `LC_LOAD_DYLIB` (e.g. `[libXCLoomHotKernel.dylib]` under `--no-overlay`, or
     /// `[libXCLoomHotKernel.dylib, libXCLoomDevOverlay.dylib]` by default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inject_runtime_dylibs: Vec<RuntimeDylibInjection>,
+    /// Pre-verified in-memory runtime dylibs (takes precedence over `inject_runtime_dylibs` when
+    /// non-empty so verified bytes are written directly without re-opening source paths).
+    #[serde(skip)]
+    pub verified_runtime_dylibs: Vec<prebuilt_runtime::VerifiedRuntimeDylib>,
     /// String keys written into the `.dev` `Info.plist`. `xcloom preview` writes only non-secret
     /// keys: `XCLoomHostPubkey`, and in relay mode `XCLoomRelayUrl` and (with `--live`)
     /// `XCLoomPairClaimId`. `XCLoomRelayUrl` must be a device-reachable `https://` URL without a
@@ -88,6 +130,13 @@ pub struct SideBySideOptions {
     /// Written only when the app's `Info.plist` has no non-empty camera description of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject_camera_usage_description: Option<String>,
+    /// Configuration files replaced in the staged clone before anything else is rewritten
+    /// ([`overlay_files::OverlayFile`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_files: Vec<overlay_files::OverlayFile>,
+    /// Written as `XCLoomStrippedEntitlements` so the `.dev` overlay lists what was stripped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stripped_entitlements: Vec<String>,
 }
 
 /// `Info.plist` key naming the relay a `.dev` app exchanges its pairing code with.
@@ -126,17 +175,19 @@ impl Default for SideBySideOptions {
             entitlements_policy: EntitlementsPolicy::Verify,
             url_scheme_include: Vec::new(),
             url_scheme_exclude: Vec::new(),
-            inject_runtime_dylib: None,
             inject_runtime_dylibs: Vec::new(),
+            verified_runtime_dylibs: Vec::new(),
             tunnel_pairing_plist: BTreeMap::new(),
             register_url_schemes: Vec::new(),
             inject_mic_usage_description: None,
             inject_camera_usage_description: None,
+            overlay_files: Vec::new(),
+            stripped_entitlements: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SideBySideReport {
     pub original_bundle_id: String,
     pub bundle_id: String,
@@ -160,654 +211,29 @@ pub struct SideBySideReport {
     /// Things the caller should know (shared data containers, preserved schemes, missing profiles).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// What `overlay_files` replaced and which Google Sign-In URL schemes followed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<overlay_files::OverlayReport>,
+    /// What the app and each nested `.app` / `.appex` were built with, read before the runtime
+    /// dylibs were injected ([`read_compiled_entitlements`]), for a signer that runs after this
+    /// function (the macOS Keychain signer). Empty when the tree is neither signed here nor
+    /// provisioned (`profile_path`). Not serialized.
+    #[serde(skip)]
+    pub compiled_entitlements: CompiledEntitlements,
 }
 
-fn find_bundle_info_plist_strict(bundle_dir: &Path) -> Result<Option<PathBuf>> {
-    let flat = bundle_dir.join("Info.plist");
-    if let Ok(sm) = fs::symlink_metadata(&flat) {
-        if sm.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked Info.plist inside bundle: {}",
-                flat.display()
-            );
-        }
-        if sm.is_file() {
-            return Ok(Some(flat));
-        }
-    }
-    let contents = bundle_dir.join("Contents");
-    if let Ok(csm) = fs::symlink_metadata(&contents) {
-        if csm.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked Contents directory inside bundle: {}",
-                contents.display()
-            );
-        }
-        if csm.is_dir() {
-            let macos = contents.join("Info.plist");
-            if let Ok(sm) = fs::symlink_metadata(&macos) {
-                if sm.file_type().is_symlink() {
-                    bail!(
-                        "refusing symlinked Contents/Info.plist inside bundle: {}",
-                        macos.display()
-                    );
-                }
-                if sm.is_file() {
-                    return Ok(Some(macos));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn same_filesystem_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn sanitize_bundle_id_leaf(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    if cleaned.is_empty() {
-        let fb: String = fallback
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if fb.is_empty() {
-            "ext".to_string()
-        } else {
-            fb
-        }
-    } else {
-        cleaned
-    }
-}
-
-/// Rewrite a child bundle identifier (`PlugIns/*.appex`, `Extensions/*.appex`, `Watch/*.app`, or Watch `.appex`)
-/// so that:
-/// 1. `<base_root_id>.<rest>` becomes `<new_root_id>.<rest>` idempotently (never `.dev.dev`).
-/// 2. Every rewritten bundle ID strictly satisfies `installd`'s `id.starts_with("<required_parent_id>.")`
-///    (and since `required_parent_id` equals `new_root_id` or starts with `"<new_root_id>."`, every nested
-///    extension and Watch bundle also satisfies `id.starts_with("<new_root_id>.")`).
-fn rewrite_nested_bundle_id(
-    raw_id: &str,
-    base_root_id: &str,
-    new_root_id: &str,
-    required_parent_id: &str,
-    fallback_stem: &str,
-) -> String {
-    let req_prefix = format!("{required_parent_id}.");
-    if raw_id.starts_with(&req_prefix) && raw_id.len() > req_prefix.len() {
-        return raw_id.to_string();
-    }
-
-    let base_prefix = format!("{base_root_id}.");
-    if let Some(rest) = raw_id.strip_prefix(&base_prefix)
-        && !rest.is_empty()
-    {
-        let cand = format!("{new_root_id}.{rest}");
-        if cand.starts_with(&req_prefix) && cand.len() > req_prefix.len() {
-            return cand;
-        }
-        return format!("{required_parent_id}.{rest}");
-    }
-
-    let leaf_src = raw_id.rsplit('.').next().unwrap_or("");
-    let leaf = sanitize_bundle_id_leaf(leaf_src, fallback_stem);
-    format!("{required_parent_id}.{leaf}")
-}
-
-fn replace_root_id_prefix(val: &str, base_root_id: &str, new_root_id: &str) -> String {
-    if val == new_root_id || val.starts_with(&format!("{new_root_id}.")) {
-        return val.to_string();
-    }
-    if val == base_root_id {
-        return new_root_id.to_string();
-    }
-    let base_prefix = format!("{base_root_id}.");
-    if let Some(rest) = val.strip_prefix(&base_prefix) {
-        return format!("{new_root_id}.{rest}");
-    }
-    val.to_string()
-}
-
-fn ensure_not_symlink(path: &Path, role: &str) -> Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(sm) => {
-            if sm.file_type().is_symlink() {
-                bail!("refusing symlinked {role}: {}", path.display());
-            }
-            Ok(Some(sm))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("inspecting {role} metadata: {}", path.display())),
-    }
-}
-
-fn bundle_embedded_profile_path(bundle_dir: &Path) -> Result<PathBuf> {
-    let contents = bundle_dir.join("Contents");
-    let target =
-        if ensure_not_symlink(&contents, "Contents directory")?.is_some_and(|sm| sm.is_dir()) {
-            contents.join("embedded.provisionprofile")
-        } else {
-            bundle_dir.join("embedded.mobileprovision")
-        };
-    ensure_not_symlink(&target, "embedded provisioning profile")?;
-    Ok(target)
-}
-
-fn reject_forbidden_bundle_symlinks(bundle_dir: &Path) -> Result<()> {
-    let Some(bsm) = ensure_not_symlink(bundle_dir, "bundle directory")? else {
-        bail!("bundle directory does not exist: {}", bundle_dir.display());
-    };
-    if !bsm.is_dir() {
-        bail!("bundle path is not a directory: {}", bundle_dir.display());
-    }
-    let _ = find_bundle_info_plist_strict(bundle_dir)?;
-    let _ = bundle_embedded_profile_path(bundle_dir)?;
-
-    let mut bases = vec![bundle_dir.to_path_buf()];
-    let contents = bundle_dir.join("Contents");
-    if contents.is_dir() {
-        bases.push(contents);
-    }
-    for base in bases {
-        for container_name in ["PlugIns", "Extensions", "Watch"] {
-            let container = base.join(container_name);
-            let Some(csm) = ensure_not_symlink(&container, container_name)? else {
-                continue;
-            };
-            if !csm.is_dir() {
-                continue;
-            }
-            let mut entries: Vec<PathBuf> = fs::read_dir(&container)?
-                .collect::<std::io::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|e| e.path())
-                .collect();
-            entries.sort();
-            for child in entries {
-                let Some(ch_sm) =
-                    ensure_not_symlink(&child, &format!("entry inside {container_name}"))?
-                else {
-                    continue;
-                };
-                if ch_sm.is_dir() {
-                    let ext = child.extension().and_then(|s| s.to_str()).unwrap_or("");
-                    if matches!(ext, "appex" | "app") {
-                        reject_forbidden_bundle_symlinks(&child)?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-struct NestedRewriteCtx<'a> {
-    root_app: &'a Path,
-    base_root_id: &'a str,
-    new_root_id: &'a str,
-    nested_map: &'a mut BTreeMap<String, String>,
-    nested_bundle_dirs: &'a mut Vec<(PathBuf, String)>,
-    any_mutated: &'a mut bool,
-}
-
-fn rewrite_nested_bundles_under(
-    ctx: &mut NestedRewriteCtx<'_>,
-    parent_bundle: &Path,
-    parent_new_bundle_id: &str,
-    is_watch_app_parent: bool,
-) -> Result<()> {
-    let mut search_bases = vec![parent_bundle.to_path_buf()];
-    let contents = parent_bundle.join("Contents");
-    if ensure_not_symlink(&contents, "Contents directory")?.is_some_and(|sm| sm.is_dir()) {
-        search_bases.push(contents);
-    }
-
-    for base in search_bases {
-        // 1. `PlugIns/*.appex` and `Extensions/*.appex`
-        for container_name in ["PlugIns", "Extensions"] {
-            let container = base.join(container_name);
-            let Some(csm) = ensure_not_symlink(&container, container_name)? else {
-                continue;
-            };
-            if !csm.is_dir() {
-                continue;
-            }
-            let mut entries: Vec<PathBuf> = fs::read_dir(&container)?
-                .collect::<std::io::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|x| x.path())
-                .collect();
-            entries.sort();
-
-            for ext_dir in entries {
-                let Some(sm) =
-                    ensure_not_symlink(&ext_dir, &format!("entry inside {container_name}"))?
-                else {
-                    continue;
-                };
-                if !sm.is_dir() {
-                    continue;
-                }
-                if ext_dir.extension().and_then(|s| s.to_str()) != Some("appex") {
-                    continue;
-                }
-                let Some(info_path) = find_bundle_info_plist_strict(&ext_dir)? else {
-                    continue;
-                };
-                let (orig_dict, fmt) = read_plist_preserving_format(&info_path)?;
-                let mut dict = orig_dict.clone();
-
-                let stem = ext_dir
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("extension");
-                let raw_ext_id = dict
-                    .get("CFBundleIdentifier")
-                    .and_then(Value::as_string)
-                    .unwrap_or("");
-                let new_ext_id = rewrite_nested_bundle_id(
-                    raw_ext_id,
-                    ctx.base_root_id,
-                    ctx.new_root_id,
-                    parent_new_bundle_id,
-                    stem,
-                );
-                debug_assert!(new_ext_id.starts_with(&format!("{}.", ctx.new_root_id)));
-                dict.insert(
-                    "CFBundleIdentifier".into(),
-                    Value::String(new_ext_id.clone()),
-                );
-
-                if let Some(wk_comp) = dict
-                    .get("WKCompanionAppBundleIdentifier")
-                    .and_then(Value::as_string)
-                    .map(str::to_string)
-                {
-                    let updated = if wk_comp == ctx.base_root_id || wk_comp == ctx.new_root_id {
-                        ctx.new_root_id.to_string()
-                    } else {
-                        replace_root_id_prefix(&wk_comp, ctx.base_root_id, ctx.new_root_id)
-                    };
-                    dict.insert(
-                        "WKCompanionAppBundleIdentifier".into(),
-                        Value::String(updated),
-                    );
-                }
-
-                if let Some(wk_app) = dict
-                    .get("WKAppBundleIdentifier")
-                    .and_then(Value::as_string)
-                    .map(str::to_string)
-                {
-                    let updated = if is_watch_app_parent {
-                        parent_new_bundle_id.to_string()
-                    } else {
-                        replace_root_id_prefix(&wk_app, ctx.base_root_id, ctx.new_root_id)
-                    };
-                    dict.insert("WKAppBundleIdentifier".into(), Value::String(updated));
-                }
-
-                if let Some(Value::Dictionary(ns_ext)) = dict.get_mut("NSExtension")
-                    && let Some(Value::Dictionary(ns_attrs)) =
-                        ns_ext.get_mut("NSExtensionAttributes")
-                    && let Some(wk_attr) = ns_attrs
-                        .get("WKAppBundleIdentifier")
-                        .and_then(Value::as_string)
-                        .map(str::to_string)
-                {
-                    let updated = if is_watch_app_parent {
-                        parent_new_bundle_id.to_string()
-                    } else {
-                        replace_root_id_prefix(&wk_attr, ctx.base_root_id, ctx.new_root_id)
-                    };
-                    ns_attrs.insert("WKAppBundleIdentifier".into(), Value::String(updated));
-                }
-
-                if dict != orig_dict {
-                    write_plist_with_format(&info_path, &dict, fmt)?;
-                    *ctx.any_mutated = true;
-                }
-
-                let rel = ext_dir
-                    .strip_prefix(ctx.root_app)
-                    .unwrap_or(&ext_dir)
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                ctx.nested_map.insert(rel, new_ext_id.clone());
-                ctx.nested_bundle_dirs
-                    .push((ext_dir.clone(), new_ext_id.clone()));
-
-                // Recurse in case an extension embeds nested plugins
-                rewrite_nested_bundles_under(ctx, &ext_dir, &new_ext_id, false)?;
-            }
-        }
-
-        // 2. `Watch/*.app` (and nested `.appex` inside Watch apps)
-        let watch_container = base.join("Watch");
-        if let Some(wsm) = ensure_not_symlink(&watch_container, "Watch")?
-            && wsm.is_dir()
-        {
-            let mut watch_entries: Vec<PathBuf> = fs::read_dir(&watch_container)?
-                .collect::<std::io::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|x| x.path())
-                .collect();
-            watch_entries.sort();
-
-            for watch_app in watch_entries {
-                let Some(sm) = ensure_not_symlink(&watch_app, "entry inside Watch")? else {
-                    continue;
-                };
-                if !sm.is_dir() {
-                    continue;
-                }
-                if watch_app.extension().and_then(|s| s.to_str()) != Some("app") {
-                    continue;
-                }
-                let Some(info_path) = find_bundle_info_plist_strict(&watch_app)? else {
-                    continue;
-                };
-                let (orig_dict, fmt) = read_plist_preserving_format(&info_path)?;
-                let mut dict = orig_dict.clone();
-
-                let stem = watch_app
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("watchkitapp");
-                let raw_watch_id = dict
-                    .get("CFBundleIdentifier")
-                    .and_then(Value::as_string)
-                    .unwrap_or("");
-                let new_watch_id = rewrite_nested_bundle_id(
-                    raw_watch_id,
-                    ctx.base_root_id,
-                    ctx.new_root_id,
-                    ctx.new_root_id,
-                    stem,
-                );
-                debug_assert!(new_watch_id.starts_with(&format!("{}.", ctx.new_root_id)));
-                dict.insert(
-                    "CFBundleIdentifier".into(),
-                    Value::String(new_watch_id.clone()),
-                );
-                dict.insert(
-                    "WKCompanionAppBundleIdentifier".into(),
-                    Value::String(ctx.new_root_id.to_string()),
-                );
-
-                if dict != orig_dict {
-                    write_plist_with_format(&info_path, &dict, fmt)?;
-                    *ctx.any_mutated = true;
-                }
-
-                let rel = watch_app
-                    .strip_prefix(ctx.root_app)
-                    .unwrap_or(&watch_app)
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                ctx.nested_map.insert(rel, new_watch_id.clone());
-                ctx.nested_bundle_dirs
-                    .push((watch_app.clone(), new_watch_id.clone()));
-
-                rewrite_nested_bundles_under(ctx, &watch_app, &new_watch_id, true)?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn collect_signable_bundles(root_canon: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("reading bundle directory {}", dir.display()));
-        }
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .collect::<std::io::Result<Vec<_>>>()?
+/// What [`profiled_bundles`] of `app` were built with, read the way
+/// [`compat_audit::preview_compat_audit`] reads them. Call it before anything rewrites an
+/// executable: injecting a runtime dylib drops the main executable's signature and the
+/// entitlements in it.
+pub fn read_compiled_entitlements(app: &Path) -> Result<CompiledEntitlements> {
+    Ok(profiled_bundles(app)?
         .into_iter()
-        .map(|e| e.path())
-        .collect();
-    paths.sort();
-    for p in paths {
-        let sm = fs::symlink_metadata(&p)
-            .with_context(|| format!("inspecting bundle entry {}", p.display()))?;
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "_CodeSignature" || name == "SC_Info" || name.starts_with("._") {
-            continue;
-        }
-        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if sm.file_type().is_symlink() {
-            if matches!(ext, "app" | "appex" | "xpc" | "bundle" | "dylib")
-                || matches!(name, "Info.plist" | "PlugIns" | "Extensions" | "Watch")
-            {
-                bail!("refusing symlinked bundle component: {}", p.display());
-            }
-            if let Ok(resolved) = fs::canonicalize(&p)
-                && !resolved.starts_with(root_canon)
-            {
-                bail!(
-                    "symlink inside bundle escapes bundle root ({} -> {})",
-                    p.display(),
-                    resolved.display()
-                );
-            }
-            continue;
-        }
-        if sm.is_file() {
-            if ext == "dylib" {
-                out.push(p);
-            }
-            continue;
-        }
-        match ext {
-            "app" | "appex" | "xpc" | "bundle" => {
-                if find_bundle_info_plist_strict(&p)?.is_some() {
-                    out.push(p.clone());
-                }
-            }
-            "framework" => {
-                let _ = find_bundle_info_plist_strict(&p)?;
-                out.push(p.clone());
-            }
-            _ => {}
-        }
-        collect_signable_bundles(root_canon, &p, out)?;
-    }
-    Ok(())
-}
-
-/// How `prepare_side_by_side_app` treats entitlements that name shared data containers
-/// ([`SHARED_DATA_ENTITLEMENT_KEYS`]: Keychain groups, App Groups, iCloud containers, KVS,
-/// Associated Domains).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum EntitlementsPolicy {
-    /// Keep the values; the device-install check then requires every entitlement to be granted
-    /// by the bundle's profile and reports each one that is not.
-    #[default]
-    Verify,
-    /// Append the bundle-id suffix to each identifier (`group.com.x` -> `group.com.x.dev`) so the
-    /// `.dev` build gets its own data; drops Associated Domains (they cannot be renamed).
-    Rewrite,
-    /// Remove these entitlements so the `.dev` build has no shared containers at all.
-    Strip,
-    /// Keep what the bundle's profile grants and drop the rest ([`narrow_entitlements_to_profile`]),
-    /// reporting each entitlement removed or narrowed, so an App Group, iCloud container or
-    /// WeatherKit entitlement the `.dev` profile lacks never stops the install.
-    Auto,
-}
-
-impl std::str::FromStr for EntitlementsPolicy {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "verify" => Ok(Self::Verify),
-            "rewrite" | "suffix" => Ok(Self::Rewrite),
-            "strip" | "remove" => Ok(Self::Strip),
-            "auto" => Ok(Self::Auto),
-            other => {
-                bail!(
-                    "unknown entitlements policy '{other}' (expected auto | verify | rewrite | strip)"
-                )
-            }
-        }
-    }
-}
-
-/// Entitlements that point at data shared with the production app.
-pub const SHARED_DATA_ENTITLEMENT_KEYS: &[&str] = &[
-    "keychain-access-groups",
-    "com.apple.security.application-groups",
-    "com.apple.developer.icloud-container-identifiers",
-    "com.apple.developer.ubiquity-container-identifiers",
-    "com.apple.developer.icloud-container-development-container-identifiers",
-    "com.apple.developer.ubiquity-kvstore-identifier",
-    "com.apple.developer.associated-domains",
-];
-
-const ASSOCIATED_DOMAINS_KEY: &str = "com.apple.developer.associated-domains";
-
-fn suffix_identifier(val: &str, suffix: &str) -> String {
-    if suffix.is_empty() || val.contains('*') || val.contains("$(") || val.ends_with(suffix) {
-        val.to_string()
-    } else {
-        format!("{val}{suffix}")
-    }
-}
-
-/// Apply `policy` to the shared-data entitlements in `ent`; returns human-readable change notes.
-pub fn apply_shared_data_entitlements_policy(
-    ent: &mut Dictionary,
-    policy: EntitlementsPolicy,
-    bundle_id_suffix: &str,
-) -> Vec<String> {
-    let mut changes = Vec::new();
-    match policy {
-        EntitlementsPolicy::Verify | EntitlementsPolicy::Auto => {}
-        EntitlementsPolicy::Strip => {
-            for key in SHARED_DATA_ENTITLEMENT_KEYS {
-                if ent.remove(key).is_some() {
-                    changes.push(format!("removed `{key}`"));
-                }
-            }
-        }
-        EntitlementsPolicy::Rewrite => {
-            for key in SHARED_DATA_ENTITLEMENT_KEYS {
-                if *key == ASSOCIATED_DOMAINS_KEY {
-                    if ent.remove(key).is_some() {
-                        changes.push(format!(
-                            "removed `{key}` (domains are bound to the production app ID in apple-app-site-association)"
-                        ));
-                    }
-                    continue;
-                }
-                let Some(cur) = ent.get_mut(key) else {
-                    continue;
-                };
-                match cur {
-                    Value::String(s) => {
-                        let new = suffix_identifier(s, bundle_id_suffix);
-                        if new != *s {
-                            changes.push(format!("`{key}`: {s} -> {new}"));
-                            *s = new;
-                        }
-                    }
-                    Value::Array(items) => {
-                        for item in items.iter_mut() {
-                            if let Value::String(s) = item {
-                                let new = suffix_identifier(s, bundle_id_suffix);
-                                if new != *s {
-                                    changes.push(format!("`{key}`: {s} -> {new}"));
-                                    *s = new;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    changes
-}
-
-/// Remove macOS App Sandbox and Hardened Runtime entitlements (`com.apple.security.app-sandbox`,
-/// `com.apple.security.files.*`, ... per [`xcloom_sign::is_macos_local_entitlement_key`]) from
-/// the entitlements of a bundle that is not a macOS bundle. A multiplatform target shares one
-/// entitlements file between its iOS and macOS builds; Xcode leaves these keys out of the iOS
-/// build and no iOS profile grants them, so keeping them fails the device-install check. A macOS
-/// bundle keeps them. Returns human-readable change notes.
-pub fn drop_macos_only_entitlements(ent: &mut Dictionary, is_macos_bundle: bool) -> Vec<String> {
-    if is_macos_bundle {
-        return Vec::new();
-    }
-    let changes = ent
-        .keys()
-        .filter(|k| xcloom_sign::is_macos_local_entitlement_key(k))
-        .map(|k| format!("removed macOS-only `{k}`"))
-        .collect();
-    // `retain` keeps the order of the remaining keys; `remove` would swap them.
-    ent.retain(|k, _| !xcloom_sign::is_macos_local_entitlement_key(k));
-    changes
-}
-
-/// [`EntitlementsPolicy::Auto`]: `ent` intersected with what `profile` grants
-/// (`resolve_entitlements_intersected_with_profile`, which also sets the profile's application
-/// identifier and team), and a note for every entitlement of `ent` that was removed or narrowed.
-/// The identifier keys the profile sets are not reported.
-pub fn narrow_entitlements_to_profile(
-    ent: &Dictionary,
-    profile: &ProvisioningProfileMeta,
-    team_id: &str,
-    bundle_id: &str,
-    is_macos_bundle: bool,
-) -> (Dictionary, Vec<String>) {
-    let narrowed = xcloom_sign::resolve_entitlements_intersected_with_profile(
-        ent,
-        profile,
-        team_id,
-        bundle_id,
-        is_macos_bundle,
-    );
-    let changes = xcloom_sign::entitlement_narrowing_notes(ent, &narrowed, &profile.name);
-    (narrowed, changes)
-}
-
-fn shared_data_entitlement_summary(ent: &Dictionary) -> Vec<String> {
-    SHARED_DATA_ENTITLEMENT_KEYS
-        .iter()
-        .filter_map(|k| {
-            let v = ent.get(k)?;
-            let vals: Vec<String> = match v {
-                Value::String(s) => vec![s.clone()],
-                Value::Array(a) => a
-                    .iter()
-                    .filter_map(|x| x.as_string().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            Some(format!("{k}=[{}]", vals.join(", ")))
+        .map(|p| {
+            let compiled = read_archived_entitlements(&p);
+            (p.strip_prefix(app).unwrap_or(&p).to_path_buf(), compiled)
         })
-        .collect()
+        .collect())
 }
 
 /// Name of the third-party SDK that owns `scheme` as its login / callback URL scheme, if any.
@@ -858,82 +284,28 @@ pub fn third_party_url_scheme_owner(scheme: &str) -> Option<&'static str> {
 /// Bundle URL name of the `CFBundleURLTypes` entry XCLoom adds for its own schemes.
 pub const XCLOOM_URL_TYPE_NAME: &str = "dev.xcloom.pairing";
 
-/// Append one `CFBundleURLTypes` entry listing `schemes` that are not registered yet.
-fn register_url_schemes(root: &mut Dictionary, schemes: &[String]) -> Result<()> {
-    let wanted: Vec<String> = schemes
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    for s in &wanted {
-        let ok = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        if !ok {
-            bail!("invalid URL scheme '{s}' to register in CFBundleURLTypes");
-        }
-    }
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    if !root.contains_key("CFBundleURLTypes") {
-        root.insert("CFBundleURLTypes".into(), Value::Array(Vec::new()));
-    }
-    let Some(Value::Array(types)) = root.get_mut("CFBundleURLTypes") else {
-        bail!("Info.plist CFBundleURLTypes is not an array");
+/// Every `CFBundleURLTypes[*].CFBundleURLSchemes[*]` of an `Info.plist`, in order.
+pub(crate) fn registered_url_schemes(info: &Dictionary) -> Vec<String> {
+    let Some(Value::Array(types)) = info.get("CFBundleURLTypes") else {
+        return Vec::new();
     };
-    let already: Vec<String> = types
+    types
         .iter()
         .filter_map(Value::as_dictionary)
         .filter_map(|d| d.get("CFBundleURLSchemes").and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_string)
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let missing: Vec<Value> = wanted
-        .into_iter()
-        .filter(|s| !already.contains(s))
-        .map(Value::String)
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let mut entry = Dictionary::new();
-    entry.insert(
-        "CFBundleURLName".into(),
-        Value::String(XCLOOM_URL_TYPE_NAME.into()),
-    );
-    entry.insert("CFBundleURLSchemes".into(), Value::Array(missing));
-    types.push(Value::Dictionary(entry));
-    Ok(())
+        .map(str::to_string)
+        .collect()
 }
 
-fn scheme_listed(list: &[String], scheme: &str) -> bool {
-    list.iter().any(|s| s.trim().eq_ignore_ascii_case(scheme))
-}
-
-fn load_and_validate_profile(prof_path: &Path, team_id: &str) -> Result<ProvisioningProfileMeta> {
-    ensure_not_symlink(prof_path, "provisioning profile")?;
-    let pm = ProvisioningProfileMeta::from_file(prof_path)?;
-    if pm.is_expired() {
-        bail!("provisioning profile {} is expired", prof_path.display());
-    }
-    if !team_id.is_empty() && !pm.team_id.is_empty() && team_id != pm.team_id {
-        bail!(
-            "provisioning profile team '{}' does not match requested team_id '{}'",
-            pm.team_id,
-            team_id
-        );
-    }
-    Ok(pm)
-}
-
-/// Most specific profile whose app-id pattern covers `bundle_id` (exact beats wildcard; longer
-/// wildcard prefix beats shorter).
-fn select_profile_for<'a>(
+/// Most specific profile whose app-id pattern covers `bundle_id` at `now_unix` (when `Some`,
+/// eliminating ambient wall-clock reads; when `None`, uses current system time).
+pub(super) fn select_profile_for_at<'a>(
     profiles: &'a [ProvisioningProfileMeta],
     team_id: &str,
     bundle_id: &str,
+    now_unix: Option<i64>,
 ) -> Option<&'a ProvisioningProfileMeta> {
     select_best_profile(
         profiles,
@@ -944,974 +316,186 @@ fn select_profile_for<'a>(
             } else {
                 Some(team_id)
             },
+            now_unix,
             ..Default::default()
         },
     )
 }
 
-fn rewrite_entitlements_for_side_by_side(
-    mut ent: Dictionary,
-    base_root_id: &str,
-    new_root_id: &str,
-    bundle_id: &str,
+/// Most specific profile whose app-id pattern covers `bundle_id` (exact beats wildcard; longer
+/// wildcard prefix beats shorter).
+pub(super) fn select_profile_for<'a>(
+    profiles: &'a [ProvisioningProfileMeta],
     team_id: &str,
-) -> Dictionary {
-    for key in ["application-identifier", "com.apple.application-identifier"] {
-        if let Some(cur) = ent.get(key).and_then(Value::as_string).map(str::to_string) {
-            let team_part = if !team_id.is_empty() {
-                team_id
-            } else {
-                cur.split_once('.').map(|(t, _)| t).unwrap_or("")
-            };
-            let updated = if !team_part.is_empty() {
-                format!("{team_part}.{bundle_id}")
-            } else {
-                replace_root_id_prefix(&cur, base_root_id, new_root_id)
-            };
-            ent.insert(key.into(), Value::String(updated));
-        }
-    }
-    if !team_id.is_empty() && ent.contains_key("com.apple.developer.team-identifier") {
-        ent.insert(
-            "com.apple.developer.team-identifier".into(),
-            Value::String(team_id.to_string()),
-        );
-    }
-    ent
-}
-
-fn sync_entitlements_with_profile(
-    mut ent: Dictionary,
-    prof: &ProvisioningProfileMeta,
-    effective_team: &str,
     bundle_id: &str,
-) -> Dictionary {
-    if ent.is_empty() {
-        return prof.synthesized_entitlements(effective_team, bundle_id);
-    }
-    if !effective_team.is_empty() && !bundle_id.is_empty() {
-        ent.insert(
-            "application-identifier".into(),
-            Value::String(format!("{effective_team}.{bundle_id}")),
-        );
-        ent.insert(
-            "com.apple.developer.team-identifier".into(),
-            Value::String(effective_team.to_string()),
-        );
-    }
-    if let Some(gta) = prof.entitlements.get("get-task-allow") {
-        ent.insert("get-task-allow".into(), gta.clone());
-    }
-    if let Some(aps) = prof.entitlements.get("aps-environment") {
-        ent.insert("aps-environment".into(), aps.clone());
-    } else {
-        ent.remove("aps-environment");
-    }
-    if !prof.entitlements.contains_key("beta-reports-active") {
-        ent.remove("beta-reports-active");
-    }
-    ent
+) -> Option<&'a ProvisioningProfileMeta> {
+    select_profile_for_at(profiles, team_id, bundle_id, None)
 }
 
-fn sync_or_clean_bundle_provisioning_profile(
-    bundle_dir: &Path,
-    bundle_id: &str,
-    effective_team: &str,
-    explicit_profile: Option<&ProvisioningProfileMeta>,
-    bundle_id_changed: bool,
-) -> Result<bool> {
-    let target = bundle_embedded_profile_path(bundle_dir)?;
-    if let Some(pm) = explicit_profile {
-        {
-            let needs_write = match fs::read(&target) {
-                Ok(existing) => existing != pm.raw_bytes,
-                Err(_) => true,
-            };
-            if needs_write {
-                fs::write(&target, &pm.raw_bytes).with_context(|| {
-                    format!("embedding provisioning profile into {}", target.display())
-                })?;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-    }
-
-    // Clean up any stale non-matching embedded.mobileprovision when bundle ID was rewritten
-    // or when an explicit root-only profile does not cover a nested bundle.
-    if (bundle_id_changed || explicit_profile.is_some()) && target.is_file() {
-        let stale = match ProvisioningProfileMeta::from_file(&target) {
-            Ok(existing_pm) => {
-                let check_team = if !effective_team.is_empty() {
-                    effective_team
-                } else {
-                    existing_pm.team_id.as_str()
-                };
-                !profile_app_id_matches(&existing_pm.app_id_pattern, check_team, bundle_id)
-            }
-            Err(_) => true,
-        };
-        if stale {
-            fs::remove_file(&target).with_context(|| {
-                format!("removing stale provisioning profile {}", target.display())
-            })?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Transform `src_app` into an idempotent side-by-side `.dev` bundle at `dst_app`:
-/// - Suffixes `CFBundleIdentifier` (default `".dev"`) and `CFBundleDisplayName` / `CFBundleName` (default `" Dev"`) without doubling;
-/// - Prefixes `CFBundleURLTypes[*].CFBundleURLSchemes[*]` (default `"dev-"`) without doubling;
-/// - Recursively rewrites `PlugIns/*.appex`, `Extensions/*.appex`, `Watch/*.app`, and Watch `.appex` identifiers and companion pointers to satisfy `installd`'s prefix invariant;
-/// - Embeds and validates `opts.profile_path` when supplied, and strips stale mismatched `embedded.mobileprovision` files on `.dev` rewrites;
-/// - Overlays the `"DEV"` pill badge onto app icons when `opts.badge_icons` is `true`;
-/// - Re-signs nested-first via `xcloom_sign` when `sign` is `Some(...)` (always re-signing when explicit non-adhoc `SigningMaterial` or `profile_path` is supplied).
+/// Transform `src_app` into an idempotent side-by-side `.dev` bundle at `dst_app` via an
+/// isolated clone-first 4-stage pure-core pipeline:
+/// 0. Stage 0 ([`apply::run_in_isolated_staging`]): validate bundle-independent options/profiles
+///    and clone `src_app` into a private sibling staging directory FIRST (zero snapshot -> clone
+///    TOCTOU race; `src_app` is never read again or mutated).
+/// 1. Stage 1 ([`BundleSnapshot::read_with_options`]): read-only bounded snapshot of the frozen
+///    staging clone plus validated overlay metadata.
+/// 2. Stage 2 ([`plan_side_by_side`]): pure zero-I/O computation of every bundle ID, plist edit,
+///    overlay sync, runtime injection, profile action, icon badge, entitlement map, and signing
+///    plan.
+/// 3. Stage 3 ([`apply::apply_side_by_side_plan`]): single deterministic pass over the staging
+///    clone with strict bundle-root path confinement.
+/// 4. Stage 4 ([`apply::sign_and_verify_staged_app`]): confined code signing and signature
+///    verification prior to atomic swap/rename onto `dst_app`.
 pub fn prepare_side_by_side_app(
     src_app: &Path,
     dst_app: &Path,
     opts: &SideBySideOptions,
     sign: Option<&SigningMaterial>,
 ) -> Result<SideBySideReport> {
-    let Some(src_sm) = ensure_not_symlink(src_app, "source .app bundle")? else {
-        bail!(
-            "source .app bundle directory does not exist: {}",
-            src_app.display()
-        );
-    };
-    if !src_sm.is_dir() {
-        bail!(
-            "source .app bundle path is not a directory: {}",
-            src_app.display()
-        );
-    }
-    let _ = ensure_not_symlink(dst_app, "destination .app bundle")?;
+    // Capture wall clock once before Stage 2 so `plan_side_by_side` stays 100% pure, failing
+    // closed if the host clock is invalid instead of defaulting to epoch 0.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before UNIX_EPOCH")
+        .and_then(|d| i64::try_from(d.as_secs()).context("system clock timestamp overflow"))?;
 
-    // Validate tunnel pairing plist keys/URLs and optional runtime dylib up front before mutating disk.
-    for (raw_key, raw_val) in &opts.tunnel_pairing_plist {
-        let key = validate_non_empty_no_control(raw_key, "tunnel_pairing_plist key")?;
-        let val = validate_non_empty_no_control(raw_val, key)?;
-        let is_relay_url = key.eq_ignore_ascii_case(PLIST_KEY_RELAY_URL);
-        if key.eq_ignore_ascii_case("XCLoomTunnelUrl") || is_relay_url {
-            let _ = validate_ota_https_or_loopback_url(val, key)?;
-            if let Some(problem) = itms_services_url_problem(val) {
-                bail!(
-                    "invalid {key} '{val}': {problem} (physical-device .dev pairing requires a device-reachable https:// tunnel/relay URL, never 127.0.0.1 or localhost)"
-                );
-            }
-            if is_relay_url && val.ends_with('/') {
-                bail!("invalid {key} '{val}': the relay base URL must not end with '/'");
-            }
-        }
-        if key.eq_ignore_ascii_case(PLIST_KEY_PAIR_CLAIM_ID)
-            && let Some(problem) = pair_claim_id_problem(val)
-        {
-            bail!("invalid {key} '{val}': {problem}");
-        }
+    // Up-front bundle-independent validation and external input loading (avoids cloning on bad
+    // flags, invalid profiles, or missing runtime dylibs).
+    plan::validate_tunnel_pairing_plist(&opts.tunnel_pairing_plist)?;
+    if opts.badge_icons {
+        let _ = xcloom_car::badge::normalize_badge_label(&opts.badge_label)?;
     }
-    let mut effective_runtime_dylibs: Vec<RuntimeDylibInjection> = Vec::new();
-    if !opts.inject_runtime_dylibs.is_empty() {
-        effective_runtime_dylibs.extend(opts.inject_runtime_dylibs.iter().cloned());
-    } else if let Some(ref rt_src) = opts.inject_runtime_dylib {
-        effective_runtime_dylibs.push(RuntimeDylibInjection {
-            source: rt_src.clone(),
-            bundle_filename: "libXCLoomRuntime.dylib".to_string(),
-        });
-    }
-    for inj in &effective_runtime_dylibs {
-        let fname = inj.bundle_filename.trim();
-        if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname.contains("..") {
-            bail!(
-                "invalid inject_runtime_dylibs bundle_filename '{}'",
-                inj.bundle_filename
-            );
-        }
-        let Some(rt_sm) = ensure_not_symlink(&inj.source, "inject_runtime_dylib")? else {
-            bail!(
-                "inject_runtime_dylib file does not exist: {}",
-                inj.source.display()
-            );
-        };
-        if !rt_sm.is_file() {
-            bail!(
-                "inject_runtime_dylib path is not a regular file: {}",
-                inj.source.display()
-            );
-        }
-    }
+    let (resolved_payloads, runtime_min_ios) =
+        prebuilt_runtime::load_runtime_payloads_for_injection(
+            &opts.verified_runtime_dylibs,
+            &opts.inject_runtime_dylibs,
+        )?;
+    let runtime_payloads: Vec<RuntimePayloadInput> = resolved_payloads
+        .into_iter()
+        .map(|p| RuntimePayloadInput {
+            bundle_filename: p.bundle_filename,
+            bytes: Arc::from(p.bytes),
+        })
+        .collect();
 
-    // Pre-scan source bundle before cloning so symlinked Info.plist / PlugIns / Extensions / Watch
-    // fail closed immediately without mutating anything or cloning symlinks.
-    reject_forbidden_bundle_symlinks(src_app)?;
-
-    let loaded_profile = match opts.profile_path {
-        Some(ref prof_path) => Some(load_and_validate_profile(prof_path, &opts.team_id)?),
+    let main_profile = match opts.profile_path {
+        Some(ref prof_path) => Some(load_and_validate_profile(
+            prof_path,
+            &opts.team_id,
+            now_unix,
+        )?),
         None => None,
     };
-
-    let effective_team = if !opts.team_id.is_empty() {
-        opts.team_id.clone()
-    } else if let Some(ref pm) = loaded_profile {
-        pm.team_id.clone()
+    let effective_team_for_extras = if !opts.team_id.is_empty() {
+        opts.team_id.as_str()
+    } else if let Some(ref pm) = main_profile {
+        pm.team_id.as_str()
     } else {
-        String::new()
+        ""
     };
-    // Main profile first (it wins ties), then per-extension profiles.
-    let mut all_profiles: Vec<ProvisioningProfileMeta> = loaded_profile.iter().cloned().collect();
+    let mut extra_profiles = Vec::with_capacity(opts.extra_profile_paths.len());
     for extra in &opts.extra_profile_paths {
-        let pm = load_and_validate_profile(extra, &effective_team)?;
-        if !effective_team.is_empty() && !pm.team_id.is_empty() && pm.team_id != effective_team {
-            bail!(
-                "extension profile {} belongs to team '{}' but the app is signed for team '{}'",
-                extra.display(),
-                pm.team_id,
-                effective_team
-            );
-        }
-        all_profiles.push(pm);
+        extra_profiles.push(load_and_validate_profile(
+            extra,
+            effective_team_for_extras,
+            now_unix,
+        )?);
     }
-    let effective_team = if effective_team.is_empty() {
-        all_profiles
-            .first()
-            .map(|pm| pm.team_id.clone())
-            .unwrap_or_default()
-    } else {
-        effective_team
+
+    let has_profiles = main_profile.is_some() || !extra_profiles.is_empty();
+    let has_runtime = !runtime_payloads.is_empty();
+    let read_opts = SnapshotReadOptions {
+        inspect_platforms: has_runtime,
+        inspect_headerpad: has_runtime,
+        read_signables: sign.is_some()
+            || has_profiles
+            || has_runtime
+            || !opts.overlay_files.is_empty(),
+        read_entitlements: sign.is_some() || has_profiles,
+        read_embedded_profiles: true,
+        read_icons: opts.badge_icons,
+        require_root_bundle_id: true,
     };
-    let mut warnings = Vec::new();
-
-    if !same_filesystem_path(src_app, dst_app) {
-        clone_or_copy_entry(src_app, dst_app)
-            .with_context(|| format!("cloning {} -> {}", src_app.display(), dst_app.display()))?;
-    }
-    reject_forbidden_bundle_symlinks(dst_app)?;
-
-    let root_info_path = find_bundle_info_plist_strict(dst_app)?
-        .ok_or_else(|| anyhow::anyhow!("missing Info.plist inside bundle {}", dst_app.display()))?;
-    let (orig_root_dict, root_fmt) = read_plist_preserving_format(&root_info_path)?;
-    let mut root_dict = orig_root_dict.clone();
-
-    let raw_root_id = root_dict
-        .get("CFBundleIdentifier")
-        .and_then(Value::as_string)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "root Info.plist missing non-empty CFBundleIdentifier in {}",
-                root_info_path.display()
-            )
-        })?
-        .to_string();
-
-    let (base_root_id, new_root_id) = if !opts.bundle_id_suffix.is_empty()
-        && raw_root_id.ends_with(&opts.bundle_id_suffix)
-        && raw_root_id.len() > opts.bundle_id_suffix.len()
-    {
-        let base = &raw_root_id[..raw_root_id.len() - opts.bundle_id_suffix.len()];
-        (base.to_string(), raw_root_id.clone())
-    } else {
-        (
-            raw_root_id.clone(),
-            format!("{raw_root_id}{}", opts.bundle_id_suffix),
-        )
+    let plan_opts = SideBySidePlanOptions::from(opts);
+    let signing_input = SigningPlanInput {
+        requested: sign.is_some(),
+        is_adhoc: sign.is_some_and(SigningMaterial::is_adhoc),
+        leaf_cert_der: sign
+            .and_then(signing_leaf_certificate)
+            .map(|der| der.to_vec()),
     };
 
-    if let Some(ref pm) = loaded_profile {
-        let check_prefix = pm.effective_app_id_prefix(&effective_team);
-        if !profile_app_id_matches(&pm.app_id_pattern, &check_prefix, &new_root_id) {
-            bail!(
-                "provisioning profile app-id '{}' does not match bundle identifier '{}'",
-                pm.app_id_pattern,
-                if check_prefix.is_empty() {
-                    new_root_id.clone()
-                } else {
-                    format!("{check_prefix}.{new_root_id}")
-                }
-            );
-        }
-    }
+    // Clone `src_app` into private staging FIRST, then run Stages 1 -> 2 -> 3 -> 4 exclusively
+    // against the frozen staging clone and commit atomically to `dst_app`.
+    apply::run_in_isolated_staging(src_app, dst_app, |staged_app, planned_dst| {
+        // Stage 1: Immutable bounded snapshot of the frozen staging clone + validated overlays.
+        let snapshot = BundleSnapshot::read_with_options(staged_app, read_opts)?;
+        let staged_canon = fs::canonicalize(staged_app)
+            .with_context(|| format!("canonicalizing staged .app {}", staged_app.display()))?;
+        let overlays =
+            overlay_files::prepare_overlay_plan_entries(&staged_canon, &opts.overlay_files)?;
 
-    root_dict.insert(
-        "CFBundleIdentifier".into(),
-        Value::String(new_root_id.clone()),
-    );
-
-    // Idempotent CFBundleDisplayName & CFBundleName suffixing
-    let fallback_name = dst_app
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("App");
-    let raw_display = root_dict
-        .get("CFBundleDisplayName")
-        .and_then(Value::as_string)
-        .or_else(|| root_dict.get("CFBundleName").and_then(Value::as_string))
-        .unwrap_or(fallback_name)
-        .to_string();
-    let new_display =
-        if !opts.display_suffix.is_empty() && !raw_display.ends_with(&opts.display_suffix) {
-            format!("{raw_display}{}", opts.display_suffix)
-        } else {
-            raw_display
-        };
-    root_dict.insert(
-        "CFBundleDisplayName".into(),
-        Value::String(new_display.clone()),
-    );
-
-    if let Some(raw_bundle_name) = root_dict
-        .get("CFBundleName")
-        .and_then(Value::as_string)
-        .map(str::to_string)
-    {
-        let new_bname = if !opts.display_suffix.is_empty()
-            && !raw_bundle_name.ends_with(&opts.display_suffix)
-        {
-            format!("{raw_bundle_name}{}", opts.display_suffix)
-        } else {
-            raw_bundle_name
-        };
-        root_dict.insert("CFBundleName".into(), Value::String(new_bname));
-    }
-
-    // Idempotent CFBundleURLTypes[*].CFBundleURLSchemes[*] prefixing of the app's OWN schemes.
-    // Third-party SDK callback schemes (`fb<appid>`, `com.googleusercontent.apps.*`, ...) keep their
-    // exact value unless listed in `url_scheme_include`; `url_scheme_exclude` is never prefixed.
-    let mut collected_schemes = Vec::new();
-    let mut preserved_url_schemes = Vec::new();
-    if let Some(Value::Array(url_types)) = root_dict.get_mut("CFBundleURLTypes") {
-        for item in url_types.iter_mut() {
-            let Some(type_dict) = item.as_dictionary_mut() else {
-                continue;
-            };
-            let Some(Value::Array(schemes)) = type_dict.get_mut("CFBundleURLSchemes") else {
-                continue;
-            };
-            for scheme_val in schemes.iter_mut() {
-                if let Value::String(s) = scheme_val {
-                    if !opts.url_scheme_prefix.is_empty()
-                        && !s.is_empty()
-                        && !s.starts_with(&opts.url_scheme_prefix)
-                        && !scheme_listed(&opts.register_url_schemes, s)
-                    {
-                        let owner = third_party_url_scheme_owner(s);
-                        if scheme_listed(&opts.url_scheme_exclude, s) {
-                            preserved_url_schemes.push(s.clone());
-                        } else if owner.is_some() && !scheme_listed(&opts.url_scheme_include, s) {
-                            warnings.push(format!(
-                                "kept third-party callback URL scheme `{s}` ({}) unchanged; the .dev app and the production app both register it, so iOS may hand the login callback to either. Pass `--url-scheme-include {s}` to rename it",
-                                owner.unwrap_or("third-party SDK")
-                            ));
-                            preserved_url_schemes.push(s.clone());
-                        } else {
-                            *s = format!("{}{}", opts.url_scheme_prefix, s);
-                        }
-                    }
-                    collected_schemes.push(s.clone());
-                }
-            }
-        }
-    }
-
-    for (raw_key, raw_val) in &opts.tunnel_pairing_plist {
-        root_dict.insert(
-            raw_key.trim().to_string(),
-            Value::String(raw_val.trim().to_string()),
-        );
-    }
-    register_url_schemes(&mut root_dict, &opts.register_url_schemes)?;
-    if let Some(ref mic_desc) = opts.inject_mic_usage_description {
-        let trimmed = mic_desc.trim();
-        if !trimmed.is_empty() {
-            root_dict.insert(
-                "NSMicrophoneUsageDescription".into(),
-                Value::String(trimmed.to_string()),
-            );
-        }
-    }
-    if let Some(ref camera_desc) = opts.inject_camera_usage_description {
-        let trimmed = camera_desc.trim();
-        let app_has_one = root_dict
-            .get("NSCameraUsageDescription")
-            .and_then(Value::as_string)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !trimmed.is_empty() && !app_has_one {
-            root_dict.insert(
-                "NSCameraUsageDescription".into(),
-                Value::String(trimmed.to_string()),
-            );
-        }
-    }
-
-    let mut any_mutated = false;
-    if root_dict != orig_root_dict {
-        write_plist_with_format(&root_info_path, &root_dict, root_fmt)?;
-        any_mutated = true;
-    }
-
-    let mut injected_runtime_dylib = false;
-    let mut injected_runtime_dylib_names: Vec<String> = Vec::new();
-    if !effective_runtime_dylibs.is_empty() {
-        let exe_name = root_dict
-            .get("CFBundleExecutable")
-            .and_then(Value::as_string)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Info.plist missing valid CFBundleExecutable in {}",
-                    root_info_path.display()
-                )
-            })?
-            .to_string();
-
-        let macos_dir = dst_app.join("Contents").join("MacOS");
-        let is_macos_bundle =
-            ensure_not_symlink(&macos_dir, "Contents/MacOS")?.is_some_and(|sm| sm.is_dir());
-        let (fw_dir, main_exe, install_prefix) = if is_macos_bundle {
-            (
-                dst_app.join("Contents").join("Frameworks"),
-                macos_dir.join(&exe_name),
-                "@executable_path/../Frameworks",
-            )
-        } else {
-            (
-                dst_app.join("Frameworks"),
-                dst_app.join(&exe_name),
-                "@executable_path/Frameworks",
-            )
+        let plan_input = SideBySidePlanInput {
+            options: plan_opts,
+            fallback_display_name: planned_dst
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string),
+            main_profile,
+            extra_profiles,
+            runtime_payloads,
+            runtime_min_ios,
+            overlays,
+            signing: signing_input,
+            now_unix,
         };
 
-        let _ = ensure_not_symlink(&fw_dir, "Frameworks directory")?;
-        fs::create_dir_all(&fw_dir).with_context(|| format!("creating {}", fw_dir.display()))?;
-        let Some(exe_sm) = ensure_not_symlink(&main_exe, "main executable")? else {
-            bail!("main executable does not exist: {}", main_exe.display());
-        };
-        if !exe_sm.is_file() {
-            bail!(
-                "main executable is not a regular file: {}",
-                main_exe.display()
-            );
-        }
+        // Stage 2: 100% pure zero-I/O planning and validation.
+        let plan = plan_side_by_side(&snapshot, &plan_input)?;
 
-        for inj in &effective_runtime_dylibs {
-            let fname = inj.bundle_filename.trim();
-            let dst_dylib = fw_dir.join(fname);
-            let _ = ensure_not_symlink(&dst_dylib, "embedded runtime dylib")?;
-            let rt_bytes = fs::read(&inj.source)
-                .with_context(|| format!("reading runtime dylib {}", inj.source.display()))?;
-            let needs_copy = match fs::read(&dst_dylib) {
-                Ok(existing) => existing != rt_bytes,
-                Err(_) => true,
-            };
-            if needs_copy {
-                fs::write(&dst_dylib, &rt_bytes)
-                    .with_context(|| format!("copying runtime dylib to {}", dst_dylib.display()))?;
-                any_mutated = true;
-            }
-            let install_name = format!("{install_prefix}/{fname}");
-            if xcloom_core::macho::inject_lc_load_dylib_in_place(&main_exe, &install_name)? {
-                any_mutated = true;
-            }
-            injected_runtime_dylib = true;
-            injected_runtime_dylib_names.push(fname.to_string());
-        }
-    }
+        // Stage 3: Single deterministic confined mutation pass on `staged_app`.
+        let apply_outcome = apply::apply_side_by_side_plan(staged_app, &plan)?;
 
-    let mut nested_bundle_ids = BTreeMap::new();
-    let mut nested_bundle_dirs = Vec::new();
-    {
-        let mut ctx = NestedRewriteCtx {
-            root_app: dst_app,
-            base_root_id: &base_root_id,
-            new_root_id: &new_root_id,
-            nested_map: &mut nested_bundle_ids,
-            nested_bundle_dirs: &mut nested_bundle_dirs,
-            any_mutated: &mut any_mutated,
-        };
-        rewrite_nested_bundles_under(&mut ctx, dst_app, &new_root_id, false)?;
-    }
+        // Stage 4: Confined code signing and signature verification before atomic commit.
+        let signed_items =
+            apply::sign_and_verify_staged_app(staged_app, &plan, &apply_outcome, sign)?;
 
-    let bundle_id_changed = new_root_id != raw_root_id || new_root_id != base_root_id;
-    // Which profile (index into `all_profiles`) each bundle is provisioned with.
-    let mut bundle_profile_idx: BTreeMap<PathBuf, usize> = BTreeMap::new();
-    let pick_idx = |bid: &str| -> Option<usize> {
-        let chosen = select_profile_for(&all_profiles, &effective_team, bid)?;
-        all_profiles.iter().position(|pm| std::ptr::eq(pm, chosen))
-    };
-    // The root always uses the explicit main profile (validated against the new root ID above).
-    let root_idx = if loaded_profile.is_some() {
-        Some(0)
-    } else {
-        pick_idx(&new_root_id)
-    };
-    if let Some(i) = root_idx {
-        bundle_profile_idx.insert(dst_app.to_path_buf(), i);
-    }
-    if sync_or_clean_bundle_provisioning_profile(
-        dst_app,
-        &new_root_id,
-        &effective_team,
-        root_idx.map(|i| &all_profiles[i]),
-        bundle_id_changed || !all_profiles.is_empty(),
-    )? {
-        any_mutated = true;
-    }
-    for (nested_dir, nested_bid) in &nested_bundle_dirs {
-        let idx = pick_idx(nested_bid);
-        if let Some(i) = idx {
-            bundle_profile_idx.insert(nested_dir.clone(), i);
-        } else if !all_profiles.is_empty() {
-            warnings.push(format!(
-                "no provisioning profile covers {nested_bid} ({}); devices will refuse to install it until you pass `--extension-profile <profile for {}{nested_bid}>`",
-                nested_dir
-                    .strip_prefix(dst_app)
-                    .unwrap_or(nested_dir)
-                    .display(),
-                if effective_team.is_empty() {
-                    String::new()
-                } else {
-                    format!("{effective_team}.")
-                }
-            ));
-        }
-        if sync_or_clean_bundle_provisioning_profile(
-            nested_dir,
-            nested_bid,
-            &effective_team,
-            idx.map(|i| &all_profiles[i]),
-            bundle_id_changed || !all_profiles.is_empty(),
-        )? {
-            any_mutated = true;
-        }
-    }
-
-    let mut badged_icons = 0usize;
-    if opts.badge_icons {
-        badged_icons = xcloom_car::badge::badge_app_icons_in_dir(dst_app, &opts.badge_label)?;
-        if badged_icons > 0 {
-            any_mutated = true;
-        }
-    }
-
-    let mut all_entitlement_changes: Vec<String> = Vec::new();
-    let signed_items = if let Some(material) = sign {
-        if let Some(leaf_der) = signing_leaf_certificate(material) {
-            let embedded_prof_opt = bundle_embedded_profile_path(dst_app)
-                .ok()
-                .filter(|p| p.is_file())
-                .and_then(|p| ProvisioningProfileMeta::from_file(&p).ok());
-            let main_prof = root_idx
-                .map(|i| &all_profiles[i])
-                .or(embedded_prof_opt.as_ref());
-            if let Some(pm) = main_prof
-                && !pm.contains_cert_der(leaf_der)
-            {
-                let leaf_sha256 = hex::encode(Sha256::digest(leaf_der));
-                bail!(
-                        "signing leaf certificate (sha256={leaf_sha256}) is not listed in main .dev provisioning profile '{}' DeveloperCertificates ({:?}); re-provision or import the matching signing identity before signing",
-                        pm.name,
-                        pm.cert_sha256s
-                    );
-            }
-        }
-
-        let root_canon = fs::canonicalize(dst_app)
-            .with_context(|| format!("canonicalizing bundle root {}", dst_app.display()))?;
-        let mut all_signables = vec![dst_app.to_path_buf()];
-        collect_signable_bundles(&root_canon, dst_app, &mut all_signables)?;
-
-        // Explicit non-adhoc SigningMaterial (--p12 / --cert) or explicit --profile MUST always
-        // run sign_app_tree_pure across nested extensions and the main app, even when no plist/icon
-        // bytes changed on disk!
-        let all_already_valid = material.is_adhoc()
-            && all_profiles.is_empty()
-            && matches!(
-                opts.entitlements_policy,
-                EntitlementsPolicy::Verify | EntitlementsPolicy::Auto
-            )
-            && !any_mutated
-            && all_signables.iter().all(|p| {
-                verify_signature_pure(p).is_ok_and(|rep| {
-                    rep.valid
-                        && rep.adhoc
-                        && (effective_team.is_empty() || rep.team_id == effective_team)
-                })
-            });
-
-        if all_already_valid {
-            all_signables.len()
-        } else {
-            let mut ent_map = BTreeMap::new();
-            let root_is_macos = dst_app.join("Contents").join("Info.plist").is_file();
-            let mut entitlement_changes_local: Vec<String> = Vec::new();
-            let entitlement_changes = &mut entitlement_changes_local;
-            for item_path in &all_signables {
-                let item_info = find_bundle_info_plist_strict(item_path)?;
-                let item_bid = item_info
-                    .as_ref()
-                    .and_then(|ip| read_plist_preserving_format(ip).ok())
-                    .and_then(|(d, _)| {
-                        d.get("CFBundleIdentifier")
-                            .and_then(Value::as_string)
-                            .map(str::to_string)
-                    });
-                let existing_ent = read_archived_entitlements(item_path);
-                let is_app_or_ext = item_path == dst_app
-                    || matches!(
-                        item_path.extension().and_then(|s| s.to_str()),
-                        Some("app" | "appex")
-                    );
-
-                let rel_label = item_path
-                    .strip_prefix(dst_app)
-                    .ok()
-                    .filter(|r| !r.as_os_str().is_empty())
-                    .map(|r| r.display().to_string())
-                    .unwrap_or_else(|| "main app".to_string());
-                let mut apply_policy = |mut ent: Dictionary| -> Dictionary {
-                    for c in drop_macos_only_entitlements(&mut ent, root_is_macos) {
-                        entitlement_changes.push(format!("{rel_label}: {c}"));
-                    }
-                    for c in apply_shared_data_entitlements_policy(
-                        &mut ent,
-                        opts.entitlements_policy,
-                        &opts.bundle_id_suffix,
-                    ) {
-                        entitlement_changes.push(format!("{rel_label}: {c}"));
-                    }
-                    ent
-                };
-                // Said about what is signed, after `auto` has narrowed it.
-                let shared_data_warning = |signed: &Dictionary| -> Option<String> {
-                    if !matches!(
-                        opts.entitlements_policy,
-                        EntitlementsPolicy::Verify | EntitlementsPolicy::Auto
-                    ) || opts.bundle_id_suffix.is_empty()
-                    {
-                        return None;
-                    }
-                    let shared = shared_data_entitlement_summary(signed);
-                    (!shared.is_empty()).then(|| format!(
-                        "{rel_label} keeps the production data entitlements {}; if the profile grants them the .dev build shares that Keychain / App Group / iCloud data with the production app (use `--entitlements rewrite` or `--entitlements strip` to separate it)",
-                        shared.join(", ")
-                    ))
-                };
-                let item_profile = bundle_profile_idx.get(item_path).map(|&i| &all_profiles[i]);
-                if !all_profiles.is_empty() && is_app_or_ext {
-                    let bid = item_bid.as_deref().unwrap_or(new_root_id.as_str());
-                    let rewritten = if existing_ent.is_empty() {
-                        Dictionary::new()
-                    } else {
-                        rewrite_entitlements_for_side_by_side(
-                            existing_ent,
-                            &base_root_id,
-                            &new_root_id,
-                            bid,
-                            &effective_team,
-                        )
-                    };
-                    if let Some(pm) = item_profile {
-                        // What the bundle asked for, after the side-by-side rewrite; macOS-only
-                        // keys have their own note.
-                        let mut asked = rewritten.clone();
-                        drop_macos_only_entitlements(&mut asked, root_is_macos);
-                        let mut synced = apply_policy(sync_entitlements_with_profile(
-                            rewritten,
-                            pm,
-                            &effective_team,
-                            bid,
-                        ));
-                        if opts.entitlements_policy == EntitlementsPolicy::Auto {
-                            synced = narrow_entitlements_to_profile(
-                                &synced,
-                                pm,
-                                &effective_team,
-                                bid,
-                                root_is_macos,
-                            )
-                            .0;
-                            // Compared with what the bundle asked for, so the profile's own
-                            // changes (`aps-environment`, `beta-reports-active`) are reported and
-                            // an unsigned build, which asked for nothing, gets no notes.
-                            all_entitlement_changes.extend(
-                                xcloom_sign::entitlement_narrowing_notes(&asked, &synced, &pm.name)
-                                    .into_iter()
-                                    .map(|c| format!("{rel_label}: {c}")),
-                            );
-                        }
-                        warnings.extend(shared_data_warning(&synced));
-                        if !synced.is_empty() {
-                            ent_map.insert(item_path.clone(), synced);
-                        }
-                    } else if !rewritten.is_empty() {
-                        let ent = apply_policy(rewritten);
-                        warnings.extend(shared_data_warning(&ent));
-                        ent_map.insert(item_path.clone(), ent);
-                    }
-                } else if !existing_ent.is_empty() {
-                    let bid = item_bid.as_deref().unwrap_or(new_root_id.as_str());
-                    let updated_ent = rewrite_entitlements_for_side_by_side(
-                        existing_ent,
-                        &base_root_id,
-                        &new_root_id,
-                        bid,
-                        &effective_team,
-                    );
-                    let ent = apply_policy(updated_ent);
-                    warnings.extend(shared_data_warning(&ent));
-                    ent_map.insert(item_path.clone(), ent);
-                }
-            }
-            all_entitlement_changes.extend(entitlement_changes_local);
-            sign_app_tree_pure(dst_app, &effective_team, &ent_map, material)?
-        }
-    } else {
-        0
-    };
-    warnings.sort();
-    warnings.dedup();
-
-    Ok(SideBySideReport {
-        original_bundle_id: base_root_id,
-        bundle_id: new_root_id,
-        display_name: new_display,
-        url_schemes: collected_schemes,
-        nested_bundle_ids,
-        badged_icons,
-        signed_items,
-        injected_runtime_dylib,
-        injected_runtime_dylib_names,
-        preserved_url_schemes,
-        entitlement_changes: all_entitlement_changes,
-        warnings,
-    })
-}
-
-// --- Device installability gate (what `installd` checks before an OTA install) ---
-
-/// Result of checking one `.app` / `.appex` bundle for on-device installability.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BundleInstallCheck {
-    /// Path relative to the root `.app` (`""` for the root bundle).
-    pub bundle: String,
-    pub bundle_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_name: Option<String>,
-    /// `development`, `ad-hoc`, `enterprise`, or `app-store`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_kind: Option<String>,
-    pub provisioned_devices: usize,
-    pub problems: Vec<String>,
-}
-
-/// Device-installability verdict for a whole `.app` tree.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallabilityReport {
-    pub installable: bool,
-    pub bundles: Vec<BundleInstallCheck>,
-}
-
-impl InstallabilityReport {
-    /// One line per problem, prefixed by the bundle it belongs to.
-    pub fn problem_lines(&self) -> Vec<String> {
-        self.bundles
+        let injected_runtime_dylib_names: Vec<String> = plan
+            .runtime_injections
             .iter()
-            .flat_map(|b| {
-                let label = if b.bundle.is_empty() {
-                    format!("{} (main app)", b.bundle_id)
-                } else {
-                    format!("{} ({})", b.bundle, b.bundle_id)
-                };
-                b.problems.iter().map(move |p| format!("{label}: {p}"))
-            })
-            .collect()
-    }
-}
+            .map(|r| r.bundle_filename.clone())
+            .collect();
+        let injected_runtime_dylib = !injected_runtime_dylib_names.is_empty();
+        let entitlement_changes = plan
+            .signing_plan
+            .map(|s| s.entitlement_changes)
+            .unwrap_or_default();
 
-fn check_one_bundle(
-    root: &Path,
-    bundle: &Path,
-    signing_leaf_der: Option<&[u8]>,
-) -> Result<BundleInstallCheck> {
-    let rel = bundle
-        .strip_prefix(root)
-        .unwrap_or(bundle)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-    let bundle_id = find_bundle_info_plist_strict(bundle)?
-        .and_then(|ip| read_plist_preserving_format(&ip).ok())
-        .and_then(|(d, _)| {
-            d.get("CFBundleIdentifier")
-                .and_then(Value::as_string)
-                .map(str::to_string)
+        Ok(SideBySideReport {
+            original_bundle_id: plan.original_bundle_id,
+            bundle_id: plan.bundle_id,
+            display_name: plan.display_name,
+            url_schemes: plan.url_schemes,
+            nested_bundle_ids: plan.nested_bundle_ids,
+            badged_icons: apply_outcome.badged_icons,
+            signed_items,
+            injected_runtime_dylib,
+            injected_runtime_dylib_names,
+            preserved_url_schemes: plan.preserved_url_schemes,
+            entitlement_changes,
+            warnings: plan.warnings,
+            overlay: plan.overlay_report,
+            compiled_entitlements: plan.compiled_entitlements,
         })
-        .unwrap_or_default();
-    let mut check = BundleInstallCheck {
-        bundle: rel,
-        bundle_id: bundle_id.clone(),
-        ..BundleInstallCheck::default()
-    };
-
-    let sig = verify_signature_pure(bundle);
-    let sig_team = match sig {
-        Ok(ref rep) if rep.valid && !rep.adhoc => Some(rep.team_id.clone()),
-        Ok(ref rep) if rep.adhoc => {
-            check.problems.push(
-                "ad-hoc signature: devices only install apps signed with an Apple Development or Apple Distribution (Ad Hoc) certificate"
-                    .into(),
-            );
-            None
-        }
-        Ok(_) => {
-            check.problems.push("code signature does not verify".into());
-            None
-        }
-        Err(e) => {
-            check.problems.push(format!("not code signed ({e:#})"));
-            None
-        }
-    };
-
-    let prof_path = bundle_embedded_profile_path(bundle)?;
-    if !prof_path.is_file() {
-        check.problems.push(
-            "no embedded.mobileprovision: pass a Development or Ad Hoc profile covering this bundle ID (`--profile` for the app, `--extension-profile` for extensions)"
-                .into(),
-        );
-        return Ok(check);
-    }
-    let pm = match ProvisioningProfileMeta::from_file(&prof_path) {
-        Ok(pm) => pm,
-        Err(e) => {
-            check
-                .problems
-                .push(format!("embedded.mobileprovision is unreadable ({e:#})"));
-            return Ok(check);
-        }
-    };
-    if !pm.name.is_empty() {
-        check.profile_name = Some(pm.name.clone());
-    }
-
-    if pm.is_expired() {
-        check
-            .problems
-            .push("provisioning profile is expired".into());
-    }
-    check.provisioned_devices = pm.provisioned_udids.len();
-    let kind = pm.profile_channel.as_str();
-    check.profile_kind = Some(kind.to_string());
-    if pm.profile_channel == ProfileChannel::AppStore {
-        check.problems.push(
-            "App Store / TestFlight distribution profile (no ProvisionedDevices): it cannot be installed over the air; use a Development or Ad Hoc profile that lists the device UDID"
-                .into(),
-        );
-    }
-
-    let check_prefix = pm.effective_app_id_prefix(&pm.team_id);
-    if !profile_app_id_matches(&pm.app_id_pattern, &check_prefix, &bundle_id) {
-        check.problems.push(format!(
-            "provisioning profile app ID '{}' does not cover bundle ID '{}.{}'",
-            pm.app_id_pattern, check_prefix, bundle_id
-        ));
-    }
-    if let Some(team) = sig_team
-        && !team.is_empty()
-        && !pm.team_id.is_empty()
-        && team != pm.team_id
-    {
-        check.problems.push(format!(
-            "signed for team '{team}' but the profile belongs to team '{}'",
-            pm.team_id
-        ));
-    }
-    if let Some(leaf) = signing_leaf_der
-        && !pm.contains_cert_der(leaf)
-    {
-        check.problems.push(
-                "the signing certificate is not one of the profile's DeveloperCertificates (regenerate the profile with this certificate, or sign with a certificate it lists)"
-                    .into(),
-            );
-    }
-    let ent = read_archived_entitlements(bundle);
-    check
-        .problems
-        .extend(entitlement_violations(&ent, &pm.entitlements));
-    Ok(check)
-}
-
-/// Check whether `app_dir` (root `.app` plus every nested `.app` / `.appex`) can be installed on a
-/// device: non-ad-hoc valid signature, a non-expired Development / Ad Hoc / Enterprise profile per
-/// bundle covering its bundle ID and team, the signing certificate listed in the profile (when
-/// `signing_leaf_der` is known), and entitlements that are a subset of the profile's.
-pub fn check_device_installability(
-    app_dir: &Path,
-    signing_leaf_der: Option<&[u8]>,
-) -> Result<InstallabilityReport> {
-    let root_canon = fs::canonicalize(app_dir)
-        .with_context(|| format!("canonicalizing bundle root {}", app_dir.display()))?;
-    let mut all = Vec::new();
-    collect_signable_bundles(&root_canon, app_dir, &mut all)?;
-    let mut bundles = vec![check_one_bundle(app_dir, app_dir, signing_leaf_der)?];
-    for b in all {
-        if matches!(
-            b.extension().and_then(|s| s.to_str()),
-            Some("app" | "appex")
-        ) {
-            bundles.push(check_one_bundle(app_dir, &b, signing_leaf_der)?);
-        }
-    }
-    let installable = bundles.iter().all(|b| b.problems.is_empty());
-    Ok(InstallabilityReport {
-        installable,
-        bundles,
     })
-}
-
-/// The DER leaf certificate a [`SigningMaterial`] signs with (`None` for ad-hoc).
-pub fn signing_leaf_certificate(material: &SigningMaterial) -> Option<&[u8]> {
-    match material {
-        SigningMaterial::AdHoc => None,
-        SigningMaterial::Certificate { certs_der, .. } => certs_der.first().map(Vec::as_slice),
-    }
-}
-
-/// Why `base_url` cannot back an `itms-services` install link on a device, if it cannot:
-/// iOS only fetches OTA manifests over HTTPS from a host the device can reach.
-pub fn itms_services_url_problem(base_url: &str) -> Option<String> {
-    let u = base_url.trim();
-    let Some(rest) = u.strip_prefix("https://") else {
-        return Some(format!(
-            "`itms-services` needs an HTTPS URL the device can reach, but the OTA base URL is {u} (iOS refuses plain HTTP manifests)"
-        ));
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let host = host.to_ascii_lowercase();
-    if host == "localhost"
-        || host == "::1"
-        || host.starts_with("127.")
-        || host == "0.0.0.0"
-        || host.ends_with(".localhost")
-    {
-        return Some(format!(
-            "`itms-services` URL {u} points at this computer's loopback address, which the device cannot reach"
-        ));
-    }
-    None
 }
 
 // --- OTA `itms-services` Manifest, Mobile Glass HTML, & Axum HTTP 206 Server ---
 
-fn validate_non_empty_no_control<'a>(value: &'a str, field_name: &str) -> Result<&'a str> {
+pub(super) fn validate_non_empty_no_control<'a>(
+    value: &'a str,
+    field_name: &str,
+) -> Result<&'a str> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         bail!("OTA {field_name} must not be empty");
@@ -1922,7 +506,10 @@ fn validate_non_empty_no_control<'a>(value: &'a str, field_name: &str) -> Result
     Ok(trimmed)
 }
 
-fn validate_ota_https_or_loopback_url<'a>(raw_url: &'a str, field_name: &str) -> Result<&'a str> {
+pub(super) fn validate_ota_https_or_loopback_url<'a>(
+    raw_url: &'a str,
+    field_name: &str,
+) -> Result<&'a str> {
     let u = validate_non_empty_no_control(raw_url, field_name)?;
     if u.bytes()
         .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\'))
@@ -1952,7 +539,9 @@ fn validate_ota_https_or_loopback_url<'a>(raw_url: &'a str, field_name: &str) ->
     Ok(u)
 }
 
-fn validate_bundle_id(raw: &str) -> Result<&str> {
+/// `raw` trimmed when it is a plausible bundle ID: `[A-Za-z0-9._-]` only, no empty, leading,
+/// trailing or doubled dots (so it is also a safe file name).
+pub fn validate_bundle_id(raw: &str) -> Result<&str> {
     let bid = validate_non_empty_no_control(raw, "bundle_id")?;
     if bid.starts_with('.') || bid.ends_with('.') || bid.contains("..") {
         bail!("OTA bundle_id '{bid}' has invalid dot structure");

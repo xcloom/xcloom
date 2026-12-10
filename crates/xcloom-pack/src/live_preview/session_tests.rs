@@ -186,6 +186,7 @@ impl LiveReloadBackend for TestBackend {
                 generation: meta.generation,
                 rebound_swift: if zero { 0 } else { 2 },
                 rebound_objc: 0,
+                segments: PatchSegments::for_delivery(120, 180, Some(60), Some(15)),
             });
         }
         report.device = Some(phone.state());
@@ -389,6 +390,21 @@ fn an_edit_is_applied_only_when_the_device_reports_it_and_everything_is_logged()
             ..
         }
     )));
+    // The device's delivery segments reach the event, with the session's compile time.
+    let segments = h.events.iter().find_map(|e| match &e.kind {
+        LiveEventKind::Applied { segments, .. } => Some(*segments),
+        _ => None,
+    });
+    assert_eq!(
+        segments,
+        Some(PatchSegments {
+            compile_ms: Some(40),
+            upload_ms: Some(120),
+            device_fetch_ms: Some(60),
+            rebind_ms: Some(15),
+            ack_ms: Some(105),
+        })
+    );
     assert_eq!(h.world.lock().unwrap().applied_hooks, vec![1]);
     assert_eq!(h.session.stats().applied, 1);
 
@@ -781,7 +797,7 @@ fn the_chain_and_generations_outlive_a_session_and_one_session_owns_the_dir() {
     .with_load_probe(|| Some(0.0));
     assert_eq!(again.desired_chain().unwrap().latest_gen(), 1);
     fs::write(repo.join("V.swift"), "struct V { let a = 2 }\n").unwrap();
-    let mut events = Vec::new();
+    let mut events: Vec<LiveEvent> = Vec::new();
     for t in 0..200 {
         clock.set(10_000 + t * 50);
         events.extend(again.pump(WAIT).unwrap().events);
@@ -948,7 +964,7 @@ fn a_session_without_a_known_build_runs_and_reports_why_it_cannot_patch() {
     .with_load_probe(|| Some(0.0));
     assert!(session.desired_chain().is_none());
     fs::write(repo.join("V.swift"), "struct V { let a = 1 }\n").unwrap();
-    let mut events = Vec::new();
+    let mut events: Vec<LiveEvent> = Vec::new();
     for t in [0, 200, 250, 300] {
         clock.set(t);
         events.extend(session.pump(WAIT).unwrap().events);
@@ -999,6 +1015,10 @@ fn timeout_rejections_retain_chain_link_and_report_timeout_phase_on_exhaustion()
                     error: "main_thread_rebind_timeout".into(),
                 }),
                 failure: None,
+                resource_failure: None,
+                resource_needs_full_rebuild: None,
+                retry_mixed_resources: false,
+                retry_resource_files: Vec::new(),
                 roundtrip_ms: 5_000,
             }
         }
@@ -1036,7 +1056,7 @@ fn timeout_rejections_retain_chain_link_and_report_timeout_phase_on_exhaustion()
     });
 
     fs::write(repo.join("V.swift"), "struct V { let a = 1 }\n").unwrap();
-    let mut events = Vec::new();
+    let mut events: Vec<LiveEvent> = Vec::new();
     clock.set(0);
     events.extend(session.pump(WAIT).unwrap().events);
     let mut now = 200u64;
@@ -1097,4 +1117,856 @@ fn a_recorded_crash_is_logged_and_kept_in_the_session_state() {
         session_ipc::read_state(&paths).unwrap().last_crash,
         Some(crash)
     );
+}
+
+#[test]
+fn resource_hot_routing_delivers_independently_of_code_chain_and_blocks_disallowed_resources() {
+    struct ResourceCapablePatch {
+        bytes: Vec<u8>,
+        is_resource: bool,
+    }
+    impl ChainPatch for ResourceCapablePatch {
+        fn bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+        fn is_resource_patch(&self) -> bool {
+            self.is_resource
+        }
+    }
+    struct ResourceBackend {
+        inner: TestBackend,
+        resource_deliveries: Arc<Mutex<Vec<u64>>>,
+    }
+    impl LiveReloadBackend for ResourceBackend {
+        type Patch = ResourceCapablePatch;
+        fn baseline(&mut self) -> Result<BaselineUuid> {
+            self.inner.baseline()
+        }
+        fn supports_resource_hot_routing(&self) -> bool {
+            true
+        }
+        fn compile(
+            &mut self,
+            generation: u64,
+            batch: &ChangedFilesBatch,
+            cancel: &CancelToken,
+        ) -> LiveCompileOutcome<ResourceCapablePatch> {
+            if batch
+                .files
+                .iter()
+                .all(crate::live_preview::ChangedFileEntry::is_hot_resource_candidate)
+            {
+                if batch
+                    .files
+                    .iter()
+                    .any(|f| f.rel_path.contains("AppIcon.appiconset"))
+                {
+                    return LiveCompileOutcome::NeedsFullRebuild {
+                        compile_ms: 4,
+                        reason: "app_icon: AppIcon requires a full rebuild".into(),
+                    };
+                }
+                return LiveCompileOutcome::Ready {
+                    compile_ms: 8,
+                    patch: ResourceCapablePatch {
+                        bytes: b"XCLRP1\0\0payload".to_vec(),
+                        is_resource: true,
+                    },
+                };
+            }
+            match self.inner.compile(generation, batch, cancel) {
+                LiveCompileOutcome::Ready { compile_ms, patch } => LiveCompileOutcome::Ready {
+                    compile_ms,
+                    patch: ResourceCapablePatch {
+                        bytes: patch.0,
+                        is_resource: false,
+                    },
+                },
+                LiveCompileOutcome::Failed {
+                    compile_ms,
+                    phase,
+                    error,
+                    diagnostics,
+                } => LiveCompileOutcome::Failed {
+                    compile_ms,
+                    phase,
+                    error,
+                    diagnostics,
+                },
+                LiveCompileOutcome::ResourceFailed {
+                    compile_ms,
+                    phase,
+                    error,
+                    diagnostics,
+                } => LiveCompileOutcome::ResourceFailed {
+                    compile_ms,
+                    phase,
+                    error,
+                    diagnostics,
+                },
+                LiveCompileOutcome::NeedsFullRebuild { compile_ms, reason } => {
+                    LiveCompileOutcome::NeedsFullRebuild { compile_ms, reason }
+                }
+                LiveCompileOutcome::Canceled => LiveCompileOutcome::Canceled,
+            }
+        }
+        fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+            self.inner.deliver(links)
+        }
+        fn deliver_resource_patch(&mut self, generation: u64, bytes: &[u8]) -> DeliveryReport {
+            assert!(bytes.starts_with(b"XCLRP1\0\0"));
+            self.resource_deliveries.lock().unwrap().push(generation);
+            let device = self
+                .inner
+                .world
+                .lock()
+                .unwrap()
+                .phone
+                .as_ref()
+                .map(Phone::state);
+            DeliveryReport {
+                device,
+                acks: vec![LinkAck {
+                    generation,
+                    rebound_swift: 0,
+                    rebound_objc: 0,
+                    segments: PatchSegments::default(),
+                }],
+                rejected: None,
+                failure: None,
+                resource_failure: None,
+                resource_needs_full_rebuild: None,
+                retry_mixed_resources: false,
+                retry_resource_files: Vec::new(),
+                roundtrip_ms: 15,
+            }
+        }
+        fn poll_device(&mut self) -> Vec<DeviceState> {
+            self.inner.poll_device()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("App/Assets.xcassets/Logo.imageset")).unwrap();
+    fs::create_dir_all(repo.join("App/Assets.xcassets/AppIcon.appiconset")).unwrap();
+    fs::create_dir_all(repo.join("App/en.lproj")).unwrap();
+    fs::write(repo.join("V.swift"), "struct V { let x = 0 }\n").unwrap();
+    fs::write(
+        repo.join("App/Assets.xcassets/Logo.imageset/logo.png"),
+        b"png-v0",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("App/Assets.xcassets/AppIcon.appiconset/icon.png"),
+        b"icon-v0",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("App/en.lproj/Localizable.strings"),
+        "\"hi\" = \"Hi\";\n",
+    )
+    .unwrap();
+
+    let world = Arc::new(Mutex::new(World {
+        phone: Some(phone(1)),
+        ..World::default()
+    }));
+    let resource_deliveries = Arc::new(Mutex::new(Vec::new()));
+    let clock = Clock::default();
+    let mut session = LivePreviewSession::new(
+        config(&repo),
+        ResourceBackend {
+            inner: TestBackend {
+                world: world.clone(),
+                baseline: uuid(1),
+            },
+            resource_deliveries: resource_deliveries.clone(),
+        },
+        LiveSessionPaths::in_dir(tmp.path().join("live-session")),
+    )
+    .unwrap()
+    .with_clock(clock.reader())
+    .with_load_probe(|| Some(0.0));
+
+    let pump_until = |session: &mut LivePreviewSession<ResourceBackend>,
+                      clock: &Clock,
+                      start_ms: u64,
+                      events: &mut Vec<LiveEvent>,
+                      pred: &dyn Fn(&[LiveEvent]) -> bool|
+     -> u64 {
+        let mut t = start_ms;
+        while !pred(events) {
+            clock.set(t);
+            events.extend(session.pump(WAIT).unwrap().events);
+            t += 200;
+            assert!(
+                t < start_ms + 10_000,
+                "timed out waiting for event: {events:?}"
+            );
+        }
+        t
+    };
+
+    let mut events: Vec<LiveEvent> = Vec::new();
+
+    // 1. Swift edit -> code patch gen 1
+    fs::write(repo.join("V.swift"), "struct V { let x = 1 }\n").unwrap();
+    let t = pump_until(&mut session, &clock, 0, &mut events, &|evs| {
+        evs.iter()
+            .any(|e| matches!(e.kind, LiveEventKind::Applied { generation: 1, .. }))
+    });
+    assert_eq!(session.desired_chain().unwrap().latest_gen(), 1);
+
+    // 2. Hot resource edit -> resource patch gen 2 (applied WITHOUT mutating code chain)
+    fs::write(
+        repo.join("App/Assets.xcassets/Logo.imageset/logo.png"),
+        b"png-v1",
+    )
+    .unwrap();
+    let t = pump_until(&mut session, &clock, t, &mut events, &|evs| {
+        evs.iter()
+            .any(|e| matches!(e.kind, LiveEventKind::Applied { generation: 2, .. }))
+    });
+    assert_eq!(*resource_deliveries.lock().unwrap(), vec![2]);
+    assert_eq!(
+        session.desired_chain().unwrap().latest_gen(),
+        1,
+        "resource patches must not mutate the Swift code patch chain"
+    );
+
+    // 3. Subsequent Swift edit -> code patch gen 3 with parent_gen == 1
+    fs::write(repo.join("V.swift"), "struct V { let x = 2 }\n").unwrap();
+    let t = pump_until(&mut session, &clock, t, &mut events, &|evs| {
+        evs.iter()
+            .any(|e| matches!(e.kind, LiveEventKind::Applied { generation: 3, .. }))
+    });
+    let chain = session.desired_chain().unwrap();
+    assert_eq!(chain.latest_gen(), 3);
+    assert_eq!(chain.links.last().unwrap().parent_gen, 1);
+
+    // 4. Disallowed AppIcon resource edit -> NeedsFullOta with exact typed reason
+    fs::write(
+        repo.join("App/Assets.xcassets/AppIcon.appiconset/icon.png"),
+        b"icon-v1",
+    )
+    .unwrap();
+    let _ = pump_until(&mut session, &clock, t, &mut events, &|evs| {
+        evs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                LiveEventKind::NeedsFullOta { reasons, .. }
+                    if reasons.iter().any(|r| r.contains("app_icon"))
+            )
+        })
+    });
+}
+
+#[test]
+fn mixed_swift_and_failed_resource_keeps_loaded_swift_link_in_desired_chain() {
+    struct MixedResourceFailBackend {
+        inner: TestBackend,
+    }
+    impl LiveReloadBackend for MixedResourceFailBackend {
+        type Patch = TestPatch;
+        fn baseline(&mut self) -> Result<BaselineUuid> {
+            self.inner.baseline()
+        }
+        fn supports_resource_hot_routing(&self) -> bool {
+            true
+        }
+        fn compile(
+            &mut self,
+            generation: u64,
+            batch: &ChangedFilesBatch,
+            cancel: &CancelToken,
+        ) -> LiveCompileOutcome<TestPatch> {
+            self.inner.compile(generation, batch, cancel)
+        }
+        fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+            let mut report = self.inner.deliver(links);
+            // Simulate accompanying resource push failing AFTER Swift code link #1 loaded.
+            report.resource_failure = Some((
+                ErrorPhase::Dlopen,
+                "resource_stack_full: simulated resource rejection".into(),
+            ));
+            report
+        }
+        fn poll_device(&mut self) -> Vec<DeviceState> {
+            self.inner.poll_device()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("V.swift"), "struct V { let x = 0 }\n").unwrap();
+
+    let world = Arc::new(Mutex::new(World {
+        phone: Some(phone(1)),
+        ..World::default()
+    }));
+    let clock = Clock::default();
+    let mut session = LivePreviewSession::new(
+        config(&repo),
+        MixedResourceFailBackend {
+            inner: TestBackend {
+                world: world.clone(),
+                baseline: uuid(1),
+            },
+        },
+        LiveSessionPaths::in_dir(tmp.path().join("live-session-mixed")),
+    )
+    .unwrap()
+    .with_clock(clock.reader())
+    .with_load_probe(|| Some(0.0));
+
+    fs::write(repo.join("V.swift"), "struct V { let x = 1 }\n").unwrap();
+    let mut events: Vec<LiveEvent> = Vec::new();
+    let mut t = 0u64;
+    while !events
+        .iter()
+        .any(|e| matches!(e.kind, LiveEventKind::ApplyFailed { .. }))
+    {
+        clock.set(t);
+        events.extend(session.pump(WAIT).unwrap().events);
+        t += 200;
+        assert!(t < 10_000, "timed out waiting for ApplyFailed: {events:?}");
+    }
+    // Swift link #1 was already loaded on the device and MUST remain in DesiredChain, while the
+    // event stream emits ONLY `ApplyFailed` (never a misleading `Applied` before `ApplyFailed`).
+    let chain = session
+        .desired_chain()
+        .expect("DesiredChain must remain anchored");
+    assert_eq!(
+        chain.latest_gen(),
+        1,
+        "resource_failure must NEVER drop an already-loaded Swift code link from DesiredChain"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, LiveEventKind::Applied { generation: 1, .. })),
+        "mixed batch with failed resources must NOT emit a misleading Applied event before ApplyFailed: {events:?}"
+    );
+}
+
+#[test]
+fn pure_resource_transient_delivery_failure_requeues_while_permanent_failure_stops() {
+    struct TransientResourceBackend {
+        inner: TestBackend,
+        fail_kind: Arc<Mutex<Option<(ErrorPhase, String)>>>,
+        attempts: Arc<Mutex<u32>>,
+    }
+    impl LiveReloadBackend for TransientResourceBackend {
+        type Patch = TestPatch;
+        fn baseline(&mut self) -> Result<BaselineUuid> {
+            self.inner.baseline()
+        }
+        fn supports_resource_hot_routing(&self) -> bool {
+            true
+        }
+        fn compile(
+            &mut self,
+            generation: u64,
+            _batch: &ChangedFilesBatch,
+            _cancel: &CancelToken,
+        ) -> LiveCompileOutcome<TestPatch> {
+            LiveCompileOutcome::Ready {
+                compile_ms: 5,
+                patch: TestPatch(b"XCLRP1\0\0test".to_vec(), generation),
+            }
+        }
+        fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+            self.inner.deliver(links)
+        }
+        fn deliver_resource_patch(&mut self, generation: u64, _bytes: &[u8]) -> DeliveryReport {
+            let mut n = self.attempts.lock().unwrap();
+            *n += 1;
+            let device = self
+                .inner
+                .world
+                .lock()
+                .unwrap()
+                .phone
+                .as_ref()
+                .map(Phone::state);
+            if *n == 1
+                && let Some((phase, msg)) = self.fail_kind.lock().unwrap().clone()
+            {
+                return DeliveryReport {
+                    device,
+                    resource_failure: Some((phase, msg)),
+                    ..DeliveryReport::default()
+                };
+            }
+            DeliveryReport {
+                device,
+                acks: vec![LinkAck {
+                    generation,
+                    rebound_swift: 0,
+                    rebound_objc: 0,
+                    segments: PatchSegments::default(),
+                }],
+                ..DeliveryReport::default()
+            }
+        }
+        fn poll_device(&mut self) -> Vec<DeviceState> {
+            self.inner.poll_device()
+        }
+    }
+
+    // Wrap TestPatch so `is_resource_patch()` is true for `XCLRP1` payloads.
+    struct ResOnlyBackend(TransientResourceBackend);
+    struct ResOnlyPatch(Vec<u8>);
+    impl ChainPatch for ResOnlyPatch {
+        fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn is_resource_patch(&self) -> bool {
+            true
+        }
+    }
+    impl LiveReloadBackend for ResOnlyBackend {
+        type Patch = ResOnlyPatch;
+        fn baseline(&mut self) -> Result<BaselineUuid> {
+            self.0.baseline()
+        }
+        fn supports_resource_hot_routing(&self) -> bool {
+            true
+        }
+        fn compile(
+            &mut self,
+            generation: u64,
+            batch: &ChangedFilesBatch,
+            cancel: &CancelToken,
+        ) -> LiveCompileOutcome<ResOnlyPatch> {
+            match self.0.compile(generation, batch, cancel) {
+                LiveCompileOutcome::Ready { compile_ms, patch } => LiveCompileOutcome::Ready {
+                    compile_ms,
+                    patch: ResOnlyPatch(patch.0),
+                },
+                _ => unreachable!(),
+            }
+        }
+        fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+            self.0.deliver(links)
+        }
+        fn deliver_resource_patch(&mut self, generation: u64, bytes: &[u8]) -> DeliveryReport {
+            self.0.deliver_resource_patch(generation, bytes)
+        }
+        fn poll_device(&mut self) -> Vec<DeviceState> {
+            self.0.poll_device()
+        }
+    }
+
+    // Case 1: transient Timeout on attempt #1 requeues and succeeds on attempt #2.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("App/en.lproj")).unwrap();
+        fs::write(
+            repo.join("App/en.lproj/Localizable.strings"),
+            "\"k\" = \"v0\";\n",
+        )
+        .unwrap();
+        let world = Arc::new(Mutex::new(World {
+            phone: Some(phone(1)),
+            ..World::default()
+        }));
+        let attempts = Arc::new(Mutex::new(0u32));
+        let clock = Clock::default();
+        let mut session = LivePreviewSession::new(
+            config(&repo),
+            ResOnlyBackend(TransientResourceBackend {
+                inner: TestBackend {
+                    world,
+                    baseline: uuid(1),
+                },
+                fail_kind: Arc::new(Mutex::new(Some((
+                    ErrorPhase::Timeout,
+                    "relay ack timed out".into(),
+                )))),
+                attempts: attempts.clone(),
+            }),
+            LiveSessionPaths::in_dir(tmp.path().join("live-transient")),
+        )
+        .unwrap()
+        .with_clock(clock.reader())
+        .with_load_probe(|| Some(0.0));
+
+        fs::write(
+            repo.join("App/en.lproj/Localizable.strings"),
+            "\"k\" = \"v1\";\n",
+        )
+        .unwrap();
+        let mut events: Vec<LiveEvent> = Vec::new();
+        let mut t = 0u64;
+        while !events
+            .iter()
+            .any(|e| matches!(e.kind, LiveEventKind::Applied { .. }))
+        {
+            clock.set(t);
+            events.extend(session.pump(WAIT).unwrap().events);
+            t += 200;
+            assert!(
+                t < 15_000,
+                "transient failure did not retry to Applied: {events:?}"
+            );
+        }
+        assert_eq!(*attempts.lock().unwrap(), 2, "must retry once and succeed");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, LiveEventKind::ApplyFailed { .. })));
+    }
+
+    // Case 2: permanent error ("unexpected device receipt kind") does NOT requeue.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("App/en.lproj")).unwrap();
+        fs::write(
+            repo.join("App/en.lproj/Localizable.strings"),
+            "\"k\" = \"v0\";\n",
+        )
+        .unwrap();
+        let world = Arc::new(Mutex::new(World {
+            phone: Some(phone(1)),
+            ..World::default()
+        }));
+        let attempts = Arc::new(Mutex::new(0u32));
+        let clock = Clock::default();
+        let mut session = LivePreviewSession::new(
+            config(&repo),
+            ResOnlyBackend(TransientResourceBackend {
+                inner: TestBackend {
+                    world,
+                    baseline: uuid(1),
+                },
+                fail_kind: Arc::new(Mutex::new(Some((
+                    ErrorPhase::Delivery,
+                    "unexpected device receipt kind 'wrong' for resource patch".into(),
+                )))),
+                attempts: attempts.clone(),
+            }),
+            LiveSessionPaths::in_dir(tmp.path().join("live-perm")),
+        )
+        .unwrap()
+        .with_clock(clock.reader())
+        .with_load_probe(|| Some(0.0));
+
+        fs::write(
+            repo.join("App/en.lproj/Localizable.strings"),
+            "\"k\" = \"v1\";\n",
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        for step in 0..20u64 {
+            clock.set(step * 200);
+            events.extend(session.pump(WAIT).unwrap().events);
+        }
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            1,
+            "permanent delivery error must NOT requeue: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn mixed_batch_transient_resource_failure_schedules_automatic_resource_retry() {
+    struct MixedRetryBackend {
+        inner: TestBackend,
+        resource_pushes: Arc<Mutex<u32>>,
+    }
+    struct MixedPatch {
+        bytes: Vec<u8>,
+        is_resource: bool,
+    }
+    impl ChainPatch for MixedPatch {
+        fn bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+        fn is_resource_patch(&self) -> bool {
+            self.is_resource
+        }
+    }
+    impl LiveReloadBackend for MixedRetryBackend {
+        type Patch = MixedPatch;
+        fn baseline(&mut self) -> Result<BaselineUuid> {
+            self.inner.baseline()
+        }
+        fn supports_resource_hot_routing(&self) -> bool {
+            true
+        }
+        fn compile(
+            &mut self,
+            generation: u64,
+            batch: &ChangedFilesBatch,
+            cancel: &CancelToken,
+        ) -> LiveCompileOutcome<MixedPatch> {
+            let has_swift = batch.files.iter().any(|f| f.is_hot_swift());
+            if !has_swift {
+                return LiveCompileOutcome::Ready {
+                    compile_ms: 4,
+                    patch: MixedPatch {
+                        bytes: b"XCLRP1\0\0retry".to_vec(),
+                        is_resource: true,
+                    },
+                };
+            }
+            match self.inner.compile(generation, batch, cancel) {
+                LiveCompileOutcome::Ready { compile_ms, patch } => LiveCompileOutcome::Ready {
+                    compile_ms,
+                    patch: MixedPatch {
+                        bytes: patch.0,
+                        is_resource: false,
+                    },
+                },
+                _ => unreachable!(),
+            }
+        }
+        fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+            let mut rep = self.inner.deliver(links);
+            // Swift link #1 succeeded, accompanying resource push timed out transiently -> request retry!
+            rep.resource_failure =
+                Some((ErrorPhase::Timeout, "mixed resource ack timed out".into()));
+            rep.retry_mixed_resources = true;
+            rep
+        }
+        fn deliver_resource_patch(&mut self, generation: u64, _bytes: &[u8]) -> DeliveryReport {
+            *self.resource_pushes.lock().unwrap() += 1;
+            let device = self
+                .inner
+                .world
+                .lock()
+                .unwrap()
+                .phone
+                .as_ref()
+                .map(Phone::state);
+            DeliveryReport {
+                device,
+                acks: vec![LinkAck {
+                    generation,
+                    rebound_swift: 0,
+                    rebound_objc: 0,
+                    segments: PatchSegments::default(),
+                }],
+                ..DeliveryReport::default()
+            }
+        }
+        fn poll_device(&mut self) -> Vec<DeviceState> {
+            self.inner.poll_device()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("App/en.lproj")).unwrap();
+    fs::write(repo.join("V.swift"), "struct V { let x = 0 }\n").unwrap();
+    fs::write(
+        repo.join("App/en.lproj/Localizable.strings"),
+        "\"k\" = \"v0\";\n",
+    )
+    .unwrap();
+    let world = Arc::new(Mutex::new(World {
+        phone: Some(phone(1)),
+        ..World::default()
+    }));
+    let resource_pushes = Arc::new(Mutex::new(0u32));
+    let clock = Clock::default();
+    let mut session = LivePreviewSession::new(
+        config(&repo),
+        MixedRetryBackend {
+            inner: TestBackend {
+                world,
+                baseline: uuid(1),
+            },
+            resource_pushes: resource_pushes.clone(),
+        },
+        LiveSessionPaths::in_dir(tmp.path().join("live-mixed-retry")),
+    )
+    .unwrap()
+    .with_clock(clock.reader())
+    .with_load_probe(|| Some(0.0));
+
+    // Edit BOTH Swift and resource together -> Swift link loads, mixed resource times out,
+    // scheduler MUST automatically requeue and deliver the resource without another edit!
+    fs::write(repo.join("V.swift"), "struct V { let x = 1 }\n").unwrap();
+    fs::write(
+        repo.join("App/en.lproj/Localizable.strings"),
+        "\"k\" = \"v1\";\n",
+    )
+    .unwrap();
+    let mut events: Vec<LiveEvent> = Vec::new();
+    let mut t = 0u64;
+    while !events
+        .iter()
+        .any(|e| matches!(e.kind, LiveEventKind::Applied { .. }))
+    {
+        clock.set(t);
+        events.extend(session.pump(WAIT).unwrap().events);
+        t += 200;
+        assert!(
+            t < 15_000,
+            "mixed resource retry never reached Applied: {events:?}"
+        );
+    }
+    assert_eq!(
+        *resource_pushes.lock().unwrap(),
+        1,
+        "transient mixed-batch resource failure must automatically retry as a pure-resource push"
+    );
+    assert!(events
+        .iter()
+        .any(|e| matches!(e.kind, LiveEventKind::ApplyFailed { generation: 1, .. })));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, LiveEventKind::Applied { generation: 1, .. })));
+}
+
+#[test]
+fn swift_only_delivery_requeues_report_retry_resource_files_into_dirty() {
+    struct ExtraResourceRetryBackend {
+        inner: TestBackend,
+        retry_path: std::path::PathBuf,
+        compiled_resource_batches: Arc<Mutex<Vec<Vec<String>>>>,
+        resource_pushes: Arc<Mutex<u32>>,
+    }
+    struct MixedPatch {
+        bytes: Vec<u8>,
+        is_resource: bool,
+    }
+    impl ChainPatch for MixedPatch {
+        fn bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+        fn is_resource_patch(&self) -> bool {
+            self.is_resource
+        }
+    }
+    impl LiveReloadBackend for ExtraResourceRetryBackend {
+        type Patch = MixedPatch;
+        fn baseline(&mut self) -> anyhow::Result<BaselineUuid> {
+            self.inner.baseline()
+        }
+        fn supports_resource_hot_routing(&self) -> bool {
+            true
+        }
+        fn compile(
+            &mut self,
+            generation: u64,
+            batch: &ChangedFilesBatch,
+            cancel: &CancelToken,
+        ) -> LiveCompileOutcome<Self::Patch> {
+            let has_swift = batch.files.iter().any(|f| f.is_hot_swift());
+            if !has_swift {
+                self.compiled_resource_batches
+                    .lock()
+                    .unwrap()
+                    .push(batch.rel_paths());
+                return LiveCompileOutcome::Ready {
+                    compile_ms: 5,
+                    patch: MixedPatch {
+                        bytes: b"XCLRP1\0\0retry-extra".to_vec(),
+                        is_resource: true,
+                    },
+                };
+            }
+            match self.inner.compile(generation, batch, cancel) {
+                LiveCompileOutcome::Ready { compile_ms, patch } => LiveCompileOutcome::Ready {
+                    compile_ms,
+                    patch: MixedPatch {
+                        bytes: patch.0,
+                        is_resource: false,
+                    },
+                },
+                _ => unreachable!(),
+            }
+        }
+        fn deliver(&mut self, links: &[(PatchChainMeta, Vec<u8>)]) -> DeliveryReport {
+            let mut rep = self.inner.deliver(links);
+            // Job had ONLY Swift files, yet delivery reports an unapplied pending resource file
+            // (e.g. from an earlier rejected/resynced generation) via `retry_resource_files`.
+            rep.resource_failure = Some((
+                ErrorPhase::Timeout,
+                "earlier pending resource timed out".into(),
+            ));
+            rep.retry_mixed_resources = true;
+            rep.retry_resource_files = vec![self.retry_path.clone()];
+            rep
+        }
+        fn deliver_resource_patch(&mut self, generation: u64, _bytes: &[u8]) -> DeliveryReport {
+            *self.resource_pushes.lock().unwrap() += 1;
+            let device = self
+                .inner
+                .world
+                .lock()
+                .unwrap()
+                .phone
+                .as_ref()
+                .map(Phone::state);
+            DeliveryReport {
+                device,
+                acks: vec![LinkAck {
+                    generation,
+                    rebound_swift: 0,
+                    rebound_objc: 0,
+                    segments: PatchSegments::default(),
+                }],
+                ..DeliveryReport::default()
+            }
+        }
+        fn poll_device(&mut self) -> Vec<DeviceState> {
+            self.inner.poll_device()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("App/Assets.xcassets/Icon.imageset")).unwrap();
+    let a_png = repo.join("App/Assets.xcassets/Icon.imageset/a.png");
+    fs::write(&a_png, b"png-bytes").unwrap();
+    fs::write(repo.join("V.swift"), "struct V { let x = 0 }\n").unwrap();
+
+    let world = Arc::new(Mutex::new(World {
+        phone: Some(phone(1)),
+        ..World::default()
+    }));
+    let compiled_resource_batches = Arc::new(Mutex::new(Vec::new()));
+    let resource_pushes = Arc::new(Mutex::new(0u32));
+    let clock = Clock::default();
+    let mut session = LivePreviewSession::new(
+        config(&repo),
+        ExtraResourceRetryBackend {
+            inner: TestBackend {
+                world,
+                baseline: uuid(1),
+            },
+            retry_path: a_png.clone(),
+            compiled_resource_batches: compiled_resource_batches.clone(),
+            resource_pushes: resource_pushes.clone(),
+        },
+        LiveSessionPaths::in_dir(tmp.path().join("live-extra-res-retry")),
+    )
+    .unwrap()
+    .with_clock(clock.reader())
+    .with_load_probe(|| Some(0.0));
+
+    // Edit ONLY V.swift (`job.files` contains zero resource files!).
+    fs::write(repo.join("V.swift"), "struct V { let x = 1 }\n").unwrap();
+    let mut events: Vec<LiveEvent> = Vec::new();
+    let mut t = 0u64;
+    while *resource_pushes.lock().unwrap() == 0 {
+        clock.set(t);
+        events.extend(session.pump(WAIT).unwrap().events);
+        t += 200;
+        assert!(
+            t < 15_000,
+            "extra retry_resource_files never requeued and pushed: {events:?}"
+        );
+    }
+    let batches = compiled_resource_batches.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0], vec!["App/Assets.xcassets/Icon.imageset/a.png"]);
 }

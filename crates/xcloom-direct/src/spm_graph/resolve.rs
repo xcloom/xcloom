@@ -11,6 +11,7 @@ use super::graph::{
     discover_preseeded_source_packages, normalize_spm_identity, parse_swift_version_tuple,
     select_active_package_swift_file,
 };
+use super::plugins;
 use crate::pbxproj_build::{
     c99_ext_identifier, display_rel, ensure_path_confined_to_source_root, PbxProject,
     ResolvedPbxTarget,
@@ -31,6 +32,21 @@ pub enum SpmProductCheckOutcome {
     Ok,
     MissingRemoteCheckouts(Vec<String>),
     Fallback(String),
+}
+
+/// Optional target, architecture, and cache parameters for [`verify_pbx_spm_products_for_platform`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PbxSpmVerifyOptions<'a> {
+    pub platform: Option<ApplePlatform>,
+    pub target_arch: Option<&'a str>,
+    pub swift_version_hint: Option<&'a str>,
+    pub cache_dir: Option<&'a Path>,
+    pub developer_dir: Option<&'a Path>,
+    /// When `true` (trusted read-only preflight on a scheme with `BuildAction` `<PreActions>`
+    /// shell scripts), local SwiftPM packages or local binary artifacts not yet present on disk
+    /// are deferred so `<PreActions>` can download/generate them; confinement is still enforced
+    /// and the actual build fails closed if they remain missing after `<PreActions>`.
+    pub allow_deferred_local_packages: bool,
 }
 
 /// Request parameters for verifying a standalone `Package.swift` for Direct Engine build or test.
@@ -322,6 +338,7 @@ fn has_resolved_binary_artifacts_dir(explicit_dirs: &[PathBuf], source_root: &Pa
 struct PackageProductCatalog {
     checkouts: BTreeMap<String, PathBuf>,
     artifacts: BTreeMap<(String, String), PathBuf>,
+    artifact_bundles: BTreeMap<(String, String), PathBuf>,
     has_resolved_binary_artifacts: bool,
     local_by_ident: BTreeMap<String, PathBuf>,
     manifest_cache: BTreeMap<PathBuf, Option<ManifestProductIndex>>,
@@ -336,6 +353,10 @@ impl PackageProductCatalog {
     ) -> Self {
         let (checkouts, artifacts) =
             discover_preseeded_source_packages(cloned_source_packages_dirs, &proj.source_root);
+        let artifact_bundles = plugins::discover_preseeded_artifact_bundles(
+            cloned_source_packages_dirs,
+            &proj.source_root,
+        );
         let has_resolved_binary_artifacts =
             has_resolved_binary_artifacts_dir(cloned_source_packages_dirs, &proj.source_root);
         let local_by_ident = proj
@@ -352,6 +373,7 @@ impl PackageProductCatalog {
         Self {
             checkouts,
             artifacts,
+            artifact_bundles,
             has_resolved_binary_artifacts,
             local_by_ident,
             manifest_cache: BTreeMap::new(),
@@ -366,11 +388,14 @@ impl PackageProductCatalog {
     ) -> Self {
         let (checkouts, artifacts) =
             discover_preseeded_source_packages(cloned_source_packages_dirs, confine_root);
+        let artifact_bundles =
+            plugins::discover_preseeded_artifact_bundles(cloned_source_packages_dirs, confine_root);
         let has_resolved_binary_artifacts =
             has_resolved_binary_artifacts_dir(cloned_source_packages_dirs, confine_root);
         Self {
             checkouts,
             artifacts,
+            artifact_bundles,
             has_resolved_binary_artifacts,
             local_by_ident: BTreeMap::new(),
             manifest_cache: BTreeMap::new(),
@@ -378,25 +403,47 @@ impl PackageProductCatalog {
         }
     }
 
-    fn has_binary_artifact(
+    fn binary_artifact_path(
         &self,
         pkg_ident: &str,
         pkg_name_ident: Option<&str>,
         target_name: &str,
-    ) -> bool {
+    ) -> Option<&Path> {
         let low = target_name.to_ascii_lowercase();
-        if self
-            .artifacts
-            .contains_key(&(pkg_ident.to_string(), low.clone()))
-        {
-            return true;
+        if let Some(p) = self.artifacts.get(&(pkg_ident.to_string(), low.clone())) {
+            return Some(p.as_path());
         }
         if let Some(pni) = pkg_name_ident
-            && self.artifacts.contains_key(&(pni.to_string(), low.clone()))
+            && let Some(p) = self.artifacts.get(&(pni.to_string(), low.clone()))
         {
-            return true;
+            return Some(p.as_path());
         }
-        self.artifacts.contains_key(&(String::new(), low))
+        self.artifacts
+            .get(&(String::new(), low))
+            .map(PathBuf::as_path)
+    }
+
+    fn artifact_bundle_path(
+        &self,
+        pkg_ident: &str,
+        pkg_name_ident: Option<&str>,
+        target_name: &str,
+    ) -> Option<&Path> {
+        let low = target_name.to_ascii_lowercase();
+        if let Some(p) = self
+            .artifact_bundles
+            .get(&(pkg_ident.to_string(), low.clone()))
+        {
+            return Some(p.as_path());
+        }
+        if let Some(pni) = pkg_name_ident
+            && let Some(p) = self.artifact_bundles.get(&(pni.to_string(), low.clone()))
+        {
+            return Some(p.as_path());
+        }
+        self.artifact_bundles
+            .get(&(String::new(), low))
+            .map(PathBuf::as_path)
     }
 
     fn has_remote_checkout(&self, raw_ref: &str) -> bool {
@@ -478,7 +525,7 @@ fn platform_matches_spm_name(platform: ApplePlatform, spm_name: &str) -> bool {
 fn is_spm_dep_condition_active_for_apple_preflight(
     cond: Option<&serde_json::Value>,
     platform: Option<ApplePlatform>,
-    default_traits: &BTreeSet<String>,
+    default_traits: Option<&BTreeSet<String>>,
 ) -> bool {
     let Some(c) = cond else {
         return true;
@@ -503,12 +550,13 @@ fn is_spm_dep_condition_active_for_apple_preflight(
             return false;
         }
     }
-    if let Some(traits) = c.get("traits").and_then(|v| v.as_array())
+    if let Some(defaults) = default_traits
+        && let Some(traits) = c.get("traits").and_then(|v| v.as_array())
         && !traits.is_empty()
         && !traits
             .iter()
             .filter_map(|t| t.as_str())
-            .all(|t| default_traits.contains(t))
+            .all(|t| defaults.contains(t))
     {
         return false;
     }
@@ -559,6 +607,14 @@ fn parse_declarative_json_to_graph_for_platform(
                     {
                         graph.local_deps.insert(id, full.clone());
                     }
+                    if let Some(alias) = fs_obj
+                        .get("nameForTargetDependencyResolutionOnly")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_spm_identity)
+                        .filter(|s| !s.is_empty())
+                    {
+                        graph.local_deps.insert(alias, full.clone());
+                    }
                     if let Some(base_id) = full
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -595,6 +651,14 @@ fn parse_declarative_json_to_graph_for_platform(
                 };
                 if !ident.is_empty() {
                     graph.remote_deps.insert(ident, canonical.clone());
+                }
+                if let Some(alias) = sc_obj
+                    .get("nameForTargetDependencyResolutionOnly")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_spm_identity)
+                    .filter(|s| !s.is_empty())
+                {
+                    graph.remote_deps.insert(alias, canonical.clone());
                 }
                 if !canonical.is_empty() {
                     graph.remote_deps.insert(canonical.clone(), canonical);
@@ -656,7 +720,7 @@ fn parse_declarative_json_to_graph_for_platform(
                         if !is_spm_dep_condition_active_for_apple_preflight(
                             arr.get(1),
                             platform,
-                            &default_traits,
+                            Some(&default_traits),
                         ) {
                             continue;
                         }
@@ -667,7 +731,7 @@ fn parse_declarative_json_to_graph_for_platform(
                         if !is_spm_dep_condition_active_for_apple_preflight(
                             arr.get(3),
                             platform,
-                            &default_traits,
+                            Some(&default_traits),
                         ) {
                             continue;
                         }
@@ -684,7 +748,7 @@ fn parse_declarative_json_to_graph_for_platform(
                         if !is_spm_dep_condition_active_for_apple_preflight(
                             arr.get(1),
                             platform,
-                            &default_traits,
+                            Some(&default_traits),
                         ) {
                             continue;
                         }
@@ -1214,9 +1278,23 @@ fn resolve_structural_array_inner(
     }
 }
 
+fn is_structural_dep_active_for_platform(
+    body: &str,
+    vars: &BTreeMap<String, String>,
+    platform: Option<ApplePlatform>,
+) -> bool {
+    let Some(cond) = super::declarative::parse_optional_condition_arg(body, vars) else {
+        return true;
+    };
+    // Structural fallback parsing does not extract `Package.traits` defaults, so pass `None`
+    // to keep trait-gated dependencies active (fail closed) while still filtering on `platformNames`.
+    is_spm_dep_condition_active_for_apple_preflight(Some(&cond), platform, None)
+}
+
 fn parse_structural_target_deps(
     body: &str,
     vars: &BTreeMap<String, String>,
+    platform: Option<ApplePlatform>,
 ) -> Vec<ManifestTargetDep> {
     let mut deps = Vec::new();
     let Some(raw_deps) = find_top_level_named_arg(body, "dependencies") else {
@@ -1234,18 +1312,21 @@ fn parse_structural_target_deps(
             deps.push(ManifestTargetDep::ByName(s));
         } else if let Some(rest) = it.strip_prefix(".target(") {
             if let Some(b) = extract_balanced_parens(rest)
+                && is_structural_dep_active_for_platform(b, vars, platform)
                 && let Some(dn) = extract_named_string_arg(b, "name")
             {
                 deps.push(ManifestTargetDep::Target(dn));
             }
         } else if let Some(rest) = it.strip_prefix(".byName(") {
             if let Some(b) = extract_balanced_parens(rest)
+                && is_structural_dep_active_for_platform(b, vars, platform)
                 && let Some(dn) = extract_named_string_arg(b, "name")
             {
                 deps.push(ManifestTargetDep::ByName(dn));
             }
         } else if let Some(rest) = it.strip_prefix(".product(")
             && let Some(b) = extract_balanced_parens(rest)
+            && is_structural_dep_active_for_platform(b, vars, platform)
             && let (Some(pn), Some(pk)) = (
                 extract_named_string_arg(b, "name"),
                 extract_named_string_arg(b, "package"),
@@ -1329,6 +1410,7 @@ fn parse_structural_products_from_array(
 fn parse_structural_targets_from_array(
     arr_inner: &str,
     vars: &BTreeMap<String, String>,
+    platform: Option<ApplePlatform>,
     out: &mut BTreeMap<String, ManifestTargetInfo>,
 ) {
     for item in split_top_level_commas(arr_inner) {
@@ -1362,7 +1444,7 @@ fn parse_structural_targets_from_array(
         } else {
             None
         };
-        let deps = parse_structural_target_deps(body, vars);
+        let deps = parse_structural_target_deps(body, vars, platform);
         let plugin_usages = parse_structural_plugin_usages(body, vars);
         out.insert(
             tname.clone(),
@@ -1471,7 +1553,16 @@ fn index_dynamic_binary_targets(
 /// `#if`, or versioned `Package@swift-*.swift`). Extracts exact product -> target -> dependency
 /// edges so preflight only inspects the reachable closure and skips unreferenced command/DocC
 /// plugins and unreferenced binary tools.
+#[cfg(test)]
 pub(super) fn parse_manifest_graph_structural(raw: &str, pkg_dir: &Path) -> ParsedManifestGraph {
+    parse_manifest_graph_structural_for_platform(raw, pkg_dir, None)
+}
+
+fn parse_manifest_graph_structural_for_platform(
+    raw: &str,
+    pkg_dir: &Path,
+    platform: Option<ApplePlatform>,
+) -> ParsedManifestGraph {
     let clean = strip_swift_comments(raw);
     let mut vars = collect_simple_array_let_bindings(&clean);
     merge_zero_arg_array_helper_functions(&clean, &mut vars);
@@ -1529,7 +1620,7 @@ pub(super) fn parse_manifest_graph_structural(raw: &str, pkg_dir: &Path) -> Pars
         }
         if let Some(tgts_raw) = find_top_level_named_arg(pkg_body, "targets") {
             if let Some(inner) = resolve_structural_array_inner(tgts_raw, &vars) {
-                parse_structural_targets_from_array(&inner, &vars, &mut graph.targets);
+                parse_structural_targets_from_array(&inner, &vars, platform, &mut graph.targets);
             }
             if split_structural_top_level_plus(tgts_raw).len() > 1
                 || normalize_zero_arg_call_key(tgts_raw).is_some()
@@ -1548,9 +1639,9 @@ pub(super) fn parse_manifest_graph_structural(raw: &str, pkg_dir: &Path) -> Pars
     }
     for body in extract_balanced_calls(&clean, "package.targets.append(") {
         if let Some(inner) = resolve_structural_array_inner(body, &vars) {
-            parse_structural_targets_from_array(&inner, &vars, &mut graph.targets);
+            parse_structural_targets_from_array(&inner, &vars, platform, &mut graph.targets);
         } else {
-            parse_structural_targets_from_array(body, &vars, &mut graph.targets);
+            parse_structural_targets_from_array(body, &vars, platform, &mut graph.targets);
         }
         index_dynamic_binary_targets(&clean, pkg_dir, &mut graph.targets);
     }
@@ -1633,7 +1724,7 @@ fn load_manifest_graph_for_swift_version_with_cache_and_platform(
             &val, pkg_dir, platform,
         ));
     }
-    let mut graph = parse_manifest_graph_structural(&raw, pkg_dir);
+    let mut graph = parse_manifest_graph_structural_for_platform(&raw, pkg_dir, platform);
     // If a versioned manifest omitted products/targets that live in Package.swift, merge fallback.
     if graph.targets.is_empty()
         && !is_default_manifest
@@ -1641,7 +1732,7 @@ fn load_manifest_graph_for_swift_version_with_cache_and_platform(
             super::dump_package::read_package_manifest_bounded(&pkg_dir.join("Package.swift"))
         && let Ok(base_raw) = String::from_utf8(base_bytes)
     {
-        graph = parse_manifest_graph_structural(&base_raw, pkg_dir);
+        graph = parse_manifest_graph_structural_for_platform(&base_raw, pkg_dir, platform);
     }
     Some(graph)
 }
@@ -1683,40 +1774,21 @@ fn load_manifest_graph_with_options(
     )
 }
 
-/// Fast verification that EVERY `swift_package_products` entry referenced by any target in `targets`
-/// (and ONLY the transitive target & package dependency closure reachable from those requested
-/// products) resolves cleanly before the direct engine starts compiling.
+/// Fast verification that EVERY `swift_package_products` entry referenced by any target in
+/// `targets` (and ONLY the transitive target & package dependency closure reachable from those
+/// requested products) resolves cleanly before the direct engine starts compiling.
 ///
-/// When `allow_untrusted_plugins == false` (e.g. `--untrusted-pr`), non-declarative `Package.swift`
-/// manifests are never executed via `swift package dump-package`.
-pub fn verify_pbx_spm_products(
+/// Evaluates SwiftPM `.when(platforms: ...)` dependency conditions against `opts.platform` and
+/// checks that every reachable binary target's `.xcframework` carries a slice compatible with
+/// `(opts.platform, opts.target_arch)`. When `allow_untrusted_plugins == false` (e.g.
+/// `--untrusted-pr`), non-declarative `Package.swift` manifests are never executed via
+/// `swift package dump-package`.
+pub fn verify_pbx_spm_products_for_platform(
     proj: &PbxProject,
     targets: &[&ResolvedPbxTarget],
     cloned_source_packages_dirs: &[PathBuf],
     allow_untrusted_plugins: bool,
-) -> SpmProductCheckOutcome {
-    verify_pbx_spm_products_with_options(
-        proj,
-        targets,
-        cloned_source_packages_dirs,
-        allow_untrusted_plugins,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Same as [`verify_pbx_spm_products`], accepting a pre-probed Swift version string, optional
-/// `cache_dir`, and optional `developer_dir` so warm preflight builds avoid spawning
-/// `/usr/bin/swift --version`, `xcrun --find swift`, or `xcode-select -p`.
-pub fn verify_pbx_spm_products_with_options(
-    proj: &PbxProject,
-    targets: &[&ResolvedPbxTarget],
-    cloned_source_packages_dirs: &[PathBuf],
-    allow_untrusted_plugins: bool,
-    swift_version_hint: Option<&str>,
-    cache_dir: Option<&Path>,
-    developer_dir: Option<&Path>,
+    opts: PbxSpmVerifyOptions<'_>,
 ) -> SpmProductCheckOutcome {
     let mut catalog =
         PackageProductCatalog::new(proj, cloned_source_packages_dirs, allow_untrusted_plugins);
@@ -1730,6 +1802,16 @@ pub fn verify_pbx_spm_products_with_options(
                 let (has_manifest, provides) =
                     catalog.manifest_provides(pkg_dir, &dep.product_name);
                 if !has_manifest {
+                    if opts.allow_deferred_local_packages
+                        && ensure_path_confined_to_source_root(
+                            pkg_dir,
+                            &proj.source_root,
+                            "local SwiftPM package",
+                        )
+                        .is_ok()
+                    {
+                        continue;
+                    }
                     return SpmProductCheckOutcome::Fallback(format!(
                         "local SwiftPM package '{}' referenced by target '{}' is missing Package.swift",
                         display_rel(pkg_dir, &proj.source_root),
@@ -1895,15 +1977,12 @@ pub fn verify_pbx_spm_products_with_options(
     run_spm_product_bfs_closure(
         &proj.source_root,
         None,
-        None,
         &mut catalog,
         bfs,
         BTreeMap::new(),
         seen_missing_norm,
         missing_remote_identities,
-        swift_version_hint,
-        cache_dir,
-        developer_dir,
+        opts,
     )
 }
 
@@ -1911,25 +1990,33 @@ pub fn verify_pbx_spm_products_with_options(
 fn run_spm_product_bfs_closure(
     source_root: &Path,
     confine_root: Option<&Path>,
-    platform: Option<ApplePlatform>,
     catalog: &mut PackageProductCatalog,
-    mut bfs: VecDeque<(PathBuf, Option<BTreeSet<String>>)>,
+    bfs: VecDeque<(PathBuf, Option<BTreeSet<String>>)>,
     mut manifest_graph_cache: BTreeMap<PathBuf, Option<ParsedManifestGraph>>,
     mut seen_missing_norm: BTreeSet<String>,
     mut missing_remote_identities: Vec<String>,
-    swift_version_hint: Option<&str>,
-    cache_dir: Option<&Path>,
-    developer_dir: Option<&Path>,
+    opts: PbxSpmVerifyOptions<'_>,
 ) -> SpmProductCheckOutcome {
-    let mut inspected_products_by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-    let mut inspected_targets_by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    let PbxSpmVerifyOptions {
+        platform,
+        target_arch,
+        swift_version_hint,
+        cache_dir,
+        developer_dir,
+        allow_deferred_local_packages,
+    } = opts;
+    let mut inspected_products_by_dir: BTreeMap<PathBuf, BTreeSet<(String, bool)>> =
+        BTreeMap::new();
+    let mut inspected_targets_by_dir: BTreeMap<PathBuf, BTreeSet<(String, bool)>> = BTreeMap::new();
     let mut fallback_prescanned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut bfs: VecDeque<(PathBuf, Option<BTreeSet<String>>, bool)> =
+        bfs.into_iter().map(|(d, p)| (d, p, false)).collect();
 
     // Pre-warm all manifest dumps reachable via fast (<1ms) `prescan_package_swift_dep_refs` from
     // the initial BFS seeds in ONE parallel wave instead of 3-4 sequential BFS waves (~8s saved on
     // large SwiftPM graphs such as Swiftfin on cold builds).
     if !bfs.is_empty() {
-        let mut pre_queue: VecDeque<PathBuf> = bfs.iter().map(|(d, _)| d.clone()).collect();
+        let mut pre_queue: VecDeque<PathBuf> = bfs.iter().map(|(d, _, _)| d.clone()).collect();
         let mut pre_seen: BTreeSet<PathBuf> = BTreeSet::new();
         let mut pre_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
         while let Some(dir) = pre_queue.pop_front() {
@@ -1992,7 +2079,7 @@ fn run_spm_product_bfs_closure(
         // imperative manifests invoking `swift package dump-package` never serialize across cores.
         let mut wave_uncached: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut wave_seen: BTreeSet<PathBuf> = BTreeSet::new();
-        for (dir, _) in &bfs {
+        for (dir, _, _) in &bfs {
             let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
             if !manifest_graph_cache.contains_key(&canon) && wave_seen.insert(canon.clone()) {
                 wave_uncached.push((canon, dir.clone()));
@@ -2029,7 +2116,7 @@ fn run_spm_product_bfs_closure(
 
         let wave_len = bfs.len();
         for _ in 0..wave_len {
-            let Some((pkg_dir, wanted_prods_opt)) = bfs.pop_front() else {
+            let Some((pkg_dir, wanted_prods_opt, pkg_from_plugin)) = bfs.pop_front() else {
                 break;
             };
             let canon = fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone());
@@ -2044,7 +2131,7 @@ fn run_spm_product_bfs_closure(
                     let seen_set = inspected_products_by_dir.entry(canon.clone()).or_default();
                     let fresh: Vec<String> = prods
                         .into_iter()
-                        .filter(|p| seen_set.insert(p.clone()))
+                        .filter(|p| seen_set.insert((p.clone(), pkg_from_plugin)))
                         .collect();
                     if fresh.is_empty() {
                         continue;
@@ -2090,20 +2177,23 @@ fn run_spm_product_bfs_closure(
                             return SpmProductCheckOutcome::Fallback(format!("{e:#}"));
                         }
                         if !sl.is_dir() || !dir_has_any_spm_manifest(&sl) {
+                            if allow_deferred_local_packages {
+                                continue;
+                            }
                             return SpmProductCheckOutcome::Fallback(format!(
                             "transitive local SwiftPM package '{}' referenced by '{}' is missing Package.swift",
                             display_rel(&sl, source_root),
                             pkg_ident
                         ));
                         }
-                        bfs.push_back((sl, None));
+                        bfs.push_back((sl, None, pkg_from_plugin));
                     }
                     for sr in sub_remotes {
                         let norm = normalize_spm_identity(&sr);
                         if let Some(chk) = catalog.checkouts.get(&norm).cloned() {
-                            bfs.push_back((chk, None));
+                            bfs.push_back((chk, None, pkg_from_plugin));
                         } else if let Some(loc) = catalog.local_by_ident.get(&norm).cloned() {
-                            bfs.push_back((loc, None));
+                            bfs.push_back((loc, None, pkg_from_plugin));
                         } else if seen_missing_norm.insert(norm) {
                             missing_remote_identities.push(sr);
                         }
@@ -2112,15 +2202,15 @@ fn run_spm_product_bfs_closure(
                 continue;
             };
 
-            let mut target_queue: VecDeque<String> = VecDeque::new();
+            let mut target_queue: VecDeque<(String, bool)> = VecDeque::new();
             if let Some(ref fresh_prods) = new_wanted {
                 for p in fresh_prods {
                     if let Some(tlist) = graph.products.get(p) {
                         for tn in tlist {
-                            target_queue.push_back(tn.clone());
+                            target_queue.push_back((tn.clone(), pkg_from_plugin));
                         }
                     } else if graph.targets.contains_key(p) {
-                        target_queue.push_back(p.clone());
+                        target_queue.push_back((p.clone(), pkg_from_plugin));
                     }
                 }
             } else {
@@ -2132,17 +2222,19 @@ fn run_spm_product_bfs_closure(
                             | ManifestTargetKind::System
                             | ManifestTargetKind::Macro
                     ) {
-                        target_queue.push_back(tn.clone());
+                        target_queue.push_back((tn.clone(), pkg_from_plugin));
                     }
                 }
             }
 
             let enqueue_dep_package = |package_ref: &str,
                                        product_name: &str,
+                                       from_plugin: bool,
                                        catalog_ref: &PackageProductCatalog,
                                        bfs_q: &mut VecDeque<(
                 PathBuf,
                 Option<BTreeSet<String>>,
+                bool,
             )>,
                                        seen_missing: &mut BTreeSet<String>,
                                        missing_out: &mut Vec<String>|
@@ -2158,13 +2250,16 @@ fn run_spm_product_bfs_closure(
                         return Some(SpmProductCheckOutcome::Fallback(format!("{e:#}")));
                     }
                     if !lp.is_dir() || !dir_has_any_spm_manifest(lp) {
+                        if allow_deferred_local_packages {
+                            return None;
+                        }
                         return Some(SpmProductCheckOutcome::Fallback(format!(
                             "transitive local SwiftPM package '{}' referenced by '{}' is missing Package.swift",
                             display_rel(lp, source_root),
                             pkg_ident
                         )));
                     }
-                    bfs_q.push_back((lp.clone(), Some(wanted)));
+                    bfs_q.push_back((lp.clone(), Some(wanted), from_plugin));
                     return None;
                 }
                 let remote_ident = graph
@@ -2178,31 +2273,101 @@ fn run_spm_product_bfs_closure(
                     .or_else(|| catalog_ref.checkouts.get(&norm))
                     .cloned()
                 {
-                    bfs_q.push_back((chk, Some(wanted)));
+                    bfs_q.push_back((chk, Some(wanted), from_plugin));
                 } else if let Some(loc) = catalog_ref
                     .local_by_ident
                     .get(&remote_ident)
                     .or_else(|| catalog_ref.local_by_ident.get(&norm))
                     .cloned()
                 {
-                    bfs_q.push_back((loc, Some(wanted)));
+                    bfs_q.push_back((loc, Some(wanted), from_plugin));
                 } else if !remote_ident.is_empty() && seen_missing.insert(remote_ident.clone()) {
                     missing_out.push(remote_ident);
                 }
                 None
             };
 
-            while let Some(tname) = target_queue.pop_front() {
+            while let Some((tname, from_plugin)) = target_queue.pop_front() {
                 let seen_targets = inspected_targets_by_dir.entry(canon.clone()).or_default();
-                if !seen_targets.insert(tname.clone()) {
+                if !seen_targets.insert((tname.clone(), from_plugin)) {
                     continue;
                 }
                 let Some(tinfo) = graph.targets.get(&tname) else {
                     continue;
                 };
+                let dep_from_plugin = from_plugin || tinfo.kind == ManifestTargetKind::Plugin;
 
                 if tinfo.kind == ManifestTargetKind::Binary {
-                    if let Some(ref rel) = tinfo.local_binary_path {
+                    if from_plugin {
+                        // SE-0305 plugin host-tool binary target (`.artifactbundle`) rather than a
+                        // linked `.xcframework`: verify a host-compatible executable exists in the
+                        // bundle (or trigger remote resolution when artifacts have not been seeded).
+                        let local_is_ab = tinfo.local_binary_path.as_deref().is_some_and(|rel| {
+                            Path::new(rel)
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("artifactbundle"))
+                        });
+                        if let Some(ref rel) = tinfo.local_binary_path
+                            && local_is_ab
+                        {
+                            let local_ab = pkg_dir.join(rel);
+                            if let Err(e) = ensure_path_confined_to_source_root(
+                                &local_ab,
+                                &pkg_dir,
+                                "SwiftPM plugin artifactbundle path",
+                            ) {
+                                return SpmProductCheckOutcome::Fallback(format!("{e:#}"));
+                            }
+                            if let Err(e) = plugins::parse_artifactbundle_host_tools(&local_ab) {
+                                return SpmProductCheckOutcome::Fallback(format!(
+                                    "SwiftPM plugin binary target '{}' in package '{}' has unusable local .artifactbundle '{}': {e:#}",
+                                    tinfo.name, pkg_ident, rel
+                                ));
+                            }
+                            continue;
+                        }
+                        if let Some(ab_path) = catalog.artifact_bundle_path(
+                            &pkg_ident,
+                            graph.package_name_ident.as_deref(),
+                            &tinfo.name,
+                        ) {
+                            if let Err(e) = plugins::parse_artifactbundle_host_tools(ab_path) {
+                                return SpmProductCheckOutcome::Fallback(format!(
+                                    "SwiftPM plugin binary target '{}' in package '{}' has incompatible .artifactbundle for host macOS: {e:#}",
+                                    tinfo.name, pkg_ident
+                                ));
+                            }
+                            continue;
+                        }
+                        if catalog
+                            .binary_artifact_path(
+                                &pkg_ident,
+                                graph.package_name_ident.as_deref(),
+                                &tinfo.name,
+                            )
+                            .is_none()
+                            && tinfo.local_binary_path.is_none()
+                        {
+                            if !catalog.has_resolved_binary_artifacts {
+                                let key = format!(
+                                    "binary:{pkg_ident}:{}",
+                                    tinfo.name.to_ascii_lowercase()
+                                );
+                                if seen_missing_norm.insert(key) {
+                                    missing_remote_identities.push(tinfo.name.clone());
+                                }
+                                continue;
+                            }
+                            return SpmProductCheckOutcome::Fallback(format!(
+                                "SwiftPM plugin binary target '{}' in package '{}' has no pre-seeded .artifactbundle artifact",
+                                tinfo.name, pkg_ident
+                            ));
+                        }
+                    }
+                    let resolved_xcf: Option<PathBuf> = if let Some(ref rel) =
+                        tinfo.local_binary_path
+                    {
                         let local_xcf = pkg_dir.join(rel);
                         if let Err(e) = ensure_path_confined_to_source_root(
                             &local_xcf,
@@ -2212,16 +2377,24 @@ fn run_spm_product_bfs_closure(
                             return SpmProductCheckOutcome::Fallback(format!("{e:#}"));
                         }
                         if !local_xcf.is_dir() {
-                            return SpmProductCheckOutcome::Fallback(format!(
-                            "SwiftPM binary target '{}' in package '{}' references missing local artifact '{}'",
-                            tinfo.name, pkg_ident, rel
-                        ));
+                            if allow_deferred_local_packages {
+                                None
+                            } else {
+                                return SpmProductCheckOutcome::Fallback(format!(
+                                    "SwiftPM binary target '{}' in package '{}' references missing local artifact '{}'",
+                                    tinfo.name, pkg_ident, rel
+                                ));
+                            }
+                        } else {
+                            Some(local_xcf)
                         }
-                    } else if !catalog.has_binary_artifact(
+                    } else if let Some(art_xcf) = catalog.binary_artifact_path(
                         &pkg_ident,
                         graph.package_name_ident.as_deref(),
                         &tinfo.name,
                     ) {
+                        Some(art_xcf.to_path_buf())
+                    } else {
                         if !catalog.has_resolved_binary_artifacts {
                             let key =
                                 format!("binary:{pkg_ident}:{}", tinfo.name.to_ascii_lowercase());
@@ -2234,13 +2407,27 @@ fn run_spm_product_bfs_closure(
                             tinfo.name, pkg_ident
                         ));
                         }
+                        None
+                    };
+                    if let (Some(xcf_path), Some(plat)) = (resolved_xcf.as_deref(), platform) {
+                        let arch = target_arch.unwrap_or_else(|| {
+                            crate::direct_macos::default_arch_for_platform(plat)
+                        });
+                        if let Err(e) = crate::xcframework::preflight_check_xcframework_slice(
+                            xcf_path, plat, arch,
+                        ) {
+                            return SpmProductCheckOutcome::Fallback(format!(
+                                "SwiftPM binary target '{}' in package '{}' has incompatible .xcframework for direct engine: {e:#}",
+                                tinfo.name, pkg_ident
+                            ));
+                        }
                     }
                 }
 
                 for dep in &tinfo.deps {
                     match dep {
                         ManifestTargetDep::Target(dn) => {
-                            target_queue.push_back(dn.clone());
+                            target_queue.push_back((dn.clone(), dep_from_plugin));
                         }
                         ManifestTargetDep::Product {
                             product_name,
@@ -2249,6 +2436,7 @@ fn run_spm_product_bfs_closure(
                             if let Some(fail) = enqueue_dep_package(
                                 package_ref,
                                 product_name,
+                                dep_from_plugin,
                                 catalog,
                                 &mut bfs,
                                 &mut seen_missing_norm,
@@ -2259,7 +2447,7 @@ fn run_spm_product_bfs_closure(
                         }
                         ManifestTargetDep::ByName(bn) => {
                             if graph.targets.contains_key(bn) {
-                                target_queue.push_back(bn.clone());
+                                target_queue.push_back((bn.clone(), dep_from_plugin));
                                 continue;
                             }
                             let norm = normalize_spm_identity(bn);
@@ -2269,6 +2457,7 @@ fn run_spm_product_bfs_closure(
                                 if let Some(fail) = enqueue_dep_package(
                                     bn,
                                     bn,
+                                    dep_from_plugin,
                                     catalog,
                                     &mut bfs,
                                     &mut seen_missing_norm,
@@ -2316,12 +2505,39 @@ fn run_spm_product_bfs_closure(
                             if let Some(dep_dir) = matched_dep_dir {
                                 let mut wanted = BTreeSet::new();
                                 wanted.insert(bn.clone());
-                                bfs.push_back((dep_dir, Some(wanted)));
-                            } else if catalog.has_binary_artifact(
+                                bfs.push_back((dep_dir, Some(wanted), dep_from_plugin));
+                            } else if dep_from_plugin
+                                && let Some(ab_path) = catalog.artifact_bundle_path(
+                                    &pkg_ident,
+                                    graph.package_name_ident.as_deref(),
+                                    bn,
+                                )
+                            {
+                                if let Err(e) = plugins::parse_artifactbundle_host_tools(ab_path) {
+                                    return SpmProductCheckOutcome::Fallback(format!(
+                                        "SwiftPM plugin binary target '{bn}' in package '{pkg_ident}' has incompatible .artifactbundle for host macOS: {e:#}"
+                                    ));
+                                }
+                                continue;
+                            } else if let Some(art_xcf) = catalog.binary_artifact_path(
                                 &pkg_ident,
                                 graph.package_name_ident.as_deref(),
                                 bn,
                             ) {
+                                if let Some(plat) = platform {
+                                    let arch = target_arch.unwrap_or_else(|| {
+                                        crate::direct_macos::default_arch_for_platform(plat)
+                                    });
+                                    if let Err(e) =
+                                        crate::xcframework::preflight_check_xcframework_slice(
+                                            art_xcf, plat, arch,
+                                        )
+                                    {
+                                        return SpmProductCheckOutcome::Fallback(format!(
+                                            "SwiftPM binary target '{bn}' in package '{pkg_ident}' has incompatible .xcframework for direct engine: {e:#}"
+                                        ));
+                                    }
+                                }
                                 continue;
                             } else {
                                 // If none of the already-present declared dependencies provide `bn`,
@@ -2342,7 +2558,7 @@ fn run_spm_product_bfs_closure(
                 for pu in &tinfo.plugin_usages {
                     match pu {
                         ManifestPluginUsage::LocalPlugin(pn) => {
-                            target_queue.push_back(pn.clone());
+                            target_queue.push_back((pn.clone(), true));
                         }
                         ManifestPluginUsage::PackagePlugin {
                             plugin_name,
@@ -2351,6 +2567,7 @@ fn run_spm_product_bfs_closure(
                             if let Some(fail) = enqueue_dep_package(
                                 package_ref,
                                 plugin_name,
+                                true,
                                 catalog,
                                 &mut bfs,
                                 &mut seen_missing_norm,
@@ -2523,15 +2740,19 @@ pub fn verify_standalone_spm_package_with_options(
     match run_spm_product_bfs_closure(
         &confine_canon,
         Some(&confine_canon),
-        Some(req.platform),
         &mut catalog,
         bfs,
         preseeded_cache,
         BTreeSet::new(),
         Vec::new(),
-        req.swift_version_hint,
-        req.cache_dir,
-        req.developer_dir,
+        PbxSpmVerifyOptions {
+            platform: Some(req.platform),
+            target_arch: None,
+            swift_version_hint: req.swift_version_hint,
+            cache_dir: req.cache_dir,
+            developer_dir: req.developer_dir,
+            allow_deferred_local_packages: false,
+        },
     ) {
         SpmProductCheckOutcome::Ok => StandaloneSpmVerifyOutcome::Ok { root_test_targets },
         SpmProductCheckOutcome::MissingRemoteCheckouts(ids) => {

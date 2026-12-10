@@ -61,6 +61,7 @@ pub(crate) struct BuildArgs {
     pub(crate) profile: Option<PathBuf>,
     pub(crate) extension_profile: Vec<PathBuf>,
     pub(crate) adhoc_inspect: bool,
+    pub(crate) hot_ready: bool,
     pub(crate) archive_out: Option<PathBuf>,
     pub(crate) overwrite: bool,
     pub(crate) build_number: String,
@@ -255,6 +256,9 @@ pub(crate) struct BuildCmdArgs {
     /// Inspection only: allow ad-hoc signing on `--platform ios --engine direct` builds without a certificate
     #[arg(long = "adhoc-inspect")]
     pub(crate) adhoc_inspect: bool,
+    /// Local builds: compile hot-reload ready (`-enable-implicit-dynamic`, `-interposable`, and C-1 resource hot-routing shims on iOS 17+ / macOS 14+ Debug targets; set XCLOOM_NO_RESOURCE_HOT=1 to skip resource shims only)
+    #[arg(long = "hot-ready")]
+    pub(crate) hot_ready: bool,
     /// Remote builds: download and unpack the unsigned `.app` bundle into this directory (for runner-side CI signing)
     #[arg(long = "download-app", value_name = "DIR")]
     pub(crate) download_app: Option<PathBuf>,
@@ -559,6 +563,7 @@ impl BuildCmdArgs {
         b.profile = self.profile.clone();
         b.extension_profile = self.extension_profile.clone();
         b.adhoc_inspect = self.adhoc_inspect;
+        b.hot_ready = self.hot_ready;
         b.download_app = self.download_app.clone();
         b.products_dir = self.products_dir.clone();
         b.fresh_vm = self.fresh_vm;

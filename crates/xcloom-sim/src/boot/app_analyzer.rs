@@ -7,7 +7,8 @@
 
 use super::slim_profiles::{
     resolve_default_slim_plan, resolve_plan_from_kept_reasons, AppSlimPlan, SlimPolicy,
-    SLIM_CATEGORIES,
+    BUNDLE_FRAMEWORKS_CAP_REASON, NO_METADATA_KEEP_REASON, PROJECT_DIR_CONSERVATIVE_KEEP_REASON,
+    PROJECT_WALK_CAP_REASON, SLIM_CATEGORIES,
 };
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
@@ -28,7 +29,7 @@ const MAX_PROJECT_WALK_DEPTH: usize = 5;
 const MAX_PROJECT_WALK_ENTRIES: usize = 4096;
 pub(crate) const MAX_PROJECT_SOURCE_IMPORTS_FILES: usize = 512;
 const MAX_SOURCE_IMPORT_PREFIX_BYTES: usize = 4096;
-const MAX_BUNDLE_FRAMEWORKS_SCAN: usize = 64;
+pub(crate) const MAX_BUNDLE_FRAMEWORKS_SCAN: usize = 64;
 const MAX_TEXT_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTITLEMENTS_SECTION_BYTES: u64 = 1024 * 1024;
 const MAX_MACHO_SYMBOL_SCAN_BYTES: u64 = 64 * 1024 * 1024;
@@ -60,6 +61,7 @@ struct ScanState {
     seen_bundles: BTreeSet<PathBuf>,
     saw_project_dir: bool,
     saw_app_bundle: bool,
+    bundle_truncated: bool,
     truncated: bool,
     #[cfg(test)]
     max_source_files_override: Option<usize>,
@@ -915,8 +917,12 @@ fn inspect_bundle(bundle_dir: &Path, rel_prefix: Option<&str>, state: &mut ScanS
     }
 
     // Embedded dynamic frameworks (bounded) that may link Apple system frameworks on behalf of the app.
+    // When more than MAX_BUNDLE_FRAMEWORKS_SCAN embedded framework binaries exist, mark
+    // `bundle_truncated` + `truncated` so `keep_defaults_when_unsure` preserves every slim
+    // category (effective stock, zero disabled daemons) instead of disabling daemons needed by
+    // uninspected framework #65+.
     let mut fw_scanned = 0usize;
-    for fw_parent in ["Frameworks", "Contents/Frameworks"] {
+    'fw_scan: for fw_parent in ["Frameworks", "Contents/Frameworks"] {
         let fw_dir = bundle_dir.join(fw_parent);
         if !fs::symlink_metadata(&fw_dir)
             .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
@@ -929,9 +935,6 @@ fn inspect_bundle(bundle_dir: &Path, rel_prefix: Option<&str>, state: &mut ScanS
         let mut child_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         child_paths.sort();
         for item in child_paths {
-            if fw_scanned >= MAX_BUNDLE_FRAMEWORKS_SCAN {
-                break;
-            }
             let Ok(item_meta) = fs::symlink_metadata(&item) else {
                 continue;
             };
@@ -955,6 +958,11 @@ fn inspect_bundle(bundle_dir: &Path, rel_prefix: Option<&str>, state: &mut ScanS
                 if fs::symlink_metadata(&bin)
                     .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
                 {
+                    if fw_scanned >= MAX_BUNDLE_FRAMEWORKS_SCAN {
+                        state.truncated = true;
+                        state.bundle_truncated = true;
+                        break 'fw_scan;
+                    }
                     fw_scanned += 1;
                     let fw_name = item.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
                     let label = match rel_prefix {
@@ -1351,20 +1359,33 @@ fn preserve_default_kept_categories(state: &mut ScanState, reason: &str) {
     }
 }
 
-/// Keep the default-kept categories when the scan cannot vouch for what the app links: nothing
-/// was recognized, or only a project directory was read (a dependency it pulls in may need them,
-/// and a walk that hit its cap read only part of it). A built `.app` or `.xctest` lists every
-/// framework it links, so once one was read, a source-tree walk that stopped at its cap does not
-/// undo the bundle's evidence.
+fn preserve_all_categories(state: &mut ScanState, reason: &str) {
+    for cat in SLIM_CATEGORIES {
+        state.keep(cat.id, reason.to_string());
+    }
+}
+
+/// Keep safe categories when the scan cannot vouch for everything the app links:
+/// - If a bundle's embedded framework scan hit the 64-framework cap (`bundle_truncated`), uninspected
+///   frameworks could link any Apple system framework (CloudKit, WidgetKit, HealthKit, etc.), so
+///   preserve every slim category (0 disabled daemons).
+/// - If nothing was recognized or only a project directory was read, keep the default-kept
+///   categories (`store`, `photos`). A fully inspected `.app` or `.xctest` lists every framework it
+///   links, so once one was read without hitting the bundle cap, a sibling source-tree walk that
+///   stopped at its cap does not undo the bundle's evidence.
 fn keep_defaults_when_unsure(state: &mut ScanState) {
+    if state.bundle_truncated {
+        preserve_all_categories(state, BUNDLE_FRAMEWORKS_CAP_REASON);
+        return;
+    }
     let reason = if state.inspected_artifacts == 0 {
-        "no app bundle or iOS project metadata found (conservative default)"
+        NO_METADATA_KEEP_REASON
     } else if state.saw_app_bundle {
         return;
     } else if state.truncated {
-        "project walk/file cap reached (preserving default-kept category defensively)"
+        PROJECT_WALK_CAP_REASON
     } else if state.saw_project_dir {
-        "project_dir analysis preserves default-kept category (external SPM/CocoaPods dependencies require .app inspection to disable safely)"
+        PROJECT_DIR_CONSERVATIVE_KEEP_REASON
     } else {
         return;
     };
@@ -1514,14 +1535,16 @@ fn analyze_app_slim_requirements_inner(
     keep_defaults_when_unsure(&mut state);
 
     let analysis_ms = t0.elapsed().as_millis() as u64;
-    resolve_plan_from_kept_reasons(
+    let mut plan = resolve_plan_from_kept_reasons(
         Some(target.to_path_buf()),
         mode,
         state.kept,
         policy,
         state.inspected_artifacts,
         analysis_ms,
-    )
+    )?;
+    plan.truncated = state.bundle_truncated || (!state.saw_app_bundle && state.truncated);
+    Ok(plan)
 }
 
 /// Analyze and merge simulator slimming requirements across multiple paths (for example, a test
@@ -1569,7 +1592,7 @@ fn analyze_paths_inner(
     keep_defaults_when_unsure(&mut state);
 
     let analysis_ms = t0.elapsed().as_millis() as u64;
-    let plan = resolve_plan_from_kept_reasons(
+    let mut plan = resolve_plan_from_kept_reasons(
         Some(targets[0].to_path_buf()),
         "multi_target",
         state.kept,
@@ -1577,5 +1600,6 @@ fn analyze_paths_inner(
         state.inspected_artifacts,
         analysis_ms,
     )?;
+    plan.truncated = state.bundle_truncated || (!state.saw_app_bundle && state.truncated);
     Ok((plan, state.truncated))
 }

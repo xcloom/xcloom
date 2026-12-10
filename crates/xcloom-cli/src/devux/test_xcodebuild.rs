@@ -380,7 +380,7 @@ pub(crate) fn resolve_selected_ui_test_selection(
                 return UiTestSelection::default();
             };
             let testables = if !scheme.trim().is_empty() {
-                resolve_scheme_testable_names(&proj_dir, scheme.trim())
+                resolve_scheme_testable_names(&proj_dir, scheme.trim(), Some(&confine))
             } else {
                 Vec::new()
             };
@@ -393,7 +393,8 @@ pub(crate) fn resolve_selected_ui_test_selection(
                 {
                     s.to_string()
                 } else {
-                    resolve_scheme_blueprint_name(&proj_dir, s).unwrap_or_else(|| s.to_string())
+                    resolve_scheme_blueprint_name(&proj_dir, s, Some(&confine))
+                        .unwrap_or_else(|| s.to_string())
                 }
             });
             Some((proj, hint, testables))
@@ -1011,13 +1012,19 @@ pub(crate) fn execute_xcodebuild_test_pass(
         [flag, rel] if flag == "-project" || flag == "-workspace" => Some(repo_real.join(rel)),
         _ => super::run_helpers::discover_repo_container_path(repo_real, vcfg),
     };
+    let confine_root = super::run_helpers::resolve_cli_confine_root(
+        repo_real,
+        container_path.as_deref(),
+        vcfg,
+        args.untrusted_pr,
+    );
     let resolved_configuration = super::run_helpers::resolve_cli_configuration(
         &args.configuration,
         vcfg,
         container_path.as_deref(),
         Some(&scheme),
         "test",
-        Some(repo_real),
+        Some(&confine_root),
     );
     let ui_test_config = resolved_configuration.as_deref().unwrap_or("Debug");
 
@@ -1080,6 +1087,7 @@ pub(crate) fn execute_xcodebuild_test_pass(
             !effective_stock,
             slim_plan,
             args.lease_token.as_deref(),
+            args.skip_warm_caller_lease,
         )?)
     } else {
         None
@@ -1259,7 +1267,7 @@ pub(crate) fn execute_xcodebuild_test_pass(
         t_run.elapsed().as_secs_f64(),
         &crash_baseline,
     );
-    let testables = scheme_testable_names(repo_real, &container_args, &scheme);
+    let testables = scheme_testable_names(repo_real, &confine_root, &container_args, &scheme);
     let st_index = swift_testing_index_for_repo(repo_real, args, &testables);
     let mut rep = parse_test_output(
         "xcodebuild",

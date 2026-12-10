@@ -8,6 +8,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::FutureExt;
 use p256::ecdsa::{signature::Verifier, Signature as P256Sig, SigningKey as P256SigningKey};
+use p256::elliptic_curve::Generate as _;
 use p256::pkcs8::{EncodePrivateKey, LineEnding};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use xcloom_sign::der_cms::{
 use xcloom_sign::profile::{expand_app_identifier_prefix, ProfileChannel, ProvisioningProfileMeta};
 
 fn make_test_asc_creds(dir: &Path) -> (AscCredentials, P256SigningKey) {
-    let sk = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let sk = P256SigningKey::generate();
     let p8 = dir.join("AuthKey_UNIT1.p8");
     fs::write(&p8, sk.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
     (
@@ -1104,6 +1105,75 @@ async fn icloud_capability_enablement_retries_without_settings_and_treats_409_as
         .await
         .unwrap_err();
     assert_eq!(AscApiError::find(&err).map(|e| e.status), Some(409));
+}
+
+#[tokio::test]
+async fn list_bundle_id_capabilities_omits_illegal_limit_query_param() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (creds, _) = make_test_asc_creds(tmp.path());
+    let seen_queries = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+    let router = Router::new().route(
+        "/v1/bundleIds/{id}/bundleIdCapabilities",
+        get({
+            let seen = seen_queries.clone();
+            move |uri: axum::http::Uri| {
+                let q = uri.query().map(str::to_string);
+                seen.lock().unwrap().push(q.clone());
+                async move {
+                    if q.as_deref().is_some_and(|raw| raw.contains("limit")) {
+                        // Recorded from live Apple App Store Connect API v1 response to
+                        // `GET /v1/bundleIds/{id}/bundleIdCapabilities?limit=200` on 2026-12-08.
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "errors": [{
+                                    "id": "00000000-0000-0000-0000-000000000000",
+                                    "status": "400",
+                                    "code": "PARAMETER_ERROR.ILLEGAL",
+                                    "title": "A parameter is not allowed.",
+                                    "detail": "The parameter 'limit' can not be used with this request",
+                                    "source": { "parameter": "limit" }
+                                }]
+                            })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "data": [
+                                {"id": "C1", "type": "bundleIdCapabilities", "attributes": {"capabilityType": "ICLOUD"}},
+                                {"id": "C2", "type": "bundleIdCapabilities", "attributes": {"capabilityType": "APP_GROUPS"}}
+                            ]
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.layer(axum::middleware::from_fn(crate::contract::enforce)),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = AscUploadClient::new(creds, Some(format!("http://{addr}")), 1).unwrap();
+    let caps = client.list_bundle_id_capabilities("BID_1").await.unwrap();
+    assert_eq!(caps, vec!["ICLOUD".to_string(), "APP_GROUPS".to_string()]);
+    let queries = seen_queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 1);
+    assert!(
+        queries[0]
+            .as_deref()
+            .is_none_or(|raw| !raw.contains("limit")),
+        "GET /v1/bundleIds/{{id}}/bundleIdCapabilities must not send limit query param: {queries:?}"
+    );
 }
 
 #[tokio::test]
@@ -2377,5 +2447,479 @@ fn resolve_local_signing_bundle_loads_keychain_p12_without_plaintext_key_pem() {
     assert_eq!(
         legacy_mat.certificate_team_id().as_deref(),
         Some(legacy_team)
+    );
+}
+
+#[test]
+fn resolve_provisioning_cache_dir_falls_back_to_home_state_when_build_cache_dir_is_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_build_cache_prov = tmp.path().join("external-ssd-cache/provisioning");
+    let home_prov = tmp.path().join("home-state/provisioning");
+    let env_prov = tmp.path().join("env-override/provisioning");
+    let populated_override = tmp.path().join("populated-override/provisioning");
+    fs::create_dir_all(&empty_build_cache_prov).unwrap();
+    fs::create_dir_all(home_prov.join("TEAMHOME01")).unwrap();
+    fs::write(home_prov.join("TEAMHOME01/manifest.json"), "{}").unwrap();
+    fs::create_dir_all(populated_override.join("TEAMPOP001")).unwrap();
+    fs::write(populated_override.join("TEAMPOP001/manifest.json"), "{}").unwrap();
+
+    // 1. Explicit XCLOOM_PROVISIONING_CACHE_DIR always wins (even in tests).
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(
+            Some(&empty_build_cache_prov),
+            Some(&env_prov),
+            None,
+            Some(&home_prov),
+            true,
+        ),
+        Some(env_prov.clone())
+    );
+
+    // 2. Production: when `XCLOOM_CACHE_DIR` moved bulky build caches elsewhere so
+    //    `<cache_base>/provisioning` has no entries, fall back to `~/.cache/xcloom/provisioning`.
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(
+            Some(&empty_build_cache_prov),
+            None,
+            None,
+            Some(&home_prov),
+            false,
+        ),
+        Some(home_prov.clone())
+    );
+
+    // 3. When explicit override already holds cached team entries, keep it.
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(
+            Some(&populated_override),
+            None,
+            None,
+            Some(&home_prov),
+            false,
+        ),
+        Some(populated_override)
+    );
+
+    // 4. Hermetic `XCLOOM_LOCAL_CACHE_DIR` or test process stays isolated and never escapes to home.
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(
+            Some(&empty_build_cache_prov),
+            None,
+            Some(tmp.path()),
+            Some(&home_prov),
+            false,
+        ),
+        Some(empty_build_cache_prov.clone())
+    );
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(
+            Some(&empty_build_cache_prov),
+            None,
+            None,
+            Some(&home_prov),
+            true,
+        ),
+        Some(empty_build_cache_prov)
+    );
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(None, None, None, Some(&home_prov), true),
+        None
+    );
+    assert_eq!(
+        resolve_provisioning_cache_dir_with(None, None, None, Some(&home_prov), false),
+        Some(home_prov)
+    );
+}
+
+#[test]
+fn resolve_local_signing_bundle_readonly_never_mutates_legacy_or_corrupt_store() {
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                let rel = p.strip_prefix(base).unwrap().to_path_buf();
+                if p.is_dir() {
+                    out.insert(rel, Vec::new());
+                    walk(base, &p, out);
+                } else {
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_root = tmp.path().join("provisioning");
+    fs::create_dir_all(&cache_root).unwrap();
+
+    // 1. Place a valid legacy flat store at `<cache_root>/manifest.json` that authoritative
+    //    `resolve_local_signing_bundle` would migrate on sight.
+    let legacy_team = "TEAMLEG001";
+    let legacy_key = CodeSignPrivateKey::generate_p256();
+    let legacy_cert = build_self_signed_x509_cert_with_ou_der(
+        &legacy_key,
+        801,
+        "Apple Development: Legacy Flat (TEAMLEG001)",
+        legacy_team,
+        "US",
+        -3600,
+        86_400 * 180,
+    )
+    .unwrap();
+    let legacy_prof = synth_rich_profile_cms(
+        "77777777-8888-9999-aaaa-bbbbbbbbbbbb",
+        "Legacy Flat Dev",
+        legacy_team,
+        legacy_team,
+        "com.example.flat",
+        &legacy_cert,
+        &["UDID-FLAT-1"],
+        true,
+        None,
+        86_400 * 90,
+    );
+    fs::write(cache_root.join("flat.cer"), &legacy_cert).unwrap();
+    fs::write(
+        cache_root.join("flat.key.pem"),
+        legacy_key.to_pkcs8_pem().unwrap().as_str(),
+    )
+    .unwrap();
+    fs::write(cache_root.join("flat.mobileprovision"), &legacy_prof).unwrap();
+    let legacy_manifest = serde_json::json!({
+        "certs": [{
+            "certificate_id": "CERT_FLAT_1",
+            "certificate_type": "IOS_DEVELOPMENT",
+            "cert_file": "flat.cer",
+            "key_file": "flat.key.pem",
+            "p12_file": ""
+        }],
+        "profiles": {
+            "development:com.example.flat": "flat.mobileprovision"
+        }
+    });
+    fs::write(
+        cache_root.join("manifest.json"),
+        serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Place a corrupt team manifest under `<cache_root>/TEAMCORR01/manifest.json` that
+    //    authoritative `resolve_local_signing_bundle` would quarantine.
+    let corrupt_dir = cache_root.join("TEAMCORR01");
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    fs::write(corrupt_dir.join("manifest.json"), "{corrupt json").unwrap();
+
+    // 3. Place a valid partitioned team alongside them to confirm read-only resolution still works.
+    let good_team = "TEAMGOOD02";
+    let good_key = CodeSignPrivateKey::generate_p256();
+    let good_cert = build_self_signed_x509_cert_with_ou_der(
+        &good_key,
+        802,
+        "Apple Development: Good Team (TEAMGOOD02)",
+        good_team,
+        "US",
+        -3600,
+        86_400 * 180,
+    )
+    .unwrap();
+    let good_prof = synth_rich_profile_cms(
+        "88888888-9999-aaaa-bbbb-cccccccccccc",
+        "Good Dev",
+        good_team,
+        good_team,
+        "com.example.good",
+        &good_cert,
+        &["UDID-GOOD-1"],
+        true,
+        None,
+        86_400 * 90,
+    );
+    populate_team_partition(
+        &cache_root,
+        good_team,
+        "CERT_GOOD_1",
+        &good_key,
+        &good_cert,
+        "IOS_DEVELOPMENT",
+        &[(
+            "development:com.example.good",
+            "good.mobileprovision",
+            good_prof,
+        )],
+    );
+    // Remove lock file created by `populate_team_partition` so we also verify read-only never recreates it.
+    let _ = fs::remove_file(cache_root.join(".provision.lock"));
+
+    let before = snapshot_tree(&cache_root);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&corrupt_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    // Corrupt team lookup returns explicit corrupt error without quarantining.
+    let corrupt_err = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: cache_root.clone(),
+        team_id: Some("TEAMCORR01".into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.flat".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        format!("{corrupt_err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT"),
+        "expected XCLOOM-SIGN-MANIFEST-CORRUPT, got: {corrupt_err:#}"
+    );
+
+    // Unscoped lookup sees both TEAMCORR01 and TEAMGOOD02 (AmbiguousTeamError) without migrating legacy.
+    let amb_err = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: cache_root.clone(),
+        team_id: None,
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.flat".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        amb_err.downcast_ref::<AmbiguousTeamError>().is_some(),
+        "expected AmbiguousTeamError, got: {amb_err:#}"
+    );
+
+    // Pending legacy flat store resolves cleanly IN MEMORY under 0500 read-only permissions
+    // without migrating or writing to disk, so both --dry-run and real builds pick up legacy stores.
+    let legacy_ro = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: cache_root.clone(),
+        team_id: Some(legacy_team.into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.flat".into()],
+        required_device_udid: Some("UDID-FLAT-1".into()),
+        ..Default::default()
+    })
+    .expect("read-only resolve must match a valid pending legacy flat store in memory under 0500");
+    assert_eq!(legacy_ro.team_id, legacy_team);
+    assert_eq!(legacy_ro.cert_path, cache_root.join("flat.cer"));
+    assert_eq!(
+        legacy_ro.primary_profile_path,
+        cache_root.join("flat.mobileprovision")
+    );
+
+    // Valid partitioned team resolves cleanly even under 0500 read-only permissions.
+    let good_res = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: cache_root.clone(),
+        team_id: Some(good_team.into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.good".into()],
+        required_device_udid: Some("UDID-GOOD-1".into()),
+        ..Default::default()
+    })
+    .expect("read-only resolve must still hit a valid partitioned team under 0500 dir perms");
+    assert_eq!(good_res.team_id, good_team);
+
+    let after = snapshot_tree(&cache_root);
+    assert_eq!(
+        before, after,
+        "resolve_local_signing_bundle_readonly must make zero filesystem mutations"
+    );
+    assert!(legacy_flat_store_pending(&cache_root));
+    assert!(!cache_root.join(".provision.lock").exists());
+
+    // Restore permissions and prove non-vacuity: authoritative resolver DOES migrate & succeed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&corrupt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let migrated = resolve_local_signing_bundle(&LocalSigningResolveRequest {
+        cache_root: cache_root.clone(),
+        team_id: Some(legacy_team.into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.flat".into()],
+        ..Default::default()
+    })
+    .expect("authoritative resolve must migrate the legacy flat store");
+    assert_eq!(migrated.team_id, legacy_team);
+    assert_eq!(
+        migrated.signing_identity_digest,
+        legacy_ro.signing_identity_digest,
+        "in-memory legacy read-only resolve must compute the exact same signing identity digest as post-migration resolve"
+    );
+    assert!(!legacy_flat_store_pending(&cache_root));
+
+    // Also test a standalone corrupt legacy flat manifest under 0500: fails closed with
+    // XCLOOM-SIGN-MANIFEST-CORRUPT and zero quarantine/disk writes.
+    let corrupt_legacy_root = tmp.path().join("corrupt-legacy");
+    fs::create_dir_all(&corrupt_legacy_root).unwrap();
+    fs::write(corrupt_legacy_root.join("manifest.json"), "{corrupt legacy").unwrap();
+    let cl_before = snapshot_tree(&corrupt_legacy_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&corrupt_legacy_root, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let cl_err = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: corrupt_legacy_root.clone(),
+        team_id: None,
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.flat".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    let cl_after = snapshot_tree(&corrupt_legacy_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&corrupt_legacy_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(
+        format!("{cl_err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT"),
+        "expected XCLOOM-SIGN-MANIFEST-CORRUPT for corrupt legacy manifest, got: {cl_err:#}"
+    );
+    assert_eq!(
+        cl_before, cl_after,
+        "corrupt legacy manifest must never be quarantined in read-only mode"
+    );
+
+    // Corrupt legacy manifest ALONGSIDE a valid partitioned team store under 0500:
+    // read-only resolution must record a warning and still resolve the valid partitioned team
+    // without disk writes.
+    let mixed_root = tmp.path().join("corrupt-legacy-plus-valid-team");
+    fs::create_dir_all(&mixed_root).unwrap();
+    fs::write(mixed_root.join("manifest.json"), "{corrupt legacy").unwrap();
+    let mixed_team = "TEAMMX1234";
+    let mixed_key = CodeSignPrivateKey::generate_p256();
+    let mixed_cert = build_self_signed_x509_cert_with_ou_der(
+        &mixed_key,
+        304,
+        "Apple Development: Mixed (TEAMMX1234)",
+        mixed_team,
+        "US",
+        -3600,
+        86_400 * 300,
+    )
+    .unwrap();
+    let mixed_prof = synth_rich_profile_cms(
+        "uuid-mixed-1",
+        "Mixed App",
+        mixed_team,
+        mixed_team,
+        "com.example.mixed",
+        &mixed_cert,
+        &["UDID-MIX-1"],
+        true,
+        None,
+        86_400 * 60,
+    );
+    populate_team_partition(
+        &mixed_root,
+        mixed_team,
+        "CERT_MIXED",
+        &mixed_key,
+        &mixed_cert,
+        "IOS_DEVELOPMENT",
+        &[("dev:com.example.mixed", "mixed.mobileprovision", mixed_prof)],
+    );
+    let mixed_before = snapshot_tree(&mixed_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mixed_root, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let mixed_res = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: mixed_root.clone(),
+        team_id: Some(mixed_team.into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.mixed".into()],
+        required_device_udid: Some("UDID-MIX-1".into()),
+        ..Default::default()
+    })
+    .expect("corrupt legacy manifest must not block a valid partitioned team in read-only mode");
+    let mixed_after = snapshot_tree(&mixed_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mixed_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(mixed_res.team_id, mixed_team);
+    assert!(
+        mixed_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("XCLOOM-SIGN-MANIFEST-CORRUPT")),
+        "expected warning noting corrupt legacy manifest, got: {:?}",
+        mixed_res.warnings
+    );
+    assert_eq!(
+        mixed_before, mixed_after,
+        "corrupt legacy + valid team read-only resolve must make zero filesystem mutations"
+    );
+
+    // Authoritative resolve on the same mixed store must ALSO succeed on the very first call
+    // (quarantining the corrupt legacy manifest, recording the warning, and matching ReadOnly).
+    let mixed_auth = resolve_local_signing_bundle(&LocalSigningResolveRequest {
+        cache_root: mixed_root.clone(),
+        team_id: Some(mixed_team.into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.mixed".into()],
+        required_device_udid: Some("UDID-MIX-1".into()),
+        ..Default::default()
+    })
+    .expect("authoritative resolve must quarantine corrupt legacy manifest and still resolve valid partitioned team on first call");
+    assert_eq!(mixed_auth.team_id, mixed_team);
+    assert_eq!(
+        mixed_auth.signing_identity_digest,
+        mixed_res.signing_identity_digest
+    );
+    assert!(
+        mixed_auth
+            .warnings
+            .iter()
+            .any(|w| w.contains("XCLOOM-SIGN-MANIFEST-CORRUPT")),
+        "authoritative resolve must record corrupt-legacy quarantine warning, got: {:?}",
+        mixed_auth.warnings
+    );
+    assert!(
+        !mixed_root.join("manifest.json").exists(),
+        "corrupt legacy manifest must be quarantined away by authoritative resolve"
+    );
+
+    // Path traversal in legacy cert `key_file`/`p12_file`/`p12_password_file` is skipped safely.
+    let trav_root = tmp.path().join("legacy-traversal");
+    fs::create_dir_all(&trav_root).unwrap();
+    fs::write(trav_root.join("flat.cer"), &mixed_cert).unwrap();
+    fs::write(
+        trav_root.join("manifest.json"),
+        serde_json::json!({
+            "certs": [{
+                "certificate_id": "CERT_TRAV",
+                "certificate_type": "IOS_DEVELOPMENT",
+                "cert_file": "flat.cer",
+                "key_file": "../escape.key",
+                "p12_file": "flat.p12",
+                "p12_password_file": "../escape.pass"
+            }],
+            "profiles": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let trav_err = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: trav_root,
+        team_id: Some(mixed_team.into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.mixed".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        format!("{trav_err:#}").contains("no provisioning manifest cached"),
+        "traversal cert entry must be ignored in read-only legacy loader, got: {trav_err:#}"
     );
 }

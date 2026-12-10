@@ -61,7 +61,9 @@ pub(super) fn decode_png_rgba8(
             Some("display-p3")
         );
 
-    let buf_size = reader.output_buffer_size();
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow::anyhow!("PNG decoded frame buffer size overflow"))?;
     if buf_size > MAX_PNG_DECODED_BYTES {
         bail!("PNG decoded frame buffer ({buf_size} bytes) exceeds 256 MiB safety cap");
     }
@@ -131,6 +133,8 @@ pub(super) fn encode_png_rgba8_file(
     let mut encoder = png::Encoder::new(w, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
     let mut writer = encoder.write_header().context("writing PNG header")?;
     writer
         .write_image_data(rgba)

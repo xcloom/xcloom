@@ -1,11 +1,14 @@
 //! Local build pipeline orchestration (`xcloom build/archive/testflight --local`).
 
 mod archive_check;
+#[cfg(feature = "oracle-tests")]
+pub use archive_check::verify_direct_archive;
 pub mod cas_push_overlap;
 pub mod direct;
 mod engine;
 pub mod engine_select;
 mod framework_env;
+mod ios_signing;
 mod options;
 #[cfg(test)]
 mod override_dir_tests;
@@ -27,7 +30,8 @@ mod xcodebuild_progress;
 
 pub use engine::{
     resolve_local_build_engine, resolve_local_build_platform, resolve_local_configuration,
-    resolve_local_configuration_for, LocalBuildEngine, LocalPipelineEngineError,
+    resolve_local_configuration_for, resolve_local_configuration_for_project, LocalBuildEngine,
+    LocalPipelineEngineError,
 };
 #[cfg(test)]
 pub(crate) use engine_select::may_resolve_into_shared_spm_store;
@@ -43,10 +47,10 @@ pub use framework_env::check_local_framework_prerequisites;
 #[cfg(test)]
 pub(crate) use framework_env::session_independent_framework_env_config;
 pub use framework_env::{
-    apply_framework_env, apply_framework_env_with_config,
-    check_local_framework_prerequisites_with_env, collect_framework_env_warnings,
+    apply_framework_env, apply_framework_env_with_config, collect_framework_env_warnings,
 };
 pub(crate) use framework_env::{
+    apply_framework_env_for_container, check_local_framework_prerequisites_with_env_and_container,
     collect_user_explicit_env_keys, FRAMEWORK_LOCALE_KEYS, FRAMEWORK_TOOL_OVERRIDE_KEYS,
 };
 pub use options::validate_untrusted_pr_inputs;

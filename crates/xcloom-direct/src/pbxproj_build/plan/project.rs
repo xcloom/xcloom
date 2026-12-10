@@ -412,10 +412,20 @@ impl PbxProject {
 
     /// Resolve the host application target referenced by `TEST_HOST` / `BUNDLE_LOADER` on a unit
     /// test target (e.g. `$(BUILT_PRODUCTS_DIR)/MyApp.app/MyApp`), if any.
-    pub fn resolve_host_app_target_for_test(
-        &self,
+    ///
+    /// When a multiplatform project declares multiple application targets sharing `PRODUCT_NAME`
+    /// (for example macOS `NetNewsWire` and iOS `NetNewsWire-iOS`, both producing `NetNewsWire.app`),
+    /// disambiguate candidates by:
+    /// 1. `PBXProject.attributes.TargetAttributes[<test_target_id>].TestTargetID`
+    /// 2. Explicit `PBXTargetDependency` (`test_target.dependency_target_ids`)
+    /// 3. Target platform compatibility (`SUPPORTED_PLATFORMS` / `SDKROOT`)
+    /// 4. `TEST_HOST` bundle layout (`.app/Contents/MacOS/` vs flat `.app/<exec>`)
+    ///
+    /// Falls back to declaration order when none of the above narrows the candidates.
+    pub fn resolve_host_app_target_for_test<'a>(
+        &'a self,
         test_target: &ResolvedPbxTarget,
-    ) -> Option<&ResolvedPbxTarget> {
+    ) -> Option<&'a ResolvedPbxTarget> {
         let raw_host = test_target
             .build_settings
             .get("TEST_HOST")
@@ -428,27 +438,107 @@ impl PbxProject {
                     .map(String::as_str)
                     .filter(|s| !s.trim().is_empty() && !s.contains("$(TEST_HOST)"))
             });
-        if let Some(raw) = raw_host {
-            let expanded = substitute_build_variables(raw, &test_target.build_settings);
-            // Look for `<AppName>.app` segment inside TEST_HOST / BUNDLE_LOADER.
-            for comp in expanded.split('/') {
-                if let Some(app_stem) = comp.strip_suffix(".app")
-                    && let Some(app) = self.targets.iter().find(|t| {
-                        t.product_type == "com.apple.product-type.application"
-                            && (t.product_name == app_stem || t.name == app_stem)
-                    })
-                {
-                    return Some(app);
-                }
+        let raw = raw_host?;
+        let expanded = substitute_build_variables(raw, &test_target.build_settings);
+
+        let is_macos_bundle_path = expanded.contains(".app/Contents/MacOS/");
+        let is_flat_app_path = !is_macos_bundle_path
+            && expanded.split_once(".app/").is_some_and(|(_, after)| {
+                !after.is_empty() && !after.starts_with("$(") && !after.starts_with("${")
+            });
+        let test_families = target_platform_families(test_target);
+        let explicit_test_target_id = self
+            .test_target_ids
+            .get(&test_target.id)
+            .map(String::as_str);
+
+        let pick_best = |candidates: Vec<&'a ResolvedPbxTarget>| -> Option<&'a ResolvedPbxTarget> {
+            if candidates.len() <= 1 {
+                return candidates.into_iter().next();
             }
-            if let Some(leaf) = expanded.rsplit('/').next().filter(|s| !s.is_empty())
-                && let Some(app) = self.targets.iter().find(|t| {
-                    t.product_type == "com.apple.product-type.application"
-                        && (t.product_name == leaf || t.name == leaf)
-                })
+            if let Some(tid) = explicit_test_target_id
+                && let Some(app) = candidates.iter().copied().find(|t| t.id == tid)
             {
                 return Some(app);
             }
+            let dep_matches: Vec<&ResolvedPbxTarget> = candidates
+                .iter()
+                .copied()
+                .filter(|t| test_target.dependency_target_ids.contains(&t.id))
+                .collect();
+            let pool = if !dep_matches.is_empty() {
+                if dep_matches.len() == 1 {
+                    return Some(dep_matches[0]);
+                }
+                dep_matches
+            } else {
+                candidates
+            };
+            if let Some(ref want) = test_families {
+                let plat_matches: Vec<&ResolvedPbxTarget> = pool
+                    .iter()
+                    .copied()
+                    .filter(|t| {
+                        target_platform_families(t)
+                            .is_none_or(|fams| fams.iter().any(|f| want.contains(f)))
+                    })
+                    .collect();
+                if plat_matches.len() == 1 {
+                    return Some(plat_matches[0]);
+                }
+                if !plat_matches.is_empty() {
+                    if let Some(by_layout) =
+                        pick_by_bundle_layout(&plat_matches, is_macos_bundle_path, is_flat_app_path)
+                    {
+                        return Some(by_layout);
+                    }
+                    return Some(plat_matches[0]);
+                }
+            }
+            if let Some(by_layout) =
+                pick_by_bundle_layout(&pool, is_macos_bundle_path, is_flat_app_path)
+            {
+                return Some(by_layout);
+            }
+            pool.into_iter().next()
+        };
+
+        // Look for `<AppName>.app` segment inside TEST_HOST / BUNDLE_LOADER.
+        for comp in expanded.split('/') {
+            if let Some(app_stem) = comp.strip_suffix(".app") {
+                let candidates: Vec<&ResolvedPbxTarget> = self
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        t.product_type == "com.apple.product-type.application"
+                            && (t.product_name == app_stem || t.name == app_stem)
+                    })
+                    .collect();
+                if let Some(app) = pick_best(candidates) {
+                    return Some(app);
+                }
+            }
+        }
+        if let Some(leaf) = expanded.rsplit('/').next().filter(|s| !s.is_empty()) {
+            let candidates: Vec<&ResolvedPbxTarget> = self
+                .targets
+                .iter()
+                .filter(|t| {
+                    t.product_type == "com.apple.product-type.application"
+                        && (t.product_name == leaf || t.name == leaf)
+                })
+                .collect();
+            if let Some(app) = pick_best(candidates) {
+                return Some(app);
+            }
+        }
+        if let Some(tid) = explicit_test_target_id
+            && let Some(app) = self
+                .targets
+                .iter()
+                .find(|t| t.id == tid && t.product_type == "com.apple.product-type.application")
+        {
+            return Some(app);
         }
         None
     }
@@ -513,5 +603,43 @@ impl PbxProject {
             &mut order,
         )?;
         Ok(order)
+    }
+}
+
+/// Platform families declared by a target's `SUPPORTED_PLATFORMS` or `SDKROOT` (`None` when
+/// neither setting constrains the target to a specific family, e.g. `SDKROOT = auto` or unset).
+fn target_platform_families(
+    target: &ResolvedPbxTarget,
+) -> Option<BTreeSet<crate::pbxproj_build::platform_family::PlatformFamily>> {
+    crate::pbxproj_build::platform_family::target_settings_platform_families(&target.build_settings)
+}
+
+fn pick_by_bundle_layout<'a>(
+    candidates: &[&'a ResolvedPbxTarget],
+    is_macos_bundle_path: bool,
+    is_flat_app_path: bool,
+) -> Option<&'a ResolvedPbxTarget> {
+    use crate::pbxproj_build::platform_family::PlatformFamily;
+
+    if is_macos_bundle_path {
+        candidates.iter().copied().find(|t| {
+            target_platform_families(t).is_some_and(|fams| fams.contains(&PlatformFamily::MacOs))
+        })
+    } else if is_flat_app_path {
+        candidates
+            .iter()
+            .copied()
+            .find(|t| {
+                target_platform_families(t)
+                    .is_some_and(|fams| !fams.is_empty() && !fams.contains(&PlatformFamily::MacOs))
+            })
+            .or_else(|| {
+                candidates.iter().copied().find(|t| {
+                    target_platform_families(t)
+                        .is_some_and(|fams| fams.iter().any(|&f| f != PlatformFamily::MacOs))
+                })
+            })
+    } else {
+        None
     }
 }

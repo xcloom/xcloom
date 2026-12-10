@@ -23,7 +23,6 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 const LEGACY_GUARD_SUBDIR: &str = "sim-lease";
@@ -313,11 +312,11 @@ pub(crate) fn migrate_legacy_guard_records_locked(dir: &Path) -> usize {
     moved
 }
 
-/// Exclusive non-blocking per-UDID `flock(LOCK_EX | LOCK_NB)` on `<dir>/<UDID>.lock` (`0600`,
-/// `O_NOFOLLOW | O_CLOEXEC`): the boot mutex for one simulator.
+/// Exclusive non-blocking per-UDID lock (`std::fs::File::try_lock`) on `<dir>/<UDID>.lock`
+/// (`0600`, `O_NOFOLLOW | O_CLOEXEC`): the boot mutex for one simulator.
 #[derive(Debug)]
 pub struct SimLeaseFileLock {
-    file: fs::File,
+    _lock: xcloom_core::fs_safe::LockedFile,
     path: PathBuf,
 }
 
@@ -365,32 +364,23 @@ impl SimLeaseFileLock {
                 lock_path.display()
             );
         }
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || err.raw_os_error() == Some(libc::EAGAIN)
-            {
-                return Ok(SimLeaseLockAttempt::Busy);
-            }
-            return Err(err)
-                .with_context(|| format!("flock(LOCK_EX|LOCK_NB) on {}", lock_path.display()));
-        }
+        let Some(lock) =
+            xcloom_core::fs_safe::LockedFile::try_lock_exclusive(file).with_context(|| {
+                format!(
+                    "acquiring non-blocking exclusive lock on {}",
+                    lock_path.display()
+                )
+            })?
+        else {
+            return Ok(SimLeaseLockAttempt::Busy);
+        };
         Ok(SimLeaseLockAttempt::Acquired(Self {
-            file,
+            _lock: lock,
             path: lock_path,
         }))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-}
-
-impl Drop for SimLeaseFileLock {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
     }
 }

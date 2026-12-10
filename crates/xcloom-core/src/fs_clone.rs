@@ -7,11 +7,11 @@ use std::path::{Component, Path, PathBuf};
 /// symlinks rather than dereferenced.
 ///
 /// Returns:
-/// - `Ok(true)` when `clonefile(2)` succeeded on macOS,
-/// - `Ok(false)` on non-macOS platforms or when macOS returns `EXDEV` / `ENOTSUP`
+/// - `Ok(true)` when `clonefile(2)` succeeded on Apple platforms (macOS / iOS / visionOS),
+/// - `Ok(false)` on non-Apple platforms or when Apple platforms return `EXDEV` / `ENOTSUP`
 ///   (caller should fall back to copying),
 /// - `Err(io::Error)` on interior NUL bytes (`ErrorKind::InvalidInput`) or other OS errors.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn try_apfs_clonefile_strict(src: &Path, dst: &Path) -> io::Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -39,8 +39,8 @@ pub fn try_apfs_clonefile_strict(src: &Path, dst: &Path) -> io::Result<bool> {
     }
 }
 
-/// Non-macOS stub: APFS `clonefile(2)` is unavailable, so callers fall back to copying.
-#[cfg(not(target_os = "macos"))]
+/// Non-Apple stub: APFS `clonefile(2)` is unavailable, so callers fall back to copying.
+#[cfg(not(target_vendor = "apple"))]
 pub fn try_apfs_clonefile_strict(_src: &Path, _dst: &Path) -> io::Result<bool> {
     Ok(false)
 }
@@ -60,7 +60,7 @@ pub fn try_apfs_clonefile(src: &Path, dst: &Path) -> bool {
 /// - a distinct symlink `dst -> src` or hardlink `dst` sharing `(dev, ino)` with `src`, which
 ///   normalize to distinct paths so `clone_or_copy_entry` replaces `dst` with an independent CoW
 ///   clone instead of leaving downstream tools (`strip`/`codesign`/`chmod`) mutating CAS `src`.
-fn normalize_entry_path_nofollow(path: &Path) -> Result<PathBuf> {
+pub fn normalize_entry_path_nofollow(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -87,25 +87,38 @@ fn normalize_entry_path_nofollow(path: &Path) -> Result<PathBuf> {
         .to_path_buf();
     let mut tail = vec![leaf];
     loop {
-        if let Ok(canon_parent) = fs::canonicalize(&parent) {
-            let mut out = canon_parent;
-            for part in tail.into_iter().rev() {
-                out.push(part);
+        match fs::canonicalize(&parent) {
+            Ok(canon_parent) => {
+                let mut out = canon_parent;
+                for part in tail.into_iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
             }
-            return Ok(out);
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(part) = parent.file_name().map(|s| s.to_os_string()) else {
+                    let mut out = parent;
+                    for part in tail.into_iter().rev() {
+                        out.push(part);
+                    }
+                    return Ok(out);
+                };
+                tail.push(part);
+                parent = parent
+                    .parent()
+                    .unwrap_or_else(|| Path::new("/"))
+                    .to_path_buf();
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("canonicalizing ancestor of {}", path.display()));
+            }
         }
-        let Some(part) = parent.file_name().map(|s| s.to_os_string()) else {
-            let mut out = parent;
-            for part in tail.into_iter().rev() {
-                out.push(part);
-            }
-            return Ok(out);
-        };
-        tail.push(part);
-        parent = parent
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .to_path_buf();
     }
 }
 
@@ -176,16 +189,28 @@ pub fn sibling_temp_path(target: &Path, tag: &str) -> Result<PathBuf> {
 
 /// Move the fully assembled `staging` directory to `target`. An existing `target` is swapped out
 /// atomically (`renamex_np(RENAME_SWAP)` on macOS; rename-aside with rollback elsewhere) and only
-/// deleted once the new directory is in place. `staging` must be a sibling of `target`.
+/// deleted once the new directory is in place. `staging` must reside on the same filesystem as
+/// `target`.
+///
+/// Once the swap/rename commits `target` in place, failure to clean up the replaced old directory
+/// emits a warning rather than returning `Err`, so callers are never misled about a committed
+/// replacement. On non-macOS platforms, if both commit and rollback renames fail, the backup
+/// directory is preserved and its path is included in the returned error.
 pub fn replace_dir_with_staged(staging: &Path, target: &Path) -> Result<()> {
-    if fs::symlink_metadata(target).is_err() {
-        return fs::rename(staging, target).with_context(|| {
-            format!(
-                "moving {} into place at {}",
-                staging.display(),
-                target.display()
-            )
-        });
+    match fs::symlink_metadata(target) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return fs::rename(staging, target).with_context(|| {
+                format!(
+                    "moving {} into place at {}",
+                    staging.display(),
+                    target.display()
+                )
+            });
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting target {}", target.display()));
+        }
+        Ok(_) => {}
     }
     swap_staged_into_existing(staging, target)
 }
@@ -207,18 +232,31 @@ fn swap_staged_into_existing(staging: &Path, target: &Path) -> Result<()> {
             )
         });
     }
-    // `staging` now holds the previous directory.
-    fs::remove_dir_all(staging)
-        .with_context(|| format!("removing replaced directory {}", staging.display()))
+    // `target` now holds the new directory and `staging` holds the replaced one.
+    if let Err(err) = fs::remove_dir_all(staging) {
+        eprintln!(
+            "warning: replaced {} atomically, but removing previous directory {} failed: {err}",
+            target.display(),
+            staging.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 fn swap_staged_into_existing(staging: &Path, target: &Path) -> Result<()> {
     let backup = sibling_temp_path(target, "replaced")?;
     fs::rename(target, &backup).with_context(|| format!("moving {} aside", target.display()))?;
-    if let Err(e) = fs::rename(staging, target) {
-        let _ = fs::rename(&backup, target);
-        return Err(e).with_context(|| {
+    if let Err(commit_err) = fs::rename(staging, target) {
+        if let Err(rollback_err) = fs::rename(&backup, target) {
+            bail!(
+                "moving {} into place at {} failed ({commit_err}) and rollback failed ({rollback_err}); previous directory preserved at {}",
+                staging.display(),
+                target.display(),
+                backup.display()
+            );
+        }
+        return Err(commit_err).with_context(|| {
             format!(
                 "moving {} into place at {}",
                 staging.display(),
@@ -226,8 +264,14 @@ fn swap_staged_into_existing(staging: &Path, target: &Path) -> Result<()> {
             )
         });
     }
-    fs::remove_dir_all(&backup)
-        .with_context(|| format!("removing replaced directory {}", backup.display()))
+    if let Err(err) = fs::remove_dir_all(&backup) {
+        eprintln!(
+            "warning: replaced {}, but removing backup directory {} failed: {err}",
+            target.display(),
+            backup.display()
+        );
+    }
+    Ok(())
 }
 
 fn copy_recursive_fallback(src: &Path, dst: &Path) -> Result<()> {
@@ -390,5 +434,51 @@ mod tests {
         let _cleanup = RemoveOnDrop(rel_dst.to_path_buf());
         clone_or_copy_entry(&rel_src, rel_dst).unwrap();
         assert_eq!(fs::read(rel_dst).unwrap(), b"rel-bytes");
+    }
+
+    #[test]
+    fn normalize_entry_path_nofollow_collapses_parent_dir_and_does_not_dereference_leaf_symlink() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("Src.app");
+        fs::create_dir_all(&src).unwrap();
+
+        // Lexical `nonexistent/../Src.app` collapses to `Src.app`.
+        let via_parent = td.path().join("nonexistent/../Src.app");
+        assert_eq!(
+            normalize_entry_path_nofollow(&via_parent).unwrap(),
+            normalize_entry_path_nofollow(&src).unwrap()
+        );
+
+        // A final symlink `Link.app -> Src.app` is NOT dereferenced to `Src.app`.
+        #[cfg(unix)]
+        {
+            let link = td.path().join("Link.app");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            let norm_link = normalize_entry_path_nofollow(&link).unwrap();
+            let norm_src = normalize_entry_path_nofollow(&src).unwrap();
+            assert_ne!(norm_link, norm_src);
+            assert_eq!(
+                norm_link.file_name().and_then(|s| s.to_str()),
+                Some("Link.app")
+            );
+        }
+    }
+
+    #[test]
+    fn replace_dir_with_staged_swaps_existing_dir_atomically_from_nested_stage_dir() {
+        let td = tempfile::tempdir().unwrap();
+        let target = td.path().join("Target.app");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.txt"), b"v1").unwrap();
+
+        let stage_wrapper = td.path().join(".stage-wrapper").join("staged");
+        let staged = stage_wrapper.join("Target.app");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("new.txt"), b"v2").unwrap();
+
+        replace_dir_with_staged(&staged, &target).unwrap();
+        assert!(!target.join("old.txt").exists());
+        assert_eq!(fs::read(target.join("new.txt")).unwrap(), b"v2");
+        assert!(!staged.exists());
     }
 }

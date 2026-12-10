@@ -6,8 +6,6 @@ use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -246,6 +244,13 @@ fn ensure_secure_lock_parent_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Acquire a non-blocking exclusive advisory lock on `lock_path` and return the raw locked
+/// `fs::File` (or `Ok(None)` when another holder already owns the lock).
+///
+/// Intentional exception to [`crate::fs_safe::LockedFile`]: the returned handle is intentionally
+/// kept locked across parent `Drop` / `into_detached_pid` because the same open file description
+/// is inherited by the parent-death watchdog process; calling `unlock_file` from the parent would
+/// prematurely release the watchdog's lock.
 #[cfg(unix)]
 pub(super) fn acquire_watchdog_flock(lock_path: &Path) -> Result<Option<fs::File>> {
     if let Some(dir) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -268,15 +273,13 @@ pub(super) fn acquire_watchdog_flock(lock_path: &Path) -> Result<Option<fs::File
             lock_path.display()
         );
     }
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            return Ok(None);
-        }
-        return Err(err)
-            .with_context(|| format!("flock(LOCK_EX|LOCK_NB) on {}", lock_path.display()));
+    if !crate::fs_safe::try_lock_file_exclusive(&file).with_context(|| {
+        format!(
+            "acquiring non-blocking exclusive lock on {}",
+            lock_path.display()
+        )
+    })? {
+        return Ok(None);
     }
     Ok(Some(file))
 }

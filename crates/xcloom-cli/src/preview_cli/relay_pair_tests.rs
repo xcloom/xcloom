@@ -12,9 +12,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use xcloom_core::plist_ext::{read_plist_preserving_format, write_plist_with_format, PlistFormat};
-use xcloom_pack::ota::pair_claim_id_problem;
+use xcloom_pack::ota::{pair_claim_id_problem, RuntimeDylibInjection};
 use xcloom_sign::der_cms::{build_self_signed_x509_cert_der, CodeSignPrivateKey};
 use xcloom_sim::EdgeTunnelPairPayload;
+
+/// Fixture dylibs in place of the compiled default runtime on this test's thread, until dropped.
+struct FixtureRuntime;
+
+impl FixtureRuntime {
+    fn install(dylibs: Vec<RuntimeDylibInjection>) -> Self {
+        crate::preview_cli::repackage::FIXTURE_RUNTIME_DYLIBS
+            .with(|f| *f.borrow_mut() = Some(dylibs));
+        Self
+    }
+}
+
+impl Drop for FixtureRuntime {
+    fn drop(&mut self) {
+        crate::preview_cli::repackage::FIXTURE_RUNTIME_DYLIBS.with(|f| *f.borrow_mut() = None);
+    }
+}
 
 /// A pairing link built the way `xcloom preview` builds it.
 fn pairing_link(relay: &str) -> String {
@@ -715,12 +732,31 @@ struct MockRelay {
 #[tokio::test]
 async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
     let td = tempfile::tempdir().unwrap();
+    let cache_dir = td.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let mut _env = xcloom_test_support::EnvGuard::new();
+    _env.set("XCLOOM_LOCAL_CACHE_DIR", &cache_dir)
+        .set("XCLOOM_CACHE_DIR", &cache_dir);
     let app_dir = td.path().join("PairDemo.app");
     fs::create_dir_all(&app_dir).unwrap();
     let macho = synth_test_macho_arm64();
     fs::write(app_dir.join("PairDemo"), &macho).unwrap();
-    let rt_dylib = td.path().join("libXCLoomRuntime.dylib");
+    let rt_dylib = td.path().join("libXCLoomHotKernel.dylib");
     fs::write(&rt_dylib, &macho).unwrap();
+    // The default runtime (kernel and overlay) stands in for the compiled pair on this thread;
+    // only the overlay has the Pair with Mac sheet that takes a code.
+    let overlay_dylib = td.path().join("libXCLoomDevOverlay.dylib");
+    fs::write(&overlay_dylib, &macho).unwrap();
+    let _fixture_runtime = FixtureRuntime::install(vec![
+        RuntimeDylibInjection {
+            source: rt_dylib.clone(),
+            bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.into(),
+        },
+        RuntimeDylibInjection {
+            source: overlay_dylib,
+            bundle_filename: xcloom_sim::XCLOOM_DEV_OVERLAY_DYLIB_NAME.into(),
+        },
+    ]);
     let mut pl = Dictionary::new();
     for (k, v) in [
         ("CFBundleExecutable", "PairDemo"),
@@ -820,7 +856,7 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         cert: Some(cert_path),
         key: Some(key_path),
         profile: Some(prof_path),
-        runtime_dylib: Some(rt_dylib),
+        runtime_dylib: None,
         tunnel: "relay".into(),
         relay_url: Some("https://relay.example.com/".into()),
         relay_token: Some("create-tok".into()),
@@ -847,11 +883,20 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
     mock.pair_code_ok
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
+    let poll_watcher = crate::preview_live::LiveWatcherSpec {
+        poll_interval: Some(std::time::Duration::from_millis(20)),
+    };
+
     // MCP call: the code is registered (the run's claim and this Mac's host slot) and handed to
     // the agent, and the live session keeps running in the background until `stop`.
-    let rep = crate::preview_cli::session::execute_preview_internal(&opts, true, Some(&origin))
-        .await
-        .expect("relay --live preview publishes");
+    let rep = crate::preview_cli::session::execute_preview_internal_with_watcher(
+        &opts,
+        true,
+        Some(&origin),
+        poll_watcher,
+    )
+    .await
+    .expect("relay --live preview publishes");
     let first_puts = mock.puts.lock().unwrap().clone();
     let stop = |r: &Value| {
         let token = r["stop"]["token"].as_str().unwrap().to_string();
@@ -868,9 +913,14 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
     let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(last["event"], json!("summary"), "{log}");
     assert_eq!(last["schema_version"], json!(1), "{log}");
-    let again = crate::preview_cli::session::execute_preview_internal(&opts, true, Some(&origin))
-        .await
-        .expect("second run publishes");
+    let again = crate::preview_cli::session::execute_preview_internal_with_watcher(
+        &opts,
+        true,
+        Some(&origin),
+        poll_watcher,
+    )
+    .await
+    .expect("second run publishes");
     assert_ne!(
         again["pair_claim_id"], rep["pair_claim_id"],
         "every run builds a new app with a new claim id"
@@ -886,12 +936,12 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
     assert_eq!(rep["live_running"], json!(true));
     assert_eq!(rep["room_id"], json!("rm_pairdemo01"));
     let artifacts = PathBuf::from(rep["artifacts_dir"].as_str().unwrap());
+    // Under the cache root, never inside the repository (v8 §4.1).
     assert_eq!(
         artifacts,
-        fs::canonicalize(&repo)
-            .unwrap()
-            .join(".xcloom/preview-artifacts")
+        crate::preview_live::default_artifacts_dir(&repo).unwrap()
     );
+    assert!(!artifacts.starts_with(fs::canonicalize(&repo).unwrap()));
     assert_eq!(
         PathBuf::from(rep["events_file"].as_str().unwrap()),
         artifacts.join("events.jsonl")
@@ -909,7 +959,54 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
         "{busy:#}"
     );
     stop(&again).await;
+
+    // An explicit `--runtime-dylib` is the kernel alone, which has no Pair with Mac sheet: the
+    // run registers no code and the app carries no claim id and no camera or microphone usage
+    // description.
+    let posts_before = *mock.pair_code_posts.lock().unwrap();
+    let kernel_only = PreviewOptions {
+        runtime_dylib: Some(rt_dylib.clone()),
+        ..opts.clone()
+    };
+    let bare = crate::preview_cli::session::execute_preview_internal_with_watcher(
+        &kernel_only,
+        true,
+        Some(&origin),
+        poll_watcher,
+    )
+    .await
+    .expect("a kernel-only relay --live preview publishes");
+    assert!(
+        bare["pair_claim_id"].is_null() && bare["pair_code"].is_null(),
+        "{bare}"
+    );
+    assert_eq!(*mock.pair_code_posts.lock().unwrap(), posts_before);
+    let bare_ipa = mock.puts.lock().unwrap()["app.ipa"].1.clone();
+    stop(&bare).await;
     srv.abort();
+    let bare_dir = td.path().join("check-kernel-only");
+    fs::create_dir_all(&bare_dir).unwrap();
+    fs::write(bare_dir.join("uploaded.ipa"), bare_ipa).unwrap();
+    let bare_app =
+        crate::ota_cli::unpack_ipa_for_ota(&bare_dir.join("uploaded.ipa"), &bare_dir.join("out"))
+            .unwrap();
+    assert!(bare_app
+        .join("Frameworks/libXCLoomHotKernel.dylib")
+        .is_file());
+    assert!(!bare_app
+        .join("Frameworks/libXCLoomDevOverlay.dylib")
+        .exists());
+    let (bare_info, _) = read_plist_preserving_format(&bare_app.join("Info.plist")).unwrap();
+    for absent in [
+        "XCLoomPairClaimId",
+        "NSCameraUsageDescription",
+        "NSMicrophoneUsageDescription",
+    ] {
+        assert!(
+            bare_info.get(absent).is_none(),
+            "kernel-only app has {absent}"
+        );
+    }
 
     let claim_id = rep["pair_claim_id"]
         .as_str()
@@ -932,6 +1029,9 @@ async fn relay_live_dev_bundle_carries_relay_keys_and_no_pairing_secrets() {
     let unpacked =
         crate::ota_cli::unpack_ipa_for_ota(&check.join("uploaded.ipa"), &check.join("out"))
             .unwrap();
+    assert!(unpacked
+        .join("Frameworks/libXCLoomDevOverlay.dylib")
+        .is_file());
     let (info, _) = read_plist_preserving_format(&unpacked.join("Info.plist")).unwrap();
     let s = |k: &str| {
         info.get(k)

@@ -664,28 +664,32 @@ pub(crate) fn detect_custom_configuration_for_init(
     container_path: &Path,
     scheme: &str,
 ) -> Option<Value> {
-    let cfgs =
-        xcloom_direct::xcscheme::resolve_scheme_build_configurations(container_path, scheme, None);
+    let confine_root = container_path.parent();
+    let cfgs = xcloom_direct::xcscheme::resolve_scheme_build_configurations(
+        container_path,
+        scheme,
+        confine_root,
+    );
     let launch_cfg = xcloom_direct::xcscheme::resolve_scheme_default_configuration(
         container_path,
         Some(scheme),
         false,
         false,
-        None,
+        confine_root,
     );
     let test_cfg = xcloom_direct::xcscheme::resolve_scheme_default_configuration(
         container_path,
         Some(scheme),
         true,
         false,
-        None,
+        confine_root,
     );
     let archive_cfg = xcloom_direct::xcscheme::resolve_scheme_default_configuration(
         container_path,
         Some(scheme),
         false,
         true,
-        None,
+        confine_root,
     );
 
     let custom_launch = launch_cfg

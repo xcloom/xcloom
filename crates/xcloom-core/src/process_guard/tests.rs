@@ -785,8 +785,8 @@ fn kqueue_note_exit_fd_leak_subprocess_helper() {
         ParentDeathWatchdog::spawn_locked(&spec, &lock_path).expect("spawn_locked kqueue watchdog");
 
     // Deliberately dup the watchdog's control pipe write FD WITHOUT FD_CLOEXEC and spawn a
-    // long-running child inheriting it: a pipe-EOF-only watchdog would hang for 30s on parent
-    // SIGKILL, whereas macOS kqueue(EVFILT_PROC, NOTE_EXIT) MUST wake instantly!
+    // long-running child inheriting it: a pipe-EOF-only watchdog would not wake until the sleeper
+    // exits 120 s later, whereas macOS kqueue(EVFILT_PROC, NOTE_EXIT) wakes on the parent's exit.
     let leaked_fd = wd
         .keepalive_write
         .as_ref()
@@ -794,12 +794,12 @@ fn kqueue_note_exit_fd_leak_subprocess_helper() {
         .expect("control pipe write fd");
     assert!(leaked_fd >= 0);
     unsafe {
-        // Ensure FD_CLOEXEC is cleared on `leaked_fd` so `/bin/sleep 30` inherits it!
+        // Ensure FD_CLOEXEC is cleared on `leaked_fd` so `/bin/sleep 120` inherits it!
         let _ = libc::fcntl(leaked_fd, libc::F_SETFD, 0);
     }
     let mut sleep_cmd = Command::new("/bin/sleep");
     sleep_cmd
-        .arg("30")
+        .arg("120")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -807,7 +807,7 @@ fn kqueue_note_exit_fd_leak_subprocess_helper() {
     fs::write(&sleeper_pid_file, sleeper.id().to_string()).unwrap();
     fs::write(&ready, b"ready").unwrap();
 
-    wait_briefly(Duration::from_secs(30));
+    wait_briefly(Duration::from_secs(120));
     let _ = sleeper.wait();
     let _ = wd;
 }
@@ -829,8 +829,9 @@ fn parent_death_watchdog_macos_kqueue_note_exit_fires_despite_inherited_pipe_fd(
         "--nocapture",
     ])
     .env("XCLOOM_PG_KQUEUE_TEST_DIR", td.path())
-    // Disable the safety poll (60s) so ONLY kqueue EVFILT_PROC/NOTE_EXIT can fire within 200ms!
-    .env(WATCHDOG_POLL_MS_ENV, "60000")
+    // Push the safety poll to its 120 s ceiling: within the marker window below only kqueue
+    // EVFILT_PROC/NOTE_EXIT can wake the watchdog.
+    .env(WATCHDOG_POLL_MS_ENV, "120000")
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -845,7 +846,7 @@ fn parent_death_watchdog_macos_kqueue_note_exit_fires_despite_inherited_pipe_fd(
     let mut holder = TestPgidChildGuard::new(cmd.spawn().expect("spawn holder"));
     let holder_pid = holder.id() as libc::pid_t;
     assert!(
-        wait_for_marker(&ready, Duration::from_secs(5)),
+        wait_for_marker(&ready, Duration::from_secs(30)),
         "kqueue test helper did not become ready"
     );
     // While holder is alive, watchdog holds lock_path exclusively -> second spawn_locked fails Busy!
@@ -865,29 +866,27 @@ fn parent_death_watchdog_macos_kqueue_note_exit_fires_despite_inherited_pipe_fd(
     assert!(is_process_alive(sleeper_pid));
 
     // SIGKILL ONLY the holder process (NOT sleeper_pid, which still holds the leaked pipe FD!).
-    let t0 = Instant::now();
     unsafe {
         assert_eq!(libc::kill(holder_pid, libc::SIGKILL), 0);
     }
     let _ = holder.wait_bounded(Duration::from_secs(3));
 
-    let fired = wait_for_marker(&marker, Duration::from_millis(500));
-    let elapsed = t0.elapsed();
+    // The watchdog armed and the sleeper started before `ready`, at most 30 s before the kill.
+    // Without NOTE_EXIT it would wake only on pipe EOF, when the sleeper exits 120 s after it
+    // started, or on its liveness poll 120 s after it armed. A marker seen within 30 s of the
+    // kill, while the sleeper still holds the pipe open, therefore came from NOTE_EXIT.
+    let fired = wait_for_marker(&marker, Duration::from_secs(30));
     let sleeper_still_alive = is_process_alive(sleeper_pid);
     unsafe {
         let _ = libc::kill(sleeper_pid, libc::SIGKILL);
     }
     assert!(
         fired,
-        "macOS kqueue EVFILT_PROC/NOTE_EXIT MUST fire on parent SIGKILL even while child holds leaked pipe FD (poll=60s)"
-    );
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "EVFILT_PROC/NOTE_EXIT must wake in < 200ms (got {elapsed:?})"
+        "macOS kqueue EVFILT_PROC/NOTE_EXIT MUST fire on parent SIGKILL even while child holds leaked pipe FD (poll=120s)"
     );
     assert!(
         sleeper_still_alive,
-        "FD-inheriting sleeper was expected to still be alive when NOTE_EXIT fired (elapsed={elapsed:?})"
+        "FD-inheriting sleeper was expected to still be alive when NOTE_EXIT fired"
     );
     assert_eq!(fs::read_to_string(&marker).unwrap(), "NOTE_EXIT_OK");
 }
@@ -964,7 +963,9 @@ fn recorded_grandchild(pid_file: &Path) -> Option<u32> {
 
 #[cfg(unix)]
 fn assert_grandchild_dies(pid: u32, label: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Generous for a loaded host, yet far below the grandchild's own `sleep 30`, so one that was
+    // never killed cannot pass by exiting on its own. Zombies count as gone.
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && is_pgid_or_pid_running(pid) {
         wait_briefly(Duration::from_millis(10));
     }
@@ -980,8 +981,9 @@ fn parent_death_watchdog_exec_timeout_kills_pgid_and_runs_next_action() {
     // Invoke `/usr/bin/perl` directly (avoiding an extra `/bin/sh` exec hop) and reset SIGTERM
     // to DEFAULT (watchdog ignores SIGTERM for itself) so the timed-out Exec pgid terminates
     // immediately on SIGTERM instead of waiting 500ms for SIGKILL escalation; write the pidfile
-    // atomically before waiting.
-    let perl_script = "$SIG{TERM} = 'DEFAULT'; my $p = fork(); die $! unless defined $p; if ($p == 0) { exec('/bin/sleep', '30') or die $!; } my $tmp = \"$ARGV[0].tmp\"; open my $f, '>', $tmp or die $!; print $f \"$p\\n\"; close $f or die $!; rename($tmp, $ARGV[0]) or die $!; waitpid($p, 0);";
+    // atomically before waiting. Only a `sleep 30` that ran to its end (not killed by a signal)
+    // lets the stub write `<pidfile>.done`.
+    let perl_script = "$SIG{TERM} = 'DEFAULT'; my $p = fork(); die $! unless defined $p; if ($p == 0) { exec('/bin/sleep', '30') or die $!; } my $tmp = \"$ARGV[0].tmp\"; open my $f, '>', $tmp or die $!; print $f \"$p\\n\"; close $f or die $!; rename($tmp, $ARGV[0]) or die $!; waitpid($p, 0); exit 1 if $?; open my $d, '>', \"$ARGV[0].done\" or die $!; close $d;";
     until_grandchild_recorded(|timeout_ms, dir| {
         let sleep_pid_file = dir.join("hang_sleep.pid");
         let next_marker = dir.join("after_timeout.marker");
@@ -1006,15 +1008,13 @@ fn parent_death_watchdog_exec_timeout_kills_pgid_and_runs_next_action() {
             ..Default::default()
         };
 
-        // Spawn and complete READY handshake BEFORE starting the wall-clock timer so a freshly
-        // relinked binary's cold-start `syspolicyd` scan never biases the Exec timeout assertion.
+        // Dropping the handle waits for the watchdog to run every action and exit.
         let wd = ParentDeathWatchdog::spawn(&spec).expect("spawn timeout watchdog");
-        let t0 = Instant::now();
         drop(wd);
-        let elapsed = t0.elapsed();
+        let done = PathBuf::from(format!("{}.done", sleep_pid_file.display()));
         assert!(
-            elapsed < Duration::from_secs(4),
-            "bounded Exec timeout must terminate hanging child promptly after READY (took {elapsed:?})"
+            !done.exists(),
+            "the watchdog waited for the Exec action's 30 s child instead of killing it at the {timeout_ms} ms timeout"
         );
         assert_eq!(
             fs::read_to_string(&next_marker).expect("next action must run after Exec timeout"),

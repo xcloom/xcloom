@@ -104,11 +104,13 @@ fn build_swift_sourcekit_options_from_hot_entry(
     let mut seen_mm: BTreeSet<String> = BTreeSet::new();
 
     // 1. Copy recorded `base_flags` from Direct Engine (preserving macro plugins, xcframework
-    //    flags, language mode, concurrency flags, C++ interop, custom -Xcc/-D flags, etc.)
-    //    while stripping codegen/output driver flags unsuitable for SourceKit-LSP.
+    //    flags, language mode, concurrency flags, C++ interop, custom -Xcc/-D flags, and
+    //    user-supplied `-vfsoverlay` overlays) while stripping XCLoom-managed `-vfsoverlay` /
+    //    `-ivfsoverlay` overlays and codegen/output driver flags unsuitable for SourceKit-LSP.
+    let cleaned_base_flags = crate::direct_macos::strip_xcloom_vfsoverlay_argv(&entry.base_flags);
     let mut i = 0usize;
-    while i < entry.base_flags.len() {
-        let tok = &entry.base_flags[i];
+    while i < cleaned_base_flags.len() {
+        let tok = &cleaned_base_flags[i];
         match tok.as_str() {
             "-whole-module-optimization"
             | "-wmo"
@@ -132,7 +134,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
             }
             "-sdk" => {
                 has_sdk = true;
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     opts.push("-sdk".into());
                     opts.push(v.clone());
                     i += 2;
@@ -141,7 +143,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
             }
             "-target" => {
                 has_target = true;
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     opts.push("-target".into());
                     opts.push(v.clone());
                     i += 2;
@@ -150,7 +152,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
             }
             "-module-name" => {
                 has_module_name = true;
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     opts.push("-module-name".into());
                     opts.push(v.clone());
                     i += 2;
@@ -158,7 +160,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
                 }
             }
             "-I" => {
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     let rw = rewrite_wt_relative_token(v, hot_source_root);
                     if seen_inc.insert(rw.clone()) {
                         opts.push("-I".into());
@@ -169,7 +171,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
                 }
             }
             "-F" => {
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     let rw = rewrite_wt_relative_token(v, hot_source_root);
                     if seen_fw.insert(rw.clone()) {
                         opts.push("-F".into());
@@ -180,7 +182,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
                 }
             }
             "-Xcc" => {
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     let rw = rewrite_wt_relative_token(v, hot_source_root);
                     if let Some(mm) = rw.strip_prefix("-fmodule-map-file=") {
                         if seen_mm.insert(mm.to_string()) {
@@ -202,7 +204,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
             }
             "-import-objc-header" => {
                 has_bridging_header = true;
-                if let Some(v) = entry.base_flags.get(i + 1) {
+                if let Some(v) = cleaned_base_flags.get(i + 1) {
                     let rw = rewrite_wt_relative_token(v, hot_source_root);
                     opts.push("-import-objc-header".into());
                     opts.push(rw);
@@ -236,8 +238,13 @@ fn build_swift_sourcekit_options_from_hot_entry(
     }
 
     // 2. Append recorded `header_and_bridge_args` & `dep_search_args` with `../.wt` rewritten to
-    //    absolute paths under `hot_source_root`.
-    for slice in [&entry.header_and_bridge_args, &entry.dep_search_args] {
+    //    absolute paths under `hot_source_root` (stripping any `-vfsoverlay` / `-ivfsoverlay`
+    //    defensively so `sourcekit-lsp` never sees shadow overlay paths).
+    let cleaned_header_args =
+        crate::direct_macos::strip_xcloom_vfsoverlay_argv(&entry.header_and_bridge_args);
+    let cleaned_dep_args =
+        crate::direct_macos::strip_xcloom_vfsoverlay_argv(&entry.dep_search_args);
+    for slice in [&cleaned_header_args, &cleaned_dep_args] {
         let mut j = 0usize;
         while j < slice.len() {
             let tok = &slice[j];
@@ -657,8 +664,11 @@ fn build_clang_sourcekit_options(
                 }
             }
         }
-        // Extract `-Xcc <flag>` items from recorded Swift `base_flags` / `dep_search_args`.
-        for slice in [&he.base_flags, &he.dep_search_args] {
+        // Extract `-Xcc <flag>` items from recorded Swift `base_flags` / `dep_search_args`,
+        // stripping any `-vfsoverlay` / `-Xcc -ivfsoverlay` flags via the canonical helper first.
+        let cleaned_base = crate::direct_macos::strip_xcloom_vfsoverlay_argv(&he.base_flags);
+        let cleaned_dep = crate::direct_macos::strip_xcloom_vfsoverlay_argv(&he.dep_search_args);
+        for slice in [&cleaned_base, &cleaned_dep] {
             let mut i = 0usize;
             while i + 1 < slice.len() {
                 if slice[i] == "-Xcc" {

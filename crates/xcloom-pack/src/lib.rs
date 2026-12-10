@@ -1,10 +1,15 @@
 pub mod archive;
+pub mod archive_parity;
 pub mod diff_oracle;
+pub mod generation_store;
 pub mod ipa;
 pub mod live_preview;
 pub mod ota;
 pub mod preflight;
+pub mod resource_patch;
+pub mod verify_parity;
 pub mod zip_parallel;
+pub mod zstd_patch;
 
 pub use archive::{
     assemble_and_stamp_archive, assemble_and_stamp_archive_from_products,
@@ -13,10 +18,27 @@ pub use archive::{
     write_xcloom_archive_sentinel, AssembleArchiveOptions, AssembleResult, XcloomArchiveSentinel,
     XCLOOM_ARCHIVE_SENTINEL,
 };
+pub use archive_parity::{
+    baseline_from_self_diff_mismatches, compare_assets_car, compare_assets_car_bytes,
+    compare_post_strip_symbolication, compute_archive_self_diff_baseline, parse_atos_inline_output,
+    symbol_frames_match, ArchiveSelfDiffBaseline, AssetsCarParityReport, BinarySymbolicationCheck,
+    SymbolProbeResult, SymbolicationFrame, SymbolicationParityOptions, SymbolicationParityReport,
+    MAX_ASSETS_CAR_COMPARE_BYTES,
+};
 pub use diff_oracle::{
     diff_ipas, diff_xcarchives, unpack_ipa_confined, unpack_ipa_confined_with_limits,
     ArchiveDiffMismatch, ArchiveDiffOptions, ArchiveDiffReport, NormalizedDifference,
     NORMALIZATION_RULES,
+};
+pub use generation_store::{
+    build_golden_vector_suite, golden_vector_suite_json, plan_cold_launch, plan_gc,
+    plan_mark_healthy, plan_replay_truncate, ColdLaunchDecision, ColdLaunchInput,
+    ColdLaunchOutcome, GcPlan, GcQuota, GenerationManifest, GenerationPatchLink,
+    GenerationStoreError, GoldenStoreConstants, GoldenVectorSuite, HeadLoadState, HeadState,
+    ManifestInventoryEntry, ReplayTruncateDecision, ReplayTruncateInput, ReplayTruncateOutcome,
+    RollbackStage, StoreInventory, DEFAULT_MAX_CRASHES_BEFORE_ROLLBACK,
+    DEFAULT_MAX_RETAINED_GENERATIONS, DEFAULT_MAX_STORE_BYTES, GENERATION_STORE_SCHEMA_VERSION,
+    GEN_ZERO, MAX_PATCH_SHAS_PER_GENERATION,
 };
 pub use ipa::{
     has_local_codesign_identity, pack_ipa_from_archive, pack_ipa_from_archive_with_asc,
@@ -48,6 +70,23 @@ pub use preflight::{
     PreflightReport, PrivacyApiCategory, MAX_252_WALK_DEPTH, MAX_252_WALK_VISITED,
     MAX_DEFLATE_EXPANSION_RATIO, MAX_PREFLIGHT_IPA_ENTRIES, MAX_PREFLIGHT_SINGLE_ENTRY_BYTES,
     MAX_PREFLIGHT_TOTAL_EXTRACTED_BYTES, PREFLIGHT_SCOPE_NOTE, SCOPE_252,
+};
+pub use resource_patch::{
+    build_resource_patch_dir, build_resource_patch_golden_suite, classify_resource_change,
+    classify_resource_changes, compile_subset_with_xcloom_car, read_and_verify_resource_patch_dir,
+    resolve_asset_compiled_name, resource_patch_golden_suite_json, stage_minimal_xcassets_subset,
+    validate_baseline_code_uuid, validate_compiled_asset_name, validate_localized_key,
+    xcstrings_edit_touches_source_language, xcstrings_extract_locales, BlockingResourceChange,
+    GoldenAllowlistCase, GoldenResourceManifestCase, GoldenResourcePatchConstants,
+    HotResourceTarget, LocalizedPatchScope, LocalizedTableFormat, NonHotReloadableReason,
+    ResourceBatchDecision, ResourceChangeInput, ResourceEntryKind, ResourceHotDecision,
+    ResourcePatchAssetChange, ResourcePatchBuildOutput, ResourcePatchBuildRequest,
+    ResourcePatchEntry, ResourcePatchError, ResourcePatchErrorKind, ResourcePatchGoldenSuite,
+    ResourcePatchLprojChange, ResourcePatchManifest, ResourcePatchXcStringsChange,
+    ResourceRoutingKey, ResourceTombstone, StagedAssetSet, GOLDEN_BASELINE_CODE_UUID,
+    MAX_LOCALIZED_KEY_BYTES, MAX_RESOURCE_PATCH_ENTRIES, MAX_RESOURCE_PATCH_FILES,
+    MAX_RESOURCE_PATCH_FILE_BYTES, MAX_RESOURCE_PATCH_MANIFEST_BYTES,
+    MAX_RESOURCE_PATCH_TOMBSTONES, RESOURCE_PATCH_SCHEMA_VERSION,
 };
 pub use zip_parallel::{
     pack_directory_to_ipa_zip, pack_directory_to_ipa_zip_with_options, PackZipOptions,

@@ -6,7 +6,6 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use xcloom_core::plist_ext::read_plist_preserving_format;
 
 const MH_MAGIC: u32 = 0xfeed_face;
 const MH_CIGAM: u32 = 0xcefa_edfe;
@@ -282,39 +281,25 @@ pub(crate) fn scan_macho_file_swift_tx_slots(
     Ok((tx_count, swift_count, sample_tx))
 }
 
-pub(crate) fn resolve_app_bundle_executable(app_dir: &Path) -> Result<PathBuf> {
-    let info_plist = app_dir.join("Info.plist");
-    if info_plist.is_file()
-        && let Ok((dict, _)) = read_plist_preserving_format(&info_plist)
-        && let Some(exec_name) = dict
-            .get("CFBundleExecutable")
-            .and_then(|v| v.as_string())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let candidate = app_dir.join(exec_name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Some(stem) = app_dir.file_stem().and_then(|s| s.to_str()) {
-        let candidate = app_dir.join(stem);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!(
-        "could not locate main Mach-O executable inside app bundle {}",
-        app_dir.display()
-    )
-}
-
-/// Inspect an `.app` bundle's main executable (and embedded user frameworks if the main binary has
-/// 0 `TX` slots) to determine whether Swift hot-reload dynamic-replacement `TX` slots are present.
+/// Inspect an `.app` bundle's active code image (`SingleBinary`, Xcode `<Exec>.debug.dylib`
+/// companion, or `XcloomTwoLayer` code dylib, plus the launch executable and embedded user
+/// frameworks if still 0 `TX` slots) to determine whether Swift hot-reload dynamic-replacement
+/// `TX` slots are present.
 pub(crate) fn inspect_app_bundle_swift_tx_slots(app_dir: &Path) -> Result<HostBinaryTxCheck> {
-    let executable_path = resolve_app_bundle_executable(app_dir)?;
+    let observed = xcloom_core::macho::observe_app_layout(app_dir)?;
+    let executable_path = observed.code_image_path.clone();
     let (mut tx_symbol_count, mut swift_symbol_count, mut sample_tx_symbol) =
-        scan_macho_file_swift_tx_slots(&executable_path)?;
+        scan_macho_file_swift_tx_slots(&observed.code_image_path)?;
+
+    if tx_symbol_count == 0 && observed.launch_executable_path != observed.code_image_path {
+        let (launch_tx, launch_swift, launch_sample) =
+            scan_macho_file_swift_tx_slots(&observed.launch_executable_path)?;
+        tx_symbol_count = tx_symbol_count.saturating_add(launch_tx);
+        swift_symbol_count = swift_symbol_count.saturating_add(launch_swift);
+        if sample_tx_symbol.is_none() {
+            sample_tx_symbol = launch_sample;
+        }
+    }
 
     if tx_symbol_count == 0 {
         let frameworks_dir = app_dir.join("Frameworks");
@@ -482,6 +467,106 @@ mod tests {
         assert!(
             warning.contains("xcloom preview --live --repo"),
             "{warning}"
+        );
+    }
+
+    #[test]
+    fn scans_debug_dylib_companion_for_swift_tx_slots() {
+        let td = tempfile::tempdir().unwrap();
+        let app = td.path().join("DebugDylibApp.app");
+        fs::create_dir_all(&app).unwrap();
+        let plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\"><dict>\n\
+             <key>CFBundleExecutable</key><string>DebugDylibApp</string>\n\
+             <key>CFBundleIdentifier</key><string>com.example.DebugDylibApp</string>\n\
+             </dict></plist>\n";
+        fs::write(app.join("Info.plist"), plist_xml).unwrap();
+
+        // Tiny stub executable with 0 Swift symbols that loads @rpath/DebugDylibApp.debug.dylib.
+        let mut stub_padded = vec![0u8; 0x2000];
+        stub_padded[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        stub_padded[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        stub_padded[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        stub_padded[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        stub_padded[20..24].copy_from_slice(&152u32.to_le_bytes()); // LC_SEGMENT_64 (__TEXT)
+        let c0 = 32usize;
+        stub_padded[c0..c0 + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        stub_padded[c0 + 4..c0 + 8].copy_from_slice(&152u32.to_le_bytes());
+        stub_padded[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
+        stub_padded[c0 + 32..c0 + 40].copy_from_slice(&0x2000u64.to_le_bytes());
+        stub_padded[c0 + 48..c0 + 56].copy_from_slice(&0x2000u64.to_le_bytes());
+        stub_padded[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
+        let s0 = c0 + 72;
+        stub_padded[s0..s0 + 6].copy_from_slice(b"__text");
+        stub_padded[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        stub_padded[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
+        stub_padded[s0 + 48..s0 + 52].copy_from_slice(&0x1000u32.to_le_bytes());
+        let stub = xcloom_core::macho::inject_lc_load_dylib(
+            &stub_padded,
+            "@rpath/DebugDylibApp.debug.dylib",
+        )
+        .unwrap();
+        fs::write(app.join("DebugDylibApp"), &stub).unwrap();
+
+        let debug_dylib = synthetic_macho64_with_symbols(&[
+            "_$s13DebugDylibApp11ContentViewV4bodyQrvg",
+            "_$s13DebugDylibApp11ContentViewV4bodyQrvgTX",
+        ]);
+        fs::write(app.join("DebugDylibApp.debug.dylib"), &debug_dylib).unwrap();
+
+        let check = inspect_app_bundle_swift_tx_slots(&app).unwrap();
+        assert!(
+            check.has_swift_tx_slots,
+            "expected TX slots from .debug.dylib companion: {check:?}"
+        );
+        assert_eq!(check.tx_symbol_count, 1);
+        assert_eq!(check.swift_symbol_count, 2);
+        assert_eq!(
+            check.sample_tx_symbol.as_deref(),
+            Some("_$s13DebugDylibApp11ContentViewV4bodyQrvgTX")
+        );
+
+        // Missing linked `.debug.dylib` companion must fail closed instead of silently reporting 0 TX slots.
+        fs::remove_file(app.join("DebugDylibApp.debug.dylib")).unwrap();
+        let err = inspect_app_bundle_swift_tx_slots(&app)
+            .expect_err("missing linked debug dylib companion must fail closed");
+        assert!(
+            matches!(
+                err.downcast_ref::<xcloom_core::macho::CodeIdentityError>(),
+                Some(xcloom_core::macho::CodeIdentityError::MissingDebugDylibCompanion(_))
+            ),
+            "expected MissingDebugDylibCompanion, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn scans_two_layer_code_dylib_for_swift_tx_slots() {
+        let td = tempfile::tempdir().unwrap();
+        let app = td.path().join("TwoLayerTxApp.app");
+        fs::create_dir_all(app.join("Frameworks")).unwrap();
+        let plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\"><dict>\n\
+             <key>CFBundleExecutable</key><string>TwoLayerTxApp</string>\n\
+             <key>CFBundleIdentifier</key><string>com.example.TwoLayerTxApp</string>\n\
+             <key>XCLoomCodeDylibRelPath</key><string>Frameworks/libXCLoomAppCode.dylib</string>\n\
+             </dict></plist>\n";
+        fs::write(app.join("Info.plist"), plist_xml).unwrap();
+        let stub = synthetic_macho64_with_symbols(&["_main"]);
+        let code_dylib = synthetic_macho64_with_symbols(&[
+            "_$s13TwoLayerTxApp11ContentViewV4bodyQrvg",
+            "_$s13TwoLayerTxApp11ContentViewV4bodyQrvgTX",
+        ]);
+        fs::write(app.join("TwoLayerTxApp"), &stub).unwrap();
+        fs::write(app.join("Frameworks/libXCLoomAppCode.dylib"), &code_dylib).unwrap();
+
+        let check = inspect_app_bundle_swift_tx_slots(&app).unwrap();
+        assert!(check.has_swift_tx_slots);
+        assert_eq!(check.tx_symbol_count, 1);
+        assert_eq!(
+            check.executable_path,
+            app.join("Frameworks/libXCLoomAppCode.dylib")
         );
     }
 }

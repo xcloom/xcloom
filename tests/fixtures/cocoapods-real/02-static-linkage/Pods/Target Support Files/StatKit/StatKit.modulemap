@@ -1,0 +1,6 @@
+framework module StatKit {
+  umbrella header "StatKit-umbrella.h"
+
+  export *
+  module * { export * }
+}

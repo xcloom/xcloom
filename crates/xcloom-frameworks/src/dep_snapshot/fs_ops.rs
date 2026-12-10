@@ -10,15 +10,11 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub(super) struct KeyLockGuard {
-    #[cfg(unix)]
-    file: fs::File,
+    _lock: xcloom_core::fs_safe::LockedFile,
 }
 
 impl KeyLockGuard {
-    #[cfg(unix)]
     pub(super) fn acquire(lock_path: &Path, exclusive: bool) -> Result<Self, SnapshotError> {
-        use std::os::unix::io::AsRawFd;
-
         let file = fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -26,28 +22,16 @@ impl KeyLockGuard {
             .truncate(false)
             .open(lock_path)
             .map_err(|s| io_err(lock_path, s))?;
-        let op = if exclusive {
-            libc::LOCK_EX
+        let lock = if exclusive {
+            xcloom_core::fs_safe::LockedFile::lock_exclusive(file)
         } else {
-            libc::LOCK_SH
-        };
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-            if rc == 0 {
-                return Ok(Self { file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(io_err(lock_path, err));
+            xcloom_core::fs_safe::LockedFile::lock_shared(file)
         }
+        .map_err(|err| io_err(lock_path, err))?;
+        Ok(Self { _lock: lock })
     }
 
-    #[cfg(unix)]
     pub(super) fn try_acquire_exclusive(lock_path: &Path) -> Result<Option<Self>, SnapshotError> {
-        use std::os::unix::io::AsRawFd;
-
         let file = fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -55,43 +39,9 @@ impl KeyLockGuard {
             .truncate(false)
             .open(lock_path)
             .map_err(|s| io_err(lock_path, s))?;
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(Some(Self { file }));
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == std::io::ErrorKind::WouldBlock
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || err.raw_os_error() == Some(libc::EAGAIN)
-            {
-                return Ok(None);
-            }
-            return Err(io_err(lock_path, err));
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub(super) fn acquire(_lock_path: &Path, _exclusive: bool) -> Result<Self, SnapshotError> {
-        Ok(Self {})
-    }
-
-    #[cfg(not(unix))]
-    pub(super) fn try_acquire_exclusive(_lock_path: &Path) -> Result<Option<Self>, SnapshotError> {
-        Ok(Some(Self {}))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for KeyLockGuard {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let locked = xcloom_core::fs_safe::LockedFile::try_lock_exclusive(file)
+            .map_err(|err| io_err(lock_path, err))?;
+        Ok(locked.map(|lock| Self { _lock: lock }))
     }
 }
 

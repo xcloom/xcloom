@@ -2,8 +2,8 @@ use crate::opaque_thunk::SwitchGear;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_256_GCM};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,7 @@ pub struct XcbrKey([u8; 32]);
 impl XcbrKey {
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG failed");
         Self(bytes)
     }
 
@@ -329,7 +329,7 @@ impl XcbrChunkStore {
             .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("opening {}", lock_path.display()))?;
-        lock.lock()
+        let _lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(lock)
             .with_context(|| format!("locking {}", lock_path.display()))?;
         let mut written = 0usize;
         for (id, ct) in &self.chunks {
@@ -353,7 +353,6 @@ impl XcbrChunkStore {
             }
             written += 1;
         }
-        drop(lock);
         Ok(written)
     }
 
@@ -558,7 +557,9 @@ pub fn seal_branch_bundle(
     let compressed = zstd::bulk::compress(&json, 3).context("compressing XCBR inner manifest")?;
 
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .expect("OS CSPRNG failed");
 
     let manifest_key = derive_manifest_key(key);
 

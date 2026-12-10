@@ -9,6 +9,8 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -897,29 +899,164 @@ static void xcloom_append_control_text_overlaps(
     }
 }
 
-static UIContentSizeCategory xcloom_parse_content_size(NSString *raw) {
-    NSString *low = [[raw ?: @"large" lowercaseString]
-        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([low isEqualToString:@"xxxl"] ||
-        [low isEqualToString:@"ax_xxxl"] ||
-        [low isEqualToString:@"ax-xxxl"] ||
-        [low isEqualToString:@"accessibility_extra_extra_extra_large"] ||
-        [low isEqualToString:@"accessibilityextraextraextralarge"]) {
-        return UIContentSizeCategoryAccessibilityExtraExtraExtraLarge;
+// Map canonical `UIContentSizeCategory` strings normalized on the Rust host
+// (`simctl_content_size_to_uikit_category`) to UIKit constants. Alias parsing lives solely in
+// Rust so there is one cross-language normalization table.
+static UIContentSizeCategory xcloom_uikit_content_size_category(NSString *raw) {
+    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) {
+        return UIContentSizeCategoryLarge;
     }
-    if ([low isEqualToString:@"ax_xxl"] || [low isEqualToString:@"accessibility_extra_extra_large"]) {
-        return UIContentSizeCategoryAccessibilityExtraExtraLarge;
-    }
-    if ([low isEqualToString:@"ax_xl"] || [low isEqualToString:@"accessibility_extra_large"]) {
-        return UIContentSizeCategoryAccessibilityExtraLarge;
-    }
-    if ([low isEqualToString:@"xxx_large"] || [low isEqualToString:@"xxxlarge"]) {
-        return UIContentSizeCategoryExtraExtraExtraLarge;
-    }
-    if ([low isEqualToString:@"small"] || [low isEqualToString:@"xs"]) {
+    if ([raw isEqualToString:UIContentSizeCategoryExtraSmall]) {
         return UIContentSizeCategoryExtraSmall;
     }
+    if ([raw isEqualToString:UIContentSizeCategorySmall]) {
+        return UIContentSizeCategorySmall;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryMedium]) {
+        return UIContentSizeCategoryMedium;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryLarge]) {
+        return UIContentSizeCategoryLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryExtraLarge]) {
+        return UIContentSizeCategoryExtraLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryExtraExtraLarge]) {
+        return UIContentSizeCategoryExtraExtraLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryExtraExtraExtraLarge]) {
+        return UIContentSizeCategoryExtraExtraExtraLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryAccessibilityMedium]) {
+        return UIContentSizeCategoryAccessibilityMedium;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryAccessibilityLarge]) {
+        return UIContentSizeCategoryAccessibilityLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryAccessibilityExtraLarge]) {
+        return UIContentSizeCategoryAccessibilityExtraLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryAccessibilityExtraExtraLarge]) {
+        return UIContentSizeCategoryAccessibilityExtraExtraLarge;
+    }
+    if ([raw isEqualToString:UIContentSizeCategoryAccessibilityExtraExtraExtraLarge]) {
+        return UIContentSizeCategoryAccessibilityExtraExtraExtraLarge;
+    }
     return UIContentSizeCategoryLarge;
+}
+
+// Scoped content-size override active ONLY while a matrix cell is applied or rendered offscreen.
+// Guarded by `g_xcloom_content_size_lock` so UIFontMetrics calls on any thread capture a single
+// consistent `UIContentSizeCategory` snapshot with zero ARC race or TOCTOU double-read.
+static os_unfair_lock g_xcloom_content_size_lock = OS_UNFAIR_LOCK_INIT;
+static UIContentSizeCategory g_xcloom_override_content_size = nil;
+
+static UIContentSizeCategory xcloom_current_override_content_size(void) {
+    os_unfair_lock_lock(&g_xcloom_content_size_lock);
+    UIContentSizeCategory cat = g_xcloom_override_content_size;
+    os_unfair_lock_unlock(&g_xcloom_content_size_lock);
+    return cat;
+}
+
+static UIContentSizeCategory xcloom_swap_override_content_size(UIContentSizeCategory nextCat) {
+    os_unfair_lock_lock(&g_xcloom_content_size_lock);
+    UIContentSizeCategory prev = g_xcloom_override_content_size;
+    g_xcloom_override_content_size = nextCat;
+    os_unfair_lock_unlock(&g_xcloom_content_size_lock);
+    return prev;
+}
+
+typedef UIContentSizeCategory (*xcloom_app_cat_imp_t)(id, SEL);
+typedef CGFloat (*xcloom_metrics_val_imp_t)(id, SEL, CGFloat);
+typedef UIFont *(*xcloom_metrics_font_imp_t)(id, SEL, UIFont *);
+typedef UIFont *(*xcloom_metrics_font_max_imp_t)(id, SEL, UIFont *, CGFloat);
+
+static xcloom_app_cat_imp_t g_orig_app_preferred_cat = NULL;
+static xcloom_metrics_val_imp_t g_orig_metrics_scaled_value = NULL;
+static xcloom_metrics_font_imp_t g_orig_metrics_scaled_font = NULL;
+static xcloom_metrics_font_max_imp_t g_orig_metrics_scaled_font_max = NULL;
+
+static UIContentSizeCategory xcloom_system_content_size_category(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (app == nil) {
+        return UIContentSizeCategoryLarge;
+    }
+    if (g_orig_app_preferred_cat != NULL) {
+        return g_orig_app_preferred_cat(app, @selector(preferredContentSizeCategory))
+            ?: UIContentSizeCategoryLarge;
+    }
+    return app.preferredContentSizeCategory ?: UIContentSizeCategoryLarge;
+}
+
+static UIContentSizeCategory xcloom_swizzled_app_preferred_cat(id self, SEL _cmd) {
+    UIContentSizeCategory overrideCat = xcloom_current_override_content_size();
+    if (overrideCat != nil) {
+        return overrideCat;
+    }
+    return g_orig_app_preferred_cat(self, _cmd);
+}
+
+static CGFloat xcloom_swizzled_metrics_scaled_value(id self, SEL _cmd, CGFloat value) {
+    UIContentSizeCategory overrideCat = xcloom_current_override_content_size();
+    if (overrideCat != nil) {
+        UITraitCollection *tc =
+            [UITraitCollection traitCollectionWithPreferredContentSizeCategory:overrideCat];
+        return [(UIFontMetrics *)self scaledValueForValue:value compatibleWithTraitCollection:tc];
+    }
+    return g_orig_metrics_scaled_value(self, _cmd, value);
+}
+
+static UIFont *xcloom_swizzled_metrics_scaled_font(id self, SEL _cmd, UIFont *font) {
+    UIContentSizeCategory overrideCat = xcloom_current_override_content_size();
+    if (overrideCat != nil) {
+        UITraitCollection *tc =
+            [UITraitCollection traitCollectionWithPreferredContentSizeCategory:overrideCat];
+        return [(UIFontMetrics *)self scaledFontForFont:font compatibleWithTraitCollection:tc];
+    }
+    return g_orig_metrics_scaled_font(self, _cmd, font);
+}
+
+static UIFont *xcloom_swizzled_metrics_scaled_font_max(
+    id self,
+    SEL _cmd,
+    UIFont *font,
+    CGFloat maxPointSize
+) {
+    UIContentSizeCategory overrideCat = xcloom_current_override_content_size();
+    if (overrideCat != nil) {
+        UITraitCollection *tc =
+            [UITraitCollection traitCollectionWithPreferredContentSizeCategory:overrideCat];
+        return [(UIFontMetrics *)self scaledFontForFont:font
+                                       maximumPointSize:maxPointSize
+                          compatibleWithTraitCollection:tc];
+    }
+    return g_orig_metrics_scaled_font_max(self, _cmd, font, maxPointSize);
+}
+
+static void xcloom_install_dynamic_type_swizzles(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Method appM = class_getInstanceMethod([UIApplication class], @selector(preferredContentSizeCategory));
+        if (appM != NULL) {
+            g_orig_app_preferred_cat = (xcloom_app_cat_imp_t)method_getImplementation(appM);
+            method_setImplementation(appM, (IMP)xcloom_swizzled_app_preferred_cat);
+        }
+        Method valM = class_getInstanceMethod([UIFontMetrics class], @selector(scaledValueForValue:));
+        if (valM != NULL) {
+            g_orig_metrics_scaled_value = (xcloom_metrics_val_imp_t)method_getImplementation(valM);
+            method_setImplementation(valM, (IMP)xcloom_swizzled_metrics_scaled_value);
+        }
+        Method fontM = class_getInstanceMethod([UIFontMetrics class], @selector(scaledFontForFont:));
+        if (fontM != NULL) {
+            g_orig_metrics_scaled_font = (xcloom_metrics_font_imp_t)method_getImplementation(fontM);
+            method_setImplementation(fontM, (IMP)xcloom_swizzled_metrics_scaled_font);
+        }
+        Method fontMaxM = class_getInstanceMethod([UIFontMetrics class], @selector(scaledFontForFont:maximumPointSize:));
+        if (fontMaxM != NULL) {
+            g_orig_metrics_scaled_font_max = (xcloom_metrics_font_max_imp_t)method_getImplementation(fontMaxM);
+            method_setImplementation(fontMaxM, (IMP)xcloom_swizzled_metrics_scaled_font_max);
+        }
+    });
 }
 
 static NSDictionary *xcloom_handle_tree_on_main(void) {
@@ -1129,6 +1266,9 @@ static XCLoomMatrixWindowState *xcloom_save_window_state(UIWindow *window) {
 }
 
 static void xcloom_restore_window_state(UIWindow *window, XCLoomMatrixWindowState *st) {
+    UIContentSizeCategory prevOverride = xcloom_swap_override_content_size(nil);
+    UIContentSizeCategory systemCat = xcloom_system_content_size_category();
+
     window.frame = st.frame;
     window.overrideUserInterfaceStyle = st.overrideStyle;
     window.semanticContentAttribute = st.semantic;
@@ -1154,6 +1294,12 @@ static void xcloom_restore_window_state(UIWindow *window, XCLoomMatrixWindowStat
         window.traitOverrides.horizontalSizeClass = st.hSizeTrait;
     } else {
         [window.traitOverrides removeTrait:[UITraitHorizontalSizeClass class]];
+    }
+    if (prevOverride != nil && ![prevOverride isEqualToString:systemCat]) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:UIContentSizeCategoryDidChangeNotification
+                          object:UIApplication.sharedApplication
+                        userInfo:@{ UIContentSizeCategoryNewValueKey: systemCat }];
     }
     xcloom_flush_window_layout(window);
 }
@@ -1188,10 +1334,19 @@ static CGSize xcloom_apply_cell(UIWindow *window, NSDictionary *cell, CGSize fal
         ? UISemanticContentAttributeForceRightToLeft
         : UISemanticContentAttributeForceLeftToRight;
 
+    NSString *catStr = xcloom_cell_string(cell, @"content_size_category", @"");
+    if (catStr.length == 0) {
+        catStr = dynStr;
+    }
+    UIContentSizeCategory targetCat = xcloom_uikit_content_size_category(catStr);
+    xcloom_install_dynamic_type_swizzles();
+    UIContentSizeCategory prevOverride = xcloom_swap_override_content_size(targetCat);
+    UIContentSizeCategory prevEffectiveCat = prevOverride ?: xcloom_system_content_size_category();
+
     window.frame = CGRectMake(0.0, 0.0, cellW, cellH);
     window.overrideUserInterfaceStyle = uiStyle;
     window.traitOverrides.userInterfaceStyle = uiStyle;
-    window.traitOverrides.preferredContentSizeCategory = xcloom_parse_content_size(dynStr);
+    window.traitOverrides.preferredContentSizeCategory = targetCat;
     window.traitOverrides.layoutDirection = isRtl
         ? UITraitEnvironmentLayoutDirectionRightToLeft
         : UITraitEnvironmentLayoutDirectionLeftToRight;
@@ -1201,6 +1356,12 @@ static CGSize xcloom_apply_cell(UIWindow *window, NSDictionary *cell, CGSize fal
     window.semanticContentAttribute = sem;
     if (window.rootViewController.isViewLoaded) {
         window.rootViewController.view.semanticContentAttribute = sem;
+    }
+    if (prevEffectiveCat == nil || ![prevEffectiveCat isEqualToString:targetCat]) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:UIContentSizeCategoryDidChangeNotification
+                          object:UIApplication.sharedApplication
+                        userInfo:@{ UIContentSizeCategoryNewValueKey: targetCat }];
     }
     xcloom_flush_window_layout(window);
     return CGSizeMake(cellW, cellH);
@@ -1345,6 +1506,15 @@ static NSDictionary *xcloom_handle_matrix_restore_on_main(void) {
     if (window != nil && g_xcloom_matrix_saved_state != nil) {
         xcloom_restore_window_state(window, g_xcloom_matrix_saved_state);
         restored = YES;
+    } else {
+        UIContentSizeCategory prevOverride = xcloom_swap_override_content_size(nil);
+        UIContentSizeCategory systemCat = xcloom_system_content_size_category();
+        if (prevOverride != nil && ![prevOverride isEqualToString:systemCat]) {
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:UIContentSizeCategoryDidChangeNotification
+                              object:UIApplication.sharedApplication
+                            userInfo:@{ UIContentSizeCategoryNewValueKey: systemCat }];
+        }
     }
     if (g_xcloom_matrix_saved_state != nil) {
         xcloom_feel_set_paused_if_loaded(0);
@@ -1559,6 +1729,8 @@ static void xcloom_handle_http_client(int client_fd, BOOL is_tcp) {
                 respObj = xcloom_dispatch_on_main(^NSDictionary * {
                     UIWindow *w = xcloom_active_window();
                     CGSize sz = w ? w.bounds.size : CGSizeZero;
+                    UIContentSizeCategory sysCat = xcloom_system_content_size_category();
+                    UIContentSizeCategory winCat = w ? w.traitCollection.preferredContentSizeCategory : nil;
                     return @{
                         @"ok": @YES,
                         @"pid": @(getpid()),
@@ -1566,6 +1738,8 @@ static void xcloom_handle_http_client(int client_fd, BOOL is_tcp) {
                         @"has_window": (w != nil) ? @YES : @NO,
                         @"viewport": @{@"width": @(sz.width), @"height": @(sz.height)},
                         @"screen": w ? xcloom_screen_info(w) : @{},
+                        @"application_content_size_category": sysCat ?: @"",
+                        @"window_content_size_category": winCat ?: @"",
                     };
                 });
             } else if ([path isEqualToString:@"/tree"] && [method isEqualToString:@"GET"]) {

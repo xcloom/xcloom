@@ -215,6 +215,8 @@ struct FakeHost {
     disabled: Vec<String>,
     /// UDIDs reset to the clean-room baseline, in order.
     resets: Vec<String>,
+    /// Optional pre-existing `launchd_sim` instance simulating a foreign concurrent boot.
+    pre_boot_instance: Option<crate::boot::SimBootInstanceInfo>,
 }
 
 impl SimHost for FakeHost {
@@ -239,6 +241,9 @@ impl SimHost for FakeHost {
     fn reset_to_clean_baseline(&mut self, udid: &str) -> crate::device_state::ResetReport {
         self.resets.push(udid.to_string());
         crate::device_state::ResetReport::default()
+    }
+    fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        self.pre_boot_instance.clone()
     }
 }
 
@@ -1805,7 +1810,8 @@ fn sim_lease_watchdog_killed_keeps_shared_flock_and_drop_runs_local_cleanup() {
     unsafe {
         assert_eq!(libc::kill(wd_pid as libc::pid_t, libc::SIGKILL), 0);
     }
-    let wd_deadline = Instant::now() + Duration::from_secs(3);
+    // Hang guard for the kernel to reap the SIGKILLed watchdog, not a speed bound.
+    let wd_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < wd_deadline && is_pid_running(wd_pid) {
         wait_briefly(Duration::from_millis(3));
     }
@@ -3777,7 +3783,6 @@ fn wait_secs_queue_uses_bounded_backoff_with_injected_clock_and_zero_sleep() {
 #[test]
 fn reaper_locks_boot_gate_and_never_deletes_or_shuts_down_takeover_lease() {
     use std::fs::OpenOptions;
-    use std::os::unix::io::AsRawFd;
     use std::sync::mpsc;
 
     let tmp = TempDir::new().unwrap();
@@ -3814,10 +3819,7 @@ fn reaper_locks_boot_gate_and_never_deletes_or_shuts_down_takeover_lease() {
         .truncate(false)
         .open(&lock_path)
         .unwrap();
-    assert_eq!(
-        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
-        0
-    );
+    xcloom_core::fs_safe::lock_file_exclusive(&lock_file).unwrap();
 
     let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -3857,9 +3859,7 @@ fn reaper_locks_boot_gate_and_never_deletes_or_shuts_down_takeover_lease() {
     write_lease_atomic(&dir, &takeover_b).unwrap();
 
     // Release `.boot-gate.lock` so the reaper proceeds.
-    unsafe {
-        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
-    }
+    xcloom_core::fs_safe::unlock_file(&lock_file);
     drop(lock_file);
 
     let (reaped, shutdowns) = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -4071,8 +4071,6 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
 #[test]
 fn boot_gate_lock_contention_respects_wait_secs_deadline() {
     use std::fs::OpenOptions;
-    use std::os::unix::io::AsRawFd;
-
     let tmp = TempDir::new().unwrap();
     let lock_path = tmp.path().join(".boot-gate.lock");
     let hold_file = OpenOptions::new()
@@ -4082,10 +4080,7 @@ fn boot_gate_lock_contention_respects_wait_secs_deadline() {
         .truncate(false)
         .open(&lock_path)
         .unwrap();
-    assert_eq!(
-        unsafe { libc::flock(hold_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    assert!(xcloom_core::fs_safe::try_lock_file_exclusive(&hold_file).unwrap());
 
     let budget = SimPoolBudget {
         max_slim_slots: 4,
@@ -4146,9 +4141,7 @@ fn boot_gate_lock_contention_respects_wait_secs_deadline() {
         if attempt == 2
             && let Some(f) = holder_opt.take()
         {
-            unsafe {
-                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-            }
+            xcloom_core::fs_safe::unlock_file(&f);
         }
     });
     let mut req3 = LeaseRequest::new("LOCKED-1", me, 60);
@@ -4245,7 +4238,6 @@ fn lease_owner_start_time_detects_pid_reuse_and_zombie_processes() {
 #[test]
 fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
     use std::fs::OpenOptions;
-    use std::os::unix::io::AsRawFd;
 
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
@@ -4299,10 +4291,7 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
                 .truncate(false)
                 .open(dir1.join(".boot-gate.lock"))
                 .unwrap();
-            assert_eq!(
-                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
-                0
-            );
+            xcloom_core::fs_safe::lock_file_exclusive(&lock_file).unwrap();
 
             let mut wd = Command::new("/bin/sh")
                 .args([
@@ -4331,9 +4320,7 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
                 ..expired_a.clone()
             };
             write_lease_atomic(&dir1, &takeover_b).unwrap();
-            unsafe {
-                libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
-            }
+            xcloom_core::fs_safe::unlock_file(&lock_file);
             drop(lock_file);
 
             let status = wd.wait().unwrap();
@@ -4957,4 +4944,38 @@ fn kept_run_simulator_lease_lives_by_idle_ttl_and_is_reaped_after_it() {
     );
     assert_eq!(shut, vec!["KEEP-TTL".to_string()]);
     assert!(list_leases_in_dir(tmp.path()).unwrap().is_empty());
+}
+
+#[test]
+fn lease_pool_never_shuts_down_foreign_simulator_when_preboot_launchd_sim_raced_in() {
+    let tmp = TempDir::new().unwrap();
+    let mut host = FakeHost {
+        devices: vec![iphone("FOREIGN-RACE", "iPhone 17", "Shutdown")],
+        pre_boot_instance: Some(crate::boot::SimBootInstanceInfo {
+            pid: 99999,
+            token: "99999:Mon Dec  7 12:00:00 2026".into(),
+            start_unix_sec: Some(1_796_644_800),
+        }),
+        ..FakeHost::default()
+    };
+    let err = lease_simulator_with(
+        &mut host,
+        tmp.path(),
+        &LeaseRequest::new("FOREIGN-RACE", Some(std::process::id()), 900),
+        NOW,
+    )
+    .expect_err("foreign launchd_sim race must fail lease acquisition");
+    assert!(format!("{err:#}").contains("was already booted"), "{err:#}");
+    assert!(
+        host.booted.is_empty(),
+        "must not invoke boot when launchd_sim is already running"
+    );
+    assert!(
+        host.shut_down.is_empty(),
+        "must never shut down a simulator booted by another process"
+    );
+    assert!(
+        list_leases_in_dir(tmp.path()).unwrap().is_empty(),
+        "provisional lease must be cleaned up"
+    );
 }

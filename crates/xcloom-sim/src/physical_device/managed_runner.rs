@@ -15,7 +15,9 @@
 use super::{
     export_xctest_runner_project, resolve_physical_device_id, DeviceRunnerClient, RunnerStatus,
 };
-use crate::device_agent_sources::{XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT, XCLOOM_XCTEST_RUNNER_SWIFT};
+use crate::device_agent_sources::{
+    XCLOOM_DEV_OVERLAY_SWIFT, XCLOOM_HOT_KERNEL_SWIFT, XCLOOM_XCTEST_RUNNER_SWIFT,
+};
 use anyhow::{bail, Context, Result};
 use group::{group_alive, kill_group_and_wait, pick_free_loopback_port};
 use serde::{Deserialize, Serialize};
@@ -558,8 +560,10 @@ fn embedded_runner_source_sha256() -> String {
     let mut h = Sha256::new();
     h.update(b"xctest-runner-swift\0");
     h.update(XCLOOM_XCTEST_RUNNER_SWIFT.as_bytes());
-    h.update(b"\0hot-agent-swift\0");
-    h.update(XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT.as_bytes());
+    h.update(b"\0hot-kernel-swift\0");
+    h.update(XCLOOM_HOT_KERNEL_SWIFT.as_bytes());
+    h.update(b"\0dev-overlay-swift\0");
+    h.update(XCLOOM_DEV_OVERLAY_SWIFT.as_bytes());
     hex::encode(h.finalize())
 }
 
@@ -712,6 +716,34 @@ fn project_path(store: &RunnerStore, opts: &RunnerStartOptions) -> Result<PathBu
     Ok(resolve_runner_project(store, opts)?.xcodeproj)
 }
 
+fn hash_scheme_file_into(
+    hasher: &mut sha2::Sha256,
+    label: &str,
+    path: &Path,
+    confine_root: &Path,
+) -> Result<()> {
+    use sha2::Digest;
+    use xcloom_core::fs_safe::{
+        read_bounded_regular_bytes, BoundedReadError, MAX_SCHEME_FILE_BYTES,
+    };
+
+    let bytes = match read_bounded_regular_bytes(path, MAX_SCHEME_FILE_BYTES, Some(confine_root)) {
+        Ok(b) => b,
+        Err(BoundedReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err.into_anyhow("runner scheme", path, Some(confine_root), None));
+        }
+    };
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(&bytes);
+    hasher.update(b"\0");
+    Ok(())
+}
+
 fn hash_file_into(hasher: &mut sha2::Sha256, label: &str, path: &Path) -> Result<()> {
     use sha2::Digest;
     if !path.is_file() {
@@ -791,7 +823,7 @@ fn xctestrun_cache_key(
         "project.pbxproj",
         &resolved.xcodeproj.join("project.pbxproj"),
     )?;
-    hash_file_into(
+    hash_scheme_file_into(
         &mut h,
         "scheme",
         &resolved
@@ -799,6 +831,7 @@ fn xctestrun_cache_key(
             .join("xcshareddata")
             .join("xcschemes")
             .join(format!("{RUNNER_SCHEME}.xcscheme")),
+        &resolved.xcodeproj,
     )?;
     if let Some(parent) = resolved.xcodeproj.parent() {
         hash_dir_files_into(

@@ -6,7 +6,6 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -45,6 +44,12 @@ pub trait CommandRunner {
     fn pause(&mut self, d: Duration) {
         thread::sleep(d);
     }
+
+    /// Snapshot live `launchd_sim` instance info for `udid` when already running.
+    /// Test fakes return `None` unless configured to simulate a concurrent boot race.
+    fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<super::SimBootInstanceInfo> {
+        None
+    }
 }
 
 /// [`CommandRunner`] that spawns real processes.
@@ -63,6 +68,10 @@ impl CommandRunner for SystemCommandRunner {
             stdout: out.stdout,
             stderr: out.stderr,
         })
+    }
+
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<super::SimBootInstanceInfo> {
+        super::query_sim_boot_instance_info(udid)
     }
 }
 
@@ -84,6 +93,10 @@ impl CommandRunner for BoundedCommandRunner {
             stdout: out.stdout,
             stderr: out.stderr,
         })
+    }
+
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<super::SimBootInstanceInfo> {
+        super::query_sim_boot_instance_info(udid)
     }
 }
 
@@ -267,12 +280,14 @@ pub fn expand_boot_cmd_template(template: &[String], udid: &str) -> Vec<String> 
     template.iter().map(|a| a.replace("{udid}", udid)).collect()
 }
 
-pub(crate) struct BootLock(Option<fs::File>);
+pub(crate) struct BootLock {
+    _lock: Option<xcloom_core::fs_safe::LockedFile>,
+}
 
 impl BootLock {
     pub(crate) fn acquire(dir: Option<&Path>) -> Result<Self> {
         let Some(dir) = dir else {
-            return Ok(Self(None));
+            return Ok(Self { _lock: None });
         };
         fs::create_dir_all(dir)?;
         let mut open_opts = OpenOptions::new();
@@ -281,20 +296,12 @@ impl BootLock {
         {
             open_opts.custom_flags(libc::O_CLOEXEC);
         }
-        let f = open_opts.open(dir.join("sim-boot.lock"))?;
-        unsafe {
-            libc::flock(f.as_raw_fd(), libc::LOCK_EX);
-        }
-        Ok(Self(Some(f)))
-    }
-}
-
-impl Drop for BootLock {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            unsafe {
-                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        let lock_path = dir.join("sim-boot.lock");
+        let f = open_opts
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        let lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(f)
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        Ok(Self { _lock: Some(lock) })
     }
 }

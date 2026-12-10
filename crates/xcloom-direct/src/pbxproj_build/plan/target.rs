@@ -44,6 +44,7 @@ pub(super) struct TargetRef<'a> {
     pub(super) obj: &'a PbxValueRef<'a>,
     pub(super) name: &'a str,
     pub(super) is_aggregate: bool,
+    pub(super) settings: &'a BTreeMap<String, String>,
 }
 
 impl ProjectIndex<'_> {
@@ -167,6 +168,17 @@ impl ProjectIndex<'_> {
             confine_root,
             pbxproj_path,
         );
+        if let Some(pfx) = project_obj
+            .as_dict()
+            .and_then(|d| d.get("attributes"))
+            .and_then(PbxValueRef::as_dict)
+            .and_then(|a| a.get("CLASSPREFIX"))
+            .and_then(PbxValueRef::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            builtins.insert("PROJECT_CLASS_PREFIX".into(), pfx.to_string());
+        }
         if !levels.assigns("PRODUCT_NAME", xcconfig_ctx) {
             // Xcode leaves PRODUCT_NAME empty here (and cannot name the product); XCLoom
             // keeps building with the target's productName.
@@ -405,12 +417,15 @@ impl ProjectIndex<'_> {
             obj: tobj,
             name: &name,
             is_aggregate,
+            settings: &settings,
         };
         let (mut inputs, phase_header_dirs) = self.collect_build_phases(
             &target,
             &build_rules,
             infoplist_file.as_deref(),
-            SourceFileFilter::from_settings(&settings).ok().flatten(),
+            SourceFileFilter::from_settings_pure(&settings)
+                .ok()
+                .flatten(),
             &mut dep_ids,
             unsupported_inputs,
         )?;
@@ -469,6 +484,8 @@ impl ProjectIndex<'_> {
             system_libraries,
             dep_embed_subdirs,
             dep_keep_headers,
+            embedded_spm_products,
+            embedded_xcframeworks,
         } = inputs;
 
         let mut header_search_dirs: Vec<PathBuf> = target_header_dirs
@@ -562,6 +579,8 @@ impl ProjectIndex<'_> {
             dep_embed_subdirs,
             dep_keep_headers,
             swift_package_products,
+            embedded_spm_products,
+            embedded_xcframeworks,
             build_settings: settings,
             settings_diagnostics,
         };

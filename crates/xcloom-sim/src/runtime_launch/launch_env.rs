@@ -1,7 +1,7 @@
 //! Validated `SIMCTL_CHILD_*` environment construction for instrumented simulator launches.
 
 use anyhow::{bail, Result};
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 /// authenticating loopback control planes (`XCLOOM_RUNNER_TOKEN`).
 pub fn generate_runner_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS CSPRNG failed");
     hex::encode(bytes)
 }
 

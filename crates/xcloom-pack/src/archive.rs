@@ -10,8 +10,8 @@ use std::process::Command;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::{clone_or_copy_entry, replace_dir_with_staged, sibling_temp_path};
 use xcloom_core::macho::{
-    extract_macho_superblob_metadata, is_macho_magic, macho_archs, parse_macho_dylib_loads,
-    parse_macho_uuids, MachoUuid,
+    extract_macho_superblob_metadata, is_macho_magic, is_macho_or_fat_file, macho_archs,
+    parse_macho_dylib_loads, parse_macho_uuids, MachoUuid,
 };
 use xcloom_core::plist_ext::{read_plist_preserving_format, write_plist_with_format, PlistFormat};
 
@@ -508,7 +508,13 @@ pub fn discover_executable_bundles(apps_root: &Path) -> Vec<PathBuf> {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() && p.extension().and_then(|s| s.to_str()) == Some("app") {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && p.extension().and_then(|s| s.to_str()) == Some("app")
+        {
             set.insert(p.clone());
             walk_nested_exec_bundles(&p, &mut set);
         }
@@ -529,7 +535,10 @@ fn walk_nested_exec_bundles(dir: &Path, out: &mut BTreeSet<PathBuf>) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if !p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -545,6 +554,37 @@ fn walk_nested_exec_bundles(dir: &Path, out: &mut BTreeSet<PathBuf>) {
             out.insert(p.clone());
         }
         walk_nested_exec_bundles(&p, out);
+    }
+}
+
+fn collect_standalone_framework_dylibs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let in_frameworks = dir.file_name().and_then(|s| s.to_str()) == Some("Frameworks");
+    for p in paths {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if meta.is_dir() {
+            if name != "SC_Info" && name != "_CodeSignature" {
+                collect_standalone_framework_dylibs(&p, out);
+            }
+            continue;
+        }
+        if !in_frameworks || !meta.is_file() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".dylib") && !lower.starts_with("libswift") && is_macho_or_fat_file(&p) {
+            out.push(p);
+        }
     }
 }
 
@@ -1246,6 +1286,48 @@ fn assemble_and_stamp_at(
                 );
             }
             bundle_execs.push((bundle.clone(), exec_path, exec_uuids));
+        }
+
+        // Also copy matching `*.dylib.dSYM` bundles for embedded standalone `Frameworks/*.dylib`
+        // libraries (for example `com.apple.product-type.library.dynamic`) when present in
+        // DerivedData products. Prebuilt dylibs without a matching dSYM are left optional,
+        // matching prebuilt `.framework` handling above.
+        let mut standalone_dylibs = Vec::new();
+        collect_standalone_framework_dylibs(&dst_app, &mut standalone_dylibs);
+        for dylib_path in standalone_dylibs {
+            let Ok(dylib_uuids) = parse_macho_uuids(&dylib_path) else {
+                continue;
+            };
+            if dylib_uuids.is_empty() {
+                continue;
+            }
+            let matched_paths: Vec<PathBuf> = if let Some((p, _)) = candidate_dsyms
+                .iter()
+                .find(|(_, d_uuids)| dylib_uuids.is_subset(d_uuids))
+            {
+                vec![p.clone()]
+            } else {
+                let overlapping: Vec<(PathBuf, &BTreeSet<MachoUuid>)> = candidate_dsyms
+                    .iter()
+                    .filter(|(_, d_uuids)| !dylib_uuids.is_disjoint(d_uuids))
+                    .map(|(p, u)| (p.clone(), u))
+                    .collect();
+                let covered: BTreeSet<MachoUuid> = overlapping
+                    .iter()
+                    .flat_map(|(_, u)| u.iter().cloned())
+                    .collect();
+                if dylib_uuids.is_subset(&covered) {
+                    overlapping.into_iter().map(|(p, _)| p).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for dsym_dir in matched_paths {
+                let dname = dsym_dir.file_name().unwrap().to_string_lossy().into_owned();
+                if copied_dsyms.insert(dname.clone()) {
+                    clone_or_copy_entry(&dsym_dir, &dsyms_dest.join(dname))?;
+                }
+            }
         }
 
         // Snapshot per-bundle embedded entitlements before stripping removes old code signatures,

@@ -29,7 +29,7 @@ Load this reference for every submission. Most App Store rejections occur in Sec
 - App Store title, subtitle, description, screenshots, preview videos, and What's New notes must match the actual functionality present in the submitted binary.
 - Screenshots must show the app running (not solely marketing graphics without UI) and match each advertised device family (iPhone, iPad, Mac, Watch).
 - Never mention unreleased features, competitor brand names, or prices inside screenshots that conflict with localized StoreKit pricing.
-- Verify `CFBundleShortVersionString` and `CFBundleVersion` match the planned release (`xcloom preflight` checks format via `ITMS-90059`).
+- Verify `CFBundleShortVersionString` and `CFBundleVersion` match the planned release across the host app, every `.appex`, any `Watch/*.app`, and any `AppClips/*.app` (`xcloom preflight` checks format via `ITMS-90059` and nested version consistency via `ITMS-90473`).
 
 ## Guideline 2.4: Hardware Compatibility, iPad, and iPhone Duo Multitasking
 
@@ -52,7 +52,7 @@ Load this reference for every submission. Most App Store rejections occur in Sec
     - `NSPrivacyAccessedAPICategoryActiveKeyboards` (`UITextInputMode.activeInputModes`)
     - `NSPrivacyAccessedAPICategoryUserDefaults` (`UserDefaults`, `NSUserDefaults`)
   - Verify `NSPrivacyTracking` (boolean), `NSPrivacyTrackingDomains` (list of domains contacted for tracking), and `NSPrivacyCollectedDataTypes` match actual SDK calls and App Store Connect App Privacy declarations.
-  - Verify third-party SDKs requiring bundled privacy manifests are updated to versions that ship their own `PrivacyInfo.xcprivacy`.
+  - Verify third-party SDKs on Apple's commonly used SDK list (`https://developer.apple.com/support/third-party-SDK-requirements/`, synced `2026-12-07`) ship a non-empty `PrivacyInfo.xcprivacy` (`ITMS-91061` on `.app`/`.ipa`/`.xcarchive`/`.xcframework`) and a valid vendor signature on the upstream `.xcframework` wrapper (`ITMS-91065` checked via `.xcarchive/Signatures/*.signature` or cryptographically via `xcloom preflight <SDK>.xcframework`; valid self-signed vendor signatures warn while unsigned, ad-hoc, or tampered signatures fail on iOS-family `app-store`; `.app`/`.ipa` inputs report `ITMS-91065` in `unchecked_boundaries`, and statically linked SDKs still require dependency-manifest verification).
 
 ## Guideline 2.5.2: Self-Contained Apps and Dynamic Code
 

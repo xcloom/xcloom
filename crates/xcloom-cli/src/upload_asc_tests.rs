@@ -35,6 +35,7 @@ fn report(issues: Vec<devux::PreflightIssue>) -> devux::PreflightReport {
         simulator_precheck_auto: false,
         simulator_build: false,
         scope: devux::PREFLIGHT_SCOPE_NOTE.into(),
+        unchecked_boundaries: Vec::new(),
     }
 }
 

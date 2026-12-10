@@ -378,7 +378,7 @@ impl std::error::Error for SessionBusy {}
 /// Exclusive ownership of a session directory for the life of the session.
 #[derive(Debug)]
 pub struct SessionLock {
-    _file: File,
+    _file: xcloom_core::fs_safe::LockedFile,
 }
 
 impl SessionLock {
@@ -394,62 +394,44 @@ impl SessionLock {
         let mut file = opts
             .open(&paths.lock)
             .with_context(|| format!("opening {}", paths.lock.display()))?;
-        #[cfg(unix)]
+        if !xcloom_core::fs_safe::try_lock_file_exclusive(&file)
+            .with_context(|| format!("locking {}", paths.lock.display()))?
         {
-            use std::os::unix::io::AsRawFd;
-            loop {
-                // SAFETY: `flock` on a descriptor this function owns; no memory is passed.
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                let mut holder = String::new();
-                let _ = file.read_to_string(&mut holder);
-                return Err(anyhow::Error::new(SessionBusy {
-                    dir: paths.dir.clone(),
-                    holder_pid: holder.trim().to_string(),
-                }));
-            }
+            let mut holder = String::new();
+            let _ = file.read_to_string(&mut holder);
+            return Err(anyhow::Error::new(SessionBusy {
+                dir: paths.dir.clone(),
+                holder_pid: holder.trim().to_string(),
+            }));
         }
-        file.set_len(0)?;
-        write!(file, "{}", std::process::id())?;
-        Ok(Self { _file: file })
+        // Wrap immediately so any I/O error below still releases the lock via `LockedFile::drop`.
+        let mut lock = Self {
+            _file: xcloom_core::fs_safe::LockedFile::from_locked(file),
+        };
+        lock._file.file_mut().set_len(0)?;
+        write!(lock._file.file_mut(), "{}", std::process::id())?;
+        Ok(lock)
     }
 }
 
 /// Non-blocking liveness probe: returns `true` iff a live `xcloom preview --live` process
-/// currently holds the exclusive `flock` on `paths.lock`.
+/// currently holds the exclusive lock on `paths.lock`.
 pub fn is_session_running(paths: &LiveSessionPaths) -> bool {
     if !paths.lock.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&paths.lock) else {
-            return false;
-        };
-        loop {
-            // SAFETY: `flock` on an open file descriptor owned by `file`.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                // We acquired the lock, so no live session holds it; drop releases it immediately.
-                return false;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return err.kind() == std::io::ErrorKind::WouldBlock;
+    let Ok(file) = OpenOptions::new().read(true).open(&paths.lock) else {
+        return false;
+    };
+    match xcloom_core::fs_safe::try_lock_file_shared(&file) {
+        Ok(true) => {
+            // Explicitly unlock before closing so a concurrent `fork` cannot hold our
+            // probe lock across the `fork` -> `execve` window.
+            xcloom_core::fs_safe::unlock_file(&file);
+            false
         }
-    }
-    #[cfg(not(unix))]
-    {
-        paths.state.is_file()
+        Ok(false) => true,
+        Err(_) => false,
     }
 }
 

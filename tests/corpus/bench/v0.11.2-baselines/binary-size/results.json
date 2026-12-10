@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "commit": "216f0acf2eb437d5aaba601ef2651d695b066c78",
+  "target": "aarch64-apple-darwin",
+  "duplicates": {
+    "cargo_lock_groups": 19,
+    "xcloom_cli_distinct_pairs": 7,
+    "xcloom_cli_tree_entries": 28
+  },
+  "variants": {
+    "fair-source": {
+      "bytes": 69740224,
+      "mib": 66.51,
+      "macos_export_symbols": 1
+    },
+    "cluster-worker": {
+      "bytes": 74282064,
+      "mib": 70.84,
+      "macos_export_symbols": 1
+    },
+    "default": {
+      "bytes": 75704272,
+      "mib": 72.2,
+      "macos_export_symbols": 1
+    }
+  },
+  "workloads": {
+    "verify_help": {
+      "runs": 9,
+      "median_ms": 10.86,
+      "min_ms": 10.1,
+      "max_ms": 11.46
+    },
+    "explain_code": {
+      "runs": 9,
+      "median_ms": 11.42,
+      "min_ms": 10.64,
+      "max_ms": 11.6
+    },
+    "skill_check": {
+      "runs": 5,
+      "median_ms": 15.65,
+      "min_ms": 15.16,
+      "max_ms": 15.93
+    },
+    "car_compile_21x512px": {
+      "runs": 5,
+      "median_ms": 44.54,
+      "min_ms": 39.21,
+      "max_ms": 54.42
+    },
+    "preflight_self_app": {
+      "runs": 5,
+      "median_ms": 506.08,
+      "min_ms": 500.42,
+      "max_ms": 508.99
+    },
+    "sign_adhoc_self_macho": {
+      "runs": 7,
+      "median_ms": 146.66,
+      "min_ms": 121.67,
+      "max_ms": 288.55
+    },
+    "xray_self_app_json": {
+      "runs": 5,
+      "median_ms": 661.55,
+      "min_ms": 649.69,
+      "max_ms": 671.01
+    }
+  }
+}

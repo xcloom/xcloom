@@ -163,6 +163,7 @@ fn extract_pbx_config_settings<'a>(
 
 fn detect_xcodeproj_platforms_before_parse(
     xp_dir: &Path,
+    confine: &Path,
     fallback: BspTargetPlatform,
 ) -> Vec<BspTargetPlatform> {
     let pbxproj_path = if xp_dir.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj") {
@@ -170,7 +171,14 @@ fn detect_xcodeproj_platforms_before_parse(
     } else {
         xp_dir.join("project.pbxproj")
     };
-    let Ok(raw) = fs::read_to_string(&pbxproj_path) else {
+    let Ok(raw_bytes) = xcloom_core::fs_safe::read_bounded_regular_bytes(
+        &pbxproj_path,
+        crate::pbxproj_build::MAX_PBXPROJ_BYTES as u64,
+        Some(confine),
+    ) else {
+        return vec![fallback];
+    };
+    let Ok(raw) = String::from_utf8(raw_bytes) else {
         return vec![fallback];
     };
     let Ok(root_val) = parse_openstep_pbxproj_ref(&raw) else {
@@ -246,7 +254,7 @@ fn parse_xcodeproj_multiplatform_confined(
     confine: &Path,
     fallback: BspTargetPlatform,
 ) -> Result<PbxProject> {
-    let bsp_platforms = detect_xcodeproj_platforms_before_parse(xp_dir, fallback);
+    let bsp_platforms = detect_xcodeproj_platforms_before_parse(xp_dir, confine, fallback);
     let mut apple_platforms: Vec<ApplePlatform> = Vec::new();
     for bp in &bsp_platforms {
         let ap = bp.as_apple_platform();
@@ -585,6 +593,11 @@ pub(super) fn load_bsp_workspace(root: &Path, work_dir: &Path) -> LoadedBspWorks
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| default_min_os.clone());
+                let exclude_paths: Vec<PathBuf> = spm_t
+                    .exclude_paths
+                    .into_iter()
+                    .map(|p| fs::canonicalize(&p).unwrap_or(p))
+                    .collect();
                 out.push(BspTargetRecord {
                     uri,
                     display_name: spm_t.name,
@@ -599,6 +612,7 @@ pub(super) fn load_bsp_workspace(root: &Path, work_dir: &Path) -> LoadedBspWorks
                     sources: spm_t.sources,
                     generated_sources,
                     source_dirs: src_dirs,
+                    exclude_paths,
                     header_search_dirs: hdr_dirs,
                     framework_search_dirs: Vec::new(),
                     bridging_header: None,
@@ -637,11 +651,26 @@ fn discover_live_swift_sources_in_target_dirs(
     }
 
     let mut candidate_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut all_source_dirs: Vec<PathBuf> = Vec::new();
     for t in targets.iter() {
         for d in &t.source_dirs {
             let cd = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
             if cd.is_dir() {
-                candidate_dirs.insert(cd);
+                candidate_dirs.insert(cd.clone());
+                all_source_dirs.push(cd);
+            }
+        }
+    }
+    let mut globally_excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for t in targets.iter() {
+        for ex in &t.exclude_paths {
+            let cex = fs::canonicalize(ex).unwrap_or_else(|_| ex.clone());
+            if cex.is_dir()
+                && !all_source_dirs
+                    .iter()
+                    .any(|sd| *sd == cex || sd.starts_with(&cex))
+            {
+                globally_excluded_dirs.insert(cex);
             }
         }
     }
@@ -650,9 +679,16 @@ fn discover_live_swift_sources_in_target_dirs(
     fn walk_source_dir(
         dir: &Path,
         recurse: bool,
+        globally_excluded_dirs: &BTreeSet<PathBuf>,
         watched_dirs: &mut BTreeSet<PathBuf>,
         out_files: &mut BTreeSet<PathBuf>,
     ) {
+        if globally_excluded_dirs
+            .iter()
+            .any(|ex| dir == ex || dir.starts_with(ex))
+        {
+            return;
+        }
         if !watched_dirs.insert(dir.to_path_buf()) {
             return;
         }
@@ -677,7 +713,7 @@ fn discover_live_swift_sources_in_target_dirs(
                     continue;
                 }
                 let cp = fs::canonicalize(&p).unwrap_or(p);
-                walk_source_dir(&cp, true, watched_dirs, out_files);
+                walk_source_dir(&cp, true, globally_excluded_dirs, watched_dirs, out_files);
             } else if p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -693,12 +729,29 @@ fn discover_live_swift_sources_in_target_dirs(
         // Avoid recursing across the entire repository root if a target has top-level files;
         // direct children of root are still watched and discovered cleanly.
         let recurse = dir != canon_root;
-        walk_source_dir(&dir, recurse, watched_dirs, &mut discovered_files);
+        walk_source_dir(
+            &dir,
+            recurse,
+            &globally_excluded_dirs,
+            watched_dirs,
+            &mut discovered_files,
+        );
     }
+
+    let spm_package_roots: Vec<PathBuf> = targets
+        .iter()
+        .filter(|t| t.is_spm)
+        .map(|t| fs::canonicalize(&t.base_dir).unwrap_or_else(|_| t.base_dir.clone()))
+        .collect();
 
     // Assign any unowned `.swift` files to the best matching target by nearest source directory.
     for file_path in discovered_files {
         if explicitly_owned.contains(&file_path) {
+            continue;
+        }
+        if spm_package_roots.iter().any(|pkg_root| {
+            crate::spm_graph::sources::is_package_root_manifest_file(&file_path, pkg_root)
+        }) {
             continue;
         }
         let Some(fdir) = file_path.parent() else {
@@ -706,6 +759,12 @@ fn discover_live_swift_sources_in_target_dirs(
         };
         let mut best: Option<((usize, usize), usize)> = None;
         for (idx, t) in targets.iter().enumerate() {
+            if t.exclude_paths.iter().any(|ex| {
+                let cex = fs::canonicalize(ex).unwrap_or_else(|_| ex.clone());
+                file_path == cex || file_path.starts_with(&cex)
+            }) {
+                continue;
+            }
             for sd in &t.source_dirs {
                 let csd = fs::canonicalize(sd).unwrap_or_else(|_| sd.clone());
                 let score = if csd == fdir {
@@ -877,6 +936,7 @@ fn collect_pbx_project_targets(
             sources: t.sources.clone(),
             generated_sources,
             source_dirs: src_dirs,
+            exclude_paths: Vec::new(),
             header_search_dirs: t.header_search_dirs.clone(),
             framework_search_dirs: fw_dirs,
             bridging_header: t.bridging_header.clone(),
@@ -986,4 +1046,181 @@ pub(super) fn collect_target_output_paths(target: &BspTargetRecord, work_dir: &P
     }
 
     items
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+    use xcloom_test_support::{hang_guard, mkfifo};
+
+    #[test]
+    fn detect_xcodeproj_platforms_confines_and_rejects_fifo_pbxproj() {
+        let td = tempfile::tempdir().unwrap();
+        let src_dir = td.path().join("repo");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let fifo_proj = src_dir.join("Fifo.xcodeproj");
+        fs::create_dir_all(&fifo_proj).unwrap();
+        mkfifo(&fifo_proj.join("project.pbxproj"));
+        let (fp, sd) = (fifo_proj.clone(), src_dir.clone());
+        let fifo_plats = hang_guard(
+            Duration::from_secs(30),
+            "detect_xcodeproj_platforms_before_parse on FIFO project.pbxproj",
+            move || {
+                detect_xcodeproj_platforms_before_parse(&fp, &sd, BspTargetPlatform::IosSimulator)
+            },
+        );
+        assert_eq!(fifo_plats, vec![BspTargetPlatform::IosSimulator]);
+
+        // Escaping symlinked `.xcodeproj` containing macOS settings must fall back without reading.
+        let ext_proj = outside.join("MacOnly.xcodeproj");
+        fs::create_dir_all(&ext_proj).unwrap();
+        fs::write(
+            ext_proj.join("project.pbxproj"),
+            r#"// !$*UTF8*$!
+{
+	objects = {
+		CFG = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = macosx; }; };
+		CL = { isa = XCConfigurationList; buildConfigurations = ( CFG ); defaultConfigurationName = Debug; };
+		T1 = { isa = PBXNativeTarget; name = MacApp; buildConfigurationList = CL; };
+		PROJ = { isa = PBXProject; buildConfigurationList = CL; targets = ( T1 ); };
+	};
+	rootObject = PROJ;
+}
+"#,
+        )
+        .unwrap();
+        let linked_proj = src_dir.join("Linked.xcodeproj");
+        symlink(&ext_proj, &linked_proj).unwrap();
+        let esc_plats = detect_xcodeproj_platforms_before_parse(
+            &linked_proj,
+            &src_dir,
+            BspTargetPlatform::IosSimulator,
+        );
+        assert_eq!(esc_plats, vec![BspTargetPlatform::IosSimulator]);
+    }
+
+    #[test]
+    fn bsp_live_discovery_excludes_package_root_manifests_and_exclude_paths_for_path_dot_spm() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("repo");
+        let pkg = root.join("DotPkg");
+        fs::create_dir_all(pkg.join("Sub")).unwrap();
+        fs::create_dir_all(pkg.join("Ignored")).unwrap();
+        let manifest = r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "DotPkg",
+    products: [.library(name: "DotPkg", targets: ["DotPkg"])],
+    targets: [
+        .target(
+            name: "DotPkg",
+            path: ".",
+            exclude: ["Ignored", "Excluded.swift"]
+        )
+    ]
+)
+"#;
+        fs::write(pkg.join("Package.swift"), manifest).unwrap();
+        fs::write(pkg.join("Package@swift-5.9.swift"), manifest).unwrap();
+        fs::write(pkg.join("Model.swift"), "public struct Model {}\n").unwrap();
+        fs::write(pkg.join("Excluded.swift"), "let excluded = 1\n").unwrap();
+        fs::write(pkg.join("Sub/Package.swift"), "public struct SubPkg {}\n").unwrap();
+        fs::write(pkg.join("Ignored/Skip.swift"), "let skip = 1\n").unwrap();
+
+        let ws = load_bsp_workspace(&pkg, &td.path().join("work"));
+        let target = ws
+            .targets
+            .iter()
+            .find(|t| t.display_name == "DotPkg")
+            .expect("DotPkg target");
+        let canon_pkg = fs::canonicalize(&pkg).unwrap();
+        let rels: Vec<String> = target
+            .sources
+            .iter()
+            .map(|s| {
+                let cp = fs::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone());
+                cp.strip_prefix(&canon_pkg)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            rels,
+            vec!["Model.swift", "Sub/Package.swift"],
+            "BSP live discovery must not attach root manifests or excluded files/dirs to path: \".\" targets"
+        );
+
+        // Also test when `dir != canon_root` (nested package inside a workspace root where
+        // `walk_source_dir` recurses into subdirectories!).
+        let nested_pkg = root.join("Packages/NestedDot");
+        fs::create_dir_all(nested_pkg.join("Sub")).unwrap();
+        fs::create_dir_all(nested_pkg.join("Ignored/Deep")).unwrap();
+        fs::write(nested_pkg.join("Package.swift"), manifest).unwrap();
+        fs::write(nested_pkg.join("Model.swift"), "public struct M {}\n").unwrap();
+        fs::write(nested_pkg.join("Excluded.swift"), "let ex = 1\n").unwrap();
+        fs::write(nested_pkg.join("Sub/Extra.swift"), "public struct E {}\n").unwrap();
+        fs::write(
+            nested_pkg.join("Ignored/Deep/NeverInclude.swift"),
+            "let nope = 1\n",
+        )
+        .unwrap();
+        let parsed = parse_local_spm_package_manifest(&nested_pkg, &root, None).unwrap();
+        let spm_t = parsed.targets.into_iter().next().unwrap();
+        let canon_nested = fs::canonicalize(&nested_pkg).unwrap();
+        let mut records = vec![BspTargetRecord {
+            uri: "file:///nested".into(),
+            display_name: spm_t.name,
+            module_name: spm_t.module_name,
+            base_dir: parsed.root_dir,
+            platform: BspTargetPlatform::IosSimulator,
+            min_os: "17.0".into(),
+            is_app: false,
+            is_test: false,
+            is_appex: false,
+            is_spm: true,
+            sources: spm_t.sources,
+            generated_sources: Vec::new(),
+            source_dirs: vec![canon_nested.clone()],
+            exclude_paths: spm_t
+                .exclude_paths
+                .into_iter()
+                .map(|p| fs::canonicalize(&p).unwrap_or(p))
+                .collect(),
+            header_search_dirs: Vec::new(),
+            framework_search_dirs: Vec::new(),
+            bridging_header: None,
+            build_settings: BTreeMap::new(),
+            dep_uris: Vec::new(),
+            dep_module_search_dirs: Vec::new(),
+            hot_entry: None,
+        }];
+        let mut watched = BTreeSet::new();
+        discover_live_swift_sources_in_target_dirs(&root, &mut records, &mut watched);
+        let nested_rels: Vec<String> = records[0]
+            .sources
+            .iter()
+            .map(|s| {
+                let cp = fs::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone());
+                cp.strip_prefix(&canon_nested)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            nested_rels,
+            vec!["Model.swift", "Sub/Extra.swift"],
+            "recursive BSP live discovery on nested path: \".\" package must skip excluded dirs/files"
+        );
+        assert!(
+            !watched.contains(&fs::canonicalize(nested_pkg.join("Ignored")).unwrap()),
+            "excluded directory must not be walked or watched"
+        );
+    }
 }

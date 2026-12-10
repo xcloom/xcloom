@@ -326,11 +326,18 @@ pub(super) fn compile_appiconset(
             .iter()
             .all(|s| s.pt_size == (1024, 1024) && s.idiom == 0 && s.scale == 1);
 
-    if canonical_platform == "macosx" {
+    if matches!(canonical_platform, "watchos" | "macosx") {
+        // watchOS (idiom 5) and macOS (idiom 0, accepting source idiom 6) compile all app icons
+        // directly into `Assets.car` without emitting loose iOS `AppIcon60x60@2x.png` files.
+        let (accept_idiom, out_idiom) = if canonical_platform == "watchos" {
+            (5u16, 5u16)
+        } else {
+            (6u16, 0u16)
+        };
         let mut sism_sizes = Vec::new();
         let mut seen_pt = BTreeMap::new();
         for src in &sources {
-            if !matches!(src.idiom, 0 | 6) {
+            if src.idiom != 0 && src.idiom != accept_idiom {
                 continue;
             }
             let idx = *seen_pt.entry(src.pt_size).or_insert_with(|| {
@@ -343,7 +350,7 @@ pub(super) fn compile_appiconset(
                 &bitmap,
                 name_id,
                 src.appearance,
-                0,
+                out_idiom,
                 src.scale,
                 idx,
                 12,
@@ -351,13 +358,32 @@ pub(super) fn compile_appiconset(
             ));
         }
         if !sism_sizes.is_empty() {
-            renditions.push(build_sism_rendition(logical_name, name_id, 0, &sism_sizes));
+            renditions.push(build_sism_rendition(
+                logical_name,
+                name_id,
+                out_idiom,
+                &sism_sizes,
+            ));
         }
         if role == AppIconRole::Primary {
-            partial_plist.insert(
-                "CFBundleIconName".to_string(),
-                PlistValue::String(logical_name.to_string()),
-            );
+            if canonical_platform == "watchos" {
+                let mut primary = Dictionary::new();
+                primary.insert(
+                    "CFBundleIconName".to_string(),
+                    PlistValue::String(logical_name.to_string()),
+                );
+                let mut icons = Dictionary::new();
+                icons.insert(
+                    "CFBundlePrimaryIcon".to_string(),
+                    PlistValue::Dictionary(primary),
+                );
+                partial_plist.insert("CFBundleIcons".to_string(), PlistValue::Dictionary(icons));
+            } else {
+                partial_plist.insert(
+                    "CFBundleIconName".to_string(),
+                    PlistValue::String(logical_name.to_string()),
+                );
+            }
         }
     } else if single_size_ios {
         // Xcode 15+ single-size icon: one 1024 pt master per appearance (any / dark / tinted),
@@ -684,5 +710,65 @@ mod alternate_icon_tests {
             &["DoesNotExist".to_string()],
         )
         .is_err());
+    }
+
+    #[test]
+    fn watchos_appiconset_emits_no_loose_ios_pngs_and_uses_watch_idiom() {
+        let td = tempfile::tempdir().unwrap();
+        let catalog = td.path().join("Assets.xcassets");
+        let icon_dir = catalog.join("AppIcon.appiconset");
+        fs::create_dir_all(&icon_dir).unwrap();
+        fs::write(
+            catalog.join("Contents.json"),
+            r#"{"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        let rgba = [40u8, 140, 200, 255].repeat(1024 * 1024);
+        crate::compile::bitmap::encode_png_rgba8_file(
+            &icon_dir.join("watch1024.png"),
+            1024,
+            1024,
+            &rgba,
+        )
+        .unwrap();
+        fs::write(
+            icon_dir.join("Contents.json"),
+            r#"{"images":[{"filename":"watch1024.png","idiom":"universal","platform":"watchos","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+
+        let mut opts = CompileXcassetsOptions::ios("10.0");
+        opts.platform = "watchsimulator".to_string();
+        let out = td.path().join("out");
+        let compiled = crate::compile_xcassets(&catalog, &out, &opts).unwrap();
+        assert!(
+            !out.join("AppIcon60x60@2x.png").exists()
+                && !out.join("AppIcon76x76@2x~ipad.png").exists(),
+            "watchOS appiconset must not emit loose iOS AppIcon*.png files"
+        );
+        assert!(
+            compiled.generated_files.is_empty(),
+            "watchOS appiconset must emit zero loose files: {:?}",
+            compiled.generated_files
+        );
+        let icons = compiled
+            .partial_info_plist
+            .get("CFBundleIcons")
+            .and_then(PlistValue::as_dictionary)
+            .and_then(|d| d.get("CFBundlePrimaryIcon"))
+            .and_then(PlistValue::as_dictionary)
+            .expect("watchOS partial Info.plist must contain CFBundleIcons.CFBundlePrimaryIcon");
+        assert_eq!(
+            icons
+                .get("CFBundleIconName")
+                .and_then(PlistValue::as_string),
+            Some("AppIcon")
+        );
+        assert!(
+            !compiled
+                .partial_info_plist
+                .contains_key("CFBundleIcons~ipad"),
+            "watchOS partial Info.plist must not contain CFBundleIcons~ipad"
+        );
     }
 }

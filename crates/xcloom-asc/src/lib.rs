@@ -18,22 +18,27 @@ pub use keychain::{
     ERR_CODE_TTY_REQUIRED, ERR_CODE_UNSUPPORTED_PLATFORM, ERR_CODE_WWDR_CHAIN_MISSING,
 };
 pub use provision::{
-    check_volume_ownership_enforced, compute_signing_identity_digest,
+    check_volume_ownership_enforced, compute_dev_manual_checklist, compute_signing_identity_digest,
     default_provisioning_cache_dir, ensure_signing_assets_blocking,
     ensure_signing_assets_with_options_and_log_blocking,
-    ensure_signing_assets_with_options_blocking, generate_p256_csr, generate_rsa2048_csr,
-    infer_asc_capabilities_from_entitlements, is_asc_cert_expired, legacy_flat_store_pending,
-    list_cached_team_ids, load_team_manifest, migrate_legacy_flat_store,
-    profile_matches_cert_and_bundle, read_team_manifest, resolve_local_signing_bundle,
-    resolve_local_signing_bundle_simple, save_team_manifest_locked, scan_cached_team_ids,
-    set_macos_backup_exclude_xattr, spki_sha256_of_cert_der, spki_sha256_of_private_key,
-    try_load_cached_signing_assets, try_load_cached_signing_assets_for_team,
-    try_load_cached_signing_assets_with_options, write_secret_file_0600, AmbiguousTeamError,
-    AscBundleId, AscCertificate, AscCertificateType, AscDevice, AscProfile, AscProfileType,
-    CachedCertEntry, CachedProfileEntry, CertSource, LocalSigningResolveRequest, MigrationReport,
-    PlannedChange, ProvisionLock, ProvisionOptions, ProvisionPlan, ProvisionRequest,
-    ProvisionedAssets, ResolvedProfileMatch, ResolvedSigningBundle, TeamManifestRead,
-    TeamProvisionManifest, EXPIRY_REFRESH_MARGIN_SECS, PROVISION_MANIFEST_SCHEMA_VERSION,
+    ensure_signing_assets_with_options_blocking, format_device_quota_warning, generate_p256_csr,
+    generate_rsa2048_csr, infer_asc_capabilities_from_entitlements, is_asc_cert_expired,
+    legacy_flat_store_pending, list_cached_team_ids, load_team_manifest,
+    match_cached_cert_for_explicit_profile, match_cached_cert_for_explicit_profile_readonly,
+    migrate_legacy_flat_store, profile_matches_cert_and_bundle, provisioning_cache_has_entries,
+    provisioning_cache_has_usable_cert_readonly, read_team_manifest, resolve_local_signing_bundle,
+    resolve_local_signing_bundle_readonly, resolve_local_signing_bundle_simple,
+    resolve_provisioning_cache_dir, resolve_provisioning_cache_dir_with, save_team_manifest_locked,
+    scan_cached_team_ids, set_macos_backup_exclude_xattr, spki_sha256_of_cert_der,
+    spki_sha256_of_private_key, try_load_cached_signing_assets,
+    try_load_cached_signing_assets_for_team, try_load_cached_signing_assets_with_options,
+    write_secret_file_0600, AmbiguousTeamError, AscBundleId, AscCertificate, AscCertificateType,
+    AscDevice, AscProfile, AscProfileType, CachedCertEntry, CachedProfileEntry, CertSource,
+    DevProvisionDiscoverySummary, DevProvisionTargetSummary, ExplicitProfileStoreLookup,
+    LocalSigningResolveRequest, ManualChecklistItem, MigrationReport, PlannedChange, ProvisionLock,
+    ProvisionOptions, ProvisionPlan, ProvisionRequest, ProvisionedAssets, ResolvedProfileMatch,
+    ResolvedSigningBundle, TeamManifestRead, TeamProvisionManifest, EXPIRY_REFRESH_MARGIN_SECS,
+    PROVISION_MANIFEST_SCHEMA_VERSION,
 };
 pub use testflight::{
     BetaGroupInfo, PostUploadSummary, ProcessedBuild, TestFlightReleaseOptions, WaitForBuildOptions,
@@ -1463,13 +1468,14 @@ mod tests {
     use axum::extract::Path as AxumPath;
     use axum::routing::{get, patch, post};
     use axum::{Json, Router};
+    use p256::elliptic_curve::Generate as _;
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
     use std::sync::Mutex;
 
     #[tokio::test]
     async fn end_to_end_mock_asc_parallel_chunk_upload() {
         let tmp = tempfile::tempdir().unwrap();
-        let key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let key = SigningKey::generate();
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let p8_path = tmp.path().join("AuthKey_TESTKEY123.p8");
         fs::write(&p8_path, pem.as_bytes()).unwrap();
@@ -1668,7 +1674,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("prov-cache");
-        let p8_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = SigningKey::generate();
         let p8_path = tmp.path().join("AuthKey_PROVKEY1.p8");
         fs::write(
             &p8_path,
@@ -2051,7 +2057,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let tmp = tempfile::tempdir().unwrap();
-        let p8_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = SigningKey::generate();
         let p8_path = tmp.path().join("AuthKey_TFKEY1.p8");
         fs::write(
             &p8_path,
@@ -2287,7 +2293,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let fresh_cache = tmp.path().join("fresh-cache");
-        let p8_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = SigningKey::generate();
         let p8_path = tmp.path().join("AuthKey_SPKI1.p8");
         fs::write(
             &p8_path,
@@ -2489,7 +2495,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("quota-cache");
-        let p8_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = SigningKey::generate();
         let p8_path = tmp.path().join("AuthKey_QUOTA1.p8");
         fs::write(
             &p8_path,
@@ -2802,7 +2808,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("cap-cache");
-        let p8_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let p8_key = SigningKey::generate();
         let p8_path = tmp.path().join("AuthKey_CAP1.p8");
         fs::write(
             &p8_path,

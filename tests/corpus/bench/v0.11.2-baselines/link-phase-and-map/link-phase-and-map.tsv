@@ -1,0 +1,4 @@
+preset	commit	engine	edit_wall_s	plan_ms	compile_ms	link_ms	assets_ms	bundle_sign_ms	link_share_pct	app_binary_bytes	map_total_sym_bytes	first_party_bytes	first_party_pct	local_spm_bytes	local_spm_pct	third_party_bytes	third_party_pct	other_bytes	first_party_objs	third_party_objs
+food-truck	3954a769e99f	direct	1.392	42	519	288	8	320	20.69	6252352	2327953	1765044	75.82	511723	21.98	0	0.00	51186	45	0
+swiftfin	5d48ca973c9e	direct	6.204	463	1112	866	80	912	13.96	136204592	62975090	23316403	37.02	0	0.00	38815031	61.64	843656	834	2373
+signal-ios	a690a26d2cfe	xcodebuild-fallback	37.387		23058	1246			3.33	85633544	34667679	34112315	98.40	0	0.00	3976	0.01	551388	836	9

@@ -1284,3 +1284,894 @@ fn cache_why_after_failed_direct_build_never_points_to_older_xcodebuild_log() {
         unavail.reason
     );
 }
+
+fn sample_direct_breakdown(
+    action_id: &str,
+    target: &str,
+    kind: xcloom_direct::direct_macos::ActionKind,
+    outcome: xcloom_direct::direct_macos::ActionCacheOutcome,
+) -> xcloom_direct::direct_macos::ActionKeyBreakdown {
+    use std::collections::BTreeMap;
+    let mut source_inputs = BTreeMap::new();
+    source_inputs.insert("Sources/App.swift".to_string(), "1111aaaa".to_string());
+    let mut upstream_abi = BTreeMap::new();
+    upstream_abi.insert(
+        "dep_swiftmodule:CoreKit".to_string(),
+        "2222bbbb".to_string(),
+    );
+    let mut b = xcloom_direct::direct_macos::ActionKeyBreakdown {
+        action_id: action_id.to_string(),
+        target_name: target.to_string(),
+        kind,
+        tool_ver: "platform=ios-simulator;sdk=18.2;swift=6.2;clang=17.0;tc=abcd".to_string(),
+        normalized_argv: vec![
+            "-target".into(),
+            "arm64-apple-ios17.0-simulator".into(),
+            "-Onone".into(),
+        ],
+        env: BTreeMap::new(),
+        source_inputs,
+        upstream_abi,
+        pcm_hash: None,
+        digest: String::new(),
+        outcome,
+    };
+    b.digest = b.compute_structured_digest();
+    b
+}
+
+#[test]
+fn direct_action_breakdown_attributes_every_changed_field_accurately() {
+    use std::collections::BTreeMap;
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let base = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftFrontendEmitModule,
+        ActionCacheOutcome::Miss,
+    );
+
+    // 1. First seen (no prior entry)
+    let d_first = diff_single_direct_action(None, &base);
+    assert_eq!(d_first.primary_reason, REASON_FIRST_SEEN);
+    assert_eq!(d_first.changed_fields, vec![DirectMissField::FirstSeen]);
+
+    // 2. Same digest yet missed -> Evicted
+    let d_evicted = diff_single_direct_action(Some(&base), &base);
+    assert_eq!(d_evicted.primary_reason, REASON_EVICTED);
+    assert_eq!(d_evicted.changed_fields, vec![DirectMissField::Evicted]);
+
+    // 3. tool_ver changed
+    let mut b_tool = base.clone();
+    b_tool.tool_ver = "platform=ios-simulator;sdk=18.4;swift=6.3;clang=17.0;tc=ef01".to_string();
+    b_tool.digest = b_tool.compute_structured_digest();
+    let d_tool = diff_single_direct_action(Some(&base), &b_tool);
+    assert_eq!(d_tool.primary_reason, REASON_TOOL_VER_CHANGED);
+    assert_eq!(d_tool.changed_fields, vec![DirectMissField::ToolVer]);
+    assert!(d_tool.field_details["tool_ver"].contains("18.4"));
+
+    // 4. normalized_argv changed
+    let mut b_argv = base.clone();
+    b_argv.normalized_argv.push("-DEXTRA_FLAG".into());
+    b_argv.digest = b_argv.compute_structured_digest();
+    let d_argv = diff_single_direct_action(Some(&base), &b_argv);
+    assert_eq!(d_argv.primary_reason, REASON_NORMALIZED_ARGV_CHANGED);
+    assert_eq!(d_argv.changed_fields, vec![DirectMissField::NormalizedArgv]);
+    assert!(d_argv.field_details["normalized_argv"].contains("+-DEXTRA_FLAG"));
+
+    // 5. env changed
+    let mut b_env = base.clone();
+    b_env.env.insert("SWIFT_EXEC".into(), "custom".into());
+    b_env.digest = b_env.compute_structured_digest();
+    let d_env = diff_single_direct_action(Some(&base), &b_env);
+    assert_eq!(d_env.primary_reason, REASON_ENV_CHANGED);
+    assert_eq!(d_env.changed_fields, vec![DirectMissField::Env]);
+    assert!(d_env.field_details["env"].contains("+SWIFT_EXEC"));
+
+    // 6. source_inputs changed
+    let mut b_src = base.clone();
+    b_src
+        .source_inputs
+        .insert("Sources/App.swift".into(), "9999ffff".into());
+    b_src.digest = b_src.compute_structured_digest();
+    let d_src = diff_single_direct_action(Some(&base), &b_src);
+    assert_eq!(d_src.primary_reason, REASON_SOURCE_INPUTS_CHANGED);
+    assert_eq!(d_src.changed_fields, vec![DirectMissField::SourceInputs]);
+    assert!(d_src.field_details["source_inputs"].contains("~Sources/App.swift"));
+
+    // 7. upstream_abi changed
+    let mut b_abi = base.clone();
+    b_abi
+        .upstream_abi
+        .insert("dep_swiftmodule:CoreKit".into(), "7777cccc".into());
+    b_abi.digest = b_abi.compute_structured_digest();
+    let d_abi = diff_single_direct_action(Some(&base), &b_abi);
+    assert_eq!(d_abi.primary_reason, REASON_UPSTREAM_ABI_CHANGED);
+    assert_eq!(d_abi.changed_fields, vec![DirectMissField::UpstreamAbi]);
+    assert!(d_abi.field_details["upstream_abi"].contains("~dep_swiftmodule:CoreKit"));
+
+    // 8. pcm_hash changed
+    let mut b_pcm = base.clone();
+    b_pcm.pcm_hash = Some("deadbeef00112233".into());
+    b_pcm.digest = b_pcm.compute_structured_digest();
+    let d_pcm = diff_single_direct_action(Some(&base), &b_pcm);
+    assert_eq!(d_pcm.primary_reason, REASON_PCM_HASH_CHANGED);
+    assert_eq!(d_pcm.changed_fields, vec![DirectMissField::PcmHash]);
+    assert!(d_pcm.field_details["pcm_hash"].contains("none -> deadbeef0011"));
+
+    // 9. Multi-field change reports all changed fields and deterministic primary cause
+    let mut b_multi = base.clone();
+    b_multi.normalized_argv.push("-O".into());
+    b_multi
+        .source_inputs
+        .insert("Sources/App.swift".into(), "00001111".into());
+    b_multi.digest = b_multi.compute_structured_digest();
+    let d_multi = diff_single_direct_action(Some(&base), &b_multi);
+    assert_eq!(d_multi.primary_reason, REASON_NORMALIZED_ARGV_CHANGED);
+    assert_eq!(
+        d_multi.changed_fields,
+        vec![
+            DirectMissField::NormalizedArgv,
+            DirectMissField::SourceInputs
+        ]
+    );
+
+    // 10. Aggregation across targets produces zero unknown_share when all causes are proved
+    let mut prior = BTreeMap::new();
+    prior.insert(base.action_id.clone(), base);
+    let attr = build_direct_breakdown_attribution(
+        &prior,
+        &[b_src, b_abi.with_outcome(ActionCacheOutcome::Hit)],
+        1,
+    );
+    assert_eq!(attr.unknown_share, 0.0);
+    assert_eq!(attr.keys_compared, 2);
+    assert_eq!(attr.reasons[0]["reason"], REASON_SOURCE_INPUTS_CHANGED);
+    assert_eq!(attr.reasons[0]["count"], 1);
+    assert_eq!(attr.top_causes[0]["reason"], REASON_SOURCE_INPUTS_CHANGED);
+    assert_eq!(attr.top_causes[0]["tasks"], 1);
+}
+
+#[test]
+fn direct_cache_why_persists_ledger_and_supports_target_filtering_across_builds() {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&wt).unwrap();
+
+    let swift_b1 = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftFrontendEmitModule,
+        ActionCacheOutcome::Miss,
+    );
+    let clang_b1 = sample_direct_breakdown(
+        "clang:CoreKit:Core.m",
+        "CoreKit",
+        ActionKind::ClangCompile,
+        ActionCacheOutcome::Miss,
+    );
+
+    // Build 1 (cold): both actions attributed to `first_seen`.
+    let mut rep1 = json!({ "engine": "direct", "hits": 0, "misses": 2, "cacheable_tasks": 2 });
+    let mut exp1 = json!({ "hits": 0, "misses": 2, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain(
+        &cache,
+        &wt,
+        &[swift_b1.clone(), clang_b1.clone()],
+        2,
+        &mut rep1,
+        Some(&mut exp1),
+    );
+    assert_eq!(rep1["reasons"][0]["reason"], REASON_FIRST_SEEN);
+    assert_eq!(rep1["reasons"][0]["count"], 2);
+    assert_eq!(exp1["top_causes"][0]["reason"], REASON_FIRST_SEEN);
+
+    // Build 2 (edit App.swift, CoreKit hits CAS): `App` reports `source_inputs_changed`,
+    // `CoreKit` reports 1 hit / 0 misses, and `run_cache_why --target App` filters cleanly.
+    let mut swift_b2 = swift_b1;
+    swift_b2
+        .source_inputs
+        .insert("Sources/App.swift".into(), "abcdef999999".into());
+    swift_b2.digest = swift_b2.compute_structured_digest();
+    let clang_b2 = clang_b1.with_outcome(ActionCacheOutcome::Hit);
+
+    let mut rep2 = json!({ "engine": "direct", "hits": 1, "misses": 1, "cacheable_tasks": 2 });
+    let mut exp2 = json!({ "hits": 1, "misses": 1, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain(
+        &cache,
+        &wt,
+        &[swift_b2, clang_b2],
+        1,
+        &mut rep2,
+        Some(&mut exp2),
+    );
+    assert_eq!(rep2["reasons"][0]["reason"], REASON_SOURCE_INPUTS_CHANGED);
+    assert_eq!(rep2["reasons"][0]["count"], 1);
+    assert_eq!(rep2["unknown_share"], 0.0);
+    assert_eq!(
+        exp2["top_causes"][0]["reason"],
+        REASON_SOURCE_INPUTS_CHANGED
+    );
+
+    let cw_path = cache_why_record_path(&cache, &wt).unwrap();
+    write_cache_why_record(
+        cw_path.parent().unwrap(),
+        &json!({
+            "status": "ok",
+            "engine": "direct",
+            "scheme": "App",
+            "worktree": fs::canonicalize(&wt).unwrap(),
+            "cache_base": cache,
+            "recorded_at_unix": 1_800_000_010i64,
+            "cache_setup": { "engine": "direct" },
+            "cache_report": rep2,
+        }),
+    )
+    .unwrap();
+
+    let why_app = run_cache_why(&wt, Some("App"), None, Some(&cache)).unwrap();
+    assert_eq!(why_app["target"], "App");
+    assert_eq!(why_app["cache_report"]["target"], "App");
+    assert_eq!(why_app["cache_report"]["misses"], 1);
+    assert_eq!(
+        why_app["cache_report"]["reasons"][0]["reason"],
+        REASON_SOURCE_INPUTS_CHANGED
+    );
+    let human = format_human(&why_app["cache_report"]);
+    assert!(
+        human.contains(REASON_SOURCE_INPUTS_CHANGED),
+        "human output must show field-level reason:\n{human}"
+    );
+}
+
+#[test]
+fn direct_receipt_hit_with_empty_breakdowns_emits_no_bogus_evicted_reasons() {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&wt).unwrap();
+
+    // Build 1: cold miss populates the ledger.
+    let swift_b1 = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftCompileDriver,
+        ActionCacheOutcome::Miss,
+    );
+    let mut rep1 = json!({ "engine": "direct", "hits": 0, "misses": 1, "cacheable_tasks": 1 });
+    enrich_direct_cache_report_and_explain(&cache, &wt, &[swift_b1], 1, &mut rep1, None);
+    assert_eq!(rep1["reasons"][0]["reason"], REASON_FIRST_SEEN);
+
+    // Build 2: receipt hit clears breakdowns (`&[]`, `misses = 0`). Report must stay clean with
+    // zero bogus `evicted` reasons.
+    let mut rep2 = json!({
+        "engine": "direct",
+        "hits": 1,
+        "misses": 0,
+        "cacheable_tasks": 1,
+        "reasons": [],
+    });
+    let mut exp2 = json!({ "hits": 1, "misses": 0, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain(&cache, &wt, &[], 0, &mut rep2, Some(&mut exp2));
+    assert_eq!(rep2["reasons"].as_array().unwrap().len(), 0);
+    assert_eq!(exp2["top_causes"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn explicit_modules_pcm_hash_preserved_across_hit_and_never_outranks_source_edit() {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&wt).unwrap();
+
+    // Build 1: explicit-modules miss with `pcm_hash = Some(...)`.
+    let mut b1 = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftFrontendEmitModule,
+        ActionCacheOutcome::Miss,
+    );
+    b1.pcm_hash = Some("aa11bb22cc33dd44".to_string());
+    let shared_whole_key = "whole-key-build1".to_string();
+    b1.digest = shared_whole_key.clone();
+
+    let mut rep1 = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    enrich_direct_cache_report_and_explain(&cache, &wt, &[b1.clone()], 1, &mut rep1, None);
+    assert_eq!(rep1["reasons"][0]["reason"], REASON_FIRST_SEEN);
+
+    // Build 2: whole-target CAS hit (`pcm_hash = None`, same `digest`). Ledger must preserve
+    // Build 1's `pcm_hash` instead of clobbering it with `None`.
+    let mut b2 = b1.clone();
+    b2.pcm_hash = None;
+    b2.outcome = ActionCacheOutcome::Hit;
+    let mut rep2 = json!({ "engine": "direct", "hits": 1, "misses": 0 });
+    enrich_direct_cache_report_and_explain(&cache, &wt, &[b2], 0, &mut rep2, None);
+
+    // Build 3: source edit + explicit-modules miss (`pcm_hash = Some(new_pcm)`). Primary reason
+    // MUST be `source_inputs_changed`, never `pcm_hash_changed`.
+    let mut b3 = b1;
+    b3.source_inputs
+        .insert("Sources/App.swift".into(), "edited-hash-9999".into());
+    b3.pcm_hash = Some("ff99ee88dd77cc66".to_string());
+    b3.digest = "whole-key-build3".to_string();
+    b3.outcome = ActionCacheOutcome::Miss;
+
+    let mut rep3 = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    enrich_direct_cache_report_and_explain(&cache, &wt, &[b3], 1, &mut rep3, None);
+    assert_eq!(rep3["reasons"][0]["reason"], REASON_SOURCE_INPUTS_CHANGED);
+    assert_eq!(
+        rep3["action_diffs"][0]["primary_reason"],
+        REASON_SOURCE_INPUTS_CHANGED
+    );
+}
+
+#[test]
+fn direct_attribution_surfaces_truncation_and_preserves_direct_cas_miss_without_mislabeling() {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&wt).unwrap();
+
+    let clang_app = sample_direct_breakdown(
+        "clang:App:Sources/Shared.c",
+        "App",
+        ActionKind::ClangCompile,
+        ActionCacheOutcome::Miss,
+    );
+    let mut clang_widget = sample_direct_breakdown(
+        "clang:AppWidget:Sources/Shared.c",
+        "AppWidget",
+        ActionKind::ClangCompile,
+        ActionCacheOutcome::Miss,
+    );
+    clang_widget.normalized_argv.push("-DWIDGET=1".into());
+    clang_widget.digest = clang_widget.compute_structured_digest();
+
+    // 2 attributed misses + 3 truncated + 1 residual compile miss = 6 total misses.
+    let mut rep = json!({
+        "engine": "direct",
+        "hits": 0,
+        "misses": 6,
+        "tasks_compiled": 6,
+        "reasons": [{ "reason": "direct_cas_miss", "count": 6 }],
+    });
+    let mut exp = json!({ "hits": 0, "misses": 6, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain_with_input(
+        &DirectCacheExplainInput {
+            cache_base: &cache,
+            worktree: &wt,
+            breakdowns: &[clang_app, clang_widget],
+            total_misses: 6,
+            truncated_count: 3,
+            ledger_access: DirectLedgerAccess::ReadWrite,
+        },
+        &mut rep,
+        Some(&mut exp),
+    );
+    assert_eq!(rep["action_breakdowns_truncated"], 3);
+    assert!(rep["by_target"].get("App").is_some());
+    assert!(rep["by_target"].get("AppWidget").is_some());
+
+    let reasons = rep["reasons"].as_array().unwrap();
+    let reason_map: std::collections::BTreeMap<&str, u64> = reasons
+        .iter()
+        .map(|r| (r["reason"].as_str().unwrap(), r["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(reason_map.get(REASON_FIRST_SEEN), Some(&2));
+    assert_eq!(reason_map.get(REASON_ACTION_BREAKDOWNS_TRUNCATED), Some(&3));
+    assert_eq!(reason_map.get("direct_cas_miss"), Some(&1));
+    assert!(
+        !reason_map.contains_key("direct_non_action_plan_miss"),
+        "truncated/compile misses must never be mislabeled as non-action-plan resource misses: {reason_map:?}"
+    );
+    let total_reason_count: u64 = reason_map.values().sum();
+    assert_eq!(total_reason_count, 6);
+}
+
+#[test]
+fn direct_action_ledger_hardening_rejects_oversized_and_symlink_evicts_stale_only_and_handles_concurrency(
+) {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger_path = tmp.path().join("ledger-direct.json");
+
+    // 1. Oversized file fails closed on load_with_limit.
+    let small_bd = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftCompileDriver,
+        ActionCacheOutcome::Miss,
+    );
+    DirectActionLedger::store_merged(&ledger_path, std::slice::from_ref(&small_bd)).unwrap();
+    assert_eq!(DirectActionLedger::load(&ledger_path).actions.len(), 1);
+    assert!(
+        DirectActionLedger::load_with_limit(&ledger_path, 16)
+            .actions
+            .is_empty(),
+        "oversized ledger must fail closed to empty default"
+    );
+
+    // 2. Symlinked ledger fails closed on both load and store_merged.
+    #[cfg(unix)]
+    {
+        let sym_path = tmp.path().join("sym-ledger.json");
+        std::os::unix::fs::symlink(&ledger_path, &sym_path).unwrap();
+        assert!(
+            DirectActionLedger::load(&sym_path).actions.is_empty(),
+            "symlinked ledger must fail closed on load"
+        );
+        assert!(
+            DirectActionLedger::store_merged(&sym_path, std::slice::from_ref(&small_bd)).is_err(),
+            "store_merged must refuse overwriting symlink target"
+        );
+    }
+
+    // 3. Stale-only eviction: pre-populate with MAX_DIRECT_LEDGER_ACTIONS stale `swift:Old*`
+    //    keys, then write new `clang:App:New.c` (which sorts BEFORE `swift:*`!). New `clang:*`
+    //    must NEVER be evicted; stale `swift:Old*` must be evicted instead.
+    let evict_path = tmp.path().join("evict-direct.json");
+    let mut full_ledger = DirectActionLedger::default();
+    for i in 0..MAX_DIRECT_LEDGER_ACTIONS {
+        let id = format!("swift:OldTarget{i:04}:OldMod");
+        let bd = sample_direct_breakdown(
+            &id,
+            "OldTarget",
+            ActionKind::SwiftCompileDriver,
+            ActionCacheOutcome::Hit,
+        );
+        full_ledger.actions.insert(id, bd);
+    }
+    fs::write(&evict_path, serde_json::to_vec(&full_ledger).unwrap()).unwrap();
+    let fresh_clang = sample_direct_breakdown(
+        "clang:App:Sources/Fresh.c",
+        "App",
+        ActionKind::ClangCompile,
+        ActionCacheOutcome::Miss,
+    );
+    DirectActionLedger::store_merged(&evict_path, std::slice::from_ref(&fresh_clang)).unwrap();
+    let after_evict = DirectActionLedger::load(&evict_path);
+    assert_eq!(after_evict.actions.len(), MAX_DIRECT_LEDGER_ACTIONS);
+    assert!(
+        after_evict
+            .actions
+            .contains_key("clang:App:Sources/Fresh.c"),
+        "fresh clang entry must survive eviction of stale prior keys"
+    );
+    assert!(
+        !after_evict
+            .actions
+            .contains_key("swift:OldTarget0000:OldMod"),
+        "stale prior key should be evicted"
+    );
+
+    // 4. Concurrent writers under ActivityLock produce valid JSON with zero lost writes.
+    let conc_path = tmp.path().join("concurrent-direct.json");
+    std::thread::scope(|s| {
+        for tid in 0..4usize {
+            let p = conc_path.clone();
+            s.spawn(move || {
+                for j in 0..8usize {
+                    let id = format!("clang:T{tid}:file_{j}.c");
+                    let bd = sample_direct_breakdown(
+                        &id,
+                        &format!("T{tid}"),
+                        ActionKind::ClangCompile,
+                        ActionCacheOutcome::Miss,
+                    );
+                    DirectActionLedger::store_merged(&p, &[bd]).unwrap();
+                }
+            });
+        }
+    });
+    let final_conc = DirectActionLedger::load(&conc_path);
+    assert_eq!(
+        final_conc.actions.len(),
+        32,
+        "all 4x8 concurrent ledger writes must be preserved without corruption or lost updates"
+    );
+}
+
+#[test]
+fn direct_action_ledger_enforces_byte_budget_symmetrically_on_write_and_read() {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("budget-direct.json");
+    let budget: u64 = 2048;
+
+    // Seed with several stale prior entries that together sit under the budget.
+    let stale: Vec<_> = (0..3)
+        .map(|i| {
+            sample_direct_breakdown(
+                &format!("swift:Old{i}:Old{i}"),
+                "Old",
+                ActionKind::SwiftCompileDriver,
+                ActionCacheOutcome::Hit,
+            )
+        })
+        .collect();
+    DirectActionLedger::store_merged_with_limits(&path, &stale, MAX_DIRECT_LEDGER_ACTIONS, budget)
+        .unwrap();
+    assert!(fs::metadata(&path).unwrap().len() <= budget);
+
+    // Now write a batch of new hits + 1 fresh miss whose combined serialized size exceeds `budget`.
+    // Stale keys must be evicted first, then hits before the miss, and the written file MUST stay
+    // `<= budget` so `load_status_with_limit(path, budget)` always loads cleanly.
+    let mut next_batch: Vec<_> = (0..6)
+        .map(|i| {
+            let mut bd = sample_direct_breakdown(
+                &format!("clang:App:hit_{i}.c"),
+                "App",
+                ActionKind::ClangCompile,
+                ActionCacheOutcome::Hit,
+            );
+            bd.normalized_argv.push(format!("-DPAD={}", "x".repeat(80)));
+            bd
+        })
+        .collect();
+    let fresh_miss = sample_direct_breakdown(
+        "swift:App:ImportantMiss",
+        "App",
+        ActionKind::SwiftCompileDriver,
+        ActionCacheOutcome::Miss,
+    );
+    next_batch.push(fresh_miss);
+
+    DirectActionLedger::store_merged_with_limits(
+        &path,
+        &next_batch,
+        MAX_DIRECT_LEDGER_ACTIONS,
+        budget,
+    )
+    .unwrap();
+
+    let written_len = fs::metadata(&path).unwrap().len();
+    assert!(
+        written_len <= budget,
+        "written ledger ({written_len} bytes) must stay <= budget ({budget} bytes)"
+    );
+    match DirectActionLedger::load_status_with_limit(&path, budget) {
+        DirectLedgerLoadStatus::Loaded(loaded) => {
+            assert!(
+                loaded.actions.contains_key("swift:App:ImportantMiss"),
+                "fresh miss must be prioritized over stale keys and hits during byte eviction: {:?}",
+                loaded.actions.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                !loaded.actions.contains_key("swift:Old0:Old0"),
+                "stale prior key should be evicted before current build entries"
+            );
+        }
+        other => panic!("expected Loaded ledger within byte budget, got {other:?}"),
+    }
+}
+
+#[test]
+fn direct_attribution_reports_ledger_unavailable_for_oversized_corrupt_or_symlink_ledger() {
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let wt_corrupt = tmp.path().join("repo-corrupt");
+    let wt_oversized = tmp.path().join("repo-oversized");
+    fs::create_dir_all(&wt_corrupt).unwrap();
+    fs::create_dir_all(&wt_oversized).unwrap();
+
+    let miss_bd = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftCompileDriver,
+        ActionCacheOutcome::Miss,
+    );
+
+    // 1. Corrupt JSON ledger -> `ledger_unavailable` (NEVER `first_seen`).
+    let corrupt_path = direct_ledger_path(&cache, &repo_family_id(&wt_corrupt));
+    fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+    fs::write(&corrupt_path, b"{not-valid-json").unwrap();
+    assert!(matches!(
+        DirectActionLedger::load_status(&corrupt_path),
+        DirectLedgerLoadStatus::Unavailable(LedgerUnavailable::Unreadable(_))
+    ));
+    let mut rep_corrupt = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    let mut exp_corrupt = json!({ "hits": 0, "misses": 1, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain(
+        &cache,
+        &wt_corrupt,
+        std::slice::from_ref(&miss_bd),
+        1,
+        &mut rep_corrupt,
+        Some(&mut exp_corrupt),
+    );
+    const UNREADABLE_ADVICE: &str = "Prior Direct action ledger was unreadable (oversized, symlink/non-regular, or corrupt JSON); misses could not be diffed against the previous build.";
+    assert_eq!(
+        rep_corrupt["reasons"][0]["reason"], REASON_LEDGER_UNAVAILABLE,
+        "corrupt ledger must report ledger_unavailable instead of first_seen: {rep_corrupt}"
+    );
+    assert_eq!(rep_corrupt["reasons"][0]["advice"], UNREADABLE_ADVICE);
+    assert_eq!(
+        rep_corrupt["by_target"]["App"]["reasons"][0]["advice"],
+        UNREADABLE_ADVICE
+    );
+    assert_eq!(
+        rep_corrupt["action_diffs"][0]["primary_reason"],
+        REASON_LEDGER_UNAVAILABLE
+    );
+    assert_eq!(
+        exp_corrupt["top_causes"][0]["reason"],
+        REASON_LEDGER_UNAVAILABLE
+    );
+    assert!(format_human(&rep_corrupt).contains(REASON_LEDGER_UNAVAILABLE));
+
+    // 2. Oversized file (> 16 MiB) -> `ledger_unavailable` (NEVER `first_seen`).
+    let oversized_path = direct_ledger_path(&cache, &repo_family_id(&wt_oversized));
+    fs::create_dir_all(oversized_path.parent().unwrap()).unwrap();
+    {
+        let f = fs::File::create(&oversized_path).unwrap();
+        f.set_len(MAX_DIRECT_LEDGER_BYTES + 1).unwrap();
+    }
+    assert!(matches!(
+        DirectActionLedger::load_status(&oversized_path),
+        DirectLedgerLoadStatus::Unavailable(LedgerUnavailable::Unreadable(_))
+    ));
+    let mut rep_over = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    enrich_direct_cache_report_and_explain(
+        &cache,
+        &wt_oversized,
+        std::slice::from_ref(&miss_bd),
+        1,
+        &mut rep_over,
+        None,
+    );
+    assert_eq!(
+        rep_over["reasons"][0]["reason"], REASON_LEDGER_UNAVAILABLE,
+        "oversized ledger must report ledger_unavailable instead of first_seen: {rep_over}"
+    );
+
+    // 3. Pure attribution check with zero truncated misses + 2 non-compile signing misses:
+    //    no bogus `action_breakdowns_truncated` when hits overflowed without dropping misses.
+    let hit_bd = sample_direct_breakdown(
+        "clang:App:Sources/Cached.c",
+        "App",
+        ActionKind::ClangCompile,
+        ActionCacheOutcome::Hit,
+    );
+    let attr = build_direct_breakdown_attribution_with_truncation(
+        &std::collections::BTreeMap::new(),
+        &[hit_bd],
+        2,
+        0,
+        Some("direct_non_compile_miss"),
+    );
+    assert_eq!(attr.reasons.len(), 1);
+    assert_eq!(attr.reasons[0]["reason"], "direct_non_compile_miss");
+    assert_eq!(attr.reasons[0]["count"], 2);
+}
+
+#[test]
+fn read_only_and_untrusted_explain_never_create_or_mutate_shared_ledgers() {
+    use crate::local_pipeline::direct::should_persist_cache_explain_ledger;
+    use crate::JobSecurityCapabilities;
+    use xcloom_direct::direct_macos::{ActionCacheOutcome, ActionKind};
+
+    // 1. Policy matrix: only trusted writable builds persist `<cache_base>/cache-explain/`.
+    assert!(should_persist_cache_explain_ledger(
+        JobSecurityCapabilities::from_local_flags(false, false)
+    ));
+    assert!(!should_persist_cache_explain_ledger(
+        JobSecurityCapabilities::from_local_flags(true, false)
+    ));
+    assert!(!should_persist_cache_explain_ledger(
+        JobSecurityCapabilities {
+            read_only_cache: true,
+            lock_hooks_and_plugins: false,
+            hosted_ephemeral_vm: false,
+            reusable_vm: false,
+        }
+    ));
+    assert!(!should_persist_cache_explain_ledger(
+        JobSecurityCapabilities {
+            read_only_cache: false,
+            lock_hooks_and_plugins: true,
+            hosted_ephemeral_vm: false,
+            reusable_vm: false,
+        }
+    ));
+
+    // 2. Direct explain path with `DirectLedgerAccess::Isolated` on a fresh cache_base creates
+    //    ZERO files or directories under `<cache_base>/cache-explain/`.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_fresh = tmp.path().join("cache-fresh");
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&cache_fresh).unwrap();
+    fs::create_dir_all(&wt).unwrap();
+
+    let mut bd1 = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftFrontendEmitModule,
+        ActionCacheOutcome::Miss,
+    );
+    bd1.normalized_argv.push("-DTRUSTED_SECRET_FLAG=1".into());
+    bd1.digest = bd1.compute_structured_digest();
+    let mut rep_fresh = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    let mut exp_fresh = json!({ "hits": 0, "misses": 1, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain_with_input(
+        &DirectCacheExplainInput {
+            cache_base: &cache_fresh,
+            worktree: &wt,
+            breakdowns: std::slice::from_ref(&bd1),
+            total_misses: 1,
+            truncated_count: 0,
+            ledger_access: DirectLedgerAccess::Isolated,
+        },
+        &mut rep_fresh,
+        Some(&mut exp_fresh),
+    );
+    const ISOLATED_ADVICE: &str = "Isolated or untrusted builds do not read the shared Direct action ledger by design; misses could not be diffed against a prior build.";
+    assert_eq!(
+        rep_fresh["reasons"][0]["reason"], REASON_LEDGER_UNAVAILABLE,
+        "isolated Direct explain must report ledger_unavailable instead of first_seen: {rep_fresh}"
+    );
+    assert_eq!(rep_fresh["reasons"][0]["advice"], ISOLATED_ADVICE);
+    assert_eq!(
+        rep_fresh["by_target"]["App"]["reasons"][0]["advice"],
+        ISOLATED_ADVICE
+    );
+    assert_eq!(
+        rep_fresh["action_diffs"][0]["field_details"]["ledger_unavailable"],
+        "isolated"
+    );
+    assert_eq!(
+        exp_fresh["top_causes"][0]["reason"],
+        REASON_LEDGER_UNAVAILABLE
+    );
+    assert!(
+        !cache_fresh.join("cache-explain").exists(),
+        "isolated Direct explain must not create <cache_base>/cache-explain/"
+    );
+
+    // Hits under `DirectLedgerAccess::Isolated` remain hits (never tagged `ledger_unavailable`).
+    let bd_hit = sample_direct_breakdown(
+        "swift:App:HitTarget",
+        "App",
+        ActionKind::SwiftFrontendEmitModule,
+        ActionCacheOutcome::Hit,
+    );
+    let mut rep_hit = json!({ "engine": "direct", "hits": 1, "misses": 0 });
+    enrich_direct_cache_report_and_explain_with_input(
+        &DirectCacheExplainInput {
+            cache_base: &cache_fresh,
+            worktree: &wt,
+            breakdowns: std::slice::from_ref(&bd_hit),
+            total_misses: 0,
+            truncated_count: 0,
+            ledger_access: DirectLedgerAccess::Isolated,
+        },
+        &mut rep_hit,
+        None,
+    );
+    assert_eq!(rep_hit["reasons"].as_array().unwrap().len(), 0);
+    assert_eq!(rep_hit["by_target"]["App"]["hits"], 1);
+    assert_eq!(rep_hit["by_target"]["App"]["misses"], 0);
+
+    // 3. Direct explain path with `DirectLedgerAccess::Isolated` against an existing trusted
+    //    ledger NEITHER reads trusted flags into untrusted reports NOR modifies any file under
+    //    `<cache_base>/cache-explain/`.
+    let cache_seeded = tmp.path().join("cache-seeded");
+    fs::create_dir_all(&cache_seeded).unwrap();
+    let mut rep_seed = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    enrich_direct_cache_report_and_explain(
+        &cache_seeded,
+        &wt,
+        std::slice::from_ref(&bd1),
+        1,
+        &mut rep_seed,
+        None,
+    );
+    let explain_dir = cache_seeded.join("cache-explain");
+    let ledger_file = direct_ledger_path(&cache_seeded, &repo_family_id(&wt));
+    let before_bytes = fs::read(&ledger_file).unwrap();
+    let before_entries: std::collections::BTreeSet<String> = fs::read_dir(&explain_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+
+    let mut bd2 = sample_direct_breakdown(
+        "swift:App:App",
+        "App",
+        ActionKind::SwiftFrontendEmitModule,
+        ActionCacheOutcome::Miss,
+    );
+    bd2.normalized_argv.push("-DUNTRUSTED_FLAG".into());
+    bd2.digest = bd2.compute_structured_digest();
+    let mut rep_ro = json!({ "engine": "direct", "hits": 0, "misses": 1 });
+    let mut exp_ro = json!({ "hits": 0, "misses": 1, "by_target": [], "top_causes": [] });
+    enrich_direct_cache_report_and_explain_with_input(
+        &DirectCacheExplainInput {
+            cache_base: &cache_seeded,
+            worktree: &wt,
+            breakdowns: std::slice::from_ref(&bd2),
+            total_misses: 1,
+            truncated_count: 0,
+            ledger_access: DirectLedgerAccess::Isolated,
+        },
+        &mut rep_ro,
+        Some(&mut exp_ro),
+    );
+    assert_eq!(
+        rep_ro["reasons"][0]["reason"], REASON_LEDGER_UNAVAILABLE,
+        "isolated Direct explain must report ledger_unavailable instead of first_seen: {rep_ro}"
+    );
+    assert_eq!(rep_ro["reasons"][0]["advice"], ISOLATED_ADVICE);
+    assert_eq!(
+        rep_ro["by_target"]["App"]["reasons"][0]["advice"],
+        ISOLATED_ADVICE
+    );
+    assert_eq!(
+        rep_ro["action_diffs"][0]["field_details"]["ledger_unavailable"],
+        "isolated"
+    );
+    assert_eq!(exp_ro["top_causes"][0]["reason"], REASON_LEDGER_UNAVAILABLE);
+    let human_ro = format_human(&rep_ro);
+    assert!(human_ro.contains(ISOLATED_ADVICE), "{human_ro}");
+    assert!(!human_ro.contains("corrupt JSON"), "{human_ro}");
+    let rep_json = rep_ro.to_string();
+    let exp_json = exp_ro.to_string();
+    assert!(
+        !rep_json.contains("TRUSTED_SECRET_FLAG") && !exp_json.contains("TRUSTED_SECRET_FLAG"),
+        "isolated Direct explain must never leak trusted -D flags from prior ledger: rep={rep_json} exp={exp_json}"
+    );
+    assert_eq!(
+        fs::read(&ledger_file).unwrap(),
+        before_bytes,
+        "isolated Direct explain must never modify the trusted DirectActionLedger"
+    );
+    let after_entries: std::collections::BTreeSet<String> = fs::read_dir(&explain_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        after_entries, before_entries,
+        "isolated Direct explain must not create lock or temp files under cache-explain/"
+    );
+
+    // 4. xcodebuild explain_read_only path never creates or mutates `<cache_base>/cache-explain/`.
+    let xb_cache = tmp.path().join("xb-cache");
+    let dd = tmp.path().join("dd");
+    fs::create_dir_all(&xb_cache).unwrap();
+    fs::create_dir_all(&dd).unwrap();
+    let xb_ledger = ledger_path(&xb_cache, &repo_family_id(&wt));
+    let dec = KeyDecoder::for_xcode("", &xb_cache.join("cas-l1"));
+    let log = format!(
+        "CompileC {dd}/o {wt}/A.m normal arm64 (in target 'App' from project 'App')\n\
+         note: Cache miss for key: 0~AAAA\n",
+        dd = dd.display(),
+        wt = wt.display(),
+    );
+    let rep_xb = explain_read_only(&ExplainInputs {
+        log: &log,
+        worktree: &wt,
+        derived_data: &dd,
+        cache_base: &xb_cache,
+        decoder: &dec,
+        ledger_path: &xb_ledger,
+        build_env: &HashMap::new(),
+        dropped_env: &[],
+    });
+    assert_eq!(rep_xb["misses"], 1);
+    assert!(
+        !xb_cache.join("cache-explain").exists(),
+        "xcodebuild explain_read_only must not create <cache_base>/cache-explain/"
+    );
+}

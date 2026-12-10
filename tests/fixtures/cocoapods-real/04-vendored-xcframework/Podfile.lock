@@ -1,0 +1,16 @@
+PODS:
+  - VendorPod (1.0.0)
+
+DEPENDENCIES:
+  - VendorPod (from `LocalPods/VendorPod`)
+
+EXTERNAL SOURCES:
+  VendorPod:
+    :path: LocalPods/VendorPod
+
+SPEC CHECKSUMS:
+  VendorPod: 039e02ea1fd8b0df758258c28d8efc14f208a561
+
+PODFILE CHECKSUM: 8683e190815dcd2406e8fce0bf03247e0b53b990
+
+COCOAPODS: 1.17.0

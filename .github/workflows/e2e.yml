@@ -1,8 +1,9 @@
 name: E2E (real apps)
 
-# T1 oracle tests run nightly on hosted macos-latest against Apple's toolchain so tests moved out
-# of T0 still run automatically. The full fixture/corpus app ladder boots a Simulator against a
-# pinned Xcode and runs on demand on a self-hosted macOS runner. See docs/testing.md.
+# T1 oracle tests run nightly (04:17 UTC) on vars.XCLOOM_MACOS_DOGFOOD_RUNNER or hosted
+# macos-latest; the T1 run also lints the oracle tests and runs `tunnel_wait_binary` on hosted
+# ubuntu-latest. The self-hosted T1 fixture app ladder and Apple differential suite run on demand
+# via workflow_dispatch. See docs/testing.md.
 
 on:
   schedule:
@@ -10,17 +11,22 @@ on:
   workflow_dispatch:
     inputs:
       tier:
-        description: "Tier to run (T1 = fixture apps, T2 = fixtures + pinned corpus)"
+        description: "Tier to run (T1 = oracle tests + fixture apps)"
         required: true
         default: "T1"
         type: choice
-        options: ["T1", "T2"]
+        options: ["T1"]
 
 permissions:
   contents: read
 
+concurrency:
+  group: e2e-${{ github.ref }}-${{ inputs.tier || 'T1' }}
+  cancel-in-progress: false
+
 jobs:
   t1-macos-oracles:
+    if: (github.event_name == 'schedule' && github.event.schedule == '17 4 * * *') || (github.event_name == 'workflow_dispatch' && inputs.tier == 'T1')
     runs-on: ${{ vars.XCLOOM_MACOS_DOGFOOD_RUNNER || 'macos-latest' }}
     timeout-minutes: 90
     steps:
@@ -28,24 +34,37 @@ jobs:
       - name: Set E2E work dir
         run: echo "XCLOOM_E2E_WORK=$RUNNER_TEMP/xcloom-e2e" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Ensure T1 Oracle Tools (xcodegen, axe)
+      - name: Ensure T1 Oracle Tools (xcodegen, axe, zstd)
         run: |
           missing=()
           command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
           command -v axe >/dev/null 2>&1 || missing+=(cameroncooke/axe/axe)
+          command -v zstd >/dev/null 2>&1 || missing+=(zstd)
           if [ "${#missing[@]}" -gt 0 ]; then
             HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${missing[@]}"
           fi
           xcodegen --version
           axe --version
+          zstd --version
       - name: Run iOS Device Hot-Agent Dylib Oracle
         run: |
           cargo test -p xcloom-sim --features oracle-tests -- compile_ios_device_hot_agent_dylib
       - name: Run T1 Workspace Oracle Suite
         run: |
           scripts/test-tier.sh T1 --oracle-only
+      # The CI gate lints without `oracle-tests`, so the code behind that feature is linted here,
+      # after the suite and even when it failed: a warning fails the job but never keeps the
+      # oracles from running.
+      - name: Lint T1 Oracle Tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --workspace --all-targets --features oracle-tests -- -D warnings
       - name: Upload T1 Oracle Failure Logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -55,8 +74,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # `tunnel_wait_binary` runs the built `xcloom` binary, which makes it T1, but it needs no Apple
+  # tool, and `xcloom tunnel wait` ships on Linux too, so it also runs there.
+  t1-linux-tunnel-wait:
+    if: (github.event_name == 'schedule' && github.event.schedule == '17 4 * * *') || (github.event_name == 'workflow_dispatch' && inputs.tier == 'T1')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # As in ci.yml: workspace crates at opt-level 0 compile faster; hot dependencies keep
+      # opt-level 2 through [profile.dev.package].
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tunnel_wait_binary on Linux
+        run: |
+          cargo test -p xcloom-cli --features oracle-tests --test tunnel_wait_binary
+
   real-app-ladder:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.tier == 'T1'
     runs-on: [self-hosted, macOS]
     timeout-minutes: 120
     steps:
@@ -64,6 +105,8 @@ jobs:
       - name: Set E2E work dir
         run: echo "XCLOOM_E2E_WORK=$RUNNER_TEMP/xcloom-e2e" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run tier
         env:
           TIER: ${{ inputs.tier }}

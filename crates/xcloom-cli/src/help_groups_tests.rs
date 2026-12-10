@@ -303,7 +303,8 @@ fn root_help_lists_the_core_commands_and_ends_with_start_here() {
         .iter()
         .flat_map(|(_, n)| n.iter().copied())
         .collect();
-    assert_eq!(core.len(), 18, "{core:?}");
+    assert_eq!(core.len(), 19, "{core:?}");
+    assert!(core.contains(&"verify"), "verify must be in core help");
     let all: BTreeSet<&str> = HELP_GROUPS
         .iter()
         .flat_map(|(_, n)| n.iter().copied())

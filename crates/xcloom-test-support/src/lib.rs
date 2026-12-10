@@ -1,14 +1,20 @@
 //! Shared test-only helpers for XCLoom workspace crates.
 //!
-//! This crate is a `[dev-dependencies]`-only workspace member (reusing only the existing
-//! workspace `sha2` crate). Never add it to `[dependencies]` of any production crate.
+//! This crate is a `[dev-dependencies]`-only workspace member (reusing only existing workspace
+//! dependencies). Never add it to `[dependencies]` of any production crate.
 
 mod cms;
 mod env;
+mod hang;
+mod plist_nosync;
 pub mod rust_src;
 
 pub use cms::cms_signed_data;
-pub use env::EnvGuard;
+pub use env::{EnvGuard, CLOUD_CONFIG_PATH_VARS, CLOUD_ENV_VARS};
+pub use hang::hang_guard;
+#[cfg(unix)]
+pub use hang::KillPidFileOnDrop;
+pub use plist_nosync::PlistWriteNoSyncExt;
 
 use std::fs;
 use std::path::Path;
@@ -37,6 +43,24 @@ unsafe extern "C" {
 #[cfg(unix)]
 fn current_euid() -> u32 {
     geteuid()
+}
+
+/// Create a Unix named pipe (FIFO) at `path` with mode `0600` without spawning a subprocess.
+#[cfg(unix)]
+pub fn mkfifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c = CString::new(path.as_os_str().as_bytes())
+        .expect("FIFO test path must not contain interior NUL bytes");
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600 as libc::mode_t) };
+    assert_eq!(
+        rc,
+        0,
+        "mkfifo({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
 }
 
 /// Computes lowercase 64-character SHA-256 hex via the workspace `sha2` crate.
@@ -378,10 +402,18 @@ fn write_cached_stub_script_in(cache_base: &Path, path: &Path, body: &str) {
 /// Because trampolined scripts execute `<path>.xcloom_body`, `$0` inside `body` resolves
 /// to `<path>.xcloom_body`, and invoking `path` through a symlink in another directory
 /// without a sibling `<symlink>.xcloom_body` is not supported.
+#[cfg(unix)]
+fn stub_cache_base() -> PathBuf {
+    std::env::var_os("XCLOOM_TEST_STUB_CACHE_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 pub fn write_cached_stub_script(path: &Path, body: &str) {
     #[cfg(unix)]
     {
-        write_cached_stub_script_in(&std::env::temp_dir(), path, body);
+        write_cached_stub_script_in(&stub_cache_base(), path, body);
     }
     #[cfg(not(unix))]
     {
@@ -394,7 +426,8 @@ pub fn write_cached_stub_script(path: &Path, body: &str) {
 
 /// Hard-links a self-contained immutable executable stub with exact contents `stub_body`
 /// at `path`, backed by a content-addressed (`stub-exec-<sha256>.sh`) cached inode inside
-/// the verified `0700` per-UID cache directory under `std::env::temp_dir()`.
+/// the verified `0700` per-UID cache directory under `XCLOOM_TEST_STUB_CACHE_DIR` (or
+/// `std::env::temp_dir()` when unset).
 ///
 /// Use this for constant, reusable stub executables that read any per-test state from
 /// sibling files (such as `${0}.spec`) without needing a `.xcloom_body` trampoline. Falls
@@ -409,7 +442,7 @@ pub fn write_cached_stub_script(path: &Path, body: &str) {
 pub fn link_cached_immutable_stub(path: &Path, stub_body: &str) {
     #[cfg(unix)]
     {
-        link_cached_immutable_stub_in(&std::env::temp_dir(), path, stub_body);
+        link_cached_immutable_stub_in(&stub_cache_base(), path, stub_body);
     }
     #[cfg(not(unix))]
     {

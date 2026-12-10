@@ -978,16 +978,23 @@ final class XCLoomDevTracePillView: UIControl {
     var onSend: (() -> Void)?
     var onDismiss: (() -> Void)?
     private let material = XCLoomDevMaterial.elevatedSurfaceView(cornerRadius: 22)
+    private let icon = UIImageView(image: UIImage(systemName: "waveform.path.ecg"))
     private let label = UILabel()
+    private let sendBadge = UIView()
+    private let sendLabel = UILabel()
+    private let row = UIStackView()
+    private let leadingGroup = UIStackView()
+    private var contentInsetsConstraints: [NSLayoutConstraint] = []
     private let dismissSwipe = UISwipeGestureRecognizer()
     private(set) var anchoredBottom = false
+    private(set) var compactHeight = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
         accessibilityIdentifier = "xcloom.dev.trace_pill"
         isAccessibilityElement = true
-        accessibilityLabel = "15 second trace ready"
+        accessibilityLabel = "15 second trace ready, Send"
         accessibilityHint = "Double tap to review and send it to your agent"
         accessibilityTraits = .button
         material.isUserInteractionEnabled = false
@@ -1000,29 +1007,76 @@ final class XCLoomDevTracePillView: UIControl {
         ])
         XCLoomDevMaterial.applyFloatingShadow(to: layer, opacity: 0.14, radius: 14, y: 5)
 
-        let icon = UIImageView(image: UIImage(systemName: "waveform.path.ecg"))
-        icon.tintColor = .tintColor
+        icon.tintColor = XCLoomDevContrast.accentForeground
         icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .subheadline, scale: .medium)
         icon.setContentHuggingPriority(.required, for: .horizontal)
         icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        icon.isAccessibilityElement = false
 
         label.adjustsFontForContentSizeCategory = true
-        label.numberOfLines = 0
+        label.textColor = .label
+        label.text = "15s Trace Ready"
         label.accessibilityIdentifier = "xcloom.dev.trace_pill.label"
-        updateText()
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
-            (pill: XCLoomDevTracePillView, _: UITraitCollection) in
-            pill.updateText()
-        }
+        label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
-        let row = UIStackView(arrangedSubviews: [icon, label])
+        sendLabel.adjustsFontForContentSizeCategory = true
+        sendLabel.text = "Send"
+        sendLabel.textAlignment = .center
+        sendLabel.translatesAutoresizingMaskIntoConstraints = false
+        sendLabel.setContentHuggingPriority(.required, for: .horizontal)
+        sendLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        sendBadge.translatesAutoresizingMaskIntoConstraints = false
+        sendBadge.isUserInteractionEnabled = false
+        sendBadge.clipsToBounds = true
+        sendBadge.layer.cornerCurve = .continuous
+        sendBadge.accessibilityIdentifier = "xcloom.dev.trace_pill.send"
+        sendBadge.addSubview(sendLabel)
+        sendBadge.setContentHuggingPriority(.required, for: .horizontal)
+        sendBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            sendLabel.topAnchor.constraint(equalTo: sendBadge.topAnchor, constant: 4),
+            sendLabel.bottomAnchor.constraint(equalTo: sendBadge.bottomAnchor, constant: -4),
+            sendLabel.leadingAnchor.constraint(equalTo: sendBadge.leadingAnchor, constant: 12),
+            sendLabel.trailingAnchor.constraint(equalTo: sendBadge.trailingAnchor, constant: -12),
+            sendBadge.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)
+        ])
+
+        leadingGroup.axis = .horizontal
+        leadingGroup.alignment = .center
+        leadingGroup.spacing = 8
+        leadingGroup.isUserInteractionEnabled = false
+        leadingGroup.addArrangedSubview(icon)
+        leadingGroup.addArrangedSubview(label)
+
         row.axis = .horizontal
         row.alignment = .center
-        row.spacing = 8
+        row.spacing = 10
         row.isUserInteractionEnabled = false
-        XCLoomDevMaterial.pin(row, in: material, insets: NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 18))
+        row.addArrangedSubview(leadingGroup)
+        row.addArrangedSubview(sendBadge)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        material.contentView.addSubview(row)
+        contentInsetsConstraints = [
+            row.topAnchor.constraint(equalTo: material.contentView.topAnchor, constant: 8),
+            row.bottomAnchor.constraint(equalTo: material.contentView.bottomAnchor, constant: -8),
+            row.leadingAnchor.constraint(equalTo: material.contentView.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(equalTo: material.contentView.trailingAnchor, constant: -10)
+        ]
+        NSLayoutConstraint.activate(contentInsetsConstraints)
+
         let minHeight = heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         minHeight.isActive = true
+
+        applyAppearance()
+        registerForTraitChanges([
+            UITraitPreferredContentSizeCategory.self,
+            UITraitUserInterfaceStyle.self,
+            UITraitAccessibilityContrast.self,
+            UITraitVerticalSizeClass.self
+        ]) { (pill: XCLoomDevTracePillView, _: UITraitCollection) in
+            pill.applyAppearance()
+        }
 
         addAction(UIAction { [weak self] _ in self?.onSend?() }, for: .touchUpInside)
         dismissSwipe.addTarget(self, action: #selector(onSwipeDismiss))
@@ -1040,9 +1094,17 @@ final class XCLoomDevTracePillView: UIControl {
         dismissSwipe.direction = bottom ? .down : .up
     }
 
+    func setCompactHeight(_ compact: Bool) {
+        guard compactHeight != compact else { return }
+        compactHeight = compact
+        applyAppearance()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        material.layoutIfNeeded()
         material.cornerRadius = min(bounds.height / 2, 26)
+        sendBadge.layer.cornerRadius = max(12, sendBadge.bounds.height / 2)
         layer.shadowPath = UIBezierPath(
             roundedRect: bounds,
             cornerRadius: material.cornerRadius
@@ -1056,25 +1118,32 @@ final class XCLoomDevTracePillView: UIControl {
         }
     }
 
-    /// "15s Trace Ready · Send" on one line; at accessibility sizes "Send" takes its own line.
-    private func updateText() {
-        let font = XCLoomDevType.font(.subheadline, weight: .semibold, maximumPointSize: 30)
+    /// Resolves typography, stacked vs inline layout, and WCAG 2.1 AA (>= 4.5:1) Send button
+    /// foreground/background colors for the active appearance, contrast, and orientation.
+    private func applyAppearance() {
+        let isCompact = compactHeight || traitCollection.verticalSizeClass == .compact
         let large = XCLoomDevType.isAccessibilitySize(traitCollection)
-        let text = NSMutableAttributedString(
-            string: large ? "15s Trace Ready\n" : "15s\u{00A0}Trace\u{00A0}Ready",
-            attributes: [.font: font, .foregroundColor: UIColor.label]
-        )
-        if !large {
-            text.append(NSAttributedString(
-                string: "\u{00A0}·\u{00A0}",
-                attributes: [.font: font, .foregroundColor: UIColor.tertiaryLabel]
-            ))
+        let cap: CGFloat = isCompact ? 20 : 28
+        let font = XCLoomDevType.font(.subheadline, weight: .semibold, maximumPointSize: cap)
+        label.font = font
+        label.numberOfLines = (large && !isCompact) ? 0 : 1
+        label.lineBreakMode = .byTruncatingTail
+        sendLabel.font = font
+
+        let stackVertically = large && !isCompact
+        row.axis = stackVertically ? .vertical : .horizontal
+        row.alignment = .center
+        row.spacing = stackVertically ? 8 : 10
+        if contentInsetsConstraints.count == 4 {
+            contentInsetsConstraints[0].constant = isCompact ? 6 : 8
+            contentInsetsConstraints[1].constant = isCompact ? -6 : -8
+            contentInsetsConstraints[2].constant = 14
+            contentInsetsConstraints[3].constant = stackVertically ? -14 : -10
         }
-        text.append(NSAttributedString(
-            string: "Send",
-            attributes: [.font: font, .foregroundColor: UIColor.tintColor]
-        ))
-        label.attributedText = text
+
+        icon.tintColor = XCLoomDevContrast.accentForeground
+        sendBadge.backgroundColor = XCLoomDevContrast.sendButtonBackground
+        sendLabel.textColor = XCLoomDevContrast.sendButtonForeground
     }
 
     @objc private func onSwipeDismiss() {
@@ -1252,12 +1321,25 @@ final class XCLoomDevDiagnosticsSheetController: UIViewController, UIAdaptivePre
         updateAxes(using: effectiveTraits())
         registerForTraitChanges([
             UITraitPreferredContentSizeCategory.self,
-            UITraitVerticalSizeClass.self
+            UITraitVerticalSizeClass.self,
+            UITraitAccessibilityContrast.self,
+            UITraitUserInterfaceStyle.self
         ]) { (controller: XCLoomDevDiagnosticsSheetController, _: UITraitCollection) in
+            XCLoomDevSheetStyle.syncSheetPresentation(controller)
             controller.updateAxes(using: controller.effectiveTraits())
             controller.lastFittedHeight = 0
             controller.view.setNeedsLayout()
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onReduceTransparencyDidChange),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func onReduceTransparencyDidChange() {
+        XCLoomDevSheetStyle.syncSheetPresentation(self)
     }
 
     private func effectiveTraits() -> UITraitCollection {
@@ -1797,9 +1879,7 @@ extension XCLoomDevEdgeHandleController {
         dismissTracePill(animated: false)
         toastTask?.cancel()
         activeToast?.removeFromSuperview()
-        let compactHeight = root.traitCollection.verticalSizeClass == .compact
         let pill = XCLoomDevTracePillView()
-        pill.setAnchoredBottom(compactHeight)
         pill.onSend = { [weak self] in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             self?.openRecentTrace()
@@ -1810,18 +1890,17 @@ extension XCLoomDevEdgeHandleController {
         root.addSubview(pill)
         capsuleGuide.update(anchor: handleView.center)
         let guide = capsuleGuide.guide
-        let verticalAnchor = compactHeight
-            ? pill.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12)
-            : pill.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8)
+        let maxW = pill.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor, constant: -32)
         NSLayoutConstraint.activate([
-            verticalAnchor,
             pill.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
-            pill.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor, constant: -32),
+            maxW,
             pill.widthAnchor.constraint(lessThanOrEqualToConstant: 440)
         ])
-        root.layoutIfNeeded()
         tracePill = pill
-        let slideOffset: CGFloat = compactHeight ? 14 : -14
+        tracePillMaxWidthConstraint = maxW
+        layoutTracePill()
+        root.layoutIfNeeded()
+        let slideOffset: CGFloat = pill.anchoredBottom ? 14 : -14
         XCLoomDevMotion.enter(
             pill,
             from: CGAffineTransform(translationX: 0, y: slideOffset).scaledBy(x: 0.96, y: 0.96),
@@ -1834,6 +1913,37 @@ extension XCLoomDevEdgeHandleController {
                 ? XCLoomDevBentoMetrics.pillVoiceOverNanoseconds
                 : XCLoomDevBentoMetrics.pillNanoseconds
         )
+    }
+
+    /// Re-anchors the active trace pill across portrait/landscape rotations and keeps horizontal
+    /// clearance from the edge handle inside the safe area.
+    func layoutTracePill() {
+        guard let pill = tracePill, let root = overlayWindow?.rootViewController?.view else { return }
+        let wantsBottom = root.traitCollection.verticalSizeClass == .compact
+            || (root.bounds.width > root.bounds.height && root.bounds.height <= 460)
+        let wasBottom = pill.anchoredBottom
+        pill.setAnchoredBottom(wantsBottom)
+        pill.setCompactHeight(wantsBottom)
+        let guide = capsuleGuide.guide
+        let expectedAttr: NSLayoutConstraint.Attribute = wantsBottom ? .bottom : .top
+        let needsVerticalRebuild = tracePillVerticalConstraint == nil
+            || wasBottom != wantsBottom
+            || tracePillVerticalConstraint?.isActive != true
+            || tracePillVerticalConstraint?.firstAttribute != expectedAttr
+        if needsVerticalRebuild {
+            tracePillVerticalConstraint?.isActive = false
+            let vertical = wantsBottom
+                ? pill.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12)
+                : pill.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8)
+            vertical.isActive = true
+            tracePillVerticalConstraint = vertical
+        }
+        // Leave symmetric room inside `guide` so the centered capsule never collides with the
+        // docked/floating edge handle in compact landscape or portrait.
+        let handleVisible = !handleView.isHidden && handleView.superview != nil
+        let sideClearance: CGFloat = handleVisible ? (XCLoomDevOverlayMetrics.hitWidth + 12) : 16
+        let totalInset = min(max(32, sideClearance * 2), max(32, capsuleGuide.region.width - 180))
+        tracePillMaxWidthConstraint?.constant = -totalInset
     }
 
     private func scheduleTracePillDismissal(after nanoseconds: UInt64) {
@@ -1853,6 +1963,9 @@ extension XCLoomDevEdgeHandleController {
     func dismissTracePill(animated: Bool) {
         tracePillTask?.cancel()
         tracePillTask = nil
+        tracePillVerticalConstraint?.isActive = false
+        tracePillVerticalConstraint = nil
+        tracePillMaxWidthConstraint = nil
         guard let pill = tracePill else { return }
         tracePill = nil
         pill.isUserInteractionEnabled = false

@@ -75,6 +75,9 @@ pub(super) fn plan_local_test_dry_run(
                     Some(&resolved_project_path),
                     filter_specs,
                     &args.swift_testing_filter_ids,
+                    args.developer_dir.as_deref(),
+                    // A dry run leaves the cache alone; the comparison is memoized in-process.
+                    None,
                 );
                 if let DirectAutoPreflight::NeedsRemoteSpmResolve {
                     project_kind,
@@ -113,6 +116,8 @@ pub(super) fn plan_local_test_dry_run(
                     Some(&resolved_project_path),
                     filter_specs,
                     &args.swift_testing_filter_ids,
+                    args.developer_dir.as_deref(),
+                    None,
                 );
                 match pf {
                     DirectAutoPreflight::Eligible { .. } => {
@@ -221,6 +226,7 @@ pub(super) fn plan_local_test_dry_run(
         runner: "dry-run".to_string(),
         engine: Some(selected_engine.to_string()),
         engine_fallback_reason: fallback_reason,
+        host_launch: None,
         passed: 0,
         failed: 0,
         skipped: 0,
@@ -246,6 +252,7 @@ pub(super) fn plan_local_test_dry_run(
         selected_filters: initial_filters,
         affected_tests: affected_report,
         flake_report: None,
+        slim_suspect: None,
         failures: Vec::new(),
         diagnostics: Vec::new(),
         crashes: Vec::new(),

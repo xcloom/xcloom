@@ -14,6 +14,7 @@ use std::sync::Arc;
 use xcloom_core::config::WorkerRole;
 use xcloom_core::config::XCLoomRepoConfig;
 use xcloom_sign::SigningMaterial;
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 #[cfg(all(unix, feature = "oracle-tests"))]
 #[test]
@@ -308,7 +309,7 @@ pub(super) fn build_worker_test_ipa_or_archive(
         plist::Value::String("18.5".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
 
     let mut ent = plist::Dictionary::new();
@@ -1765,9 +1766,9 @@ fn zero_trust_enforces_binary_and_xml_plist_pbxproj_parity_and_xcworkspace_confi
         let pl1 = make_plist_pbx("../../outside", "Safe.xcconfig");
         let pbx1 = proj1.join("project.pbxproj");
         if is_binary {
-            pl1.to_file_binary(&pbx1).unwrap();
+            pl1.write_binary_nosync(&pbx1).unwrap();
         } else {
-            pl1.to_file_xml(&pbx1).unwrap();
+            pl1.write_xml_nosync(&pbx1).unwrap();
         }
         assert!(
             enforce_repo_plugin_policy(td1.path(), false).is_err(),
@@ -1782,9 +1783,9 @@ fn zero_trust_enforces_binary_and_xml_plist_pbxproj_parity_and_xcworkspace_confi
         let pl2 = make_plist_pbx("", "hidden.cfg");
         let pbx2 = proj2.join("project.pbxproj");
         if is_binary {
-            pl2.to_file_binary(&pbx2).unwrap();
+            pl2.write_binary_nosync(&pbx2).unwrap();
         } else {
-            pl2.to_file_xml(&pbx2).unwrap();
+            pl2.write_xml_nosync(&pbx2).unwrap();
         }
         assert!(
             enforce_repo_plugin_policy(td2.path(), false).is_err(),
@@ -1798,9 +1799,9 @@ fn zero_trust_enforces_binary_and_xml_plist_pbxproj_parity_and_xcworkspace_confi
         let pl3 = make_plist_pbx("", "../../outside.xcconfig");
         let pbx3 = proj3.join("project.pbxproj");
         if is_binary {
-            pl3.to_file_binary(&pbx3).unwrap();
+            pl3.write_binary_nosync(&pbx3).unwrap();
         } else {
-            pl3.to_file_xml(&pbx3).unwrap();
+            pl3.write_xml_nosync(&pbx3).unwrap();
         }
         assert!(
             enforce_repo_plugin_policy(td3.path(), false).is_err(),

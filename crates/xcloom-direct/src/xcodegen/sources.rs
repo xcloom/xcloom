@@ -55,8 +55,16 @@ fn collect_entry(
     files: &mut TargetFiles,
     issues: &mut FileIssues<'_>,
 ) -> Result<()> {
-    let (raw_path, excludes, compiler_flags, is_res_override, optional) = match item {
-        YamlValue::String(s) => (s.trim().to_string(), Vec::new(), Vec::new(), false, false),
+    let (raw_path, excludes, compiler_flags, is_res_override, optional, resource_tags) = match item
+    {
+        YamlValue::String(s) => (
+            s.trim().to_string(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            Vec::new(),
+        ),
         YamlValue::Object(m) => {
             let p = m
                 .get("path")
@@ -95,12 +103,41 @@ fn collect_entry(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let is_opt = m.get("optional").and_then(|v| v.as_bool()).unwrap_or(false);
+            let resource_tags: Vec<String> = match m.get("resourceTags") {
+                Some(YamlValue::Array(seq)) => {
+                    let mut tags = Vec::new();
+                    for x in seq {
+                        match x.as_str() {
+                            Some(s) => {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    tags.push(trimmed.to_string());
+                                }
+                            }
+                            None if x.is_null() => {}
+                            None => tags.push("<non-string>".to_string()),
+                        }
+                    }
+                    tags
+                }
+                Some(YamlValue::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![trimmed.to_string()]
+                    }
+                }
+                Some(YamlValue::Null) | None => Vec::new(),
+                Some(_) => vec!["<invalid>".to_string()],
+            };
             (
                 p,
                 excl,
                 cflags,
                 phase.eq_ignore_ascii_case("resources") || phase.eq_ignore_ascii_case("resource"),
                 is_opt,
+                resource_tags,
             )
         }
         _ => return Ok(()),
@@ -148,6 +185,7 @@ fn collect_entry(
         excludes: &excludes,
         compiler_flags: &compiler_flags,
         phase,
+        resource_tags: &resource_tags,
     };
     walk_path(&resolved, ctx, &walk, files, issues)
 }
@@ -158,6 +196,31 @@ struct Walk<'a> {
     excludes: &'a [String],
     compiler_flags: &'a [String],
     phase: FilePhase,
+    resource_tags: &'a [String],
+}
+
+fn record_xcodegen_resource_tags(
+    resource_tags: &[String],
+    path: &Path,
+    files: &TargetFiles,
+    ctx: &SourceEntries<'_>,
+    issues: &mut FileIssues<'_>,
+) {
+    if resource_tags.is_empty() || !files.keeps(path) {
+        return;
+    }
+    issues.unsupported.push(
+        UnsupportedInput::new(
+            "on-demand-resources",
+            Some(issues.target_name),
+            format!(
+                "resource '{}' has On-Demand Resources resourceTags ({})",
+                display_rel(path, ctx.source_root),
+                resource_tags.join(", ")
+            ),
+        )
+        .with_path(path),
+    );
 }
 
 fn walk_path(
@@ -200,6 +263,7 @@ fn walk_path(
                     "project.yml .lproj file",
                 )?;
                 if sp.is_file() || classify_build_file(&sp, None) != BuildFileKind::Other {
+                    record_xcodegen_resource_tags(walk.resource_tags, &sp, files, ctx, issues);
                     files.add_localized(lang, &sp, issues);
                 }
             }
@@ -227,6 +291,7 @@ fn walk_path(
     if walk.phase != FilePhase::Resources && fname == "Info.plist" {
         return Ok(());
     }
+    record_xcodegen_resource_tags(walk.resource_tags, cur, files, ctx, issues);
     files.add(cur, kind, walk.phase, walk.compiler_flags.to_vec(), issues);
     Ok(())
 }

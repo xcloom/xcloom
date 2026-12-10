@@ -57,7 +57,7 @@ impl fmt::Debug for TunnelKeyPair {
 
 impl TunnelKeyPair {
     pub fn generate() -> Self {
-        let secret = SecretKey::random(&mut rand::rngs::OsRng);
+        let secret = SecretKey::generate();
         Self { secret }
     }
 
@@ -68,7 +68,7 @@ impl TunnelKeyPair {
     }
 
     pub fn public_key_x963(&self) -> [u8; X963_UNCOMPRESSED_LEN] {
-        let ep = self.secret.public_key().to_encoded_point(false);
+        let ep = self.secret.public_key().to_sec1_point(false);
         let bytes = ep.as_bytes();
         debug_assert_eq!(bytes.len(), X963_UNCOMPRESSED_LEN);
         debug_assert_eq!(bytes[0], 0x04);

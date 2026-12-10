@@ -8,7 +8,6 @@ use crate::boot::{SimPlatformFamily, SimulatorDevice};
 use crate::device_state::ResetReport;
 use anyhow::Result;
 use std::fs::OpenOptions;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -38,11 +37,13 @@ fn gate_is_free(dir: &Path) -> bool {
     else {
         return false;
     };
-    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+    match xcloom_core::fs_safe::try_lock_file_exclusive(&f) {
+        Ok(true) => {
+            xcloom_core::fs_safe::unlock_file(&f);
+            true
+        }
+        Ok(false) | Err(_) => false,
     }
-    rc == 0
 }
 
 /// What the host saw at the moment it was asked to shut a device down.
@@ -447,18 +448,30 @@ fn bounded_commands_return_output_or_stop_at_the_timeout() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
 
-    // `cat` waits on a pipe nobody writes to, like a `simctl` stuck in CoreSimulator.
-    let mut hang = std::process::Command::new("/bin/sh");
-    hang.args(["-c", "mkfifo \"$0\" && cat \"$0\""]);
+    // `cat` waits on a pipe nobody writes to, like a `simctl` stuck in CoreSimulator. It never
+    // ends on its own, so without the timeout the guard fails the test instead of hanging it,
+    // and the stand-in, which records its pid before it becomes `cat`, is killed while the test
+    // unwinds.
     let fifo = TempDir::new().unwrap();
-    hang.arg(fifo.path().join("never-written"));
-    let started = std::time::Instant::now();
-    let err = crate::boot::output_with_timeout(hang, Duration::from_millis(50)).unwrap_err();
+    let never_written = fifo.path().join("never-written");
+    let _reap = xcloom_test_support::KillPidFileOnDrop::on_failure(fifo.path().join("cat.pid"));
+    let err = xcloom_test_support::hang_guard(
+        Duration::from_secs(60),
+        "simctl stand-in past its 50 ms timeout",
+        move || {
+            let mut hang = std::process::Command::new("/bin/sh");
+            hang.args([
+                "-c",
+                "echo $$ > \"${0%/*}/cat.pid\" && mkfifo \"$0\" && exec cat \"$0\"",
+            ]);
+            hang.arg(never_written);
+            crate::boot::output_with_timeout(hang, Duration::from_millis(50)).unwrap_err()
+        },
+    );
     assert!(
         xcloom_core::process_guard::CommandTimedOut::find(&err).is_some(),
         "{err:#}"
     );
-    assert!(started.elapsed() < Duration::from_secs(8));
 }
 
 #[test]

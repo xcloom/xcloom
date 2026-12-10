@@ -501,6 +501,12 @@ pub(crate) fn validate_build_mode_flag_compatibility(
             "XCLOOM-MODE-FLAG: `--download-app` applies only to remote builds (local builds already write the `.app` on this machine); pass `--remote` or omit `--download-app`",
         ));
     }
+    if !is_local_execution && args.hot_ready {
+        return Err(crate::output::CliError::err(
+            "usage_error",
+            "XCLOOM-MODE-FLAG: `--hot-ready` applies only to local builds; pass `--local` or omit `--hot-ready`",
+        ));
+    }
     Ok(())
 }
 
@@ -830,6 +836,9 @@ pub(crate) async fn run_build_flow_inner(args: &BuildArgs, mode: &str) -> Result
                 &mut effective_vcfg,
             );
             let mut extra_xcode_args = Vec::new();
+            if args.hot_ready {
+                extra_xcode_args.extend(crate::hot_reload_cli::hot_ready_extra_xcode_args());
+            }
             let eff_xc_req =
                 resolve_required_xcode_version(&args.xcode, effective_vcfg.as_ref(), &repo_dir);
             if let Some(ref xc_req) = eff_xc_req {
@@ -980,6 +989,7 @@ pub(crate) async fn run_build_flow_inner(args: &BuildArgs, mode: &str) -> Result
                 explicit_profile: args.profile.clone(),
                 extension_profiles: args.extension_profile.clone(),
                 adhoc_inspect: args.adhoc_inspect,
+                hot_ready: args.hot_ready,
                 wait_processing: args.wait,
                 changelog: args.changelog.clone(),
                 groups: args.groups.clone(),
@@ -1441,9 +1451,14 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
         xcloom_core::config::XCLoomRepoConfig::load_optional(&repo_real)?.as_ref(),
         "hot",
     )?;
-    // The same source as `xcloom hot --reload`: the AnyView mirror when the app was built from it.
-    let patch_source = crate::hot_reload_cli::hot_opaque_stage::PatchSource::for_repo(&repo_real);
-    let work_dir = patch_source.work_dir();
+    let req_plat = (!args.platform.trim().is_empty()).then(|| args.platform.trim().to_string());
+    let session_variant =
+        crate::hot_reload_cli::load_hot_session_state(&repo_real).and_then(|s| s.build_variant);
+    let work_dir = crate::hot_reload_cli::resolve_active_direct_hot_work_dir_for_platform(
+        &repo_real,
+        session_variant.as_ref(),
+        req_plat.as_deref(),
+    );
 
     let file_path = match args.file {
         Some(ref f) if f.is_absolute() => f.clone(),
@@ -1451,7 +1466,6 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
         Some(ref f) => repo_given.join(f),
         None => PathBuf::new(),
     };
-    let req_plat = (!args.platform.trim().is_empty()).then(|| args.platform.trim().to_string());
     let is_ios_device = req_plat
         .as_deref()
         .is_some_and(|p| p.eq_ignore_ascii_case("ios") || p.eq_ignore_ascii_case("iphoneos"));
@@ -1511,10 +1525,10 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
     } else {
         signing_material.certificate_team_id().unwrap_or_default()
     };
-    let res = patch_source.to_repo_result(build_direct_hot_dylib(&DirectHotPatchOptions {
+    let res = build_direct_hot_dylib(&DirectHotPatchOptions {
         run: Default::default(),
         work_dir,
-        file_path: patch_source.file(&file_path),
+        file_path,
         scheme_or_target: (!args.target.scheme.trim().is_empty())
             .then(|| args.target.scheme.trim().to_string()),
         platform: req_plat,
@@ -1522,7 +1536,7 @@ pub(crate) async fn run_cli_hot(args: &HotCmdArgs, as_json: bool) -> Result<()> 
         developer_dir: args.developer_dir.clone(),
         team_id: eff_team,
         signing_material,
-    }))?;
+    })?;
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res)?);

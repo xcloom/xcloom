@@ -185,8 +185,7 @@ impl L1Lock {
     fn shared(self: &Arc<Self>) -> Result<L1Guard> {
         let mut n = self.active.lock().unwrap();
         if *n == 0 {
-            self.file
-                .lock_shared()
+            xcloom_core::fs_safe::lock_file_shared(&self.file)
                 .map_err(|e| anyhow::anyhow!("acquiring shared L1 GC lock: {e}"))?;
         }
         *n += 1;
@@ -199,7 +198,7 @@ impl Drop for L1Guard {
         let mut n = self.0.active.lock().unwrap();
         *n = n.saturating_sub(1);
         if *n == 0 {
-            let _ = self.0.file.unlock();
+            xcloom_core::fs_safe::unlock_file(&self.0.file);
         }
     }
 }
@@ -1165,11 +1164,8 @@ pub fn gc_l1_at(
     if !l1_root.exists() {
         return Ok(CasGcStats::default());
     }
-    let lock = open_gc_lock(l1_root)?;
-    lock.lock()?;
-    let res = gc_l1_locked(l1_root, max_bytes, max_age_days, now);
-    let _ = lock.unlock();
-    res
+    let _lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(open_gc_lock(l1_root)?)?;
+    gc_l1_locked(l1_root, max_bytes, max_age_days, now)
 }
 
 /// Non-blocking variant of [`gc_l1_at`]: returns `Ok(None)` without touching anything when a
@@ -1183,15 +1179,11 @@ pub fn try_gc_l1_at(
     if !l1_root.exists() {
         return Ok(Some(CasGcStats::default()));
     }
-    let lock = open_gc_lock(l1_root)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
-    let res = gc_l1_locked(l1_root, max_bytes, max_age_days, now);
-    let _ = lock.unlock();
-    res.map(Some)
+    let Some(_lock) = xcloom_core::fs_safe::LockedFile::try_lock_exclusive(open_gc_lock(l1_root)?)?
+    else {
+        return Ok(None);
+    };
+    gc_l1_locked(l1_root, max_bytes, max_age_days, now).map(Some)
 }
 
 fn open_gc_lock(l1_root: &Path) -> Result<fs::File> {

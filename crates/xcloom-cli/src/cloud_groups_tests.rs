@@ -601,7 +601,6 @@ fn root_help_is_grouped_and_hides_low_level_commands() {
         "bsp",
         "record",
         "car",
-        "verify",
         "canvas",
         "repro",
         "sandbox",
@@ -614,14 +613,16 @@ fn root_help_is_grouped_and_hides_low_level_commands() {
             "{hidden} should be hidden:\n{help}"
         );
     }
-    for shown in ["build", "hot", "cache", "doctor", "preview", "init", "mcp"] {
+    for shown in [
+        "build", "hot", "verify", "cache", "doctor", "preview", "init", "mcp",
+    ] {
         assert!(listed.contains(&shown), "{shown} missing:\n{help}");
     }
-    // The first page lists the 18 core commands (plus the three `xcloom` start lines);
+    // The first page lists the 19 core commands (plus the three `xcloom` start lines);
     // `help --all` lists the rest.
     assert_eq!(
         listed.iter().filter(|w| **w != "xcloom").count(),
-        18,
+        19,
         "{help}"
     );
     assert!(help.contains("Run `xcloom help --all` to list every command"));

@@ -8,7 +8,6 @@
 //! with `swift` available, while keeping pure-Rust structural parsing for Swift-less offline
 //! Linux hosts and `--untrusted-pr` (`allow_untrusted_plugins == false`).
 
-use super::graph::{parse_swift_version_tuple, select_active_package_swift_file};
 use crate::pbxproj_build::unique_cache_tmp_path;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -99,7 +98,11 @@ fn stat_swift_bin_stamp(swift_bin: &Path) -> Option<(u64, i64, u32)> {
     }
 }
 
-fn resolve_effective_developer_dir_fast(developer_dir: Option<&Path>) -> Option<PathBuf> {
+/// The active Xcode's `DEVELOPER_DIR` without a subprocess: `developer_dir`, else the
+/// `DEVELOPER_DIR` environment variable, else the `xcode-select` link, else the default Xcode.
+pub(crate) fn resolve_effective_developer_dir_fast(
+    developer_dir: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(dd) = developer_dir {
         return Some(fs::canonicalize(dd).unwrap_or_else(|_| dd.to_path_buf()));
     }
@@ -253,7 +256,7 @@ pub fn compute_package_dump_cache_key(
     swift_version: &str,
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"xcloom-spm-dump-v6\0");
+    h.update(b"xcloom-spm-dump-v7\0");
     h.update(swift_version.as_bytes());
     h.update(b"\0");
     if let Some(fname) = manifest_path.file_name().and_then(|s| s.to_str()) {
@@ -727,6 +730,158 @@ pub(super) fn try_dump_package_authoritative_cached_with_dev_dir(
     )
     .ok()
     .map(|(v, _)| v)
+}
+
+pub(super) use super::sources::{
+    parse_manifest_tools_version, parse_swift_version_tuple, ManifestToolsVersion,
+};
+
+fn parse_versioned_manifest_filename(fname: &str) -> Option<((u32, u32, u32), u8)> {
+    let ver = fname
+        .strip_prefix("Package@swift-")?
+        .strip_suffix(".swift")?;
+    if ver.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = ver.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let major: u32 = parts[0].parse().ok()?;
+    let minor: u32 = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch: u32 = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some(((major, minor, patch), parts.len() as u8))
+}
+
+fn is_manifest_file_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+}
+
+fn read_manifest_tools_version(path: &Path) -> ManifestToolsVersion {
+    let Ok(bytes) = xcloom_core::fs_safe::read_bounded_regular_prefix(path, 8192) else {
+        return ManifestToolsVersion::Malformed;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    parse_manifest_tools_version(&text)
+}
+
+/// Select the active manifest file SwiftPM uses for `swift_version`, matching SwiftPM 6.4.2:
+/// 1. Exact toolchain match (when `swift_version` is `Some`): `Package@swift-<M>.<m>.<p>.swift`,
+///    `<M>.<m>`, `<M>`.
+/// 2. Highest `Package@swift-<v>.swift` with `v <= current` (unbounded when `swift_version` is
+///    `None`, breaking ties by specificity then filename deterministically). Select that single
+///    winner whenever its declared `// swift-tools-version:` exceeds `Package.swift`'s (defaulting
+///    an omitted base tools-version to `3.1.0`, matching SwiftPM; even if `> current`, so SwiftPM's
+///    manifest error is preserved rather than silently falling back). If the winning candidate has
+///    a missing (`3.1.0`, below SwiftPM's minimum supported tools-version) or malformed
+///    tools-version header, return `winner` so downstream parsing fails closed matching SwiftPM
+///    6.4.2 instead of silently hashing `Package.swift`.
+/// 3. `Package.swift`.
+///
+/// Symlinked candidate manifests are returned as-is rather than skipped so
+/// [`read_package_manifest_bounded`] fails closed instead of silently hashing `Package.swift`
+/// while `swift package dump-package` follows the symlink.
+pub(crate) fn select_active_package_swift_file_for_version(
+    pkg_dir: &Path,
+    swift_version: Option<&str>,
+) -> PathBuf {
+    let default_path = pkg_dir.join("Package.swift");
+    let current = match swift_version {
+        Some(sv) => match parse_swift_version_tuple(sv) {
+            Some(v) => {
+                let (major, minor, patch) = v;
+                for cand in [
+                    pkg_dir.join(format!("Package@swift-{major}.{minor}.{patch}.swift")),
+                    pkg_dir.join(format!("Package@swift-{major}.{minor}.swift")),
+                    pkg_dir.join(format!("Package@swift-{major}.swift")),
+                ] {
+                    if is_manifest_file_or_symlink(&cand) {
+                        return cand;
+                    }
+                }
+                Some(v)
+            }
+            None => return default_path,
+        },
+        None => None,
+    };
+    let Ok(rd) = fs::read_dir(pkg_dir) else {
+        return default_path;
+    };
+    struct ManifestCand {
+        ver: (u32, u32, u32),
+        spec_len: u8,
+        fname: String,
+        path: PathBuf,
+    }
+    let mut best: Option<ManifestCand> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !is_manifest_file_or_symlink(&p) {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((cand_ver, spec_len)) = parse_versioned_manifest_filename(fname) else {
+            continue;
+        };
+        if let Some(cur) = current
+            && cand_ver > cur
+        {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(b) => (cand_ver, spec_len, fname) > (b.ver, b.spec_len, b.fname.as_str()),
+        };
+        if replace {
+            best = Some(ManifestCand {
+                ver: cand_ver,
+                spec_len,
+                fname: fname.to_string(),
+                path: p,
+            });
+        }
+    }
+    let Some(winner) = best.map(|b| b.path) else {
+        return default_path;
+    };
+    if fs::symlink_metadata(&winner).is_ok_and(|m| m.file_type().is_symlink()) {
+        return winner;
+    }
+    if !is_manifest_file_or_symlink(&default_path) {
+        return winner;
+    }
+    let base_ver = match read_manifest_tools_version(&default_path) {
+        ManifestToolsVersion::Parsed { tuple, .. } => tuple,
+        ManifestToolsVersion::Missing => (3, 1, 0),
+        ManifestToolsVersion::Malformed => return default_path,
+    };
+    // Empirically verified on SwiftPM 6.4.2: a winning `Package@swift-*.swift` that omits
+    // `// swift-tools-version:` defaults to `3.1.0`, which SwiftPM rejects immediately as
+    // unsupported rather than falling back to `Package.swift`. Returning `winner` on both
+    // `Malformed` and `Missing` keeps cache keys and fail-closed diagnostics aligned with SwiftPM.
+    match read_manifest_tools_version(&winner) {
+        ManifestToolsVersion::Parsed { tuple: cand_tv, .. } => {
+            if cand_tv > base_ver {
+                winner
+            } else {
+                default_path
+            }
+        }
+        ManifestToolsVersion::Malformed | ManifestToolsVersion::Missing => winner,
+    }
+}
+
+pub(crate) fn select_active_package_swift_file(pkg_dir: &Path, swift_version: &str) -> PathBuf {
+    select_active_package_swift_file_for_version(pkg_dir, Some(swift_version))
 }
 
 #[cfg(test)]

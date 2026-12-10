@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use xcloom_branches::{
     ensure_disjoint_directories, evaluate_branch_switch_safety, open_branch_bundle,
-    rewrite_swiftui_opaque_bodies, rewrite_swiftui_opaque_bodies_with_source_tags,
-    seal_branch_bundle, stage_swift_with_dev_source_tags, stage_swift_with_opaque_body_erasure,
+    rewrite_swiftui_opaque_bodies, rewrite_swiftui_source_tags_line_preserving, seal_branch_bundle,
+    stage_swift_with_dev_source_tags, stage_swift_with_opaque_body_erasure,
     BeforeAfterPreviewHashes, BranchFileDiff, BranchManifest, BranchSandboxManager, SwitchGear,
     VoicePinAnnotation, XcbrChunkStore, XcbrExpectation, XcbrKey,
 };
@@ -132,12 +132,12 @@ pub enum BranchSub {
         #[command(subcommand)]
         action: BranchSandboxSub,
     },
-    /// Compile libXCLoomBranchRuntime.dylib for macOS or iOS Simulator (LC_BUILD_VERSION verified)
+    /// Compile libXCLoomBranchRuntime.dylib for macOS or iOS Simulator, libXCLoomHotKernel.dylib for iOS devices, or the paired prebuilt iOS runtime bundle directory + manifest.json (`ios-bundle`)
     BuildRuntime {
-        /// Destination path for the compiled branch runtime `.dylib`
+        /// Destination `.dylib` file path (or output directory for `--platform ios-bundle`)
         #[arg(long)]
         out: PathBuf,
-        /// Target platform (`ios-simulator` or `macos`)
+        /// Target platform (`ios-simulator`, `macos`, `ios` for the device hot kernel, or `ios-bundle` for the paired prebuilt kernel + overlay + manifest.json directory)
         #[arg(long, default_value = "ios-simulator")]
         platform: String,
     },
@@ -729,7 +729,7 @@ fn execute_erase_opaque(input: &Path, out: Option<&Path>, source_tags: bool) -> 
             let src = fs::read_to_string(input)
                 .with_context(|| format!("reading {}", input.display()))?;
             let hint = input.file_name().and_then(|n| n.to_str());
-            rewrite_swiftui_opaque_bodies_with_source_tags(&src, hint)?
+            rewrite_swiftui_source_tags_line_preserving(&src, hint)?
         };
         let sites: Vec<Value> = rewrite
             .tagged_sites

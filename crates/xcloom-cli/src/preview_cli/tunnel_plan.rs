@@ -8,6 +8,7 @@
 //! one-line notice. `--tunnel relay` and `--relay-url` never fall back: their errors stop the run.
 
 use super::relay_auth::HOSTED_RELAY_URL;
+use crate::output::CliError;
 
 /// Printed when `auto` uses the local tunnel because this Mac is not signed in.
 pub(crate) const NOT_SIGNED_IN_NOTICE: &str = "Using local cloudflared tunnel; run 'xcloom login' for 24h relay links and 6-digit in-app pair codes";
@@ -118,6 +119,47 @@ pub(crate) fn fallback_notice(status: u16) -> String {
     };
     format!(
         "The XCLoom relay {why} (HTTP {status}); using a local cloudflared tunnel instead. Pass --tunnel relay to stop here instead."
+    )
+}
+
+/// Code of `--relay-url` naming a relay that does not take `xcloom login` credentials, with no
+/// `--relay-token`.
+pub(crate) const RELAY_TOKEN_REQUIRED: &str = "XCLOOM-PREVIEW-RELAY-TOKEN-REQUIRED";
+
+/// Publishing to `relay_base` found no upload credentials. The XCLoom relay takes the
+/// `xcloom login` credentials, so that case is the shared login-required error; any other relay
+/// never receives them and needs its own `--relay-token`.
+pub(super) fn relay_credentials_missing_error(relay_base: &str) -> anyhow::Error {
+    relay_credentials_missing_error_for(
+        relay_base,
+        super::relay_auth::relay_takes_login_credentials(relay_base),
+    )
+}
+
+pub(super) fn relay_credentials_missing_error_for(
+    relay_base: &str,
+    takes_login_credentials: bool,
+) -> anyhow::Error {
+    // `relay_base` is the user's `--relay-url` and may carry `user:password@`.
+    let relay_base = crate::sensitive_args::redact_url_arg(relay_base);
+    if takes_login_credentials {
+        return xcloom_core::config::LoginRequired::new(format!(
+            "publishing a preview to {relay_base} needs XCLoom Cloud credentials"
+        ))
+        .into();
+    }
+    CliError::with_facts(
+        "usage_error",
+        format!(
+            "{RELAY_TOKEN_REQUIRED}: {relay_base} is not an XCLoom relay, so `xcloom login` credentials are never sent to it; pass the upload token that relay issued with `--relay-token <TOKEN>`, or use `--tunnel cloudflare`"
+        ),
+        crate::error_guidance::ErrorFacts {
+            next_command: Some(format!(
+                "xcloom preview --relay-url {} --relay-token <TOKEN>",
+                crate::error_guidance::quote(&relay_base)
+            )),
+            ..Default::default()
+        },
     )
 }
 

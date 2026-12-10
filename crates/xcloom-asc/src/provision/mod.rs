@@ -1,4 +1,5 @@
 pub mod asc_sync;
+pub mod dev_for;
 pub mod store;
 
 #[cfg(test)]
@@ -10,16 +11,22 @@ pub use asc_sync::{
     ensure_signing_assets_blocking, ensure_signing_assets_with_options_and_log_blocking,
     ensure_signing_assets_with_options_blocking,
 };
+pub use dev_for::{
+    compute_dev_manual_checklist, format_device_quota_warning, DevProvisionDiscoverySummary,
+    DevProvisionTargetSummary, ManualChecklistItem,
+};
 pub use store::{
     check_volume_ownership_enforced, compute_signing_identity_digest, legacy_flat_store_pending,
-    list_cached_team_ids, load_team_manifest, migrate_legacy_flat_store, read_team_manifest,
-    resolve_local_signing_bundle, resolve_local_signing_bundle_simple, save_team_manifest_locked,
-    scan_cached_team_ids, set_macos_backup_exclude_xattr, try_load_cached_signing_assets,
-    try_load_cached_signing_assets_for_team, try_load_cached_signing_assets_with_options,
-    AmbiguousTeamError, CachedCertEntry, CachedProfileEntry, CertSource,
-    LocalSigningResolveRequest, MigrationReport, ProvisionLock, ResolvedProfileMatch,
-    ResolvedSigningBundle, TeamManifestRead, TeamProvisionManifest, EXPIRY_REFRESH_MARGIN_SECS,
-    PROVISION_MANIFEST_SCHEMA_VERSION,
+    list_cached_team_ids, load_team_manifest, match_cached_cert_for_explicit_profile,
+    match_cached_cert_for_explicit_profile_readonly, migrate_legacy_flat_store,
+    provisioning_cache_has_usable_cert_readonly, read_team_manifest, resolve_local_signing_bundle,
+    resolve_local_signing_bundle_readonly, resolve_local_signing_bundle_simple,
+    save_team_manifest_locked, scan_cached_team_ids, set_macos_backup_exclude_xattr,
+    try_load_cached_signing_assets, try_load_cached_signing_assets_for_team,
+    try_load_cached_signing_assets_with_options, AmbiguousTeamError, CachedCertEntry,
+    CachedProfileEntry, CertSource, ExplicitProfileStoreLookup, LocalSigningResolveRequest,
+    MigrationReport, ProvisionLock, ResolvedProfileMatch, ResolvedSigningBundle, TeamManifestRead,
+    TeamProvisionManifest, EXPIRY_REFRESH_MARGIN_SECS, PROVISION_MANIFEST_SCHEMA_VERSION,
 };
 
 use anyhow::{bail, Context, Result};
@@ -55,6 +62,87 @@ pub fn default_provisioning_cache_dir() -> PathBuf {
         "default_provisioning_cache_dir",
     );
     dir
+}
+
+/// True when `dir` already holds cached provisioning entries (team subdirectories, a pending
+/// legacy flat store, or loose `.p12`/`.mobileprovision` files).
+pub fn provisioning_cache_has_entries(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if legacy_flat_store_pending(dir) {
+        return true;
+    }
+    if scan_cached_team_ids(dir).is_ok_and(|teams| !teams.is_empty()) {
+        return true;
+    }
+    fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("p12" | "mobileprovision" | "provisionprofile")
+                )
+        })
+    })
+}
+
+/// Pure core for [`resolve_provisioning_cache_dir`].
+pub fn resolve_provisioning_cache_dir_with(
+    cache_base_prov_dir: Option<&Path>,
+    env_prov_dir: Option<&Path>,
+    env_local_cache_dir: Option<&Path>,
+    home_default_prov_dir: Option<&Path>,
+    is_test_process: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = env_prov_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = cache_base_prov_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if provisioning_cache_has_entries(p) || env_local_cache_dir.is_some() || is_test_process {
+            return Some(p.to_path_buf());
+        }
+        if let Some(home_prov) = home_default_prov_dir.filter(|d| d.is_dir()) {
+            return Some(home_prov.to_path_buf());
+        }
+        return Some(p.to_path_buf());
+    }
+    if let Some(local_cache) = env_local_cache_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(local_cache.join("provisioning"));
+    }
+    if is_test_process {
+        return None;
+    }
+    home_default_prov_dir.map(Path::to_path_buf)
+}
+
+/// Canonical provisioning cache directory resolver shared across `build`, `preview`, `dev`,
+/// `direct`, and `xcodebuild` pipelines.
+///
+/// Priority:
+/// 1. Explicit `XCLOOM_PROVISIONING_CACHE_DIR` environment override (always honored).
+/// 2. `cache_base_prov_dir` (derived from `cache_base.join("provisioning")`, e.g. under
+///    `XCLOOM_CACHE_DIR` or `--cache-dir`) when it already holds cached signing entries or when
+///    hermetic `XCLOOM_LOCAL_CACHE_DIR` / test isolation is active.
+/// 3. Fallback to [`default_provisioning_cache_dir`] (`~/.cache/xcloom/provisioning`) when
+///    `XCLOOM_CACHE_DIR` moved build caches elsewhere while signing credentials stay in home state.
+pub fn resolve_provisioning_cache_dir(cache_base_prov_dir: Option<&Path>) -> Option<PathBuf> {
+    let env_prov = std::env::var("XCLOOM_PROVISIONING_CACHE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let env_local = xcloom_core::cache_root::local_cache_override();
+    let is_test = cfg!(test) || xcloom_core::config::is_cargo_test_process();
+    let home_default = (!is_test).then(default_provisioning_cache_dir);
+    resolve_provisioning_cache_dir_with(
+        cache_base_prov_dir,
+        env_prov.as_deref(),
+        env_local.as_deref(),
+        home_default.as_deref(),
+        is_test,
+    )
 }
 
 /// Write sensitive signing material (`.key.pem`, `.p12`, `.cer`, `.mobileprovision`) atomically with `0600` permissions.
@@ -519,6 +607,12 @@ pub struct ProvisionedAssets {
     pub revoked_certificate_ids: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub synced_capabilities_by_bundle_id: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_checklist: Vec<ManualChecklistItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_discovery: Option<DevProvisionDiscoverySummary>,
 }
 
 impl ProvisionedAssets {
@@ -559,6 +653,9 @@ impl std::fmt::Debug for ProvisionedAssets {
                 "synced_capabilities_by_bundle_id",
                 &self.synced_capabilities_by_bundle_id,
             )
+            .field("warnings", &self.warnings)
+            .field("manual_checklist", &self.manual_checklist)
+            .field("dev_discovery", &self.dev_discovery)
             .finish()
     }
 }
@@ -583,6 +680,12 @@ pub struct ProvisionPlan {
     /// Which certificate would be used (`cached:<id>`, `reuse:<id>`, or `new:<type>`).
     pub certificate: String,
     pub changes: Vec<PlannedChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_checklist: Vec<ManualChecklistItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_discovery: Option<DevProvisionDiscoverySummary>,
 }
 
 fn non_empty_plist_value(v: Option<&Value>) -> bool {
@@ -776,9 +879,11 @@ pub fn generate_p256_csr(common_name: &str) -> Result<(CodeSignPrivateKey, Vec<u
 
 /// Random `.p12` password: 32 bytes from the OS CSPRNG, lowercase hex (64 chars).
 pub(crate) fn generate_p12_password_hex() -> String {
-    use rand::RngCore;
+    use rand::TryRng;
     let mut b = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut b)
+        .expect("OS CSPRNG failed");
     hex::encode(b)
 }
 

@@ -1,5 +1,9 @@
 //! `xcodebuild` + prebuilt `.ipa`/`.xcarchive` branches of `run_local_pipeline`.
 
+use super::ios_signing::{
+    ensure_ios_app_signed_keychainless, should_use_keychainless_ios_build_signing,
+    sign_built_ios_app_keychainless,
+};
 use super::report::{
     assemble_xcodebuild_report, collect_dsym_bundles, finalize_xcodebuild_pipeline_json,
     XcodebuildReportInput,
@@ -440,7 +444,82 @@ pub(crate) fn build_local_xcodebuild_cmd(inp: &LocalXcodebuildCmdInput<'_>) -> V
     if !inp.allow_untrusted_plugins && !cmd.iter().any(|s| s.starts_with("ONLY_ACTIVE_ARCH=")) {
         cmd.push("ONLY_ACTIVE_ARCH=YES".into());
     }
+    coalesce_xcodebuild_flag_list_setting(&mut cmd, "OTHER_SWIFT_FLAGS");
     cmd
+}
+
+/// When a `DevLayout::TwoLayer` build falls back to `xcodebuild`, inject `ENABLE_DEBUG_DYLIB=NO`
+/// if neither caller args nor `.xcloom.json` explicitly set it so the fallback produces a clean
+/// single executable rather than Xcode's `.debug.dylib` companion.
+pub(crate) fn ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+    dev_layout: xcloom_direct::DevLayout,
+    vcfg: Option<&XCLoomRepoConfig>,
+    extra_xcode_args: &mut Vec<String>,
+) {
+    if dev_layout != xcloom_direct::DevLayout::TwoLayer {
+        return;
+    }
+    let set_in_args = extra_xcode_args
+        .iter()
+        .any(|a| a.starts_with("ENABLE_DEBUG_DYLIB="));
+    let set_in_vcfg = vcfg.is_some_and(|cfg| {
+        cfg.build_settings.contains_key("ENABLE_DEBUG_DYLIB")
+            || cfg.build_only_settings.contains_key("ENABLE_DEBUG_DYLIB")
+    });
+    if !set_in_args && !set_in_vcfg {
+        extra_xcode_args.push("ENABLE_DEBUG_DYLIB=NO".to_string());
+    }
+}
+
+/// Coalesce duplicate `<key>=...` flag-list assignments (such as `OTHER_SWIFT_FLAGS`) in order so
+/// later CLI/overlay settings never clobber earlier `.xcloom.json` `build_settings` or
+/// `build_only_settings` flags.
+fn coalesce_xcodebuild_flag_list_setting(cmd: &mut Vec<String>, key: &str) {
+    let prefix = format!("{key}=");
+    let indices: Vec<usize> = cmd
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| arg.starts_with(&prefix).then_some(idx))
+        .collect();
+    if indices.len() <= 1 {
+        return;
+    }
+    let inherited_var = format!("$({key})");
+    let mut keep_inherited = false;
+    let mut parts: Vec<String> = Vec::new();
+    for &idx in &indices {
+        let rhs = cmd[idx][prefix.len()..].trim();
+        let mut rest = rhs;
+        loop {
+            if let Some(after) = rest.strip_prefix("$(inherited)") {
+                keep_inherited = true;
+                rest = after.trim_start();
+            } else if let Some(after) = rest.strip_prefix(&inherited_var) {
+                keep_inherited = true;
+                rest = after.trim_start();
+            } else {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            parts.push(rest.to_string());
+        }
+    }
+    let mut merged = String::new();
+    if keep_inherited {
+        merged.push_str("$(inherited)");
+    }
+    for part in parts {
+        if !merged.is_empty() {
+            merged.push(' ');
+        }
+        merged.push_str(&part);
+    }
+    let last_idx = *indices.last().unwrap();
+    cmd[last_idx] = format!("{prefix}{merged}");
+    for &idx in indices[..indices.len() - 1].iter().rev() {
+        cmd.remove(idx);
+    }
 }
 
 pub(super) struct LocalXcodebuildBranchCtx {
@@ -907,15 +986,7 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
         });
     let cfg_name = if has_explicit_config {
         super::resolve_local_configuration(&opts, vcfg.as_ref())
-    } else if let Some(scheme_cfg) = discovered_cfg.for_mode(&opts.mode).filter(|c| {
-        let from_pbx_only = discovered_cfg.pbxproj_default.as_deref() == Some(*c)
-            && discovered_cfg.launch.is_none()
-            && discovered_cfg.archive.is_none()
-            && discovered_cfg.test.is_none()
-            && discovered_cfg.profile.is_none()
-            && discovered_cfg.analyze.is_none();
-        !from_pbx_only || (!c.eq_ignore_ascii_case("Debug") && !c.eq_ignore_ascii_case("Release"))
-    }) {
+    } else if let Some(scheme_cfg) = discovered_cfg.select_for_local_mode(&opts.mode) {
         scheme_cfg.to_string()
     } else {
         super::resolve_local_configuration(&opts, vcfg.as_ref())
@@ -1059,11 +1130,47 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
     };
     let git_and_sdk_probe_ms = elapsed_ms(t_git_sdk);
 
+    let prov_cache_for_build =
+        xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")));
+    let proj_signing_info = if opts.mode == "build" && platform == ApplePlatform::Ios {
+        let proj_cand = vcfg
+            .as_ref()
+            .and_then(|c| {
+                let ws = c.workspace.trim();
+                let pj = c.project.trim();
+                if !ws.is_empty() {
+                    Some(repo_real.join(ws))
+                } else if !pj.is_empty() {
+                    Some(repo_real.join(pj))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| repo_real.clone());
+        crate::scheme_discovery::infer_headless_project_signing_info(
+            &proj_cand, &scheme, &cfg_name, platform,
+        )
+    } else {
+        crate::scheme_discovery::HeadlessProjectSigningInfo::default()
+    };
+    let effective_signing_team = if !team_id.trim().is_empty() {
+        team_id.trim().to_string()
+    } else {
+        proj_signing_info.dev_team.clone().unwrap_or_default()
+    };
+    let use_keychainless_ios_build_signing = should_use_keychainless_ios_build_signing(
+        &opts,
+        platform,
+        &effective_signing_team,
+        &proj_signing_info.bundle_ids,
+        prov_cache_for_build.as_deref(),
+    );
     let allow_device_keychain_signing = opts.mode == "build"
         && platform == ApplePlatform::Ios
         && !opts.security().untrusted_source()
         && !opts.adhoc_inspect
-        && opts.remote_cas_config_override.is_none();
+        && opts.remote_cas_config_override.is_none()
+        && !use_keychainless_ios_build_signing;
 
     // Check `product_reuse` BEFORE acquiring or syncing a warm build slot so reuse hits skip
     // slot locking, syncing, and CAS server startup completely.
@@ -1079,6 +1186,36 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
         reuse_request.clone(),
         json!({ "scheme": scheme, "platform": platform.as_str() }),
     );
+    let build_variant = opts.effective_build_variant();
+    let source_tags_cas_dir = if opts.security().read_only_cache {
+        cache_base.join("untrusted").join("direct-cas")
+    } else {
+        cache_base.join("direct-cas")
+    };
+    let repo_source_tags_overlay = if build_variant.source_tags {
+        Some(
+            xcloom_direct::prepare_repo_source_tags_vfsoverlay_for_variant(
+                &repo_real,
+                &build_variant,
+                &source_tags_cas_dir,
+            )
+            .context("preparing -vfsoverlay for --source-tags xcodebuild")?,
+        )
+    } else {
+        None
+    };
+    let mut pre_extra_xcode_args = opts.extra_xcode_args.clone();
+    if let Some(ov_path) = repo_source_tags_overlay
+        .as_ref()
+        .and_then(|ov| ov.overlay_path.as_deref())
+    {
+        xcloom_direct::merge_vfsoverlay_into_xcodebuild_args(&mut pre_extra_xcode_args, ov_path);
+    }
+    ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+        opts.dev_layout,
+        vcfg.as_ref(),
+        &mut pre_extra_xcode_args,
+    );
     let comp_mode_env = std::env::var("XCLOOM_COMPILATION_MODE").ok();
     let t_reuse_check = Instant::now();
     if reuse.is_enabled() {
@@ -1091,7 +1228,7 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
             xc_major,
             &build_env,
             vcfg.as_ref(),
-            &opts.extra_xcode_args,
+            &pre_extra_xcode_args,
         );
         let pre_cache_prepare_ms = elapsed_ms(t_pre_cache);
         let pre_locked_packages = opts.locked_packages
@@ -1113,7 +1250,7 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
             comp_mode_override: comp_mode_env.as_deref(),
             local_resolved_min: local_resolved_min.as_deref(),
             cache_flags: &pre_cache_flags,
-            extra_xcode_args: &opts.extra_xcode_args,
+            extra_xcode_args: &pre_extra_xcode_args,
             auth_flags: &auth_flags,
             allow_untrusted_plugins: !opts.security().lock_hooks_and_plugins,
             locked_packages: pre_locked_packages,
@@ -1151,6 +1288,30 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
                 .join("Build")
                 .join("Products")
                 .join(platform.products_dir_name(&cfg_name));
+            if use_keychainless_ios_build_signing && let Some(ref reused_app) = hit.app_path {
+                let reused_path = Path::new(reused_app);
+                let (_team, did_resign) = ensure_ios_app_signed_keychainless(
+                    reused_path,
+                    &opts,
+                    &effective_signing_team,
+                    prov_cache_for_build.as_deref(),
+                    &proj_signing_info.entitlements_by_bundle_id,
+                    Some(&dd_dir),
+                    &cfg_name,
+                )
+                .with_context(|| {
+                    format!(
+                        "signing reused iOS device build {} without Keychain",
+                        reused_path.display()
+                    )
+                })?;
+                if did_resign && let Err(e) = reuse.refresh_products_signature() {
+                    eprintln!(
+                        "xcloom: warning: failed to refresh product_reuse marker after signing {}: {e:#}",
+                        reused_path.display()
+                    );
+                }
+            }
             let reuse_dsym_paths = collect_dsym_bundles(&reuse_products_dir);
             let mut out = json!({
                 "build_id": super::report::local_build_id("local_", &build_num),
@@ -1191,6 +1352,13 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
                 },
             });
             attach_framework_env_warnings(&mut out, &framework_env_warnings);
+            out["variant_id"] = json!(build_variant.id().as_str());
+            if let Some(ref ov) = repo_source_tags_overlay
+                && (ov.swift_files_transformed > 0 || ov.tagged_sites > 0)
+            {
+                out["transformed_swift_files"] = json!(ov.swift_files_transformed);
+                out["source_tagged_sites"] = json!(ov.tagged_sites);
+            }
             finalize_xcodebuild_pipeline_json(
                 &mut out,
                 opts.engine,
@@ -1227,7 +1395,7 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
         exec_repo,
         exec_dd,
         eff_archive_out,
-        eff_extra_xcode_args,
+        mut eff_extra_xcode_args,
     ) = match abs_paths_res {
         Err(reason) => (
             None,
@@ -1268,6 +1436,34 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
             }
         }
     };
+
+    let exec_source_tags_overlay = if build_variant.source_tags {
+        if exec_repo == repo_real {
+            repo_source_tags_overlay
+        } else {
+            Some(
+                xcloom_direct::prepare_repo_source_tags_vfsoverlay_for_variant(
+                    &exec_repo,
+                    &build_variant,
+                    &source_tags_cas_dir,
+                )
+                .context("preparing -vfsoverlay for --source-tags warm-slot xcodebuild")?,
+            )
+        }
+    } else {
+        None
+    };
+    if let Some(ov_path) = exec_source_tags_overlay
+        .as_ref()
+        .and_then(|ov| ov.overlay_path.as_deref())
+    {
+        xcloom_direct::merge_vfsoverlay_into_xcodebuild_args(&mut eff_extra_xcode_args, ov_path);
+    }
+    ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+        opts.dev_layout,
+        vcfg.as_ref(),
+        &mut eff_extra_xcode_args,
+    );
 
     let t_cas_ready = Instant::now();
     let sock_tmp = short_unix_socket_tempdir()?;
@@ -1560,25 +1756,6 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
         let after_build_detail = wt_cache.after_build_timings_ms();
         let priors_fix_ms = after_build_detail["priors_fix_ms"].as_f64().unwrap_or(0.0);
         let diagnostics = parse_xcode_diagnostics(&log_txt, Some(&repo_real), 50);
-        if status.success() && warm_slot_lease.is_none() {
-            let reuse_xcode_build = wt_cache.xcode_build().to_string();
-            let reuse_developer_dir = wt_cache.developer_dir().to_string();
-            let reuse_identity = product_reuse::BuildIdentity {
-                command: &cmd,
-                build_env: &build_env,
-                worktree: &repo_real,
-                derived_data: &dd_dir,
-                cache_base: &cache_base,
-                socket_dir: sock_path.parent().unwrap_or(&sock_path),
-                xcode_build: &reuse_xcode_build,
-            };
-            reuse.after_real_build(
-                &reuse_identity,
-                &serde_json::to_value(&diagnostics).unwrap_or_else(|_| json!([])),
-                &reuse_developer_dir,
-                wt_cache.has_resolved_packages(),
-            );
-        }
         let post_build_collect_ms = elapsed_ms(t_post_collect);
         if !status.success() {
             let human = format_diagnostics_human(&diagnostics, 10);
@@ -1662,6 +1839,47 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
                 })
                 .map(|p| p.to_string_lossy().into_owned())
         };
+
+        // Sign BEFORE recording into `product_reuse` so failed signings are never cached and
+        // `product_reuse` fingerprints the final signed products directory.
+        if use_keychainless_ios_build_signing
+            && let Some(ref built_app) = built_app_path
+        {
+            sign_built_ios_app_keychainless(
+                Path::new(built_app),
+                &opts,
+                &effective_signing_team,
+                prov_cache_for_build.as_deref(),
+                &proj_signing_info.entitlements_by_bundle_id,
+                Some(&exec_dd),
+                &cfg_name,
+            )
+            .with_context(|| {
+                format!(
+                    "signing iOS device build {built_app} without Keychain"
+                )
+            })?;
+        }
+
+        if warm_slot_lease.is_none() {
+            let reuse_xcode_build = wt_cache.xcode_build().to_string();
+            let reuse_developer_dir = wt_cache.developer_dir().to_string();
+            let reuse_identity = product_reuse::BuildIdentity {
+                command: &cmd,
+                build_env: &build_env,
+                worktree: &repo_real,
+                derived_data: &dd_dir,
+                cache_base: &cache_base,
+                socket_dir: sock_path.parent().unwrap_or(&sock_path),
+                xcode_build: &reuse_xcode_build,
+            };
+            reuse.after_real_build(
+                &reuse_identity,
+                &serde_json::to_value(&diagnostics).unwrap_or_else(|_| json!([])),
+                &reuse_developer_dir,
+                wt_cache.has_resolved_packages(),
+            );
+        }
 
         // See `execute_job`: the stamp changes sealed bundles, so they are re-sealed here.
         let can_skip_resign = false;
@@ -1790,10 +2008,7 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
                         if let Some(kc_err) = xcloom_asc::check_unimported_keychain_identity_error_for(
                             (!hint_team.is_empty()).then_some(hint_team.as_str()),
                             ch,
-                            opts.cache_dir_override
-                                .as_ref()
-                                .map(|d| d.join("provisioning"))
-                                .as_deref(),
+                            prov_cache_for_build.as_deref(),
                             None,
                             &hint_target,
                         ) {
@@ -1989,6 +2204,16 @@ pub(super) async fn run_local_xcodebuild_branch(ctx: LocalXcodebuildBranchCtx) -
             if let Some(note) = l2_cas.note() {
                 obj.insert("remote_cas_note".to_string(), json!(note));
             }
+            obj.insert("variant_id".to_string(), json!(build_variant.id().as_str()));
+            if let Some(ref ov) = exec_source_tags_overlay
+                && (ov.swift_files_transformed > 0 || ov.tagged_sites > 0)
+            {
+                obj.insert(
+                    "transformed_swift_files".to_string(),
+                    json!(ov.swift_files_transformed),
+                );
+                obj.insert("source_tagged_sites".to_string(), json!(ov.tagged_sites));
+            }
         }
         Ok(rep)
     }
@@ -2065,10 +2290,12 @@ pub(crate) fn build_local_xcodebuild_pack_ipa_options(
             use_xcode_export,
         ),
         asc_creds_override: opts.asc_creds_override.clone(),
-        provisioning_cache_dir: opts
-            .cache_dir_override
-            .as_ref()
-            .map(|d| d.join("provisioning")),
+        // Preserve `None` when no explicit `--cache-dir` override is set so `xcloom-pack` keeps
+        // searching Xcode-managed profile directories alongside `~/.cache/xcloom/provisioning`.
+        provisioning_cache_dir: opts.cache_dir_override.as_ref().and_then(|d| {
+            let p = d.join("provisioning");
+            xcloom_asc::resolve_provisioning_cache_dir(Some(&p)).or(Some(p))
+        }),
         ..Default::default()
     }
 }
@@ -2151,5 +2378,102 @@ mod build_kind_tests {
             !pack.force_xcodebuild_export,
             "explicit PEM cert+key must override xcode_export"
         );
+        assert!(
+            pack.provisioning_cache_dir.is_none(),
+            "without cache_dir_override, provisioning_cache_dir must remain None so xcloom-pack searches Xcode profile directories too"
+        );
+    }
+
+    #[test]
+    fn build_local_xcodebuild_cmd_coalesces_other_swift_flags_without_clobbering_vcfg() {
+        let mut vcfg = xcloom_core::config::XCLoomRepoConfig::default();
+        vcfg.build_settings.insert(
+            "OTHER_SWIFT_FLAGS".into(),
+            "$(inherited) -D REPO_FLAG".into(),
+        );
+        vcfg.build_only_settings.insert(
+            "OTHER_SWIFT_FLAGS".into(),
+            "$(inherited) -D BUILD_ONLY".into(),
+        );
+        let mut extra =
+            vec!["OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -enable-implicit-dynamic".to_string()];
+        xcloom_direct::merge_vfsoverlay_into_xcodebuild_args(
+            &mut extra,
+            std::path::Path::new("/tmp/cache/vfs-overlays/repo-var.yaml"),
+        );
+        let container = vec!["-project".to_string(), "Demo.xcodeproj".to_string()];
+        let cmd = super::build_local_xcodebuild_cmd(&super::LocalXcodebuildCmdInput {
+            container_args: &container,
+            scheme: "Demo",
+            cfg_name: "Debug",
+            platform: xcloom_core::config::ApplePlatform::MacOs,
+            dd_dir: std::path::Path::new("/tmp/dd"),
+            archive_path: None,
+            mode: "build",
+            use_xcode_archive: false,
+            export_symbols: false,
+            team_id: "",
+            build_num: "1",
+            vcfg: Some(&vcfg),
+            comp_mode_override: None,
+            local_resolved_min: None,
+            cache_flags: &[],
+            extra_xcode_args: &extra,
+            auth_flags: &[],
+            allow_untrusted_plugins: true,
+            locked_packages: false,
+            allow_device_keychain_signing: false,
+        });
+        let osf: Vec<&String> = cmd
+            .iter()
+            .filter(|a| a.starts_with("OTHER_SWIFT_FLAGS="))
+            .collect();
+        assert_eq!(
+            osf.len(),
+            1,
+            "expected single coalesced OTHER_SWIFT_FLAGS: {osf:?}"
+        );
+        assert_eq!(
+            osf[0],
+            "OTHER_SWIFT_FLAGS=$(inherited) -D REPO_FLAG -D BUILD_ONLY -Xfrontend -enable-implicit-dynamic -vfsoverlay /tmp/cache/vfs-overlays/repo-var.yaml"
+        );
+    }
+
+    #[test]
+    fn two_layer_xcodebuild_fallback_injects_enable_debug_dylib_no_unless_explicitly_set() {
+        let mut args_single = Vec::new();
+        super::ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+            xcloom_direct::DevLayout::SingleBinary,
+            None,
+            &mut args_single,
+        );
+        assert!(args_single.is_empty());
+
+        let mut args_two = Vec::new();
+        super::ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+            xcloom_direct::DevLayout::TwoLayer,
+            None,
+            &mut args_two,
+        );
+        assert_eq!(args_two, vec!["ENABLE_DEBUG_DYLIB=NO"]);
+
+        let mut args_explicit = vec!["ENABLE_DEBUG_DYLIB=YES".to_string()];
+        super::ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+            xcloom_direct::DevLayout::TwoLayer,
+            None,
+            &mut args_explicit,
+        );
+        assert_eq!(args_explicit, vec!["ENABLE_DEBUG_DYLIB=YES"]);
+
+        let mut vcfg = xcloom_core::config::XCLoomRepoConfig::default();
+        vcfg.build_settings
+            .insert("ENABLE_DEBUG_DYLIB".into(), "YES".into());
+        let mut args_vcfg = Vec::new();
+        super::ensure_xcodebuild_fallback_disables_debug_dylib_for_two_layer(
+            xcloom_direct::DevLayout::TwoLayer,
+            Some(&vcfg),
+            &mut args_vcfg,
+        );
+        assert!(args_vcfg.is_empty());
     }
 }

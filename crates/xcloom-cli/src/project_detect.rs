@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use xcloom_core::config::XCLoomRepoConfig;
-use xcloom_direct::xcscheme::{parse_xcscheme_xml, select_primary_buildable};
+use xcloom_direct::xcscheme::{parse_xcscheme_xml, read_scheme_file, select_primary_buildable};
 use xcloom_direct::xcworkspace::parse_xcworkspace;
 
 const XCODEBUILD_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -842,6 +842,7 @@ fn classify_xcscheme_xml(name: String, raw: &str) -> SchemeCandidate {
 /// Discovers shared schemes (`xcshareddata/xcschemes/*.xcscheme`) of the container (and for a
 /// workspace, its member/sibling projects) along with parsed XML buildable metadata.
 pub(crate) fn discover_shared_scheme_candidates(container: &Container) -> Vec<SchemeCandidate> {
+    let confine_root = container.path.parent();
     let mut dirs = vec![container.path.clone()];
     if container.kind == ContainerKind::Workspace {
         for p in container_member_projects(container) {
@@ -867,7 +868,7 @@ pub(crate) fn discover_shared_scheme_candidates(container: &Container) -> Vec<Sc
             if out.iter().any(|c| c.name == stem) {
                 continue;
             }
-            let cand = match fs::read_to_string(&p) {
+            let cand = match read_scheme_file(&p, confine_root) {
                 Ok(raw) => classify_xcscheme_xml(stem.to_string(), &raw),
                 Err(_) => SchemeCandidate::from_name(stem),
             };

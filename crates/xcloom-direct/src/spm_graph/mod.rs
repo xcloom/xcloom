@@ -7,6 +7,7 @@ mod dump_package;
 mod graph;
 mod plugins;
 mod resolve;
+pub(crate) mod sources;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,9 @@ pub use dump_package::{
     compute_package_dump_cache_key, manifest_reads_host_env_or_fs, run_swift_dump_package_cached,
     try_dump_package_authoritative_cached,
 };
+pub(crate) use dump_package::{
+    resolve_effective_developer_dir_fast, select_active_package_swift_file_for_version,
+};
 pub use graph::{
     discover_preseeded_source_packages, dump_package_cached, load_full_spm_graph,
     load_full_spm_graph_with_root_tests, normalize_spm_identity,
@@ -23,9 +27,9 @@ pub use graph::{
 pub use plugins::run_spm_build_tool_plugins_cached;
 pub use resolve::{
     collect_and_reconcile_pbx_spm_seeds, collect_pbx_spm_seeds, reconcile_stale_pbx_spm_seeds,
-    verify_pbx_spm_products, verify_pbx_spm_products_with_options,
-    verify_standalone_spm_package_with_options, SpmProductCheckOutcome, SpmProductSeeds,
-    StandaloneSpmVerifyOutcome, StandaloneSpmVerifyRequest,
+    verify_pbx_spm_products_for_platform, verify_standalone_spm_package_with_options,
+    PbxSpmVerifyOptions, SpmProductCheckOutcome, SpmProductSeeds, StandaloneSpmVerifyOutcome,
+    StandaloneSpmVerifyRequest,
 };
 
 use crate::pbxproj_build::{display_rel, unique_cache_tmp_path, PbxResourceItem, PbxSourceFile};
@@ -621,7 +625,28 @@ impl StatHashCache {
             }
         }
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        Ok(self.record_hashed_bytes(path, (len, mtime_sec, mtime_nsec, ino, dev), &bytes))
+    }
+
+    /// Record a file already read from `meta`'s open descriptor into both `entries` and `touched`
+    /// without re-reading disk. Marks `toctou_detected` if `bytes.len() as u64 != meta.len()`.
+    pub(crate) fn record_verified_file(
+        &self,
+        path: &Path,
+        meta: &fs::Metadata,
+        bytes: &[u8],
+    ) -> [u8; 32] {
+        let stamp = extract_stat_stamp(meta);
+        self.record_hashed_bytes(path, stamp, bytes).1
+    }
+
+    fn record_hashed_bytes(
+        &self,
+        path: &Path,
+        (len, mtime_sec, mtime_nsec, ino, dev): (u64, i64, u32, u64, u64),
+        bytes: &[u8],
+    ) -> (u64, [u8; 32]) {
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
         let actual_len = bytes.len() as u64;
         if actual_len == len {
             let rec = TouchedFileRecord {
@@ -631,6 +656,7 @@ impl StatHashCache {
                 ino,
                 sha256,
             };
+            let shard = &self.shards[shard_index_for_path(path)];
             let mut wg = shard.write().unwrap();
             wg.touched.entry(path.to_path_buf()).or_insert(rec);
             let (prev_ai, prev_ti) = wg
@@ -658,7 +684,7 @@ impl StatHashCache {
         } else {
             self.toctou_detected.store(true, Ordering::Relaxed);
         }
-        Ok((actual_len, sha256))
+        (actual_len, sha256)
     }
 
     /// Stat-validated AppIntents import/conformance check backed by `StatHashCache`.
@@ -1207,6 +1233,12 @@ pub struct ResolvedSpmTarget {
     pub core_data_models: Vec<PathBuf>,
     pub core_data_mapping_models: Vec<PathBuf>,
     pub dependency_keys: Vec<String>,
+    /// `dependency_keys` differs from what a host macOS debug build of this target depends on: a
+    /// dependency's condition holds on macOS debug but not for this graph's platform and
+    /// configuration (missing here), or the other way round (here but not on the host), or the
+    /// graph could not resolve it (unknown product or target name). Host macro builds read this,
+    /// since their dependency closure is not this graph's.
+    pub has_unrepresented_host_deps: bool,
     pub plugin_usages: Vec<(String, Option<String>)>,
     pub swift_language_mode: String,
     pub deployment_target: Option<String>,
@@ -1233,12 +1265,43 @@ pub struct SpmPackageEntry {
     pub targets: Vec<String>,
 }
 
+/// Validate that a SwiftPM product or framework identifier is a strict single normal path
+/// component (non-empty, not `.`/`..`, and free of path separators or NUL bytes).
+pub(crate) fn validate_single_path_component(name: &str, label: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        anyhow::bail!("invalid {label} '{name}': must be a single normal path component");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpmProductKind {
+    Automatic,
+    Static,
+    Dynamic,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpmScopedProduct {
+    pub package_identity: String,
+    pub name: String,
+    pub kind: SpmProductKind,
+    pub target_keys: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FullSpmGraph {
     pub packages: BTreeMap<String, SpmPackageEntry>,
-    /// `(pkg_identity_lower, product_name)` -> target keys
-    pub scoped_products: BTreeMap<(String, String), Vec<String>>,
-    /// `product_name` -> target keys (fallback when package identity isn't specified)
+    /// `(pkg_identity_or_name_lower, product_name)` -> resolved product (kind + member target keys)
+    pub scoped_products: BTreeMap<(String, String), SpmScopedProduct>,
+    /// `product_name` -> target keys (fallback when package identity isn't specified, including
+    /// direct target-name lookups)
     pub products_by_name: BTreeMap<String, Vec<String>>,
     /// `pkg_identity::target_name` -> resolved target
     pub targets: BTreeMap<String, ResolvedSpmTarget>,
@@ -1246,9 +1309,48 @@ pub struct FullSpmGraph {
     pub checkouts_by_identity: BTreeMap<String, PathBuf>,
     /// `(pkg_identity_lower, target_name_lower)` -> `.xcframework` path in `artifacts/`
     pub artifacts_by_key: BTreeMap<(String, String), PathBuf>,
+    /// `(pkg_identity_lower, target_name_lower)` -> `.artifactbundle` path in `artifacts/`
+    /// (SE-0305 host CLI tools consumed by SwiftPM plugins).
+    pub artifact_bundles_by_key: BTreeMap<(String, String), PathBuf>,
+    /// Compile-only implicit sibling edges inferred in Xcode project builds
+    /// (`target_key -> [sibling_target_key]`). Never merged into `ResolvedSpmTarget.dependency_keys`,
+    /// keeping linking (`resolve_direct_spm_artifacts`, `-force_load`), `BuiltDirectSpmTarget`
+    /// link-flag/XCFramework propagation, and resource-bundle embedding strictly on declared
+    /// `Package.swift` dependencies.
+    pub implicit_compile_deps: BTreeMap<String, Vec<String>>,
+    /// Per-target product dependencies that resolve to explicit `type: .dynamic` library products:
+    /// `target_key -> [(pkg_identity_lower, product_name)]`.
+    pub target_dynamic_product_deps: BTreeMap<String, Vec<(String, String)>>,
+    /// Target keys whose manifest declared a non-empty `resources: [...]` array (even when every
+    /// declared entry is a `.docc` catalog skipped at runtime), matching SwiftPM/Xcode emitting an
+    /// empty `<Package>_<Target>.bundle`.
+    pub targets_with_declared_resources: std::collections::BTreeSet<String>,
 }
 
 impl FullSpmGraph {
+    /// Resolve a SwiftPM product (including its `SpmProductKind` and canonical package identity).
+    pub fn resolve_product(
+        &self,
+        product_name: &str,
+        package_identity: Option<&str>,
+    ) -> Option<&SpmScopedProduct> {
+        if let Some(id) = package_identity.filter(|s| !s.is_empty()) {
+            let low = id.to_ascii_lowercase();
+            if let Some(p) = self.scoped_products.get(&(low, product_name.to_string())) {
+                return Some(p);
+            }
+        }
+        self.scoped_products
+            .iter()
+            .find(|((pk, pn), p)| pn == product_name && pk == &p.package_identity)
+            .or_else(|| {
+                self.scoped_products
+                    .iter()
+                    .find(|((_, pn), _)| pn == product_name)
+            })
+            .map(|(_, p)| p)
+    }
+
     pub fn resolve_product_targets(
         &self,
         product_name: &str,
@@ -1256,10 +1358,56 @@ impl FullSpmGraph {
     ) -> Option<&[String]> {
         if let Some(id) = package_identity.filter(|s| !s.is_empty()) {
             let low = id.to_ascii_lowercase();
-            if let Some(v) = self.scoped_products.get(&(low, product_name.to_string())) {
-                return Some(v.as_slice());
+            if let Some(p) = self.scoped_products.get(&(low, product_name.to_string())) {
+                return Some(p.target_keys.as_slice());
             }
         }
         self.products_by_name.get(product_name).map(Vec::as_slice)
+    }
+
+    pub fn artifact_bundle_path(
+        &self,
+        pkg_ident: &str,
+        pkg_name_ident: Option<&str>,
+        target_name: &str,
+    ) -> Option<&Path> {
+        let low = target_name.to_ascii_lowercase();
+        if let Some(p) = self
+            .artifact_bundles_by_key
+            .get(&(pkg_ident.to_ascii_lowercase(), low.clone()))
+        {
+            return Some(p.as_path());
+        }
+        if let Some(pni) = pkg_name_ident
+            && let Some(p) = self
+                .artifact_bundles_by_key
+                .get(&(pni.to_ascii_lowercase(), low.clone()))
+        {
+            return Some(p.as_path());
+        }
+        self.artifact_bundles_by_key
+            .get(&(String::new(), low))
+            .map(PathBuf::as_path)
+    }
+
+    pub fn implicit_compile_dep_keys(&self, target_key: &str) -> &[String] {
+        self.implicit_compile_deps
+            .get(target_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn compile_dep_keys<'a>(&'a self, target_key: &str) -> impl Iterator<Item = &'a str> {
+        let declared = self
+            .targets
+            .get(target_key)
+            .map(|t| t.dependency_keys.as_slice())
+            .unwrap_or(&[]);
+        let implicit = self.implicit_compile_dep_keys(target_key);
+        declared.iter().chain(implicit.iter()).map(String::as_str)
+    }
+
+    pub fn has_compile_deps(&self, target_key: &str) -> bool {
+        self.compile_dep_keys(target_key).next().is_some()
     }
 }

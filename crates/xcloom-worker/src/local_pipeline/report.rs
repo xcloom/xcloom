@@ -159,6 +159,136 @@ pub fn runner_failure_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     out
 }
 
+pub(super) fn assemble_always_run_scripts_report(
+    phases: &[xcloom_direct::DirectAlwaysRunScriptPhase],
+) -> Value {
+    let total_ms = phases
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.duration_ms));
+    let mut names: Vec<&str> = Vec::with_capacity(phases.len());
+    for p in phases {
+        if !names.contains(&p.name.as_str()) {
+            names.push(p.name.as_str());
+        }
+    }
+    json!({
+        "count": phases.len(),
+        "total_ms": total_ms,
+        "names": names,
+        "phases": phases,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DirectPipelineWallInput {
+    pub(super) pre_direct_wall_ms: u64,
+    pub(super) post_direct_wall_ms: u64,
+    /// Host-stage hydration wall ms executed inside `t_start..t_direct_call` (`0` when prewarmed
+    /// before `t_start`).
+    pub(super) stage_hydrate_in_branch_ms: u64,
+    /// Remote CAS pull wall ms executed inside `t_start..t_direct_call` (`0` when prewarmed before
+    /// `t_start`).
+    pub(super) pull_in_branch_ms: u64,
+    /// Non-overlapped wait time blocked on `wait_for_cas_push` (`0` when deferred/overlapped or
+    /// already finished while outbox/export ran).
+    pub(super) push_wait_ms: u64,
+    /// Host outbox staging wall ms executed inside `t_post_direct..total_seconds`.
+    pub(super) host_outbox_ms: u64,
+    /// Archive IPA export wall ms executed inside `t_post_direct..total_seconds`.
+    pub(super) export_ms: u64,
+}
+
+/// Split pre/post-direct worker wall time into `(pipeline_ms, extra_attributed_ms)` without
+/// over-subtracting work that happened before `t_start` or double-counting background CAS pushes
+/// that overlapped with outbox staging or archive export.
+pub(super) fn compute_direct_pipeline_and_extra_ms(inp: &DirectPipelineWallInput) -> (u64, u64) {
+    let pre_extra = inp
+        .pull_in_branch_ms
+        .saturating_add(inp.stage_hydrate_in_branch_ms)
+        .min(inp.pre_direct_wall_ms);
+    let post_extra = inp
+        .push_wait_ms
+        .saturating_add(inp.host_outbox_ms)
+        .saturating_add(inp.export_ms)
+        .min(inp.post_direct_wall_ms);
+    let pipeline_ms = inp
+        .pre_direct_wall_ms
+        .saturating_sub(pre_extra)
+        .saturating_add(inp.post_direct_wall_ms.saturating_sub(post_extra));
+    (pipeline_ms, pre_extra.saturating_add(post_extra))
+}
+
+pub(super) fn attach_direct_pipeline_timings(
+    out: &mut Value,
+    res: &MacosDirectBuildResult,
+    total_seconds: f64,
+    wall: &DirectPipelineWallInput,
+) {
+    // Only subtract CAS push wait time from `pipeline_ms` when a non-deferred push recorded
+    // `remote_cas_push_ms > 0`; if the push failed (`remote_cas_push_ms == 0`) or was deferred
+    // (`null`), keep any blocking wait inside `pipeline_ms` so it never vanishes from every bucket.
+    let push_ms = out.get("remote_cas_push_ms").and_then(Value::as_u64);
+    let effective_push_wait_ms = match push_ms {
+        Some(p) if p > 0 => wall.push_wait_ms.min(p),
+        _ => 0,
+    };
+    let effective_wall = DirectPipelineWallInput {
+        push_wait_ms: effective_push_wait_ms,
+        ..*wall
+    };
+    let (pipeline_ms, extra_attributed_ms) = compute_direct_pipeline_and_extra_ms(&effective_wall);
+    let total_ms = if total_seconds.is_finite() && total_seconds >= 0.0 {
+        (total_seconds * 1000.0).round() as u64
+    } else {
+        0
+    };
+    let direct_attributed = res.phase_timings_ms.attributed_ms();
+    // Cap `pipeline_ms` so the sum of additive phases plus external transfer/export work never
+    // exceeds `total_ms` due to millisecond rounding across adjacent `Instant` reads.
+    let max_pipeline = total_ms
+        .saturating_sub(direct_attributed)
+        .saturating_sub(extra_attributed_ms);
+    let pipeline_ms = pipeline_ms.min(max_pipeline);
+    let attributed_total = direct_attributed
+        .saturating_add(pipeline_ms)
+        .saturating_add(extra_attributed_ms);
+    let unattributed_ms = total_ms.saturating_sub(attributed_total);
+    if let Some(obj) = out
+        .get_mut("phase_timings_ms")
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert("pipeline_ms".to_string(), json!(pipeline_ms));
+        obj.insert("unattributed_ms".to_string(), json!(unattributed_ms));
+    }
+    // Preserve non-overlapped CAS push wait time alongside total background `remote_cas_push_ms`
+    // so additive phase views (`build_local_cloud_phases`) do not double-count pushes that ran in
+    // parallel with archive assembly, IPA export, or host outbox staging.
+    if let Some(p) = push_ms
+        && p > 0
+    {
+        out["remote_cas_push_wait_ms"] = json!(effective_push_wait_ms);
+    }
+}
+
+fn attach_direct_scripts_and_receipt_fields(out: &mut Value, res: &MacosDirectBuildResult) {
+    if let Some(ref vid) = res.variant_id {
+        out["variant_id"] = json!(vid);
+    }
+    if res.transformed_swift_files > 0 || res.source_tagged_sites > 0 {
+        out["transformed_swift_files"] = json!(res.transformed_swift_files);
+        out["source_tagged_sites"] = json!(res.source_tagged_sites);
+    }
+    if !res.always_run_scripts.is_empty() {
+        out["always_run_scripts"] = assemble_always_run_scripts_report(&res.always_run_scripts);
+    }
+    if let Some(reason) = res.receipt_skip_reason {
+        out["receipt_skip_reason"] = json!(reason);
+    }
+    if let Some(ref path) = res.receipt_skip_path {
+        out["receipt_skip_path"] = json!(path);
+    }
+}
+
 pub(super) struct DirectBuildReportInput<'a> {
     pub(super) engine_requested: LocalBuildEngine,
     pub(super) mode: &'a str,
@@ -230,6 +360,9 @@ pub(super) fn assemble_direct_build_report(inp: &DirectBuildReportInput<'_>) -> 
     out["explicit_module_misses"] = json!(res.explicit_module_misses);
     out["explicit_scan_cache_hits"] = json!(res.explicit_scan_cache_hits);
     out["explicit_module_fallback"] = json!(res.explicit_module_fallback);
+    // Targets this run built a slower way (explicit modules, host macros, delegation), with the
+    // reason; always present so an empty list means none did.
+    out["fallbacks"] = json!(res.perf_audit.direct_fallbacks);
     if inp.mode != "build" {
         out["archive_seconds"] = json!(res.total_seconds);
     }
@@ -240,6 +373,7 @@ pub(super) fn assemble_direct_build_report(inp: &DirectBuildReportInput<'_>) -> 
     out["remote_cas_pull_ms"] = json!(inp.pull_stats.remote_cas_pull_ms);
     out["remote_cas_pushed"] = json!(inp.push_stats.remote_cas_pushed);
     out["remote_cas_push_ms"] = json!(inp.push_stats.remote_cas_push_ms);
+    attach_direct_scripts_and_receipt_fields(&mut out, res);
     out
 }
 
@@ -324,6 +458,9 @@ pub(super) fn assemble_direct_archive_report(inp: DirectArchiveReportInput<'_>) 
     out["explicit_module_misses"] = json!(res.explicit_module_misses);
     out["explicit_scan_cache_hits"] = json!(res.explicit_scan_cache_hits);
     out["explicit_module_fallback"] = json!(res.explicit_module_fallback);
+    // Targets this run built a slower way (explicit modules, host macros, delegation), with the
+    // reason; always present so an empty list means none did.
+    out["fallbacks"] = json!(res.perf_audit.direct_fallbacks);
     if !res.delegated_targets.is_empty() {
         out["delegated_targets"] = json!(res.delegated_targets);
     }
@@ -331,6 +468,7 @@ pub(super) fn assemble_direct_archive_report(inp: DirectArchiveReportInput<'_>) 
     out["remote_cas_pull_ms"] = json!(inp.pull_stats.remote_cas_pull_ms);
     out["remote_cas_pushed"] = json!(inp.push_stats.remote_cas_pushed);
     out["remote_cas_push_ms"] = json!(inp.push_stats.remote_cas_push_ms);
+    attach_direct_scripts_and_receipt_fields(&mut out, res);
     out
 }
 

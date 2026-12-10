@@ -1,20 +1,32 @@
-//! Transparent, opt-out anonymous CLI and MCP usage telemetry.
+//! Transparent, opt-in anonymous CLI and MCP usage telemetry.
 //!
-//! Telemetry is enabled by default on interactive developer machines and disabled by default in
-//! CI environments (`CI=true`, `GITHUB_ACTIONS`, etc.). This entire feature lives in this single
-//! file so anyone auditing the source tree can verify every field collected, every opt-out
-//! control, and the exact network payload in one place.
+//! Telemetry is disabled by default (`enabled: false`) everywhere, including interactive developer
+//! machines and CI environments. Events are sent only after an explicit opt-in via
+//! `xcloom telemetry on` (which persists `{"enabled": true, ...}` in
+//! `~/.config/xcloom/telemetry.json`) or `XCLOOM_TELEMETRY=1`, and disable controls
+//! (`DO_NOT_TRACK`, `XCLOOM_NO_TELEMETRY`, CI environment variables, and persisted
+//! `"enabled": false` from `xcloom telemetry off`) always take precedence. This entire feature
+//! lives in this single file so anyone auditing the source tree can verify every field collected,
+//! every opt-in/disable check, and the exact network payload in one place.
 //!
-//! ## Opt-out controls
-//! - Default: enabled (`enabled: true`) on non-CI hosts; disabled by default in CI environments.
-//! - First-run transparency: on the first non-`--json`, non-MCP-stdio command, XCLoom prints a
-//!   short notice to `stderr` stating what is collected, that this run sent nothing, and how to
-//!   disable it.
+//! ## Opt-in and disable controls
+//! - Default: disabled (`enabled: false`, opt-in). Fresh installs send zero network requests,
+//!   print no stderr banner, and create no `~/.config/xcloom/telemetry.json` file.
+//! - Opt in persistently: `xcloom telemetry on` writes `{"enabled": true, "consent_version": 2, ...}`
+//!   to `~/.config/xcloom/telemetry.json` (`0600`). Legacy `telemetry.json` files auto-created by
+//!   earlier opt-out releases without `consent_version: 2` remain disabled until explicit opt-in.
+//! - Opt in transiently: set `XCLOOM_TELEMETRY=1` (or `true`/`yes`/`on`) when `telemetry.json` is
+//!   absent or does not record an explicit disable (`"enabled": false`) and is valid/readable.
 //! - Disable persistently: `xcloom telemetry off` writes `{"enabled": false, ...}` to
-//!   `~/.config/xcloom/telemetry.json` (`0600`). Re-enable with `xcloom telemetry on`.
-//! - Environment overrides: `DO_NOT_TRACK` (any non-empty value other than `"0"`) or
-//!   `XCLOOM_NO_TELEMETRY` (any non-empty value other than `"0"`) disable telemetry immediately.
+//!   `~/.config/xcloom/telemetry.json` (`0600`), which also blocks `XCLOOM_TELEMETRY=1`.
+//! - Environment disable overrides: `DO_NOT_TRACK` (any non-empty value other than `"0"`),
+//!   `XCLOOM_NO_TELEMETRY` (any non-empty value other than `"0"`), `XCLOOM_TELEMETRY=0|false|no|off`,
+//!   and standard CI variables always disable telemetry immediately (including persisted opt-in).
+//! - Fail-closed config errors: corrupt JSON, symlinks, non-regular files, unreadable files, or
+//!   files over `64 KiB` disable telemetry unconditionally, even under `XCLOOM_TELEMETRY=1`.
 //! - Read-only inspection: `xcloom telemetry status [--json]` never writes to disk.
+//! - Direct Engine fallback investigation without telemetry: run
+//!   `xcloom verify parity --redact-report <file>`.
 //!
 //! ## Local event log
 //! Every event that is sent is also appended, as the same JSON line, to a local log under the
@@ -29,8 +41,6 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -40,12 +50,18 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use xcloom_core::config::home_dir;
+pub use xcloom_core::{generate_uuid_v4, is_valid_uuid_v4, EPHEMERAL_ENV_INSTALL_ID};
 
 use crate::output::Output;
 use crate::Commands;
 
 /// Telemetry wire schema version.
 pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+/// Consent version recorded by `xcloom telemetry on` under opt-in telemetry.
+/// Legacy `telemetry.json` files auto-created by earlier opt-out releases omit this field and do
+/// not count as explicit opt-in consent.
+pub const OPT_IN_CONSENT_VERSION: u32 = 2;
 
 /// Default ingestion endpoint (overridable via `XCLOOM_TELEMETRY_URL` for local E2E testing).
 pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "https://telemetry.xcloom.dev/v1/telemetry";
@@ -56,6 +72,13 @@ pub const MAX_SENDER_PAYLOAD_BYTES: u64 = 4096;
 /// Upper bound of the local event log: the live file is rotated at half of this, and one rotated
 /// file is kept.
 pub const LOCAL_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maximum byte size accepted when reading `~/.config/xcloom/telemetry.json` (`64 KiB`).
+const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
+
+/// Local parity report command shown to users investigating Direct Engine fallbacks without
+/// turning on telemetry.
+pub const FALLBACK_PARITY_REPORT_CMD: &str = "xcloom verify parity --redact-report <file>";
 
 /// Largest integer the ingestion edge accepts (`Number.MAX_SAFE_INTEGER`); larger values are
 /// omitted rather than sent.
@@ -150,10 +173,37 @@ pub struct TelemetryConfig {
     pub install_id: String,
     #[serde(default)]
     pub notice_shown: bool,
+    /// Set to `Some(OPT_IN_CONSENT_VERSION)` only when the user explicitly opts in via
+    /// `xcloom telemetry on`. Absent on legacy opt-out files auto-created by older releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_version: Option<u32>,
 }
 
-/// Strict whitelisted telemetry payload. Every field is either a constant, a random local UUID v4,
-/// a numeric metric, a normalized static command name, or a fixed enum.
+impl TelemetryConfig {
+    /// Returns `true` only when the persisted config carries explicit opt-in consent
+    /// (`enabled == true` with `consent_version >= Some(OPT_IN_CONSENT_VERSION)`).
+    pub fn has_explicit_opt_in(&self) -> bool {
+        self.enabled
+            && self
+                .consent_version
+                .is_some_and(|v| v >= OPT_IN_CONSENT_VERSION)
+    }
+}
+
+/// Read-only load outcome for `~/.config/xcloom/telemetry.json`.
+/// Distinguishes a genuinely absent file (`Missing`) from any unreadable, symlinked,
+/// non-regular, oversized, or malformed file (`Invalid`), which fails closed even under
+/// `XCLOOM_TELEMETRY=1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoad {
+    Missing,
+    Loaded(TelemetryConfig),
+    Invalid(String),
+}
+
+/// Strict whitelisted telemetry payload. Every field is either a constant, a local UUID v4
+/// (persisted or [`EPHEMERAL_ENV_INSTALL_ID`]), a numeric metric, a normalized static command
+/// name, or a fixed enum.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TelemetryEvent {
     pub schema_version: u32,
@@ -268,7 +318,6 @@ impl TelemetryExtra {
 struct ActiveCliRun {
     command: &'static str,
     started: Instant,
-    enabled_for_send: bool,
     install_id: String,
 }
 
@@ -327,73 +376,88 @@ pub fn append_local_log(path: &Path, event: &TelemetryEvent) -> Result<()> {
         .with_context(|| format!("append {}", path.display()))
 }
 
-/// Generate a random RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
-pub fn generate_uuid_v4() -> String {
-    let mut b = [0u8; 16];
-    OsRng.fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
+/// True when `id` is a valid lowercase RFC 4122 UUID v4 suitable for persisting in
+/// `~/.config/xcloom/telemetry.json` (never the shared [`EPHEMERAL_ENV_INSTALL_ID`] sentinel).
+fn is_persisted_install_id(id: &str) -> bool {
+    is_valid_uuid_v4(id) && id != EPHEMERAL_ENV_INSTALL_ID
 }
 
-/// Validate a lowercase RFC 4122 UUID v4 string.
-pub fn is_valid_uuid_v4(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (i, &c) in bytes.iter().enumerate() {
-        match i {
-            8 | 13 | 18 | 23 => {
-                if c != b'-' {
-                    return false;
-                }
-            }
-            14 => {
-                if c != b'4' {
-                    return false;
-                }
-            }
-            19 => {
-                if !matches!(c, b'8' | b'9' | b'a' | b'b') {
-                    return false;
-                }
-            }
-            _ => {
-                if !matches!(c, b'0'..=b'9' | b'a'..=b'f') {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-/// True when an opt-out environment variable is set to any non-empty value other than `"0"`.
+/// True when an opt-out/disable environment variable is set to any non-empty value other than `"0"`.
 fn is_disable_env_value(val: &str) -> bool {
     let trimmed = val.trim();
     !trimmed.is_empty() && trimmed != "0"
 }
 
-/// Returns the environment variable disabling telemetry, if any (`DO_NOT_TRACK` or
-/// `XCLOOM_NO_TELEMETRY`).
-pub fn env_disable_source() -> Option<&'static str> {
-    if std::env::var("DO_NOT_TRACK")
-        .ok()
-        .is_some_and(|v| is_disable_env_value(&v))
-    {
-        return Some("DO_NOT_TRACK");
+/// True when an opt-in environment variable is set to an explicit truthy value
+/// (`1`, `true`, `yes`, or `on`).
+fn is_enable_env_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+}
+
+/// True when `XCLOOM_TELEMETRY` is set to an explicit falsy value
+/// (`0`, `false`, `no`, or `off`, ASCII case-insensitive). Unset or empty is neutral.
+fn is_explicit_telemetry_disable_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+}
+
+/// Snapshot of the three process-environment facts that govern telemetry enablement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TelemetryEnvFlags {
+    /// Disable override variable name (`"DO_NOT_TRACK"`, `"XCLOOM_NO_TELEMETRY"`, or `"XCLOOM_TELEMETRY"`).
+    pub disable_source: Option<&'static str>,
+    /// Enable opt-in variable name (`"XCLOOM_TELEMETRY"`).
+    pub enable_source: Option<&'static str>,
+    /// True when any standard CI environment variable is active.
+    pub is_ci: bool,
+}
+
+impl TelemetryEnvFlags {
+    /// Classify raw environment variable values into [`TelemetryEnvFlags`] without reading
+    /// process environment state.
+    pub fn from_raw(
+        xcloom_telemetry: Option<&str>,
+        do_not_track: Option<&str>,
+        xcloom_no_telemetry: Option<&str>,
+        is_ci: bool,
+    ) -> Self {
+        let disable_source = if do_not_track.is_some_and(is_disable_env_value) {
+            Some("DO_NOT_TRACK")
+        } else if xcloom_no_telemetry.is_some_and(is_disable_env_value) {
+            Some("XCLOOM_NO_TELEMETRY")
+        } else if xcloom_telemetry.is_some_and(is_explicit_telemetry_disable_value) {
+            Some("XCLOOM_TELEMETRY")
+        } else {
+            None
+        };
+        let enable_source = if xcloom_telemetry.is_some_and(is_enable_env_value) {
+            Some("XCLOOM_TELEMETRY")
+        } else {
+            None
+        };
+        Self {
+            disable_source,
+            enable_source,
+            is_ci,
+        }
     }
-    if std::env::var("XCLOOM_NO_TELEMETRY")
-        .ok()
-        .is_some_and(|v| is_disable_env_value(&v))
-    {
-        return Some("XCLOOM_NO_TELEMETRY");
+
+    /// Read the three telemetry environment facts from the current process environment.
+    pub fn from_process_env() -> Self {
+        Self::from_raw(
+            std::env::var("XCLOOM_TELEMETRY").ok().as_deref(),
+            std::env::var("DO_NOT_TRACK").ok().as_deref(),
+            std::env::var("XCLOOM_NO_TELEMETRY").ok().as_deref(),
+            detect_is_ci(),
+        )
     }
-    None
 }
 
 /// Returns `true` when running inside a standard CI environment.
@@ -443,77 +507,326 @@ fn is_test_network_suppressed() -> bool {
 }
 
 /// Load `~/.config/xcloom/telemetry.json` without creating or modifying it on disk.
-pub fn load_config_readonly(path: &Path) -> Option<TelemetryConfig> {
-    let raw = fs::read_to_string(path).ok()?;
-    let mut cfg: TelemetryConfig = serde_json::from_str(&raw).ok()?;
-    if !is_valid_uuid_v4(&cfg.install_id) {
-        cfg.install_id = generate_uuid_v4();
+/// Maps only `ErrorKind::NotFound` to [`ConfigLoad::Missing`]; symlinks, non-regular files,
+/// unreadable files, files larger than [`MAX_CONFIG_FILE_BYTES`], and malformed JSON all map
+/// to [`ConfigLoad::Invalid`] and fail closed.
+pub fn load_config_readonly(path: &Path) -> ConfigLoad {
+    use xcloom_core::fs_safe::{read_bounded_regular_bytes, BoundedReadError};
+    match read_bounded_regular_bytes(path, MAX_CONFIG_FILE_BYTES, None) {
+        Ok(raw) => match serde_json::from_slice::<TelemetryConfig>(&raw) {
+            Ok(cfg) => {
+                if !is_persisted_install_id(&cfg.install_id) {
+                    ConfigLoad::Invalid(
+                        "invalid telemetry config install_id (expected persisted lowercase UUID v4)"
+                            .to_string(),
+                    )
+                } else {
+                    ConfigLoad::Loaded(cfg)
+                }
+            }
+            Err(err) => ConfigLoad::Invalid(format!("invalid telemetry config JSON ({err})")),
+        },
+        Err(BoundedReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            ConfigLoad::Missing
+        }
+        Err(err) => ConfigLoad::Invalid(format!(
+            "unreadable telemetry config ({})",
+            err.short_reason()
+        )),
     }
-    Some(cfg)
-}
-
-/// Load `~/.config/xcloom/telemetry.json`, creating a default enabled (`enabled: true`,
-/// opt-out) config with a random local UUID v4 `install_id` if missing or unreadable.
-pub fn load_or_init_config(path: &Path) -> TelemetryConfig {
-    if let Some(cfg) = load_config_readonly(path) {
-        return cfg;
-    }
-    let cfg = TelemetryConfig {
-        enabled: true,
-        install_id: generate_uuid_v4(),
-        notice_shown: false,
-    };
-    let _ = save_config(path, &cfg);
-    cfg
 }
 
 /// Atomically persist `TelemetryConfig` with `0600` permissions on Unix.
+/// Refuses to persist an invalid or sentinel `install_id`, and refuses to overwrite any existing
+/// non-regular target (symlink, directory, FIFO, etc.).
 pub fn save_config(path: &Path, cfg: &TelemetryConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create telemetry config dir {}", parent.display()))?;
+    use std::io::Write;
+    if !is_persisted_install_id(&cfg.install_id) {
+        anyhow::bail!(
+            "refusing to persist invalid or ephemeral sentinel install_id in {}",
+            path.display()
+        );
     }
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => {
+            anyhow::bail!(
+                "refusing to write telemetry config over non-regular path {}",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspect telemetry config path {}", path.display()));
+        }
+    }
+    let parent = path
+        .parent()
+        .with_context(|| format!("telemetry config {} has no parent", path.display()))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create telemetry config dir {}", parent.display()))?;
     let body = serde_json::to_string_pretty(cfg)? + "\n";
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, body.as_bytes())
-        .with_context(|| format!("write temporary telemetry config {}", tmp.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temporary telemetry config in {}", parent.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod temporary telemetry config in {}", parent.display()))?;
     }
-    fs::rename(&tmp, path)
+    tmp.as_file_mut()
+        .write_all(body.as_bytes())
+        .with_context(|| format!("write temporary telemetry config in {}", parent.display()))?;
+    xcloom_core::fs_safe::sync_to_disk(tmp.as_file())
+        .with_context(|| format!("sync temporary telemetry config in {}", parent.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
         .with_context(|| format!("commit telemetry config {}", path.display()))?;
     Ok(())
 }
 
-/// Determine effective enabled status and optional reason string for an optional persisted config.
-/// Telemetry is opt-out (`enabled: true` by default on non-CI hosts) and disabled by default in CI.
-pub fn effective_status_for_config(cfg: Option<&TelemetryConfig>) -> (bool, Option<String>) {
-    if let Some(env_name) = env_disable_source() {
+/// Pure, zero-I/O decision function for effective telemetry status given a [`ConfigLoad`] and
+/// the three environment facts in [`TelemetryEnvFlags`].
+/// Telemetry is opt-in (`enabled: false` by default). Disable controls (`DO_NOT_TRACK`,
+/// `XCLOOM_NO_TELEMETRY`, `XCLOOM_TELEMETRY=0|false|no|off`, CI environments, invalid/unreadable
+/// config files, and persisted `enabled: false` from `xcloom telemetry off`) unconditionally
+/// override every opt-in source. Legacy `telemetry.json` files without `consent_version >= 2`
+/// do not count as explicit opt-in consent.
+pub fn effective_status_for_load_with_env(
+    load: &ConfigLoad,
+    env: TelemetryEnvFlags,
+) -> (bool, Option<String>) {
+    if let Some(env_name) = env.disable_source {
         return (
             false,
             Some(format!("disabled by environment variable {env_name}")),
         );
     }
-    if detect_is_ci() {
+    if env.is_ci {
         return (
             false,
             Some("disabled by default in CI environment".to_string()),
         );
     }
-    match cfg {
-        Some(c) if !c.enabled => (
+    match load {
+        ConfigLoad::Invalid(reason) => (
+            false,
+            Some(format!(
+                "disabled because telemetry config could not be read: {reason}"
+            )),
+        ),
+        ConfigLoad::Loaded(c) if !c.enabled => (
             false,
             Some("disabled by `xcloom telemetry off`".to_string()),
         ),
-        None | Some(_) => (true, None),
+        ConfigLoad::Loaded(c) if c.has_explicit_opt_in() => (true, None),
+        ConfigLoad::Loaded(_) if env.enable_source.is_some() => (true, None),
+        ConfigLoad::Loaded(_) => (
+            false,
+            Some(
+                "disabled (legacy config without explicit opt-in; run `xcloom telemetry on` or set XCLOOM_TELEMETRY=1 to enable)"
+                    .to_string(),
+            ),
+        ),
+        ConfigLoad::Missing if env.enable_source.is_some() => (true, None),
+        ConfigLoad::Missing => (
+            false,
+            Some(
+                "disabled by default (opt-in; run `xcloom telemetry on` or set XCLOOM_TELEMETRY=1 to enable)"
+                    .to_string(),
+            ),
+        ),
     }
 }
 
-/// Determine effective enabled status and optional reason string.
-pub fn effective_status(cfg: &TelemetryConfig) -> (bool, Option<String>) {
-    effective_status_for_config(Some(cfg))
+/// Pure, zero-I/O resolution of the `install_id` attached to emitted events under `load` and
+/// `env` (`None` when telemetry is effectively disabled). Shared by both `xcloom telemetry status`
+/// and event dispatch so displayed and transmitted identities cannot drift.
+pub fn effective_install_id(load: &ConfigLoad, env: TelemetryEnvFlags) -> Option<&str> {
+    let (enabled, _) = effective_status_for_load_with_env(load, env);
+    if !enabled {
+        return None;
+    }
+    match load {
+        ConfigLoad::Loaded(cfg) => Some(cfg.install_id.as_str()),
+        ConfigLoad::Missing => Some(EPHEMERAL_ENV_INSTALL_ID),
+        ConfigLoad::Invalid(_) => None,
+    }
+}
+
+/// Build status payload and human summary lines for `xcloom telemetry status` from `load` and the
+/// current process environment.
+fn build_status_output(load: &ConfigLoad, path: &Path) -> (Value, Vec<String>) {
+    let env_flags = TelemetryEnvFlags::from_process_env();
+    let (enabled, disabled_reason) = effective_status_for_load_with_env(load, env_flags);
+    let (config_state, config_error, persisted_enabled, explicit_opt_in, install_id, config_exists) =
+        match load {
+            ConfigLoad::Missing => ("missing", None, false, false, None, false),
+            ConfigLoad::Loaded(c) => (
+                "loaded",
+                None,
+                c.has_explicit_opt_in(),
+                c.has_explicit_opt_in(),
+                Some(c.install_id.as_str()),
+                true,
+            ),
+            ConfigLoad::Invalid(err) => ("invalid", Some(err.as_str()), false, false, None, true),
+        };
+    let effective_install_id = effective_install_id(load, env_flags);
+    let legacy_unconsented =
+        matches!(load, ConfigLoad::Loaded(c) if c.enabled && !c.has_explicit_opt_in());
+    let env_disable = env_flags.disable_source;
+    let env_enable = env_flags.enable_source;
+    let endpoint = telemetry_endpoint();
+    let local_log = local_log_path();
+    let payload = json!({
+        "ok": true,
+        "mode": "opt-in",
+        "enabled": enabled,
+        "persisted_enabled": persisted_enabled,
+        "explicit_opt_in": explicit_opt_in,
+        "legacy_unconsented": legacy_unconsented,
+        "config_state": config_state,
+        "config_error": config_error,
+        "enabled_by_env": env_enable,
+        "disabled_by_env": env_disable,
+        "disabled_reason": disabled_reason,
+        "install_id": install_id,
+        "effective_install_id": effective_install_id,
+        "config_exists": config_exists,
+        "config_path": path,
+        "endpoint": endpoint,
+        "local_log": local_log,
+        "is_ci": env_flags.is_ci,
+        "schema_version": TELEMETRY_SCHEMA_VERSION,
+        "collected_fields": COLLECTED_FIELDS,
+        "never_collected": NEVER_COLLECTED,
+        "opt_in": "Run `xcloom telemetry on` or set XCLOOM_TELEMETRY=1 (default: off)",
+        "opt_out": "Run `xcloom telemetry off` or set DO_NOT_TRACK=1, XCLOOM_NO_TELEMETRY=1, or XCLOOM_TELEMETRY=0",
+        "fallback_report_hint": FALLBACK_PARITY_REPORT_CMD,
+    });
+
+    let state = if enabled { "enabled" } else { "disabled" };
+    let mut lines = vec![format!(
+        "XCLoom anonymous telemetry: {state} (opt-in; off by default)"
+    )];
+    if let Some(reason) = &disabled_reason {
+        lines.push(format!("  reason: {reason}"));
+    } else if !persisted_enabled && let Some(env_name) = env_enable {
+        lines.push(format!("  enabled by environment variable: {env_name}"));
+    }
+    match (install_id, effective_install_id) {
+        (Some(id), _) => lines.push(format!("  install_id: {id}")),
+        (None, Some(ephemeral)) => lines.push(format!(
+            "  install_id: {ephemeral} (ephemeral env-only sentinel; run `xcloom telemetry on` for a persisted ID)"
+        )),
+        (None, None) => {
+            lines.push("  install_id: <created on `xcloom telemetry on`>".to_string())
+        }
+    }
+    match load {
+        ConfigLoad::Missing => {
+            lines.push(format!("  config: {} (not created yet)", path.display()));
+        }
+        ConfigLoad::Loaded(_) if legacy_unconsented => {
+            lines.push(format!(
+                "  config: {} (legacy opt-out config; no explicit opt-in)",
+                path.display()
+            ));
+        }
+        ConfigLoad::Loaded(_) => {
+            lines.push(format!("  config: {}", path.display()));
+        }
+        ConfigLoad::Invalid(err) => {
+            lines.push(format!("  config: {} (invalid: {err})", path.display()));
+        }
+    }
+    lines.push(format!("  endpoint: {endpoint}"));
+    lines.push(format!(
+        "  local copy of sent events: {}",
+        local_log.display()
+    ));
+    lines.push(format!(
+        "  collected fields: {}",
+        COLLECTED_FIELDS.join(", ")
+    ));
+    lines.push(format!("  never collected: {}", NEVER_COLLECTED.join(", ")));
+    lines.push("  opt in: run `xcloom telemetry on` or set XCLOOM_TELEMETRY=1".to_string());
+    lines.push(
+        "  opt out: run `xcloom telemetry off`, set DO_NOT_TRACK=1, XCLOOM_NO_TELEMETRY=1, or XCLOOM_TELEMETRY=0 (always off in CI)"
+            .to_string(),
+    );
+    lines.push(format!(
+        "  direct fallbacks: run `{FALLBACK_PARITY_REPORT_CMD}` to inspect and share a redacted parity report locally"
+    ));
+    (payload, lines)
+}
+
+/// Pure toggle output lines and JSON payload for `xcloom telemetry off` / `on`.
+fn build_toggle_output(
+    enabled_pref: bool,
+    cfg: &TelemetryConfig,
+    path: &Path,
+) -> (Value, Vec<String>) {
+    if !enabled_pref {
+        let payload = json!({
+            "ok": true,
+            "mode": "opt-in",
+            "enabled": false,
+            "persisted_enabled": false,
+            "explicit_opt_in": false,
+            "install_id": cfg.install_id,
+            "config_path": path,
+            "fallback_report_hint": FALLBACK_PARITY_REPORT_CMD,
+        });
+        let lines = vec![
+            format!(
+                "XCLoom anonymous telemetry is now disabled (saved to {}).",
+                path.display()
+            ),
+            format!(
+                "To investigate Direct Engine fallbacks locally, run `{FALLBACK_PARITY_REPORT_CMD}`."
+            ),
+        ];
+        return (payload, lines);
+    }
+
+    let env_flags = TelemetryEnvFlags::from_process_env();
+    let (effective_enabled, disabled_reason) =
+        effective_status_for_load_with_env(&ConfigLoad::Loaded(cfg.clone()), env_flags);
+    let payload = json!({
+        "ok": true,
+        "mode": "opt-in",
+        "enabled": effective_enabled,
+        "persisted_enabled": cfg.has_explicit_opt_in(),
+        "explicit_opt_in": cfg.has_explicit_opt_in(),
+        "disabled_by_env": env_flags.disable_source,
+        "disabled_reason": disabled_reason,
+        "install_id": cfg.install_id,
+        "config_path": path,
+        "fallback_report_hint": FALLBACK_PARITY_REPORT_CMD,
+    });
+    let first = if effective_enabled {
+        format!(
+            "XCLoom anonymous telemetry is now enabled (opt-in saved to {}). Disable anytime with `xcloom telemetry off`, DO_NOT_TRACK=1, or XCLOOM_TELEMETRY=0.",
+            path.display()
+        )
+    } else {
+        format!(
+            "XCLoom anonymous telemetry preference set to enabled ({}), but remains overridden: {}.",
+            path.display(),
+            disabled_reason.as_deref().unwrap_or("disabled by env")
+        )
+    };
+    let lines = vec![
+        first,
+        format!(
+            "To investigate Direct Engine fallbacks locally, run `{FALLBACK_PARITY_REPORT_CMD}`."
+        ),
+    ];
+    (payload, lines)
 }
 
 /// Execute `xcloom telemetry status|off|on`.
@@ -521,111 +834,55 @@ pub(crate) fn run_telemetry_sub(sub: TelemetrySub, out: Output) -> Result<()> {
     let path = telemetry_config_path();
     match sub {
         TelemetrySub::Status { json: sub_json } => {
-            let cfg_opt = load_config_readonly(&path);
-            let (enabled, disabled_reason) = effective_status_for_config(cfg_opt.as_ref());
-            let persisted_enabled = cfg_opt.as_ref().map(|c| c.enabled).unwrap_or(true);
-            let install_id = cfg_opt.as_ref().map(|c| c.install_id.as_str());
-            let notice_shown = cfg_opt.as_ref().is_some_and(|c| c.notice_shown);
-            let config_exists = cfg_opt.is_some();
-            let env_override = env_disable_source();
-            let payload = json!({
-                "ok": true,
-                "enabled": enabled,
-                "persisted_enabled": persisted_enabled,
-                "disabled_by_env": env_override,
-                "disabled_reason": disabled_reason,
-                "install_id": install_id,
-                "notice_shown": notice_shown,
-                "config_exists": config_exists,
-                "config_path": path,
-                "endpoint": telemetry_endpoint(),
-                "local_log": local_log_path(),
-                "is_ci": detect_is_ci(),
-                "schema_version": TELEMETRY_SCHEMA_VERSION,
-                "collected_fields": COLLECTED_FIELDS,
-                "never_collected": NEVER_COLLECTED,
-                "opt_out": "Run `xcloom telemetry off` or set DO_NOT_TRACK=1 or XCLOOM_NO_TELEMETRY=1",
-            });
+            let load = load_config_readonly(&path);
+            let (payload, lines) = build_status_output(&load, &path);
             out.emit_or(sub_json, &payload, || {
-                let state = if enabled { "enabled" } else { "disabled" };
-                println!("XCLoom anonymous telemetry: {state}");
-                if let Some(reason) = &disabled_reason {
-                    println!("  reason: {reason}");
+                for line in &lines {
+                    println!("{line}");
                 }
-                match install_id {
-                    Some(id) => println!("  install_id: {id}"),
-                    None => println!("  install_id: <initialized on first run>"),
-                }
-                if config_exists {
-                    println!("  config: {}", path.display());
-                } else {
-                    println!("  config: {} (not created yet)", path.display());
-                }
-                println!("  endpoint: {}", telemetry_endpoint());
-                println!("  local copy of sent events: {}", local_log_path().display());
-                println!("  collected fields: {}", COLLECTED_FIELDS.join(", "));
-                println!("  never collected: {}", NEVER_COLLECTED.join(", "));
-                println!(
-                    "  opt out: run `xcloom telemetry off`, set DO_NOT_TRACK=1, or set XCLOOM_NO_TELEMETRY=1 (disabled by default in CI)"
-                );
             })?;
             Ok(())
         }
         TelemetrySub::Off { json: sub_json } => {
-            let mut cfg = load_config_readonly(&path).unwrap_or_else(|| TelemetryConfig {
-                enabled: false,
-                install_id: generate_uuid_v4(),
-                notice_shown: true,
-            });
+            let mut cfg = match load_config_readonly(&path) {
+                ConfigLoad::Loaded(c) => c,
+                ConfigLoad::Missing | ConfigLoad::Invalid(_) => TelemetryConfig {
+                    enabled: false,
+                    install_id: generate_uuid_v4(),
+                    notice_shown: true,
+                    consent_version: None,
+                },
+            };
             cfg.enabled = false;
             cfg.notice_shown = true;
+            cfg.consent_version = None;
             save_config(&path, &cfg)?;
-            let payload = json!({
-                "ok": true,
-                "enabled": false,
-                "persisted_enabled": false,
-                "install_id": cfg.install_id,
-                "config_path": path,
-            });
+            let (payload, lines) = build_toggle_output(false, &cfg, &path);
             out.emit_or(sub_json, &payload, || {
-                println!(
-                    "XCLoom anonymous telemetry is now disabled (saved to {}).",
-                    path.display()
-                );
+                for line in &lines {
+                    println!("{line}");
+                }
             })?;
             Ok(())
         }
         TelemetrySub::On { json: sub_json } => {
-            let mut cfg = load_config_readonly(&path).unwrap_or_else(|| TelemetryConfig {
-                enabled: true,
-                install_id: generate_uuid_v4(),
-                notice_shown: true,
-            });
+            let mut cfg = match load_config_readonly(&path) {
+                ConfigLoad::Loaded(c) => c,
+                ConfigLoad::Missing | ConfigLoad::Invalid(_) => TelemetryConfig {
+                    enabled: true,
+                    install_id: generate_uuid_v4(),
+                    notice_shown: true,
+                    consent_version: Some(OPT_IN_CONSENT_VERSION),
+                },
+            };
             cfg.enabled = true;
             cfg.notice_shown = true;
+            cfg.consent_version = Some(OPT_IN_CONSENT_VERSION);
             save_config(&path, &cfg)?;
-            let (effective_enabled, disabled_reason) = effective_status(&cfg);
-            let payload = json!({
-                "ok": true,
-                "enabled": effective_enabled,
-                "persisted_enabled": true,
-                "disabled_by_env": env_disable_source(),
-                "disabled_reason": disabled_reason,
-                "install_id": cfg.install_id,
-                "config_path": path,
-            });
+            let (payload, lines) = build_toggle_output(true, &cfg, &path);
             out.emit_or(sub_json, &payload, || {
-                if effective_enabled {
-                    println!(
-                        "XCLoom anonymous telemetry is now enabled (saved to {}).",
-                        path.display()
-                    );
-                } else {
-                    println!(
-                        "XCLoom anonymous telemetry preference set to enabled ({}), but remains overridden: {}.",
-                        path.display(),
-                        disabled_reason.as_deref().unwrap_or("disabled by env")
-                    );
+                for line in &lines {
+                    println!("{line}");
                 }
             })?;
             Ok(())
@@ -815,26 +1072,22 @@ pub(crate) fn command_name_for_cli(cmd: &Commands) -> Option<&'static str> {
     }
 }
 
-/// The telemetry notice printed once to `stderr` on the first interactive (non-`--json`,
-/// non-MCP-stdio, non-CI) command run. Lines stay under 100 characters, and the trailing blank
-/// line separates the notice from the command's own output.
-pub fn format_first_run_notice() -> &'static str {
-    "xcloom collects anonymous usage stats (no source code, paths or project names).\n\
-     This run sent nothing. To turn it off: xcloom telemetry off, or set DO_NOT_TRACK=1.\n\
-     Details: https://github.com/xcloom/xcloom/blob/main/docs/telemetry.md\n\
-     \n"
+/// Return the `install_id` to attach to an event if telemetry is effectively enabled,
+/// or `None` when disabled. Strictly read-only: never creates or modifies `telemetry.json`.
+/// Transient `XCLOOM_TELEMETRY=1` runs without a config file share [`EPHEMERAL_ENV_INSTALL_ID`].
+fn resolve_active_install_id(path: &Path) -> Option<String> {
+    if is_test_network_suppressed() {
+        return None;
+    }
+    let load = load_config_readonly(path);
+    effective_install_id(&load, TelemetryEnvFlags::from_process_env()).map(str::to_string)
 }
 
-/// Start tracking a CLI command invocation when telemetry is enabled (opt-out on non-CI hosts;
-/// disabled by default in CI environments and when `DO_NOT_TRACK` / `XCLOOM_NO_TELEMETRY` /
-/// `xcloom telemetry off` is set).
-///
-/// On a fresh install (when `telemetry.json` did not exist yet), XCLoom prints the one-time
-/// `stderr` notice (for human runs) and does NOT send a telemetry event on that first invocation,
-/// giving the user a chance to run `xcloom telemetry off` before any packet is sent. Nothing is
-/// sent until the notice has been shown (or the user ran `xcloom telemetry on`), so `--json` and
-/// MCP stdio runs on an install that never printed the notice send nothing.
-pub(crate) fn begin_cli_invocation(cmd: &Commands, as_json: bool, is_mcp_stdio: bool) {
+/// Start tracking a CLI command invocation when telemetry has been explicitly opted in
+/// (`xcloom telemetry on`, persisted `enabled: true`, or `XCLOOM_TELEMETRY=1`) and is not
+/// blocked by `DO_NOT_TRACK`, `XCLOOM_NO_TELEMETRY`, CI environment variables, or persisted
+/// `enabled: false`. Never writes `telemetry.json` and never prints to stderr.
+pub(crate) fn begin_cli_invocation(cmd: &Commands) {
     if let Ok(mut extra) = PROCESS_EXTRA.lock() {
         *extra = TelemetryExtra::default();
     }
@@ -847,56 +1100,18 @@ pub(crate) fn begin_cli_invocation(cmd: &Commands, as_json: bool, is_mcp_stdio: 
         clear_active();
         return;
     };
-    if is_test_network_suppressed() || env_disable_source().is_some() || detect_is_ci() {
-        clear_active();
-        return;
-    }
     let path = telemetry_config_path();
-    let existing = load_config_readonly(&path);
-    let was_fresh = existing.is_none();
-    let mut cfg = existing.unwrap_or_else(|| load_or_init_config(&path));
-    if !cfg.enabled {
+    let Some(install_id) = resolve_active_install_id(&path) else {
         clear_active();
         return;
-    }
-    // The run that prints the notice sends nothing, so the user can opt out first.
-    let notice_now = shows_first_run_notice(command, &cfg, as_json, is_mcp_stdio);
-    if notice_now {
-        eprint!("{}", format_first_run_notice());
-        cfg.notice_shown = true;
-        let _ = save_config(&path, &cfg);
-    }
-    if notice_now || !may_send(&cfg, was_fresh) {
-        clear_active();
-        return;
-    }
+    };
     if let Ok(mut active) = ACTIVE_CLI_RUN.lock() {
         *active = Some(ActiveCliRun {
             command,
             started: Instant::now(),
-            enabled_for_send: true,
-            install_id: cfg.install_id,
+            install_id,
         });
     }
-}
-
-/// Whether this run prints the one-time notice: a human run (no `--json`, no MCP stdio) that has
-/// not seen it yet. `xcloom version` never does: installers and scripts run it to check the
-/// install, and like `--version` its output must be the version alone. The notice then waits
-/// for the next command, and nothing is sent before it is shown.
-fn shows_first_run_notice(
-    command: &str,
-    cfg: &TelemetryConfig,
-    as_json: bool,
-    is_mcp_stdio: bool,
-) -> bool {
-    !cfg.notice_shown && !as_json && !is_mcp_stdio && command != "version"
-}
-
-/// Events go out only when telemetry is enabled, the config existed before this run, and the
-/// first-run notice was shown (`xcloom telemetry on` also counts as having seen it).
-fn may_send(cfg: &TelemetryConfig, was_fresh: bool) -> bool {
-    cfg.enabled && cfg.notice_shown && !was_fresh
 }
 
 /// Record build engine, fallback category, remote CAS mode, and CAS hit/miss counts for the
@@ -1045,11 +1260,8 @@ pub(crate) async fn finish_cli_invocation(exit_code: i32, raw_error_code: Option
     let Some(run) = active else {
         return;
     };
-    if !run.enabled_for_send
-        || is_test_network_suppressed()
-        || env_disable_source().is_some()
-        || detect_is_ci()
-    {
+    let env_flags = TelemetryEnvFlags::from_process_env();
+    if is_test_network_suppressed() || env_flags.disable_source.is_some() || env_flags.is_ci {
         return;
     }
     let extra = PROCESS_EXTRA
@@ -1132,30 +1344,25 @@ pub(crate) fn run_telemetry_sender_helper() -> i32 {
     0
 }
 
-/// Emit a non-blocking fire-and-forget telemetry event for a completed MCP tool call unless
-/// opted out (`xcloom telemetry off`, `DO_NOT_TRACK`, `XCLOOM_NO_TELEMETRY`) or running in CI.
-/// Never writes to stdout or stderr, and adds zero latency to JSON-RPC replies.
+/// Emit a non-blocking fire-and-forget telemetry event for a completed MCP tool call only when
+/// explicitly opted in (`xcloom telemetry on`, persisted `enabled: true`, or `XCLOOM_TELEMETRY=1`)
+/// and not blocked by `DO_NOT_TRACK`, `XCLOOM_NO_TELEMETRY`, CI, or persisted `enabled: false`.
+/// Never writes to stdout, stderr, or `telemetry.json`, and adds zero latency to JSON-RPC replies.
 pub(crate) fn spawn_mcp_tool_telemetry(
     tool_name: &str,
     duration: Duration,
     is_error: bool,
     raw_error_code: Option<&str>,
 ) {
-    if is_test_network_suppressed() || env_disable_source().is_some() || detect_is_ci() {
-        return;
-    }
     let Some(command) = sanitize_mcp_tool_name(tool_name) else {
         return;
     };
     let path = telemetry_config_path();
-    let existing = load_config_readonly(&path);
-    let was_fresh = existing.is_none();
-    let cfg = existing.unwrap_or_else(|| load_or_init_config(&path));
-    if !may_send(&cfg, was_fresh) {
+    let Some(install_id) = resolve_active_install_id(&path) else {
         return;
-    }
+    };
     let event = build_event(
-        cfg.install_id,
+        install_id,
         "mcp",
         &command,
         duration.as_millis().min(u64::MAX as u128) as u64,
@@ -1252,8 +1459,26 @@ pub fn normalize_fallback_reason_code(raw: Option<&str>) -> Option<&'static str>
         return None;
     }
     let lower = s.to_ascii_lowercase();
-    if lower.contains("untrusted") {
+    if lower.starts_with("unsupported direct-engine ") {
+        if lower.contains(" (disallowed under --untrusted-pr)") {
+            Some("untrusted_pr")
+        } else if lower.contains("[run-script]")
+            || lower.contains("[build-rule]")
+            || lower.contains("[legacy-target]")
+            || lower.contains("[aggregate-target]")
+            || lower.contains("[scheme-action]")
+            || lower.contains("[cocoapods]")
+        {
+            Some("script_or_plugin_phase")
+        } else {
+            Some("unsupported_direct_feature")
+        }
+    } else if lower.contains("untrusted") {
         Some("untrusted_pr")
+    } else if lower.contains("no compatible slice")
+        || (lower.contains(".xcframework") && lower.contains("incompatible"))
+    {
+        Some("xcframework_slice_unavailable")
     } else if lower.contains("archive") || lower.contains("testflight") {
         Some("archive_or_testflight")
     } else if lower.contains("release") {
@@ -1415,582 +1640,5 @@ async fn send_event_bounded(endpoint: &str, event: &TelemetryEvent) {
 mod contract_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::routing::post;
-    use axum::{Json, Router};
-    use std::sync::{Arc, Mutex as StdMutex};
-
-    #[test]
-    fn first_run_notice_is_short_plain_says_nothing_was_sent_and_ends_with_a_blank_line() {
-        let notice = format_first_run_notice();
-        assert_eq!(
-            notice,
-            "xcloom collects anonymous usage stats (no source code, paths or project names).\n\
-             This run sent nothing. To turn it off: xcloom telemetry off, or set DO_NOT_TRACK=1.\n\
-             Details: https://github.com/xcloom/xcloom/blob/main/docs/telemetry.md\n\
-             \n"
-        );
-        assert!(notice.ends_with(".md\n\n"), "{notice:?}");
-        for line in notice.lines() {
-            assert!(line.chars().count() < 100, "line too long: {line:?}");
-            assert!(line.is_ascii(), "non-ASCII (em dash?) in {line:?}");
-        }
-    }
-
-    #[test]
-    fn uuid_v4_generation_and_validation() {
-        let a = generate_uuid_v4();
-        let b = generate_uuid_v4();
-        assert_ne!(a, b);
-        assert!(is_valid_uuid_v4(&a), "invalid uuid v4: {a}");
-        assert!(is_valid_uuid_v4(&b), "invalid uuid v4: {b}");
-        assert!(!is_valid_uuid_v4("not-a-uuid"));
-        assert!(!is_valid_uuid_v4("00000000-0000-1000-8000-000000000000"));
-        assert!(!is_valid_uuid_v4("00000000-0000-4000-c000-000000000000"));
-    }
-
-    #[test]
-    fn env_opt_out_respects_do_not_track_and_xcloom_no_telemetry() {
-        let mut env = xcloom_test_support::EnvGuard::new();
-        {
-            env.apply(&[("DO_NOT_TRACK", None), ("XCLOOM_NO_TELEMETRY", None)]);
-            assert_eq!(env_disable_source(), None);
-        }
-        {
-            env.apply(&[
-                ("DO_NOT_TRACK", Some("0")),
-                ("XCLOOM_NO_TELEMETRY", Some("0")),
-            ]);
-            assert_eq!(env_disable_source(), None);
-        }
-        {
-            env.apply(&[("DO_NOT_TRACK", Some("1")), ("XCLOOM_NO_TELEMETRY", None)]);
-            assert_eq!(env_disable_source(), Some("DO_NOT_TRACK"));
-        }
-        {
-            env.apply(&[("DO_NOT_TRACK", Some("yes")), ("XCLOOM_NO_TELEMETRY", None)]);
-            assert_eq!(env_disable_source(), Some("DO_NOT_TRACK"));
-        }
-        {
-            env.apply(&[("DO_NOT_TRACK", None), ("XCLOOM_NO_TELEMETRY", Some("1"))]);
-            assert_eq!(env_disable_source(), Some("XCLOOM_NO_TELEMETRY"));
-        }
-    }
-
-    #[test]
-    fn config_persistence_roundtrip_and_off_on_transitions() {
-        let td = tempfile::tempdir().unwrap();
-        let path = td.path().join(".config/xcloom/telemetry.json");
-        assert!(load_config_readonly(&path).is_none());
-        assert!(!path.exists());
-
-        let cfg = load_or_init_config(&path);
-        assert!(
-            cfg.enabled,
-            "default telemetry config must be opt-out (enabled)"
-        );
-        assert!(!cfg.notice_shown);
-        assert!(is_valid_uuid_v4(&cfg.install_id));
-        assert!(path.is_file());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "telemetry.json must have 0600 permissions");
-        }
-
-        let mut opted_off = cfg.clone();
-        opted_off.enabled = false;
-        opted_off.notice_shown = true;
-        save_config(&path, &opted_off).unwrap();
-
-        let reloaded_off = load_or_init_config(&path);
-        assert!(!reloaded_off.enabled);
-        assert!(reloaded_off.notice_shown);
-        assert_eq!(reloaded_off.install_id, cfg.install_id);
-
-        let mut re_enabled = reloaded_off.clone();
-        re_enabled.enabled = true;
-        save_config(&path, &re_enabled).unwrap();
-
-        let reloaded_on = load_config_readonly(&path).expect("persisted config");
-        assert!(reloaded_on.enabled);
-        assert!(reloaded_on.notice_shown);
-        assert_eq!(reloaded_on.install_id, cfg.install_id);
-    }
-
-    const ALL_CI_VARS_CLEARED: &[(&str, Option<&str>)] = &[
-        ("CI", None),
-        ("GITHUB_ACTIONS", None),
-        ("GITLAB_CI", None),
-        ("BUILDKITE", None),
-        ("CIRCLECI", None),
-        ("BITRISE_IO", None),
-        ("TRAVIS", None),
-        ("JENKINS_URL", None),
-        ("TEAMCITY_VERSION", None),
-        ("TF_BUILD", None),
-        ("XCODE_CLOUD", None),
-        ("CI_XCODE_CLOUD", None),
-    ];
-
-    #[test]
-    fn telemetry_status_is_strictly_readonly_on_fresh_config_dir() {
-        let mut env = xcloom_test_support::EnvGuard::new();
-        let td = tempfile::tempdir().unwrap();
-        let home_str = td.path().to_str().unwrap();
-        env.apply(ALL_CI_VARS_CLEARED);
-        env.apply(&[
-            ("HOME", Some(home_str)),
-            ("DO_NOT_TRACK", None),
-            ("XCLOOM_NO_TELEMETRY", None),
-        ]);
-
-        let cfg_path = telemetry_config_path();
-        let cfg_dir = cfg_path.parent().unwrap().to_path_buf();
-        assert!(!cfg_path.exists());
-        assert!(!cfg_dir.exists());
-
-        let (eff, reason) = effective_status_for_config(load_config_readonly(&cfg_path).as_ref());
-        assert!(eff, "fresh non-CI install should default to enabled");
-        assert!(reason.is_none(), "unexpected disabled reason: {reason:?}");
-
-        run_telemetry_sub(TelemetrySub::Status { json: true }, Output::new(true)).unwrap();
-        run_telemetry_sub(TelemetrySub::Status { json: false }, Output::new(false)).unwrap();
-        assert!(
-            !cfg_path.exists(),
-            "telemetry status must never create telemetry.json on disk"
-        );
-        assert!(
-            !cfg_dir.exists(),
-            "telemetry status must never create ~/.config/xcloom on disk"
-        );
-
-        // Under CI=true, effective status is disabled by default without creating config files.
-        env.set("CI", "true");
-        let (ci_eff, ci_reason) =
-            effective_status_for_config(load_config_readonly(&cfg_path).as_ref());
-        assert!(!ci_eff, "CI=true must disable telemetry by default");
-        assert!(
-            ci_reason.as_deref().is_some_and(|r| r.contains("CI")),
-            "expected CI disabled reason, got: {ci_reason:?}"
-        );
-    }
-
-    #[test]
-    fn opt_out_default_sends_events_and_ci_dnt_off_block() {
-        let mut env = xcloom_test_support::EnvGuard::new();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let received: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
-            let recv_clone = received.clone();
-            let app = Router::new().route(
-                "/v1/telemetry",
-                post(move |Json(body): Json<Value>| {
-                    let recv = recv_clone.clone();
-                    async move {
-                        recv.lock().unwrap().push(body);
-                        axum::http::StatusCode::ACCEPTED
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-
-            let td = tempfile::tempdir().unwrap();
-            let home_str = td.path().to_str().unwrap();
-            let url = format!("http://{addr}/v1/telemetry");
-            env.apply(ALL_CI_VARS_CLEARED);
-            let cache_dir = td.path().join("cache");
-            env.apply(&[
-                ("HOME", Some(home_str)),
-                ("XCLOOM_TELEMETRY_URL", Some(&url)),
-                ("DO_NOT_TRACK", None),
-                ("XCLOOM_NO_TELEMETRY", None),
-                ("XCLOOM_LOCAL_CACHE_DIR", cache_dir.to_str()),
-            ]);
-
-            let doctor_cmd = Commands::Analysis(crate::AnalysisCommands::Doctor(Box::new(
-                crate::DoctorCmdArgs {
-                    repo: None,
-                    strict: false,
-                    offline: false,
-                    verbose: false,
-                    json: false,
-                },
-            )));
-            let cfg_path = telemetry_config_path();
-
-            // 1. CI=true sends 0 HTTP requests and creates no config file.
-            {
-                env.set("CI", "true");
-                begin_cli_invocation(&doctor_cmd, false, false);
-                finish_cli_invocation(0, None).await;
-                spawn_mcp_tool_telemetry("xcloom_doctor", Duration::from_millis(7), false, None);
-                flush_pending_mcp_telemetry().await;
-                assert!(
-                    received.lock().unwrap().is_empty(),
-                    "CI=true must send 0 telemetry HTTP requests by default"
-                );
-                assert!(
-                    !cfg_path.exists(),
-                    "CI=true must not create telemetry.json on disk"
-                );
-                env.remove("CI");
-            }
-
-            // 2. Non-CI first run initializes telemetry.json (0600, enabled=true, notice_shown=true)
-            //    and sends 0 events on that first run so users can opt out before any network traffic.
-            begin_cli_invocation(&doctor_cmd, false, false);
-            finish_cli_invocation(0, None).await;
-            let persisted =
-                load_config_readonly(&cfg_path).expect("first non-CI run must save config");
-            assert!(persisted.enabled);
-            assert!(persisted.notice_shown);
-            assert!(is_valid_uuid_v4(&persisted.install_id));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
-            assert!(
-                received.lock().unwrap().is_empty(),
-                "first invocation must NOT send telemetry before the user sees the notice"
-            );
-
-            // 3. Subsequent non-CI CLI + MCP invocations deliver events.
-            begin_cli_invocation(&doctor_cmd, false, false);
-            finish_cli_invocation(0, None).await;
-            spawn_mcp_tool_telemetry("xcloom_doctor", Duration::from_millis(12), false, None);
-            flush_pending_mcp_telemetry().await;
-            {
-                let items = received.lock().unwrap();
-                assert_eq!(
-                    items.len(),
-                    2,
-                    "subsequent non-CI CLI + MCP invocations should deliver 2 events"
-                );
-                assert_eq!(items[0]["install_id"], json!(persisted.install_id));
-                assert_eq!(items[1]["install_id"], json!(persisted.install_id));
-            }
-
-            // 3. DO_NOT_TRACK=1 overrides immediately.
-            {
-                env.set("DO_NOT_TRACK", "1");
-                begin_cli_invocation(&doctor_cmd, false, false);
-                finish_cli_invocation(0, None).await;
-                spawn_mcp_tool_telemetry("xcloom_doctor", Duration::from_millis(9), false, None);
-                flush_pending_mcp_telemetry().await;
-                assert_eq!(
-                    received.lock().unwrap().len(),
-                    2,
-                    "DO_NOT_TRACK=1 must block telemetry immediately"
-                );
-                env.remove("DO_NOT_TRACK");
-            }
-
-            // 4. `xcloom telemetry off` persists disabled=false and stops sending.
-            run_telemetry_sub(TelemetrySub::Off { json: false }, Output::new(false)).unwrap();
-            begin_cli_invocation(&doctor_cmd, false, false);
-            finish_cli_invocation(0, None).await;
-            spawn_mcp_tool_telemetry("xcloom_doctor", Duration::from_millis(9), false, None);
-            flush_pending_mcp_telemetry().await;
-            assert_eq!(
-                received.lock().unwrap().len(),
-                2,
-                "`xcloom telemetry off` must block subsequent CLI and MCP events"
-            );
-
-            // 5. `xcloom telemetry on` re-enables sending.
-            run_telemetry_sub(TelemetrySub::On { json: false }, Output::new(false)).unwrap();
-            begin_cli_invocation(&doctor_cmd, true, false);
-            finish_cli_invocation(0, None).await;
-            assert_eq!(
-                received.lock().unwrap().len(),
-                3,
-                "`xcloom telemetry on` must re-enable subsequent CLI events"
-            );
-
-            // The local log holds exactly the events that were sent: nothing from the CI, first
-            // run, DO_NOT_TRACK, or `telemetry off` invocations.
-            let log = fs::read_to_string(local_log_path()).unwrap();
-            let logged: Vec<Value> = log
-                .lines()
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect();
-            assert_eq!(logged.len(), 3);
-            assert!(logged
-                .iter()
-                .all(|e| e["install_id"] == json!(persisted.install_id)));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(local_log_path()).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
-
-            srv.abort();
-        });
-    }
-
-    #[test]
-    fn strict_sanitizers_reject_paths_and_free_text() {
-        assert_eq!(
-            sanitize_error_code(Some("XCLOOM-CAR-UNSUPPORTED")).as_deref(),
-            Some("XCLOOM-CAR-UNSUPPORTED")
-        );
-        assert_eq!(
-            sanitize_error_code(Some("project_not_found")).as_deref(),
-            Some("project_not_found")
-        );
-        assert_eq!(
-            sanitize_error_code(Some("error: /Users/alice/SecretApp/App.swift failed")),
-            None
-        );
-        assert_eq!(
-            normalize_fallback_reason_code(Some(
-                "target MySecretWidget in /Users/alice/Proj uses unsupported Run Script phase"
-            )),
-            Some("script_or_plugin_phase")
-        );
-        assert_eq!(
-            normalize_fallback_reason_code(Some("untrusted_pr mode disables direct scripts")),
-            Some("untrusted_pr")
-        );
-        assert_eq!(normalize_engine(Some("direct")), Some("direct"));
-        assert_eq!(normalize_engine(Some("xcodebuild")), Some("xcodebuild"));
-        assert_eq!(normalize_engine(Some("/usr/bin/xcodebuild")), None);
-        assert_eq!(sanitize_version_major_minor("26.6.2"), "26.6");
-    }
-
-    #[test]
-    fn serialized_event_contains_only_whitelisted_keys() {
-        let ev = build_event(
-            generate_uuid_v4(),
-            "cli",
-            "build",
-            1250,
-            0,
-            Some("XCLOOM-CAR-UNSUPPORTED"),
-            TelemetryExtra {
-                engine: Some("direct"),
-                fallback_reason_code: None,
-                slim_mode: None,
-                remote_cas: Some("cloud"),
-                cas_hits: Some(42),
-                cas_misses: Some(3),
-                perf: BuildPerf {
-                    compile_ms: Some(1),
-                    link_ms: Some(2),
-                    assets_ms: Some(3),
-                    cas_pull_ms: Some(4),
-                    cas_push_ms: Some(5),
-                    cas_saved_recompute_ms: Some(6),
-                    pcm_outcome: Some("warm".into()),
-                    primary_buckets_built: Some(7),
-                    aux_dep_buckets_built: Some(8),
-                    swift_target_count_bucket: Some("2-5".into()),
-                    bundle_sign_ms: Some(9),
-                    cas_hits_with_cost: Some(10),
-                },
-            },
-        );
-        let val = serde_json::to_value(&ev).unwrap();
-        let obj = val.as_object().unwrap();
-        for key in obj.keys() {
-            assert!(
-                COLLECTED_FIELDS.contains(&key.as_str()),
-                "non-whitelisted telemetry field found: {key}"
-            );
-        }
-        assert_eq!(obj["schema_version"], json!(1));
-        assert_eq!(obj["command"], json!("build"));
-        assert_eq!(obj["engine"], json!("direct"));
-        assert_eq!(obj["remote_cas"], json!("cloud"));
-    }
-
-    #[tokio::test]
-    async fn send_event_bounded_delivers_to_loopback_and_silently_drops_on_unreachable() {
-        let received: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
-        let recv_clone = received.clone();
-        let app = Router::new().route(
-            "/v1/telemetry",
-            post(move |Json(body): Json<Value>| {
-                let recv = recv_clone.clone();
-                async move {
-                    recv.lock().unwrap().push(body);
-                    axum::http::StatusCode::ACCEPTED
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let ev = build_event(
-            generate_uuid_v4(),
-            "cli",
-            "doctor",
-            17,
-            0,
-            None,
-            TelemetryExtra::default(),
-        );
-        send_event_bounded(&format!("http://{addr}/v1/telemetry"), &ev).await;
-        srv.abort();
-
-        {
-            let items = received.lock().unwrap();
-            assert_eq!(items.len(), 1);
-            assert_eq!(items[0]["command"], json!("doctor"));
-            assert_eq!(items[0]["install_id"], json!(ev.install_id));
-        }
-
-        // Closed loopback port returns immediately and silently without error.
-        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
-        let t0 = Instant::now();
-        send_event_bounded(&format!("http://{closed_addr}/v1/telemetry"), &ev).await;
-        assert!(
-            t0.elapsed() < Duration::from_millis(TELEMETRY_TOTAL_TIMEOUT_MS + 150),
-            "closed-port drop took too long: {:?}",
-            t0.elapsed()
-        );
-    }
-
-    #[test]
-    fn json_and_mcp_runs_send_nothing_until_the_notice_was_shown() {
-        let mut env = xcloom_test_support::EnvGuard::new();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let received: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
-            let recv_clone = received.clone();
-            let app = Router::new().route(
-                "/v1/telemetry",
-                post(move |Json(body): Json<Value>| {
-                    let recv = recv_clone.clone();
-                    async move {
-                        recv.lock().unwrap().push(body);
-                        axum::http::StatusCode::ACCEPTED
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-
-            let td = tempfile::tempdir().unwrap();
-            let home_str = td.path().to_str().unwrap();
-            let url = format!("http://{addr}/v1/telemetry");
-            env.apply(ALL_CI_VARS_CLEARED);
-            let cache_dir = td.path().join("cache");
-            env.apply(&[
-                ("HOME", Some(home_str)),
-                ("XCLOOM_TELEMETRY_URL", Some(&url)),
-                ("DO_NOT_TRACK", None),
-                ("XCLOOM_NO_TELEMETRY", None),
-                ("XCLOOM_LOCAL_CACHE_DIR", cache_dir.to_str()),
-            ]);
-            let doctor_cmd = Commands::Analysis(crate::AnalysisCommands::Doctor(Box::new(
-                crate::DoctorCmdArgs {
-                    repo: None,
-                    strict: false,
-                    offline: false,
-                    verbose: false,
-                    json: true,
-                },
-            )));
-            let cfg_path = telemetry_config_path();
-
-            // Fresh install driven only by `--json` and MCP stdio: the notice is never printed.
-            for _ in 0..3 {
-                begin_cli_invocation(&doctor_cmd, true, false);
-                finish_cli_invocation(0, None).await;
-                begin_cli_invocation(&doctor_cmd, false, true);
-                finish_cli_invocation(0, None).await;
-                spawn_mcp_tool_telemetry("xcloom_doctor", Duration::from_millis(5), false, None);
-                flush_pending_mcp_telemetry().await;
-            }
-            let cfg = load_config_readonly(&cfg_path).expect("config written");
-            assert!(cfg.enabled && !cfg.notice_shown);
-            assert!(
-                received.lock().unwrap().is_empty(),
-                "no event may leave before the first-run notice was shown"
-            );
-
-            // One interactive run shows the notice and sends nothing itself; later `--json` and
-            // MCP runs may send.
-            begin_cli_invocation(&doctor_cmd, false, false);
-            finish_cli_invocation(0, None).await;
-            assert!(load_config_readonly(&cfg_path).unwrap().notice_shown);
-            assert!(received.lock().unwrap().is_empty());
-            begin_cli_invocation(&doctor_cmd, true, false);
-            finish_cli_invocation(0, None).await;
-            spawn_mcp_tool_telemetry("xcloom_doctor", Duration::from_millis(5), false, None);
-            flush_pending_mcp_telemetry().await;
-            assert_eq!(received.lock().unwrap().len(), 2);
-            let log = fs::read_to_string(local_log_path()).unwrap();
-            assert_eq!(
-                log.lines().count(),
-                2,
-                "only sent events are logged locally"
-            );
-            srv.abort();
-        });
-    }
-
-    /// Every `worker` subcommand that the worker command marks as unattended plumbing sends no
-    /// telemetry (and so never shows the first-run notice); every other one reports `worker`.
-    #[cfg(feature = "cluster-worker")]
-    #[test]
-    fn unattended_worker_subcommands_send_no_telemetry() {
-        use clap::{CommandFactory, Parser};
-        let cmd = crate::Cli::command();
-        let worker = cmd.find_subcommand("worker").expect("worker subcommand");
-        let mut argvs: Vec<Vec<String>> =
-            vec![vec!["xcloom".into(), "worker".into(), "--once".into()]];
-        for sub in worker.get_subcommands() {
-            argvs.push(vec![
-                "xcloom".into(),
-                "worker".into(),
-                sub.get_name().to_string(),
-            ]);
-        }
-        let (mut silent, mut reported) = (0, 0);
-        for argv in &argvs {
-            // Subcommands with required flags do not parse bare; only parsed ones are judged.
-            let Ok(cli) = crate::Cli::try_parse_from(argv) else {
-                continue;
-            };
-            let crate::Commands::Worker(ref w) = cli.cmd else {
-                panic!("{argv:?} must parse as the worker command");
-            };
-            let expected = w.sends_telemetry().then_some("worker");
-            assert_eq!(command_name_for_cli(&cli.cmd), expected, "{argv:?}");
-            if expected.is_some() {
-                reported += 1;
-            } else {
-                silent += 1;
-            }
-        }
-        assert!(silent >= 1, "no unattended worker subcommand was inspected");
-        assert!(reported >= 1, "the polling worker must report `worker`");
-    }
-}
+#[path = "telemetry_tests.rs"]
+mod tests;

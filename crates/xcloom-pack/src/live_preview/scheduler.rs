@@ -51,6 +51,11 @@ pub struct SchedulerPolicy {
     pub max_auto_full_rebuilds: u32,
     /// Compile and rebuild only on [`SchedEvent::ApplyRequested`].
     pub manual_apply: bool,
+    /// Route C-1 resource candidates (`.xcassets`, `.lproj/*.strings[dict]`, `.xcstrings`) through
+    /// the hot backend so eligible changes push incremental resource patches while blocked ones
+    /// return typed `NeedsFullRebuild` reasons.
+    #[serde(default)]
+    pub resource_hot_routing: bool,
 }
 
 impl SchedulerPolicy {
@@ -69,6 +74,7 @@ impl SchedulerPolicy {
                 0
             },
             manual_apply: false,
+            resource_hot_routing: false,
         }
     }
 }
@@ -243,6 +249,10 @@ pub enum CompileResult {
     Ready,
     /// The compile failed; the session reports it.
     Failed,
+    /// Resource packaging failed on a pure-resource or mixed Swift+Resource batch before Swift
+    /// compilation ran; preserves any Swift edits in `dirty` while flagging the resource for
+    /// fallback rebuild without spin-looping.
+    ResourceFailed,
     /// The hot path cannot apply these changes (layout change, deleted file).
     NeedsFullRebuild { reason: String },
     /// The compile stopped on its cancel token.
@@ -264,6 +274,13 @@ pub enum SchedEvent {
     /// The push (or resync) of `epoch` ended, however it went.
     PushFinished {
         epoch: u64,
+    },
+    /// A resource or mixed-batch push retained unapplied resource changes; requeue resource
+    /// candidates from the job plus any `extra_files` (for resync or Swift-only deliveries that
+    /// carried earlier pending resources) into `dirty` with a fresh debounce timestamp.
+    PushFinishedRetryResources {
+        epoch: u64,
+        extra_files: Vec<ChangedFileEntry>,
     },
     /// The full rebuild of `epoch` published a build (`Ok`) or stopped at `Err(phase)`.
     FullRebuildFinished {
@@ -364,6 +381,44 @@ pub fn step(
                 drive_apply(&mut st, now_ms, &mut out);
             }
         }
+        SchedEvent::PushFinishedRetryResources { epoch, extra_files } => {
+            if let Phase::Pushing(job) = &st.phase
+                && job.epoch == epoch
+            {
+                let job = job.clone();
+                if job.kind != JobKind::Resync {
+                    report(&job, &mut out);
+                }
+                let mut resource_entries: Vec<ChangedFileEntry> = job
+                    .files
+                    .values()
+                    .filter(|e| policy.resource_hot_routing && e.is_hot_resource_candidate())
+                    .cloned()
+                    .collect();
+                if policy.resource_hot_routing {
+                    for entry in extra_files {
+                        if entry.is_hot_resource_candidate()
+                            && !resource_entries
+                                .iter()
+                                .any(|e| e.rel_path == entry.rel_path)
+                        {
+                            resource_entries.push(entry);
+                        }
+                    }
+                }
+                if !resource_entries.is_empty() {
+                    if st.first_dirty_ms.is_none() {
+                        st.first_dirty_ms = Some(job.first_dirty_ms);
+                    }
+                    for entry in resource_entries {
+                        merge_entry(&mut st.dirty, entry);
+                    }
+                    st.last_change_ms = now_ms;
+                }
+                finish_job(&mut st);
+                drive_apply(&mut st, now_ms, &mut out);
+            }
+        }
         SchedEvent::FullRebuildFinished { epoch, result } => {
             if let Phase::Compiling(job) = &st.phase
                 && job.epoch == epoch
@@ -446,7 +501,9 @@ fn on_fs_batch(
     let mut swift_changed = false;
     let mut full_grew = false;
     for entry in files {
-        if entry.is_hot_swift() {
+        if entry.is_hot_swift()
+            || (policy.resource_hot_routing && entry.is_hot_resource_candidate())
+        {
             swift_changed = true;
             merge_entry(&mut st.dirty, entry);
         } else {
@@ -568,6 +625,65 @@ fn on_compile_finished(
                 }
                 CompileResult::Failed => {
                     report(&job, out);
+                    let has_swift = job.files.values().any(ChangedFileEntry::is_hot_swift);
+                    let resource_entries: Vec<ChangedFileEntry> = job
+                        .files
+                        .values()
+                        .filter(|e| policy.resource_hot_routing && e.is_hot_resource_candidate())
+                        .cloned()
+                        .collect();
+                    if !resource_entries.is_empty() {
+                        if has_swift {
+                            // Keep unapplied resource changes from a failed mixed Swift+Resource
+                            // batch so fixing the Swift compile error never drops resource edits.
+                            if st.first_dirty_ms.is_none() {
+                                st.first_dirty_ms = Some(job.first_dirty_ms);
+                            }
+                            for entry in resource_entries {
+                                merge_entry(&mut st.dirty, entry);
+                            }
+                        } else {
+                            // A resource-only compile failure surfaces fallback rebuild state
+                            // without spinning in an auto-rebuild loop.
+                            for entry in &resource_entries {
+                                st.full_rebuild_pending.insert(entry.rel_path.clone());
+                            }
+                            st.full_rebuild_wait_for_change = true;
+                            announce_full_rebuild(st, policy, Some(epoch), out);
+                        }
+                    }
+                    finish_job(st);
+                    drive_apply(st, now_ms, out);
+                }
+                CompileResult::ResourceFailed => {
+                    report(&job, out);
+                    let swift_entries: Vec<ChangedFileEntry> = job
+                        .files
+                        .values()
+                        .filter(|e| e.is_hot_swift())
+                        .cloned()
+                        .collect();
+                    let resource_entries: Vec<ChangedFileEntry> = job
+                        .files
+                        .values()
+                        .filter(|e| policy.resource_hot_routing && e.is_hot_resource_candidate())
+                        .cloned()
+                        .collect();
+                    if !swift_entries.is_empty() {
+                        if st.first_dirty_ms.is_none() {
+                            st.first_dirty_ms = Some(job.first_dirty_ms);
+                        }
+                        for entry in swift_entries {
+                            merge_entry(&mut st.dirty, entry);
+                        }
+                    }
+                    if !resource_entries.is_empty() {
+                        for entry in &resource_entries {
+                            st.full_rebuild_pending.insert(entry.rel_path.clone());
+                        }
+                        st.full_rebuild_wait_for_change = true;
+                        announce_full_rebuild(st, policy, Some(epoch), out);
+                    }
                     finish_job(st);
                     drive_apply(st, now_ms, out);
                 }

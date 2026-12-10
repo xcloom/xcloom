@@ -1,0 +1,16 @@
+PODS:
+  - StatKit (1.0.0)
+
+DEPENDENCIES:
+  - StatKit (from `LocalPods/StatKit`)
+
+EXTERNAL SOURCES:
+  StatKit:
+    :path: LocalPods/StatKit
+
+SPEC CHECKSUMS:
+  StatKit: 7844a88cf1052d6c6e48fd9841b1b6578e3a75ed
+
+PODFILE CHECKSUM: 23440efe0fec650248bad854e7f5cbc18741ea40
+
+COCOAPODS: 1.17.0

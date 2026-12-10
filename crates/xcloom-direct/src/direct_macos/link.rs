@@ -1,7 +1,8 @@
 use super::*;
+#[cfg(test)]
+use crate::pbxproj_build::SourceLanguage;
 use crate::pbxproj_build::{
     product_link_flags, split_shell_words, unique_cache_tmp_path, PbxProject, ResolvedPbxTarget,
-    SourceLanguage,
 };
 use crate::xcframework::ResolvedXcFrameworkSlice;
 use anyhow::Result;
@@ -10,10 +11,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct BuiltDirectTarget {
     pub(super) module_name: String,
     pub(super) product_name: String,
@@ -40,6 +40,10 @@ pub(super) struct BuiltDirectTarget {
     pub(super) has_cxx: bool,
     pub(super) pre_signed: bool,
     pub(super) embedded_profile_bundle_id: Option<String>,
+    /// Unstripped dynamic SwiftPM frameworks `(product_name, PackageFrameworks/<Name>.framework)`
+    /// embedded by an app extension so Archive dSYM generation covers appex-only SPM frameworks
+    /// without running `dsymutil` over prebuilt vendor dynamic XCFrameworks.
+    pub(super) embedded_dynamic_spm_frameworks: Vec<(String, PathBuf)>,
     pub(super) hot_entry: Option<DirectHotTargetEntry>,
 }
 
@@ -696,7 +700,7 @@ pub(super) fn collect_other_ldflags_input_files(
 /// The linker arguments of `target`'s Ld.xcspec settings (see `link_settings`), in the form
 /// they are passed. Fails for a value the engine cannot reproduce (preflight already falls back
 /// for those) and for a symbol list that does not exist.
-fn link_setting_args(
+pub(super) fn link_setting_args(
     target: &ResolvedPbxTarget,
     tc: &MacosDirectToolchain,
     source_root: &Path,
@@ -743,22 +747,16 @@ fn link_setting_args(
     Ok(args)
 }
 
-pub(super) fn target_link_needs_libcxx(
-    target: &ResolvedPbxTarget,
-    dep_needs_cxx: bool,
-    spm_deps: &[BuiltDirectSpmTarget],
-) -> bool {
-    dep_needs_cxx
-        || spm_deps.iter().any(|s| s.has_cxx)
-        || super::toolchain::target_enables_swift_cxx_interop(&target.build_settings)
-        || target
-            .sources
-            .iter()
-            .any(|s| matches!(s.language, SourceLanguage::Cpp | SourceLanguage::ObjCpp))
-}
-
 pub(super) fn link_target_cached_direct(
     spec: &LinkTargetSpec<'_>,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<(String, bool, PathBuf)> {
+    link_target_cached_direct_with_two_layer(spec, None, ctx)
+}
+
+pub(super) fn link_target_cached_direct_with_two_layer(
+    spec: &LinkTargetSpec<'_>,
+    two_layer_override: Option<&super::two_layer::TwoLayerCodeLinkPlan>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<(String, bool, PathBuf)> {
     let LinkTargetSpec {
@@ -786,174 +784,7 @@ pub(super) fn link_target_cached_direct(
     let tc_domain = ctx.tc_domain()?;
     let cache_dir = ctx.cache_dir;
     let counters = ctx.counters;
-    let (_, plat_subdir) = platform_sdk_relpath(tc.platform);
-    let mut link_flags: Vec<String> = vec![
-        "-target".into(),
-        triple.to_string(),
-        "-isysroot".into(),
-        tc.sdk_path.display().to_string(),
-        "-L".into(),
-        tc.sdk_path.join("usr/lib/swift").display().to_string(),
-    ];
-    if needs_swift_backdeploy_rpath(
-        triple,
-        tc.sdk_manifest.swift_concurrency_min_target.as_deref(),
-    ) {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("/usr/lib/swift".into());
-    }
-    // Default rpaths for targets that do not set LD_RUNPATH_SEARCH_PATHS (whose values are added
-    // further down, as Xcode's only rpaths).
-    if !target
-        .build_settings
-        .contains_key("LD_RUNPATH_SEARCH_PATHS")
-    {
-        if tc.platform == ApplePlatform::MacOs {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("@executable_path/../Frameworks".into());
-        }
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("@executable_path/Frameworks".into());
-    }
-
-    let tc_swift_plat_lib = tc.toolchain_usr_dir.join("lib/swift").join(plat_subdir);
-    if tc_swift_plat_lib.is_dir() {
-        link_flags.push("-L".into());
-        link_flags.push(tc_swift_plat_lib.display().to_string());
-    }
-    if is_dylib {
-        link_flags.push("-dynamiclib".into());
-        if let Some(iname) = install_name {
-            link_flags.push("-install_name".into());
-            link_flags.push(iname.to_string());
-        }
-        if target_is_mergeable_library(target) {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-make_mergeable".into());
-        }
-    }
-    if is_unit_test {
-        link_flags.push("-bundle".into());
-        for fw in test_framework_search_dirs(tc) {
-            link_flags.push("-F".into());
-            link_flags.push(fw.display().to_string());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(fw.display().to_string());
-        }
-        let plat_pfw = tc.platform_dev_dir.join("Library/PrivateFrameworks");
-        if plat_pfw.is_dir() {
-            link_flags.push("-F".into());
-            link_flags.push(plat_pfw.display().to_string());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(plat_pfw.display().to_string());
-        }
-        let plat_usr_lib = tc.platform_dev_dir.join("usr/lib");
-        if plat_usr_lib.is_dir() {
-            link_flags.push("-L".into());
-            link_flags.push(plat_usr_lib.display().to_string());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(plat_usr_lib.display().to_string());
-        }
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("@loader_path/Frameworks".into());
-        link_flags.push("-framework".into());
-        link_flags.push("XCTest".into());
-        if plat_usr_lib.join("libXCTestSwiftSupport.dylib").is_file() {
-            link_flags.push("-lXCTestSwiftSupport".into());
-        }
-        if tc
-            .platform_dev_dir
-            .join("Library/Frameworks/Testing.framework")
-            .is_dir()
-        {
-            link_flags.push("-framework".into());
-            link_flags.push("Testing".into());
-        }
-        if let Some(loader) = bundle_loader {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-bundle_loader".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push(loader.display().to_string());
-        }
-    }
     let app_ext_api_only = target_application_extension_api_only(target, is_appex);
-    if app_ext_api_only {
-        link_flags.push("-fapplication-extension".into());
-    }
-    // Xcode's rpaths come from LD_RUNPATH_SEARCH_PATHS alone (added below); the host-app
-    // Frameworks fallback is only for extensions that do not set it.
-    if is_appex
-        && !target
-            .build_settings
-            .contains_key("LD_RUNPATH_SEARCH_PATHS")
-    {
-        if tc.platform == ApplePlatform::MacOs {
-            link_flags.push("-Xlinker".into());
-            link_flags.push("-rpath".into());
-            link_flags.push("-Xlinker".into());
-            link_flags.push("@executable_path/../../../../Frameworks".into());
-        }
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-rpath".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push("@executable_path/../../Frameworks".into());
-    }
-    // LD_RUNPATH_SEARCH_PATHS (Ld.xcspec: one `-Xlinker -rpath` per value) on top of the
-    // defaults above, without repeating any.
-    for rpath in target_runpath_search_paths(target) {
-        let present = link_flags
-            .windows(4)
-            .any(|w| w[1] == "-rpath" && w[3] == rpath);
-        if !present {
-            link_flags.extend(["-Xlinker".into(), "-rpath".into(), "-Xlinker".into(), rpath]);
-        }
-    }
-    let link_opt_flag = resolve_linker_opt_flag(&target.build_settings, is_debug);
-    if link_opt_flag == "-O0" {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-no_deduplicate".into());
-    } else {
-        link_flags.push(link_opt_flag);
-    }
-    link_flags.push("-Xlinker".into());
-    link_flags.push("-reproducible".into());
-    // Xcode defaults `DEAD_CODE_STRIPPING = YES` for executables, appexes, and dynamic frameworks
-    // alike (verified against Xcode 26/27 native `Ld` commands for `WMF.framework` and
-    // `SignalServiceKit.framework`).
-    if target
-        .build_settings
-        .get("DEAD_CODE_STRIPPING")
-        .map(|v| {
-            let t = v.trim();
-            !t.eq_ignore_ascii_case("NO") && t != "0" && !t.eq_ignore_ascii_case("false")
-        })
-        .unwrap_or(true)
-    {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-dead_strip".into());
-    }
-    if export_dynamic {
-        // Keep every exported global symbol in a `TEST_HOST` app executable (including symbols
-        // from force-loaded static SwiftPM archives) as dead-strip roots so hosted `.xctest`
-        // bundles linking with `-bundle_loader <TEST_HOST>` resolve shared static SwiftPM types
-        // directly from the host binary without duplicating Swift runtime metadata.
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-export_dynamic".into());
-    }
 
     let other_ldflags = super::link_settings::other_ldflags(&target.build_settings);
     validate_direct_flags_with_policy(
@@ -974,7 +805,6 @@ pub(super) fn link_target_cached_direct(
         ctx.flag_policy,
         "LIBRARY_SEARCH_PATHS / EXPORTED_SYMBOLS_FILE / UNEXPORTED_SYMBOLS_FILE / REEXPORTED_*_NAMES",
     )?;
-    link_flags.extend(ld_setting_flags);
 
     let linked_dep_ids = collect_transitive_built_dep_ids_for_link(target, dep_graph, built_deps);
     let linked_dep_arts: Vec<&BuiltDirectTarget> = linked_dep_ids
@@ -985,43 +815,52 @@ pub(super) fn link_target_cached_direct(
         collect_effective_xcframeworks_for_link(target, spm_deps, &linked_dep_arts, xcframeworks);
 
     let product_flags = product_link_flags(target, &other_ldflags, tc.platform);
-    if let Some(entry) = product_flags.entry_point {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-e".into());
-        link_flags.push("-Xlinker".into());
-        link_flags.push(entry);
+    let effective_other_ldflags: &[String] = two_layer_override
+        .map(|p| p.code_dylib_other_ldflags.as_slice())
+        .unwrap_or(&other_ldflags);
+    let effective_ld_setting_flags: &[String] = two_layer_override
+        .map(|p| p.code_dylib_ld_setting_flags.as_slice())
+        .unwrap_or(&ld_setting_flags);
+    let mut filtered_other_ldflags = filter_redundant_pod_linker_flags(
+        effective_other_ldflags,
+        &linked_dep_arts,
+        &all_linked_xcfs,
+    );
+    if let Some(plan) = two_layer_override {
+        filtered_other_ldflags.extend(plan.code_dylib_extra_ldflags.iter().cloned());
     }
-    link_flags.extend(product_flags.libs);
-    let filtered_other_ldflags =
-        filter_redundant_pod_linker_flags(&other_ldflags, &linked_dep_arts, &all_linked_xcfs);
-    for flag in &filtered_other_ldflags {
-        link_flags.push(flag.clone());
-    }
-    let target_hot_ready = !is_unit_test
-        && target
-            .build_settings
-            .get("OTHER_SWIFT_FLAGS")
-            .is_some_and(|raw| {
-                split_shell_words(raw)
-                    .iter()
-                    .any(|t| t == "-enable-implicit-dynamic")
-            });
-    if target_hot_ready
-        && !filtered_other_ldflags
-            .iter()
-            .any(|f| f == "-interposable" || f == "-Wl,-interposable")
-    {
-        link_flags.push("-Xlinker".into());
-        link_flags.push("-interposable".into());
-    }
+    let effective_entry_point = if two_layer_override.is_some() {
+        None
+    } else {
+        product_flags.entry_point.as_deref()
+    };
+    let llvm_lto = resolve_effective_link_lto_mode(&target.build_settings);
+    let tc_facts = ToolchainFacts::from_toolchain(tc, *tc_domain, ctx.session_file);
 
-    let mut ordered_inputs: Vec<LinkKeyInput> = object_files
-        .iter()
-        .cloned()
-        .map(LinkKeyInput::File)
-        .collect();
+    let mut ordered_inputs: Vec<LinkKeyInput> = Vec::new();
+    let mut ordered_input_labels: Vec<Option<String>> = Vec::new();
+    let push_input = |inputs: &mut Vec<LinkKeyInput>,
+                      labels: &mut Vec<Option<String>>,
+                      item: LinkKeyInput,
+                      label: Option<String>| {
+        inputs.push(item);
+        labels.push(label);
+    };
+    for o in object_files {
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::File(o.clone()),
+            None,
+        );
+    }
     for ldflag_input in collect_other_ldflags_input_files(&filtered_other_ldflags, source_root) {
-        ordered_inputs.push(LinkKeyInput::File(ldflag_input));
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::File(ldflag_input),
+            None,
+        );
     }
     for file in super::link_settings::link_setting_inputs(
         &target.build_settings,
@@ -1031,197 +870,235 @@ pub(super) fn link_target_cached_direct(
     )
     .files
     {
-        ordered_inputs.push(LinkKeyInput::File(file));
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::File(file),
+            None,
+        );
     }
     if let Some(loader) = bundle_loader
         && loader.is_file()
     {
-        ordered_inputs.push(LinkKeyInput::File(loader.to_path_buf()));
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::File(loader.to_path_buf()),
+            None,
+        );
     }
+    let mut spm_link_facts: Vec<SpmLinkFact> = Vec::with_capacity(spm_deps.len());
+    let mut seen_dyn_spm_fws: BTreeSet<PathBuf> = BTreeSet::new();
     for spm_art in spm_deps {
-        if let Some(ref ap) = spm_art.archive_path
-            && ap.is_file()
+        if let Some(ref fw_dir) = spm_art.dynamic_framework_bundle {
+            if seen_dyn_spm_fws.insert(fw_dir.clone()) {
+                if let Some(d) = spm_art.dynamic_framework_digest {
+                    push_input(
+                        &mut ordered_inputs,
+                        &mut ordered_input_labels,
+                        LinkKeyInput::Precomputed(d),
+                        Some(format!("spm_dyn_fw:{}", spm_art.key)),
+                    );
+                } else if let Some(stem) = fw_dir.file_stem().and_then(|s| s.to_str()) {
+                    push_input(
+                        &mut ordered_inputs,
+                        &mut ordered_input_labels,
+                        LinkKeyInput::File(fw_dir.join(stem)),
+                        None,
+                    );
+                }
+            }
+            spm_link_facts.push(SpmLinkFact {
+                key: spm_art.key.clone(),
+                archive_path: None,
+                archive_digest: None,
+                dynamic_framework_bundle: Some(fw_dir.clone()),
+                force_load: false,
+                has_cxx: spm_art.has_cxx,
+                linker_frameworks: spm_art.linker_frameworks.clone(),
+                linker_libraries: spm_art.linker_libraries.clone(),
+            });
+            continue;
+        }
+        let archive_fact = spm_art
+            .archive_path
+            .as_ref()
+            .map(|ap| FileExistenceFact::probe(ap.clone()));
+        if let Some(ref af) = archive_fact
+            && af.exists
         {
             if let Some(d) = spm_art.archive_digest {
-                ordered_inputs.push(LinkKeyInput::Precomputed(d));
+                push_input(
+                    &mut ordered_inputs,
+                    &mut ordered_input_labels,
+                    LinkKeyInput::Precomputed(d),
+                    Some(format!("spm:{}", spm_art.key)),
+                );
             } else {
-                ordered_inputs.push(LinkKeyInput::File(ap.clone()));
+                push_input(
+                    &mut ordered_inputs,
+                    &mut ordered_input_labels,
+                    LinkKeyInput::File(af.path.clone()),
+                    None,
+                );
             }
         }
+        spm_link_facts.push(SpmLinkFact {
+            key: spm_art.key.clone(),
+            archive_path: archive_fact,
+            archive_digest: spm_art.archive_digest,
+            dynamic_framework_bundle: None,
+            force_load: should_force_load_spm_archive(
+                spm_art,
+                is_dylib && two_layer_override.is_none(),
+                force_load_spm_keys,
+            ),
+            has_cxx: spm_art.has_cxx,
+            linker_frameworks: spm_art.linker_frameworks.clone(),
+            linker_libraries: spm_art.linker_libraries.clone(),
+        });
     }
 
-    let mut dep_link_flags: Vec<String> = Vec::new();
-    let mut dep_needs_cxx = false;
-
+    let mut dep_link_facts: Vec<LinkDepFact> = Vec::with_capacity(linked_dep_ids.len());
+    let mut upstream_abi: BTreeMap<String, String> = BTreeMap::new();
     for dep_id in &linked_dep_ids {
         if let Some(dep_art) = built_deps.get(dep_id) {
-            if dep_art.appex_bundle.is_some()
-                || dep_art.product_type == "com.apple.product-type.application"
-            {
+            let is_appex_or_app = dep_art.appex_bundle.is_some()
+                || dep_art.product_type == "com.apple.product-type.application";
+            dep_link_facts.push(LinkDepFact {
+                module_name: dep_art.module_name.clone(),
+                product_name: dep_art.product_name.clone(),
+                product_type: dep_art.product_type.clone(),
+                link_path: dep_art.link_path.clone(),
+                framework_bundle: dep_art.framework_bundle.clone(),
+                is_mergeable: dep_art.is_mergeable,
+                has_cxx: dep_art.has_cxx,
+                is_appex_or_app,
+                dynamic_export_digest: dep_art.dynamic_export_digest,
+            });
+            if is_appex_or_app {
                 continue;
-            }
-            if dep_art.has_cxx {
-                dep_needs_cxx = true;
             }
             let Some(ref dep_link_path) = dep_art.link_path else {
                 continue;
             };
-            if let Some(fwb) = &dep_art.framework_bundle {
-                if let Some(parent) = fwb.parent() {
-                    dep_link_flags.push("-F".into());
-                    dep_link_flags.push(parent.display().to_string());
-                }
-                let fw_name = fwb
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Framework");
+            if dep_art.framework_bundle.is_some() {
                 let merge_this_fw =
                     dep_art.is_mergeable && target_merges_frameworks(target, is_debug);
                 if merge_this_fw {
-                    dep_link_flags.push("-Xlinker".into());
-                    dep_link_flags.push("-merge_framework".into());
-                    dep_link_flags.push("-Xlinker".into());
-                    dep_link_flags.push(fw_name.to_string());
-                    ordered_inputs.push(LinkKeyInput::File(dep_link_path.clone()));
-                } else {
-                    dep_link_flags.push("-framework".into());
-                    dep_link_flags.push(fw_name.to_string());
-                    // In Debug dynamic linking, if the framework's Mach-O export surface digest
-                    // (`LC_ID_DYLIB` + `LC_REEXPORT_DYLIB` + exported defined symbols) is known,
-                    // key the link on that export surface so body-only edits inside a dynamic
-                    // framework skip redundant host-binary relinking.
-                    if is_debug && abi_pruning_enabled() {
-                        if let Some(exp_dig) = dep_art.dynamic_export_digest {
-                            ordered_inputs.push(LinkKeyInput::Precomputed(exp_dig));
-                        } else {
-                            ordered_inputs.push(LinkKeyInput::File(dep_link_path.clone()));
-                        }
+                    push_input(
+                        &mut ordered_inputs,
+                        &mut ordered_input_labels,
+                        LinkKeyInput::File(dep_link_path.clone()),
+                        None,
+                    );
+                } else if is_debug && abi_pruning_enabled() {
+                    if let Some(exp_dig) = dep_art.dynamic_export_digest {
+                        upstream_abi.insert(
+                            format!("dep_export:{}", dep_art.module_name),
+                            hex::encode(exp_dig),
+                        );
+                        push_input(
+                            &mut ordered_inputs,
+                            &mut ordered_input_labels,
+                            LinkKeyInput::Precomputed(exp_dig),
+                            Some(format!("dep_export:{}", dep_art.module_name)),
+                        );
                     } else {
-                        ordered_inputs.push(LinkKeyInput::File(dep_link_path.clone()));
+                        push_input(
+                            &mut ordered_inputs,
+                            &mut ordered_input_labels,
+                            LinkKeyInput::File(dep_link_path.clone()),
+                            None,
+                        );
                     }
+                } else {
+                    push_input(
+                        &mut ordered_inputs,
+                        &mut ordered_input_labels,
+                        LinkKeyInput::File(dep_link_path.clone()),
+                        None,
+                    );
                 }
-            } else if dep_art.product_type == "com.apple.product-type.library.dynamic"
-                && dep_art.is_mergeable
-                && target_merges_frameworks(target, is_debug)
-            {
-                dep_link_flags.push("-Xlinker".into());
-                dep_link_flags.push("-merge_library".into());
-                dep_link_flags.push("-Xlinker".into());
-                dep_link_flags.push(dep_link_path.display().to_string());
-                ordered_inputs.push(LinkKeyInput::File(dep_link_path.clone()));
             } else {
-                ordered_inputs.push(LinkKeyInput::File(dep_link_path.clone()));
+                push_input(
+                    &mut ordered_inputs,
+                    &mut ordered_input_labels,
+                    LinkKeyInput::File(dep_link_path.clone()),
+                    None,
+                );
             }
         }
     }
 
     for xcf in &all_linked_xcfs {
-        ordered_inputs.push(LinkKeyInput::Precomputed(fingerprint_xcframework_slice(
-            xcf,
-            ctx.stat_cache,
-        )?));
-        push_xcf_flags_dedup(xcf, is_appex, &mut dep_link_flags);
+        let dig = fingerprint_xcframework_slice(xcf, ctx.stat_cache)?;
+        upstream_abi.insert(format!("xcf:{}", xcf.xcframework_name), hex::encode(dig));
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::Precomputed(dig),
+            Some(format!("xcf:{}", xcf.xcframework_name)),
+        );
     }
-    // Dynamic XCFrameworks request `-rpath @executable_path/Frameworks` (and, for appexes,
-    // `@executable_path/../../Frameworks`), which the base link flags already carry as
-    // `-Xlinker -rpath -Xlinker <path>`. Drop the repeats so ld does not see duplicate rpaths.
-    drop_rpaths_already_in_base(&link_flags, &mut dep_link_flags);
-    let mut all_fws: BTreeSet<String> = target.system_frameworks.iter().cloned().collect();
-    let mut all_libs: BTreeSet<String> = target.system_libraries.iter().cloned().collect();
-    for spm_art in spm_deps {
-        all_fws.extend(spm_art.linker_frameworks.iter().cloned());
-        all_libs.extend(spm_art.linker_libraries.iter().cloned());
-    }
-    for fw in &all_fws {
-        if linked_dep_arts
-            .iter()
-            .any(|d| built_dep_matches_link_name(d, fw))
-            || all_linked_xcfs
-                .iter()
-                .any(|x| xcframework_matches_link_name(x, fw))
-        {
-            continue;
-        }
-        dep_link_flags.push("-framework".into());
-        dep_link_flags.push(fw.clone());
-    }
-    for lib in &all_libs {
-        if linked_dep_arts
-            .iter()
-            .any(|d| built_dep_matches_link_name(d, lib))
-            || all_linked_xcfs
-                .iter()
-                .any(|x| xcframework_matches_link_name(x, lib))
-        {
-            continue;
-        }
-        dep_link_flags.push(format!("-l{lib}"));
-    }
-    let has_cxx = target_link_needs_libcxx(target, dep_needs_cxx, spm_deps);
-    if has_cxx && !all_libs.contains("c++") {
-        dep_link_flags.push("-lc++".into());
-    }
-    if !spm_deps.is_empty()
-        || !all_linked_xcfs.is_empty()
-        || target.sources.iter().any(|s| {
-            matches!(
-                s.language,
-                SourceLanguage::Swift | SourceLanguage::ObjC | SourceLanguage::ObjCpp
-            )
-        })
-    {
-        // Match Xcode's `Ld` driver flag (`-fobjc-link-runtime` instead of a trailing bare `-lobjc`)
-        // so Apple's linker resolves re-exported sub-frameworks (e.g. `CFNetwork` via `Foundation`,
-        // `SwiftUICore` via `SwiftUI`) through their umbrella frameworks rather than direct links.
-        dep_link_flags.push("-fobjc-link-runtime".into());
-    }
-
-    let mut key_flags = link_flags.clone();
-    let mut forced: Vec<&str> = spm_deps
-        .iter()
-        .filter(|s| should_force_load_spm_archive(s, is_dylib, force_load_spm_keys))
-        .map(|s| s.key.as_str())
-        .collect();
-    forced.sort();
-    forced.dedup();
-    if !forced.is_empty() {
-        key_flags.push(format!("--force-load-spm-v2:{}", forced.join(",")));
-    }
-    let mut i = 0usize;
-    while i < dep_link_flags.len() {
-        if (dep_link_flags[i] == "-F" || dep_link_flags[i] == "-L") && i + 1 < dep_link_flags.len()
-        {
-            i += 2;
-            continue;
-        }
-        if dep_link_flags[i] == "-Xlinker"
-            && dep_link_flags.get(i + 1).map(String::as_str) == Some("-merge_library")
-            && dep_link_flags.get(i + 2).map(String::as_str) == Some("-Xlinker")
-            && i + 3 < dep_link_flags.len()
-        {
-            let fname = Path::new(&dep_link_flags[i + 3])
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&dep_link_flags[i + 3]);
-            key_flags.push(format!("-merge_library:{fname}"));
-            i += 4;
-            continue;
-        }
-        key_flags.push(dep_link_flags[i].clone());
-        i += 1;
-    }
-    let llvm_lto = resolve_effective_link_lto_mode(&target.build_settings);
-    if llvm_lto.is_enabled() {
-        key_flags.push(format!("--llvm-lto={}", llvm_lto.as_str()));
+    if let Some(cp) = ctx.cocoapods_state_digest {
+        upstream_abi.insert("cocoapods_state".to_string(), hex::encode(cp));
     }
     if let Some(sim_ent) = simulator_entitlements {
-        // Key strictly by normalized tag + SHA-256 of XML and DER payloads (never temporary paths)
-        // so cross-worktree link CAS hits remain path-independent while any entitlement edit
-        // invalidates the Mach-O link output.
-        key_flags.push("--sim-entitlements-v1".to_string());
-        ordered_inputs.push(LinkKeyInput::Precomputed(sim_ent.xml_sha256));
-        ordered_inputs.push(LinkKeyInput::Precomputed(sim_ent.der_sha256));
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::Precomputed(sim_ent.xml_sha256),
+            Some("sim_ent_xml".to_string()),
+        );
+        push_input(
+            &mut ordered_inputs,
+            &mut ordered_input_labels,
+            LinkKeyInput::Precomputed(sim_ent.der_sha256),
+            Some("sim_ent_der".to_string()),
+        );
+        upstream_abi.insert("sim_ent_xml".to_string(), hex::encode(sim_ent.xml_sha256));
+        upstream_abi.insert("sim_ent_der".to_string(), hex::encode(sim_ent.der_sha256));
     }
+
+    let work_root_opt = ctx
+        .work_root_from_mat_dir()
+        .or_else(|| {
+            out_path.ancestors().find_map(|p| {
+                let name = p.file_name().and_then(|s| s.to_str())?;
+                (name == "targets" || name == "products")
+                    .then(|| p.parent())
+                    .flatten()
+            })
+        })
+        .or_else(|| {
+            out_path
+                .ancestors()
+                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
+        });
+    let (link_flags, dep_link_flags, key_flags) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target,
+            is_dylib,
+            is_appex,
+            is_unit_test,
+            export_dynamic,
+            bundle_loader,
+            is_debug,
+            install_name,
+            triple,
+            filtered_other_ldflags: &filtered_other_ldflags,
+            ld_setting_flags: effective_ld_setting_flags,
+            product_entry_point: effective_entry_point,
+            product_libs: &product_flags.libs,
+            linked_deps: &dep_link_facts,
+            spm_deps: &spm_link_facts,
+            all_linked_xcfs: &all_linked_xcfs,
+            has_simulator_entitlements: simulator_entitlements.is_some(),
+            llvm_lto,
+        },
+        &tc_facts,
+    );
 
     let link_key = compute_link_cache_key_with_stat_cache(
         &LinkKeyInputs {
@@ -1239,6 +1116,59 @@ pub(super) fn link_target_cached_direct(
         Some(ctx.stat_cache),
     )?;
 
+    let link_action_id = format!("link:{}:{}", target.name, target.product_name);
+    let record_link_breakdown = |outcome: ActionCacheOutcome| {
+        counters.record_action_breakdown_with(&link_action_id, outcome, || {
+            let norm_roots = NormalizationRoots::from_roots(NormalizationRootPaths {
+                source_root: Some(source_root),
+                work_root: work_root_opt,
+                cache_dir: Some(cache_dir),
+                global_cache_dir: ctx.global_cache_dir,
+                mat_dir: ctx.mat_dir,
+                shared_module_cache: Some(ctx.shared_module_cache),
+                ..Default::default()
+            });
+            let mut link_source_inputs: BTreeMap<String, String> = BTreeMap::new();
+            let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (inp, semantic_label) in ordered_inputs.iter().zip(&ordered_input_labels) {
+                let (base_key, val_hex) = match inp {
+                    LinkKeyInput::File(p) => {
+                        let Ok((_, d)) = ctx.stat_cache.hash_file(p) else {
+                            continue;
+                        };
+                        let key = norm_roots.normalize_breakdown_arg(&p.display().to_string());
+                        (key, hex::encode(d))
+                    }
+                    LinkKeyInput::Precomputed(d) => {
+                        let key = semantic_label
+                            .clone()
+                            .unwrap_or_else(|| "precomputed".to_string());
+                        (key, hex::encode(d))
+                    }
+                };
+                let seen = label_counts.entry(base_key.clone()).or_insert(0);
+                *seen += 1;
+                let final_key = if *seen == 1 {
+                    base_key
+                } else {
+                    format!("{base_key}#{seen}")
+                };
+                link_source_inputs.insert(final_key, val_hex);
+            }
+            build_link_action_breakdown(LinkBreakdownSpec {
+                target_name: &target.name,
+                product_name: &target.product_name,
+                key_flags: &key_flags,
+                roots: &norm_roots,
+                tool_ver: format_tool_ver_from_tc(tc, tc_domain),
+                source_inputs: link_source_inputs,
+                upstream_abi: upstream_abi.clone(),
+                link_key: link_key.clone(),
+                outcome,
+            })
+        });
+    };
+
     let cas_bin = cache_dir.join("link").join(&link_key).join("bin");
     // In Release (`!is_debug`), `out_path` is stripped in-place and `dsymutil` / strip-mode
     // switches require the unstripped CAS binary (`cas_bin`). Never claim a `prev_link_key` hit
@@ -1248,6 +1178,7 @@ pub(super) fn link_target_cached_direct(
         && (is_debug || cas_bin.is_file())
     {
         counters.hit();
+        record_link_breakdown(ActionCacheOutcome::Hit);
         // The worktree's binary is already this link's output: nothing is reused from the
         // cache, so the entry is checked without counting toward the recompute saving.
         let unstripped = if cas_valid_file(&cas_bin) {
@@ -1260,6 +1191,7 @@ pub(super) fn link_target_cached_direct(
 
     if cas_hit_file(&cas_bin) {
         counters.hit();
+        record_link_breakdown(ActionCacheOutcome::Hit);
         let already_identical = out_path.is_file()
             && ctx
                 .stat_cache
@@ -1279,6 +1211,7 @@ pub(super) fn link_target_cached_direct(
         .and_then(|s| s.to_str())
         .unwrap_or("binary");
     counters.miss_link(format!("link '{link_leaf}'"));
+    record_link_breakdown(ActionCacheOutcome::Miss);
     // Link into a unique scratch directory under the product's own file name: ld derives the
     // client name for allowable-client checks from the output's leaf name, and a dot-prefixed
     // temp name reads as an empty client, which let autolinked private sub-frameworks such as
@@ -1287,73 +1220,20 @@ pub(super) fn link_target_cached_direct(
     fs::create_dir_all(&tmp_dir)?;
     let tmp_out = tmp_dir.join(link_leaf);
 
-    let mut clang_args = link_flags;
-    for o in object_files {
-        clang_args.push(o.display().to_string());
-    }
-    for spm_art in spm_deps {
-        if let Some(ref ap) = spm_art.archive_path
-            && ap.is_file()
-        {
-            if should_force_load_spm_archive(spm_art, is_dylib, force_load_spm_keys) {
-                // Match Xcode's SwiftPM relocatable `.o` linkage: force-load single-owner
-                // dylib SPM archives (for downstream symbol resolution) and Objective-C/ObjC++
-                // SPM archives (so ObjC categories like `FMDatabaseAdditions.m` are not
-                // dropped by archive resolution when `OTHER_LDFLAGS` omits `-ObjC`).
-                clang_args.push("-Xlinker".into());
-                clang_args.push("-force_load".into());
-                clang_args.push("-Xlinker".into());
-                clang_args.push(ap.display().to_string());
-            } else {
-                clang_args.push(ap.display().to_string());
-            }
-        }
-    }
-    for dep_id in &linked_dep_ids {
-        if let Some(dep_art) = built_deps.get(dep_id)
-            && let Some(ref dep_link_path) = dep_art.link_path
-        {
-            let merged_dylib = dep_art.product_type == "com.apple.product-type.library.dynamic"
-                && dep_art.is_mergeable
-                && target_merges_frameworks(target, is_debug);
-            if dep_art.appex_bundle.is_none()
-                && dep_art.framework_bundle.is_none()
-                && !merged_dylib
-                && dep_art.product_type != "com.apple.product-type.application"
-            {
-                clang_args.push(dep_link_path.display().to_string());
-            }
-        }
-    }
-    clang_args.extend(dep_link_flags);
     let mut sim_ent_tmp_files: Vec<PathBuf> = Vec::new();
-    if let Some(sim_ent) = simulator_entitlements {
+    let sim_ent_paths: Option<(PathBuf, PathBuf)> = if let Some(sim_ent) = simulator_entitlements {
         let tmp_xml = tmp_out.with_extension("sim.xcent");
         let tmp_der = tmp_out.with_extension("sim.xcent.der");
         fs::write(&tmp_xml, &sim_ent.xml_bytes)?;
         fs::write(&tmp_der, &sim_ent.der_bytes)?;
-        clang_args.extend([
-            "-Xlinker".into(),
-            "-sectcreate".into(),
-            "-Xlinker".into(),
-            "__TEXT".into(),
-            "-Xlinker".into(),
-            "__entitlements".into(),
-            "-Xlinker".into(),
-            tmp_xml.display().to_string(),
-            "-Xlinker".into(),
-            "-sectcreate".into(),
-            "-Xlinker".into(),
-            "__TEXT".into(),
-            "-Xlinker".into(),
-            "__ents_der".into(),
-            "-Xlinker".into(),
-            tmp_der.display().to_string(),
-        ]);
-        sim_ent_tmp_files.push(tmp_xml);
-        sim_ent_tmp_files.push(tmp_der);
-    }
+        sim_ent_tmp_files.push(tmp_xml.clone());
+        sim_ent_tmp_files.push(tmp_der.clone());
+        Some((tmp_xml, tmp_der))
+    } else {
+        None
+    };
     let mut lto_obj_path_for_cleanup: Option<PathBuf> = None;
+    let mut lto_cache_dir_opt: Option<PathBuf> = None;
     if llvm_lto.is_enabled() {
         let has_explicit_lto_obj = other_ldflags.iter().any(|f| f == "-object_path_lto");
         if !has_explicit_lto_obj {
@@ -1374,23 +1254,30 @@ pub(super) fn link_target_cached_direct(
             } else if lto_obj_path.is_file() {
                 let _ = fs::remove_file(&lto_obj_path);
             }
-            clang_args.push("-Xlinker".into());
-            clang_args.push("-object_path_lto".into());
-            clang_args.push("-Xlinker".into());
-            clang_args.push(lto_obj_path.display().to_string());
             lto_obj_path_for_cleanup = Some(lto_obj_path);
         }
         if llvm_lto == LlvmLtoMode::Thin && !other_ldflags.iter().any(|f| f == "-cache_path_lto") {
             let lto_cache_dir = cache_dir.join("lto-cache");
             fs::create_dir_all(&lto_cache_dir)?;
-            clang_args.push("-Xlinker".into());
-            clang_args.push("-cache_path_lto".into());
-            clang_args.push("-Xlinker".into());
-            clang_args.push(lto_cache_dir.display().to_string());
+            lto_cache_dir_opt = Some(lto_cache_dir);
         }
     }
-    clang_args.push("-o".into());
-    clang_args.push(tmp_out.display().to_string());
+    let clang_args = build_link_clang_args_pure(&LinkClangArgsSpec {
+        target,
+        is_debug,
+        object_files,
+        spm_deps: &spm_link_facts,
+        linked_deps: &dep_link_facts,
+        link_flags: &link_flags,
+        dep_link_flags: &dep_link_flags,
+        output_path: &tmp_out,
+        sim_ent_paths: sim_ent_paths
+            .as_ref()
+            .map(|(x, d)| (x.as_path(), d.as_path())),
+        llvm_lto,
+        lto_obj_path: lto_obj_path_for_cleanup.as_deref(),
+        lto_cache_dir: lto_cache_dir_opt.as_deref(),
+    });
 
     let t_link = std::time::Instant::now();
     let link_res = run_direct_tool_ctx(
@@ -1626,7 +1513,7 @@ pub(super) fn should_force_load_spm_archive(
     is_dylib: bool,
     force_load_spm_keys: Option<&BTreeSet<String>>,
 ) -> bool {
-    if spm_art.archive_path.is_none() {
+    if spm_art.dynamic_framework_bundle.is_some() || spm_art.archive_path.is_none() {
         return false;
     }
     if is_dylib {
@@ -1742,7 +1629,7 @@ pub(super) fn collect_dylib_force_load_spm_keys(
 
     let mut out = BTreeSet::new();
     for spm_art in target_spm_deps {
-        if spm_art.archive_path.is_none() {
+        if spm_art.dynamic_framework_bundle.is_some() || spm_art.archive_path.is_none() {
             continue;
         }
         if downstream_direct_spm_keys.contains(&spm_art.key) {
@@ -1840,6 +1727,7 @@ mod tests {
             has_cxx: false,
             pre_signed: false,
             embedded_profile_bundle_id: None,
+            embedded_dynamic_spm_frameworks: Vec::new(),
             hot_entry: None,
         }
     }
@@ -2112,6 +2000,8 @@ mod tests {
             dep_embed_subdirs: Default::default(),
             dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             shell_script_phases: Vec::new(),
             settings_diagnostics: Vec::new(),
         }
@@ -2365,6 +2255,9 @@ mod tests {
                 has_cxx: false,
                 has_objc: false,
                 hot_entry: None,
+                dynamic_framework_bundle: None,
+                dynamic_framework_product_name: None,
+                dynamic_framework_digest: None,
             };
 
         let owned = make_spm("pkg::OwnedUI", "OwnedUI", Vec::new());
@@ -2428,6 +2321,7 @@ mod tests {
             recursive_header_roots: Vec::new(),
             cocoapods_pods_root: None,
             available_configurations: Vec::new(),
+            test_target_ids: BTreeMap::new(),
         };
 
         let forced =
@@ -2469,6 +2363,9 @@ mod tests {
                 has_cxx: false,
                 has_objc,
                 hot_entry: None,
+                dynamic_framework_bundle: None,
+                dynamic_framework_product_name: None,
+                dynamic_framework_digest: None,
             };
 
         let objc_cat = make("RSDatabaseObjC", true, Vec::new());
@@ -2533,6 +2430,9 @@ mod tests {
                     has_cxx,
                     has_objc: false,
                     hot_entry: None,
+                    dynamic_framework_bundle: None,
+                    dynamic_framework_product_name: None,
+                    dynamic_framework_digest: None,
                 }
             };
 
@@ -2738,17 +2638,230 @@ mod tests {
             dep_embed_subdirs: Default::default(),
             dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: settings,
             settings_diagnostics: Vec::new(),
         };
+        let tc_facts = ToolchainFacts {
+            platform: xcloom_core::config::ApplePlatform::IosSimulator,
+            sdk_target: xcloom_core::config::SdkTarget::from_platform(
+                xcloom_core::config::ApplePlatform::IosSimulator,
+            ),
+            developer_dir: PathBuf::from("/Xcode/Contents/Developer"),
+            sdk_path: PathBuf::from("/Xcode/SDKs/iPhoneSimulator.sdk"),
+            sdk_version: "18.0".to_string(),
+            toolchain_usr_dir: PathBuf::from("/Xcode/Toolchains/usr"),
+            platform_dev_dir: PathBuf::from("/Xcode/Platforms/iPhoneSimulator.platform/Developer"),
+            swift_version: "6.0".to_string(),
+            clang_version: "17.0".to_string(),
+            tc_domain: [0u8; 32],
+            swift_concurrency_min_target: None,
+            frontend_plugin_args: Vec::new(),
+            session_file: None,
+            has_swift_frontend: true,
+            has_tc_swift_plat_lib: false,
+            has_plat_private_frameworks: false,
+            has_plat_usr_lib: false,
+            has_xctest_swift_support: false,
+            has_swift_testing_framework: false,
+            testing_swift_flags: Vec::new(),
+            test_framework_search_dirs: Vec::new(),
+        };
+        let has_libcxx = |target: &ResolvedPbxTarget, dep_has_cxx: bool| -> bool {
+            let deps = if dep_has_cxx {
+                vec![LinkDepFact {
+                    module_name: "CxxDep".to_string(),
+                    product_name: "CxxDep".to_string(),
+                    product_type: "com.apple.product-type.library.static".to_string(),
+                    link_path: Some(PathBuf::from("/tmp/libCxxDep.a")),
+                    framework_bundle: None,
+                    is_mergeable: false,
+                    has_cxx: true,
+                    is_appex_or_app: false,
+                    dynamic_export_digest: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            let (_, dep_link_flags, _) = build_link_flags_and_key_flags_pure(
+                &LinkFlagsSpec {
+                    target,
+                    is_dylib: false,
+                    is_appex: false,
+                    is_unit_test: false,
+                    export_dynamic: false,
+                    bundle_loader: None,
+                    is_debug: true,
+                    install_name: None,
+                    triple: "arm64-apple-ios17.0-simulator",
+                    filtered_other_ldflags: &[],
+                    ld_setting_flags: &[],
+                    product_entry_point: None,
+                    product_libs: &[],
+                    linked_deps: &deps,
+                    spm_deps: &[],
+                    all_linked_xcfs: &[],
+                    has_simulator_entitlements: false,
+                    llvm_lto: LlvmLtoMode::Off,
+                },
+                &tc_facts,
+            );
+            dep_link_flags.iter().any(|f| f == "-lc++")
+        };
         assert!(
-            target_link_needs_libcxx(&swift_only_target, false, &[]),
+            has_libcxx(&swift_only_target, false),
             "Swift-only target with SWIFT_OBJC_INTEROP_MODE=objcxx must link -lc++"
         );
 
         let mut plain_target = swift_only_target.clone();
         plain_target.build_settings.clear();
-        assert!(!target_link_needs_libcxx(&plain_target, false, &[]));
-        assert!(target_link_needs_libcxx(&plain_target, true, &[]));
+        assert!(!has_libcxx(&plain_target, false));
+        assert!(has_libcxx(&plain_target, true));
+    }
+
+    #[test]
+    fn dynamic_spm_product_links_as_framework_and_clears_encapsulated_static_archives() {
+        let target = target_with_settings(&[]);
+        let tc_facts = ToolchainFacts {
+            platform: xcloom_core::config::ApplePlatform::IosSimulator,
+            sdk_target: xcloom_core::config::SdkTarget::from_platform(
+                xcloom_core::config::ApplePlatform::IosSimulator,
+            ),
+            developer_dir: PathBuf::from("/Xcode/Contents/Developer"),
+            sdk_path: PathBuf::from("/Xcode/SDKs/iPhoneSimulator.sdk"),
+            sdk_version: "27.2".to_string(),
+            toolchain_usr_dir: PathBuf::from("/Xcode/Toolchains/usr"),
+            platform_dev_dir: PathBuf::from("/Xcode/Platforms/iPhoneSimulator.platform/Developer"),
+            swift_version: "6.4.2".to_string(),
+            clang_version: "17.0".to_string(),
+            tc_domain: [0u8; 32],
+            swift_concurrency_min_target: None,
+            frontend_plugin_args: Vec::new(),
+            session_file: None,
+            has_swift_frontend: true,
+            has_tc_swift_plat_lib: false,
+            has_plat_private_frameworks: false,
+            has_plat_usr_lib: false,
+            has_xctest_swift_support: false,
+            has_swift_testing_framework: false,
+            testing_swift_flags: Vec::new(),
+            test_framework_search_dirs: Vec::new(),
+        };
+        let dyn_fw_path = PathBuf::from("/work/PackageFrameworks/Account.framework");
+        let spm_facts = vec![
+            SpmLinkFact {
+                key: "account::Account".to_string(),
+                archive_path: None,
+                archive_digest: None,
+                dynamic_framework_bundle: Some(dyn_fw_path.clone()),
+                force_load: false,
+                has_cxx: false,
+                linker_frameworks: Vec::new(),
+                linker_libraries: Vec::new(),
+            },
+            SpmLinkFact {
+                key: "extra::StaticLeaf".to_string(),
+                archive_path: Some(FileExistenceFact {
+                    path: PathBuf::from("/work/libStaticLeaf.a"),
+                    exists: true,
+                }),
+                archive_digest: None,
+                dynamic_framework_bundle: None,
+                force_load: true,
+                has_cxx: false,
+                linker_frameworks: Vec::new(),
+                linker_libraries: Vec::new(),
+            },
+        ];
+        let (link_flags, dep_link_flags, key_flags) = build_link_flags_and_key_flags_pure(
+            &LinkFlagsSpec {
+                target: &target,
+                is_dylib: false,
+                is_appex: false,
+                is_unit_test: false,
+                export_dynamic: false,
+                bundle_loader: None,
+                is_debug: true,
+                install_name: None,
+                triple: "arm64-apple-ios18.0-simulator",
+                filtered_other_ldflags: &[],
+                ld_setting_flags: &[],
+                product_entry_point: None,
+                product_libs: &[],
+                linked_deps: &[],
+                spm_deps: &spm_facts,
+                all_linked_xcfs: &[],
+                has_simulator_entitlements: false,
+                llvm_lto: LlvmLtoMode::Off,
+            },
+            &tc_facts,
+        );
+        assert!(
+            key_flags.iter().any(|f| f == "--spm-dyn-fw-v1:Account"),
+            "key_flags must include dynamic SPM product tag: {key_flags:?}"
+        );
+        let clang_args = build_link_clang_args_pure(&LinkClangArgsSpec {
+            target: &target,
+            is_debug: true,
+            object_files: &[],
+            spm_deps: &spm_facts,
+            linked_deps: &[],
+            link_flags: &link_flags,
+            dep_link_flags: &dep_link_flags,
+            output_path: Path::new("/work/App"),
+            sim_ent_paths: None,
+            llvm_lto: LlvmLtoMode::Off,
+            lto_obj_path: None,
+            lto_cache_dir: None,
+        });
+        let fw_pos = clang_args
+            .windows(2)
+            .position(|w| w[0] == "-framework" && w[1] == "Account")
+            .expect("dynamic SPM product must link with -framework Account");
+        let ar_pos = clang_args
+            .iter()
+            .position(|a| a.ends_with("libStaticLeaf.a"))
+            .expect("static SPM dep must still link archive");
+        assert!(
+            fw_pos < ar_pos,
+            "dynamic SPM -framework must precede static archives in clang argv: {clang_args:?}"
+        );
+        assert!(
+            clang_args
+                .windows(2)
+                .any(|w| w[0] == "-F" && w[1] == "/work/PackageFrameworks"),
+            "clang argv must include -F PackageFrameworks: {clang_args:?}"
+        );
+
+        // Dynamic SPM product entry must never be force-loaded as a static archive.
+        let dyn_art = BuiltDirectSpmTarget {
+            key: "account::Account".into(),
+            module_name: "Account".into(),
+            archive_path: Some(PathBuf::from("/work/libAccount.a")),
+            archive_digest: Some([1u8; 32]),
+            swiftmodule_dir: None,
+            swiftmodule_digest: None,
+            abi_pruned: false,
+            recompiled_this_build: false,
+            public_headers_dir: None,
+            modulemap_path: None,
+            resource_bundle: None,
+            resource_bundle_digest: String::new(),
+            macro_plugins: Vec::new(),
+            xcframeworks: Vec::new(),
+            linker_frameworks: Vec::new(),
+            linker_libraries: Vec::new(),
+            has_cxx: false,
+            has_objc: true,
+            hot_entry: None,
+            dynamic_framework_bundle: Some(dyn_fw_path),
+            dynamic_framework_product_name: Some("Account".into()),
+            dynamic_framework_digest: Some([2u8; 32]),
+        };
+        assert!(
+            !should_force_load_spm_archive(&dyn_art, false, None),
+            "dynamic SPM product must not force-load its static archive"
+        );
     }
 }

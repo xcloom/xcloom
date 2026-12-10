@@ -4,6 +4,7 @@ use super::*;
 use crate::direct_profile_enabled;
 use crate::pbxproj_build::{
     finish_checked_output, substitute_build_variables, PbxScriptStage, PbxShellScriptPhase,
+    ResolvedPbxTarget,
 };
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -11,8 +12,418 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use xcloom_core::config::ApplePlatform;
+
+static SOURCE_PACKAGES_LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Inputs for populating the shared Xcode script environment variables common to both
+/// `PBXShellScriptBuildPhase` and scheme `BuildAction` `<PreActions>`/`<PostActions>`.
+pub(super) struct CommonXcodeScriptEnvInput<'a> {
+    pub(super) target: &'a ResolvedPbxTarget,
+    pub(super) target_src_root: &'a Path,
+    pub(super) project_path: Option<&'a Path>,
+    pub(super) project_file_path: Option<&'a Path>,
+    pub(super) products_dir: &'a Path,
+    pub(super) bundle_dir: &'a Path,
+    pub(super) bundle_rel_name: &'a str,
+    pub(super) bundle_id: &'a str,
+    pub(super) configuration: &'a str,
+    pub(super) action_val: &'a str,
+    pub(super) tc: &'a MacosDirectToolchain,
+    pub(super) source_packages_dirs: &'a [PathBuf],
+    pub(super) trusted_host_home: bool,
+}
+
+/// Populate the canonical Xcode build-environment variables shared by `PBXShellScriptBuildPhase`
+/// and scheme `BuildAction` `<PreActions>`/`<PostActions>` (`SRCROOT`, `PROJECT_DIR`,
+/// `WORKSPACE_PATH`/`WORKSPACE_DIR`, DerivedData-compatible `BUILD_DIR`, `BUILT_PRODUCTS_DIR`,
+/// `DWARF_DSYM_*`, bundle folder paths, `SDKROOT`, `DEVELOPER_DIR`, and target identifiers).
+pub(super) fn populate_common_xcode_script_env(
+    vars: &mut BTreeMap<String, String>,
+    inp: &CommonXcodeScriptEnvInput<'_>,
+) {
+    let target = inp.target;
+    let tc = inp.tc;
+    let bundle_rel_name = inp.bundle_rel_name;
+    let plat_name = tc.sdk_target().sdk_platform_name();
+    let effective_plat_name = if tc.platform == ApplePlatform::MacOs {
+        String::new()
+    } else {
+        format!("-{plat_name}")
+    };
+    let exec_base_name = target
+        .build_settings
+        .get("EXECUTABLE_NAME")
+        .map(|v| substitute_build_variables(v, &target.build_settings))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| match target.product_type.as_str() {
+            "com.apple.product-type.library.static" => format!("lib{}.a", target.product_name),
+            "com.apple.product-type.library.dynamic" => format!("lib{}.dylib", target.product_name),
+            _ => target.product_name.clone(),
+        });
+    let is_macos_bundle = tc.platform == ApplePlatform::MacOs
+        && !bundle_rel_name.is_empty()
+        && matches!(
+            target.product_type.as_str(),
+            "com.apple.product-type.application"
+                | "com.apple.product-type.application.on-demand-install-capable"
+                | "com.apple.product-type.application.messages"
+                | "com.apple.product-type.app-extension"
+                | "com.apple.product-type.app-extension.messages-sticker-pack"
+                | "com.apple.product-type.extensionkit-extension"
+                | "com.apple.product-type.xpc-service"
+                | "com.apple.product-type.bundle"
+                | "com.apple.product-type.bundle.unit-test"
+                | "com.apple.product-type.bundle.ui-testing"
+        );
+    let (
+        contents_folder_path,
+        executable_folder_path,
+        executable_path,
+        unlocalized_resources_path,
+        infoplist_path,
+        frameworks_folder_path,
+        shared_frameworks_folder_path,
+        plugins_folder_path,
+        extensions_folder_path,
+        public_headers_folder_path,
+        private_headers_folder_path,
+    ) = if bundle_rel_name.is_empty() {
+        (
+            String::new(),
+            String::new(),
+            exec_base_name.clone(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    } else if is_macos_bundle {
+        (
+            format!("{bundle_rel_name}/Contents"),
+            format!("{bundle_rel_name}/Contents/MacOS"),
+            format!("{bundle_rel_name}/Contents/MacOS/{exec_base_name}"),
+            format!("{bundle_rel_name}/Contents/Resources"),
+            format!("{bundle_rel_name}/Contents/Info.plist"),
+            format!("{bundle_rel_name}/Contents/Frameworks"),
+            format!("{bundle_rel_name}/Contents/SharedFrameworks"),
+            format!("{bundle_rel_name}/Contents/PlugIns"),
+            format!("{bundle_rel_name}/Contents/Extensions"),
+            format!("{bundle_rel_name}/Contents/Headers"),
+            format!("{bundle_rel_name}/Contents/PrivateHeaders"),
+        )
+    } else {
+        (
+            bundle_rel_name.to_string(),
+            bundle_rel_name.to_string(),
+            format!("{bundle_rel_name}/{exec_base_name}"),
+            bundle_rel_name.to_string(),
+            format!("{bundle_rel_name}/Info.plist"),
+            format!("{bundle_rel_name}/Frameworks"),
+            format!("{bundle_rel_name}/SharedFrameworks"),
+            format!("{bundle_rel_name}/PlugIns"),
+            format!("{bundle_rel_name}/Extensions"),
+            format!("{bundle_rel_name}/Headers"),
+            format!("{bundle_rel_name}/PrivateHeaders"),
+        )
+    };
+
+    inject_trusted_host_home(
+        vars,
+        inp.trusted_host_home,
+        std::env::var("HOME").ok().as_deref(),
+    );
+    vars.insert("SRCROOT".into(), inp.target_src_root.display().to_string());
+    vars.insert(
+        "SOURCE_ROOT".into(),
+        inp.target_src_root.display().to_string(),
+    );
+    vars.insert(
+        "PROJECT_DIR".into(),
+        inp.target_src_root.display().to_string(),
+    );
+    if let Some(pfp) = inp.project_file_path {
+        vars.insert("PROJECT_FILE_PATH".into(), pfp.display().to_string());
+    }
+    if !vars.contains_key("WORKSPACE_PATH") || !vars.contains_key("WORKSPACE_DIR") {
+        let pfp_str = inp
+            .project_file_path
+            .map(|p| p.display().to_string())
+            .or_else(|| vars.get("PROJECT_FILE_PATH").cloned());
+        let (ws_path, ws_dir) = derive_workspace_env(
+            inp.project_path,
+            vars.get("WORKSPACE_PATH").map(String::as_str),
+            pfp_str.as_deref(),
+        );
+        if let Some(ws) = ws_path {
+            vars.entry("WORKSPACE_PATH".into())
+                .or_insert_with(|| ws.display().to_string());
+        }
+        if let Some(wd) = ws_dir {
+            vars.entry("WORKSPACE_DIR".into())
+                .or_insert_with(|| wd.display().to_string());
+        }
+    }
+    let build_dir = ensure_xcode_derived_build_dir(inp.products_dir, inp.source_packages_dirs);
+    vars.insert("BUILD_DIR".into(), build_dir.display().to_string());
+    let dsym_file_name = if !bundle_rel_name.is_empty() {
+        format!("{bundle_rel_name}.dSYM")
+    } else {
+        format!("{exec_base_name}.dSYM")
+    };
+    vars.insert(
+        "DWARF_DSYM_FOLDER_PATH".into(),
+        inp.products_dir.display().to_string(),
+    );
+    vars.insert("DWARF_DSYM_FILE_NAME".into(), dsym_file_name);
+    vars.insert(
+        "BUILT_PRODUCTS_DIR".into(),
+        inp.products_dir.display().to_string(),
+    );
+    vars.insert(
+        "TARGET_BUILD_DIR".into(),
+        inp.products_dir.display().to_string(),
+    );
+    vars.insert(
+        "CONFIGURATION_BUILD_DIR".into(),
+        inp.products_dir.display().to_string(),
+    );
+    vars.insert(
+        "CODESIGNING_FOLDER_PATH".into(),
+        inp.bundle_dir.display().to_string(),
+    );
+    vars.insert("CONTENTS_FOLDER_PATH".into(), contents_folder_path);
+    vars.insert("WRAPPER_NAME".into(), bundle_rel_name.to_string());
+    vars.insert(
+        "FULL_PRODUCT_NAME".into(),
+        if bundle_rel_name.is_empty() {
+            exec_base_name.clone()
+        } else {
+            bundle_rel_name.to_string()
+        },
+    );
+    vars.insert("EXECUTABLE_NAME".into(), exec_base_name);
+    vars.insert("EXECUTABLE_FOLDER_PATH".into(), executable_folder_path);
+    vars.insert("EXECUTABLE_PATH".into(), executable_path);
+    vars.insert(
+        "UNLOCALIZED_RESOURCES_FOLDER_PATH".into(),
+        unlocalized_resources_path,
+    );
+    vars.insert("INFOPLIST_PATH".into(), infoplist_path);
+    vars.insert("FRAMEWORKS_FOLDER_PATH".into(), frameworks_folder_path);
+    vars.insert(
+        "SHARED_FRAMEWORKS_FOLDER_PATH".into(),
+        shared_frameworks_folder_path,
+    );
+    vars.insert("PLUGINS_FOLDER_PATH".into(), plugins_folder_path);
+    vars.insert("EXTENSIONS_FOLDER_PATH".into(), extensions_folder_path);
+    vars.insert(
+        "PUBLIC_HEADERS_FOLDER_PATH".into(),
+        public_headers_folder_path,
+    );
+    vars.insert(
+        "PRIVATE_HEADERS_FOLDER_PATH".into(),
+        private_headers_folder_path,
+    );
+    vars.insert("CONFIGURATION".into(), inp.configuration.to_string());
+    vars.insert("PLATFORM_NAME".into(), plat_name.to_string());
+    vars.insert("EFFECTIVE_PLATFORM_NAME".into(), effective_plat_name);
+    vars.insert("SDKROOT".into(), tc.sdk_path.display().to_string());
+    vars.insert("TARGET_NAME".into(), target.name.clone());
+    vars.insert("TARGETNAME".into(), target.name.clone());
+    vars.insert("PRODUCT_NAME".into(), target.product_name.clone());
+    vars.insert("PRODUCT_MODULE_NAME".into(), target.module_name.clone());
+    vars.insert(
+        "PRODUCT_BUNDLE_IDENTIFIER".into(),
+        inp.bundle_id.to_string(),
+    );
+    vars.insert("ACTION".into(), inp.action_val.to_string());
+    vars.insert(
+        "DEVELOPER_DIR".into(),
+        tc.developer_dir.display().to_string(),
+    );
+}
+
+/// Split a `PBXShellScriptBuildPhase` `shellPath` into `(program, extra_args)`.
+///
+/// Xcode allows shell paths that carry flags (for example `"/bin/sh -e"`). When `shell` is an
+/// existing absolute file path, or a relative path containing `'/'` that exists under `cwd`
+/// (matching the subprocess working directory), it is invoked verbatim so paths containing spaces
+/// are preserved while bare names such as `"sh"`/`"bash"` keep `PATH` lookup; otherwise
+/// shell-word splitting separates the executable from its leading flags.
+pub(super) fn split_shell_path(shell: &str, cwd: &Path) -> (String, Vec<String>) {
+    let trimmed = shell.trim();
+    if trimmed.is_empty() {
+        return ("/bin/sh".to_string(), Vec::new());
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path.is_absolute() {
+        if raw_path.is_file() {
+            return (trimmed.to_string(), Vec::new());
+        }
+    } else if trimmed.contains('/') {
+        let joined = cwd.join(raw_path);
+        if joined.is_file() {
+            return (joined.display().to_string(), Vec::new());
+        }
+    }
+    let mut parts = crate::pbxproj_build::split_shell_words(trimmed);
+    if parts.is_empty() {
+        ("/bin/sh".to_string(), Vec::new())
+    } else {
+        let prog = parts.remove(0);
+        (prog, parts)
+    }
+}
+
+fn normalize_container_path(p: &Path) -> &Path {
+    if p.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj")
+        && let Some(parent) = p.parent()
+        && parent.extension().and_then(|s| s.to_str()) == Some("xcodeproj")
+    {
+        return parent;
+    }
+    if p.file_name().and_then(|s| s.to_str()) == Some("contents.xcworkspacedata")
+        && let Some(parent) = p.parent()
+        && parent.extension().and_then(|s| s.to_str()) == Some("xcworkspace")
+    {
+        return parent;
+    }
+    p
+}
+
+/// Derive Xcode's `WORKSPACE_PATH` and `WORKSPACE_DIR` defaults when absent from `build_settings`.
+///
+/// Uses only resolved build-container paths (never directory-scanning `source_root`) and
+/// unwraps `.../Demo.xcodeproj/project.pbxproj` / `.../Demo.xcworkspace/contents.xcworkspacedata`
+/// to their enclosing bundle paths:
+/// 1. If `WORKSPACE_PATH` is already set, derives `WORKSPACE_DIR` from its parent directory.
+/// 2. If `project_or_workspace_path` is a `.xcworkspace`, yields `(<ws>, <ws.parent>)`.
+/// 3. If `project_or_workspace_path` is a `.xcodeproj` (or falls back to `PROJECT_FILE_PATH`),
+///    yields `(<proj>/project.xcworkspace, <proj>)`, matching `xcodebuild`.
+pub(super) fn derive_workspace_env(
+    project_or_workspace_path: Option<&Path>,
+    existing_workspace_path: Option<&str>,
+    project_file_path: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Some(wp) = existing_workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ws = normalize_container_path(Path::new(wp)).to_path_buf();
+        let dir = ws
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        return (Some(ws), dir);
+    }
+    if let Some(p) = project_or_workspace_path.map(normalize_container_path) {
+        let ext = p.extension().and_then(|s| s.to_str());
+        if ext == Some("xcworkspace") {
+            let dir = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            return (Some(p.to_path_buf()), dir);
+        }
+        if ext == Some("xcodeproj") {
+            return (Some(p.join("project.xcworkspace")), Some(p.to_path_buf()));
+        }
+    }
+    if let Some(pfp) = project_file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let xp = normalize_container_path(Path::new(pfp)).to_path_buf();
+        return (Some(xp.join("project.xcworkspace")), Some(xp));
+    }
+    (None, None)
+}
+
+/// Inject host `HOME` into `base_vars` only for trusted, unsandboxed script phase execution
+/// (and only when neither project build settings nor `script_env` already set `HOME`). Under
+/// untrusted or sandboxed builds this stays fail-closed so `${HOME}` is never populated from
+/// the host environment.
+pub(super) fn inject_trusted_host_home(
+    base_vars: &mut BTreeMap<String, String>,
+    trusted: bool,
+    host_home: Option<&str>,
+) {
+    if !trusted || base_vars.contains_key("HOME") {
+        return;
+    }
+    if let Some(home) = host_home.map(str::trim).filter(|s| s.starts_with('/')) {
+        base_vars.insert("HOME".into(), home.to_string());
+    }
+}
+
+/// Materialize an Xcode DerivedData-compatible `<work_root>/Build/Products` symlink pointing at
+/// `<work_root>/Products` (and `<work_root>/SourcePackages` pointing at the active SwiftPM
+/// `SourcePackages` directory when available), returning `BUILD_DIR`.
+///
+/// This satisfies both `$(BUILD_DIR)/...` output paths and Firebase/SPM run-script idioms such as
+/// `${BUILD_DIR%/Build/*}/SourcePackages/checkouts/...` that strip the trailing `/Build/*` suffix
+/// to locate sibling `SourcePackages`.
+pub(super) fn ensure_xcode_derived_build_dir(
+    products_dir: &Path,
+    source_packages_dirs: &[PathBuf],
+) -> PathBuf {
+    let products_parent = products_dir.parent().unwrap_or(products_dir);
+    let Some(work_root) = products_parent.parent() else {
+        return products_parent.to_path_buf();
+    };
+    if products_parent.file_name().and_then(|s| s.to_str()) != Some("Products")
+        || work_root.file_name().and_then(|s| s.to_str()) == Some("Build")
+    {
+        return products_parent.to_path_buf();
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::create_dir_all(products_parent);
+        let build_dir_parent = work_root.join("Build");
+        let build_products = build_dir_parent.join("Products");
+        if fs::create_dir_all(&build_dir_parent).is_ok() {
+            if fs::symlink_metadata(&build_products).is_err() {
+                let _ = std::os::unix::fs::symlink(Path::new("../Products"), &build_products);
+            }
+            if let Some(sp_dir) = source_packages_dirs
+                .iter()
+                .find(|d| d.join("checkouts").is_dir() || d.join("artifacts").is_dir())
+                .or_else(|| source_packages_dirs.iter().find(|d| d.is_dir()))
+            {
+                let link_path = work_root.join("SourcePackages");
+                let needs_link = match fs::symlink_metadata(&link_path) {
+                    Err(_) => true,
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        fs::read_link(&link_path).ok().as_deref() != Some(sp_dir.as_path())
+                    }
+                    Ok(_) => false,
+                };
+                if needs_link {
+                    let seq = SOURCE_PACKAGES_LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp_link = work_root.join(format!(
+                        ".SourcePackages.tmp.{}.{}",
+                        std::process::id(),
+                        seq
+                    ));
+                    let _ = fs::remove_file(&tmp_link);
+                    if std::os::unix::fs::symlink(sp_dir, &tmp_link).is_ok()
+                        && fs::rename(&tmp_link, &link_path).is_err()
+                    {
+                        let _ = fs::remove_file(&tmp_link);
+                    }
+                }
+            }
+            if build_products.is_dir() {
+                return build_products;
+            }
+        }
+    }
+    products_parent.to_path_buf()
+}
 
 pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
     phases: &[PbxShellScriptPhase],
@@ -23,6 +434,7 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
     let ScriptPhaseEnv {
         target,
         source_root,
+        project_path,
         target_work_dir,
         products_dir,
         bundle_dir,
@@ -47,29 +459,13 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
     fs::create_dir_all(&object_file_dir)?;
     fs::create_dir_all(&script_cache_dir)?;
 
-    let plat_name = actool_platform_name(tc.platform);
-    let effective_plat_name = if tc.platform == ApplePlatform::MacOs {
-        String::new()
-    } else {
-        format!("-{plat_name}")
-    };
+    let plat_name = tc.sdk_target().sdk_platform_name();
     let action_val = target
         .build_settings
         .get("ACTION")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(if is_archive { "install" } else { "build" });
-
-    let exec_base_name = target
-        .build_settings
-        .get("EXECUTABLE_NAME")
-        .map(|v| substitute_build_variables(v, &target.build_settings))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| match target.product_type.as_str() {
-            "com.apple.product-type.library.static" => format!("lib{}.a", target.product_name),
-            "com.apple.product-type.library.dynamic" => format!("lib{}.dylib", target.product_name),
-            _ => target.product_name.clone(),
-        });
 
     let is_macos_bundle = tc.platform == ApplePlatform::MacOs
         && !bundle_rel_name.is_empty()
@@ -86,37 +482,6 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
                 | "com.apple.product-type.bundle.unit-test"
                 | "com.apple.product-type.bundle.ui-testing"
         );
-    let (
-        contents_folder_path,
-        executable_folder_path,
-        executable_path,
-        unlocalized_resources_path,
-        infoplist_path,
-    ) = if bundle_rel_name.is_empty() {
-        (
-            String::new(),
-            String::new(),
-            exec_base_name.clone(),
-            String::new(),
-            String::new(),
-        )
-    } else if is_macos_bundle {
-        (
-            format!("{bundle_rel_name}/Contents"),
-            format!("{bundle_rel_name}/Contents/MacOS"),
-            format!("{bundle_rel_name}/Contents/MacOS/{exec_base_name}"),
-            format!("{bundle_rel_name}/Contents/Resources"),
-            format!("{bundle_rel_name}/Contents/Info.plist"),
-        )
-    } else {
-        (
-            bundle_rel_name.to_string(),
-            bundle_rel_name.to_string(),
-            format!("{bundle_rel_name}/{exec_base_name}"),
-            bundle_rel_name.to_string(),
-            format!("{bundle_rel_name}/Info.plist"),
-        )
-    };
 
     let target_src_root = target
         .build_settings
@@ -133,9 +498,26 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
             base_vars.insert(k.clone(), v.clone());
         }
     }
-    base_vars.insert("SRCROOT".into(), target_src_root.display().to_string());
-    base_vars.insert("SOURCE_ROOT".into(), target_src_root.display().to_string());
-    base_vars.insert("PROJECT_DIR".into(), target_src_root.display().to_string());
+    let host_home_trusted = !xcloom_core::config::is_untrusted_pr_env()
+        && ctx.sandbox.as_ref().is_none_or(|s| !s.is_active());
+    populate_common_xcode_script_env(
+        &mut base_vars,
+        &CommonXcodeScriptEnvInput {
+            target,
+            target_src_root: &target_src_root,
+            project_path,
+            project_file_path: None,
+            products_dir,
+            bundle_dir,
+            bundle_rel_name,
+            bundle_id,
+            configuration,
+            action_val,
+            tc,
+            source_packages_dirs: ctx.source_packages_dirs,
+            trusted_host_home: host_home_trusted,
+        },
+    );
     base_vars.insert(
         "DERIVED_FILE_DIR".into(),
         derived_file_dir.display().to_string(),
@@ -160,52 +542,6 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
     base_vars.insert(
         "OBJECT_FILE_DIR".into(),
         object_file_dir.display().to_string(),
-    );
-    base_vars.insert(
-        "BUILT_PRODUCTS_DIR".into(),
-        products_dir.display().to_string(),
-    );
-    base_vars.insert(
-        "TARGET_BUILD_DIR".into(),
-        products_dir.display().to_string(),
-    );
-    base_vars.insert(
-        "CONFIGURATION_BUILD_DIR".into(),
-        products_dir.display().to_string(),
-    );
-    base_vars.insert(
-        "CODESIGNING_FOLDER_PATH".into(),
-        bundle_dir.display().to_string(),
-    );
-    base_vars.insert("CONTENTS_FOLDER_PATH".into(), contents_folder_path.clone());
-    base_vars.insert("WRAPPER_NAME".into(), bundle_rel_name.to_string());
-    base_vars.insert("EXECUTABLE_NAME".into(), exec_base_name.clone());
-    base_vars.insert(
-        "EXECUTABLE_FOLDER_PATH".into(),
-        executable_folder_path.clone(),
-    );
-    base_vars.insert("EXECUTABLE_PATH".into(), executable_path.clone());
-    base_vars.insert(
-        "UNLOCALIZED_RESOURCES_FOLDER_PATH".into(),
-        unlocalized_resources_path.clone(),
-    );
-    base_vars.insert("INFOPLIST_PATH".into(), infoplist_path.clone());
-    base_vars.insert("CONFIGURATION".into(), configuration.to_string());
-    base_vars.insert("PLATFORM_NAME".into(), plat_name.to_string());
-    base_vars.insert(
-        "EFFECTIVE_PLATFORM_NAME".into(),
-        effective_plat_name.clone(),
-    );
-    base_vars.insert("SDKROOT".into(), tc.sdk_path.display().to_string());
-    base_vars.insert("TARGET_NAME".into(), target.name.clone());
-    base_vars.insert("TARGETNAME".into(), target.name.clone());
-    base_vars.insert("PRODUCT_NAME".into(), target.product_name.clone());
-    base_vars.insert("PRODUCT_MODULE_NAME".into(), target.module_name.clone());
-    base_vars.insert("PRODUCT_BUNDLE_IDENTIFIER".into(), bundle_id.to_string());
-    base_vars.insert("ACTION".into(), action_val.to_string());
-    base_vars.insert(
-        "DEVELOPER_DIR".into(),
-        tc.developer_dir.display().to_string(),
     );
     if source_root.join("Pods").is_dir() {
         let pods_root_dir = source_root.join("Pods");
@@ -269,13 +605,21 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
             .collect();
 
         let mut all_dep_inputs = expanded_inputs.clone();
+        let mut input_list_entries: Vec<Vec<PathBuf>> =
+            Vec::with_capacity(expanded_input_lists.len());
         for lpath in &expanded_input_lists {
             all_dep_inputs.push(lpath.clone());
-            all_dep_inputs.extend(read_xcfilelist_paths(lpath, &target_src_root, &base_vars)?);
+            let entries = read_xcfilelist_paths(lpath, &target_src_root, &base_vars)?;
+            all_dep_inputs.extend(entries.iter().cloned());
+            input_list_entries.push(entries);
         }
         let mut all_dep_outputs = expanded_outputs.clone();
+        let mut output_list_entries: Vec<Vec<PathBuf>> =
+            Vec::with_capacity(expanded_output_lists.len());
         for lpath in &expanded_output_lists {
-            all_dep_outputs.extend(read_xcfilelist_paths(lpath, &target_src_root, &base_vars)?);
+            let entries = read_xcfilelist_paths(lpath, &target_src_root, &base_vars)?;
+            all_dep_outputs.extend(entries.iter().cloned());
+            output_list_entries.push(entries);
         }
 
         if is_standard_cocoapods_script_phase(&phase.name) {
@@ -328,17 +672,27 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
                         | "TEMP_DIR"
                         | "CONFIGURATION_TEMP_DIR"
                         | "OBJECT_FILE_DIR"
+                        | "BUILD_DIR"
+                        | "DWARF_DSYM_FOLDER_PATH"
+                        | "DWARF_DSYM_FILE_NAME"
                         | "BUILT_PRODUCTS_DIR"
                         | "TARGET_BUILD_DIR"
                         | "CONFIGURATION_BUILD_DIR"
                         | "CODESIGNING_FOLDER_PATH"
                         | "CONTENTS_FOLDER_PATH"
                         | "WRAPPER_NAME"
+                        | "FULL_PRODUCT_NAME"
                         | "EXECUTABLE_NAME"
                         | "EXECUTABLE_FOLDER_PATH"
                         | "EXECUTABLE_PATH"
                         | "UNLOCALIZED_RESOURCES_FOLDER_PATH"
                         | "INFOPLIST_PATH"
+                        | "FRAMEWORKS_FOLDER_PATH"
+                        | "SHARED_FRAMEWORKS_FOLDER_PATH"
+                        | "PLUGINS_FOLDER_PATH"
+                        | "EXTENSIONS_FOLDER_PATH"
+                        | "PUBLIC_HEADERS_FOLDER_PATH"
+                        | "PRIVATE_HEADERS_FOLDER_PATH"
                         | "CONFIGURATION"
                         | "PLATFORM_NAME"
                         | "EFFECTIVE_PLATFORM_NAME"
@@ -367,11 +721,32 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
         for (i, p) in expanded_inputs.iter().enumerate() {
             exported_env.insert(format!("SCRIPT_INPUT_FILE_{i}"), p.display().to_string());
         }
+        // Match Xcode's build system: materialize resolved `.xcfilelistResolved` files (build
+        // settings expanded, comments stripped, `..` lexically collapsed) under `TARGET_TEMP_DIR`
+        // and point `SCRIPT_{INPUT,OUTPUT}_FILE_LIST_<i>` at those resolved files.
+        let xcfilelist_dir = target_temp_dir.join("xcfilelists");
+        let mut resolved_input_lists: Vec<PathBuf> = Vec::with_capacity(input_list_entries.len());
+        for (i, entries) in input_list_entries.iter().enumerate() {
+            resolved_input_lists.push(write_resolved_xcfilelist(
+                &xcfilelist_dir,
+                &format!("InputFileList-{phase_idx:03}-{i}.xcfilelistResolved"),
+                entries,
+            )?);
+        }
+        let mut resolved_output_lists: Vec<PathBuf> = Vec::with_capacity(output_list_entries.len());
+        for (i, entries) in output_list_entries.iter().enumerate() {
+            resolved_output_lists.push(write_resolved_xcfilelist(
+                &xcfilelist_dir,
+                &format!("OutputFileList-{phase_idx:03}-{i}.xcfilelistResolved"),
+                entries,
+            )?);
+        }
+
         exported_env.insert(
             "SCRIPT_INPUT_FILE_LIST_COUNT".into(),
-            expanded_input_lists.len().to_string(),
+            resolved_input_lists.len().to_string(),
         );
-        for (i, p) in expanded_input_lists.iter().enumerate() {
+        for (i, p) in resolved_input_lists.iter().enumerate() {
             exported_env.insert(
                 format!("SCRIPT_INPUT_FILE_LIST_{i}"),
                 p.display().to_string(),
@@ -386,9 +761,9 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
         }
         exported_env.insert(
             "SCRIPT_OUTPUT_FILE_LIST_COUNT".into(),
-            expanded_output_lists.len().to_string(),
+            resolved_output_lists.len().to_string(),
         );
-        for (i, p) in expanded_output_lists.iter().enumerate() {
+        for (i, p) in resolved_output_lists.iter().enumerate() {
             exported_env.insert(
                 format!("SCRIPT_OUTPUT_FILE_LIST_{i}"),
                 p.display().to_string(),
@@ -398,6 +773,7 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
         // Cache ONLY when `based_on_dependency_analysis` is enabled AND `output_paths` (or
         // `output_file_list_paths`) are declared; scripts with empty outputs ALWAYS re-run!
         let can_cache = phase.based_on_dependency_analysis && !all_dep_outputs.is_empty();
+        let t_always_run = (!can_cache).then(Instant::now);
         let mut sig_hasher = Sha256::new();
         sig_hasher.update(b"xcloom-script-phase-v2\0");
         sig_hasher.update((phase_idx as u64).to_le_bytes());
@@ -481,6 +857,7 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
             git_worktree_state_and_fingerprint(&target_src_root, ctx.stat_cache).map(
                 |(git_fp, git_dirty_before)| {
                     let src_s = target_src_root.display().to_string();
+                    let repo_s = source_root.display().to_string();
                     let bdir_s = bundle_dir.display().to_string();
                     let pdir_s = products_dir.display().to_string();
                     let ddir_s = derived_file_dir.display().to_string();
@@ -495,6 +872,7 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
                             .replace(&wdir_s, "<WORK_DIR>")
                             .replace(&pdir_s, "<PRODUCTS_DIR>")
                             .replace(&src_s, "<SRCROOT>")
+                            .replace(&repo_s, "<REPO_ROOT>")
                     };
                     const BUNDLE_MUTATING_TOKENS: &[&str] = &[
                         "TARGET_BUILD_DIR",
@@ -688,9 +1066,24 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            let mut cmd = Command::new(shell);
-            cmd.arg("-c")
-                .arg(&phase.shell_script)
+            let (shell_prog, shell_extra_args) = split_shell_path(shell, &target_src_root);
+            // Write the phase body to a private temp script file under `TARGET_TEMP_DIR` and pass
+            // it as the script path argument, matching Xcode's `Script-XXXX.sh` execution model so
+            // POSIX shells (`/bin/sh`, `/bin/sh -e`, `/bin/bash -eo pipefail`) AND non-POSIX
+            // interpreters (`/usr/bin/ruby`, `/usr/bin/perl`, `/usr/bin/python3`, `/usr/bin/env`)
+            // all work cleanly without `ARG_MAX` limits.
+            fs::create_dir_all(&target_temp_dir)?;
+            let script_file_path =
+                target_temp_dir.join(format!("Script-{phase_idx}-{}.sh", &sig_hex[..16]));
+            let _ = fs::remove_file(&script_file_path);
+            xcloom_core::fs_safe::create_new_file_nofollow(
+                &script_file_path,
+                phase.shell_script.as_bytes(),
+                0o700,
+            )?;
+            let mut cmd = Command::new(&shell_prog);
+            cmd.args(&shell_extra_args)
+                .arg(&script_file_path)
                 .current_dir(&target_src_root);
             for (k, v) in &exported_env {
                 cmd.env(k, v);
@@ -709,14 +1102,16 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
                 cmd.env("XCLOOM_REAL_XCRUN", "/usr/bin/xcrun");
                 cmd.env("XCLOOM_TOOLCHAIN_BUILD", &tc.xcode_product_build);
             }
-            finish_checked_output(
+            let exec_res = finish_checked_output(
                 cmd,
-                Path::new(shell),
+                Path::new(&shell_prog),
                 &format!(
                     "PBXShellScriptBuildPhase '{}' ({})",
                     phase.name, target.name
                 ),
-            )?;
+            );
+            let _ = fs::remove_file(&script_file_path);
+            exec_res?;
             summary.any_executed = true;
             ctx.stat_cache.invalidate_paths(&all_dep_outputs);
             ctx.stat_cache.clear_build_memos();
@@ -852,6 +1247,22 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
                     let _ = fs::write(&stamp_path, serde_json::to_string(&stamp)?);
                 }
             }
+        }
+
+        if let Some(t_ar) = t_always_run {
+            let phase_name = if phase.name.trim().is_empty() {
+                "Run Script".to_string()
+            } else {
+                phase.name.clone()
+            };
+            ctx.counters
+                .record_always_run_script(DirectAlwaysRunScriptPhase {
+                    target: target.name.clone(),
+                    name: phase_name,
+                    stage: stage_filter,
+                    duration_ms: t_ar.elapsed().as_millis() as u64,
+                    memo_hit,
+                });
         }
 
         for op in &all_dep_outputs {

@@ -1,0 +1,16 @@
+PODS:
+  - DynKit (1.0.0)
+
+DEPENDENCIES:
+  - DynKit (from `LocalPods/DynKit`)
+
+EXTERNAL SOURCES:
+  DynKit:
+    :path: LocalPods/DynKit
+
+SPEC CHECKSUMS:
+  DynKit: a1ffd6174c7ffff68be9e1998bcb8bdf54429d6b
+
+PODFILE CHECKSUM: c749a84daf2fc01d753ca947209657726cea4b50
+
+COCOAPODS: 1.17.0

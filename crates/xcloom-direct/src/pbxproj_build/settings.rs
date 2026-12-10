@@ -7,6 +7,24 @@ use std::path::{Path, PathBuf};
 use xcloom_core::plist_ext::read_plist_preserving_format;
 use xcloom_core::toolchain::{default_platform_id_for_name, SdkManifest};
 
+fn push_base_xcconfig_recording(
+    xcconfig_path: &Path,
+    cfg_name: &str,
+    confine_root: &Path,
+    stack: &mut SettingsStack,
+) -> Result<()> {
+    ensure_path_confined_to_source_root(
+        xcconfig_path,
+        confine_root,
+        "baseConfigurationReference .xcconfig",
+    )?;
+    if !xcconfig_path.is_file() {
+        stack.record_missing_base_xcconfig(xcconfig_path.to_path_buf(), cfg_name.to_string());
+        return Ok(());
+    }
+    stack.push_xcconfig_file_ignoring_external_optional_includes(xcconfig_path, confine_root)
+}
+
 /// Zero-copy counterpart to [`collect_config_list_names`] operating on a borrowed [`PbxDictRef`].
 pub(crate) fn collect_config_list_names_ref(
     objects: &PbxDictRef<'_>,
@@ -94,17 +112,8 @@ pub(crate) fn resolve_config_list_ref(
             Some(anchor_dir.join(rel_path))
         });
     if let Some(xcconfig_path) = base_xcconfig_path {
-        ensure_path_confined_to_source_root(
-            &xcconfig_path,
-            confine_root,
-            "baseConfigurationReference .xcconfig",
-        )?;
-        if xcconfig_path.is_file() {
-            stack.push_xcconfig_file_ignoring_external_optional_includes(
-                &xcconfig_path,
-                confine_root,
-            )?;
-        }
+        let cfg_name = cfg_obj.get_str("name").unwrap_or(desired_config);
+        push_base_xcconfig_recording(&xcconfig_path, cfg_name, confine_root, stack)?;
     }
 
     let mut raw_bs = BTreeMap::new();
@@ -225,16 +234,11 @@ pub fn resolve_config_list(
             Some(anchor_dir.join(rel_path))
         });
     if let Some(xcconfig_path) = base_xcconfig_path {
-        ensure_path_confined_to_source_root(
-            &xcconfig_path,
-            confine_root,
-            "baseConfigurationReference .xcconfig",
-        )?;
-        if xcconfig_path.is_file() {
-            stack.push_xcconfig_file_ignoring_external_optional_includes(
-                &xcconfig_path,
-                confine_root,
-            )?;
+        let cfg_name = cfg_obj.get_str("name").unwrap_or(desired_config);
+        let before = stack.missing_base_xcconfigs().len();
+        push_base_xcconfig_recording(&xcconfig_path, cfg_name, confine_root, stack)?;
+        if let Some(m) = stack.missing_base_xcconfigs().get(before) {
+            bail!("{}", m.format_message());
         }
     }
 

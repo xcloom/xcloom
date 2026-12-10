@@ -404,6 +404,86 @@ fn xctestrun_cache_key_and_exported_project_track_team_prefix_and_source() {
     assert_ne!(custom_key_3, custom_key_1);
 }
 
+#[cfg(unix)]
+#[test]
+fn xctestrun_cache_key_refuses_symlinked_oversized_and_escaped_runner_scheme() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let custom_dir = tmp.path().join("custom");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    export_xctest_runner_project(&custom_dir, "com.custom.app", "TEAM99999").unwrap();
+
+    let store = RunnerStore::at(tmp.path().join("store"));
+    let resolved = resolve_runner_project(
+        &store,
+        &RunnerStartOptions {
+            project: Some(custom_dir.clone()),
+            team_id: Some("TEAM99999".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let scheme_path = resolved
+        .xcodeproj
+        .join("xcshareddata")
+        .join("xcschemes")
+        .join(format!("{RUNNER_SCHEME}.xcscheme"));
+
+    // Valid regular scheme hashes cleanly.
+    let valid_key = xctestrun_cache_key(&resolved, false).unwrap();
+    assert!(!valid_key.is_empty());
+
+    // Symlinked scheme (even to an in-project regular file) is refused.
+    let copy_path = resolved.xcodeproj.join("copy.xcscheme");
+    fs::copy(&scheme_path, &copy_path).unwrap();
+    fs::remove_file(&scheme_path).unwrap();
+    symlink(&copy_path, &scheme_path).unwrap();
+    let sym_err = xctestrun_cache_key(&resolved, false)
+        .unwrap_err()
+        .to_string();
+    assert!(sym_err.contains("symlinked runner scheme"), "{sym_err}");
+    fs::remove_file(&scheme_path).unwrap();
+
+    // Oversized (> MAX_SCHEME_FILE_BYTES) scheme is refused.
+    let big = fs::File::create(&scheme_path).unwrap();
+    big.set_len(xcloom_core::fs_safe::MAX_SCHEME_FILE_BYTES + 1)
+        .unwrap();
+    let big_err = xctestrun_cache_key(&resolved, false)
+        .unwrap_err()
+        .to_string();
+    assert!(big_err.contains("oversized runner scheme"), "{big_err}");
+    fs::remove_file(&scheme_path).unwrap();
+
+    // Missing scheme file still hashes cleanly (matching prior optional scheme behavior).
+    let missing_key = xctestrun_cache_key(&resolved, false).unwrap();
+    assert_ne!(missing_key, valid_key);
+
+    // Escaping symlinked `xcshareddata` directory is refused.
+    let ext_sdir = outside.join("xcshareddata/xcschemes");
+    fs::create_dir_all(&ext_sdir).unwrap();
+    fs::copy(
+        &copy_path,
+        ext_sdir.join(format!("{RUNNER_SCHEME}.xcscheme")),
+    )
+    .unwrap();
+    fs::remove_dir_all(resolved.xcodeproj.join("xcshareddata")).unwrap();
+    symlink(
+        outside.join("xcshareddata"),
+        resolved.xcodeproj.join("xcshareddata"),
+    )
+    .unwrap();
+    let esc_err = xctestrun_cache_key(&resolved, false)
+        .unwrap_err()
+        .to_string();
+    assert!(esc_err.contains("outside confined root"), "{esc_err}");
+    assert!(
+        esc_err.contains(&resolved.xcodeproj.display().to_string()),
+        "{esc_err}"
+    );
+}
+
 #[test]
 fn stop_kills_the_whole_process_group_and_leaves_no_zombie() {
     let tmp = TempDir::new().unwrap();

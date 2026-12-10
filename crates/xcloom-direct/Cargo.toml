@@ -18,6 +18,10 @@ doctest = false
 # Off by default so `cargo test --workspace` stays the <= 15 s T0 loop; see
 # docs/testing.md.
 oracle-tests = []
+# Test-only hooks enabled by dev-dependencies: integration tests and other crates' tests can make
+# `product_spec::live::check_active_xcode` return `ActiveXcodeSpecs::TestAssumeMatched`, so their
+# fixtures do not depend on which Xcode the host has.
+test-support = []
 
 [dependencies]
 anyhow.workspace = true
@@ -32,8 +36,10 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shlex.workspace = true
 tempfile.workspace = true
 xcloom-asc.workspace = true
+xcloom-branches.workspace = true
 xcloom-car.workspace = true
 xcloom-core.workspace = true
 xcloom-pack.workspace = true
@@ -43,6 +49,7 @@ xcloom-sim.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+xcloom-direct = { path = ".", features = ["test-support"] }
 xcloom-test-support.workspace = true
 
 [[test]]
@@ -78,4 +85,64 @@ required-features = ["oracle-tests"]
 [[test]]
 name = "direct_xcodegen_macos_min_os_oracle"
 path = "tests/direct_xcodegen_macos_min_os_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_hosted_test_parity_oracle"
+path = "tests/direct_hosted_test_parity_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_hot_opaque_oracle"
+path = "tests/direct_hot_opaque_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_actool_flags_oracle"
+path = "tests/direct_actool_flags_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_receipt_mutation_oracle"
+path = "tests/direct_receipt_mutation_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_spm_ibtool_oracle"
+path = "tests/direct_spm_ibtool_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_layer_a_xcodebuild_oracle"
+path = "tests/direct_layer_a_xcodebuild_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_relocation_oracle"
+path = "tests/direct_relocation_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_xctestplan_selection_env_oracle"
+path = "tests/direct_xctestplan_selection_env_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_vfsoverlay_oracle"
+path = "tests/direct_vfsoverlay_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "resource_hot_referee_oracle"
+path = "tests/resource_hot_referee_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_two_layer_oracle"
+path = "tests/direct_two_layer_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_watch_framework_oracle"
+path = "tests/direct_watch_framework_oracle.rs"
 required-features = ["oracle-tests"]

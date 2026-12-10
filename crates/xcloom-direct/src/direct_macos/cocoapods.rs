@@ -62,9 +62,11 @@ pub(super) fn check_cocoapods_preflight_readiness(
             .to_path_buf()
     };
 
-    let has_podfile = repo_real.join("Podfile").is_file()
+    let podfile_path = [candidate_dir.join("Podfile"), repo_real.join("Podfile")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let has_podfile = podfile_path.is_some()
         || repo_real.join("Podfile.lock").is_file()
-        || candidate_dir.join("Podfile").is_file()
         || candidate_dir.join("Podfile.lock").is_file();
     if !has_podfile {
         return Ok(());
@@ -77,6 +79,41 @@ pub(super) fn check_cocoapods_preflight_readiness(
     else {
         return Err(missing_reason());
     };
+    if kind == LinuxProjectKind::XcodeProj {
+        let xcodeproj_dir =
+            if resolved_path.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj") {
+                resolved_path
+                    .parent()
+                    .unwrap_or(&resolved_path)
+                    .to_path_buf()
+            } else {
+                resolved_path.clone()
+            };
+        let is_explicit_xcodeproj = project_candidate
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xcodeproj"))
+            || project_candidate.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj");
+        let proj_stem = xcodeproj_dir
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let pbx_integrates =
+            xcloom_core::pbxproj_cocoapods::xcodeproj_integrates_cocoapods(&xcodeproj_dir)
+                .unwrap_or(true);
+        // An explicit non-CocoaPods `.xcodeproj` (or one excluded by a sibling `Podfile`'s
+        // `project '...'` directive) with zero active CocoaPods references must not be blocked by
+        // a sibling `Podfile` belonging to another `.xcodeproj`.
+        if xcloom_core::pbxproj_cocoapods::xcodeproj_exempt_from_sibling_podfile(
+            proj_stem,
+            pbx_integrates,
+            is_explicit_xcodeproj,
+            podfile_path.as_deref(),
+        ) {
+            return Ok(());
+        }
+        return Err(missing_reason());
+    }
     if kind != LinuxProjectKind::XcWorkspace {
         return Err(missing_reason());
     }
@@ -254,17 +291,20 @@ pub(super) fn collect_transitive_built_dep_ids_for_embed(
     ordered
 }
 
-pub(super) fn built_dep_matches_link_name(dep: &BuiltDirectTarget, raw_name: &str) -> bool {
+/// Canonical case-sensitive linker name match shared by CocoaPods linker-flag filtering and
+/// `action_plan/link.rs` system framework/library deduplication.
+pub(crate) fn dep_matches_link_name(product_name: &str, module_name: &str, raw_name: &str) -> bool {
     let stripped_raw = raw_name.strip_prefix("lib").unwrap_or(raw_name);
-    let stripped_prod = dep
-        .product_name
-        .strip_prefix("lib")
-        .unwrap_or(&dep.product_name);
-    dep.product_name == raw_name
-        || dep.module_name == raw_name
+    let stripped_prod = product_name.strip_prefix("lib").unwrap_or(product_name);
+    product_name == raw_name
+        || module_name == raw_name
         || stripped_prod == raw_name
         || stripped_prod == stripped_raw
-        || dep.module_name == stripped_raw
+        || module_name == stripped_raw
+}
+
+pub(super) fn built_dep_matches_link_name(dep: &BuiltDirectTarget, raw_name: &str) -> bool {
+    dep_matches_link_name(&dep.product_name, &dep.module_name, raw_name)
 }
 
 pub(super) fn xcframework_matches_link_name(
@@ -310,6 +350,35 @@ pub(super) fn filter_redundant_pod_linker_flags(
     let mut i = 0usize;
     while i < other_ldflags.len() {
         let tok = other_ldflags[i].as_str();
+        if tok == "-Xlinker"
+            && let Some(arg) = other_ldflags.get(i + 1).map(String::as_str)
+        {
+            if arg == "-framework" || arg == "-weak_framework" || arg == "-l" {
+                if other_ldflags.get(i + 2).map(String::as_str) == Some("-Xlinker")
+                    && let Some(name) = other_ldflags.get(i + 3)
+                    && is_provided(name)
+                {
+                    i += 4;
+                    continue;
+                }
+                if let Some(name) = other_ldflags.get(i + 2)
+                    && name != "-Xlinker"
+                    && is_provided(name)
+                {
+                    i += 3;
+                    continue;
+                }
+            } else if let Some(lib_name) = arg.strip_prefix("-l").filter(|s| !s.is_empty())
+                && is_provided(lib_name)
+            {
+                i += 2;
+                continue;
+            }
+            out.push(other_ldflags[i].clone());
+            out.push(other_ldflags[i + 1].clone());
+            i += 2;
+            continue;
+        }
         if tok == "-framework" || tok == "-weak_framework" || tok == "-l" {
             if let Some(next) = other_ldflags.get(i + 1)
                 && is_provided(next)
@@ -1267,6 +1336,7 @@ fn copy_loose_cocoapods_resources_from_script(
                     device_families: &device_families,
                     dev_lang: &dev_lang,
                     generate_swift_asset_symbols: false,
+                    generate_swift_asset_symbol_extensions: false,
                     asset_optimization: resolve_asset_catalog_optimization(&target.build_settings),
                 },
                 ctx,

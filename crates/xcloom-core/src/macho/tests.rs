@@ -761,7 +761,7 @@ fn appstore_252_detects_forbidden_dylib_load_commands_across_all_variants() {
         (LC_LAZY_LOAD_DYLIB, "@rpath/XCLoomDeviceRunner.dylib"),
         (
             LC_LOAD_DYLIB,
-            "@executable_path/Frameworks/libXCLoomRuntime.dylib",
+            "@executable_path/Frameworks/libXCLoomHotKernel.dylib",
         ),
     ] {
         let bin = build_synthetic_252_macho64(0x0100_000c, 0, &[(cmd, lib)], &[], &[]);
@@ -1519,7 +1519,7 @@ proptest! {
         let _ = parse_macho_bytes(&buf);
         let _ = parse_macho_build_versions(&buf);
         let _ = parse_superblob_bytes(&buf);
-        let _ = inject_lc_load_dylib(&buf, "@executable_path/Frameworks/libXCLoomRuntime.dylib");
+        let _ = inject_lc_load_dylib(&buf, "@executable_path/Frameworks/libXCLoomHotKernel.dylib");
         let td = tempfile::tempdir().unwrap();
         let p = td.path().join("mutated");
         fs::write(&p, &buf).unwrap();
@@ -1773,7 +1773,7 @@ fn appstore_252_detects_dev_probe_and_runtime_symtab_and_section_markers() {
 
 #[test]
 fn inject_lc_load_dylib_supports_thin64_fat32_fat64_idempotence_headerpad_and_cs_strip() {
-    let install_name = "@executable_path/Frameworks/libXCLoomRuntime.dylib";
+    let install_name = "@executable_path/Frameworks/libXCLoomHotKernel.dylib";
 
     // 1. Insufficient header padding fails explicitly.
     let tight = build_synthetic_252_macho64_with_pad(
@@ -1894,8 +1894,9 @@ fn inject_lc_load_dylib_supports_thin64_fat32_fat64_idempotence_headerpad_and_cs
 
 #[test]
 fn inject_lc_load_dylib_reserves_16_bytes_for_lc_code_signature_at_boundary() {
-    let install_name = "@executable_path/Frameworks/libXCLoomRuntime.dylib";
-    // 24 + 50 + 1 = 75 -> aligned up to 8-byte boundary = 80 bytes.
+    let install_name = "@executable_path/Frameworks/libXCLoomHotKernel.dylib";
+    // 24 (dylib_command) + 52 (install name) + 1 (NUL) = 77 -> aligned up to 8 bytes = 80.
+    assert_eq!(install_name.len(), 52);
     let aligned_cmdsize = ((24 + install_name.len() + 1) + 7) & !7;
     assert_eq!(aligned_cmdsize, 80);
 
@@ -2014,6 +2015,190 @@ fn inject_lc_load_dylib_reserves_16_bytes_for_lc_code_signature_at_boundary() {
     assert!(loads.iter().any(|d| d.path == install_name));
 }
 
+#[test]
+fn inspect_macho_headerpad_measures_thin_fat_zerofill_symtab_dysymtab_and_rejects_malformed() {
+    // 1. Thin 64-bit Mach-O: subtracts both hdr_size (32) and sizeofcmds (152).
+    let seg_cmdsize = 72usize + 80;
+    let sect_offset = 2248u32;
+    let mut thin64 = vec![0u8; 4096];
+    for (i, w) in [MH_MAGIC_64, 0x0100_000c, 0, 2, 1, seg_cmdsize as u32, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        thin64[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    thin64[32..36].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    thin64[36..40].copy_from_slice(&(seg_cmdsize as u32).to_le_bytes());
+    thin64[40..46].copy_from_slice(b"__TEXT");
+    thin64[72..80].copy_from_slice(&0u64.to_le_bytes());
+    thin64[80..88].copy_from_slice(&4096u64.to_le_bytes());
+    thin64[96..100].copy_from_slice(&1u32.to_le_bytes());
+    thin64[104 + 40..104 + 48].copy_from_slice(&16u64.to_le_bytes());
+    thin64[104 + 48..104 + 52].copy_from_slice(&sect_offset.to_le_bytes());
+
+    let hp = inspect_macho_headerpad(&thin64).unwrap();
+    assert_eq!(
+        hp,
+        MachoHeaderpadInfo {
+            macho_header_bytes: 32,
+            ncmds: 1,
+            sizeofcmds: 152,
+            load_commands_end_offset: 184,
+            first_sect_offset: 2248,
+            first_data_offset: 2248,
+            free_headerpad_bytes: 2248 - 184,
+        }
+    );
+
+    // 2. Zerofill section (S_ZEROFILL=0x01) is ignored while LC_SYMTAB & LC_DYSYMTAB bound first_data_offset.
+    let seg2_cmdsize = 72usize + 2 * 80;
+    let symtab_cmdsize = 24usize;
+    let dysymtab_cmdsize = 80usize;
+    let sizeofcmds = seg2_cmdsize + symtab_cmdsize + dysymtab_cmdsize;
+    let mut zf = vec![0u8; 4096];
+    for (i, w) in [MH_MAGIC_64, 0x0100_000c, 0, 2, 3, sizeofcmds as u32, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        zf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    zf[32..36].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    zf[36..40].copy_from_slice(&(seg2_cmdsize as u32).to_le_bytes());
+    zf[40..46].copy_from_slice(b"__DATA");
+    zf[80..88].copy_from_slice(&4096u64.to_le_bytes());
+    zf[96..100].copy_from_slice(&2u32.to_le_bytes());
+    // Section 0: S_ZEROFILL at low offset 400 (must be skipped).
+    let s0 = 32 + 72;
+    zf[s0 + 40..s0 + 48].copy_from_slice(&64u64.to_le_bytes());
+    zf[s0 + 48..s0 + 52].copy_from_slice(&400u32.to_le_bytes());
+    zf[s0 + 64..s0 + 68].copy_from_slice(&0x01u32.to_le_bytes());
+    // Section 1: regular section at offset 2048.
+    let s1 = s0 + 80;
+    zf[s1 + 40..s1 + 48].copy_from_slice(&64u64.to_le_bytes());
+    zf[s1 + 48..s1 + 52].copy_from_slice(&2048u32.to_le_bytes());
+    // LC_SYMTAB at symoff=1024.
+    let sym = 32 + seg2_cmdsize;
+    for (i, w) in [LC_SYMTAB, symtab_cmdsize as u32, 1024, 1, 2500, 16]
+        .into_iter()
+        .enumerate()
+    {
+        zf[sym + i * 4..sym + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    // LC_DYSYMTAB with indirectsymoff=900, nindirectsyms=2 (earlier than symoff=1024).
+    let dysym = sym + symtab_cmdsize;
+    zf[dysym..dysym + 4].copy_from_slice(&LC_DYSYMTAB.to_le_bytes());
+    zf[dysym + 4..dysym + 8].copy_from_slice(&(dysymtab_cmdsize as u32).to_le_bytes());
+    zf[dysym + 56..dysym + 60].copy_from_slice(&900u32.to_le_bytes());
+    zf[dysym + 60..dysym + 64].copy_from_slice(&2u32.to_le_bytes());
+
+    let hp_zf = inspect_macho_headerpad(&zf).unwrap();
+    assert_eq!(hp_zf.first_sect_offset, 2048);
+    assert_eq!(hp_zf.first_data_offset, 900);
+    assert_eq!(hp_zf.free_headerpad_bytes, 900 - (32 + sizeofcmds as u64));
+
+    // 3. Universal FAT32 & FAT64 return the minimum-headroom limiting slice.
+    let tight_slice = build_synthetic_252_macho64_with_pad(
+        0x0100_000c,
+        0,
+        &[(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib")],
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            data: &[0xc0, 0x03, 0x5f, 0xd6],
+        }],
+        &[],
+        32,
+    );
+    let wide_slice = build_synthetic_252_macho64_with_pad(
+        0x0100_0007,
+        3,
+        &[(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib")],
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            data: &[0xc3],
+        }],
+        &[],
+        256,
+    );
+    let tight_hp = inspect_macho_headerpad(&tight_slice).unwrap();
+    let wide_hp = inspect_macho_headerpad(&wide_slice).unwrap();
+    assert!(tight_hp.free_headerpad_bytes < wide_hp.free_headerpad_bytes);
+
+    let fat64 = wrap_fat64(&[
+        (0x0100_0007, 3, &wide_slice),
+        (0x0100_000c, 0, &tight_slice),
+    ]);
+    assert_eq!(inspect_macho_headerpad(&fat64).unwrap(), tight_hp);
+
+    let off1 = 64usize;
+    let off2 = (off1 + wide_slice.len() + 15) & !15;
+    let mut fat32 = vec![0u8; off2 + tight_slice.len()];
+    fat32[0..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+    fat32[4..8].copy_from_slice(&2u32.to_be_bytes());
+    for (idx, (cpu, sub, o, s)) in [
+        (0x0100_0007u32, 3u32, off1, wide_slice.len()),
+        (0x0100_000cu32, 0u32, off2, tight_slice.len()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = 8 + idx * 20;
+        fat32[p..p + 4].copy_from_slice(&cpu.to_be_bytes());
+        fat32[p + 4..p + 8].copy_from_slice(&sub.to_be_bytes());
+        fat32[p + 8..p + 12].copy_from_slice(&(o as u32).to_be_bytes());
+        fat32[p + 12..p + 16].copy_from_slice(&(s as u32).to_be_bytes());
+        fat32[p + 16..p + 20].copy_from_slice(&4u32.to_be_bytes());
+    }
+    fat32[off1..off1 + wide_slice.len()].copy_from_slice(&wide_slice);
+    fat32[off2..off2 + tight_slice.len()].copy_from_slice(&tight_slice);
+    assert_eq!(inspect_macho_headerpad(&fat32).unwrap(), tight_hp);
+
+    // 4. Negative cases fail closed: truncated binary, undersized LC_SEGMENT_64, truncated 64/32
+    //    section tables, and truncated FAT / FAT64 arch tables.
+    assert!(inspect_macho_headerpad(b"\xcf\xfa\xed\xfe\x00\x00").is_err());
+
+    let mut undersized64 = vec![0u8; 512];
+    for (i, w) in [MH_MAGIC_64, 0x0100_000c, 0, 2, 1, 40, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        undersized64[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    undersized64[32..36].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    undersized64[36..40].copy_from_slice(&40u32.to_le_bytes());
+    assert!(inspect_macho_headerpad(&undersized64).is_err());
+
+    let mut trunc_sect64 = thin64.clone();
+    trunc_sect64[96..100].copy_from_slice(&2u32.to_le_bytes());
+    assert!(inspect_macho_headerpad(&trunc_sect64).is_err());
+
+    let seg32_sz = 56u32 + 68;
+    let mut trunc_sect32 = vec![0u8; 512];
+    for (i, w) in [MH_MAGIC, 0x0c, 0, 2, 1, seg32_sz, 0]
+        .into_iter()
+        .enumerate()
+    {
+        trunc_sect32[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    trunc_sect32[28..32].copy_from_slice(&LC_SEGMENT.to_le_bytes());
+    trunc_sect32[32..36].copy_from_slice(&seg32_sz.to_le_bytes());
+    trunc_sect32[28 + 48..28 + 52].copy_from_slice(&2u32.to_le_bytes());
+    assert!(inspect_macho_headerpad(&trunc_sect32).is_err());
+
+    let mut fat_bad = Vec::new();
+    fat_bad.extend_from_slice(&FAT_MAGIC.to_be_bytes());
+    fat_bad.extend_from_slice(&4u32.to_be_bytes());
+    fat_bad.extend_from_slice(&[0u8; 20]);
+    assert!(inspect_macho_headerpad(&fat_bad).is_err());
+
+    let mut fat64_bad = Vec::new();
+    fat64_bad.extend_from_slice(&FAT_MAGIC_64.to_be_bytes());
+    fat64_bad.extend_from_slice(&2u32.to_be_bytes());
+    fat64_bad.extend_from_slice(&[0u8; 32]);
+    assert!(inspect_macho_headerpad(&fat64_bad).is_err());
+}
+
 #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
 #[test]
 fn inject_lc_load_dylib_real_clang_thin_and_universal_otool_and_codesign_verify() {
@@ -2037,7 +2222,7 @@ fn inject_lc_load_dylib_real_clang_thin_and_universal_otool_and_codesign_verify(
         String::from_utf8_lossy(&st.stderr)
     );
 
-    let install_name = "@executable_path/Frameworks/libXCLoomRuntime.dylib";
+    let install_name = "@executable_path/Frameworks/libXCLoomHotKernel.dylib";
     assert!(inject_lc_load_dylib_in_place(&thin_bin, install_name).unwrap());
     assert!(!inject_lc_load_dylib_in_place(&thin_bin, install_name).unwrap());
 
@@ -2090,4 +2275,1645 @@ fn inject_lc_load_dylib_real_clang_thin_and_universal_otool_and_codesign_verify(
         2,
         "expected install_name in both arm64 and x86_64 slices: {otool_fat_str}"
     );
+}
+
+fn build_thin64_uuid_and_dylibs(
+    cputype: u32,
+    cpusubtype: u32,
+    filetype: u32,
+    uuid: Option<[u8; 16]>,
+    dylib_loads: &[(u32, &str)],
+) -> Vec<u8> {
+    let mut cmds = Vec::new();
+    let mut ncmds: u32 = 0;
+
+    if let Some(u) = uuid {
+        cmds.extend_from_slice(&LC_UUID.to_le_bytes());
+        cmds.extend_from_slice(&24u32.to_le_bytes());
+        cmds.extend_from_slice(&u);
+        ncmds += 1;
+    }
+
+    for &(cmd, path) in dylib_loads {
+        let str_off: u32 = 24;
+        let raw_len = 24 + path.len() + 1;
+        let cmdsize = (raw_len + 7) & !7;
+        cmds.extend_from_slice(&cmd.to_le_bytes());
+        cmds.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+        cmds.extend_from_slice(&str_off.to_le_bytes());
+        cmds.extend_from_slice(&2u32.to_le_bytes()); // timestamp
+        cmds.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // current_version
+        cmds.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // compatibility_version
+        cmds.extend_from_slice(path.as_bytes());
+        cmds.push(0);
+        while cmds.len() % 8 != 0 {
+            cmds.push(0);
+        }
+        ncmds += 1;
+    }
+
+    let mut out = Vec::with_capacity(32 + cmds.len());
+    out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    out.extend_from_slice(&cputype.to_le_bytes());
+    out.extend_from_slice(&cpusubtype.to_le_bytes());
+    out.extend_from_slice(&filetype.to_le_bytes());
+    out.extend_from_slice(&ncmds.to_le_bytes());
+    out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    out.extend_from_slice(&cmds);
+    out
+}
+
+fn wrap_fat32_slices(slices: &[(u32, u32, &[u8])]) -> Vec<u8> {
+    let table_end = 8 + slices.len() * 20;
+    let mut offsets = Vec::with_capacity(slices.len());
+    let mut cur = table_end;
+    for (_, _, bytes) in slices {
+        offsets.push(cur);
+        cur += bytes.len();
+    }
+    let mut fat = Vec::with_capacity(cur);
+    fat.extend_from_slice(&FAT_MAGIC.to_be_bytes());
+    fat.extend_from_slice(&(slices.len() as u32).to_be_bytes());
+    for ((cputype, cpusubtype, bytes), off) in slices.iter().zip(&offsets) {
+        fat.extend_from_slice(&cputype.to_be_bytes());
+        fat.extend_from_slice(&cpusubtype.to_be_bytes());
+        fat.extend_from_slice(&(*off as u32).to_be_bytes());
+        fat.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        fat.extend_from_slice(&14u32.to_be_bytes());
+    }
+    for (_, _, bytes) in slices {
+        fat.extend_from_slice(bytes);
+    }
+    fat
+}
+
+fn write_test_info_plist(plist_path: &std::path::Path, entries: &[(&str, &str)]) {
+    let mut dict = plist::Dictionary::new();
+    for &(k, v) in entries {
+        dict.insert(k.to_string(), plist::Value::String(v.to_string()));
+    }
+    crate::plist_ext::write_plist_with_format(
+        plist_path,
+        &dict,
+        crate::plist_ext::PlistFormat::Xml,
+    )
+    .unwrap();
+}
+
+#[test]
+fn classify_app_layout_pure_covers_all_three_layouts_and_rejects_invalid_paths() {
+    let load = |path: &str| MachoDylibLoad {
+        path: path.to_string(),
+        is_weak: false,
+    };
+
+    // SingleBinary when no two-layer key and no matching `.debug.dylib` load command.
+    assert_eq!(
+        classify_app_layout_pure("Demo", None, &[load("@rpath/Other.debug.dylib")]).unwrap(),
+        ObservedAppLayout::SingleBinary
+    );
+    // An executable already named `.debug.dylib` never recurses into `.debug.dylib.debug.dylib`.
+    assert_eq!(
+        classify_app_layout_pure(
+            "Demo.debug.dylib",
+            None,
+            &[load("@rpath/Demo.debug.dylib.debug.dylib")]
+        )
+        .unwrap(),
+        ObservedAppLayout::SingleBinary
+    );
+
+    // XcodeDebugDylib across all 4 supported dyld reference prefixes and both iOS and macOS paths.
+    for dylib_ref in [
+        "@rpath/Demo.debug.dylib",
+        "@executable_path/Demo.debug.dylib",
+        "@loader_path/Demo.debug.dylib",
+        "Demo.debug.dylib",
+    ] {
+        assert_eq!(
+            classify_app_layout_pure("Demo", None, &[load(dylib_ref)]).unwrap(),
+            ObservedAppLayout::XcodeDebugDylib {
+                companion_rel_path: "Demo.debug.dylib".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_app_layout_pure("Contents/MacOS/Demo", None, &[load(dylib_ref)]).unwrap(),
+            ObservedAppLayout::XcodeDebugDylib {
+                companion_rel_path: "Contents/MacOS/Demo.debug.dylib".to_string(),
+            }
+        );
+    }
+
+    // XcloomTwoLayer declared via single `XCLoomCodeDylibRelPath` key (trimmed, takes precedence).
+    assert_eq!(
+        classify_app_layout_pure(
+            "Demo",
+            Some("  Frameworks/libXCLoomAppCode.dylib  "),
+            &[load("@rpath/Demo.debug.dylib")],
+        )
+        .unwrap(),
+        ObservedAppLayout::XcloomTwoLayer {
+            code_dylib_rel_path: "Frameworks/libXCLoomAppCode.dylib".to_string(),
+        }
+    );
+
+    // Invalid bundle-relative paths and self-pointing launch path fail closed with SafetyViolation.
+    for bad_rel in [
+        "",
+        "   ",
+        "/etc/passwd",
+        "Frameworks/Code.dylib/",
+        "../outside.dylib",
+        "Frameworks/../outside.dylib",
+        "Frameworks/./Code.dylib",
+        "./Frameworks/Code.dylib",
+        "Frameworks//bad.dylib",
+        "Frameworks\\bad.dylib",
+        "Frameworks/bad\0.dylib",
+        "Demo",
+    ] {
+        let err = classify_app_layout_pure("Demo", Some(bad_rel), &[]).unwrap_err();
+        assert!(
+            err.is_safety_violation(),
+            "bad rel '{bad_rel}' must be rejected as SafetyViolation, got: {err}"
+        );
+    }
+    let self_mac_err =
+        classify_app_layout_pure("Contents/MacOS/Demo", Some("Contents/MacOS/Demo"), &[])
+            .unwrap_err();
+    assert!(
+        self_mac_err.is_safety_violation(),
+        "macOS self-pointing code_dylib_rel_path must be rejected as SafetyViolation"
+    );
+
+    // Invalid launch_rel_path inputs fail closed with SafetyViolation.
+    for bad_launch in [
+        "",
+        "   ",
+        "/Demo",
+        "Demo/",
+        "../Demo",
+        "Contents/./MacOS/Demo",
+        "Contents//MacOS/Demo",
+        "Contents\\MacOS\\Demo",
+        "Demo\0",
+    ] {
+        let err = classify_app_layout_pure(bad_launch, None, &[]).unwrap_err();
+        assert!(
+            err.is_safety_violation(),
+            "bad launch_rel_path '{bad_launch}' must be rejected as SafetyViolation, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn resolve_app_code_uuid_handles_all_three_observed_layouts_and_fat_arm64_preference() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. SingleBinary (flat iOS bundle) with a stray unreferenced `<Exec>.debug.dylib` -> ignores stray file.
+    let single_app = td.path().join("PlainApp.app");
+    fs::create_dir_all(&single_app).unwrap();
+    write_test_info_plist(
+        &single_app.join("Info.plist"),
+        &[("CFBundleExecutable", "PlainApp")],
+    );
+    let plain_bin = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 2, Some([0x11; 16]), &[]);
+    let stray_dbg = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x99; 16]), &[]);
+    fs::write(single_app.join("PlainApp"), &plain_bin).unwrap();
+    fs::write(single_app.join("PlainApp.debug.dylib"), &stray_dbg).unwrap();
+
+    let single_id = resolve_app_code_uuid(&single_app).unwrap();
+    assert_eq!(single_id.layout, ObservedAppLayout::SingleBinary);
+    assert_eq!(
+        single_id.launch_executable_path,
+        single_app.join("PlainApp")
+    );
+    assert_eq!(single_id.code_image_path, single_app.join("PlainApp"));
+    assert_eq!(
+        single_id.runtime_injection_target(),
+        single_app.join("PlainApp")
+    );
+    assert_eq!(single_id.code_uuid, "11111111-1111-1111-1111-111111111111");
+
+    // 2. XcodeDebugDylib (`ENABLE_DEBUG_DYLIB=YES`): launch stub stays byte-identical while
+    //    `.debug.dylib` UUID changes, and a FAT companion prefers `arm64` over `x86_64`.
+    let dbg_app = td.path().join("DebugDylibApp.app");
+    fs::create_dir_all(&dbg_app).unwrap();
+    write_test_info_plist(
+        &dbg_app.join("Info.plist"),
+        &[("CFBundleExecutable", "DebugDylibApp")],
+    );
+    let stub_bin = build_thin64_uuid_and_dylibs(
+        0x0100_000c,
+        0,
+        2,
+        Some([0xAA; 16]),
+        &[(LC_LOAD_DYLIB, "@rpath/DebugDylibApp.debug.dylib")],
+    );
+    let dbg_v1 = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x22; 16]), &[]);
+    fs::write(dbg_app.join("DebugDylibApp"), &stub_bin).unwrap();
+    fs::write(dbg_app.join("DebugDylibApp.debug.dylib"), &dbg_v1).unwrap();
+
+    let dbg_id_1 = resolve_app_code_uuid(&dbg_app).unwrap();
+    assert_eq!(
+        dbg_id_1.layout,
+        ObservedAppLayout::XcodeDebugDylib {
+            companion_rel_path: "DebugDylibApp.debug.dylib".to_string(),
+        }
+    );
+    assert_eq!(
+        dbg_id_1.launch_executable_path,
+        dbg_app.join("DebugDylibApp")
+    );
+    assert_eq!(
+        dbg_id_1.code_image_path,
+        dbg_app.join("DebugDylibApp.debug.dylib")
+    );
+    assert_eq!(
+        dbg_id_1.runtime_injection_target(),
+        dbg_app.join("DebugDylibApp.debug.dylib")
+    );
+    assert_eq!(dbg_id_1.code_uuid, "22222222-2222-2222-2222-222222222222");
+
+    // Edit Swift code -> stub stays byte-identical (UUID AAAA...), FAT companion carries x86_64 + arm64.
+    let x86_slice = build_thin64_uuid_and_dylibs(0x0100_0007, 3, 6, Some([0x33; 16]), &[]);
+    let arm64_slice = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x44; 16]), &[]);
+    let dbg_v2_fat =
+        wrap_fat32_slices(&[(0x0100_0007, 3, &x86_slice), (0x0100_000c, 0, &arm64_slice)]);
+    fs::write(dbg_app.join("DebugDylibApp.debug.dylib"), &dbg_v2_fat).unwrap();
+
+    let dbg_id_2 = resolve_app_code_uuid(&dbg_app).unwrap();
+    assert_eq!(dbg_id_2.code_uuid, "44444444-4444-4444-4444-444444444444");
+    assert_ne!(dbg_id_2.code_uuid, dbg_id_1.code_uuid);
+
+    // Standalone executable resolver agrees on `<Exec>.debug.dylib`.
+    let exec_id = resolve_executable_code_uuid(&dbg_app.join("DebugDylibApp")).unwrap();
+    assert_eq!(exec_id.code_uuid, dbg_id_2.code_uuid);
+    assert_eq!(exec_id.code_image_path, dbg_id_2.code_image_path);
+
+    // 3. macOS Contents/MacOS bundle with XcodeDebugDylib.
+    let mac_app = td.path().join("MacDemo.app");
+    fs::create_dir_all(mac_app.join("Contents/MacOS")).unwrap();
+    write_test_info_plist(
+        &mac_app.join("Contents/Info.plist"),
+        &[("CFBundleExecutable", "MacDemo")],
+    );
+    let mac_stub = build_thin64_uuid_and_dylibs(
+        0x0100_000c,
+        0,
+        2,
+        Some([0xAB; 16]),
+        &[(LC_LOAD_DYLIB, "@executable_path/MacDemo.debug.dylib")],
+    );
+    let mac_dbg = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x55; 16]), &[]);
+    fs::write(mac_app.join("Contents/MacOS/MacDemo"), &mac_stub).unwrap();
+    fs::write(mac_app.join("Contents/MacOS/MacDemo.debug.dylib"), &mac_dbg).unwrap();
+
+    let mac_id = resolve_app_code_uuid(&mac_app).unwrap();
+    assert_eq!(
+        mac_id.layout,
+        ObservedAppLayout::XcodeDebugDylib {
+            companion_rel_path: "Contents/MacOS/MacDemo.debug.dylib".to_string(),
+        }
+    );
+    assert_eq!(mac_id.code_uuid, "55555555-5555-5555-5555-555555555555");
+
+    // 4. XcloomTwoLayer declared with single `XCLoomCodeDylibRelPath` key under Frameworks/.
+    let two_app = td.path().join("TwoLayer.app");
+    fs::create_dir_all(two_app.join("Frameworks")).unwrap();
+    write_test_info_plist(
+        &two_app.join("Info.plist"),
+        &[
+            ("CFBundleExecutable", "TwoLayer"),
+            (
+                XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY,
+                "Frameworks/libXCLoomAppCode.dylib",
+            ),
+        ],
+    );
+    let two_stub = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 2, Some([0xBB; 16]), &[]);
+    let two_code = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x66; 16]), &[]);
+    fs::write(two_app.join("TwoLayer"), &two_stub).unwrap();
+    fs::write(two_app.join("Frameworks/libXCLoomAppCode.dylib"), &two_code).unwrap();
+
+    let two_id = resolve_app_code_uuid(&two_app).unwrap();
+    assert_eq!(
+        two_id.layout,
+        ObservedAppLayout::XcloomTwoLayer {
+            code_dylib_rel_path: "Frameworks/libXCLoomAppCode.dylib".to_string(),
+        }
+    );
+    assert_eq!(two_id.launch_executable_path, two_app.join("TwoLayer"));
+    assert_eq!(
+        two_id.code_image_path,
+        two_app.join("Frameworks/libXCLoomAppCode.dylib")
+    );
+    // Two-layer injects runtime dylibs into the thin launch stub so Gen-N code swaps keep them loaded.
+    assert_eq!(two_id.runtime_injection_target(), two_app.join("TwoLayer"));
+    assert_eq!(two_id.code_uuid, "66666666-6666-6666-6666-666666666666");
+}
+
+#[test]
+fn resolve_app_code_uuid_fails_closed_on_missing_symlinked_or_escaping_code_images() {
+    let td = tempfile::tempdir().unwrap();
+    let outside = td.path().join("outside.dylib");
+    let valid_dylib = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x77; 16]), &[]);
+    fs::write(&outside, &valid_dylib).unwrap();
+
+    // 1. Linked `<Exec>.debug.dylib` missing -> MissingDebugDylibCompanion (never falls back to stub!).
+    let missing_dbg = td.path().join("MissingDbg.app");
+    fs::create_dir_all(&missing_dbg).unwrap();
+    write_test_info_plist(
+        &missing_dbg.join("Info.plist"),
+        &[("CFBundleExecutable", "MissingDbg")],
+    );
+    let stub = build_thin64_uuid_and_dylibs(
+        0x0100_000c,
+        0,
+        2,
+        Some([0xAA; 16]),
+        &[(LC_LOAD_DYLIB, "@rpath/MissingDbg.debug.dylib")],
+    );
+    fs::write(missing_dbg.join("MissingDbg"), &stub).unwrap();
+    let err = resolve_app_code_uuid(&missing_dbg).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<CodeIdentityError>(),
+            Some(CodeIdentityError::MissingDebugDylibCompanion(_))
+        ),
+        "expected MissingDebugDylibCompanion, got: {err:#}"
+    );
+    let exec_err = resolve_executable_code_uuid(&missing_dbg.join("MissingDbg")).unwrap_err();
+    assert!(
+        matches!(
+            exec_err.downcast_ref::<CodeIdentityError>(),
+            Some(CodeIdentityError::MissingDebugDylibCompanion(_))
+        ),
+        "expected MissingDebugDylibCompanion from executable resolver, got: {exec_err:#}"
+    );
+
+    // 2. Directory at `<Exec>.debug.dylib` -> SafetyViolation (non-regular companion).
+    fs::create_dir_all(missing_dbg.join("MissingDbg.debug.dylib")).unwrap();
+    let dir_err = resolve_app_code_uuid(&missing_dbg).unwrap_err();
+    assert!(
+        matches!(
+            dir_err.downcast_ref::<CodeIdentityError>(),
+            Some(CodeIdentityError::SafetyViolation { detail, .. }) if detail.contains("non-regular debug dylib companion")
+        ),
+        "expected SafetyViolation(non-regular debug dylib companion), got: {dir_err:#}"
+    );
+    fs::remove_dir_all(missing_dbg.join("MissingDbg.debug.dylib")).unwrap();
+
+    // 3. Symlinked companion / main executable / two-layer escape.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, missing_dbg.join("MissingDbg.debug.dylib")).unwrap();
+        let sym_err = resolve_app_code_uuid(&missing_dbg).unwrap_err();
+        assert!(
+            matches!(
+                sym_err.downcast_ref::<CodeIdentityError>(),
+                Some(CodeIdentityError::SafetyViolation { detail, .. }) if detail.contains("symlinked debug dylib companion")
+            ),
+            "expected SafetyViolation(symlinked debug dylib companion), got: {sym_err:#}"
+        );
+
+        let sym_exe_app = td.path().join("SymExe.app");
+        fs::create_dir_all(&sym_exe_app).unwrap();
+        write_test_info_plist(
+            &sym_exe_app.join("Info.plist"),
+            &[("CFBundleExecutable", "SymExe")],
+        );
+        std::os::unix::fs::symlink(&outside, sym_exe_app.join("SymExe")).unwrap();
+        let exe_err = resolve_app_code_uuid(&sym_exe_app).unwrap_err();
+        assert!(
+            matches!(
+                exe_err.downcast_ref::<CodeIdentityError>(),
+                Some(CodeIdentityError::SafetyViolation { detail, .. }) if detail.contains("symlinked main executable")
+            ),
+            "expected SafetyViolation(symlinked main executable), got: {exe_err:#}"
+        );
+
+        let two_sym = td.path().join("TwoSym.app");
+        fs::create_dir_all(two_sym.join("Frameworks")).unwrap();
+        write_test_info_plist(
+            &two_sym.join("Info.plist"),
+            &[
+                ("CFBundleExecutable", "TwoSym"),
+                (
+                    XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY,
+                    "Frameworks/libXCLoomAppCode.dylib",
+                ),
+            ],
+        );
+        fs::write(two_sym.join("TwoSym"), &valid_dylib).unwrap();
+        std::os::unix::fs::symlink(&outside, two_sym.join("Frameworks/libXCLoomAppCode.dylib"))
+            .unwrap();
+        let two_sym_err = resolve_app_code_uuid(&two_sym).unwrap_err();
+        assert!(
+            matches!(
+                two_sym_err.downcast_ref::<CodeIdentityError>(),
+                Some(CodeIdentityError::SafetyViolation { detail, .. }) if detail.contains("symlinked two-layer code dylib")
+            ),
+            "expected SafetyViolation(symlinked two-layer code dylib), got: {two_sym_err:#}"
+        );
+    }
+
+    // 4. Two-layer invalid paths (`..` traversal, absolute path, empty, missing file).
+    let two_bad = td.path().join("TwoBad.app");
+    fs::create_dir_all(&two_bad).unwrap();
+    fs::write(two_bad.join("TwoBad"), &valid_dylib).unwrap();
+
+    for bad_rel in [
+        "../outside.dylib",
+        "/etc/passwd",
+        "Frameworks//bad.dylib",
+        "",
+    ] {
+        write_test_info_plist(
+            &two_bad.join("Info.plist"),
+            &[
+                ("CFBundleExecutable", "TwoBad"),
+                (XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY, bad_rel),
+            ],
+        );
+        let err = resolve_app_code_uuid(&two_bad).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CodeIdentityError>(),
+                Some(e) if e.is_safety_violation()
+            ),
+            "bad rel '{bad_rel}' must fail with SafetyViolation, got: {err:#}"
+        );
+    }
+
+    write_test_info_plist(
+        &two_bad.join("Info.plist"),
+        &[
+            ("CFBundleExecutable", "TwoBad"),
+            (
+                XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY,
+                "Frameworks/missing.dylib",
+            ),
+        ],
+    );
+    let miss_err = resolve_app_code_uuid(&two_bad).unwrap_err();
+    assert!(
+        matches!(
+            miss_err.downcast_ref::<CodeIdentityError>(),
+            Some(CodeIdentityError::MissingCodeDylib(_))
+        ),
+        "expected MissingCodeDylib, got: {miss_err:#}"
+    );
+
+    // 5. Missing LC_UUID in code image -> MissingMachoUuid.
+    let no_uuid = td.path().join("NoUuid.app");
+    fs::create_dir_all(&no_uuid).unwrap();
+    write_test_info_plist(
+        &no_uuid.join("Info.plist"),
+        &[("CFBundleExecutable", "NoUuid")],
+    );
+    let no_uuid_bin = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 2, None, &[]);
+    fs::write(no_uuid.join("NoUuid"), &no_uuid_bin).unwrap();
+    let uuid_err = resolve_app_code_uuid(&no_uuid).unwrap_err();
+    assert!(
+        matches!(
+            uuid_err.downcast_ref::<CodeIdentityError>(),
+            Some(CodeIdentityError::MissingMachoUuid(_))
+        ),
+        "expected MissingMachoUuid, got: {uuid_err:#}"
+    );
+}
+
+#[test]
+fn resolve_app_code_uuid_r2_layout_validation_and_lazy_dylib_detection() {
+    let td = tempfile::tempdir().unwrap();
+    let valid_exec = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 2, Some([0x12; 16]), &[]);
+    let valid_dylib = build_thin64_uuid_and_dylibs(0x0100_000c, 0, 6, Some([0x34; 16]), &[]);
+
+    // 1. Interior `.` segment and `code_dylib_rel_path == launch_rel` must fail closed.
+    let two_bad = td.path().join("TwoBadR2.app");
+    fs::create_dir_all(two_bad.join("Frameworks")).unwrap();
+    fs::write(two_bad.join("TwoBadR2"), &valid_exec).unwrap();
+    fs::write(two_bad.join("Frameworks/Code.dylib"), &valid_dylib).unwrap();
+
+    for bad_rel in [
+        "Frameworks/./Code.dylib",
+        "./Frameworks/Code.dylib",
+        "TwoBadR2",
+    ] {
+        write_test_info_plist(
+            &two_bad.join("Info.plist"),
+            &[
+                ("CFBundleExecutable", "TwoBadR2"),
+                (XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY, bad_rel),
+            ],
+        );
+        let err = resolve_app_code_uuid(&two_bad).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CodeIdentityError>(),
+                Some(e) if e.is_safety_violation()
+            ),
+            "bad rel '{bad_rel}' must fail with SafetyViolation, got: {err:#}"
+        );
+    }
+
+    // 2. Corrupt non-Mach-O launch stub fails closed under BOTH XcloomTwoLayer and SingleBinary.
+    let corrupt_two = td.path().join("CorruptTwo.app");
+    fs::create_dir_all(corrupt_two.join("Frameworks")).unwrap();
+    fs::write(corrupt_two.join("CorruptTwo"), b"not-a-macho-stub").unwrap();
+    fs::write(corrupt_two.join("Frameworks/Code.dylib"), &valid_dylib).unwrap();
+    write_test_info_plist(
+        &corrupt_two.join("Info.plist"),
+        &[
+            ("CFBundleExecutable", "CorruptTwo"),
+            (
+                XCLOOM_CODE_DYLIB_REL_PATH_PLIST_KEY,
+                "Frameworks/Code.dylib",
+            ),
+        ],
+    );
+    assert!(
+        observe_app_layout(&corrupt_two).is_err(),
+        "corrupt non-Mach-O launch stub must fail closed under XcloomTwoLayer"
+    );
+
+    let corrupt_single = td.path().join("CorruptSingle.app");
+    fs::create_dir_all(&corrupt_single).unwrap();
+    fs::write(corrupt_single.join("CorruptSingle"), b"not-a-macho").unwrap();
+    write_test_info_plist(
+        &corrupt_single.join("Info.plist"),
+        &[("CFBundleExecutable", "CorruptSingle")],
+    );
+    assert!(
+        observe_app_layout(&corrupt_single).is_err(),
+        "corrupt non-Mach-O launch stub must fail closed under SingleBinary"
+    );
+
+    // 3. Non-regular directory at `app_dir/Info.plist` fails closed even if `Contents/Info.plist` exists.
+    let dir_plist_app = td.path().join("DirPlist.app");
+    fs::create_dir_all(dir_plist_app.join("Info.plist")).unwrap();
+    fs::create_dir_all(dir_plist_app.join("Contents/MacOS")).unwrap();
+    fs::write(dir_plist_app.join("Contents/MacOS/DirPlist"), &valid_exec).unwrap();
+    write_test_info_plist(
+        &dir_plist_app.join("Contents/Info.plist"),
+        &[("CFBundleExecutable", "DirPlist")],
+    );
+    let plist_err = observe_app_layout(&dir_plist_app).unwrap_err();
+    assert!(
+        matches!(
+            plist_err.downcast_ref::<CodeIdentityError>(),
+            Some(CodeIdentityError::SafetyViolation { detail, .. }) if detail.contains("non-regular Info.plist")
+        ),
+        "expected SafetyViolation(non-regular Info.plist), got: {plist_err:#}"
+    );
+
+    // 4. LC_LAZY_LOAD_DYLIB (0x20) referencing `<Exec>.debug.dylib` is recognized as XcodeDebugDylib
+    //    across both `resolve_app_code_uuid` and `resolve_executable_code_uuid`.
+    let lazy_app = td.path().join("LazyDbg.app");
+    fs::create_dir_all(&lazy_app).unwrap();
+    let lazy_stub = build_thin64_uuid_and_dylibs(
+        0x0100_000c,
+        0,
+        2,
+        Some([0xAB; 16]),
+        &[(LC_LAZY_LOAD_DYLIB, "@rpath/LazyDbg.debug.dylib")],
+    );
+    fs::write(lazy_app.join("LazyDbg"), &lazy_stub).unwrap();
+    fs::write(lazy_app.join("LazyDbg.debug.dylib"), &valid_dylib).unwrap();
+    write_test_info_plist(
+        &lazy_app.join("Info.plist"),
+        &[("CFBundleExecutable", "LazyDbg")],
+    );
+    let app_id = resolve_app_code_uuid(&lazy_app).unwrap();
+    let exec_id = resolve_executable_code_uuid(&lazy_app.join("LazyDbg")).unwrap();
+    assert_eq!(
+        app_id.layout,
+        ObservedAppLayout::XcodeDebugDylib {
+            companion_rel_path: "LazyDbg.debug.dylib".to_string(),
+        }
+    );
+    assert_eq!(app_id.code_uuid, "34343434-3434-3434-3434-343434343434");
+    assert_eq!(exec_id.code_uuid, app_id.code_uuid);
+}
+
+#[test]
+fn injection_headroom_matches_inject_lc_load_dylib_across_signed_unsigned_batch_idempotent_and_fat()
+{
+    let kernel = "@executable_path/Frameworks/libXCLoomHotKernel.dylib";
+    let overlay = "@executable_path/Frameworks/libXCLoomDevOverlay.dylib";
+
+    assert_eq!(lc_load_dylib_cmdsize(kernel, true).unwrap(), 80);
+    assert_eq!(lc_load_dylib_cmdsize(overlay, true).unwrap(), 80);
+    assert_eq!(lc_load_dylib_cmdsize(kernel, false).unwrap(), 80);
+    assert!(lc_load_dylib_cmdsize("", true).is_err());
+    assert!(lc_load_dylib_cmdsize("foo\0bar", true).is_err());
+
+    let make_bin = |raw_pad: usize, with_codesig: bool, preloaded: &[&str]| -> Vec<u8> {
+        let mut dylib_cmds = Vec::new();
+        for &path in preloaded {
+            let sz = lc_load_dylib_cmdsize(path, true).unwrap();
+            let mut cmd = vec![0u8; sz];
+            cmd[0..4].copy_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
+            cmd[4..8].copy_from_slice(&(sz as u32).to_le_bytes());
+            cmd[8..12].copy_from_slice(&24u32.to_le_bytes());
+            cmd[24..24 + path.len()].copy_from_slice(path.as_bytes());
+            dylib_cmds.push(cmd);
+        }
+        let dylib_bytes: usize = dylib_cmds.iter().map(Vec::len).sum();
+        let seg_cmd_size = 72usize + 80;
+        let linkedit_cmd_size = 72usize;
+        let codesig_cmd_size = if with_codesig { 16usize } else { 0usize };
+        let ncmds = 2u32 + dylib_cmds.len() as u32 + u32::from(with_codesig);
+        let sizeofcmds = seg_cmd_size + linkedit_cmd_size + dylib_bytes + codesig_cmd_size;
+        let cmds_end = 32 + sizeofcmds;
+        let text_off = cmds_end + raw_pad;
+        let linkedit_off = (text_off + 64 + 0xfff) & !0xfff;
+        let sb = if with_codesig {
+            build_superblob_with_cd_and_entitlements("TEAM123456", None)
+        } else {
+            Vec::new()
+        };
+        let total_len = linkedit_off + sb.len().max(64);
+
+        let mut bin = vec![0u8; total_len];
+        for (i, w) in [
+            MH_MAGIC_64,
+            0x0100_000c,
+            0,
+            2,
+            ncmds,
+            sizeofcmds as u32,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bin[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let c0 = 32usize;
+        bin[c0..c0 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        bin[c0 + 4..c0 + 8].copy_from_slice(&(seg_cmd_size as u32).to_le_bytes());
+        bin[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
+        bin[c0 + 32..c0 + 40].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+        bin[c0 + 48..c0 + 56].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+        bin[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
+        let s0 = c0 + 72;
+        bin[s0..s0 + 6].copy_from_slice(b"__text");
+        bin[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        bin[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
+        bin[s0 + 48..s0 + 52].copy_from_slice(&(text_off as u32).to_le_bytes());
+        bin[text_off..text_off + 4].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+
+        let c1 = c0 + seg_cmd_size;
+        bin[c1..c1 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        bin[c1 + 4..c1 + 8].copy_from_slice(&(linkedit_cmd_size as u32).to_le_bytes());
+        bin[c1 + 8..c1 + 18].copy_from_slice(b"__LINKEDIT");
+        bin[c1 + 32..c1 + 40].copy_from_slice(&0x4000u64.to_le_bytes());
+        bin[c1 + 40..c1 + 48].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+        bin[c1 + 48..c1 + 56].copy_from_slice(&((total_len - linkedit_off) as u64).to_le_bytes());
+
+        let mut cur = c1 + linkedit_cmd_size;
+        for cmd in dylib_cmds {
+            bin[cur..cur + cmd.len()].copy_from_slice(&cmd);
+            cur += cmd.len();
+        }
+        if with_codesig {
+            bin[cur..cur + 4].copy_from_slice(&LC_CODE_SIGNATURE.to_le_bytes());
+            bin[cur + 4..cur + 8].copy_from_slice(&16u32.to_le_bytes());
+            bin[cur + 8..cur + 12].copy_from_slice(&(linkedit_off as u32).to_le_bytes());
+            bin[cur + 12..cur + 16].copy_from_slice(&(sb.len() as u32).to_le_bytes());
+            bin[linkedit_off..linkedit_off + sb.len()].copy_from_slice(&sb);
+        }
+        bin
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let inspect_bytes = |name: &str, bytes: &[u8]| -> InjectionHeadroom {
+        let p = td.path().join(name);
+        fs::write(&p, bytes).unwrap();
+        inspect_macho_file_injection_headroom(&p).unwrap()
+    };
+
+    // 1. Exact signed vs unsigned boundary matches `inject_lc_load_dylib`.
+    let unsigned_80 = make_bin(80, false, &[]);
+    let hr_u80 = inspect_bytes("u80", &unsigned_80);
+    assert_eq!(hr_u80.usable_bytes(), 64);
+    assert!(!hr_u80.check_install_names(&[kernel]).unwrap().fits);
+    assert!(inject_lc_load_dylib(&unsigned_80, kernel).is_err());
+
+    let signed_80 = make_bin(80, true, &[]);
+    let hr_s80 = inspect_bytes("s80", &signed_80);
+    assert_eq!(hr_s80.usable_bytes(), 80);
+    assert_eq!(hr_s80.post_strip_available_bytes(), 96);
+    assert!(hr_s80.check_install_names(&[kernel]).unwrap().fits);
+    assert!(inject_lc_load_dylib(&signed_80, kernel).is_ok());
+
+    // 2. Multi-dylib batch (kernel + overlay = 160 B usable, 176 B post-strip).
+    let signed_159 = make_bin(159, true, &[]);
+    let hr_159 = inspect_bytes("s159", &signed_159);
+    let chk_159 = hr_159.check_install_names(&[kernel, overlay]).unwrap();
+    assert!(!chk_159.fits);
+    assert_eq!(chk_159.available_bytes, 159);
+    assert_eq!(chk_159.required_bytes, 160);
+    assert_eq!(chk_159.reserve_bytes, LC_CODE_SIGNATURE_CMD_RESERVE as u64);
+    assert!(chk_159.nonzero_pad_offset.is_none());
+    assert!(hr_159.check_install_names(&[kernel]).unwrap().fits);
+
+    let signed_160 = make_bin(160, true, &[]);
+    let hr_160 = inspect_bytes("s160", &signed_160);
+    let chk_160 = hr_160.check_install_names(&[kernel, overlay]).unwrap();
+    assert!(chk_160.fits);
+    assert!(chk_160.nonzero_pad_offset.is_none());
+    let step1 = inject_lc_load_dylib(&signed_160, kernel).unwrap();
+    let step2 = inject_lc_load_dylib(&step1, overlay).unwrap();
+    let hr_after = inspect_bytes("s160_after", &step2);
+    assert_eq!(hr_after.usable_bytes(), 0);
+    // Idempotent re-check on 0-byte-remaining already-injected binary MUST pass.
+    let chk_idem = hr_after.check_install_names(&[kernel, overlay]).unwrap();
+    assert!(chk_idem.fits);
+    assert_eq!(chk_idem.required_bytes, 0);
+    assert_eq!(chk_idem.reserve_bytes, 0);
+
+    // 3. Non-zero headerpad slack parity with Stage 3 `inject_lc_load_dylib` (including
+    //    size-shortfall precedence over non-zero slack).
+    let mut dirty_in_range = make_bin(256, true, &[]);
+    let dirty_hdr = inspect_macho_headerpad(&dirty_in_range).unwrap();
+    let nz_in = dirty_hdr.load_commands_end_offset as usize + 8;
+    dirty_in_range[nz_in] = 0xaa;
+    let dirty_file_hr = inspect_bytes("DirtyPadApp", &dirty_in_range);
+    let dirty_chk = dirty_file_hr.check_install_names(&[kernel]).unwrap();
+    assert!(!dirty_chk.fits);
+    assert_eq!(dirty_chk.nonzero_pad_offset, Some(nz_in as u64));
+    assert!(inject_lc_load_dylib(&dirty_in_range, kernel).is_err());
+
+    // When headerpad is ALSO too small, insufficient-bytes takes precedence (nonzero_pad_offset = None).
+    let mut dirty_tight = make_bin(32, true, &[]);
+    let tight_hdr = inspect_macho_headerpad(&dirty_tight).unwrap();
+    dirty_tight[tight_hdr.load_commands_end_offset as usize + 4] = 0xcc;
+    let dirty_tight_chk = inspect_bytes("DirtyTightApp", &dirty_tight)
+        .check_install_names(&[kernel])
+        .unwrap();
+    assert!(!dirty_tight_chk.fits);
+    assert!(dirty_tight_chk.nonzero_pad_offset.is_none());
+
+    let mut dirty_beyond = make_bin(256, true, &[]);
+    let nz_far = dirty_hdr.load_commands_end_offset as usize + 200;
+    dirty_beyond[nz_far] = 0xbb;
+    let far_hr = inspect_bytes("DirtyBeyondApp", &dirty_beyond);
+    assert!(far_hr.check_install_names(&[kernel]).unwrap().fits);
+    assert!(inject_lc_load_dylib(&dirty_beyond, kernel).is_ok());
+
+    // 4. Universal FAT64 limiting slice + symlink rejection.
+    let tight = make_bin(32, true, &[]);
+    let wide = make_bin(512, true, &[]);
+    let fat64 = wrap_fat64(&[(0x0100_0007, 3, &wide), (0x0100_000c, 0, &tight)]);
+    let fat_path = td.path().join("FatApp");
+    fs::write(&fat_path, &fat64).unwrap();
+    let file_hr = inspect_macho_file_injection_headroom(&fat_path).unwrap();
+    assert_eq!(file_hr.usable_bytes(), 32);
+    assert!(!file_hr.check_install_names(&[kernel]).unwrap().fits);
+
+    #[cfg(unix)]
+    {
+        let link_path = td.path().join("LinkApp");
+        std::os::unix::fs::symlink(&fat_path, &link_path).unwrap();
+        assert!(inspect_macho_file_injection_headroom(&link_path).is_err());
+    }
+}
+
+#[test]
+fn inspect_macho_file_runtime_compat_handles_symtab_stripped_objc_dysymtab_and_truncation() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Standard Mach-O with linked dylibs + exact & substring LC_SYMTAB symbols.
+    let bin = build_synthetic_252_macho64_with_pad(
+        0x0100_000c,
+        0,
+        &[
+            (LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib"),
+            (LC_LOAD_DYLIB, "@rpath/Sentry.framework/Sentry"),
+        ],
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            data: &[0xc0, 0x03, 0x5f, 0xd6],
+        }],
+        &[
+            SynthSym {
+                name: "_ptrace",
+                n_type: 0x01,
+                n_sect: 0,
+            },
+            SynthSym {
+                name: "_my_ptrace_helper",
+                n_type: 0x0f,
+                n_sect: 1,
+            },
+            SynthSym {
+                name: "_OBJC_CLASS_$_FIRCrashlytics",
+                n_type: 0x0f,
+                n_sect: 1,
+            },
+            SynthSym {
+                name: "_$s16IOSSecuritySuiteAAC13amIJailbrokenSbyFZ",
+                n_type: 0x0f,
+                n_sect: 1,
+            },
+        ],
+        128,
+    );
+    let bin_path = td.path().join("CommercialApp");
+    fs::write(&bin_path, &bin).unwrap();
+
+    let summary = inspect_macho_file_runtime_compat(
+        &bin_path,
+        &["_ptrace", "_not_present"],
+        &["FIRCrashlytics", "IOSSecuritySuite", "Appdome"],
+        &["Bugly"],
+    )
+    .unwrap();
+    assert!(!summary.truncated);
+    assert_eq!(summary.scanned_symbols, 4);
+    assert_eq!(summary.scanned_objc_classes, 0);
+    assert!(summary
+        .dylib_loads
+        .iter()
+        .any(|d| d == "@rpath/Sentry.framework/Sentry"));
+    assert_eq!(
+        summary.matched_symbol_needles,
+        vec!["FIRCrashlytics", "IOSSecuritySuite", "_ptrace"]
+    );
+
+    // 2. Stripped Release binary (zero LC_SYMTAB entries) with `__TEXT,__objc_classname`.
+    let stripped = build_synthetic_252_macho64_with_pad(
+        0x0100_000c,
+        0,
+        &[(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib")],
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                data: &[0xc0, 0x03, 0x5f, 0xd6],
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__objc_classname",
+                data: b"FIRCrashlytics\0SentrySDK\0Bugly\0_TtC16IOSSecuritySuite16IOSSecuritySuite\0MyCleanClass\0",
+            },
+        ],
+        &[],
+        128,
+    );
+    let stripped_path = td.path().join("StrippedReleaseApp");
+    fs::write(&stripped_path, &stripped).unwrap();
+    let stripped_summary = inspect_macho_file_runtime_compat(
+        &stripped_path,
+        &["_ptrace"],
+        &["FIRCrashlytics", "SentrySDK", "IOSSecuritySuite"],
+        &["Bugly"],
+    )
+    .unwrap();
+    assert!(!stripped_summary.truncated);
+    assert_eq!(stripped_summary.scanned_symbols, 0);
+    assert_eq!(stripped_summary.scanned_objc_classes, 5);
+    assert_eq!(
+        stripped_summary.matched_symbol_needles,
+        vec!["Bugly", "FIRCrashlytics", "IOSSecuritySuite", "SentrySDK"]
+    );
+
+    // 3. Monolithic Debug binary with >500k N_STAB local symbols + LC_DYSYMTAB external/undef
+    //    ranges: streams only external + undefined symbols without tripping truncation.
+    let n_stab = 500_050usize;
+    let total_syms = n_stab + 2;
+    let strtab = b"\0_ptrace\0_OBJC_CLASS_$_FIRCrashlytics\0";
+    let ptrace_strx = 1u32;
+    let crashlytics_strx = 9u32;
+    let sym_cmd_sz = 24usize;
+    let dysym_cmd_sz = 80usize;
+    let text_cmd_sz = 72usize + 80usize;
+    let linkedit_cmd_sz = 72usize;
+    let sizeofcmds = text_cmd_sz + linkedit_cmd_sz + sym_cmd_sz + dysym_cmd_sz;
+    let text_off = 0x1000usize;
+    let symoff = 0x2000usize;
+    let symtab_bytes = total_syms * 16;
+    let stroff = symoff + symtab_bytes;
+    let total_len = stroff + strtab.len();
+    let mut big_debug = vec![0u8; total_len];
+    big_debug[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+    big_debug[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    big_debug[12..16].copy_from_slice(&2u32.to_le_bytes());
+    big_debug[16..20].copy_from_slice(&4u32.to_le_bytes());
+    big_debug[20..24].copy_from_slice(&(sizeofcmds as u32).to_le_bytes());
+    let c0 = 32usize;
+    big_debug[c0..c0 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    big_debug[c0 + 4..c0 + 8].copy_from_slice(&(text_cmd_sz as u32).to_le_bytes());
+    big_debug[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
+    big_debug[c0 + 32..c0 + 40].copy_from_slice(&(symoff as u64).to_le_bytes());
+    big_debug[c0 + 48..c0 + 56].copy_from_slice(&(symoff as u64).to_le_bytes());
+    big_debug[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
+    let s0 = c0 + 72;
+    big_debug[s0..s0 + 6].copy_from_slice(b"__text");
+    big_debug[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+    big_debug[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
+    big_debug[s0 + 48..s0 + 52].copy_from_slice(&(text_off as u32).to_le_bytes());
+    let c1 = c0 + text_cmd_sz;
+    big_debug[c1..c1 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    big_debug[c1 + 4..c1 + 8].copy_from_slice(&(linkedit_cmd_sz as u32).to_le_bytes());
+    big_debug[c1 + 8..c1 + 18].copy_from_slice(b"__LINKEDIT");
+    big_debug[c1 + 32..c1 + 40].copy_from_slice(&((total_len - symoff) as u64).to_le_bytes());
+    big_debug[c1 + 40..c1 + 48].copy_from_slice(&(symoff as u64).to_le_bytes());
+    big_debug[c1 + 48..c1 + 56].copy_from_slice(&((total_len - symoff) as u64).to_le_bytes());
+    let c2 = c1 + linkedit_cmd_sz;
+    big_debug[c2..c2 + 4].copy_from_slice(&LC_SYMTAB.to_le_bytes());
+    big_debug[c2 + 4..c2 + 8].copy_from_slice(&(sym_cmd_sz as u32).to_le_bytes());
+    big_debug[c2 + 8..c2 + 12].copy_from_slice(&(symoff as u32).to_le_bytes());
+    big_debug[c2 + 12..c2 + 16].copy_from_slice(&(total_syms as u32).to_le_bytes());
+    big_debug[c2 + 16..c2 + 20].copy_from_slice(&(stroff as u32).to_le_bytes());
+    big_debug[c2 + 20..c2 + 24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+    let c3 = c2 + sym_cmd_sz;
+    big_debug[c3..c3 + 4].copy_from_slice(&LC_DYSYMTAB.to_le_bytes());
+    big_debug[c3 + 4..c3 + 8].copy_from_slice(&(dysym_cmd_sz as u32).to_le_bytes());
+    big_debug[c3 + 8..c3 + 12].copy_from_slice(&0u32.to_le_bytes()); // ilocalsym
+    big_debug[c3 + 12..c3 + 16].copy_from_slice(&(n_stab as u32).to_le_bytes()); // nlocalsym
+    big_debug[c3 + 16..c3 + 20].copy_from_slice(&(n_stab as u32).to_le_bytes()); // iextdefsym
+    big_debug[c3 + 20..c3 + 24].copy_from_slice(&1u32.to_le_bytes()); // nextdefsym
+    big_debug[c3 + 24..c3 + 28].copy_from_slice(&((n_stab + 1) as u32).to_le_bytes()); // iundefsym
+    big_debug[c3 + 28..c3 + 32].copy_from_slice(&1u32.to_le_bytes()); // nundefsym
+                                                                      // Mark first n_stab records as N_STAB (0x20); write extdef + undef at the tail.
+    for i in 0..n_stab {
+        big_debug[symoff + i * 16 + 4] = 0x20;
+    }
+    let ext_p = symoff + n_stab * 16;
+    big_debug[ext_p..ext_p + 4].copy_from_slice(&crashlytics_strx.to_le_bytes());
+    big_debug[ext_p + 4] = 0x0f;
+    big_debug[ext_p + 5] = 1;
+    let undef_p = symoff + (n_stab + 1) * 16;
+    big_debug[undef_p..undef_p + 4].copy_from_slice(&ptrace_strx.to_le_bytes());
+    big_debug[undef_p + 4] = 0x01;
+    big_debug[stroff..stroff + strtab.len()].copy_from_slice(strtab);
+
+    let big_path = td.path().join("MonolithicDebugApp");
+    fs::write(&big_path, &big_debug).unwrap();
+    let big_summary =
+        inspect_macho_file_runtime_compat(&big_path, &["_ptrace"], &["FIRCrashlytics"], &[])
+            .unwrap();
+    assert!(!big_summary.truncated, "{big_summary:?}");
+    assert_eq!(big_summary.scanned_symbols, 2);
+    assert_eq!(
+        big_summary.matched_symbol_needles,
+        vec!["FIRCrashlytics", "_ptrace"]
+    );
+
+    // 3b. Large Debug string table (>32 MiB) with LC_DYSYMTAB still finds `_ptrace` (scanned
+    //     first via iundefsym) and `FIRCrashlytics` via bounded streaming
+    //     `scan_symtab_sorted_strtab` without allocating the full >32 MiB string table.
+    {
+        let huge_strsize = 33usize * 1024 * 1024;
+        let symoff_h = 0x2000usize;
+        let stroff_h = symoff_h + 2 * 16;
+        let ptrace_off = huge_strsize - 64;
+        let crash_off = huge_strsize - 32;
+        let mut hdr_part = vec![0u8; stroff_h];
+        hdr_part[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        hdr_part[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        hdr_part[12..16].copy_from_slice(&2u32.to_le_bytes());
+        hdr_part[16..20].copy_from_slice(&4u32.to_le_bytes());
+        hdr_part[20..24].copy_from_slice(&(sizeofcmds as u32).to_le_bytes());
+        let total_huge = stroff_h + huge_strsize;
+        hdr_part[c0..c0 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        hdr_part[c0 + 4..c0 + 8].copy_from_slice(&(text_cmd_sz as u32).to_le_bytes());
+        hdr_part[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
+        hdr_part[c0 + 32..c0 + 40].copy_from_slice(&(symoff_h as u64).to_le_bytes());
+        hdr_part[c0 + 48..c0 + 56].copy_from_slice(&(symoff_h as u64).to_le_bytes());
+        hdr_part[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
+        hdr_part[s0..s0 + 6].copy_from_slice(b"__text");
+        hdr_part[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        hdr_part[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
+        hdr_part[s0 + 48..s0 + 52].copy_from_slice(&(text_off as u32).to_le_bytes());
+        hdr_part[c1..c1 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        hdr_part[c1 + 4..c1 + 8].copy_from_slice(&(linkedit_cmd_sz as u32).to_le_bytes());
+        hdr_part[c1 + 8..c1 + 18].copy_from_slice(b"__LINKEDIT");
+        hdr_part[c1 + 32..c1 + 40].copy_from_slice(&((total_huge - symoff_h) as u64).to_le_bytes());
+        hdr_part[c1 + 40..c1 + 48].copy_from_slice(&(symoff_h as u64).to_le_bytes());
+        hdr_part[c1 + 48..c1 + 56].copy_from_slice(&((total_huge - symoff_h) as u64).to_le_bytes());
+        hdr_part[c2..c2 + 4].copy_from_slice(&LC_SYMTAB.to_le_bytes());
+        hdr_part[c2 + 4..c2 + 8].copy_from_slice(&(sym_cmd_sz as u32).to_le_bytes());
+        hdr_part[c2 + 8..c2 + 12].copy_from_slice(&(symoff_h as u32).to_le_bytes());
+        hdr_part[c2 + 12..c2 + 16].copy_from_slice(&2u32.to_le_bytes());
+        hdr_part[c2 + 16..c2 + 20].copy_from_slice(&(stroff_h as u32).to_le_bytes());
+        hdr_part[c2 + 20..c2 + 24].copy_from_slice(&(huge_strsize as u32).to_le_bytes());
+        hdr_part[c3..c3 + 4].copy_from_slice(&LC_DYSYMTAB.to_le_bytes());
+        hdr_part[c3 + 4..c3 + 8].copy_from_slice(&(dysym_cmd_sz as u32).to_le_bytes());
+        hdr_part[c3 + 16..c3 + 20].copy_from_slice(&0u32.to_le_bytes()); // iextdefsym
+        hdr_part[c3 + 20..c3 + 24].copy_from_slice(&1u32.to_le_bytes()); // nextdefsym
+        hdr_part[c3 + 24..c3 + 28].copy_from_slice(&1u32.to_le_bytes()); // iundefsym
+        hdr_part[c3 + 28..c3 + 32].copy_from_slice(&1u32.to_le_bytes()); // nundefsym
+                                                                         // sym 0 (extdef): FIRCrashlytics; sym 1 (undef): _ptrace
+        hdr_part[symoff_h..symoff_h + 4].copy_from_slice(&(crash_off as u32).to_le_bytes());
+        hdr_part[symoff_h + 4] = 0x0f;
+        hdr_part[symoff_h + 5] = 1;
+        hdr_part[symoff_h + 16..symoff_h + 20].copy_from_slice(&(ptrace_off as u32).to_le_bytes());
+        hdr_part[symoff_h + 20] = 0x01;
+
+        let huge_path = td.path().join("HugeStrtabDebugApp");
+        let mut f = fs::File::create(&huge_path).unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        f.write_all(&hdr_part).unwrap();
+        f.set_len(total_huge as u64).unwrap();
+        f.seek(SeekFrom::Start((stroff_h + ptrace_off) as u64))
+            .unwrap();
+        f.write_all(b"_ptrace\0").unwrap();
+        f.seek(SeekFrom::Start((stroff_h + crash_off) as u64))
+            .unwrap();
+        f.write_all(b"_OBJC_CLASS_$_FIRCrashlytics\0").unwrap();
+        drop(f);
+
+        let huge_summary =
+            inspect_macho_file_runtime_compat(&huge_path, &["_ptrace"], &["FIRCrashlytics"], &[])
+                .unwrap();
+        assert!(!huge_summary.truncated, "{huge_summary:?}");
+        assert_eq!(huge_summary.scanned_symbols, 2);
+        assert_eq!(
+            huge_summary.matched_symbol_needles,
+            vec!["FIRCrashlytics", "_ptrace"]
+        );
+
+        // 3c. Bounded 16384-byte symbol stream cap crossing a multi-byte UTF-8 character at byte
+        //     16384: salvages the valid prefix for substring matching, marks `truncated = true`,
+        //     skips `exact_symbols` against the truncated prefix, and ignores genuinely invalid
+        //     UTF-8 (`error_len().is_some()`).
+        let split_off = huge_strsize - 40_000;
+        let bad_utf8_off = huge_strsize - 20_000;
+        let mut hdr_utf8 = hdr_part.clone();
+        hdr_utf8[symoff_h..symoff_h + 4].copy_from_slice(&(split_off as u32).to_le_bytes());
+        hdr_utf8[symoff_h + 16..symoff_h + 20]
+            .copy_from_slice(&(bad_utf8_off as u32).to_le_bytes());
+
+        let mut valid_prefix = String::from("_OBJC_CLASS_$_FIRCrashlytics_");
+        while valid_prefix.len() < 16_382 {
+            valid_prefix.push('a');
+        }
+        assert_eq!(valid_prefix.len(), 16_382);
+        let mut split_sym_bytes = valid_prefix.as_bytes().to_vec();
+        // 3-byte UTF-8 char starts at byte 16382 and spans bytes 16382..16385 (cut at byte 16384).
+        split_sym_bytes.extend_from_slice("\u{4E00}".as_bytes());
+        split_sym_bytes.extend_from_slice(b"_tail_beyond_16384_bytes_padding_0123456789\0");
+        assert!(split_sym_bytes.len() > 16_420);
+
+        let mut bad_utf8_sym_bytes = b"_OBJC_CLASS_$_IOSSecuritySuite_".to_vec();
+        bad_utf8_sym_bytes.push(0xFF);
+        bad_utf8_sym_bytes.extend(std::iter::repeat_n(b'b', 16_400));
+        bad_utf8_sym_bytes.push(0);
+
+        let utf8_path = td.path().join("HugeStrtabSplitUtf8App");
+        let mut uf = fs::File::create(&utf8_path).unwrap();
+        uf.write_all(&hdr_utf8).unwrap();
+        uf.set_len(total_huge as u64).unwrap();
+        uf.seek(SeekFrom::Start((stroff_h + split_off) as u64))
+            .unwrap();
+        uf.write_all(&split_sym_bytes).unwrap();
+        uf.seek(SeekFrom::Start((stroff_h + bad_utf8_off) as u64))
+            .unwrap();
+        uf.write_all(&bad_utf8_sym_bytes).unwrap();
+        drop(uf);
+
+        let utf8_summary = inspect_macho_file_runtime_compat(
+            &utf8_path,
+            &[valid_prefix.as_str()],
+            &["FIRCrashlytics", "IOSSecuritySuite"],
+            &[],
+        )
+        .unwrap();
+        assert!(utf8_summary.truncated, "{utf8_summary:?}");
+        assert!(
+            utf8_summary
+                .truncation_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("16384-byte"),
+            "{utf8_summary:?}"
+        );
+        assert_eq!(utf8_summary.scanned_symbols, 1, "{utf8_summary:?}");
+        assert_eq!(
+            utf8_summary.matched_symbol_needles,
+            vec!["FIRCrashlytics"],
+            "valid 16382-byte prefix must match substring, not exact_symbols, and invalid UTF-8 must be skipped"
+        );
+    }
+
+    // 4. Out-of-bounds LC_SYMTAB reports `truncated = true` with reason rather than silently skipping.
+    let mut bad_symtab = bin.clone();
+    // Corrupt LC_SYMTAB strsize to exceed slice length.
+    let symtab_pos = bad_symtab
+        .windows(8)
+        .position(|w| {
+            u32::from_le_bytes(w[0..4].try_into().unwrap()) == LC_SYMTAB
+                && u32::from_le_bytes(w[4..8].try_into().unwrap()) == 24
+        })
+        .expect("LC_SYMTAB in fixture");
+    bad_symtab[symtab_pos + 20..symtab_pos + 24].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    let bad_path = td.path().join("BadSymtabApp");
+    fs::write(&bad_path, &bad_symtab).unwrap();
+    let bad_summary = inspect_macho_file_runtime_compat(&bad_path, &["_ptrace"], &[], &[]).unwrap();
+    assert!(bad_summary.truncated);
+    assert!(bad_summary.truncation_reason.is_some());
+
+    // Clean binary without __RESTRICT or commercial markers returns clean summary.
+    let clean = build_synthetic_252_macho64_with_pad(
+        0x0100_000c,
+        0,
+        &[(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib")],
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            data: &[0xc0, 0x03, 0x5f, 0xd6],
+        }],
+        &[
+            SynthSym {
+                name: "_main",
+                n_type: 0x0f,
+                n_sect: 1,
+            },
+            SynthSym {
+                name: "_my_ptrace_helper",
+                n_type: 0x0f,
+                n_sect: 1,
+            },
+        ],
+        128,
+    );
+    let clean_path = td.path().join("CleanApp");
+    fs::write(&clean_path, &clean).unwrap();
+    let clean_summary = inspect_macho_file_runtime_compat(
+        &clean_path,
+        &["_ptrace"],
+        &["FIRCrashlytics", "IOSSecuritySuite"],
+        &["Bugly"],
+    )
+    .unwrap();
+    assert!(!clean_summary.truncated);
+    assert_eq!(clean_summary.scanned_symbols, 2);
+    assert!(clean_summary.matched_symbol_needles.is_empty());
+
+    #[cfg(unix)]
+    {
+        let link = td.path().join("SymApp");
+        std::os::unix::fs::symlink(&bin_path, &link).unwrap();
+        assert!(inspect_macho_file_runtime_compat(&link, &[], &[], &[]).is_err());
+    }
+}
+
+#[test]
+fn inspect_macho_file_runtime_compat_streams_large_strtab_without_truncation_or_nstab_false_positives(
+) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let td = tempfile::tempdir().unwrap();
+    let huge_strsize: usize = 33 * 1024 * 1024;
+    let filler_syms: usize = 55_500;
+    let n_stab_syms: usize = 3;
+    // Extra non-N_STAB symbols:
+    //  0: long (>5000 B) mangled Swift symbol near start
+    //  1: symbol straddling a 256 KiB chunk boundary (offset 256 KiB - 16)
+    //  2: suffix-shared outer symbol `_outer_suffix_probe`
+    //  3: suffix-shared inner symbol `_suffix_probe` (starts inside outer symbol)
+    //  4: substring match near end of >32 MiB strtab
+    //  5: exact match near end of >32 MiB strtab
+    let extra_non_stab: usize = 6;
+    let total_non_stab = filler_syms + extra_non_stab;
+    let total_syms = n_stab_syms + total_non_stab;
+
+    let text_cmd_sz = 72usize + 80usize;
+    let linkedit_cmd_sz = 72usize;
+    let sym_cmd_sz = 24usize;
+    let dysym_cmd_sz = 80usize;
+    let sizeofcmds = text_cmd_sz + linkedit_cmd_sz + sym_cmd_sz + dysym_cmd_sz;
+    let text_off = 0x1000usize;
+    let symoff = 0x2000usize;
+    let stroff = symoff + total_syms * 16;
+    let total_len = stroff + huge_strsize;
+
+    let mut hdr_and_syms = vec![0u8; stroff];
+    hdr_and_syms[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+    hdr_and_syms[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    hdr_and_syms[12..16].copy_from_slice(&2u32.to_le_bytes());
+    hdr_and_syms[16..20].copy_from_slice(&4u32.to_le_bytes());
+    hdr_and_syms[20..24].copy_from_slice(&(sizeofcmds as u32).to_le_bytes());
+    let c0 = 32usize;
+    hdr_and_syms[c0..c0 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    hdr_and_syms[c0 + 4..c0 + 8].copy_from_slice(&(text_cmd_sz as u32).to_le_bytes());
+    hdr_and_syms[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
+    hdr_and_syms[c0 + 32..c0 + 40].copy_from_slice(&(symoff as u64).to_le_bytes());
+    hdr_and_syms[c0 + 48..c0 + 56].copy_from_slice(&(symoff as u64).to_le_bytes());
+    hdr_and_syms[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
+    let s0 = c0 + 72;
+    hdr_and_syms[s0..s0 + 6].copy_from_slice(b"__text");
+    hdr_and_syms[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+    hdr_and_syms[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
+    hdr_and_syms[s0 + 48..s0 + 52].copy_from_slice(&(text_off as u32).to_le_bytes());
+    let c1 = c0 + text_cmd_sz;
+    hdr_and_syms[c1..c1 + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    hdr_and_syms[c1 + 4..c1 + 8].copy_from_slice(&(linkedit_cmd_sz as u32).to_le_bytes());
+    hdr_and_syms[c1 + 8..c1 + 18].copy_from_slice(b"__LINKEDIT");
+    hdr_and_syms[c1 + 32..c1 + 40].copy_from_slice(&((total_len - symoff) as u64).to_le_bytes());
+    hdr_and_syms[c1 + 40..c1 + 48].copy_from_slice(&(symoff as u64).to_le_bytes());
+    hdr_and_syms[c1 + 48..c1 + 56].copy_from_slice(&((total_len - symoff) as u64).to_le_bytes());
+    let c2 = c1 + linkedit_cmd_sz;
+    hdr_and_syms[c2..c2 + 4].copy_from_slice(&LC_SYMTAB.to_le_bytes());
+    hdr_and_syms[c2 + 4..c2 + 8].copy_from_slice(&(sym_cmd_sz as u32).to_le_bytes());
+    hdr_and_syms[c2 + 8..c2 + 12].copy_from_slice(&(symoff as u32).to_le_bytes());
+    hdr_and_syms[c2 + 12..c2 + 16].copy_from_slice(&(total_syms as u32).to_le_bytes());
+    hdr_and_syms[c2 + 16..c2 + 20].copy_from_slice(&(stroff as u32).to_le_bytes());
+    hdr_and_syms[c2 + 20..c2 + 24].copy_from_slice(&(huge_strsize as u32).to_le_bytes());
+    let c3 = c2 + sym_cmd_sz;
+    hdr_and_syms[c3..c3 + 4].copy_from_slice(&LC_DYSYMTAB.to_le_bytes());
+    hdr_and_syms[c3 + 4..c3 + 8].copy_from_slice(&(dysym_cmd_sz as u32).to_le_bytes());
+    hdr_and_syms[c3 + 8..c3 + 12].copy_from_slice(&0u32.to_le_bytes()); // ilocalsym
+    hdr_and_syms[c3 + 12..c3 + 16].copy_from_slice(&(n_stab_syms as u32).to_le_bytes()); // nlocalsym
+    hdr_and_syms[c3 + 16..c3 + 20].copy_from_slice(&(n_stab_syms as u32).to_le_bytes()); // iextdefsym
+    hdr_and_syms[c3 + 20..c3 + 24].copy_from_slice(&((total_non_stab - 1) as u32).to_le_bytes()); // nextdefsym
+    hdr_and_syms[c3 + 24..c3 + 28].copy_from_slice(&((total_syms - 1) as u32).to_le_bytes()); // iundefsym
+    hdr_and_syms[c3 + 28..c3 + 32].copy_from_slice(&1u32.to_le_bytes()); // nundefsym
+
+    let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut set_nlist = |idx: usize, strx: usize, n_type: u8, n_sect: u8| {
+        let p = symoff + idx * 16;
+        hdr_and_syms[p..p + 4].copy_from_slice(&(strx as u32).to_le_bytes());
+        hdr_and_syms[p + 4] = n_type;
+        hdr_and_syms[p + 5] = n_sect;
+    };
+
+    // 3 N_STAB debug strings containing sensitive markers that MUST NOT be matched!
+    let stab0_off = 16usize;
+    let stab1_off = 128usize;
+    let stab2_off = 256usize;
+    writes.push((stab0_off, b"/src/vendor/Sentry/SentrySDK.swift\0".to_vec()));
+    writes.push((stab1_off, b"/src/vendor/Appdome/Protected.swift\0".to_vec()));
+    writes.push((stab2_off, b"_ptrace_stab_only_debug\0".to_vec()));
+    set_nlist(0, stab0_off, 0x64, 0); // N_SO (N_STAB)
+    set_nlist(1, stab1_off, 0x64, 0); // N_SO (N_STAB)
+    set_nlist(2, stab2_off, 0x66, 0); // N_OSO (N_STAB)
+
+    // 55,500 distinct non-N_STAB filler symbols packed sequentially starting at 1024.
+    let cursor = 1024usize;
+    let mut filler_blob = Vec::with_capacity(filler_syms * 12);
+    for i in 0..filler_syms {
+        let sym_off = cursor + filler_blob.len();
+        set_nlist(n_stab_syms + i, sym_off, 0x0f, 1);
+        let s = format!("_f{i:06}\0");
+        filler_blob.extend_from_slice(s.as_bytes());
+    }
+    writes.push((cursor, filler_blob));
+
+    // Extra 0: 5,200-byte mangled Swift symbol (>256 B and >4096 B, matching real large Swift apps).
+    let long_swift_off = 2 * 1024 * 1024;
+    let mut long_swift = String::from("_$s12HugeAppSuite");
+    while long_swift.len() < 5_160 {
+        long_swift.push_str("GenericParamType0123");
+    }
+    long_swift.push_str("DeepSwiftNeedleTailF\0");
+    assert!(long_swift.len() > 5_100);
+    writes.push((long_swift_off, long_swift.as_bytes().to_vec()));
+    set_nlist(n_stab_syms + filler_syms, long_swift_off, 0x0f, 1);
+
+    // Extra 1: symbol straddling a 256 KiB chunk boundary relative to long_swift_off.
+    let boundary_off = long_swift_off + 256 * 1024 - 16;
+    writes.push((
+        boundary_off,
+        b"_cross_chunk_boundary_IOSSecuritySuite_sym\0".to_vec(),
+    ));
+    set_nlist(n_stab_syms + filler_syms + 1, boundary_off, 0x0f, 1);
+
+    // Extra 2 & 3: suffix-shared symbols in the same NUL-terminated string.
+    let suffix_outer_off = 16 * 1024 * 1024;
+    let suffix_inner_off = suffix_outer_off + "_outer".len();
+    writes.push((suffix_outer_off, b"_outer_suffix_probe\0".to_vec()));
+    set_nlist(n_stab_syms + filler_syms + 2, suffix_outer_off, 0x0f, 1);
+    set_nlist(n_stab_syms + filler_syms + 3, suffix_inner_off, 0x0f, 1);
+
+    // Extra 4 & 5: substring + exact symbols near the very end of the 33 MiB strtab.
+    let tail_sub_off = huge_strsize - 256;
+    let tail_exact_off = huge_strsize - 64;
+    writes.push((tail_sub_off, b"_OBJC_CLASS_$_FIRCrashlytics\0".to_vec()));
+    writes.push((tail_exact_off, b"_ptrace\0".to_vec()));
+    set_nlist(n_stab_syms + filler_syms + 4, tail_sub_off, 0x0f, 1);
+    set_nlist(n_stab_syms + filler_syms + 5, tail_exact_off, 0x01, 0);
+
+    let path = td.path().join("LargeStreamingApp");
+    let mut f = fs::File::create(&path).unwrap();
+    f.write_all(&hdr_and_syms).unwrap();
+    f.set_len(total_len as u64).unwrap();
+    for (rel_off, data) in writes {
+        f.seek(SeekFrom::Start((stroff + rel_off) as u64)).unwrap();
+        f.write_all(&data).unwrap();
+    }
+    drop(f);
+
+    let summary = inspect_macho_file_runtime_compat(
+        &path,
+        &["_ptrace", "_suffix_probe", "_ptrace_stab_only_debug"],
+        &[
+            "FIRCrashlytics",
+            "DeepSwiftNeedleTail",
+            "IOSSecuritySuite",
+            "Sentry",
+            "Appdome",
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(!summary.truncated, "{summary:?}");
+    assert_eq!(summary.truncation_reason, None);
+    assert_eq!(summary.scanned_symbols, total_non_stab);
+    assert_eq!(
+        summary.matched_symbol_needles,
+        vec![
+            "DeepSwiftNeedleTail",
+            "FIRCrashlytics",
+            "IOSSecuritySuite",
+            "_ptrace",
+            "_suffix_probe",
+        ],
+        "must match all non-N_STAB symbols (>55k syms, >5 KiB Swift symbol, chunk boundary, suffix-shared, tail) and NEVER match N_STAB debug paths"
+    );
+}
+
+fn build_thin64_object_with_symbols(syms: &[(&str, u8, u8, u64)]) -> Vec<u8> {
+    let sizeofcmds: u32 = 24;
+    let symoff: u32 = 32 + sizeofcmds;
+    let mut strtab = vec![0u8];
+    let mut sym_entries = Vec::with_capacity(syms.len() * 16);
+    for &(name, n_type, n_sect, n_value) in syms {
+        let strx = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        sym_entries.extend_from_slice(&strx.to_le_bytes());
+        sym_entries.push(n_type);
+        sym_entries.push(n_sect);
+        sym_entries.extend_from_slice(&0u16.to_le_bytes());
+        sym_entries.extend_from_slice(&n_value.to_le_bytes());
+    }
+    let stroff: u32 = symoff + sym_entries.len() as u32;
+    let strsize: u32 = strtab.len() as u32;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    out.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+    out.extend_from_slice(&1u32.to_le_bytes()); // ncmds
+    out.extend_from_slice(&sizeofcmds.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    out.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&symoff.to_le_bytes());
+    out.extend_from_slice(&(syms.len() as u32).to_le_bytes());
+    out.extend_from_slice(&stroff.to_le_bytes());
+    out.extend_from_slice(&strsize.to_le_bytes());
+
+    out.extend_from_slice(&sym_entries);
+    out.extend_from_slice(&strtab);
+    out
+}
+
+#[test]
+fn scan_macho_archive_or_object_symbols_classifies_defined_undefined_archives_and_rejects_bitcode()
+{
+    let obj_main = build_thin64_object_with_symbols(&[
+        ("_main", 0x0f, 1, 0x0),                 // N_SECT | N_EXT (defined)
+        ("_tentative_global", 0x01, 0, 8),       // N_UNDF | N_EXT, n_value != 0 (common -> defined)
+        ("_static_local", 0x0e, 1, 0x10),        // N_SECT, local (ignored)
+        ("_debug_stab", 0x20, 0, 0),             // N_STAB (ignored)
+        ("__mh_execute_header", 0x01, 0, 0),     // N_UNDF | N_EXT, n_value == 0 (undefined)
+        ("__dyld_get_image_header", 0x01, 0, 0), // undefined
+    ]);
+    let obj_helper = build_thin64_object_with_symbols(&[
+        ("_helper_fn", 0x1f, 1, 0x0), // N_SECT | N_PEXT | N_EXT (defined)
+        ("__NSGetMachExecuteHeader", 0x01, 0, 0), // undefined
+    ]);
+
+    // 1. Unfiltered thin object scan
+    let scan_thin = scan_macho_archive_or_object_symbols(&obj_main, None, None).unwrap();
+    assert!(scan_thin.defined_external.contains("_main"));
+    assert!(scan_thin.exported_external.contains("_main"));
+    assert!(scan_thin.defined_external.contains("_tentative_global"));
+    assert!(!scan_thin.defined_external.contains("_static_local"));
+    assert!(!scan_thin.defined_external.contains("_debug_stab"));
+    assert!(scan_thin.undefined_external.contains("__mh_execute_header"));
+    assert!(scan_thin
+        .undefined_external
+        .contains("__dyld_get_image_header"));
+    assert!(!scan_thin.undefined_external.contains("_tentative_global"));
+
+    let scan_hidden = scan_macho_archive_or_object_symbols(&obj_helper, None, None).unwrap();
+    assert!(scan_hidden.defined_external.contains("_helper_fn"));
+    assert!(
+        !scan_hidden.exported_external.contains("_helper_fn"),
+        "N_PEXT hidden symbol must not appear in exported_external"
+    );
+
+    // 2. Filtered BSD static archive scan
+    let archive = build_bsd_archive(&[
+        ("__.SYMDEF SORTED", &[0u8; 8]),
+        ("Main.o", &obj_main),
+        ("Helper.o", &obj_helper),
+    ]);
+    let filtered = scan_macho_archive_or_object_symbols(
+        &archive,
+        Some(&["_main"]),
+        Some(&["__mh_execute_header", "__NSGetMachExecuteHeader"]),
+    )
+    .unwrap();
+    assert_eq!(
+        filtered.defined_external,
+        std::collections::BTreeSet::from(["_main".to_string()])
+    );
+    assert_eq!(
+        filtered.undefined_external,
+        std::collections::BTreeSet::from([
+            "__NSGetMachExecuteHeader".to_string(),
+            "__mh_execute_header".to_string(),
+        ])
+    );
+
+    // 3. Universal FAT archive + file wrapper (including symlinked `.a`)
+    let fat_ar = wrap_fat64(&[(0x0100_000c, 0, &archive)]);
+    let td = tempfile::tempdir().unwrap();
+    let real_ar = td.path().join("libReal.a");
+    fs::write(&real_ar, &fat_ar).unwrap();
+    let scanned_file =
+        scan_macho_archive_or_object_symbols_file(&real_ar, Some(&["_main"]), None).unwrap();
+    assert!(scanned_file.defined_external.contains("_main"));
+    assert!(scanned_file
+        .undefined_external
+        .contains("__NSGetMachExecuteHeader"));
+
+    #[cfg(unix)]
+    {
+        let sym_ar = td.path().join("libLink.a");
+        std::os::unix::fs::symlink(&real_ar, &sym_ar).unwrap();
+        let via_link =
+            scan_macho_archive_or_object_symbols_file(&sym_ar, Some(&["_main"]), None).unwrap();
+        assert_eq!(via_link, scanned_file);
+    }
+
+    // 4. Archive containing an LLVM bitcode member fails closed
+    let bitcode_member = b"\xDE\xC0\x17\x0Bbitcode-payload";
+    let lto_archive = build_bsd_archive(&[("Lto.o", bitcode_member)]);
+    assert!(scan_macho_archive_or_object_symbols(&lto_archive, None, None).is_err());
+}
+
+fn strtab_token_strategy() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        Just(b"\0".to_vec()),
+        Just(b"_ptrace\0".to_vec()),
+        Just(b"SentrySDK\0".to_vec()),
+        Just(b"prefix_Sentry_suffix\0".to_vec()),
+        Just(b"abcdefghijklmno".to_vec()),
+        Just("αβγδεζηθ\0".as_bytes().to_vec()),
+        Just(vec![0xff, 0xfe, b'A', 0]),
+        Just(b"tail_no_nul".to_vec()),
+        proptest::collection::vec(prop_oneof![Just(0u8), b'a'..=b'z', Just(b'_')], 1..=28),
+    ]
+}
+
+proptest! {
+    #![proptest_config(fast_proptest_config())]
+
+    #[test]
+    fn prop_scan_symtab_sorted_strtab_matches_naive_oracle(
+        chunks in proptest::collection::vec(strtab_token_strategy(), 0..=14),
+        raw_offsets in proptest::collection::vec(0usize..220, 0..=40),
+        chunk_bytes in 16usize..=48,
+        max_sym_bytes in 8usize..=15,
+        leading_pad in 0usize..=17,
+    ) {
+        let mut strtab: Vec<u8> = Vec::new();
+        for c in chunks {
+            strtab.extend_from_slice(&c);
+        }
+        let mut offsets: Vec<u32> = raw_offsets
+            .into_iter()
+            .map(|o| {
+                if strtab.is_empty() {
+                    o as u32
+                } else {
+                    (o % (strtab.len() + 6)) as u32
+                }
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+
+        let exact_symbols = ["_ptrace", "SentrySDK", "tail_no_nul"];
+        let symbol_substrings = ["Sentry", "abcdefgh", "αβγ"];
+
+        // Naive full-strtab oracle enforcing the exact same `max_sym_bytes` cap and early-stop rule.
+        let mut o_exact = [false; 3];
+        let mut o_sub = [false; 3];
+        let mut o_scanned = 0usize;
+        let mut o_truncated = false;
+        for &off_u32 in &offsets {
+            let off = off_u32 as usize;
+            if off >= strtab.len() {
+                continue;
+            }
+            let tail = &strtab[off..];
+            let (sym_bytes, sym_trunc) = match tail.iter().position(|&b| b == 0) {
+                Some(nul) if nul <= max_sym_bytes => (&tail[..nul], false),
+                Some(_) => {
+                    o_truncated = true;
+                    (&tail[..max_sym_bytes], true)
+                }
+                None if tail.len() > max_sym_bytes => {
+                    o_truncated = true;
+                    (&tail[..max_sym_bytes], true)
+                }
+                None => (tail, false),
+            };
+            if sym_bytes.is_empty() {
+                continue;
+            }
+            let sym = match std::str::from_utf8(sym_bytes) {
+                Ok(s) => s,
+                Err(err) if sym_trunc && err.error_len().is_none() && err.valid_up_to() > 0 => {
+                    std::str::from_utf8(&sym_bytes[..err.valid_up_to()]).unwrap_or("")
+                }
+                Err(_) => continue,
+            };
+            if sym.is_empty() {
+                continue;
+            }
+            o_scanned += 1;
+            if !sym_trunc {
+                for (i, &e) in exact_symbols.iter().enumerate() {
+                    if !o_exact[i] && sym == e {
+                        o_exact[i] = true;
+                    }
+                }
+            }
+            for (i, &s) in symbol_substrings.iter().enumerate() {
+                if !o_sub[i] && sym.contains(s) {
+                    o_sub[i] = true;
+                }
+            }
+            if o_exact.iter().all(|&m| m) && o_sub.iter().all(|&m| m) {
+                break;
+            }
+        }
+
+        // Streaming implementation under test with small sliding chunks & non-zero file prefix.
+        let mut backing = vec![0x5Au8; leading_pad + 13];
+        let slice_offset = leading_pad as u64;
+        let stroff = 13usize;
+        backing.extend_from_slice(&strtab);
+        backing.extend_from_slice(&[0xA5u8; 7]);
+        let mut cursor = std::io::Cursor::new(backing.as_slice());
+
+        let mut s_exact = [false; 3];
+        let mut s_sub = [false; 3];
+        let mut s_scanned = 0usize;
+        let mut s_truncated = false;
+        let mut s_reason: Option<String> = None;
+        let mut scan = super::inject::SymtabStrtabScan {
+            exact_symbols: &exact_symbols,
+            symbol_substrings: &symbol_substrings,
+            exact_matched: &mut s_exact,
+            sub_matched: &mut s_sub,
+            scanned_symbols: &mut s_scanned,
+            truncated: &mut s_truncated,
+            truncation_reason: &mut s_reason,
+        };
+        super::inject::scan_symtab_sorted_strtab_with_limits(
+            &mut cursor,
+            slice_offset,
+            super::inject::SymtabLoc {
+                symoff: 0,
+                nsyms: offsets.len(),
+                stroff,
+                strsize: strtab.len(),
+            },
+            &offsets,
+            std::path::Path::new("synthetic-macho"),
+            super::inject::StrtabStreamLimits {
+                chunk_bytes,
+                max_sym_bytes,
+            },
+            &mut scan,
+        )
+        .unwrap();
+
+        prop_assert_eq!(s_scanned, o_scanned);
+        prop_assert_eq!(s_exact, o_exact);
+        prop_assert_eq!(s_sub, o_sub);
+        prop_assert_eq!(s_truncated, o_truncated);
+        prop_assert_eq!(s_reason.is_some(), o_truncated);
+    }
 }

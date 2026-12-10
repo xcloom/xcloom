@@ -587,6 +587,65 @@ fn cocoapods_preflight_missing_pods_xcodeproj_or_manifest_lock_falls_back_honest
 }
 
 #[test]
+fn pure_spm_xcodeproj_next_to_sibling_podfile_is_allowed_while_cocoapods_xcodeproj_fails_closed() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("FlexExample");
+    write_file(
+        &repo.join("Podfile"),
+        "platform :ios, '13.0'\ntarget 'FLEXample' do\n  project 'FLEXample-Cocoapods'\n  pod 'FLEX', :path => '../'\nend\n",
+    );
+
+    // Pure-SPM `.xcodeproj` (even with an unused orphan PBXFileReference for libPods-FLEXample.a,
+    // matching real FLEXample-SPM.xcodeproj) next to sibling Podfile -> allowed!
+    let spm_xp = repo.join("FLEXample-SPM.xcodeproj");
+    write_file(
+        &spm_xp.join("project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		BBD699DD = {isa = PBXFileReference; explicitFileType = archive.ar; path = "libPods-FLEXample.a"; sourceTree = BUILT_PRODUCTS_DIR; };
+		GRP = {isa = PBXGroup; children = (BBD699DD); sourceTree = "<group>"; };
+		ROOT = {isa = PBXProject; mainGroup = GRP; targets = (); };
+	};
+	rootObject = ROOT;
+}
+"#,
+    );
+    assert_eq!(
+        check_cocoapods_preflight_readiness(&repo, &spm_xp),
+        Ok(()),
+        "explicit pure-SPM .xcodeproj next to sibling Podfile must not fail CocoaPods readiness"
+    );
+
+    // CocoaPods `.xcodeproj` actively referencing Pods-*.xcconfig / [CP] with missing Pods/ -> fails closed!
+    let pods_xp = repo.join("FLEXample-Cocoapods.xcodeproj");
+    write_file(
+        &pods_xp.join("project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		F_PODS_XC = {isa = PBXFileReference; name = "Pods-FLEXample.debug.xcconfig"; path = "Pods/Target Support Files/Pods-FLEXample/Pods-FLEXample.debug.xcconfig"; sourceTree = "<group>"; };
+		CFG = {isa = XCBuildConfiguration; baseConfigurationReference = F_PODS_XC; name = Debug; };
+		CP_PHASE = {isa = PBXShellScriptBuildPhase; name = "[CP] Check Pods Manifest.lock"; shellScript = "echo ok"; };
+		ROOT = {isa = PBXProject; targets = (); };
+	};
+	rootObject = ROOT;
+}
+"#,
+    );
+    let err = check_cocoapods_preflight_readiness(&repo, &pods_xp)
+        .expect_err("CocoaPods .xcodeproj referencing Pods/ with missing Pods/ must fail closed");
+    assert!(
+        err.contains("Pods/Pods.xcodeproj missing"),
+        "expected missing pods error, got: {err}"
+    );
+}
+
+#[test]
 fn cocoapods_workspace_preflight_expands_pods_vars_checks_untrusted_and_invalidates_caches() {
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("PodsWorkspace");
@@ -830,6 +889,7 @@ fn cocoapods_workspace_preflight_expands_pods_vars_checks_untrusted_and_invalida
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &make_ctx(d1),
     )
     .unwrap();
@@ -899,6 +959,7 @@ fn cocoapods_workspace_preflight_expands_pods_vars_checks_untrusted_and_invalida
             xcframework_digests: &[],
             llvm_lto: LlvmLtoMode::Off,
         },
+        None,
         &make_ctx(d2),
     )
     .unwrap();
@@ -985,6 +1046,8 @@ fn cocoapods_resources_script_respects_configuration_guards_syncs_dirs_and_compi
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     };
@@ -1474,6 +1537,8 @@ fn cocoapods_resources_script_preflight_requires_momc_for_xcdatamodeld() {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         shell_script_phases: vec![crate::pbxproj_build::PbxShellScriptPhase {
             name: "[CP] Copy Pods Resources".into(),
             shell_path: "/bin/sh".into(),
@@ -1500,6 +1565,7 @@ fn cocoapods_resources_script_preflight_requires_momc_for_xcdatamodeld() {
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: Some(repo.join("Pods")),
         available_configurations: Vec::new(),
+        test_target_ids: BTreeMap::new(),
     };
     let reason = check_cocoapods_resources_scripts_for_uncompiled(
         &proj,
@@ -1758,5 +1824,180 @@ esac
     assert_eq!(
         expand_cocoapods_shell_vars("${PODS_ROOT}/CasePod/a.txt", &vars),
         "/repo/Pods/CasePod/a.txt"
+    );
+}
+
+#[test]
+fn pbx_plan_cache_invalidates_when_podfile_changes() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let cache = td.path().join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let xp = repo.join("FLEXample-SPM.xcodeproj");
+    fs::create_dir_all(&xp).unwrap();
+    write_file(&repo.join("App.swift"), "struct App {}\n");
+    let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		ROOT = { isa = PBXProject; buildConfigurationList = P_CL; mainGroup = GRP; targets = ( T_APP ); };
+		GRP = { isa = PBXGroup; children = ( F_APP ); sourceTree = "<group>"; };
+		F_APP = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		BF_APP = { isa = PBXBuildFile; fileRef = F_APP; };
+		PH_SRC = { isa = PBXSourcesBuildPhase; files = ( BF_APP ); };
+		T_APP = { isa = PBXNativeTarget; buildConfigurationList = CL_APP; buildPhases = ( PH_SRC ); dependencies = (); name = FLEXample; productName = FLEXample; productType = "com.apple.product-type.application"; };
+		P_CFG = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; PRODUCT_BUNDLE_IDENTIFIER = "com.example.flex"; }; name = Debug; };
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; };
+		CFG_APP = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = FLEXample; }; name = Debug; };
+		CL_APP = { isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    write_file(&xp.join("project.pbxproj"), pbx);
+    write_file(
+        &repo.join("Podfile"),
+        "platform :ios, '13.0'\ntarget 'FLEXample' do\n  project 'FLEXample-Cocoapods'\nend\n",
+    );
+
+    let extra = BTreeMap::new();
+    let stat_cache1 = StatHashCache::in_memory();
+    let proj1 = super::preflight::load_or_parse_xcodeproj_cached(
+        &xp,
+        "Debug",
+        ApplePlatform::IosSimulator,
+        "27.2",
+        &extra,
+        &cache,
+        &stat_cache1,
+    )
+    .unwrap();
+    assert!(
+        !proj1
+            .unsupported_inputs
+            .iter()
+            .any(|u| u.category == "cocoapods"),
+        "sibling Podfile targeting FLEXample-Cocoapods must exempt FLEXample-SPM: {:?}",
+        proj1.unsupported_inputs
+    );
+
+    // Editing Podfile to target FLEXample-SPM must invalidate the cached PBX plan even though
+    // project.pbxproj did not change.
+    write_file(
+        &repo.join("Podfile"),
+        "platform :ios, '13.0'\ntarget 'FLEXample' do\n  project 'FLEXample-SPM'\nend\n",
+    );
+    let stat_cache2 = StatHashCache::in_memory();
+    let proj2 = super::preflight::load_or_parse_xcodeproj_cached(
+        &xp,
+        "Debug",
+        ApplePlatform::IosSimulator,
+        "27.2",
+        &extra,
+        &cache,
+        &stat_cache2,
+    )
+    .unwrap();
+    assert!(
+        proj2
+            .unsupported_inputs
+            .iter()
+            .any(|u| u.category == "cocoapods"),
+        "editing Podfile to target FLEXample-SPM must invalidate cached PBX plan: {:?}",
+        proj2.unsupported_inputs
+    );
+}
+
+#[test]
+fn filter_redundant_pod_linker_flags_drops_xlinker_wrapped_forms_without_dangling_xlinker() {
+    let make_dep = |name: &str,
+                    product_type: &str,
+                    link_path: &str,
+                    framework_bundle: Option<&str>| BuiltDirectTarget {
+        module_name: name.into(),
+        product_name: name.into(),
+        bundle_id: String::new(),
+        short_version: String::new(),
+        product_type: product_type.into(),
+        link_path: Some(std::path::PathBuf::from(link_path)),
+        unstripped_macho_path: None,
+        swiftmodule_dir: None,
+        swiftmodule_abi_digest: None,
+        swiftmodule_abi_pruned: false,
+        swift_recompiled_this_build: false,
+        dynamic_export_digest: None,
+        is_mergeable: false,
+        public_header_dirs: Vec::new(),
+        compile_framework_dir: None,
+        modulemap_path: None,
+        framework_bundle: framework_bundle.map(std::path::PathBuf::from),
+        appex_bundle: None,
+        resource_bundle: None,
+        bundle_digest: String::new(),
+        explicit_entitlements: None,
+        resolved_xcframeworks: Vec::new(),
+        has_cxx: false,
+        pre_signed: false,
+        embedded_profile_bundle_id: None,
+        embedded_dynamic_spm_frameworks: Vec::new(),
+        hot_entry: None,
+    };
+    let static_pod = make_dep(
+        "ObjCPod",
+        "com.apple.product-type.library.static",
+        "/tmp/libObjCPod.a",
+        None,
+    );
+    let fw_pod = make_dep(
+        "SwiftPod",
+        "com.apple.product-type.framework",
+        "/tmp/SwiftPod.framework/SwiftPod",
+        Some("/tmp/SwiftPod.framework"),
+    );
+    let linked = vec![&static_pod, &fw_pod];
+
+    let flags: Vec<String> = vec![
+        "-ObjC",
+        "-Xlinker",
+        "-lObjCPod",
+        "-Xlinker",
+        "-l",
+        "-Xlinker",
+        "ObjCPod",
+        "-Xlinker",
+        "-framework",
+        "-Xlinker",
+        "SwiftPod",
+        "-Xlinker",
+        "-weak_framework",
+        "-Xlinker",
+        "SwiftPod",
+        "-lObjCPod",
+        "-framework",
+        "SwiftPod",
+        "-Xlinker",
+        "-dead_strip",
+        "-framework",
+        "UIKit",
+        "-Xlinker",
+        "-lUnrelated",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let filtered = filter_redundant_pod_linker_flags(&flags, &linked, &[]);
+    assert_eq!(
+        filtered,
+        vec![
+            "-ObjC",
+            "-Xlinker",
+            "-dead_strip",
+            "-framework",
+            "UIKit",
+            "-Xlinker",
+            "-lUnrelated",
+        ]
     );
 }

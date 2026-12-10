@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_core::config::ApplePlatform;
+use xcloom_core::fs_safe::{read_bounded_regular_bytes, BoundedReadError};
 
 const MAX_INCLUDE_DEPTH: usize = 32;
 const MAX_TOTAL_INCLUDES: usize = 512;
@@ -240,6 +241,29 @@ pub struct EvaluatedSettings {
     pub diagnostics: Vec<String>,
 }
 
+/// Diagnostic prefix emitted when a `baseConfigurationReference` `.xcconfig` file is missing on
+/// disk. Project-level missing files fail parsing immediately; target-level missing files attach
+/// a target-scoped `UnsupportedInput` so unrelated sibling targets continue to build (matching
+/// Xcode 27.2).
+pub const MISSING_BASE_XCCONFIG_PREFIX: &str =
+    "Unable to open baseConfigurationReference .xcconfig ";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingBaseXcconfig {
+    pub path: PathBuf,
+    pub configuration: String,
+}
+
+impl MissingBaseXcconfig {
+    pub fn format_message(&self) -> String {
+        format!(
+            "{MISSING_BASE_XCCONFIG_PREFIX}'{}' for configuration '{}'",
+            self.path.display(),
+            self.configuration
+        )
+    }
+}
+
 /// Build settings in Xcode's evaluation model: every assignment of every level is kept
 /// unevaluated, in precedence order (lowest first: build-system defaults, project `.xcconfig`,
 /// project `buildSettings`, target `.xcconfig`, target `buildSettings`, command line), and only
@@ -266,6 +290,7 @@ pub struct EvaluatedSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsStack {
     assignments: Vec<SettingAssignment>,
+    missing_base_xcconfigs: Vec<MissingBaseXcconfig>,
 }
 
 impl SettingsStack {
@@ -313,6 +338,25 @@ impl SettingsStack {
     /// Add every assignment of `other` above the existing ones.
     pub fn extend(&mut self, other: &SettingsStack) {
         self.assignments.extend(other.assignments.iter().cloned());
+        for m in &other.missing_base_xcconfigs {
+            if !self.missing_base_xcconfigs.contains(m) {
+                self.missing_base_xcconfigs.push(m.clone());
+            }
+        }
+    }
+
+    pub fn record_missing_base_xcconfig(&mut self, path: PathBuf, configuration: String) {
+        let entry = MissingBaseXcconfig {
+            path,
+            configuration,
+        };
+        if !self.missing_base_xcconfigs.contains(&entry) {
+            self.missing_base_xcconfigs.push(entry);
+        }
+    }
+
+    pub fn missing_base_xcconfigs(&self) -> &[MissingBaseXcconfig] {
+        &self.missing_base_xcconfigs
     }
 
     /// Add the assignments of an `.xcconfig` file (and its `#include`s) in file order.
@@ -402,11 +446,26 @@ impl SettingsStack {
         let mut values = BTreeMap::new();
         for name in names {
             let level = ev.defs[name].len();
-            values.insert(name.to_string(), ev.value_of(name, level));
+            let val = if matches!(
+                name,
+                "EXCLUDED_SOURCE_FILE_NAMES" | "INCLUDED_SOURCE_FILE_NAMES"
+            ) {
+                ev.value_of_preserving_undef_defaults(name, level)
+            } else {
+                ev.value_of(name, level)
+            };
+            values.insert(name.to_string(), val);
+        }
+        let mut diagnostics: Vec<String> = ev.diagnostics.into_iter().collect();
+        for m in &self.missing_base_xcconfigs {
+            let msg = m.format_message();
+            if !diagnostics.contains(&msg) {
+                diagnostics.push(msg);
+            }
         }
         EvaluatedSettings {
             values,
-            diagnostics: ev.diagnostics.into_iter().collect(),
+            diagnostics,
         }
     }
 }
@@ -419,6 +478,12 @@ struct Evaluator<'a> {
     defs: BTreeMap<&'a str, Vec<&'a str>>,
     /// `(name, level)` -> value of the name with only its lowest `level` assignments visible.
     memo: BTreeMap<(&'a str, usize), String>,
+    /// Separate memo used while expanding source-filter settings (`EXCLUDED_SOURCE_FILE_NAMES` /
+    /// `INCLUDED_SOURCE_FILE_NAMES`) with `preserve_undef_defaults == true`, so undefined
+    /// `$(VAR:default=...)` references (including through wrapper settings) stay visible to
+    /// `SourceFileFilter` for Xcode built-in and ambient-env fail-closed checks.
+    preserve_memo: BTreeMap<(&'a str, usize), String>,
+    preserve_undef_defaults: bool,
     active: BTreeSet<(&'a str, usize)>,
     depth: usize,
     diagnostics: BTreeSet<String>,
@@ -439,6 +504,8 @@ impl<'a> Evaluator<'a> {
         Self {
             defs,
             memo: BTreeMap::new(),
+            preserve_memo: BTreeMap::new(),
+            preserve_undef_defaults: false,
             active: BTreeSet::new(),
             depth: 0,
             diagnostics: BTreeSet::new(),
@@ -446,24 +513,45 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn value_of_preserving_undef_defaults(&mut self, name: &'a str, level: usize) -> String {
+        let prev = self.preserve_undef_defaults;
+        self.preserve_undef_defaults = true;
+        let out = self.value_of(name, level);
+        self.preserve_undef_defaults = prev;
+        out
+    }
+
     fn value_of(&mut self, name: &'a str, level: usize) -> String {
         if level == 0 {
             return String::new();
         }
-        if let Some(v) = self.memo.get(&(name, level)) {
+        let memo = if self.preserve_undef_defaults {
+            &self.preserve_memo
+        } else {
+            &self.memo
+        };
+        if let Some(v) = memo.get(&(name, level)) {
             return v.clone();
         }
         if self.active.contains(&(name, level)) {
             self.diagnostics.insert(format!(
                 "build setting {name} refers to itself through other settings; the cycle expands to an empty value"
             ));
-            return String::new();
+            return if self.preserve_undef_defaults {
+                format!("$({name}:cycle)")
+            } else {
+                String::new()
+            };
         }
         if self.depth >= MAX_EVAL_DEPTH {
             self.diagnostics.insert(format!(
                 "build setting {name}: references nest deeper than {MAX_EVAL_DEPTH} levels; expanded as empty"
             ));
-            return String::new();
+            return if self.preserve_undef_defaults {
+                format!("$({name}:depth_exceeded)")
+            } else {
+                String::new()
+            };
         }
         let raw = self.defs[name][level - 1];
         self.active.insert((name, level));
@@ -472,7 +560,11 @@ impl<'a> Evaluator<'a> {
         self.depth -= 1;
         self.active.remove(&(name, level));
         let v = v.trim().to_string();
-        self.memo.insert((name, level), v.clone());
+        if self.preserve_undef_defaults {
+            self.preserve_memo.insert((name, level), v.clone());
+        } else {
+            self.memo.insert((name, level), v.clone());
+        }
         v
     }
 
@@ -575,21 +667,42 @@ impl<'a> Evaluator<'a> {
             None
         };
 
-        for m in &modifiers {
-            let m = m.trim();
-            if let Some(dflt) = m.strip_prefix("default=") {
-                if value.as_deref().is_none_or(str::is_empty) {
-                    value = Some(dflt.to_string());
-                }
-                continue;
+        if self.preserve_undef_defaults
+            && !modifiers.is_empty()
+            && let Some(ref v) = value
+            && (v.contains("$(") || v.contains("${"))
+        {
+            let (open, close) = if s.as_bytes()[start + 1] == b'(' {
+                ("$(", ")")
+            } else {
+                ("${", "}")
+            };
+            let mut lit = format!("{open}{v}");
+            for m in &modifiers {
+                lit.push(':');
+                lit.push_str(m);
             }
-            if let Some(v) = value.as_deref() {
-                match apply_setting_modifier(v, m) {
-                    Some(nv) => value = Some(nv),
-                    None => {
-                        self.diagnostics.insert(format!(
-                            "unknown build setting modifier ':{m}' in $({inner}); the value is used unmodified, as Xcode does"
-                        ));
+            lit.push_str(close);
+            return lit;
+        }
+
+        if !(self.preserve_undef_defaults && value.is_none()) {
+            for m in &modifiers {
+                let m = m.trim();
+                if let Some(dflt) = m.strip_prefix("default=") {
+                    if value.as_deref().is_none_or(str::is_empty) {
+                        value = Some(dflt.to_string());
+                    }
+                    continue;
+                }
+                if let Some(v) = value.as_deref() {
+                    match apply_setting_modifier(v, m) {
+                        Some(nv) => value = Some(nv),
+                        None => {
+                            self.diagnostics.insert(format!(
+                                "unknown build setting modifier ':{m}' in $({inner}); the value is used unmodified, as Xcode does"
+                            ));
+                        }
                     }
                 }
             }
@@ -637,8 +750,11 @@ fn unbraced_reference_end(s: &str, start: usize) -> usize {
 
 /// Index of the delimiter closing the reference that opens at `s[start]` (`$(` or `${`),
 /// counting nested references.
-fn reference_end(s: &str, start: usize) -> Option<usize> {
+pub(crate) fn reference_end(s: &str, start: usize) -> Option<usize> {
     let b = s.as_bytes();
+    if start + 1 >= b.len() || b[start] != b'$' || !matches!(b[start + 1], b'(' | b'{') {
+        return None;
+    }
     let closer = |open: u8| if open == b'(' { b')' } else { b'}' };
     let mut stack = vec![closer(b[start + 1])];
     let mut j = start + 2;
@@ -660,7 +776,7 @@ fn reference_end(s: &str, start: usize) -> Option<usize> {
 }
 
 /// Split a reference body at `:` outside nested references: `NAME:mod1:mod2`.
-fn split_top_level_colons(inner: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_colons(inner: &str) -> Vec<&str> {
     let b = inner.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -870,22 +986,55 @@ pub fn xcode_builtin_settings(
     put("TARGETNAME", target_name.to_string());
     put("CONFIGURATION", ctx.config.clone());
     put("CURRENT_VARIANT", "normal".into());
-    let (plat_name, eff_plat, plat_display) = if ctx.sdk.starts_with("iphonesimulator") {
-        ("iphonesimulator", "-iphonesimulator", "iOS Simulator")
-    } else if ctx.sdk.starts_with("macosx") {
-        ("macosx", "", "macOS")
-    } else if ctx.sdk.starts_with("appletvos") {
-        ("appletvos", "-appletvos", "tvOS")
-    } else if ctx.sdk.starts_with("watchos") {
-        ("watchos", "-watchos", "watchOS")
-    } else if ctx.sdk.starts_with("xros") {
-        ("xros", "-xros", "visionOS")
-    } else {
-        ("iphoneos", "-iphoneos", "iOS")
-    };
+    let (plat_name, eff_plat, eff_plat_suffix, plat_display, plat_family) =
+        if ctx.sdk.starts_with("iphonesimulator") {
+            (
+                "iphonesimulator",
+                "-iphonesimulator",
+                "simulator",
+                "iOS Simulator",
+                "iOS",
+            )
+        } else if ctx.sdk.starts_with("macosx") {
+            ("macosx", "", "os", "macOS", "macOS")
+        } else if ctx.sdk.starts_with("appletvsimulator") {
+            (
+                "appletvsimulator",
+                "-appletvsimulator",
+                "simulator",
+                "tvOS Simulator",
+                "tvOS",
+            )
+        } else if ctx.sdk.starts_with("appletvos") {
+            ("appletvos", "-appletvos", "os", "tvOS", "tvOS")
+        } else if ctx.sdk.starts_with("watchsimulator") {
+            (
+                "watchsimulator",
+                "-watchsimulator",
+                "simulator",
+                "watchOS Simulator",
+                "watchOS",
+            )
+        } else if ctx.sdk.starts_with("watchos") {
+            ("watchos", "-watchos", "os", "watchOS", "watchOS")
+        } else if ctx.sdk.starts_with("xrsimulator") {
+            (
+                "xrsimulator",
+                "-xrsimulator",
+                "simulator",
+                "visionOS Simulator",
+                "xrOS",
+            )
+        } else if ctx.sdk.starts_with("xros") {
+            ("xros", "-xros", "os", "visionOS", "xrOS")
+        } else {
+            ("iphoneos", "-iphoneos", "os", "iOS", "iOS")
+        };
     put("PLATFORM_NAME", plat_name.into());
     put("EFFECTIVE_PLATFORM_NAME", eff_plat.into());
+    put("EFFECTIVE_PLATFORM_SUFFIX", eff_plat_suffix.into());
     put("PLATFORM_DISPLAY_NAME", plat_display.into());
+    put("PLATFORM_FAMILY_NAME", plat_family.into());
     if let Some(ver) = ctx.sdk.strip_prefix(plat_name).filter(|v| !v.is_empty()) {
         put("SDK_NAME", ctx.sdk.clone());
         put("SDK_VERSION", ver.to_string());
@@ -986,22 +1135,37 @@ fn collect_xcconfig_statements(
         return Err(err);
     }
 
-    if !path.is_file() {
-        if optional {
-            return Ok(());
-        }
-        bail!("included .xcconfig file not found: {}", path.display());
+    // Short-circuit cyclic includes of an already-active regular file before reading, while
+    // ensuring leaf symlinks, FIFOs, directories, and out-of-root paths always flow through
+    // `read_bounded_regular_bytes`.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && let Ok(canon) = fs::canonicalize(path)
+        && state.active_stack.contains(&canon)
+    {
+        return Ok(());
     }
 
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting .xcconfig {}", path.display()))?;
-    if meta.len() > MAX_XCCONFIG_FILE_BYTES {
-        bail!(
-            "refusing oversized .xcconfig '{}' ({} bytes > {MAX_XCCONFIG_FILE_BYTES})",
-            path.display(),
-            meta.len()
-        );
-    }
+    let raw_bytes =
+        match read_bounded_regular_bytes(path, MAX_XCCONFIG_FILE_BYTES, Some(state.source_root)) {
+            Ok(bytes) => bytes,
+            Err(BoundedReadError::Io(e))
+                if optional
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                return Ok(());
+            }
+            Err(BoundedReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!("included .xcconfig file not found: {}", path.display());
+            }
+            Err(err) => {
+                return Err(err.into_anyhow(".xcconfig", path, Some(state.source_root), None));
+            }
+        };
 
     let canon_key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !state.active_stack.insert(canon_key.clone()) {
@@ -1009,20 +1173,20 @@ fn collect_xcconfig_statements(
         return Ok(());
     }
 
-    let raw_bytes =
-        fs::read(path).with_context(|| format!("reading .xcconfig {}", path.display()))?;
-    if raw_bytes.len() as u64 > MAX_XCCONFIG_FILE_BYTES {
-        state.active_stack.remove(&canon_key);
-        bail!(
-            "refusing oversized .xcconfig '{}' ({} bytes > {MAX_XCCONFIG_FILE_BYTES})",
-            path.display(),
-            raw_bytes.len()
-        );
-    }
-    let raw = std::str::from_utf8(&raw_bytes)
-        .with_context(|| format!("non-UTF8 .xcconfig {}", path.display()))?;
-    let stmts = tokenize_xcconfig_statements(raw)
-        .with_context(|| format!("parsing .xcconfig {}", path.display()))?;
+    let raw = match std::str::from_utf8(&raw_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            state.active_stack.remove(&canon_key);
+            return Err(e).with_context(|| format!("non-UTF8 .xcconfig {}", path.display()));
+        }
+    };
+    let stmts = match tokenize_xcconfig_statements(raw) {
+        Ok(s) => s,
+        Err(e) => {
+            state.active_stack.remove(&canon_key);
+            return Err(e).with_context(|| format!("parsing .xcconfig {}", path.display()));
+        }
+    };
     let parent_dir = path.parent().unwrap_or(state.source_root);
 
     for stmt in stmts {
@@ -1035,12 +1199,7 @@ fn collect_xcconfig_statements(
                 if is_system_bracket && is_optional {
                     continue;
                 }
-                let candidate = resolve_include_path(
-                    parent_dir,
-                    state.source_root,
-                    &target,
-                    is_optional && state.ignore_external_optional_includes,
-                );
+                let candidate = resolve_include_path(parent_dir, state.source_root, &target);
                 let res = collect_xcconfig_statements(&candidate, is_optional, depth + 1, state);
                 if let Err(e) = res {
                     state.active_stack.remove(&canon_key);
@@ -1061,35 +1220,26 @@ fn collect_xcconfig_statements(
     Ok(())
 }
 
-fn resolve_include_path(
-    current_dir: &Path,
-    source_root: &Path,
-    raw_inc: &str,
-    skip_external_probe: bool,
-) -> PathBuf {
+fn resolve_include_path(current_dir: &Path, source_root: &Path, raw_inc: &str) -> PathBuf {
     let inc_path = Path::new(raw_inc);
     if inc_path.is_absolute() {
         return inc_path.to_path_buf();
     }
     let rel_to_cur = current_dir.join(inc_path);
-    if skip_external_probe
-        && ensure_path_confined_to_source_root(&rel_to_cur, source_root, ".xcconfig #include")
-            .is_err()
+    if ensure_path_confined_to_source_root(&rel_to_cur, source_root, ".xcconfig #include").is_err()
     {
-        // Do not stat paths outside `source_root` when optional external includes are skipped.
+        // Never probe paths outside `source_root`; let the caller enforce confinement.
         return rel_to_cur;
     }
-    if rel_to_cur.exists() {
+    if fs::symlink_metadata(&rel_to_cur).is_ok() {
         return rel_to_cur;
     }
     let rel_to_root = source_root.join(inc_path);
-    if skip_external_probe
-        && ensure_path_confined_to_source_root(&rel_to_root, source_root, ".xcconfig #include")
-            .is_err()
+    if ensure_path_confined_to_source_root(&rel_to_root, source_root, ".xcconfig #include").is_err()
     {
         return rel_to_cur;
     }
-    if rel_to_root.exists() {
+    if fs::symlink_metadata(&rel_to_root).is_ok() {
         return rel_to_root;
     }
     rel_to_cur
@@ -1858,6 +2008,138 @@ FLAGS = -DFIRST \
             builtins.get("SDK_VERSION_ACTUAL").map(String::as_str),
             Some("270000")
         );
+        assert_eq!(
+            builtins
+                .get("EFFECTIVE_PLATFORM_SUFFIX")
+                .map(String::as_str),
+            Some("os")
+        );
+        assert_eq!(
+            builtins.get("PLATFORM_FAMILY_NAME").map(String::as_str),
+            Some("macOS")
+        );
+        let sim_ctx =
+            XcconfigContext::for_platform(ApplePlatform::IosSimulator, "Debug", Some("27.0"));
+        let sim_builtins = xcode_builtin_settings(
+            &sim_ctx,
+            Path::new("/repo/App.xcodeproj"),
+            Path::new("/repo"),
+            "Demo",
+            None,
+            Some("en"),
+        );
+        assert_eq!(
+            sim_builtins
+                .get("EFFECTIVE_PLATFORM_SUFFIX")
+                .map(String::as_str),
+            Some("simulator")
+        );
+        assert_eq!(
+            sim_builtins.get("PLATFORM_FAMILY_NAME").map(String::as_str),
+            Some("iOS")
+        );
+
+        // Verify all 9 Apple SDKs match Xcode 27.2 `-showBuildSettings` platform built-ins.
+        for (sdk, plat_name, eff_plat, eff_suffix, display_name, family_name) in [
+            ("iphoneos27.0", "iphoneos", "-iphoneos", "os", "iOS", "iOS"),
+            (
+                "iphonesimulator27.0",
+                "iphonesimulator",
+                "-iphonesimulator",
+                "simulator",
+                "iOS Simulator",
+                "iOS",
+            ),
+            ("macosx27.0", "macosx", "", "os", "macOS", "macOS"),
+            (
+                "appletvos27.0",
+                "appletvos",
+                "-appletvos",
+                "os",
+                "tvOS",
+                "tvOS",
+            ),
+            (
+                "appletvsimulator27.0",
+                "appletvsimulator",
+                "-appletvsimulator",
+                "simulator",
+                "tvOS Simulator",
+                "tvOS",
+            ),
+            (
+                "watchos27.0",
+                "watchos",
+                "-watchos",
+                "os",
+                "watchOS",
+                "watchOS",
+            ),
+            (
+                "watchsimulator27.0",
+                "watchsimulator",
+                "-watchsimulator",
+                "simulator",
+                "watchOS Simulator",
+                "watchOS",
+            ),
+            ("xros27.0", "xros", "-xros", "os", "visionOS", "xrOS"),
+            (
+                "xrsimulator27.0",
+                "xrsimulator",
+                "-xrsimulator",
+                "simulator",
+                "visionOS Simulator",
+                "xrOS",
+            ),
+        ] {
+            let sdk_ctx = XcconfigContext {
+                sdk: sdk.to_string(),
+                config: "Debug".to_string(),
+                arch: "arm64".to_string(),
+            };
+            let b = xcode_builtin_settings(
+                &sdk_ctx,
+                Path::new("/repo/App.xcodeproj"),
+                Path::new("/repo"),
+                "Demo",
+                None,
+                Some("en"),
+            );
+            assert_eq!(
+                b.get("PLATFORM_NAME").map(String::as_str),
+                Some(plat_name),
+                "{sdk}"
+            );
+            assert_eq!(
+                b.get("EFFECTIVE_PLATFORM_NAME").map(String::as_str),
+                Some(eff_plat),
+                "{sdk}"
+            );
+            assert_eq!(
+                b.get("EFFECTIVE_PLATFORM_SUFFIX").map(String::as_str),
+                Some(eff_suffix),
+                "{sdk}"
+            );
+            assert_eq!(
+                b.get("PLATFORM_DISPLAY_NAME").map(String::as_str),
+                Some(display_name),
+                "{sdk}"
+            );
+            assert_eq!(
+                b.get("PLATFORM_FAMILY_NAME").map(String::as_str),
+                Some(family_name),
+                "{sdk}"
+            );
+        }
+        assert_eq!(
+            apply_setting_modifier("My-App 2.0/foo+bar", "identifier").as_deref(),
+            Some("My_App_2_0_foo_bar")
+        );
+        assert_eq!(
+            apply_setting_modifier("123abc", "identifier").as_deref(),
+            Some("_23abc")
+        );
 
         let mut s = SettingsStack::from_values(&builtins);
         s.push_xcconfig_str(
@@ -2317,6 +2599,284 @@ M_ASTD = $(ABS:standardizepath)\n";
         assert!(bad_stack
             .push_xcconfig_file_ignoring_external_optional_includes(&bad_cfg, &repo)
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_xcconfig_file_refuses_fifo_symlink_and_oversized_on_root_and_includes() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+        use xcloom_test_support::{hang_guard, mkfifo};
+
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Valid normal root + mandatory include + missing optional include succeeds.
+        fs::write(repo.join("Child.xcconfig"), "CHILD_OK = 1\n").unwrap();
+        let good = repo.join("Good.xcconfig");
+        fs::write(
+            &good,
+            "#include \"Child.xcconfig\"\n#include? \"Missing.xcconfig\"\nROOT_OK = 1\n",
+        )
+        .unwrap();
+        let mut ok_stack = SettingsStack::new();
+        ok_stack.push_xcconfig_file(&good, &repo).unwrap();
+        let vals = ok_stack.evaluate(&XcconfigContext::default()).values;
+        assert_eq!(vals.get("CHILD_OK").map(String::as_str), Some("1"));
+        assert_eq!(vals.get("ROOT_OK").map(String::as_str), Some("1"));
+
+        // 2. FIFO at root `.xcconfig` must fail immediately without blocking.
+        let root_fifo = repo.join("RootFifo.xcconfig");
+        mkfifo(&root_fifo);
+        let (rf, rp) = (root_fifo.clone(), repo.clone());
+        let err = hang_guard(
+            Duration::from_secs(30),
+            "push_xcconfig_file on root FIFO",
+            move || {
+                let mut s = SettingsStack::new();
+                s.push_xcconfig_file(&rf, &rp).map_err(|e| format!("{e:#}"))
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("refusing non-regular .xcconfig"), "{err}");
+
+        // 3. FIFO at mandatory `#include` and optional `#include?` must both fail closed without blocking.
+        let inc_fifo = repo.join("IncFifo.xcconfig");
+        mkfifo(&inc_fifo);
+        let req_inc = repo.join("ReqFifo.xcconfig");
+        fs::write(&req_inc, "#include \"IncFifo.xcconfig\"\n").unwrap();
+        let (p1, r1) = (req_inc.clone(), repo.clone());
+        let err1 = hang_guard(
+            Duration::from_secs(30),
+            "push_xcconfig_file on mandatory #include FIFO",
+            move || {
+                let mut s = SettingsStack::new();
+                s.push_xcconfig_file(&p1, &r1).map_err(|e| format!("{e:#}"))
+            },
+        )
+        .unwrap_err();
+        assert!(err1.contains("refusing non-regular .xcconfig"), "{err1}");
+
+        let opt_inc = repo.join("OptFifo.xcconfig");
+        fs::write(&opt_inc, "#include? \"IncFifo.xcconfig\"\n").unwrap();
+        let (p2, r2) = (opt_inc.clone(), repo.clone());
+        let err2 = hang_guard(
+            Duration::from_secs(30),
+            "push_xcconfig_file on optional #include? FIFO",
+            move || {
+                let mut s = SettingsStack::new();
+                s.push_xcconfig_file(&p2, &r2).map_err(|e| format!("{e:#}"))
+            },
+        )
+        .unwrap_err();
+        assert!(err2.contains("refusing non-regular .xcconfig"), "{err2}");
+
+        // 4. In-root leaf symlink at root and at `#include` must be refused.
+        let sym_root = repo.join("SymRoot.xcconfig");
+        symlink(repo.join("Child.xcconfig"), &sym_root).unwrap();
+        let sym_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&sym_root, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            sym_err.contains("refusing symlinked .xcconfig"),
+            "{sym_err}"
+        );
+
+        let inc_sym = repo.join("IncludesSym.xcconfig");
+        fs::write(&inc_sym, "#include \"SymRoot.xcconfig\"\n").unwrap();
+        let inc_sym_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&inc_sym, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            inc_sym_err.contains("refusing symlinked .xcconfig"),
+            "{inc_sym_err}"
+        );
+
+        // 5. Oversized (> MAX_XCCONFIG_FILE_BYTES) root and `#include` target must be refused before reading.
+        let big = repo.join("Big.xcconfig");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(MAX_XCCONFIG_FILE_BYTES + 1).unwrap();
+        let big_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&big, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            big_err.contains("refusing oversized .xcconfig"),
+            "{big_err}"
+        );
+
+        let inc_big = repo.join("IncludesBig.xcconfig");
+        fs::write(&inc_big, "#include \"Big.xcconfig\"\n").unwrap();
+        let inc_big_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&inc_big, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            inc_big_err.contains("refusing oversized .xcconfig"),
+            "{inc_big_err}"
+        );
+
+        // 6. Escaping symlink outside `source_root` must be refused.
+        let ext_cfg = outside.join("Ext.xcconfig");
+        fs::write(&ext_cfg, "LEAK = 1\n").unwrap();
+        let esc_link = repo.join("Esc.xcconfig");
+        symlink(&ext_cfg, &esc_link).unwrap();
+        assert!(SettingsStack::new()
+            .push_xcconfig_file(&esc_link, &repo)
+            .is_err());
+
+        // 7. Out-of-root regular file reached through a symlinked directory must be refused.
+        symlink(&outside, repo.join("ExtDir")).unwrap();
+        let via_dir_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&repo.join("ExtDir/Ext.xcconfig"), &repo)
+                .unwrap_err()
+        );
+        assert!(
+            via_dir_err.contains("outside"),
+            "expected out-of-root rejection, got: {via_dir_err}"
+        );
+
+        // 8. Optional `#include?` matrix:
+        //    - `NotADirectory` (regular file treated as parent dir) is skipped cleanly.
+        //    - Directory, leaf symlink, and oversized targets all fail closed.
+        let opt_not_dir = repo.join("OptNotADir.xcconfig");
+        fs::write(
+            &opt_not_dir,
+            "#include? \"Child.xcconfig/sub.xcconfig\"\nOPT_OK = 1\n",
+        )
+        .unwrap();
+        let mut opt_not_dir_stack = SettingsStack::new();
+        opt_not_dir_stack
+            .push_xcconfig_file(&opt_not_dir, &repo)
+            .unwrap();
+        assert_eq!(
+            opt_not_dir_stack
+                .evaluate(&XcconfigContext::default())
+                .values
+                .get("OPT_OK")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let sub_dir = repo.join("SubDir");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let opt_dir = repo.join("OptDir.xcconfig");
+        fs::write(&opt_dir, "#include? \"SubDir\"\n").unwrap();
+        let opt_dir_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&opt_dir, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            opt_dir_err.contains("refusing non-regular .xcconfig"),
+            "{opt_dir_err}"
+        );
+
+        let opt_sym = repo.join("OptSym.xcconfig");
+        fs::write(&opt_sym, "#include? \"SymRoot.xcconfig\"\n").unwrap();
+        let opt_sym_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&opt_sym, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            opt_sym_err.contains("refusing symlinked .xcconfig"),
+            "{opt_sym_err}"
+        );
+
+        let opt_big = repo.join("OptBig.xcconfig");
+        fs::write(&opt_big, "#include? \"Big.xcconfig\"\n").unwrap();
+        let opt_big_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&opt_big, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            opt_big_err.contains("refusing oversized .xcconfig"),
+            "{opt_big_err}"
+        );
+
+        // 9. Non-UTF-8 `.xcconfig` is refused cleanly.
+        let bad_utf8 = repo.join("BadUtf8.xcconfig");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        let utf8_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&bad_utf8, &repo)
+                .unwrap_err()
+        );
+        assert!(utf8_err.contains("non-UTF8 .xcconfig"), "{utf8_err}");
+
+        // 10. Pre-read cycle deduplication: direct and mutual cycles succeed without re-reading,
+        //     while a leaf symlink targeting an already-active file is STILL refused.
+        let self_cycle = repo.join("SelfCycle.xcconfig");
+        fs::write(&self_cycle, "#include \"SelfCycle.xcconfig\"\nCYC_A = 1\n").unwrap();
+        let mut cyc_stack = SettingsStack::new();
+        cyc_stack.push_xcconfig_file(&self_cycle, &repo).unwrap();
+        assert_eq!(
+            cyc_stack
+                .evaluate(&XcconfigContext::default())
+                .values
+                .get("CYC_A")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let cyc_sym_root = repo.join("CycleSymRoot.xcconfig");
+        let cyc_sym_link = repo.join("CycleSymLink.xcconfig");
+        fs::write(&cyc_sym_root, "#include \"CycleSymLink.xcconfig\"\n").unwrap();
+        symlink(&cyc_sym_root, &cyc_sym_link).unwrap();
+        let cyc_sym_err = format!(
+            "{:#}",
+            SettingsStack::new()
+                .push_xcconfig_file(&cyc_sym_root, &repo)
+                .unwrap_err()
+        );
+        assert!(
+            cyc_sym_err.contains("refusing symlinked .xcconfig"),
+            "leaf symlink to already-active file must still be refused: {cyc_sym_err}"
+        );
+
+        // 11. `resolve_include_path` must never probe `source_root.join(inc)` outside `source_root`:
+        //     `Configs/App.xcconfig` with `#include? "../ExternalOnly.xcconfig"` resolves inside
+        //     `repo` (`repo/ExternalOnly.xcconfig`, missing) and succeeds even when
+        //     `<repo>/../ExternalOnly.xcconfig` exists on the host.
+        let ext_sibling = td.path().join("ExternalOnly.xcconfig");
+        fs::write(&ext_sibling, "HOST_LEAK = YES\n").unwrap();
+        let cfgs_dir = repo.join("Configs");
+        fs::create_dir_all(&cfgs_dir).unwrap();
+        let app_cfg = cfgs_dir.join("App.xcconfig");
+        fs::write(
+            &app_cfg,
+            "#include? \"../ExternalOnly.xcconfig\"\nIN_REPO_OK = YES\n",
+        )
+        .unwrap();
+        let mut no_probe_stack = SettingsStack::new();
+        no_probe_stack.push_xcconfig_file(&app_cfg, &repo).unwrap();
+        let no_probe_vals = no_probe_stack.evaluate(&XcconfigContext::default()).values;
+        assert_eq!(
+            no_probe_vals.get("IN_REPO_OK").map(String::as_str),
+            Some("YES")
+        );
+        assert!(!no_probe_vals.contains_key("HOST_LEAK"));
     }
 
     mod proptests {

@@ -1,11 +1,18 @@
 pub mod apple_ca;
 pub mod bundle_spm;
 pub mod der_cms;
+pub mod entitlements_policy;
 pub mod keychain_local;
 pub mod profile;
 pub mod sdk;
 mod verify;
 
+pub use entitlements_policy::{
+    apply_shared_data_entitlements_policy, drop_macos_only_entitlements,
+    is_high_risk_entitlement_key, replace_root_id_prefix, signed_entitlements_for,
+    BundleEntitlements, BundleEntitlementsInput, CompiledEntitlements, EntitlementsPolicy,
+    HIGH_RISK_ENTITLEMENT_KEYS, SHARED_DATA_ENTITLEMENT_KEYS,
+};
 pub use keychain_local::{
     classify_codesign_keychain_error, default_local_profile_dirs,
     discover_local_keychain_signing_plan, discover_local_keychain_signing_plan_for_channel,
@@ -19,8 +26,8 @@ pub use keychain_local::{
     read_bundle_embedded_entitlements, run_codesign_bounded, run_command_with_timeout,
     sign_app_tree_with_macos_codesign, sign_app_tree_with_macos_codesign_with_extensions,
     sign_codesign_bundle_plans, sign_macho_file_with_macos_codesign, CodesignBundlePlan,
-    DiscoveredProfile, LocalKeychainIdentity, LocalKeychainMatch, LocalKeychainSigningPlan,
-    DEFAULT_CODESIGN_TIMEOUT, DEFAULT_SECURITY_TIMEOUT,
+    CodesignPlanRequest, DiscoveredProfile, LocalKeychainIdentity, LocalKeychainMatch,
+    LocalKeychainSigningPlan, DEFAULT_CODESIGN_TIMEOUT, DEFAULT_SECURITY_TIMEOUT,
 };
 pub use profile::{
     bundle_id_pattern_matches, collect_entitlements_subset_violations, entitlement_narrowing_notes,
@@ -28,8 +35,9 @@ pub use profile::{
     expand_app_identifier_prefix, expand_entitlements_app_identifier_prefix,
     is_macos_local_entitlement_key, profile_app_id_matches,
     profile_matches_cert_and_bundle_checked, resolve_entitlements_intersected_with_profile,
-    select_best_profile, strip_raw_wildcard_entitlements, validate_entitlements_subset,
-    ProfileChannel, ProfileSelectionCriteria, ProvisioningProfileMeta,
+    select_best_profile, strip_raw_wildcard_entitlements, ungranted_entitlements,
+    validate_entitlements_subset, ProfileChannel, ProfileSelectionCriteria,
+    ProvisioningProfileMeta,
 };
 pub use verify::verify_signature_pure;
 
@@ -1736,8 +1744,9 @@ pub(crate) fn check_nested_code_seal(
     Ok(())
 }
 
-fn extract_nested_code_seal(item_path: &Path) -> Option<(Vec<u8>, String)> {
-    let rep = verify_signature_pure(item_path).ok()?;
+fn extract_nested_code_seal(item_path: &Path, enclosing_root: &Path) -> Option<(Vec<u8>, String)> {
+    let rep =
+        verify::verify_signature_pure_with_enclosing_root(item_path, Some(enclosing_root)).ok()?;
     if rep.cdhash_sha256.len() < 40 {
         return None;
     }
@@ -1764,6 +1773,7 @@ fn extract_nested_code_seal(item_path: &Path) -> Option<(Vec<u8>, String)> {
 }
 
 fn build_bundle_code_resources_xml(
+    enclosing_root: &Path,
     seal_root: &Path,
     excluded_exec_rels: &[String],
     is_macos_layout: bool,
@@ -1789,12 +1799,13 @@ fn build_bundle_code_resources_xml(
 
     for (rel, full_path) in nested_code_items {
         // Nested code must already be signed (inner-to-outer order); never drop it from the seal.
-        let (cdhash_20, req_str) = extract_nested_code_seal(&full_path).ok_or_else(|| {
-            anyhow::anyhow!(
+        let (cdhash_20, req_str) = extract_nested_code_seal(&full_path, enclosing_root)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
                 "nested code '{rel}' in '{}' is not signed; sign nested code before its container",
                 seal_root.display()
             )
-        })?;
+            })?;
         let mut d2 = Dictionary::new();
         d2.insert("cdhash".into(), Value::Data(cdhash_20));
         d2.insert("requirement".into(), Value::String(req_str));
@@ -2315,6 +2326,24 @@ pub fn sign_single_item_with_settings(
     material: &SigningMaterial,
     settings: &SignSettings,
 ) -> Result<()> {
+    sign_single_item_with_settings_in_root(
+        item_path,
+        None,
+        team_id,
+        entitlements,
+        material,
+        settings,
+    )
+}
+
+fn sign_single_item_with_settings_in_root(
+    item_path: &Path,
+    enclosing_root: Option<&Path>,
+    team_id: &str,
+    entitlements: Option<Dictionary>,
+    material: &SigningMaterial,
+    settings: &SignSettings,
+) -> Result<()> {
     if item_path.is_file() {
         // Keep the identifier of an existing real signature (codesign
         // `--preserve-metadata=identifier`); otherwise use codesign's default for a bare Mach-O.
@@ -2384,7 +2413,15 @@ pub fn sign_single_item_with_settings(
         excluded_exec_rels.push(validated.info_rel);
     }
 
-    let cr_xml = build_bundle_code_resources_xml(&seal_root, &excluded_exec_rels, is_macos_layout)?;
+    let confinement_root = enclosing_root
+        .filter(|root| item_path.starts_with(root))
+        .unwrap_or(item_path);
+    let cr_xml = build_bundle_code_resources_xml(
+        confinement_root,
+        &seal_root,
+        &excluded_exec_rels,
+        is_macos_layout,
+    )?;
     fs::write(cs_dir.join("CodeResources"), &cr_xml)?;
 
     match resolved_exec {
@@ -2609,7 +2646,7 @@ fn sign_app_tree_impl(
         {
             unentitled.lock().unwrap().push(p.clone());
         }
-        sign_single_item_with_settings(p, team_id, ent, material, settings)
+        sign_single_item_with_settings_in_root(p, Some(root_app), team_id, ent, material, settings)
     };
 
     let items = code_items(root_app);
@@ -2654,7 +2691,7 @@ fn sign_app_tree_impl(
     // nested code that escaped the seal ("a sealed resource is missing or invalid") before any
     // caller ships the bundle.
     items.par_iter().try_for_each(|p| -> Result<()> {
-        verify_signature_pure(p)
+        verify::verify_signature_pure_with_enclosing_root(p, Some(root_app))
             .map(|_| ())
             .with_context(|| format!("post-sign self-check failed for '{}'", p.display()))
     })?;

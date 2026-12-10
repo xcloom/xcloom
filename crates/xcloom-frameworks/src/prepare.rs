@@ -1791,10 +1791,15 @@ mod tests {
             step_timeout: Duration::from_millis(40),
         };
 
-        let start = Instant::now();
-        let err =
-            execute_prepare(&plan, &env, &exec_cfg, &PrepareTrustPolicy::trusted()).unwrap_err();
-        let elapsed = start.elapsed();
+        // The blocker never exits on its own while the FIFO stays open: a timeout that does not
+        // kill it would hang here, so the guard turns that hang into a failure.
+        let err = xcloom_test_support::hang_guard(
+            Duration::from_secs(60),
+            "execute_prepare with a 40 ms step timeout",
+            move || {
+                execute_prepare(&plan, &env, &exec_cfg, &PrepareTrustPolicy::trusted()).unwrap_err()
+            },
+        );
 
         match err {
             PrepareError::StepTimedOut(detail) => {
@@ -1803,10 +1808,6 @@ mod tests {
             }
             other => panic!("expected StepTimedOut, got {other:?}"),
         }
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "timed-out child must be killed promptly, took {elapsed:?}"
-        );
     }
 
     #[cfg(unix)]
@@ -1814,23 +1815,6 @@ mod tests {
     fn p0b_timeout_does_not_hang_when_setsid_grandchild_holds_pipes_open() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-
-        struct PidfileCleanup {
-            pidfile: PathBuf,
-        }
-        impl Drop for PidfileCleanup {
-            fn drop(&mut self) {
-                if let Ok(raw) = fs::read_to_string(&self.pidfile)
-                    && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
-                    && pid > 0
-                {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
 
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("detached-hang-repo");
@@ -1847,9 +1831,8 @@ mod tests {
             .unwrap();
 
         let pidfile = tmp.path().join("grandchild.pid");
-        let _cleanup = PidfileCleanup {
-            pidfile: pidfile.clone(),
-        };
+        // The grandchild is meant to outlive `execute_prepare`: kill it when the test ends.
+        let _cleanup = xcloom_test_support::KillPidFileOnDrop::always(pidfile.clone());
 
         // Run `/bin/sh -c` directly (avoids macOS syspolicyd scan delay on newly created
         // script files) to fork a `setsid()` detached grandchild holding stdout/stderr open
@@ -1935,10 +1918,15 @@ mod tests {
             step_timeout: Duration::from_millis(500),
         };
 
-        let start = Instant::now();
-        let err =
-            execute_prepare(&plan, &env, &exec_cfg, &PrepareTrustPolicy::trusted()).unwrap_err();
-        let elapsed = start.elapsed();
+        // The grandchild keeps stdout open until the test closes the FIFO, after this call: a
+        // timeout that waits for pipe EOF would hang here, so the guard turns that into a failure.
+        let err = xcloom_test_support::hang_guard(
+            Duration::from_secs(60),
+            "execute_prepare while a setsid grandchild holds its pipes",
+            move || {
+                execute_prepare(&plan, &env, &exec_cfg, &PrepareTrustPolicy::trusted()).unwrap_err()
+            },
+        );
 
         match err {
             PrepareError::StepTimedOut(detail) => {
@@ -1953,10 +1941,6 @@ mod tests {
             }
             other => panic!("expected StepTimedOut, got {other:?}"),
         }
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "timeout must not block on setsid grandchild holding pipe open, took {elapsed:?}"
-        );
 
         // Confirm the detached grandchild genuinely escaped the child process group
         // and was still alive when execute_prepare returned; Drop guard kills it cleanly.

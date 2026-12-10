@@ -69,6 +69,7 @@ fn report(findings: Vec<MatrixLayoutFinding>) -> MatrixCommandReport {
         device_facets: Vec::new(),
         devices_index_json: None,
         cloud_audit: None,
+        content_size_sync_timed_out: false,
         cells,
     }
 }

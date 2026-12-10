@@ -24,7 +24,7 @@ static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 /// `Library/XCLoomBranches/active_state.json`, and `XCLoomBranchApiRewriteProtocol` routing of
 /// `URLSession` requests to the branch API base URL. The device-side Swift counterpart lives in
 /// `xcloom-sim/runtime/hot_agent_core.swift`.
-pub const XCLOOM_BRANCH_RUNTIME_C: &str = include_str!("../runtime/branch_runtime.c");
+pub static XCLOOM_BRANCH_RUNTIME_C: &str = include_str!("../runtime/branch_runtime.c");
 
 /// Compile `XCLOOM_BRANCH_RUNTIME_C` into a real macOS Darwin `libXCLoomBranchRuntime.dylib` via `clang`.
 pub fn compile_branch_runtime_dylib(output_dylib: &Path) -> Result<PathBuf> {

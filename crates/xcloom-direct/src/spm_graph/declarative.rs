@@ -1,3 +1,4 @@
+use super::sources::{extract_swift_tools_version, parse_swift_tools_major_minor};
 use super::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -38,6 +39,12 @@ pub(super) fn try_parse_declarative_package_swift_inner(
     }
 
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if matches!(
+        super::sources::parse_manifest_tools_version(raw),
+        super::sources::ManifestToolsVersion::Malformed
+    ) {
+        return None;
+    }
     let stripped = strip_swift_comments(raw);
     let cleaned = preprocess_host_swift_conditionals(&stripped)?;
 
@@ -126,7 +133,7 @@ pub(super) fn try_parse_declarative_package_swift_inner(
             swift_modes.push(Value::String(ver));
         }
     } else if let Some(tv) = extract_swift_tools_version(raw)
-        && (tv.starts_with("6.") || tv == "6")
+        && parse_swift_tools_major_minor(&tv).is_some_and(|(maj, _)| maj == 6)
     {
         swift_modes.push(Value::String("6".into()));
     }
@@ -243,18 +250,8 @@ pub(super) fn try_parse_declarative_package_swift_inner(
     }
 
     let pkg_tools_allows_package_access = extract_swift_tools_version(raw)
-        .map(|tv| {
-            let mut parts = tv.split('.');
-            let maj = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(5);
-            let min = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            (maj, min) >= (5, 9)
-        })
+        .and_then(|tv| parse_swift_tools_major_minor(&tv))
+        .map(|v| v >= (5, 9))
         .unwrap_or(true);
     let mut targets: Vec<Value> = Vec::new();
     if let Some(tgts_raw) = find_top_level_named_arg(pkg_body, "targets") {
@@ -448,6 +445,9 @@ pub(super) fn try_parse_declarative_package_swift_inner(
     root.insert("products".into(), Value::Array(products));
     root.insert("dependencies".into(), Value::Array(dependencies));
     root.insert("targets".into(), Value::Array(targets));
+    if let Some(tv) = extract_swift_tools_version(raw) {
+        root.insert("toolsVersion".into(), serde_json::json!({ "_version": tv }));
+    }
     Some(Value::Object(root))
 }
 
@@ -721,21 +721,6 @@ fn find_let_package_decl(cleaned: &str) -> Option<usize> {
         start = idx + 3;
     }
     None
-}
-
-fn extract_swift_tools_version(raw: &str) -> Option<String> {
-    let first = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).lines().next()?;
-    let idx = first.find("swift-tools-version:")?;
-    let rest = first[idx + "swift-tools-version:".len()..].trim();
-    let ver: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if ver.is_empty() {
-        None
-    } else {
-        Some(ver)
-    }
 }
 
 fn eval_host_swift_if_cond(cond: &str) -> Option<bool> {
@@ -1172,7 +1157,10 @@ fn parse_when_condition_call(expr: &str, vars: &BTreeMap<String, String>) -> Opt
     Some(Value::Object(obj))
 }
 
-fn parse_optional_condition_arg(body: &str, vars: &BTreeMap<String, String>) -> Option<Value> {
+pub(super) fn parse_optional_condition_arg(
+    body: &str,
+    vars: &BTreeMap<String, String>,
+) -> Option<Value> {
     if let Some(c_raw) = find_top_level_named_arg(body, "condition") {
         let c_t = c_raw.trim();
         if c_t == "nil" {

@@ -3,31 +3,66 @@
 // Concatenated after hot_agent_dev_controller.swift inside `#if DEBUG`.
 
 #if canImport(UIKit) && !os(watchOS)
-/// Sheet backgrounds. With Liquid Glass (iOS 26+, Reduce Transparency off) a sheet's root view
-/// carries a translucent tint (`XCLoomDevMaterial.sheetGlassTint`) that the system applies to its
-/// glass; the cards on it use `XCLoomDevMaterial.cardFill`. Otherwise
-/// an opaque subview pinned edge-to-edge at index 0 keeps `.systemGroupedBackground` solid (on
-/// iOS 26 the system would take a root view's `backgroundColor` as a tint of its material).
+/// Sheet backgrounds. With Liquid Glass (iOS 26+, standard text size, normal contrast, Reduce
+/// Transparency off) a sheet's root view carries a translucent tint (`XCLoomDevMaterial.sheetGlassTint`).
+/// Under AX sizes (AX3), Increase Contrast, Reduce Transparency, or pre-iOS 26, a single tagged
+/// opaque subview pinned edge-to-edge at index 0 keeps `.systemGroupedBackground` solid without
+/// leaving 50%-alpha ghosting or duplicate backing layers across trait transitions.
 @MainActor
 enum XCLoomDevSheetStyle {
-    static func applyGroupedBackground(to view: UIView) {
-        guard !XCLoomDevMaterial.usesGlass else {
+    static let backingIdentifier = "xcloom.dev.sheet.backing"
+
+    static func applyGroupedBackground(to view: UIView, traits: UITraitCollection? = nil) {
+        let effectiveTraits = traits ?? view.traitCollection
+        let opaque = XCLoomDevMaterial.usesOpaqueSheetSurface(for: effectiveTraits)
+        let existing = view.subviews.filter { $0.accessibilityIdentifier == backingIdentifier }
+        if !opaque {
+            for sub in existing {
+                sub.removeFromSuperview()
+            }
+            view.isOpaque = false
             view.backgroundColor = XCLoomDevMaterial.sheetGlassTint
             return
         }
+        let backing: UIView
+        if let first = existing.first {
+            for extra in existing.dropFirst() {
+                extra.removeFromSuperview()
+            }
+            backing = first
+            if view.subviews.first !== backing {
+                view.insertSubview(backing, at: 0)
+            }
+        } else {
+            let fresh = UIView()
+            fresh.accessibilityIdentifier = backingIdentifier
+            fresh.translatesAutoresizingMaskIntoConstraints = false
+            fresh.isUserInteractionEnabled = false
+            view.insertSubview(fresh, at: 0)
+            NSLayoutConstraint.activate([
+                fresh.topAnchor.constraint(equalTo: view.topAnchor),
+                fresh.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                fresh.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                fresh.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            ])
+            backing = fresh
+        }
         view.backgroundColor = .systemGroupedBackground
-        let backing = UIView()
-        backing.translatesAutoresizingMaskIntoConstraints = false
+        view.isOpaque = true
         backing.backgroundColor = .systemGroupedBackground
+        backing.alpha = 1
         backing.isOpaque = true
-        backing.isUserInteractionEnabled = false
-        view.insertSubview(backing, at: 0)
-        NSLayoutConstraint.activate([
-            backing.topAnchor.constraint(equalTo: view.topAnchor),
-            backing.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            backing.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            backing.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
+        backing.isHidden = false
+    }
+
+    static func syncSheetPresentation(_ controller: UIViewController) {
+        applyGroupedBackground(to: controller.view, traits: controller.traitCollection)
+        if let sheet = controller.sheetPresentationController {
+            XCLoomDevMaterial.applySheetBackground(to: sheet, traits: controller.traitCollection)
+        }
+        if let pop = controller.popoverPresentationController {
+            XCLoomDevMaterial.applySheetBackground(to: pop, traits: controller.traitCollection)
+        }
     }
 
     static func apply(to view: UIView, table: UITableView) {
@@ -157,9 +192,10 @@ final class XCLoomDevFoldCardPresentationController: UIPresentationController {
             card.layer.cornerCurve = .continuous
             card.clipsToBounds = true
             card.accessibilityViewIsModal = true
-            // With glass the card's own view is only a tint; this card is not a system sheet,
-            // so it brings its own glass.
-            if let backdrop = XCLoomDevMaterial.cardBackdrop(cornerRadius: 28) {
+            // With glass on a standard-contrast, non-AX sheet the card brings its own glass;
+            // opaque AX3 / High Contrast / Reduce Transparency sheets stay single-layer solid.
+            if !XCLoomDevMaterial.usesOpaqueSheetSurface(for: presentedViewController.traitCollection),
+               let backdrop = XCLoomDevMaterial.cardBackdrop(cornerRadius: 28) {
                 card.insertSubview(backdrop, at: 0)
                 NSLayoutConstraint.activate([
                     backdrop.topAnchor.constraint(equalTo: card.topAnchor),
@@ -363,6 +399,11 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
         let reason: String
     }
 
+    private struct FailedBranchRecord {
+        let dylibSha256: String
+        let reason: String
+    }
+
     private weak var owner: XCLoomDevEdgeHandleController?
     private let scrollView = XCLoomDevTileScrollView()
     private let contentStack = UIStackView()
@@ -371,6 +412,7 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
     private var storedBranches: [XCLoomStoredBranch] = []
     private var switchingBranchId: String?
     private var banner: SwitchBanner?
+    private var failedBranches: [String: FailedBranchRecord] = [:]
     private var lastFittedHeight: CGFloat = 0
     private let relativeDates: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
@@ -423,10 +465,25 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
             contentStack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -margin)
         ])
 
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
-            (controller: XCLoomDevActionSheetController, _: UITraitCollection) in
+        registerForTraitChanges([
+            UITraitPreferredContentSizeCategory.self,
+            UITraitAccessibilityContrast.self,
+            UITraitUserInterfaceStyle.self
+        ]) { (controller: XCLoomDevActionSheetController, _: UITraitCollection) in
+            XCLoomDevSheetStyle.syncSheetPresentation(controller)
             controller.reloadContent()
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onReduceTransparencyDidChange),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
+        reloadContent()
+    }
+
+    @objc private func onReduceTransparencyDidChange() {
+        XCLoomDevSheetStyle.syncSheetPresentation(self)
         reloadContent()
     }
 
@@ -497,7 +554,18 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
             dotColor: summary.dotColor,
             paired: XCLoomHotAgent.shared.tunnelStatus.isPaired
         )
-        storedBranches = XCLoomHotAgent.shared.storedBranches()
+        let latestStored = XCLoomHotAgent.shared.storedBranches()
+        let latestShaById = Dictionary(uniqueKeysWithValues: latestStored.map { ($0.id, $0.dylibSha256) })
+        failedBranches = failedBranches.filter { id, record in
+            if id == "baseline" {
+                return !XCLoomHotAgent.shared.supportsReversibleBranchSwitch
+            }
+            guard let liveSha = latestShaById[id] else {
+                return false
+            }
+            return liveSha == record.dylibSha256
+        }
+        storedBranches = latestStored
 
         for sub in contentStack.arrangedSubviews {
             contentStack.removeArrangedSubview(sub)
@@ -526,6 +594,19 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
             contentStack.setCustomSpacing(sectionGap, after: versionsFooter)
         } else {
             contentStack.setCustomSpacing(sectionGap, after: versionsCard)
+        }
+
+        // Entitlements `--entitlements strip` removed: this build runs without those containers.
+        let stripped = xcloomStrippedEntitlements(in: Bundle.main.infoDictionary)
+        if !stripped.isEmpty {
+            let strippedHeader = XCLoomDevHubSectionChrome.header("Stripped entitlements")
+            contentStack.addArrangedSubview(strippedHeader)
+            contentStack.setCustomSpacing(sectionHeaderGap, after: strippedHeader)
+            let strippedFooter = XCLoomDevHubSectionChrome.footer(
+                "This .dev build runs without: " + stripped.joined(separator: ", ")
+            )
+            contentStack.addArrangedSubview(strippedFooter)
+            contentStack.setCustomSpacing(sectionGap, after: strippedFooter)
         }
 
         // 2. DEBUG
@@ -562,9 +643,13 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
         }
         branchIds += storedBranches.map(\.id)
 
+        let canReturnBaseline = XCLoomHotAgent.shared.supportsReversibleBranchSwitch
         var rows: [UIView] = branchIds.map { id in
             let active = id == current
             let switching = switchingBranchId == id
+            let baselineBlocked = id == "baseline" && !active && !canReturnBaseline
+            let failedReason = failedBranches[id]?.reason
+            let targetDisabled = baselineBlocked || failedReason != nil
             let accessory: UIView?
             if switching {
                 let spinner = UIActivityIndicatorView(style: .medium)
@@ -578,21 +663,41 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
             } else {
                 accessory = nil
             }
+            let detailText: String
+            if let reason = failedReason {
+                detailText = "Unavailable · \(reason)"
+            } else if baselineBlocked {
+                detailText = "Installed build · Reinstall required to switch back"
+            } else {
+                detailText = versionDetail(for: id)
+            }
             let row = XCLoomDevHubRowControl(
                 symbol: id == "baseline" ? "shippingbox" : "arrow.triangle.branch",
-                symbolTint: .secondaryLabel,
+                symbolTint: targetDisabled ? .tertiaryLabel : .secondaryLabel,
                 title: owner.displayName(forBranchId: id),
                 titleWeight: active ? .semibold : .medium,
-                titleColor: .label,
-                detail: versionDetail(for: id),
+                titleColor: targetDisabled ? .secondaryLabel : .label,
+                detail: detailText,
                 trailingAccessory: accessory,
-                pressable: !active,
-                enabled: idle || switching,
+                pressable: !active && !targetDisabled,
+                enabled: (idle || switching) && !targetDisabled,
                 identifier: "xcloom.dev.sheet.version.\(id)"
             )
-            row.accessibilityTraits = active ? [.button, .selected] : .button
-            row.accessibilityHint = active ? nil : "Switches the app to this version"
-            if !active {
+            var rowTraits: UIAccessibilityTraits = .button
+            if active {
+                rowTraits.insert(.selected)
+            } else if targetDisabled {
+                rowTraits.insert(.notEnabled)
+            }
+            row.accessibilityTraits = rowTraits
+            row.accessibilityHint = active
+                ? nil
+                : (baselineBlocked
+                    ? "Cannot unload branch code in process without a reversible branch runtime; reinstall the baseline build from your Mac."
+                    : (failedReason != nil
+                        ? "This version failed to load; push an updated build from your Mac."
+                        : "Switches the app to this version"))
+            if !active && !targetDisabled {
                 row.addAction(UIAction { [weak self] _ in self?.startSwitch(to: id) }, for: .touchUpInside)
             }
             return row
@@ -619,18 +724,29 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
         }
 
         if current != "baseline" {
+            let returnDisabled = !canReturnBaseline || !idle
             let returnRow = XCLoomDevHubRowControl(
                 symbol: "arrow.uturn.backward",
-                symbolTint: .tintColor,
+                symbolTint: canReturnBaseline ? XCLoomDevContrast.accentForeground : .tertiaryLabel,
                 title: "Return to Baseline",
                 titleWeight: .semibold,
-                titleColor: .tintColor,
-                pressable: true,
-                enabled: idle,
+                titleColor: canReturnBaseline ? XCLoomDevContrast.accentForeground : .secondaryLabel,
+                detail: canReturnBaseline ? nil : "Reinstall required (no reversible branch runtime in this build)",
+                pressable: canReturnBaseline,
+                enabled: !returnDisabled,
                 identifier: "xcloom.dev.sheet.return_baseline"
             )
-            returnRow.accessibilityTraits = .button
-            returnRow.addAction(UIAction { [weak self] _ in self?.startSwitch(to: "baseline") }, for: .touchUpInside)
+            var returnTraits: UIAccessibilityTraits = .button
+            if !canReturnBaseline {
+                returnTraits.insert(.notEnabled)
+            }
+            returnRow.accessibilityTraits = returnTraits
+            returnRow.accessibilityHint = canReturnBaseline
+                ? "Returns the app to the installed baseline build"
+                : "Disabled because this build has no reversible branch runtime; reinstall from your Mac"
+            if canReturnBaseline {
+                returnRow.addAction(UIAction { [weak self] _ in self?.startSwitch(to: "baseline") }, for: .touchUpInside)
+            }
             rows.append(returnRow)
         }
 
@@ -701,9 +817,21 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
         return parts.joined(separator: " · ")
     }
 
-    private func startSwitch(to id: String) {
+    func startSwitch(to id: String) {
         guard switchingBranchId == nil, id != XCLoomHotAgent.shared.currentBranchId else { return }
         let name = owner?.displayName(forBranchId: id) ?? id
+        if id == "baseline", !XCLoomHotAgent.shared.supportsReversibleBranchSwitch {
+            let reason = "this build has no reversible branch runtime, so returning to Baseline requires reinstalling from your Mac"
+            let b = SwitchBanner(needsReinstall: true, branchName: name, reason: reason)
+            failedBranches[id] = FailedBranchRecord(dylibSha256: "", reason: reason)
+            banner = b
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            owner?.notifyBranchSwitchFailure(branchName: name, reason: reason, needsReinstall: true)
+            reloadContent()
+            UIAccessibility.post(notification: .announcement, argument: "\(bannerTitle(b)). \(reason)")
+            return
+        }
+        let targetSha = storedBranches.first(where: { $0.id == id })?.dylibSha256 ?? ""
         switchingBranchId = id
         banner = nil
         reloadContent()
@@ -715,15 +843,23 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
             let haptics = UINotificationFeedbackGenerator()
             switch outcome {
             case .switched, .alreadyActive:
+                self.failedBranches.removeValue(forKey: id)
                 haptics.notificationOccurred(.success)
                 UIAccessibility.post(notification: .announcement, argument: "Now on \(name)")
             case .needsColdInstall(let reason):
+                let summary = Self.summarizeSwitchFailure(reason)
                 haptics.notificationOccurred(.error)
-                self.banner = SwitchBanner(needsReinstall: true, branchName: name, reason: reason)
+                self.failedBranches[id] = FailedBranchRecord(dylibSha256: targetSha, reason: summary)
+                self.banner = SwitchBanner(needsReinstall: true, branchName: name, reason: summary)
+                self.owner?.notifyBranchSwitchFailure(branchName: name, reason: summary, needsReinstall: true)
             case .failed(let reason):
+                let summary = Self.summarizeSwitchFailure(reason)
                 haptics.notificationOccurred(.error)
-                self.banner = SwitchBanner(needsReinstall: false, branchName: name, reason: reason)
+                self.failedBranches[id] = FailedBranchRecord(dylibSha256: targetSha, reason: summary)
+                self.banner = SwitchBanner(needsReinstall: false, branchName: name, reason: summary)
+                self.owner?.notifyBranchSwitchFailure(branchName: name, reason: summary, needsReinstall: false)
             }
+            self.owner?.refreshStatus()
             self.reloadContent()
             if let banner = self.banner {
                 UIAccessibility.post(notification: .announcement, argument: "\(self.bannerTitle(banner)). \(banner.reason)")
@@ -735,6 +871,12 @@ final class XCLoomDevActionSheetController: UIViewController, UIPopoverPresentat
         banner.needsReinstall
             ? "\(banner.branchName) needs a reinstall"
             : "Could not switch to \(banner.branchName)"
+    }
+
+    /// Condenses raw multi-line `dlopen(...)` / `dyld` diagnostics and redacts filesystem paths
+    /// from any switch error so banners, toasts, and failed rows stay readable and clean.
+    private static func summarizeSwitchFailure(_ raw: String) -> String {
+        XCLoomDevErrorFormatter.summarizeSwitchFailure(raw)
     }
 
     @objc private func onHide() {
@@ -849,10 +991,21 @@ final class XCLoomDevConfirmSheetController: UIViewController, UITableViewDataSo
         buttonRow.distribution = .fillEqually
         buttonRow.translatesAutoresizingMaskIntoConstraints = false
         updateButtonAxis()
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
-            (controller: XCLoomDevConfirmSheetController, _: UITraitCollection) in
+        registerForTraitChanges([
+            UITraitPreferredContentSizeCategory.self,
+            UITraitAccessibilityContrast.self,
+            UITraitUserInterfaceStyle.self
+        ]) { (controller: XCLoomDevConfirmSheetController, _: UITraitCollection) in
+            XCLoomDevSheetStyle.syncSheetPresentation(controller)
             controller.updateButtonAxis()
+            controller.tableView.reloadData()
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onReduceTransparencyDidChange),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
 
         view.addSubview(tableView)
         view.addSubview(buttonRow)
@@ -878,6 +1031,11 @@ final class XCLoomDevConfirmSheetController: UIViewController, UITableViewDataSo
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         tableTopConstraint?.constant = xcloomPresentedAsCard ? 10 : XCLoomDevOverlayMetrics.grabberClearance
+    }
+
+    @objc private func onReduceTransparencyDidChange() {
+        XCLoomDevSheetStyle.syncSheetPresentation(self)
+        tableView.reloadData()
     }
 
     private func updateButtonAxis() {

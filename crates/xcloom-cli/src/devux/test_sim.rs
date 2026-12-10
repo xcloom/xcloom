@@ -22,6 +22,10 @@ const SHUTDOWN_VERIFY_POLL: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSimulatorReport {
     pub udid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// `true` only when this run booted the simulator.
     pub booted_by_xcloom: bool,
     /// `already-booted`, `sim-boot`, `custom_sim_boot` (`XCLOOM_SIM_BOOT_CMD`/`_BIN`), or
@@ -35,6 +39,10 @@ pub struct TestSimulatorReport {
     /// Where the slim plan the simulator was leased with came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slim_source: Option<xcloom_sim::SlimPlanSource>,
+    /// `true` when the simulator actually ran with slimmed daemons disabled (rather than stock
+    /// or `XCLOOM_SIM_NO_SLIM=1`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slim: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,9 +62,12 @@ enum Ownership {
 /// a simulator this run booted on a best-effort basis.
 pub(crate) struct TestSimSession {
     pub(crate) udid: String,
+    device_name: Option<String>,
+    runtime: Option<String>,
     pub(crate) booted_by_us: bool,
     boot_backend: String,
     slim_plan: Option<SlimPlanSummary>,
+    slim: bool,
     ownership: Ownership,
 }
 
@@ -68,11 +79,21 @@ impl TestSimSession {
     }
 
     fn from_boot(dev: &SimulatorDevice, report: &BootReport) -> Self {
+        let slim = match report.slim_plan.as_ref() {
+            Some(p) => p.disabled_daemon_count > 0,
+            None => {
+                report.preboot_slim_applied
+                    || report.slim.as_ref().is_some_and(|s| !s.stopped.is_empty())
+            }
+        };
         Self {
             udid: dev.udid.clone(),
+            device_name: (!dev.name.trim().is_empty()).then(|| dev.name.clone()),
+            runtime: (!dev.runtime.trim().is_empty()).then(|| dev.runtime.clone()),
             booted_by_us: !report.already_booted,
             boot_backend: report.boot_backend.clone(),
             slim_plan: report.slim_plan.clone(),
+            slim,
             ownership: Ownership::Direct,
         }
     }
@@ -80,9 +101,12 @@ impl TestSimSession {
     fn already_booted(dev: &SimulatorDevice) -> Self {
         Self {
             udid: dev.udid.clone(),
+            device_name: (!dev.name.trim().is_empty()).then(|| dev.name.clone()),
+            runtime: (!dev.runtime.trim().is_empty()).then(|| dev.runtime.clone()),
             booted_by_us: false,
             boot_backend: "already-booted".to_string(),
             slim_plan: None,
+            slim: false,
             ownership: Ownership::Direct,
         }
     }
@@ -148,9 +172,12 @@ impl TestSimSession {
         if keep_sim && !strict {
             let mut rep = TestSimulatorReport {
                 udid: self.udid.clone(),
+                device_name: self.device_name.clone(),
+                runtime: self.runtime.clone(),
                 booted_by_xcloom: self.booted_by_us,
                 boot_backend: self.boot_backend.clone(),
                 shut_down: false,
+                slim: self.slim,
                 ..TestSimulatorReport::default()
             };
             match self.ownership.clone() {
@@ -246,8 +273,11 @@ impl TestSimSession {
     {
         let mut rep = TestSimulatorReport {
             udid: self.udid.clone(),
+            device_name: self.device_name.clone(),
+            runtime: self.runtime.clone(),
             booted_by_xcloom: self.booted_by_us,
             boot_backend: self.boot_backend.clone(),
+            slim: self.slim,
             ..TestSimulatorReport::default()
         };
         let result = self.shutdown_owned_with(
@@ -600,6 +630,11 @@ pub(crate) fn build_run_lease_request(
 
 fn session_from_pool_lease(lease: SimLease, slim: bool) -> TestSimSession {
     let id = Caller::Token(lease.token.clone());
+    let actual_slim = lease.slim
+        && lease
+            .slim_plan
+            .as_ref()
+            .is_none_or(|p| p.disabled_daemon_count > 0);
     TestSimSession {
         boot_backend: if lease.booted_by_xcloom {
             xcloom_sim::boot::BootOptions::from_env(slim, false)
@@ -610,6 +645,9 @@ fn session_from_pool_lease(lease: SimLease, slim: bool) -> TestSimSession {
         },
         booted_by_us: lease.booted_by_xcloom,
         slim_plan: lease.slim_plan,
+        slim: actual_slim,
+        device_name: (!lease.device_name.trim().is_empty()).then_some(lease.device_name),
+        runtime: (!lease.runtime.trim().is_empty()).then_some(lease.runtime),
         udid: lease.udid,
         ownership: Ownership::Lease(id),
     }
@@ -666,10 +704,18 @@ where
                             slim_mismatch_message(dev, &existing, slim, slim_plan.as_ref())
                         );
                     }
+                    let actual_slim = existing.slim
+                        && existing
+                            .slim_plan
+                            .as_ref()
+                            .is_none_or(|p| p.disabled_daemon_count > 0);
                     return Ok(TestSimSession {
                         boot_backend: "already-booted".to_string(),
                         booted_by_us: false,
                         slim_plan: existing.slim_plan.clone(),
+                        slim: actual_slim,
+                        device_name: (!dev.name.trim().is_empty()).then(|| dev.name.clone()),
+                        runtime: (!dev.runtime.trim().is_empty()).then(|| dev.runtime.clone()),
                         udid: resolved_udid,
                         ownership: Ownership::CallerOwnedLease(caller.pinned_to(&existing)),
                     });
@@ -970,10 +1016,18 @@ where
             && may_use(Some(&existing), caller, now_secs).is_owner()
             && warm_lease_is_slim_compatible(&existing, requested_slim, requested_plan)
         {
+            let actual_slim = existing.slim
+                && existing
+                    .slim_plan
+                    .as_ref()
+                    .is_none_or(|p| p.disabled_daemon_count > 0);
             return Ok(Some(TestSimSession {
                 boot_backend: "already-booted".to_string(),
                 booted_by_us: false,
                 slim_plan: existing.slim_plan.clone(),
+                slim: actual_slim,
+                device_name: (!dev.name.trim().is_empty()).then(|| dev.name.clone()),
+                runtime: (!dev.runtime.trim().is_empty()).then(|| dev.runtime.clone()),
                 udid: dev.udid.clone(),
                 ownership: Ownership::CallerOwnedLease(caller.pinned_to(&existing)),
             }));
@@ -982,9 +1036,18 @@ where
     Ok(None)
 }
 
+/// Resolve effective slim mode honoring `XCLOOM_SIM_NO_SLIM=1` before warm-lease matching and
+/// pool leasing so a stock environment override never reuses a warm slim simulator or records
+/// a slim lease (even if an unrelated boot-hook env var is malformed).
+fn resolve_effective_test_slim(requested_slim: bool) -> bool {
+    requested_slim && !xcloom_sim::boot::sim_no_slim_env_enabled()
+}
+
 /// Acquire a simulator for `xcloom test` (both Direct Engine and `xcodebuild`) with warm
 /// caller-owned simulator reuse, pool lease safety, and optional `--device-type`/`--runtime`/`--min-os`
-/// filters.
+/// filters. When `skip_warm_caller_lease` is `true` (used by `--rerun-failed-stock` pass 2),
+/// bypasses pre-existing warm caller leases so the rerun never borrows or shuts down a simulator
+/// the caller already held.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lease_sim_for_direct_test(
     explicit_udid: &str,
@@ -994,6 +1057,7 @@ pub(crate) fn lease_sim_for_direct_test(
     slim: bool,
     slim_plan: Option<AppSlimPlan>,
     lease_token: Option<&str>,
+    skip_warm_caller_lease: bool,
 ) -> Result<TestSimSession> {
     lease_sim_for_xcodebuild_test(
         explicit_udid,
@@ -1003,6 +1067,7 @@ pub(crate) fn lease_sim_for_direct_test(
         slim,
         slim_plan,
         lease_token,
+        skip_warm_caller_lease,
     )
 }
 
@@ -1018,19 +1083,73 @@ pub(crate) fn lease_sim_for_xcodebuild_test(
     slim: bool,
     slim_plan: Option<AppSlimPlan>,
     lease_token: Option<&str>,
+    skip_warm_caller_lease: bool,
 ) -> Result<TestSimSession> {
+    let effective_slim = resolve_effective_test_slim(slim);
     let caller = Caller::resolve(lease_token)?;
-    if explicit_udid.trim().is_empty()
+    lease_sim_for_test_with(
+        TestSimLeaseParams {
+            explicit_udid,
+            device_type,
+            runtime_filter,
+            min_os,
+            effective_slim,
+            slim_plan,
+            skip_warm_caller_lease,
+        },
+        now_epoch_secs(),
+        &caller,
+        || list_simulators(false),
+        read_lease_with_observed_slim_plan,
+        lease_simulator_request,
+    )
+}
+
+pub(crate) struct TestSimLeaseParams<'a> {
+    pub(crate) explicit_udid: &'a str,
+    pub(crate) device_type: Option<&'a str>,
+    pub(crate) runtime_filter: Option<&'a str>,
+    pub(crate) min_os: Option<&'a str>,
+    pub(crate) effective_slim: bool,
+    pub(crate) slim_plan: Option<AppSlimPlan>,
+    pub(crate) skip_warm_caller_lease: bool,
+}
+
+pub(crate) fn lease_sim_for_test_with<FList, FReadLease, FLease>(
+    params: TestSimLeaseParams<'_>,
+    now_secs: u64,
+    caller: &Caller,
+    mut list_devices: FList,
+    mut read_lease: FReadLease,
+    pool_lease: FLease,
+) -> Result<TestSimSession>
+where
+    FList: FnMut() -> Result<Vec<SimulatorDevice>>,
+    FReadLease: FnMut(&str) -> Result<Option<SimLease>>,
+    FLease: FnOnce(&LeaseRequest) -> Result<SimLease>,
+{
+    let TestSimLeaseParams {
+        explicit_udid,
+        device_type,
+        runtime_filter,
+        min_os,
+        effective_slim,
+        slim_plan,
+        skip_warm_caller_lease,
+    } = params;
+    let slim_plan = if effective_slim { slim_plan } else { None };
+    if !skip_warm_caller_lease
+        && explicit_udid.trim().is_empty()
         && let Ok(Some(warm)) = find_warm_caller_owned_sim_with_filters(
             device_type,
             runtime_filter,
             min_os,
-            slim,
+            effective_slim,
             slim_plan.as_ref(),
-            now_epoch_secs(),
-            &caller,
-            || list_simulators(false),
-            read_lease_with_observed_slim_plan,
+            now_secs,
+            caller,
+            &mut list_devices,
+            &mut read_lease,
         )
     {
         return Ok(warm);
@@ -1043,7 +1162,7 @@ pub(crate) fn lease_sim_for_xcodebuild_test(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("iPhone");
-        let mut req = build_sim_lease_request(query, slim, slim_plan, 600);
+        let mut req = build_sim_lease_request(query, effective_slim, slim_plan, 600);
         req.adopt_booted = false;
         req.runtime_filter = runtime_filter
             .map(str::trim)
@@ -1053,19 +1172,19 @@ pub(crate) fn lease_sim_for_xcodebuild_test(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let lease = lease_simulator_request(&req)
+        let lease = pool_lease(&req)
             .with_context(|| format!("leasing an iOS Simulator for `xcloom test` ({query})"))?;
-        return Ok(session_from_pool_lease(lease, slim));
+        return Ok(session_from_pool_lease(lease, effective_slim));
     }
     acquire_sim_for_xcodebuild_test_with(
         explicit_udid,
-        slim,
+        effective_slim,
         slim_plan,
-        now_epoch_secs(),
-        &caller,
-        || list_simulators(false),
-        read_lease_with_observed_slim_plan,
-        lease_simulator_request,
+        now_secs,
+        caller,
+        list_devices,
+        read_lease,
+        pool_lease,
     )
 }
 
@@ -1246,9 +1365,12 @@ mod unit_tests {
         let id = Caller::Token(xcloom_sim::LeaseToken::generate());
         let sess = TestSimSession {
             udid: lease.udid.clone(),
+            device_name: Some(lease.device_name.clone()),
+            runtime: Some(lease.runtime.clone()),
             booted_by_us: true,
             boot_backend: "sim-boot".to_string(),
             slim_plan: None,
+            slim: true,
             ownership: Ownership::Lease(id),
         };
         let released_with_shutdown = Cell::new(None);
@@ -1284,9 +1406,12 @@ mod unit_tests {
         // Non-booted simulator (already booted before our run) must NOT be shut down on failure.
         let non_booted = TestSimSession {
             udid: "SIM-EXISTING-2".into(),
+            device_name: Some("iPhone 17 Pro".into()),
+            runtime: Some("iOS.27.3".into()),
             booted_by_us: false,
             boot_backend: "already-booted".to_string(),
             slim_plan: None,
+            slim: false,
             ownership: Ownership::Lease(Caller::Pid(lease.owner_pid)),
         };
         let released_existing = Cell::new(None);
@@ -1396,5 +1521,142 @@ mod unit_tests {
         .expect("compatible warm slim sim should be reused");
         assert_eq!(matched.udid, "SIM-WARM-1");
         matched.disarm();
+    }
+
+    #[test]
+    fn skip_warm_caller_lease_isolates_stock_rerun_from_preexisting_warm_stock_sim() {
+        let live_pid = std::process::id();
+        let warm_stock_dev = sample_booted_device("SIM-CALLER-WARM-STOCK");
+        let warm_stock_lease = sample_lease("SIM-CALLER-WARM-STOCK", live_pid, false, None);
+        let fresh_stock_lease = sample_lease("SIM-FRESH-STOCK-PASS2", live_pid, false, None);
+
+        // 1. Default (`skip_warm_caller_lease = false`) reuses caller's warm stock simulator.
+        let mut reused = lease_sim_for_test_with(
+            TestSimLeaseParams {
+                explicit_udid: "",
+                device_type: Some("iPhone 17 Pro"),
+                runtime_filter: Some("iOS.26.0"),
+                min_os: None,
+                effective_slim: false,
+                slim_plan: None,
+                skip_warm_caller_lease: false,
+            },
+            1100,
+            &Caller::Pid(live_pid),
+            || Ok(vec![warm_stock_dev.clone()]),
+            |_| Ok(Some(warm_stock_lease.clone())),
+            |_| panic!("should have reused warm stock lease when skip_warm_caller_lease=false"),
+        )
+        .unwrap();
+        assert_eq!(reused.udid, "SIM-CALLER-WARM-STOCK");
+        assert!(reused.is_caller_owned());
+        reused.disarm();
+
+        // 2. Pass-2 stock rerun (`skip_warm_caller_lease = true`) bypasses caller's warm stock
+        //    simulator and leases a fresh Shutdown simulator from the pool, clearing slim_plan.
+        let mut captured_req: Option<LeaseRequest> = None;
+        let fresh = lease_sim_for_test_with(
+            TestSimLeaseParams {
+                explicit_udid: "",
+                device_type: Some("iPhone 17 Pro"),
+                runtime_filter: Some("iOS.26.0"),
+                min_os: None,
+                effective_slim: false,
+                slim_plan: Some(AppSlimPlan::default()),
+                skip_warm_caller_lease: true,
+            },
+            1100,
+            &Caller::Pid(live_pid),
+            || Ok(vec![warm_stock_dev.clone()]),
+            |_| Ok(Some(warm_stock_lease.clone())),
+            |req| {
+                captured_req = Some(req.clone());
+                Ok(fresh_stock_lease.clone())
+            },
+        )
+        .unwrap();
+        let req = captured_req.expect("pool_lease must be called when skipping warm caller lease");
+        assert!(!req.slim);
+        assert!(req.slim_plan.is_none());
+        assert!(!req.adopt_booted);
+        assert_eq!(req.device_query, "iPhone 17 Pro");
+        assert_eq!(req.runtime_filter.as_deref(), Some("iOS.26.0"));
+        assert_eq!(fresh.udid, "SIM-FRESH-STOCK-PASS2");
+        assert!(!fresh.is_caller_owned());
+
+        // Shutting down pass 2 (`strict = true`) releases only the fresh temporary lease and never
+        // touches `SIM-CALLER-WARM-STOCK`.
+        let released_udid = std::cell::RefCell::new(String::new());
+        let rep = fresh
+            .finish_with_keep_with(
+                true,
+                false,
+                || None,
+                |_, _, _, _| unreachable!(),
+                |u, shutdown, _| {
+                    *released_udid.borrow_mut() = u.to_string();
+                    assert!(shutdown);
+                    Ok(ReleaseOutcome {
+                        udid: u.to_string(),
+                        released: true,
+                        shut_down: true,
+                        kept_running_reason: None,
+                        ..Default::default()
+                    })
+                },
+                |_, _, _| panic!("must never release caller-owned warm simulator"),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(released_udid.borrow().as_str(), "SIM-FRESH-STOCK-PASS2");
+        assert_eq!(rep.device_name.as_deref(), Some("iPhone 17 Pro"));
+        assert_eq!(
+            rep.runtime.as_deref(),
+            Some("com.apple.CoreSimulator.SimRuntime.iOS-26-0")
+        );
+        assert!(!rep.slim);
+    }
+
+    #[test]
+    fn from_boot_counts_preboot_slim_when_slim_plan_is_none() {
+        let dev = sample_booted_device("SIM-PREBOOT-1");
+        let rep = BootReport {
+            udid: dev.udid.clone(),
+            already_booted: false,
+            boot_backend: "xcrun_simctl_boot".into(),
+            preboot_slim_applied: true,
+            slim_plan: None,
+            slim: None,
+            ..Default::default()
+        };
+        let mut sess = TestSimSession::from_boot(&dev, &rep);
+        assert!(
+            sess.slim,
+            "preboot_slim_applied=true with slim_plan=None must mark session as slim"
+        );
+        assert_eq!(sess.device_name.as_deref(), Some("iPhone 17 Pro"));
+        assert_eq!(
+            sess.runtime.as_deref(),
+            Some("com.apple.CoreSimulator.SimRuntime.iOS-26-0")
+        );
+        sess.disarm();
+    }
+
+    #[test]
+    fn resolve_effective_test_slim_honors_no_slim_even_with_malformed_boot_cmd() {
+        let mut env = xcloom_test_support::EnvGuard::new();
+        env.set("XCLOOM_SIM_NO_SLIM", "1");
+        env.set(
+            "XCLOOM_SIM_BOOT_CMD",
+            "[\"/nonexistent/missing-placeholder\"]",
+        );
+        assert!(
+            !resolve_effective_test_slim(true),
+            "XCLOOM_SIM_NO_SLIM=1 must force stock even when XCLOOM_SIM_BOOT_CMD is invalid"
+        );
+        env.remove("XCLOOM_SIM_NO_SLIM");
+        assert!(resolve_effective_test_slim(true));
+        assert!(!resolve_effective_test_slim(false));
     }
 }

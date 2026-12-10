@@ -7,7 +7,7 @@ use crate::mcp_args::{parse_opt_bool, parse_opt_str, parse_opt_string_vec, parse
 use crate::output::{CliError, Output};
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use rand::RngCore;
+use rand::TryRng;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -800,7 +800,9 @@ fn write_atomic_no_symlink(dest: &Path, bytes: &[u8], label: &str) -> Result<()>
     }
     let stem = dest.file_name().and_then(|s| s.to_str()).unwrap_or("trace");
     let mut nonce = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut nonce)
+        .expect("OS CSPRNG failed");
     let tmp = parent.join(format!(
         ".{stem}.xcloom-tmp-{}-{}",
         std::process::id(),

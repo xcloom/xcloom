@@ -49,7 +49,7 @@ pub struct CanvasWorkspace {
     nodes_dir: PathBuf,
     worktrees_dir: PathBuf,
     lock_path: PathBuf,
-    lock_file: Option<fs::File>,
+    lock_file: Option<xcloom_core::fs_safe::LockedFile>,
     lock_depth: usize,
     /// Graph state last synchronized with disk (the merge base for this view's edits).
     base_graph: CanvasGraph,
@@ -131,7 +131,7 @@ impl std::fmt::Display for NoLayoutEvidence {
 impl std::error::Error for NoLayoutEvidence {}
 
 /// Open `lock_path` and take an exclusive advisory lock (blocking).
-fn open_and_lock(lock_path: &Path) -> Result<fs::File> {
+fn open_and_lock(lock_path: &Path) -> Result<xcloom_core::fs_safe::LockedFile> {
     ensure_not_symlink(lock_path)?;
     let f = fs::OpenOptions::new()
         .create(true)
@@ -140,9 +140,8 @@ fn open_and_lock(lock_path: &Path) -> Result<fs::File> {
         .write(true)
         .open(lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    f.lock()
-        .with_context(|| format!("locking {}", lock_path.display()))?;
-    Ok(f)
+    xcloom_core::fs_safe::LockedFile::lock_exclusive(f)
+        .with_context(|| format!("locking {}", lock_path.display()))
 }
 
 fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
@@ -347,10 +346,8 @@ impl CanvasWorkspace {
             return;
         }
         self.lock_depth -= 1;
-        if self.lock_depth == 0
-            && let Some(f) = self.lock_file.take()
-        {
-            let _ = f.unlock();
+        if self.lock_depth == 0 {
+            let _ = self.lock_file.take();
         }
     }
 
@@ -2013,7 +2010,10 @@ impl CanvasWorkspace {
         diff_stat: DiffStat,
     ) -> Result<HotPatchCompileResult> {
         let node_id = &prepared.node_id;
-        res.layout_check = Some(prepared.layout_check.clone());
+        let merged_layout =
+            merge_hot_patch_layout_check(res.layout_check.take(), &prepared.layout_check);
+        let needs_full_rebuild = merged_layout.requires_full_rebuild || res.relaunch_required();
+        res.layout_check = Some(merged_layout);
         if res.succeeded {
             if let Some(n_mut) = self.get_node_mut(node_id) {
                 n_mut.diff_stat = diff_stat;
@@ -2021,12 +2021,11 @@ impl CanvasWorkspace {
                 n_mut.last_diagnostics = res.diagnostics.clone();
                 // A rebuild the host has not loaded yet is not a patch: the node stays marked until
                 // it is relaunched (`finish_direct_build`).
-                n_mut.status =
-                    if prepared.layout_check.requires_full_rebuild || res.relaunch_required() {
-                        "full_rebuild_required".to_string()
-                    } else {
-                        "patched".to_string()
-                    };
+                n_mut.status = if needs_full_rebuild {
+                    "full_rebuild_required".to_string()
+                } else {
+                    "patched".to_string()
+                };
                 n_mut.telemetry.last_patch_ms = Some(res.compile_ms);
                 n_mut.telemetry.recompute_health();
                 // Code changed on this node: clear any previous feel verdict until re-evaluated.

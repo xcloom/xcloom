@@ -990,7 +990,21 @@ fn split_flag_and_abs_path(arg: &str) -> Option<(&str, &str)> {
         return Some((&arg[..=eq], &arg[eq + 1..]));
     }
     for pfx in [
-        "-isystem", "-iquote", "-include", "-imacros", "-I", "-F", "-L",
+        "-iframeworkwithsysroot",
+        "-iwithprefixbefore",
+        "-isystem-after",
+        "-iwithsysroot",
+        "-iwithprefix",
+        "-cxx-isystem",
+        "-iframework",
+        "-idirafter",
+        "-isystem",
+        "-iquote",
+        "-include",
+        "-imacros",
+        "-I",
+        "-F",
+        "-L",
     ] {
         if let Some(rest) = arg.strip_prefix(pfx)
             && rest.starts_with('/')
@@ -1014,25 +1028,156 @@ fn normalize_worktree_external_abs_path(path: &str) -> Option<String> {
     None
 }
 
+fn is_path_prefix_boundary_before(s: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let before = &s[..start];
+    let last = before.as_bytes()[before.len() - 1];
+    matches!(
+        last,
+        b'=' | b':' | b',' | b' ' | b'\t' | b'"' | b'\'' | b'(' | b'@' | b';'
+    ) || matches!(
+        before,
+        "-I" | "-F"
+            | "-L"
+            | "-B"
+            | "-isystem"
+            | "-isystem-after"
+            | "-cxx-isystem"
+            | "-idirafter"
+            | "-iwithprefix"
+            | "-iwithprefixbefore"
+            | "-iwithsysroot"
+            | "-iquote"
+            | "-iframework"
+            | "-iframeworkwithsysroot"
+            | "-include"
+            | "-imacros"
+            | "-o"
+    )
+}
+
+fn is_path_prefix_boundary_after(s: &str, end: usize) -> bool {
+    if end >= s.len() {
+        return true;
+    }
+    matches!(
+        s.as_bytes()[end],
+        b'/' | b':' | b',' | b'=' | b' ' | b'\t' | b'"' | b'\'' | b')' | b';'
+    )
+}
+
+/// Strictly lexical, path-boundary-aware prefix replacement. Never calls `fs::canonicalize` and
+/// never mangles sibling prefixes such as `/tmp/c` inside `/tmp/cache2/a`.
+pub fn replace_path_prefix_lexically(input: &str, prefix: &str, token: &str) -> Option<String> {
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" || !input.contains(trimmed) {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut offset = 0usize;
+    let mut matched = false;
+    while let Some(rel_idx) = rest.find(trimmed) {
+        let abs_start = offset + rel_idx;
+        let abs_end = abs_start + trimmed.len();
+        if is_path_prefix_boundary_before(input, abs_start)
+            && is_path_prefix_boundary_after(input, abs_end)
+        {
+            out.push_str(&rest[..rel_idx]);
+            out.push_str(token);
+            rest = &rest[rel_idx + trimmed.len()..];
+            offset = abs_end;
+            matched = true;
+        } else {
+            let step = rest[rel_idx..]
+                .chars()
+                .next()
+                .map(|c| rel_idx + c.len_utf8())
+                .unwrap_or(rel_idx + 1);
+            out.push_str(&rest[..step]);
+            rest = &rest[step..];
+            offset += step;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Pure zero-I/O cache-key argument normalizer using precomputed root alias lists (longest-first).
+pub fn normalize_cache_key_arg_with_root_aliases(
+    arg: &str,
+    primary_aliases: &[String],
+    secondary_aliases: &[String],
+) -> String {
+    if let Some(val) = arg.strip_prefix("-vfsoverlay=")
+        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
+    {
+        return "-vfsoverlay=@vfsoverlay".to_string();
+    }
+    if let Some(val) = arg.strip_prefix("-ivfsoverlay=")
+        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
+    {
+        return "-ivfsoverlay=@vfsoverlay".to_string();
+    }
+    if let Some(rest) = arg.strip_prefix("-ivfsoverlay")
+        && !rest.is_empty()
+        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(rest)
+    {
+        return "-ivfsoverlay@vfsoverlay".to_string();
+    }
+    for alias in primary_aliases {
+        if let Some(norm) = replace_path_prefix_lexically(arg, alias, "/^src") {
+            return norm;
+        }
+    }
+    for alias in secondary_aliases {
+        if let Some(norm) = replace_path_prefix_lexically(arg, alias, "/^repo") {
+            return norm;
+        }
+    }
+    if let Some((pfx, abs_path)) = split_flag_and_abs_path(arg)
+        && let Some(norm_path) = normalize_worktree_external_abs_path(abs_path)
+    {
+        return format!("{pfx}{norm_path}");
+    }
+    arg.to_string()
+}
+
 pub fn normalize_cache_key_arg_with_roots(
     arg: &str,
     primary_root: &Path,
     secondary_root: Option<&Path>,
 ) -> String {
+    if let Some(val) = arg.strip_prefix("-vfsoverlay=")
+        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
+    {
+        return "-vfsoverlay=@vfsoverlay".to_string();
+    }
+    if let Some(val) = arg.strip_prefix("-ivfsoverlay=")
+        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
+    {
+        return "-ivfsoverlay=@vfsoverlay".to_string();
+    }
+    if let Some(rest) = arg.strip_prefix("-ivfsoverlay")
+        && !rest.is_empty()
+        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(rest)
+    {
+        return "-ivfsoverlay@vfsoverlay".to_string();
+    }
     let try_replace_root = |input: &str, root: &Path, token: &str| -> Option<String> {
         let root_str = root.display().to_string();
-        if root_str.is_empty() || root_str == "/" {
-            return None;
-        }
-        let trimmed_root = root_str.trim_end_matches('/');
-        if input.contains(trimmed_root) {
-            return Some(input.replace(trimmed_root, token));
+        if let Some(norm) = replace_path_prefix_lexically(input, &root_str, token) {
+            return Some(norm);
         }
         if let Ok(canon) = fs::canonicalize(root) {
             let canon_str = canon.display().to_string();
-            let trimmed_canon = canon_str.trim_end_matches('/');
-            if !trimmed_canon.is_empty() && input.contains(trimmed_canon) {
-                return Some(input.replace(trimmed_canon, token));
+            if let Some(norm) = replace_path_prefix_lexically(input, &canon_str, token) {
+                return Some(norm);
             }
         }
         None
@@ -1046,6 +1191,15 @@ pub fn normalize_cache_key_arg_with_roots(
     {
         return norm;
     }
+    if let Some((pfx, abs_path)) = split_flag_and_abs_path(arg)
+        && let Some(norm_path) = normalize_worktree_external_abs_path(abs_path)
+    {
+        return format!("{pfx}{norm_path}");
+    }
+    arg.to_string()
+}
+
+pub fn normalize_worktree_external_arg_lexically(arg: &str) -> String {
     if let Some((pfx, abs_path)) = split_flag_and_abs_path(arg)
         && let Some(norm_path) = normalize_worktree_external_abs_path(abs_path)
     {

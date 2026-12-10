@@ -249,6 +249,11 @@ impl PbxProject {
                 confine_root,
                 &mut proj_stack,
             )?;
+            // Project-level missing `baseConfigurationReference` `.xcconfig` fails the build
+            // immediately (matching Xcode 27.2).
+            if let Some(m) = proj_stack.missing_base_xcconfigs().first() {
+                anyhow::bail!("{}", m.format_message());
+            }
         }
 
         // Map productReference -> target_id so PBXFrameworksBuildPhase library links also imply target deps.
@@ -266,14 +271,29 @@ impl PbxProject {
 
         let mut unsupported_inputs: Vec<UnsupportedInput> = Vec::new();
         let mut recursive_header_roots: Vec<PathBuf> = Vec::new();
-        if source_root.join("Podfile").is_file()
-            || source_root.join("Pods").join("Pods.xcodeproj").is_dir()
-        {
-            unsupported_inputs.push(UnsupportedInput::new(
-                "cocoapods",
-                None,
-                "Podfile / Pods/Pods.xcodeproj",
-            ));
+        let podfile_path = source_root.join("Podfile");
+        let has_pods_xcodeproj = source_root.join("Pods").join("Pods.xcodeproj").is_dir();
+        if podfile_path.is_file() || has_pods_xcodeproj {
+            let pbx_integrates = pbx_objects_integrate_cocoapods(objects);
+            let proj_stem = pbxproj_path
+                .parent()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let is_pure_spm_without_pods = !has_pods_xcodeproj
+                && (!local_spm_packages.is_empty() || !remote_spm_packages.is_empty());
+            if !xcloom_core::pbxproj_cocoapods::xcodeproj_exempt_from_sibling_podfile(
+                proj_stem,
+                pbx_integrates,
+                is_pure_spm_without_pods,
+                podfile_path.is_file().then_some(podfile_path.as_path()),
+            ) {
+                unsupported_inputs.push(UnsupportedInput::new(
+                    "cocoapods",
+                    None,
+                    "Podfile / Pods/Pods.xcodeproj",
+                ));
+            }
         }
 
         // Pre-index Xcode 16+ `PBXFileSystemSynchronizedBuildFileExceptionSet` entries by target id
@@ -323,6 +343,18 @@ impl PbxProject {
             .and_then(PbxValueRef::as_dict)
             .and_then(|a| a.get("TargetAttributes"))
             .and_then(PbxValueRef::as_dict);
+        let mut test_target_ids: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(ta) = target_attributes {
+            for (tid, entry) in ta.iter_sorted() {
+                if let Some(host_id) = entry
+                    .get_str("TestTargetID")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    test_target_ids.insert(tid.to_string(), host_id.to_string());
+                }
+            }
+        }
         let index = ProjectIndex {
             objects,
             project_obj,
@@ -361,6 +393,19 @@ impl PbxProject {
                     &mut unsupported_inputs,
                     &mut recursive_header_roots,
                 )? {
+                    // Target-level missing `baseConfigurationReference` `.xcconfig` is scoped
+                    // strictly to that target so unrelated targets in the same project/workspace
+                    // continue to build (matching Xcode 27.2), while building that target fails
+                    // closed.
+                    for diag in &target.settings_diagnostics {
+                        if diag.starts_with(crate::xcconfig::MISSING_BASE_XCCONFIG_PREFIX) {
+                            unsupported_inputs.push(UnsupportedInput::new(
+                                "missing-xcconfig",
+                                Some(&target.name),
+                                diag.clone(),
+                            ));
+                        }
+                    }
                     targets.push(target);
                 }
             }
@@ -378,6 +423,90 @@ impl PbxProject {
             recursive_header_roots,
             cocoapods_pods_root: None,
             available_configurations,
+            test_target_ids,
         })
     }
+}
+
+/// Detect active CocoaPods integration directly on the already-parsed `.pbxproj` `objects` table
+/// using the canonical predicates from [`xcloom_core::pbxproj_cocoapods`] (zero duplicate disk
+/// reads or parses).
+fn pbx_objects_integrate_cocoapods(objects: &PbxDictRef<'_>) -> bool {
+    use xcloom_core::pbxproj_cocoapods::{
+        is_cocoapods_product_path, is_cocoapods_script_phase_name, is_cocoapods_setting_name,
+        is_cocoapods_setting_value, is_cocoapods_xcconfig_path,
+    };
+
+    let mut pod_xcconfig_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut pod_product_ids: BTreeSet<&str> = BTreeSet::new();
+    for (id, obj) in objects {
+        if obj.get_str("isa") == Some("PBXFileReference") {
+            let name = obj.get_str("name").unwrap_or("");
+            let path = obj.get_str("path").unwrap_or("");
+            if is_cocoapods_xcconfig_path(name) || is_cocoapods_xcconfig_path(path) {
+                pod_xcconfig_ids.insert(id);
+            }
+            if is_cocoapods_product_path(name) || is_cocoapods_product_path(path) {
+                pod_product_ids.insert(id);
+            }
+        }
+    }
+
+    for (_, obj) in objects {
+        match obj.get_str("isa") {
+            Some("XCBuildConfiguration") => {
+                if let Some(bref) = obj.get_str("baseConfigurationReference")
+                    && pod_xcconfig_ids.contains(bref)
+                {
+                    return true;
+                }
+                if let Some(rel) = obj.get_str("baseConfigurationReferenceRelativePath")
+                    && is_cocoapods_xcconfig_path(rel)
+                {
+                    return true;
+                }
+                if let Some(bs) = obj
+                    .as_dict()
+                    .and_then(|d| d.get("buildSettings"))
+                    .and_then(PbxValueRef::as_dict)
+                {
+                    for (k, v) in bs {
+                        if is_cocoapods_setting_name(k) {
+                            return true;
+                        }
+                        if let Some(sv) = v.as_str()
+                            && is_cocoapods_setting_value(sv)
+                        {
+                            return true;
+                        }
+                        if let Some(arr) = v.as_array()
+                            && arr
+                                .iter()
+                                .filter_map(PbxValueRef::as_str)
+                                .any(is_cocoapods_setting_value)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Some("PBXShellScriptBuildPhase") => {
+                if obj
+                    .get_str("name")
+                    .is_some_and(is_cocoapods_script_phase_name)
+                {
+                    return true;
+                }
+            }
+            Some("PBXBuildFile") => {
+                if let Some(fref) = obj.get_str("fileRef")
+                    && pod_product_ids.contains(fref)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }

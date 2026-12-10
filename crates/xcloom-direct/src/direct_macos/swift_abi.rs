@@ -10,6 +10,7 @@
 //! testable-internal, stored-property layout, vtable, or inlineable-body change forces a
 //! downstream recompile.
 
+use super::action_plan::SwiftSourceReader;
 use crate::pbxproj_build::hash_swiftmodule_dir;
 use rayon::prelude::*;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -559,7 +560,7 @@ pub(super) fn parse_swift_abi_descriptor_str(
 /// unchanged `.o` artifacts across the rest of the module.
 pub(super) fn extract_abi_erased_source_supplement(swift_sources: &[PathBuf]) -> Option<[u8; 32]> {
     let hash_one = |src_path: &PathBuf| -> Option<(String, [u8; 32])> {
-        let raw = fs::read_to_string(src_path).ok()?;
+        let raw = SwiftSourceReader::read_utf8(src_path).ok()?;
         let mut fh = Sha256::new();
         if let Some(surface) = extract_swift_abi_surface_cst_compiled(&raw) {
             fh.update(b"xcloom-swift-abi-supp-cst-file-v2\0");

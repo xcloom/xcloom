@@ -10,10 +10,38 @@ use std::path::{Path, PathBuf};
 use xcloom_core::fs_clone::clone_or_copy_entry;
 use xcloom_pack::zip_parallel::pack_directory_to_ipa_zip;
 
+pub(in crate::direct_macos) fn dsym_job_for_dynamic_spm_framework(
+    fw_dir: &Path,
+    macho_path: PathBuf,
+    exec_name: &str,
+) -> Option<DsymJob> {
+    if !macho_path.is_file() {
+        return None;
+    }
+    let bundle_name = fw_dir.file_name()?.to_string_lossy().into_owned();
+    let bundle_id =
+        xcloom_core::plist_ext::read_plist_preserving_format(&fw_dir.join("Info.plist"))
+            .ok()
+            .and_then(|(d, _)| {
+                d.get("CFBundleIdentifier")
+                    .and_then(|v| v.as_string())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| exec_name.to_string());
+    Some(DsymJob {
+        bundle_name,
+        exec_name: exec_name.to_string(),
+        bundle_id,
+        short_version: "1.0".into(),
+        macho_path,
+    })
+}
+
 pub(in crate::direct_macos) fn generate_app_dsyms(
     target: &ResolvedPbxTarget,
     main_dsym_job: DsymJob,
     built_deps: &BTreeMap<String, BuiltDirectTarget>,
+    spm_deps: &[&BuiltDirectSpmTarget],
     built_watch_companions: &[BuiltWatchCompanion],
     products_dir: &Path,
     ctx: &DirectBuildCtx<'_>,
@@ -51,18 +79,45 @@ pub(in crate::direct_macos) fn generate_app_dsyms(
                     macho_path: unstripped.clone(),
                 });
             }
+            for (exec_name, fw_dir) in &dep_art.embedded_dynamic_spm_frameworks {
+                let Some(bn) = fw_dir.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !dsym_jobs.iter().any(|e| e.bundle_name == bn)
+                    && let Some(job) = dsym_job_for_dynamic_spm_framework(
+                        fw_dir,
+                        fw_dir.join(exec_name),
+                        exec_name,
+                    )
+                {
+                    dsym_jobs.push(job);
+                }
+            }
+        }
+    }
+    for spm_art in spm_deps {
+        let Some(ref fw_dir) = spm_art.dynamic_framework_bundle else {
+            continue;
+        };
+        let Some(bn) = fw_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let exec_name = spm_art
+            .dynamic_framework_product_name
+            .as_deref()
+            .unwrap_or_else(|| bn.trim_end_matches(".framework"));
+        if !dsym_jobs.iter().any(|e| e.bundle_name == bn)
+            && let Some(job) =
+                dsym_job_for_dynamic_spm_framework(fw_dir, fw_dir.join(exec_name), exec_name)
+        {
+            dsym_jobs.push(job);
         }
     }
     for bwc in built_watch_companions {
-        for job in &bwc.dsym_jobs {
-            if job.macho_path.is_file()
-                && !dsym_jobs
-                    .iter()
-                    .any(|existing| existing.bundle_name == job.bundle_name)
-            {
-                dsym_jobs.push(job.clone());
-            }
-        }
+        merge_watch_companion_dsym_jobs(
+            &mut dsym_jobs,
+            bwc.dsym_jobs.iter().filter(|j| j.macho_path.is_file()),
+        );
     }
     let mut generated: Vec<PathBuf> = dsym_jobs
         .par_iter()
@@ -93,3 +148,51 @@ pub(in crate::direct_macos) fn pack_optional_app_ipa(
         Ok((None, None))
     }
 }
+
+/// Insert a `-watchos` suffix before known bundle extensions (`Shared.framework` ->
+/// `Shared-watchos.framework`) so a watchOS companion `.dSYM` does not collide with an identically
+/// named iOS bundle while keeping `exec_name` intact for `dsymutil`.
+fn disambiguate_watch_dsym_bundle_name(bundle_name: &str, existing: &[DsymJob]) -> String {
+    let (stem, ext) = [".framework", ".dylib", ".appex", ".app"]
+        .iter()
+        .find_map(|s| bundle_name.strip_suffix(s).map(|base| (base, *s)))
+        .unwrap_or((bundle_name, ""));
+    for n in 1usize.. {
+        let candidate = if n == 1 {
+            format!("{stem}-watchos{ext}")
+        } else {
+            format!("{stem}-watchos{n}{ext}")
+        };
+        if !existing
+            .iter()
+            .any(|e| e.bundle_name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn merge_watch_companion_dsym_jobs<'a>(
+    dsym_jobs: &mut Vec<DsymJob>,
+    watch_jobs: impl IntoIterator<Item = &'a DsymJob>,
+) {
+    for job in watch_jobs {
+        if dsym_jobs.iter().any(|e| e.macho_path == job.macho_path) {
+            continue;
+        }
+        let mut merged = job.clone();
+        if dsym_jobs
+            .iter()
+            .any(|e| e.bundle_name.eq_ignore_ascii_case(&merged.bundle_name))
+        {
+            merged.bundle_name =
+                disambiguate_watch_dsym_bundle_name(&merged.bundle_name, dsym_jobs);
+        }
+        dsym_jobs.push(merged);
+    }
+}
+
+#[cfg(test)]
+#[path = "artifacts_tests.rs"]
+mod tests;

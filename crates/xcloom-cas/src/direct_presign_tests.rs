@@ -1237,14 +1237,16 @@ async fn p1_3_file_manifest_merge_uses_advisory_flock_and_overflow_prioritizes_i
     let manifests_dir = root.join("manifests");
     fs::create_dir_all(&manifests_dir).unwrap();
     let lock_path = manifests_dir.join(format!("{scope}.lock"));
-    let holder = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
-    holder.lock().unwrap();
+    let holder = xcloom_core::fs_safe::LockedFile::lock_exclusive(
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap(),
+    )
+    .unwrap();
 
     let cli = DirectRemoteCasClient::new(DirectRemoteCasConfig {
         base_url: format!("file://{}", root.display()),

@@ -4,6 +4,32 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-10
+
+### Privacy & CLI
+
+- Made CLI telemetry opt-in (`enabled: false` by default on interactive machines and in CI). Fresh installs send zero events, print no `stderr` notice, and write no `~/.config/xcloom/telemetry.json` until opted in (`xcloom telemetry on` or `XCLOOM_TELEMETRY=1`); disable controls (`xcloom telemetry off`, `DO_NOT_TRACK=1`, `XCLOOM_NO_TELEMETRY=1`, and CI env vars) always take precedence.
+- Added `xcloom provision --dev-for <repo>` to discover app, extension, and Watch bundle IDs and prepare `.dev` development provisioning automatically.
+- Reduced the stripped macOS `arm64` Fair Source binary from `81.81 MiB` to `66.51 MiB`, cut `Cargo.lock` duplicate dependency groups from `60` to `19`, and enforced single-symbol (`_main`) macOS export hygiene in CI.
+
+### Direct Engine & Parity
+
+- Closed Xcode 27.2 direct-engine bundle parity gaps across Swift stdlib embedding, watch simulator companions, dynamic SwiftPM products and XCFrameworks, SPM resource bundles, `.xctestplan` / `<SkippedTests>` / `TestAction` env and arg parity, hosted iOS `simctl launch` XCTest parity, CocoaPods 1.17.0 project layouts, and `.xcspec` compiler drift detection.
+- Expanded the pinned native iOS verification corpus to 41 repositories (34 attempted native iOS apps on Xcode 27.2): `28/34` (`82.4%`) compile valid signed direct `.app` bundles, `19/34` (`55.9%`) match `xcodebuild`'s recursive `.app` file list with zero diffs (up from `5/18` to `13/18` on the initial 18-app set), and `30/34` (`88.2%`) pass under `--engine auto`.
+- Added two-tier `xcloom verify parity` (`--fast` and `--full` with `--redact-report <file>`), per-target fallback attribution tables, and release `.xcarchive` verification.
+
+### Hot Reload, Resource Routing & Live `.dev` Preview
+
+- Split the injected iOS runtime into `libXCLoomHotKernel.dylib` and `libXCLoomDevOverlay.dylib` (with `--no-overlay` support and prebuilt release runtime loading), backed by a unified `Application Support` generation store, 3-rung rollback ladder, and binary Swift ABI layout verification that retires lexical layout parsing and blocks unsafe opaque return-type changes.
+- Added live resource hot-routing (`XCLoomResourceRouter`) for `.xcstrings`/`.strings`, SwiftUI `LocalizedStringKey` / `Text` / `Image` / `Color`, and generated asset symbols on `--hot-ready` builds (`14/14` `iOS >= 17.0` corpus apps verified; `XCLOOM_NO_RESOURCE_HOT=1` escape hatch).
+- Added in-app crash and flight-log capture (`64 KiB` lock-free seqlock ring with signal chaining and host-kill tracking), Apple `CgBI` PNG decoding for `.dev` app-icon badging, `.dev` entitlement and compatibility auditing (`preview_compat_audit`, `overlay_files`, plan-time Mach-O headerpad preflight), cross-restart relay room reuse, and R4 `.dev` overlay layout, contrast, and VoiceOver fixes.
+- Fixed `xcloom preview --repo ... --entitlements strip` failing prematurely on inner device signing before entitlement stripping and masking inner `build_failed` diagnostics.
+
+### Preflight & Simulators
+
+- Added `ITMS-90473` nested `.appex`/Watch version parity checks and cryptographic `ITMS-91061` / `ITMS-91065` third-party SDK signature and privacy manifest verification to `xcloom preflight` and `xcloom explain`.
+- Hardened app-aware simulator slimming with `XCLOOM_SIM_NO_SLIM` handling, foreign boot ownership guards, post-boot daemon verification, and automatic stock rerun when slimming is suspected.
+
 ## [0.11.2] - 2026-12-06
 
 ### Fixed

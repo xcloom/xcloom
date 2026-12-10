@@ -14,13 +14,17 @@ See docs/testing.md. Exit codes: 0 pass, 1 fail, 2 not runnable as requested.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import concurrent.futures as cf
+from dataclasses import dataclass
 import fnmatch
 import json
 import math
 import os
+from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -84,9 +88,11 @@ def run_t0(args) -> int:
     passed = sum(int(x.split()[0]) for x in _grep(p.stdout + p.stderr, r"(\d+) passed"))
     failed = sum(int(x.split()[0]) for x in _grep(p.stdout + p.stderr, r"(\d+) failed"))
     budget = float(os.environ.get("XCLOOM_TEST_BUDGET_SECS", "15.0"))
-    ok = p.returncode == 0 and secs <= budget
+    ok = p.returncode == 0 and passed > 0 and secs <= budget
     if p.returncode != 0:
         print(f"ERROR T0 cargo-test: exit {p.returncode}, {failed} failed (log: {log})")
+    elif passed == 0:
+        print(f"ERROR T0 cargo-test: passed=0 tests (fail-closed per XCL-REL-052; log: {log})")
     elif secs > budget:
         print(f"ERROR T0 test-budget: cargo test --workspace took {secs:.1f}s > {budget:.1f}s (re-run once warm; a cold build or a loaded machine also counts here)")
     print(f"TOTAL T0 cargo test --workspace: passed={passed} failed={failed} time={secs:.1f}s (budget 15.0s, warm) | RESULT={'PASS' if ok else 'FAIL'}")
@@ -138,24 +144,778 @@ def _extract_failure_blocks(
     return collected
 
 
+@dataclass(frozen=True)
+class OracleTarget:
+    package: str
+    name: str
+    rel_src_path: str
+    required_features: tuple[str, ...] = ()
+
+    @property
+    def label(self) -> str:
+        return f"{self.package}::{self.name} ({self.rel_src_path})"
+
+    @property
+    def exe_stem(self) -> str:
+        return self.name.replace("-", "_")
+
+
+@dataclass(frozen=True)
+class OracleManifestCheck:
+    expected_count: int
+    executed_targets: int
+    executed_tests: int
+    zero_test_targets: tuple[str, ...]
+    missing_targets: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return self.expected_count > 0 and not self.zero_test_targets and not self.missing_targets
+
+
+_ANY_RUNNING_RE = re.compile(r"^\s*(?:Running\s+\S.*\([^)]+\)\s*$|Doc-tests\s+\S+)")
+_INTEGRATION_RUNNING_RE = re.compile(r"^\s*Running\s+(tests/\S+\.rs)\s+\(([^)]+)\)\s*$")
+_RUNNING_COUNT_RE = re.compile(r"^running\s+(\d+)\s+tests?$")
+_TEST_RESULT_RE = re.compile(
+    r"^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
+)
+_EXE_HASH_SUFFIX_RE = re.compile(r"-[0-9a-fA-F]{8,}$")
+_CFG_TOKEN_RE = re.compile(r'\s*(?:([A-Za-z_][A-Za-z0-9_]*)|"([^"]*)"|([(),=]))')
+_TEST_ATTR_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", re.S)
+
+
+def _host_os_name(host_os: str | None) -> str:
+    return host_os if host_os is not None else platform.system()
+
+
+def _enabled_features_for_oracle_run(
+    packages: list[dict], requested_features: tuple[str, ...] = ("oracle-tests",)
+) -> dict[str, set[str]]:
+    """Compute workspace-unified enabled features per package under `ORACLE_TESTS_CMD`.
+
+    Propagates `default`, `requested_features`, intra-crate feature edges, `[dependencies]` /
+    `[dev-dependencies]` declared feature lists, optional dependency activation (`dep:name` or
+    implicit optional dep features), and weak `dep?/feat` feature edges.
+    """
+    by_name = {pkg["name"]: pkg for pkg in packages}
+    # Per package: list of (alias, target_pkg, optional, uses_default_features, dep_features)
+    ws_deps: dict[str, list[tuple[str, str, bool, bool, list[str]]]] = {}
+    alias_to_pkg: dict[str, dict[str, str]] = {}
+    optional_aliases: dict[str, set[str]] = {}
+    dep_enabled: dict[str, set[str]] = {}
+    enabled: dict[str, set[str]] = {}
+
+    for pkg in packages:
+        name = pkg["name"]
+        feats = pkg.get("features", {})
+        deps_list: list[tuple[str, str, bool, bool, list[str]]] = []
+        amap: dict[str, str] = {}
+        opt_set: set[str] = set()
+        act_deps: set[str] = set()
+        for dep in pkg.get("dependencies", []):
+            kind = dep.get("kind")
+            if kind not in (None, "dev"):
+                continue
+            dep_pkg = dep.get("name", "")
+            alias = dep.get("rename") or dep_pkg
+            is_opt = bool(dep.get("optional", False))
+            if is_opt:
+                opt_set.add(alias)
+            else:
+                act_deps.add(alias)
+            if dep_pkg in by_name:
+                amap[alias] = dep_pkg
+                deps_list.append(
+                    (
+                        alias,
+                        dep_pkg,
+                        is_opt,
+                        bool(dep.get("uses_default_features", True)),
+                        list(dep.get("features", [])),
+                    )
+                )
+        ws_deps[name] = deps_list
+        alias_to_pkg[name] = amap
+        optional_aliases[name] = opt_set
+        dep_enabled[name] = act_deps
+
+        cur: set[str] = set()
+        if "default" in feats:
+            cur.add("default")
+        for req in requested_features:
+            if req in feats:
+                cur.add(req)
+        enabled[name] = cur
+
+    def add_feat(pkg_name: str, feat: str) -> bool:
+        if feat in by_name[pkg_name].get("features", {}) and feat not in enabled[pkg_name]:
+            enabled[pkg_name].add(feat)
+            return True
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for pkg in packages:
+            name = pkg["name"]
+            feats = pkg.get("features", {})
+            # 1. Propagate declared features on every currently enabled workspace dependency.
+            for alias, target_pkg, _is_opt, uses_default, decl_feats in ws_deps[name]:
+                if alias not in dep_enabled[name]:
+                    continue
+                if uses_default and add_feat(target_pkg, "default"):
+                    changed = True
+                for df in decl_feats:
+                    if add_feat(target_pkg, df):
+                        changed = True
+            # 2. Expand intra-crate and cross-crate feature edges from active features.
+            for active in list(enabled[name]):
+                if active in optional_aliases[name] and active not in dep_enabled[name]:
+                    dep_enabled[name].add(active)
+                    changed = True
+                for entry in feats.get(active, []):
+                    if entry.startswith("dep:"):
+                        dep_alias = entry[4:]
+                        if dep_alias not in dep_enabled[name]:
+                            dep_enabled[name].add(dep_alias)
+                            changed = True
+                        continue
+                    if "/" in entry:
+                        raw_dep, dep_feat = entry.split("/", 1)
+                        weak = raw_dep.endswith("?")
+                        dep_alias = raw_dep[:-1] if weak else raw_dep
+                        if not weak and dep_alias not in dep_enabled[name]:
+                            dep_enabled[name].add(dep_alias)
+                            changed = True
+                        if weak and dep_alias not in dep_enabled[name]:
+                            continue
+                        target_pkg = alias_to_pkg[name].get(dep_alias)
+                        if target_pkg and add_feat(target_pkg, dep_feat):
+                            changed = True
+                    else:
+                        if entry in optional_aliases[name] and entry not in dep_enabled[name]:
+                            dep_enabled[name].add(entry)
+                            changed = True
+                        if add_feat(name, entry):
+                            changed = True
+    return enabled
+
+
+def _eval_cfg_expr(expr: str, host_os: str, enabled_features: set[str]) -> bool | None:
+    """Tri-state evaluator (`True`, `False`, or `None` for unknown) for Rust `cfg(...)` predicates.
+
+    Unknown predicates stay `None` through `not(...)` (never inverted to `False`) so callers treat
+    unknown conditions conservatively as active.
+    """
+    target_os = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(
+        host_os, host_os.lower()
+    )
+    target_family = (
+        "unix"
+        if host_os in ("Darwin", "Linux")
+        else ("windows" if host_os == "Windows" else None)
+    )
+    is_unix = host_os in ("Darwin", "Linux")
+    is_windows = host_os == "Windows"
+
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(expr):
+        m = _CFG_TOKEN_RE.match(expr, pos)
+        if not m:
+            pos += 1
+            continue
+        if m.group(1) is not None:
+            tokens.append(("ident", m.group(1)))
+        elif m.group(2) is not None:
+            tokens.append(("str", m.group(2)))
+        else:
+            tokens.append(("punct", m.group(3)))
+        pos = m.end()
+
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def consume() -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        idx += 1
+        return tok
+
+    def parse_expr() -> bool | None:
+        tok = peek()
+        if tok is None:
+            return None
+        if tok[0] != "ident":
+            consume()
+            return None
+        ident = consume()[1]
+        nxt = peek()
+        if nxt == ("punct", "("):
+            consume()
+            args: list[bool | None] = []
+            while peek() is not None and peek() != ("punct", ")"):
+                args.append(parse_expr())
+                if peek() == ("punct", ","):
+                    consume()
+            if peek() == ("punct", ")"):
+                consume()
+            if ident == "all":
+                if any(a is False for a in args):
+                    return False
+                if all(a is True for a in args):
+                    return True
+                return None
+            if ident == "any":
+                if any(a is True for a in args):
+                    return True
+                if all(a is False for a in args):
+                    return False
+                return None
+            if ident == "not":
+                if not args or args[0] is None:
+                    return None
+                return not args[0]
+            return None
+        if nxt == ("punct", "="):
+            consume()
+            val_tok = consume() if peek() is not None else ("str", "")
+            val = val_tok[1]
+            if ident == "target_os":
+                return val == target_os
+            if ident == "target_family":
+                return None if target_family is None else (val == target_family)
+            if ident == "feature":
+                return val in enabled_features
+            return None
+        if ident == "unix":
+            return is_unix
+        if ident == "windows":
+            return is_windows
+        return None
+
+    return parse_expr()
+
+
+def _skip_rust_string_or_comment(src: str, i: int) -> int | None:
+    """If `src[i:]` starts a Rust comment, string, raw string, or char literal, return end index."""
+    n = len(src)
+    ch = src[i]
+    # Line comment `//...`
+    if ch == "/" and i + 1 < n and src[i + 1] == "/":
+        nl = src.find("\n", i + 2)
+        return n if nl < 0 else nl + 1
+    # Nested block comment `/* ... */`
+    if ch == "/" and i + 1 < n and src[i + 1] == "*":
+        depth = 1
+        j = i + 2
+        while j < n and depth > 0:
+            if src[j] == "/" and j + 1 < n and src[j + 1] == "*":
+                depth += 1
+                j += 2
+            elif src[j] == "*" and j + 1 < n and src[j + 1] == "/":
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        return j
+    # Raw string: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+    raw_start: int | None = None
+    if ch == "r":
+        raw_start = i + 1
+    elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+        raw_start = i + 2
+    if raw_start is not None:
+        # Ensure `r`/`br`/`cr` is not the tail of an identifier.
+        if i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"):
+            j = raw_start
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - raw_start
+                closer = '"' + ("#" * hashes)
+                end = src.find(closer, j + 1)
+                return n if end < 0 else end + len(closer)
+    # Byte/C string prefix: `b"..."`, `c"..."`
+    if ch in ("b", "c") and i + 1 < n and src[i + 1] == '"':
+        if i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"):
+            j = i + 2
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif src[j] == '"':
+                    return j + 1
+                else:
+                    j += 1
+            return n
+    # Normal string `"..."`
+    if ch == '"':
+        j = i + 1
+        while j < n:
+            if src[j] == "\\" and j + 1 < n:
+                j += 2
+            elif src[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+    # Byte char literal `b'x'` or char literal `'x'` / `'\n'` (without eating lifetimes `'a`)
+    if ch == "b" and i + 1 < n and src[i + 1] == "'":
+        if i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"):
+            ch_end = _skip_rust_string_or_comment(src, i + 1)
+            if ch_end is not None:
+                return ch_end
+    if ch == "'":
+        if i + 2 < n and src[i + 1] == "\\":
+            j = i + 2
+            if j < n:
+                j += 1
+            while j < n and src[j] != "'" and src[j] != "\n":
+                j += 1
+            if j < n and src[j] == "'":
+                return j + 1
+        elif i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
+            return i + 3
+    return None
+
+
+def _extract_bracket_body(src: str, open_bracket: int) -> tuple[str, int] | None:
+    """Given `src[open_bracket] == '['`, return `(body_inside_brackets, index_after_close)`."""
+    n = len(src)
+    depth = 1
+    j = open_bracket + 1
+    while j < n and depth > 0:
+        skipped = _skip_rust_string_or_comment(src, j)
+        if skipped is not None:
+            j = skipped
+            continue
+        if src[j] == "[":
+            depth += 1
+        elif src[j] == "]":
+            depth -= 1
+            if depth == 0:
+                return src[open_bracket + 1 : j], j + 1
+        j += 1
+    return None
+
+
+def _cfg_expr_from_attr_body(body: str) -> str | None:
+    """If an attribute body is `cfg(...)` (possibly multiline), return the inner expression."""
+    s = body.strip()
+    if not s.startswith("cfg"):
+        return None
+    rest = s[3:].lstrip()
+    if not rest.startswith("(") or not rest.endswith(")"):
+        return None
+    return rest[1:-1]
+
+
+def _scan_rust_cfg_and_tests(src: str) -> tuple[list[str], list[list[str]]]:
+    """Lex Rust source (skipping comments and string literals) and return:
+    - `crate_inner_cfgs`: leading crate-level `#![cfg(...)]` expressions before the first item.
+    - `per_test_cfgs`: for each `#[*test]` function, all `cfg(...)` expressions on enclosing
+      `mod` blocks and on the test function itself (handles multiline `#[cfg(...)]` and same-line
+      `#[cfg(...)] #[test]`).
+    """
+    n = len(src)
+    i = 0
+    in_preamble = True
+    crate_inner_cfgs: list[str] = []
+    per_test_cfgs: list[list[str]] = []
+    scope_cfgs: list[list[str]] = []
+    pending_attrs: list[str] = []
+    pending_mod_cfgs: list[str] | None = None
+    saw_mod_kw = False
+    saw_fn_kw = False
+
+    def read_ident(pos: int) -> tuple[str, int]:
+        j = pos
+        while j < n and (src[j].isalnum() or src[j] == "_"):
+            j += 1
+        return src[pos:j], j
+
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+            continue
+        skipped = _skip_rust_string_or_comment(src, i)
+        if skipped is not None:
+            i = skipped
+            continue
+        # Inner attribute `#![...]`
+        if ch == "#" and i + 2 < n and src[i + 1] == "!" and src[i + 2] == "[":
+            extracted = _extract_bracket_body(src, i + 2)
+            if extracted is None:
+                break
+            body, i = extracted
+            if in_preamble and not scope_cfgs:
+                cfg_expr = _cfg_expr_from_attr_body(body)
+                if cfg_expr is not None:
+                    crate_inner_cfgs.append(cfg_expr)
+            continue
+        # Outer attribute `#[...]`
+        if ch == "#" and i + 1 < n and src[i + 1] == "[":
+            extracted = _extract_bracket_body(src, i + 1)
+            if extracted is None:
+                break
+            body, i = extracted
+            pending_attrs.append(body)
+            saw_mod_kw = False
+            saw_fn_kw = False
+            pending_mod_cfgs = None
+            continue
+
+        if not scope_cfgs:
+            in_preamble = False
+
+        if ch == "{":
+            if pending_mod_cfgs is not None:
+                scope_cfgs.append(pending_mod_cfgs)
+            else:
+                scope_cfgs.append([])
+            pending_attrs.clear()
+            pending_mod_cfgs = None
+            saw_mod_kw = False
+            saw_fn_kw = False
+            i += 1
+            continue
+        if ch == "}":
+            if scope_cfgs:
+                scope_cfgs.pop()
+            pending_attrs.clear()
+            pending_mod_cfgs = None
+            saw_mod_kw = False
+            saw_fn_kw = False
+            i += 1
+            continue
+        if ch == ";":
+            pending_attrs.clear()
+            pending_mod_cfgs = None
+            saw_mod_kw = False
+            saw_fn_kw = False
+            i += 1
+            continue
+
+        if ch.isalpha() or ch == "_":
+            ident, i = read_ident(i)
+            if ident == "mod" and not saw_fn_kw:
+                saw_mod_kw = True
+                pending_mod_cfgs = [
+                    expr
+                    for attr in pending_attrs
+                    if (expr := _cfg_expr_from_attr_body(attr)) is not None
+                ]
+                continue
+            if ident == "fn" and not saw_mod_kw:
+                saw_fn_kw = True
+                if any(_TEST_ATTR_RE.match(attr.strip()) for attr in pending_attrs):
+                    all_cfgs: list[str] = []
+                    for sc in scope_cfgs:
+                        all_cfgs.extend(sc)
+                    for attr in pending_attrs:
+                        expr = _cfg_expr_from_attr_body(attr)
+                        if expr is not None:
+                            all_cfgs.append(expr)
+                    per_test_cfgs.append(all_cfgs)
+                pending_attrs.clear()
+                continue
+            if saw_mod_kw:
+                # Module name right after `mod` — keep `pending_mod_cfgs` until `{` or `;`.
+                continue
+            if ident in ("pub", "async", "unsafe", "const", "extern", "default"):
+                continue
+            # Any other item keyword (`struct`, `enum`, `use`, `impl`, `type`, `static`, ...)
+            pending_attrs.clear()
+            pending_mod_cfgs = None
+            saw_mod_kw = False
+            saw_fn_kw = False
+            continue
+
+        # Visibility parens like `pub(crate)` keep `pending_attrs` intact.
+        if ch == "(" and pending_attrs:
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                sk = _skip_rust_string_or_comment(src, j)
+                if sk is not None:
+                    j = sk
+                    continue
+                if src[j] == "(":
+                    depth += 1
+                elif src[j] == ")":
+                    depth -= 1
+                j += 1
+            i = j
+            continue
+
+        i += 1
+
+    return crate_inner_cfgs, per_test_cfgs
+
+
+def _target_active_for_os(src_path: str, host_os: str, enabled_features: set[str]) -> bool:
+    """Return False when crate-level `#![cfg(...)]` or all `#[test]` attrs compile out on `host_os`."""
+    if not src_path or not os.path.isfile(src_path):
+        return True
+    try:
+        src = Path(src_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+
+    crate_inner_cfgs, per_test_cfgs = _scan_rust_cfg_and_tests(src)
+    for inner in crate_inner_cfgs:
+        if _eval_cfg_expr(inner, host_os, enabled_features) is False:
+            return False
+
+    if not per_test_cfgs:
+        return True
+    return any(
+        all(_eval_cfg_expr(c, host_os, enabled_features) is not False for c in cfgs)
+        for cfgs in per_test_cfgs
+    )
+
+
+def _discover_expected_oracle_targets(
+    repo: str = REPO,
+    host_os: str | None = None,
+    metadata: dict | None = None,
+    requested_features: tuple[str, ...] = ("oracle-tests",),
+) -> list[OracleTarget]:
+    """Discover every dedicated oracle integration test binary expected under `ORACLE_TESTS_CMD`.
+
+    Includes every workspace integration test target whose `required-features` names `oracle-tests`
+    or whose target name / relative source path contains `oracle`, filtered to targets whose
+    `required-features` are satisfied by `ORACLE_TESTS_CMD` and whose Rust `cfg(...)` gates compile
+    at least one test on `host_os`. (Mixed T0+oracle non-oracle-named binaries run in T0 as well
+    and are not tracked as dedicated oracle-only targets.)
+    """
+    if metadata is None:
+        p = subprocess.run(
+            ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        if p.returncode != 0:
+            raise RuntimeError(
+                f"cargo metadata --offline --no-deps --format-version 1 failed (exit {p.returncode}): "
+                f"{p.stderr.strip()}"
+            )
+        try:
+            metadata = json.loads(p.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"failed to parse cargo metadata JSON: {exc}") from exc
+
+    os_name = _host_os_name(host_os)
+    member_ids = set(metadata.get("workspace_members", []))
+    packages = [
+        pkg
+        for pkg in metadata.get("packages", [])
+        if not member_ids or pkg.get("id") in member_ids
+    ]
+    enabled_by_pkg = _enabled_features_for_oracle_run(packages, requested_features)
+
+    expected: list[OracleTarget] = []
+    for pkg in packages:
+        pkg_name = pkg["name"]
+        pkg_dir = Path(pkg["manifest_path"]).parent
+        enabled_feats = enabled_by_pkg.get(pkg_name, set())
+        for target in pkg.get("targets", []):
+            if "test" not in target.get("kind", []):
+                continue
+            src_path = target.get("src_path", "")
+            try:
+                rel_src = Path(src_path).relative_to(pkg_dir).as_posix()
+            except ValueError:
+                rel_src = f"tests/{target['name']}.rs"
+            req_feats = tuple(target.get("required-features", []))
+            is_oracle = (
+                "oracle-tests" in req_feats
+                or "oracle" in target["name"]
+                or "oracle" in rel_src
+            )
+            if not is_oracle:
+                continue
+            if any(feat not in enabled_feats for feat in req_feats):
+                continue
+            if not _target_active_for_os(src_path, os_name, enabled_feats):
+                continue
+            expected.append(
+                OracleTarget(
+                    package=pkg_name,
+                    name=target["name"],
+                    rel_src_path=rel_src,
+                    required_features=req_feats,
+                )
+            )
+    expected.sort(key=lambda t: (t.package, t.name))
+    return expected
+
+
+def _exe_stem_from_cargo_path(exe_path: str) -> str:
+    base = exe_path.replace("\\", "/").rsplit("/", 1)[-1]
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return _EXE_HASH_SUFFIX_RE.sub("", base)
+
+
+def _parse_executed_integration_tests(output: str) -> list[tuple[str, str, int | None, int | None]]:
+    """Parse `(rel_src_path, exe_stem, listed_count, executed_count)` records from cargo test output."""
+    records: list[tuple[str, str, int | None, int | None]] = []
+    current: dict[str, object] | None = None
+
+    def flush() -> None:
+        nonlocal current
+        if current is not None:
+            records.append(
+                (
+                    str(current["rel_src"]),
+                    str(current["exe_stem"]),
+                    current["listed"],  # type: ignore[arg-type]
+                    current["executed"],  # type: ignore[arg-type]
+                )
+            )
+            current = None
+
+    for line in output.splitlines():
+        m_int = _INTEGRATION_RUNNING_RE.match(line)
+        if m_int:
+            flush()
+            rel_src = m_int.group(1).replace("\\", "/")
+            exe_stem = _exe_stem_from_cargo_path(m_int.group(2).strip())
+            current = {
+                "rel_src": rel_src,
+                "exe_stem": exe_stem,
+                "listed": None,
+                "executed": None,
+            }
+            continue
+        if _ANY_RUNNING_RE.match(line):
+            flush()
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if current["listed"] is None:
+            m_count = _RUNNING_COUNT_RE.match(stripped)
+            if m_count:
+                current["listed"] = int(m_count.group(1))
+                continue
+        m_res = _TEST_RESULT_RE.match(stripped)
+        if m_res:
+            current["executed"] = int(m_res.group(1)) + int(m_res.group(2))
+            flush()
+
+    flush()
+    return records
+
+
+def _verify_oracle_manifest(output: str, expected: list[OracleTarget]) -> OracleManifestCheck:
+    """Require every expected oracle binary to match 1-to-1 in `output` and execute >= 1 test.
+
+    Records are grouped by `(rel_src_path, exe_stem)` and consumed 1-to-1 so duplicate target names
+    across crates can never double-count one execution or hide a missing sibling binary. Never
+    falls back to `listed` (`running N tests`) when `test result:` is absent, so crashed or
+    all-ignored binaries fail closed.
+    """
+    records = _parse_executed_integration_tests(output)
+    exact_pools: dict[tuple[str, str], deque[tuple[str, str, int | None, int | None]]] = {}
+    empty_stem_pools: dict[str, deque[tuple[str, str, int | None, int | None]]] = {}
+    for rec in records:
+        rel_src, exe_stem, _, _ = rec
+        if exe_stem:
+            exact_pools.setdefault((rel_src, exe_stem), deque()).append(rec)
+        else:
+            empty_stem_pools.setdefault(rel_src, deque()).append(rec)
+
+    executed_targets = 0
+    executed_tests = 0
+    zero_test_targets: list[str] = []
+    missing_targets: list[str] = []
+
+    for target in expected:
+        key = (target.rel_src_path, target.exe_stem)
+        pool = exact_pools.get(key)
+        if pool:
+            rec = pool.popleft()
+        else:
+            fallback_pool = empty_stem_pools.get(target.rel_src_path)
+            if fallback_pool:
+                rec = fallback_pool.popleft()
+            else:
+                missing_targets.append(target.label)
+                continue
+        executed = rec[3] if rec[3] is not None else 0
+        if executed <= 0:
+            zero_test_targets.append(target.label)
+        else:
+            executed_targets += 1
+            executed_tests += executed
+
+    return OracleManifestCheck(
+        expected_count=len(expected),
+        executed_targets=executed_targets,
+        executed_tests=executed_tests,
+        zero_test_targets=tuple(zero_test_targets),
+        missing_targets=tuple(missing_targets),
+    )
+
+
 def run_oracle_tests(args) -> bool:
     """T1 step 1: the workspace tests that use real external tools (swiftc, clang, xcrun,
     codesign, actool, atos, ...) or the built `xcloom` binary as judges. They sit behind the
     `oracle-tests` cargo feature so T0 stays fast; T1 runs them together with every T0 test."""
     os.makedirs(args.work, exist_ok=True)
     log = os.path.join(args.work, "t1-oracle-tests.log")
+    cmd = " ".join(ORACLE_TESTS_CMD)
+    try:
+        expected = _discover_expected_oracle_targets(REPO)
+    except RuntimeError as exc:
+        print(f"ERROR T1 oracle-tests: failed to build expected oracle manifest: {exc}")
+        return False
+    if not expected:
+        print(
+            f"ERROR T1 oracle-tests: expected oracle manifest for {platform.system()} is empty "
+            "(fail-closed per XCL-REL-052)"
+        )
+        return False
+
     t0 = time.monotonic()
-    p = subprocess.run(ORACLE_TESTS_CMD, cwd=REPO, env=dict(os.environ), capture_output=True, text=True)
+    p = subprocess.run(
+        ORACLE_TESTS_CMD,
+        cwd=REPO,
+        env=dict(os.environ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
     secs = time.monotonic() - t0
-    out = p.stdout + p.stderr
+    out = p.stdout or ""
     with open(log, "w") as fh:
         fh.write(out)
     passed = sum(int(x.split()[0]) for x in _grep(out, r"(\d+) passed"))
     failed = sum(int(x.split()[0]) for x in _grep(out, r"(\d+) failed"))
-    ok = p.returncode == 0
-    cmd = " ".join(ORACLE_TESTS_CMD)
+    manifest = _verify_oracle_manifest(out, expected)
+    ok = p.returncode == 0 and passed > 0 and manifest.ok
     if not ok:
-        print(f"ERROR T1 oracle-tests: `{cmd}` exit {p.returncode}, {failed} failed (log: {log})")
+        if p.returncode != 0:
+            print(f"ERROR T1 oracle-tests: `{cmd}` exit {p.returncode}, {failed} failed (log: {log})")
+        elif passed == 0:
+            print(f"ERROR T1 oracle-tests: `{cmd}` passed=0 tests (fail-closed per XCL-REL-052; log: {log})")
+        if not manifest.ok:
+            print(
+                f"ERROR T1 oracle-tests: oracle manifest mismatch: executed "
+                f"{manifest.executed_targets}/{manifest.expected_count} expected oracle binaries "
+                f"(zero_tests={len(manifest.zero_test_targets)}, missing={len(manifest.missing_targets)}; "
+                f"fail-closed per XCL-REL-052; log: {log})"
+            )
+            for label in manifest.zero_test_targets:
+                print(f"ERROR T1 oracle-tests: 0-test oracle binary: {label}")
+            for label in manifest.missing_targets:
+                print(f"ERROR T1 oracle-tests: missing oracle binary: {label}")
         for line in _grep(out, r"(?m)^test \S+ \.\.\. FAILED$")[:25]:
             print(f"ERROR T1 oracle-tests: {line}")
         details = _extract_failure_blocks(out)
@@ -169,7 +929,12 @@ def run_oracle_tests(args) -> bool:
                 print("--- T1 oracle-tests output tail ---")
                 for line in tail:
                     print(line)
-    print(f"TOTAL T1 {cmd}: passed={passed} failed={failed} time={secs:.1f}s | RESULT={'PASS' if ok else 'FAIL'}")
+    print(
+        f"TOTAL T1 {cmd}: passed={passed} failed={failed} "
+        f"oracle_targets={manifest.executed_targets}/{manifest.expected_count} "
+        f"oracle_tests={manifest.executed_tests} "
+        f"time={secs:.1f}s | RESULT={'PASS' if ok else 'FAIL'}"
+    )
     print(f"logs: {log}")
     return ok
 

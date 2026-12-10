@@ -522,9 +522,17 @@ pub(crate) fn merge_crash_json(
         .with_context(|| format!("{} is not a JSON object", json_path.display()))?;
     obj.extend(fields);
     if let Some((txt_path, text)) = txt {
-        crate::tunnel_cli::write_private_bytes_atomic(txt_path, text.as_bytes())?;
+        xcloom_core::fs_safe::write_private_bytes_atomic(
+            txt_path,
+            text.as_bytes(),
+            "crash report file",
+        )?;
     }
-    crate::tunnel_cli::write_private_bytes_atomic(json_path, &serde_json::to_vec_pretty(&doc)?)
+    xcloom_core::fs_safe::write_private_bytes_atomic(
+        json_path,
+        &serde_json::to_vec_pretty(&doc)?,
+        "crash report file",
+    )
 }
 
 fn now_ms() -> u64 {
@@ -652,15 +660,18 @@ fn chain_patch_binaries(chain_dir: &Path) -> BTreeMap<String, (u64, PathBuf)> {
     out
 }
 
-/// The app executable `hot-index.json` names, by UUID.
+/// The app launch executable and active code image `hot-index.json` names, indexed by UUID.
 fn app_binaries(work_dir: &Path) -> BTreeMap<String, PathBuf> {
-    let Ok(exe) = crate::preview_live::hot_index_app_executable(work_dir) else {
+    let Ok(bins) = crate::preview_live::hot_index_app_binaries(work_dir) else {
         return BTreeMap::new();
     };
-    macho_uuids(&exe)
-        .into_iter()
-        .map(|u| (u, exe.clone()))
-        .collect()
+    let mut out = BTreeMap::new();
+    for bin in bins {
+        for uuid in macho_uuids(&bin) {
+            out.insert(uuid, bin.clone());
+        }
+    }
+    out
 }
 
 /// The DWARF file of `<dir>/<uuid>.dSYM`, made with `xcrun dsymutil` (in its own process

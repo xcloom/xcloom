@@ -804,6 +804,8 @@ let package = Package(
         None,
         &[],
         &std::collections::BTreeSet::new(),
+        None,
+        None,
     );
     assert!(
         matches!(

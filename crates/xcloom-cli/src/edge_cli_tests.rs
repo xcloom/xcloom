@@ -22,6 +22,7 @@ use xcloom_core::edge_tunnel::{
 use xcloom_core::edge_tunnel::{EdgePollResponse, TunnelKeyPair, TunnelRole, ROOM_TOKEN_HEADER};
 use xcloom_edge_relay::build_local_edge_relay_router;
 use xcloom_pack::ota::{OtaArtifact, OtaServeState};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 /// Bytes that pass the Mach-O header check, followed by a recognizable marker.
 fn macho_like(marker: &[u8]) -> Vec<u8> {
@@ -635,7 +636,9 @@ async fn ota_app_without_bundle_identifier_fails_instead_of_using_example_id() {
         .into_dictionary()
         .unwrap();
     assert!(dict.remove("CFBundleIdentifier").is_some());
-    plist::Value::Dictionary(dict).to_file_xml(&info_p).unwrap();
+    plist::Value::Dictionary(dict)
+        .write_xml_nosync(&info_p)
+        .unwrap();
     let mut args = ota_args_for(app);
     args.adhoc_inspect = true;
     let msg = format!("{:#}", execute_ota(&args, false).await.unwrap_err());

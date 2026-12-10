@@ -1,0 +1,255 @@
+{
+  "preset": "swiftfin",
+  "commit": "5d48ca973c9e4891a416096c72b06a01dc6f3078",
+  "xcloom_version": "xcloom 0.11.2 (02a32040dc16)",
+  "xcode_version": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "object_count": 836,
+  "force_load_spm_archive_count": 74,
+  "swiftfin_first_party_o_mh_execute_or_nsget_refs": [],
+  "swiftfin_spm_a_mh_execute_or_nsget_refs": [],
+  "swiftfin_2layer_exports_xcloom_app_main": true,
+  "binary_sizes": {
+    "direct_engine_exe_bytes": 136261856,
+    "direct_engine_exe_mib": 129.95,
+    "relink_exe_signed_bytes": 136216608,
+    "relink_exe_signed_mib": 129.91,
+    "relink_code_dylib_signed_bytes": 136273696,
+    "relink_code_dylib_signed_mib": 129.96,
+    "part_b_base_dylib_bytes": 136272784,
+    "part_b_edit1_dylib_bytes": 136273664
+  },
+  "direct_engine_cold_build": {
+    "tag": "cold_base",
+    "wall_ms": 116112.56,
+    "total_seconds": 115.726,
+    "plan_ms": 10891,
+    "spm_ms": 43322,
+    "compile_ms": 56655,
+    "link_ms": 1864,
+    "assets_ms": 40337,
+    "bundle_sign_ms": 2992,
+    "bundle_scripts_ms": 1447,
+    "bundle_codesign_ms": 1392,
+    "process_total_ms": 116060.01
+  },
+  "direct_engine_1line_body_edits": [
+    {
+      "tag": "edit_r1",
+      "wall_ms": 7971.49,
+      "total_seconds": 7.883,
+      "plan_ms": 401,
+      "spm_ms": 961,
+      "compile_ms": 2190,
+      "link_ms": 993,
+      "assets_ms": 180,
+      "bundle_sign_ms": 1916,
+      "bundle_scripts_ms": 1706,
+      "bundle_codesign_ms": 186,
+      "process_total_ms": 7916.63
+    },
+    {
+      "tag": "edit_r2",
+      "wall_ms": 5476.7,
+      "total_seconds": 5.424,
+      "plan_ms": 248,
+      "spm_ms": 315,
+      "compile_ms": 1817,
+      "link_ms": 1007,
+      "assets_ms": 72,
+      "bundle_sign_ms": 876,
+      "bundle_scripts_ms": 769,
+      "bundle_codesign_ms": 85,
+      "process_total_ms": 5451.08
+    },
+    {
+      "tag": "edit_r3",
+      "wall_ms": 4336.73,
+      "total_seconds": 4.27,
+      "plan_ms": 241,
+      "spm_ms": 299,
+      "compile_ms": 1215,
+      "link_ms": 559,
+      "assets_ms": 33,
+      "bundle_sign_ms": 912,
+      "bundle_scripts_ms": 753,
+      "bundle_codesign_ms": 141,
+      "process_total_ms": 4299.53
+    }
+  ],
+  "direct_engine_1line_body_edit_summary_ms": {
+    "wall": {
+      "median": 5476.7,
+      "min": 4336.73,
+      "max": 7971.49
+    },
+    "compile": {
+      "median": 1817.0,
+      "min": 1215.0,
+      "max": 2190.0
+    },
+    "link": {
+      "median": 993.0,
+      "min": 559.0,
+      "max": 1007.0
+    },
+    "bundle_sign": {
+      "median": 912.0,
+      "min": 876.0,
+      "max": 1916.0
+    },
+    "bundle_scripts": {
+      "median": 769.0,
+      "min": 753.0,
+      "max": 1706.0
+    },
+    "bundle_codesign": {
+      "median": 141.0,
+      "min": 85.0,
+      "max": 186.0
+    }
+  },
+  "interleaved_link_benchmark": {
+    "rounds": 5,
+    "full_exe_link_ms": {
+      "median": 761.28,
+      "min": 491.82,
+      "max": 1003.71
+    },
+    "code_dylib_link_ms": {
+      "median": 672.16,
+      "min": 516.45,
+      "max": 834.67
+    },
+    "paired_link_savings_ms": {
+      "median": 90.5,
+      "min": -24.63,
+      "max": 169.04
+    },
+    "diff_of_medians_ms": 89.12,
+    "full_exe_sign_ms": {
+      "median": 517.62,
+      "min": 432.55,
+      "max": 1226.96
+    },
+    "code_dylib_sign_ms": {
+      "median": 519.62,
+      "min": 474.19,
+      "max": 927.37
+    },
+    "paired_link_plus_sign_savings_ms": {
+      "median": 78.55,
+      "min": -66.27,
+      "max": 468.63
+    },
+    "trials": [
+      {
+        "round": 1,
+        "order": "full_exe->code_dylib",
+        "full_exe": {
+          "link_ms": 491.82,
+          "sign_ms": 432.55,
+          "unsigned_bytes": 137013072,
+          "signed_bytes": 136216608
+        },
+        "code_dylib": {
+          "link_ms": 516.45,
+          "sign_ms": 474.19,
+          "unsigned_bytes": 137070488,
+          "signed_bytes": 136273696
+        },
+        "link_savings_ms": -24.63,
+        "sign_savings_ms": -41.64,
+        "link_plus_sign_savings_ms": -66.27
+      },
+      {
+        "round": 2,
+        "order": "code_dylib->full_exe",
+        "code_dylib": {
+          "link_ms": 803.61,
+          "sign_ms": 508.76,
+          "unsigned_bytes": 137070488,
+          "signed_bytes": 136273696
+        },
+        "full_exe": {
+          "link_ms": 943.52,
+          "sign_ms": 517.62,
+          "unsigned_bytes": 137013072,
+          "signed_bytes": 136216608
+        },
+        "link_savings_ms": 139.91,
+        "sign_savings_ms": 8.86,
+        "link_plus_sign_savings_ms": 148.77
+      },
+      {
+        "round": 3,
+        "order": "full_exe->code_dylib",
+        "full_exe": {
+          "link_ms": 1003.71,
+          "sign_ms": 1226.96,
+          "unsigned_bytes": 137013072,
+          "signed_bytes": 136216608
+        },
+        "code_dylib": {
+          "link_ms": 834.67,
+          "sign_ms": 927.37,
+          "unsigned_bytes": 137070488,
+          "signed_bytes": 136273696
+        },
+        "link_savings_ms": 169.04,
+        "sign_savings_ms": 299.59,
+        "link_plus_sign_savings_ms": 468.63
+      },
+      {
+        "round": 4,
+        "order": "code_dylib->full_exe",
+        "code_dylib": {
+          "link_ms": 672.16,
+          "sign_ms": 519.62,
+          "unsigned_bytes": 137070488,
+          "signed_bytes": 136273696
+        },
+        "full_exe": {
+          "link_ms": 725.56,
+          "sign_ms": 453.14,
+          "unsigned_bytes": 137013072,
+          "signed_bytes": 136216608
+        },
+        "link_savings_ms": 53.4,
+        "sign_savings_ms": -66.48,
+        "link_plus_sign_savings_ms": -13.08
+      },
+      {
+        "round": 5,
+        "order": "full_exe->code_dylib",
+        "full_exe": {
+          "link_ms": 761.28,
+          "sign_ms": 531.89,
+          "unsigned_bytes": 137013072,
+          "signed_bytes": 136216608
+        },
+        "code_dylib": {
+          "link_ms": 670.78,
+          "sign_ms": 543.84,
+          "unsigned_bytes": 137070488,
+          "signed_bytes": 136273696
+        },
+        "link_savings_ms": 90.5,
+        "sign_savings_ms": -11.95,
+        "link_plus_sign_savings_ms": 78.55
+      }
+    ]
+  },
+  "go_no_go": {
+    "threshold_ms": 800.0,
+    "full_exe_link_median_ms": 761.28,
+    "code_dylib_link_median_ms": 672.16,
+    "paired_link_savings_median_ms": 90.5,
+    "diff_of_medians_ms": 89.12,
+    "e2e_1line_rebuild_wall_median_ms": 5476.7,
+    "paired_link_plus_sign_savings_median_ms": 78.55,
+    "sim_link_savings_ge_800ms": false,
+    "decision": "NO_GO_ON_SIM_LINK_SPEEDUP_ALONE__C4_ON_DEVICE_DESIGN_DECISION_PENDING_T3",
+    "rationale": "Swiftfin full MH_EXECUTE link median is 761.28 ms vs 2-layer single libSwiftfinCode.dylib link median 672.16 ms (paired median savings +90.50 ms [-24.63, +169.04] ms; diff of medians +89.12 ms; paired link+sign median +78.55 ms). Because the entire Swiftfin link is already below 800 ms and links the same 836 first-party objects plus 74 force-loaded static SPM archives, single-dylib 2-layer split does not save >= 0.8 s on simulator rebuilds. Carrying 2-layer .dev into C-4 is a design decision motivated by on-device no-IPA-reinstall plus zstd --patch-from binary deltas, pending T3 real-device verification."
+  }
+}

@@ -490,6 +490,7 @@ fn path_confined_for_relocation(p: &Path, confine_root: &Path) -> bool {
         || p.starts_with("/usr/include/")
         || p.starts_with("/usr/share/")
         || p.starts_with("/usr/libexec/")
+        || crate::pbxproj_build::is_safe_derived_source_packages_path(p)
 }
 
 /// Return `true` only when every resolved non-SDK/non-toolchain absolute path inside `proj` falls
@@ -747,6 +748,8 @@ mod tests {
                 dep_embed_subdirs: Default::default(),
                 dep_keep_headers: Default::default(),
                 swift_package_products: Vec::new(),
+                embedded_spm_products: Vec::new(),
+                embedded_xcframeworks: Vec::new(),
                 build_settings,
                 settings_diagnostics: Vec::new(),
             }],
@@ -760,6 +763,7 @@ mod tests {
             recursive_header_roots: vec![old_root.join("App/Headers")],
             cocoapods_pods_root: Some(old_root.join("Pods")),
             available_configurations: vec!["Debug".into()],
+            test_target_ids: BTreeMap::new(),
         };
 
         assert!(rebase_pbx_project_paths(&mut proj, &old_root, &new_root));

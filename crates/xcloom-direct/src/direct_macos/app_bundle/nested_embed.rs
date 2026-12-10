@@ -4,6 +4,7 @@
 //! conflict check against the target's own resources.
 
 use super::*;
+use anyhow::Context;
 
 pub(in crate::direct_macos) struct EmbeddedNestedOut {
     pub(in crate::direct_macos) ent_map: BTreeMap<PathBuf, Dictionary>,
@@ -114,7 +115,7 @@ enum NestedEmbedJob<'a> {
         src: &'a Path,
         dst: PathBuf,
         key_name: String,
-        digest: &'a str,
+        digest: std::borrow::Cow<'a, str>,
         merge_remove: bool,
         /// Drop `Headers`, `PrivateHeaders` and `Modules` from the copy (Xcode's default embed,
         /// `RemoveHeadersOnCopy`; see `ResolvedPbxTarget::dep_keep_headers`).
@@ -146,6 +147,12 @@ enum NestedEmbedJob<'a> {
     DynXcf {
         xcf: Box<ResolvedXcFrameworkSlice>,
         fw_dst: PathBuf,
+        key_name: String,
+    },
+    StaticXcfStub {
+        xcf: Box<ResolvedXcFrameworkSlice>,
+        fw_dst: PathBuf,
+        fw_stem: String,
         key_name: String,
     },
     XcfCompanion {
@@ -188,6 +195,7 @@ struct NestedEmbedItemOut {
 pub(in crate::direct_macos) fn embed_app_nested_bundles(
     spec: &AppBundleAssembleSpec<'_>,
     layout: &AppBundleLayout,
+    code_image_path: &Path,
 ) -> Result<EmbeddedNestedOut> {
     let target = spec.target;
     let app_dir = spec.app_dir;
@@ -235,7 +243,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
                 src: fwb.as_path(),
                 dst: fw_dst,
                 key_name: format!("{}/{fname}", layout.frameworks_key_prefix),
-                digest: dep_art.bundle_digest.as_str(),
+                digest: std::borrow::Cow::Borrowed(dep_art.bundle_digest.as_str()),
                 merge_remove,
                 remove_headers: !target.dep_keep_headers.contains(dep_id),
             });
@@ -317,12 +325,32 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         }
     }
 
+    let mut allow_static_xcf_embed_dirs: BTreeSet<PathBuf> =
+        target.embedded_xcframeworks.iter().cloned().collect();
+    for dep_id in &embed_dep_ids {
+        if let Some(dep_t) = spec.proj.targets.iter().find(|t| t.id == *dep_id) {
+            allow_static_xcf_embed_dirs.extend(dep_t.embedded_xcframeworks.iter().cloned());
+        }
+    }
+    for spm_art in spec
+        .inputs
+        .target_spm_deps
+        .iter()
+        .chain(spec.inputs.transitive_dep_spm_deps.iter())
+    {
+        for xcf in &spm_art.xcframeworks {
+            allow_static_xcf_embed_dirs.insert(xcf.xcframework_dir.clone());
+        }
+    }
+
     let target_arch = macos_direct_target_arch(
         spec.app_cas_ctx.tc.platform,
         &spec.opts.extra_build_settings,
     );
     for xcf in all_app_xcframeworks {
         let companions = xcf.companion_bundles.clone();
+        let xcf_lib_path = xcf.library_path.clone();
+        let mut embedded_as_framework = false;
         if xcf.linkage == XcFrameworkLinkage::DynamicFramework {
             let fw_name = xcf
                 .library_path
@@ -338,8 +366,33 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
                 fw_dst,
                 key_name: format!("XCFrameworks/{fw_name}"),
             });
+            embedded_as_framework = true;
+        } else if should_embed_static_xcf_stub(&xcf, &allow_static_xcf_embed_dirs) {
+            let fw_name = xcf
+                .library_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&xcf.xcframework_name)
+                .to_string();
+            let fw_stem = xcf
+                .framework_name
+                .clone()
+                .unwrap_or_else(|| fw_name.trim_end_matches(".framework").to_string());
+            let fw_dst = layout.frameworks_dir.join(&fw_name);
+            dirs_to_create.insert(layout.frameworks_dir.clone());
+            mark_path(&fw_dst);
+            jobs.push(NestedEmbedJob::StaticXcfStub {
+                xcf: Box::new(xcf),
+                fw_dst,
+                fw_stem,
+                key_name: format!("XCFrameworks/{fw_name}"),
+            });
+            embedded_as_framework = true;
         }
         for comp in companions {
+            if embedded_as_framework && comp.starts_with(&xcf_lib_path) {
+                continue;
+            }
             let Some(fname) = comp
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -379,10 +432,8 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
     {
         if let Some(ref bpath) = spm_art.resource_bundle
             && let Some(fname) = bpath.file_name().and_then(|s| s.to_str())
+            && seen_spm_bundles.insert(fname.to_string())
         {
-            if !seen_spm_bundles.insert(fname.to_string()) {
-                continue;
-            }
             let dst = res_dest_dir.join(fname);
             mark_path(&dst);
             jobs.push(NestedEmbedJob::SpmResourceBundle {
@@ -436,7 +487,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
                     let effective = if *remove_headers {
                         format!("{digest}:headers-removed")
                     } else {
-                        (*digest).to_string()
+                        digest.as_ref().to_string()
                     };
                     if prev_bstate
                         .embedded_digests
@@ -576,6 +627,40 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
                     stage_dynamic_xcframework_into_app(xcf, &layout.contents_root, &target_arch)?;
                     out.nested_changed = true;
                     out.staged_dynamic_xcf = true;
+                }
+                out.embedded_digest = Some((key_name.clone(), xcf_digest));
+            }
+            NestedEmbedJob::StaticXcfStub {
+                xcf,
+                fw_dst,
+                fw_stem,
+                key_name,
+            } => {
+                let (stub_key, stub_bin) =
+                    compile_codeless_framework_stub_cached(fw_stem, spec.triple, spec.app_cas_ctx)?;
+                let base_digest = staged_dynamic_xcframework_digest(
+                    xcf,
+                    &target_arch,
+                    spec.app_cas_ctx.stat_cache,
+                )?;
+                let xcf_digest = format!("{base_digest}:static-stub:{stub_key}");
+                let sig_ok = !spec.opts.code_sign
+                    || fw_dst.join("_CodeSignature/CodeResources").is_file()
+                    || fw_dst
+                        .join("Versions/Current/_CodeSignature/CodeResources")
+                        .is_file();
+                if prev_bstate
+                    .embedded_digests
+                    .get(key_name)
+                    .map(String::as_str)
+                    != Some(xcf_digest.as_str())
+                    || !fw_dst.is_dir()
+                    || !sig_ok
+                {
+                    stage_static_xcframework_stub_into_app(xcf, &layout.contents_root, &stub_bin)?;
+                    out.nested_changed = true;
+                    out.staged_dynamic_xcf = true;
+                    out.unsigned_nested_item = Some(fw_dst.clone());
                 }
                 out.embedded_digest = Some((key_name.clone(), xcf_digest));
             }
@@ -737,6 +822,60 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         }
     }
 
+    let all_spm_deps: Vec<&BuiltDirectSpmTarget> = spec
+        .inputs
+        .target_spm_deps
+        .iter()
+        .chain(spec.inputs.transitive_dep_spm_deps.iter())
+        .collect();
+    if embed_spm_dynamic_frameworks(
+        &SpmDynFwEmbedSpec {
+            frameworks_dir: &layout.frameworks_dir,
+            frameworks_key_prefix: layout.frameworks_key_prefix,
+            spm_deps: &all_spm_deps,
+            policy: SpmDynFwEmbedPolicy::All,
+            code_sign: spec.opts.code_sign,
+            prev_digests: &prev_bstate.embedded_digests,
+        },
+        &mut embedded_digests,
+        Some(&mut unsigned_nested_items),
+    )? {
+        nested_changed = true;
+    }
+
+    // Prune stale non-stdlib nested bundles BEFORE scanning for Swift stdlib dylibs so removed
+    // frameworks/extensions cannot cause `swift-stdlib-tool` to keep staging obsolete dylibs.
+    let prev_non_stdlib: BTreeMap<String, String> = prev_bstate
+        .embedded_digests
+        .iter()
+        .filter(|(_, v)| !v.starts_with(SWIFT_STDLIB_DIGEST_PREFIX))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if prune_stale_embedded_bundles(app_dir, &res_dest_dir, &prev_non_stdlib, &embedded_digests) {
+        nested_changed = true;
+    }
+
+    let stdlib_scan_folders =
+        bundle_swift_stdlib_scan_folders(&layout.contents_root, &layout.frameworks_dir);
+    if embed_swift_stdlib_dylibs(
+        &SwiftStdlibEmbedSpec {
+            exec_path: code_image_path,
+            scan_folders: &stdlib_scan_folders,
+            frameworks_dir: &layout.frameworks_dir,
+            frameworks_key_prefix: layout.frameworks_key_prefix,
+            deployment_target: spec.min_os,
+            always_embed: target_always_embed_swift_stdlib(target),
+            code_sign: spec.opts.code_sign,
+            prev_signed: !prev_bstate.signed_bundle_digest.is_empty(),
+            prev_digests: &prev_bstate.embedded_digests,
+        },
+        spec.app_cas_ctx,
+        &mut embedded_digests,
+        &mut unsigned_nested_items,
+    )? {
+        nested_changed = true;
+    }
+
     if prune_stale_embedded_bundles(
         app_dir,
         &res_dest_dir,
@@ -756,6 +895,541 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         staged_dynamic_xcf,
         spm_bundle_dsts,
     })
+}
+
+const SWIFT_STDLIB_DIGEST_PREFIX: &str = "swift-stdlib-v1:";
+
+/// Policy selecting which dynamic SwiftPM frameworks to embed into a target bundle:
+/// container apps (iOS/watchOS apps) embed all transitive dynamic SwiftPM frameworks; app
+/// extensions only embed products explicitly listed in their `Embed Frameworks` phase.
+pub(in crate::direct_macos) enum SpmDynFwEmbedPolicy<'a> {
+    All,
+    Listed(&'a [String]),
+}
+
+pub(in crate::direct_macos) struct SpmDynFwEmbedSpec<'a> {
+    pub(in crate::direct_macos) frameworks_dir: &'a Path,
+    pub(in crate::direct_macos) frameworks_key_prefix: &'a str,
+    pub(in crate::direct_macos) spm_deps: &'a [&'a BuiltDirectSpmTarget],
+    pub(in crate::direct_macos) policy: SpmDynFwEmbedPolicy<'a>,
+    pub(in crate::direct_macos) code_sign: bool,
+    pub(in crate::direct_macos) prev_digests: &'a BTreeMap<String, String>,
+}
+
+/// Unified dynamic SwiftPM `.framework` embedder shared across host apps, `.appex` extensions,
+/// and watchOS companions. Checks code-signature state on incremental `code_sign: false -> true`
+/// transitions and records digests for stale-bundle pruning.
+pub(in crate::direct_macos) fn embed_spm_dynamic_frameworks(
+    spec: &SpmDynFwEmbedSpec<'_>,
+    embedded_digests: &mut BTreeMap<String, String>,
+    mut unsigned_nested_items: Option<&mut Vec<PathBuf>>,
+) -> Result<bool> {
+    let mut changed = false;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for spm_art in spec.spm_deps {
+        let Some(ref fw_dir) = spm_art.dynamic_framework_bundle else {
+            continue;
+        };
+        if let SpmDynFwEmbedPolicy::Listed(allowed) = spec.policy {
+            let Some(prod_name) = spm_art.dynamic_framework_product_name.as_deref() else {
+                continue;
+            };
+            if !allowed.iter().any(|p| p == prod_name) {
+                continue;
+            }
+        }
+        let Some(fname) = fw_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !seen.insert(fname.to_string()) {
+            continue;
+        }
+        let key_name = format!("{}/{fname}", spec.frameworks_key_prefix);
+        let dig = spm_art
+            .dynamic_framework_digest
+            .map(hex::encode)
+            .unwrap_or_else(|| spm_art.resource_bundle_digest.clone());
+        let dst = spec.frameworks_dir.join(fname);
+        let sig_ok = !spec.code_sign
+            || dst.join("_CodeSignature/CodeResources").is_file()
+            || dst
+                .join("Versions/Current/_CodeSignature/CodeResources")
+                .is_file();
+        if spec.prev_digests.get(&key_name).map(String::as_str) != Some(dig.as_str())
+            || !dst.is_dir()
+            || !sig_ok
+        {
+            fs::create_dir_all(spec.frameworks_dir)?;
+            if fs::symlink_metadata(&dst).is_ok() {
+                fs::remove_dir_all(&dst)?;
+            }
+            clone_or_copy_entry(fw_dir, &dst)?;
+            ensure_tree_owner_writable(&dst);
+            if let Some(items) = unsigned_nested_items.as_deref_mut() {
+                items.push(dst);
+            }
+            changed = true;
+        }
+        embedded_digests.insert(key_name, dig);
+    }
+    Ok(changed)
+}
+
+/// True when a `StaticFramework` `.xcframework` slice should be embedded as a codeless framework
+/// stub (`Frameworks/<Name>.framework`): it must carry a framework `Info.plist` AND either come
+/// from a SwiftPM `.binaryTarget` or be explicitly listed in `Embed Frameworks` (`allow_dirs`),
+/// preventing link-only "Do Not Embed" static `.xcframework`s from leaking into `Frameworks/`.
+pub(in crate::direct_macos) fn should_embed_static_xcf_stub(
+    xcf: &ResolvedXcFrameworkSlice,
+    allow_dirs: &BTreeSet<PathBuf>,
+) -> bool {
+    if xcf.linkage != XcFrameworkLinkage::StaticFramework {
+        return false;
+    }
+    if !allow_dirs.contains(&xcf.xcframework_dir) {
+        return false;
+    }
+    xcf.library_path.join("Info.plist").is_file()
+        || xcf
+            .library_path
+            .join("Versions/Current/Resources/Info.plist")
+            .is_file()
+}
+
+pub(in crate::direct_macos) struct SwiftStdlibEmbedSpec<'a> {
+    pub(in crate::direct_macos) exec_path: &'a Path,
+    pub(in crate::direct_macos) scan_folders: &'a [PathBuf],
+    pub(in crate::direct_macos) frameworks_dir: &'a Path,
+    pub(in crate::direct_macos) frameworks_key_prefix: &'a str,
+    pub(in crate::direct_macos) deployment_target: &'a str,
+    pub(in crate::direct_macos) always_embed: bool,
+    pub(in crate::direct_macos) code_sign: bool,
+    pub(in crate::direct_macos) prev_signed: bool,
+    pub(in crate::direct_macos) prev_digests: &'a BTreeMap<String, String>,
+}
+
+pub(in crate::direct_macos) fn target_always_embed_swift_stdlib(
+    target: &ResolvedPbxTarget,
+) -> bool {
+    target
+        .build_settings
+        .get("ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("YES"))
+}
+
+pub(in crate::direct_macos) fn bundle_swift_stdlib_scan_folders(
+    contents_root: &Path,
+    frameworks_dir: &Path,
+) -> Vec<PathBuf> {
+    [
+        frameworks_dir.to_path_buf(),
+        contents_root.join("PlugIns"),
+        contents_root.join("Extensions"),
+        contents_root.join("XPCServices"),
+    ]
+    .into_iter()
+    .filter(|d| d.is_dir())
+    .collect()
+}
+
+fn resolve_swift_stdlib_tool_bin(tc: &MacosDirectToolchain) -> Option<PathBuf> {
+    [
+        tc.toolchain_usr_dir.join("bin/swift-stdlib-tool"),
+        tc.developer_dir.join("usr/bin/swift-stdlib-tool"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+struct SwiftStdlibOsFilter {
+    sdk_platform_name: &'static str,
+    os_runtime_min: (u32, u32, u32),
+    not_needed_starting_in: BTreeMap<String, (u32, u32, u32)>,
+}
+
+fn swift_stdlib_os_filter_from_manifest(tc: &MacosDirectToolchain) -> SwiftStdlibOsFilter {
+    let (default_os_min, default_conc_min) = match tc.platform {
+        ApplePlatform::Ios | ApplePlatform::IosSimulator | ApplePlatform::TvOs => {
+            ((12, 2, 0), (15, 0, 0))
+        }
+        ApplePlatform::MacOs => ((10, 14, 4), (12, 0, 0)),
+        ApplePlatform::WatchOs => ((5, 2, 0), (8, 0, 0)),
+        ApplePlatform::VisionOs => ((1, 0, 0), (1, 0, 0)),
+    };
+    let manifest = &tc.sdk_manifest;
+    let os_runtime_min = manifest
+        .swift_os_runtime_min_target
+        .as_deref()
+        .and_then(parse_os_version_strict)
+        .unwrap_or(default_os_min);
+    let conc_min = manifest
+        .swift_concurrency_min_target
+        .as_deref()
+        .and_then(parse_os_version_strict)
+        .unwrap_or(default_conc_min);
+    let mut not_needed_starting_in = BTreeMap::from([
+        ("libswift_Concurrency.dylib".to_string(), conc_min),
+        ("libswiftCompatibilitySpan.dylib".to_string(), (26, 0, 0)),
+    ]);
+    for (lib, ver_str) in &manifest.swift_compat_not_needed_starting_in {
+        if let Some(v) = parse_os_version_strict(ver_str) {
+            not_needed_starting_in.insert(lib.clone(), v);
+        }
+    }
+    SwiftStdlibOsFilter {
+        sdk_platform_name: tc.sdk_target().sdk_platform_name(),
+        os_runtime_min,
+        not_needed_starting_in,
+    }
+}
+
+fn is_swift_back_deploy_dir(src_path: &Path, sdk_platform_name: &str) -> bool {
+    let Some(plat_dir) = src_path.parent() else {
+        return false;
+    };
+    if !plat_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|p| p.eq_ignore_ascii_case(sdk_platform_name))
+    {
+        return false;
+    }
+    plat_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|dir| {
+            dir.strip_prefix("swift-")
+                .is_some_and(|ver| ver != "5.0" && parse_os_version_strict(ver).is_some())
+        })
+}
+
+fn should_embed_swift_stdlib_dylib(
+    src_path: &Path,
+    dylib_name: &str,
+    deployment_target: &str,
+    filter: &SwiftStdlibOsFilter,
+) -> bool {
+    let Some(target_ver) = parse_os_version_strict(deployment_target) else {
+        return true;
+    };
+    if let Some(&cutoff) = filter.not_needed_starting_in.get(dylib_name) {
+        return target_ver < cutoff;
+    }
+    if is_swift_back_deploy_dir(src_path, filter.sdk_platform_name) {
+        true
+    } else {
+        target_ver < filter.os_runtime_min
+    }
+}
+
+fn macho_references_rpath_libswift(path: &Path) -> bool {
+    match xcloom_core::macho::parse_macho_dylib_loads(path) {
+        Ok(loads) => loads.iter().any(|l| l.path.starts_with("@rpath/libswift")),
+        Err(_) => false,
+    }
+}
+
+fn collect_non_stdlib_macho_binaries(
+    dir: &Path,
+    depth: usize,
+    skip_files: &BTreeSet<PathBuf>,
+    out_bins: &mut Vec<PathBuf>,
+    any_rpath_libswift: &mut bool,
+) {
+    if depth > 7 {
+        return;
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if skip_files.contains(&p) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if p.file_name().and_then(|s| s.to_str()) == Some("_CodeSignature") {
+                continue;
+            }
+            collect_non_stdlib_macho_binaries(
+                &p,
+                depth + 1,
+                skip_files,
+                out_bins,
+                any_rpath_libswift,
+            );
+        } else if meta.is_file() {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let is_candidate =
+                ext.eq_ignore_ascii_case("dylib") || (ext.is_empty() && meta.len() >= 32);
+            if is_candidate && xcloom_core::macho::is_macho_or_fat_file(&p) {
+                if !*any_rpath_libswift && macho_references_rpath_libswift(&p) {
+                    *any_rpath_libswift = true;
+                }
+                out_bins.push(p);
+            }
+        }
+    }
+}
+
+/// Discover and copy required back-deployed Swift stdlib/compatibility dylibs (such as
+/// `libswiftCompatibilitySpan.dylib` or `libswift_Concurrency.dylib`) into `frameworks_dir`
+/// via Xcode's `swift-stdlib-tool`. Passes only non-stdlib Mach-O binaries via `--scan-executable`
+/// (never mutating the bundle tree during scan) so removed Swift consumers prune obsolete dylibs
+/// without self-triggering or risking leaked temp directories inside the bundle.
+pub(in crate::direct_macos) fn embed_swift_stdlib_dylibs(
+    spec: &SwiftStdlibEmbedSpec<'_>,
+    ctx: &DirectBuildCtx<'_>,
+    embedded_digests: &mut BTreeMap<String, String>,
+    unsigned_nested_items: &mut Vec<PathBuf>,
+) -> Result<bool> {
+    if !spec.exec_path.is_file() {
+        return Ok(false);
+    }
+    let prefix = format!("{}/", spec.frameworks_key_prefix);
+    let prev_stdlib_files: BTreeMap<String, PathBuf> = spec
+        .prev_digests
+        .iter()
+        .filter(|(k, v)| k.starts_with(&prefix) && v.starts_with(SWIFT_STDLIB_DIGEST_PREFIX))
+        .filter_map(|(k, _)| {
+            let fname = k.strip_prefix(&prefix)?;
+            crate::spm_graph::validate_single_path_component(fname, "previous Swift stdlib dylib")
+                .ok()?;
+            Some((fname.to_string(), spec.frameworks_dir.join(fname)))
+        })
+        .collect();
+    let skip_paths: BTreeSet<PathBuf> = prev_stdlib_files.values().cloned().collect();
+
+    let mut nested_machos: Vec<PathBuf> = Vec::new();
+    let mut nested_has_rpath_libswift = false;
+    for folder in spec.scan_folders {
+        if folder.is_dir() {
+            collect_non_stdlib_macho_binaries(
+                folder,
+                0,
+                &skip_paths,
+                &mut nested_machos,
+                &mut nested_has_rpath_libswift,
+            );
+        }
+    }
+
+    let needs_scan = spec.always_embed
+        || macho_references_rpath_libswift(spec.exec_path)
+        || nested_has_rpath_libswift;
+    if !needs_scan {
+        let mut removed = false;
+        for path in prev_stdlib_files.values() {
+            if fs::symlink_metadata(path).is_ok() && fs::remove_file(path).is_ok() {
+                removed = true;
+            }
+        }
+        return Ok(removed);
+    }
+    let tool = resolve_swift_stdlib_tool_bin(ctx.tc).ok_or_else(|| {
+        anyhow::anyhow!(
+            "binary references @rpath/libswift*.dylib (or ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=YES), but swift-stdlib-tool was not found under {}",
+            ctx.tc.developer_dir.display()
+        )
+    })?;
+
+    let mut cmd = std::process::Command::new(&tool);
+    cmd.args([
+        "--print",
+        "--platform",
+        ctx.tc.sdk_target().sdk_platform_name(),
+    ])
+    .arg("--scan-executable")
+    .arg(spec.exec_path);
+    for bin in &nested_machos {
+        cmd.arg("--scan-executable").arg(bin);
+    }
+    cmd.env("DEVELOPER_DIR", &ctx.tc.developer_dir);
+    let out = xcloom_core::process_guard::output_within(
+        cmd,
+        std::time::Duration::from_secs(60),
+        true,
+        "swift-stdlib-tool",
+    )?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "swift-stdlib-tool --print failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let os_filter = swift_stdlib_os_filter_from_manifest(ctx.tc);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut changed = false;
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let src = PathBuf::from(trimmed);
+        let fname = match src.file_name().and_then(|s| s.to_str()) {
+            Some(n)
+                if n.ends_with(".dylib")
+                    && crate::spm_graph::validate_single_path_component(
+                        n,
+                        "Swift stdlib dylib",
+                    )
+                    .is_ok() =>
+            {
+                n.to_string()
+            }
+            _ => continue,
+        };
+        if !should_embed_swift_stdlib_dylib(&src, &fname, spec.deployment_target, &os_filter) {
+            continue;
+        }
+        if !src.is_file() || !seen_names.insert(fname.clone()) {
+            continue;
+        }
+        let key_name = format!("{}/{fname}", spec.frameworks_key_prefix);
+        if embedded_digests.contains_key(&key_name) {
+            continue;
+        }
+        let real_src =
+            fs::canonicalize(&src).with_context(|| format!("canonicalizing {}", src.display()))?;
+        let (len, dig) = ctx.stat_cache.hash_file(&real_src)?;
+        let digest = format!("{SWIFT_STDLIB_DIGEST_PREFIX}{len}:{}", hex::encode(dig));
+        let dst = spec.frameworks_dir.join(&fname);
+        let sig_ok = !spec.code_sign
+            || (spec.prev_signed
+                && xcloom_core::macho::extract_macho_superblob_metadata(&dst)
+                    .ok()
+                    .flatten()
+                    .is_some());
+        if spec.prev_digests.get(&key_name).map(String::as_str) != Some(digest.as_str())
+            || !dst.is_file()
+            || !sig_ok
+        {
+            fs::create_dir_all(spec.frameworks_dir)?;
+            if fs::symlink_metadata(&dst).is_ok() {
+                fs::remove_file(&dst)?;
+            }
+            clone_or_copy_entry(&real_src, &dst)?;
+            ensure_tree_owner_writable(&dst);
+            unsigned_nested_items.push(dst);
+            changed = true;
+        }
+        embedded_digests.insert(key_name, digest);
+    }
+    for (fname, path) in &prev_stdlib_files {
+        if !seen_names.contains(fname)
+            && fs::symlink_metadata(path).is_ok()
+            && fs::remove_file(path).is_ok()
+        {
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Compile and CAS-cache a codeless dynamic Mach-O stub binary for an embedded static-framework
+/// `.xcframework`, matching Xcode's `Injecting stub binary into codeless framework` build step.
+pub(in crate::direct_macos) fn compile_codeless_framework_stub_cached(
+    fw_name: &str,
+    triple: &str,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<(String, PathBuf)> {
+    crate::spm_graph::validate_single_path_component(fw_name, "codeless framework stub name")?;
+    let tc = ctx.tc;
+    let mut h = Sha256::new();
+    h.update(b"xcloom-direct-codeless-fw-stub-v2\0");
+    h.update(fw_name.as_bytes());
+    h.update(b"\0");
+    h.update(triple.as_bytes());
+    h.update(b"\0");
+    h.update(tc.clang_version.as_bytes());
+    h.update(b"\0");
+    h.update(tc.sdk_build_version.as_bytes());
+    let key = hex::encode(h.finalize());
+    let cas_bin = ctx
+        .cache_dir
+        .join("codeless-fw-stub")
+        .join(&key)
+        .join(fw_name);
+    if cas_hit_file(&cas_bin) {
+        ctx.counters.hit();
+        return Ok((key, cas_bin));
+    }
+    ctx.counters.miss_link("codeless framework stub");
+    let stage = ctx.cache_dir.join("codeless-fw-stub").join(format!(
+        ".work-{}-{}",
+        std::process::id(),
+        NEXT_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&stage)?;
+    let obj_path = stage.join("stub.o");
+    let out_bin = stage.join(fw_name);
+    let sdk = tc.sdk_path.display().to_string();
+    let obj_s = obj_path.display().to_string();
+    let out_s = out_bin.display().to_string();
+    let install_name = format!("@rpath/{fw_name}.framework/{fw_name}");
+    let c_args: Vec<String> = [
+        "-isysroot",
+        &sdk,
+        "-x",
+        "c",
+        "-c",
+        "/dev/null",
+        "-target",
+        triple,
+        "-o",
+        &obj_s,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let ld_args: Vec<String> = [
+        "-isysroot",
+        &sdk,
+        "-dynamiclib",
+        "-Xlinker",
+        "-reproducible",
+        "-Xlinker",
+        "-adhoc_codesign",
+        "-target",
+        triple,
+        "-install_name",
+        &install_name,
+        "-o",
+        &out_s,
+        &obj_s,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let compile_res = (|| -> Result<()> {
+        run_direct_tool_ctx(&tc.clang_bin, &c_args, None, ctx, "clang codeless stub .o")?;
+        run_direct_tool_ctx(
+            &tc.clang_bin,
+            &ld_args,
+            None,
+            ctx,
+            "clang codeless stub dylib",
+        )?;
+        set_exec_permissions(&out_bin)?;
+        atomic_commit_file_to_cas(&out_bin, &cas_bin, PublishMeta::default())?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    compile_res?;
+    Ok((key, cas_bin))
 }
 
 pub(in crate::direct_macos) fn embed_conflicts_with_target_resources(

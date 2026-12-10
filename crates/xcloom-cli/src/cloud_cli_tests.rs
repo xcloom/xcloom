@@ -2,7 +2,8 @@
 //! - `xcloom login` (device-code flow) -> `xcloom whoami` -> `xcloom logout`
 //! - `--remote-cas auto` resolution & fail-closed behavior when logged out
 //! - `xcloom preview --persist` direct `.ipa` upload + manifest.plist + HTTP 206
-//! - `xcloom diff-ui --upload` and auto-upload on `--dry-run-comment` injecting hosted image URLs
+//! - `xcloom diff-ui --dry-run-comment` uploading nothing, and `--upload` with it injecting hosted
+//!   image URLs into the dry-run PR card
 
 use crate::cloud_cli::{
     format_whoami_human, report_local_build_to_cloud, run_cloud_device_login_with_poll_interval,
@@ -112,7 +113,7 @@ fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn cloud_cli_device_login_remote_cas_auto_preview_persist_and_diff_ui_auto_upload() {
+async fn cloud_cli_device_login_remote_cas_auto_preview_persist_and_diff_ui_dry_run_upload() {
     let mut env = xcloom_test_support::EnvGuard::cleared(&[
         "XCLOOM_TOKEN",
         "XCLOOM_CLOUD_URL",
@@ -237,7 +238,8 @@ async fn cloud_cli_device_login_remote_cas_auto_preview_persist_and_diff_ui_auto
     assert_eq!(range_res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(range_res.bytes().await.unwrap().len(), 16);
 
-    // 5. `xcloom diff-ui --dry-run-comment` auto-uploads to `/v1/audits` and injects hosted URL!
+    // 5. `xcloom diff-ui --dry-run-comment` alone uploads nothing and the card points at the local
+    //    matrix image; with `--upload` it uploads to `/v1/audits` and the card embeds hosted URLs.
     let base_dir = td.path().join("ui_base");
     let head_dir = td.path().join("ui_head");
     let out_dir = td.path().join("ui_out");
@@ -254,7 +256,7 @@ async fn cloud_cli_device_login_remote_cas_auto_preview_persist_and_diff_ui_auto
     )
     .unwrap();
 
-    let diff_out = execute_diff_ui(&DiffUiOptions {
+    let dry_run_opts = DiffUiOptions {
         repo: td.path().to_path_buf(),
         base_dir: Some(base_dir),
         head_dir: Some(head_dir),
@@ -262,10 +264,31 @@ async fn cloud_cli_device_login_remote_cas_auto_preview_persist_and_diff_ui_auto
         dry_run_comment: true,
         json: true,
         ..Default::default()
+    };
+    let local_only = execute_diff_ui(&dry_run_opts).await.unwrap();
+    assert!(
+        local_only.cloud_audit.is_none(),
+        "a dry run must not upload: {:?}",
+        local_only.cloud_audit
+    );
+    let local_card = local_only.pr_comment.expect("dry-run PR comment rendered");
+    assert!(local_card.dry_run);
+    assert!(
+        local_card.body.contains("diff-matrix.png")
+            && !local_card.body.contains(&format!("{base}/a/")),
+        "a dry-run card without --upload must reference the local matrix, got:\n{}",
+        local_card.body
+    );
+
+    let diff_out = execute_diff_ui(&DiffUiOptions {
+        upload: true,
+        ..dry_run_opts
     })
     .await
     .unwrap();
-    let audit = diff_out.cloud_audit.expect("auto-uploaded diff-ui audit");
+    let audit = diff_out
+        .cloud_audit
+        .expect("--upload uploads the diff-ui audit");
     let comp_url = audit["composite_image_url"].as_str().unwrap();
     let base_img_url = audit["base_image_url"]
         .as_str()
@@ -285,6 +308,7 @@ async fn cloud_cli_device_login_remote_cas_auto_preview_persist_and_diff_ui_auto
     assert!(audit.as_object().unwrap().contains_key("html_report_url"));
     assert_eq!(diff_out.report.states[0].label, "Light 16x16");
     let pr = diff_out.pr_comment.expect("dry-run PR comment rendered");
+    assert!(pr.dry_run);
     assert!(
         pr.body.contains(comp_url),
         "PR Markdown card must embed hosted composite_image_url ({comp_url}), got:\n{}",

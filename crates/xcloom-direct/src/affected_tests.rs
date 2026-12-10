@@ -857,8 +857,11 @@ pub fn compute_affected_test_targets_with_policy(
             if let Some(ref scheme_name) = req.scheme
                 && !scheme_name.trim().is_empty()
             {
-                scheme_testables =
-                    resolve_scheme_testable_names(&xcodeproj_dir, scheme_name.trim());
+                scheme_testables = resolve_scheme_testable_names(
+                    &xcodeproj_dir,
+                    scheme_name.trim(),
+                    Some(&repo_canon),
+                );
             }
             local_spm_dirs.extend(proj.local_spm_packages.iter().cloned());
             for t in &proj.targets {

@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -408,7 +408,9 @@ pub(crate) async fn create_pair_code(
         Err(reply) => return pair_code_response(reply),
     };
     let mut salt = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut salt)
+        .expect("OS CSPRNG failed");
     let (now, wall_now_ms) = (hub.now(), hub.wall_now_ms());
     let reply = {
         let mut book = hub.pair_codes.lock().unwrap();

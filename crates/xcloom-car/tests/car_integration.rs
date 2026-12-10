@@ -284,7 +284,7 @@ fn compile_and_inspect_multi_asset_catalog_pure_rust() {
     ] {
         let p = out_dir.join(fname);
         assert!(p.is_file(), "missing generated icon file {}", p.display());
-        let dec = png::Decoder::new(fs::File::open(&p).unwrap());
+        let dec = png::Decoder::new(std::io::BufReader::new(fs::File::open(&p).unwrap()));
         let reader = dec.read_info().unwrap();
         assert_eq!(reader.info().width, expected_dim);
         assert_eq!(reader.info().height, expected_dim);
@@ -4968,4 +4968,181 @@ fn named_app_icon_missing_from_every_catalog_fails_like_actool() {
     assert_eq!(header.authoring_tool, what);
     assert_eq!(header.main_version, what);
     assert_eq!(header.coreui_version, 1010);
+}
+
+#[test]
+fn dotted_group_and_namespaced_folders_match_actool_names_without_set_suffix_misclassification() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let xc = tmp.path().join("Dotted.xcassets");
+    fs::create_dir_all(&xc).unwrap();
+    fs::write(
+        xc.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+
+    let color_json = r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.2","green":"0.4","blue":"0.6","alpha":"1.000"}}}],"info":{"author":"xcode","version":1}}"#;
+
+    // 1. Non-namespaced dotted folder ending in `set` (`Theme.Reset`) -> bare `ResetColor`.
+    let reset_dir = xc.join("Theme.Reset");
+    fs::create_dir_all(reset_dir.join("ResetColor.colorset")).unwrap();
+    fs::write(
+        reset_dir.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    fs::write(
+        reset_dir.join("ResetColor.colorset/Contents.json"),
+        color_json,
+    )
+    .unwrap();
+
+    // 2. Namespaced dotted folder ending in `set` (`Themes.Sunset`) -> `Themes.Sunset/Deep`.
+    let sunset_dir = xc.join("Themes.Sunset");
+    fs::create_dir_all(sunset_dir.join("Deep.colorset")).unwrap();
+    fs::write(
+        sunset_dir.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1},"properties":{"provides-namespace":true}}"#,
+    )
+    .unwrap();
+    fs::write(sunset_dir.join("Deep.colorset/Contents.json"), color_json).unwrap();
+
+    // 3. Namespaced dotted folder (`v2.0`) -> full directory name `v2.0/Bg` (NOT stem `v2/Bg`).
+    let v2_dir = xc.join("v2.0");
+    fs::create_dir_all(v2_dir.join("Bg.colorset")).unwrap();
+    fs::write(
+        v2_dir.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1},"properties":{"provides-namespace":true}}"#,
+    )
+    .unwrap();
+    fs::write(v2_dir.join("Bg.colorset/Contents.json"), color_json).unwrap();
+
+    let compiled = compile_xcassets(
+        &xc,
+        tmp.path().join("out"),
+        &CompileXcassetsOptions::ios("17.0"),
+    )
+    .expect("dotted group folders including *.Reset/*.Sunset/v2.0 must compile cleanly");
+    assert!(
+        compiled.unsupported_assets.is_empty(),
+        "dotted group folders must not be misclassified as unsupported asset sets: {:?}",
+        compiled.unsupported_assets
+    );
+    let report = inspect_car(&compiled.car_bytes).unwrap();
+    let mut names: Vec<String> = report.renditions.iter().map(|r| r.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names, vec!["ResetColor", "Themes.Sunset/Deep", "v2.0/Bg"]);
+}
+
+#[test]
+fn every_unsupported_asset_set_extension_fails_closed_with_structured_code() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Pin explicit coverage of the Xcode 27.2 leaf/nested sets verified via real `actool`.
+    for required in [
+        "glyphset",
+        "iconbadgeset",
+        "iconstackgradient",
+        "iconstackgroup",
+        "modelset",
+        "sidebariconset",
+        "stickerfilmstrip",
+        "stickerframeset",
+    ] {
+        assert!(
+            xcloom_car::UNSUPPORTED_ASSET_SET_DIR_EXTS.contains(&required),
+            "UNSUPPORTED_ASSET_SET_DIR_EXTS must include .{required}"
+        );
+    }
+    assert!(
+        !xcloom_car::is_asset_set_dir_ext("arimageset"),
+        ".arimageset is not an Xcode 27.2 asset-set extension (AR images use .arreferenceimage)"
+    );
+
+    let color_json = r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.2","green":"0.4","blue":"0.6","alpha":"1.000"}}}],"info":{"author":"xcode","version":1}}"#;
+    for ext in xcloom_car::UNSUPPORTED_ASSET_SET_DIR_EXTS {
+        let xc = tmp.path().join(format!("Fail_{ext}.xcassets"));
+        let set_dir = xc.join(format!("Probe.{ext}"));
+        let nested_color = set_dir.join("InnerColor.colorset");
+        fs::create_dir_all(&nested_color).unwrap();
+        fs::write(
+            xc.join("Contents.json"),
+            r#"{"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("Contents.json"),
+            r#"{"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        fs::write(nested_color.join("Contents.json"), color_json).unwrap();
+
+        let raw_err = compile_xcassets(
+            &xc,
+            tmp.path().join(format!("out_{ext}")),
+            &CompileXcassetsOptions::ios("17.0"),
+        )
+        .expect_err(&format!(
+            "unsupported asset set `.{ext}` must fail closed instead of silently compiling or skipping"
+        ));
+        let err = raw_err.to_string();
+        assert!(
+            is_unsupported_car_error(&raw_err),
+            "`.{ext}` must emit structured {UNSUPPORTED_ASSET_CODE}, got: {err}"
+        );
+        assert_eq!(car_error_code(&raw_err), Some(UNSUPPORTED_ASSET_CODE));
+        assert!(
+            err.contains(&format!("`.{ext}`")),
+            "error for `.{ext}` must name the extension:\n{err}"
+        );
+
+        let cats = [xc];
+        assert!(
+            xcloom_car::catalog_contains_named_set(&cats, "Probe", ext),
+            "catalog_contains_named_set must find Probe.{ext}"
+        );
+        assert!(
+            !xcloom_car::catalog_contains_named_set(&cats, "InnerColor", "colorset"),
+            "catalog_contains_named_set must NOT descend into leaf set `.{ext}` as a group folder"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_contains_named_set_skips_unreadable_sibling_subtree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let xc = tmp.path().join("PartialPerm.xcassets");
+    let locked = xc.join("AlphaLocked");
+    let zeta = xc.join("Zeta");
+    let accent = zeta.join("AccentColor.colorset");
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir_all(&accent).unwrap();
+    fs::write(
+        xc.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    fs::write(
+        accent.join("Contents.json"),
+        r#"{"colors":[],"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard = RestoreDirMode(locked);
+
+    assert!(
+        xcloom_car::catalog_contains_named_set(&[xc], "AccentColor", "colorset"),
+        "an unreadable sibling subtree must be skipped without aborting lookup of Zeta/AccentColor.colorset"
+    );
 }

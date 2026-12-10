@@ -19,46 +19,7 @@ pub(crate) const OTA_MULTIPART_PART_BYTES: u64 = 64 * 1024 * 1024;
 const OTA_UPLOAD_TOKEN_HEADER: &str = "x-xcloom-upload-token";
 const MAX_OTA_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Read at most `limit` bytes of a response body and decode it as JSON; larger bodies fail
-/// instead of growing memory without bound.
-pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
-    mut resp: reqwest::Response,
-    limit: usize,
-    what: &str,
-) -> Result<T> {
-    if resp.content_length().is_some_and(|n| n > limit as u64) {
-        bail!("{what} response is larger than {limit} bytes");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .with_context(|| format!("reading {what} response"))?
-    {
-        if body.len() + chunk.len() > limit {
-            bail!("{what} response is larger than {limit} bytes");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).with_context(|| format!("decoding {what} response"))
-}
-
-/// Read at most `limit` bytes of an HTTP error response body as lossy UTF-8 text so an oversized
-/// error body from a misbehaving server cannot exhaust memory.
-pub(crate) async fn read_error_text_capped(mut resp: reqwest::Response, limit: usize) -> String {
-    let mut body = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let room = limit.saturating_sub(body.len());
-        if room == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        if body.len() >= limit {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&body).into_owned()
-}
+pub(crate) use xcloom_core::http_client::{read_error_text_capped, read_json_capped};
 
 /// Request timeout for uploading `bytes`: one minute plus the transfer time at 256 KiB/s,
 /// capped at two hours, so large IPAs on slow uplinks are not cut off at a fixed limit.

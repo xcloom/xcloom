@@ -516,7 +516,7 @@ pub(crate) fn collect_doctor_report(
             .unwrap_or_default()
     } else if !gov_dev_dir.is_empty() {
         gov_dev_dir
-    } else if os == "macos" && apps_dir_override.is_none() && developer_dir_override.is_none() {
+    } else if os == "macos" && effective_apps_dir.is_none() && developer_dir_override.is_none() {
         select_developer_dir()
     } else {
         String::new()
@@ -1635,6 +1635,7 @@ pub(crate) fn detect_team_id_in_repo(repo_dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcloom_test_support::PlistWriteNoSyncExt;
 
     #[test]
     fn developer_dir_pointing_at_command_line_tools_is_an_error_with_the_fix() {
@@ -1771,7 +1772,7 @@ mod tests {
             plist::Value::String("27B100".into()),
         );
         plist::Value::Dictionary(ver)
-            .to_file_xml(app.join("version.plist"))
+            .write_xml_nosync(app.join("version.plist"))
             .unwrap();
 
         let missing_rep = collect_doctor_report(None, Some(&apps), None, None, None);

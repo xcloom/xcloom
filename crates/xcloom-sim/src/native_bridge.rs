@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -801,17 +800,6 @@ fn bridge_binary_is_current() -> bool {
     host_swift_tool_is_current(BRIDGE_BINARY_NAME, APPLE_BRIDGE_SWIFT_SRC)
 }
 
-/// Releases the `flock` taken by [`ensure_host_swift_tool`] on every return path.
-struct FlockGuard(fs::File);
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
 /// Compile a macOS host command-line tool from embedded Swift `source` once, via
 /// `/usr/bin/swiftc -O`, to `~/.cache/xcloom/bin/<name>` with a `<name>.sha256` source stamp.
 /// Concurrent processes are serialized with `flock`; a stamp that matches skips the compile.
@@ -827,15 +815,15 @@ pub fn ensure_host_swift_tool(name: &str, source: &str) -> Result<PathBuf> {
         return Ok(bin_path);
     }
 
+    let lock_path = dir.join(format!("{name}.lock"));
     let lock_file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(dir.join(format!("{name}.lock")))?;
-    unsafe {
-        libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX);
-    }
-    let _lock = FlockGuard(lock_file);
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    let _lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(lock_file)
+        .with_context(|| format!("locking {}", lock_path.display()))?;
 
     // A peer may have finished compiling while this process waited for the lock.
     if host_swift_tool_is_current(name, source) {

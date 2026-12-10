@@ -187,6 +187,16 @@ impl std::error::Error for DetectError {
 
 /// Inspects `repo_root` deterministically, rejecting symlinks that escape `repo_root`.
 pub fn detect_project(repo_root: &Path) -> Result<ProjectDetection, DetectError> {
+    detect_project_for_container(repo_root, None)
+}
+
+/// Inspects `repo_root` deterministically with an optional explicitly selected `.xcodeproj` or
+/// `.xcworkspace` container. When an explicit `.xcodeproj` has zero active CocoaPods references,
+/// a sibling `Podfile` belonging to another `.xcodeproj` does not trigger `missing_pods_dir`.
+pub fn detect_project_for_container(
+    repo_root: &Path,
+    explicit_container: Option<&Path>,
+) -> Result<ProjectDetection, DetectError> {
     let meta = fs::metadata(repo_root).map_err(|err| DetectError::InvalidRepoRoot {
         path: repo_root.to_path_buf(),
         detail: err.to_string(),
@@ -273,7 +283,7 @@ pub fn detect_project(repo_root: &Path) -> Result<ProjectDetection, DetectError>
     };
     let root_xc = find_xcode_container(&canonical_root, &canonical_root)?;
 
-    let (podfile, pod_base_dir) = if let Some(p) = ios_podfile {
+    let (mut podfile, mut pod_base_dir) = if let Some(p) = ios_podfile {
         (Some(p), ios_subdir.clone())
     } else if let Some(p) = dot_ios_podfile {
         (Some(p), dot_ios_subdir.clone())
@@ -403,6 +413,75 @@ pub fn detect_project(repo_root: &Path) -> Result<ProjectDetection, DetectError>
         )?;
 
     let mut workspace_or_project = ios_xc.or(dot_ios_xc).or(ios_app_xc).or(root_xc);
+
+    // Honor an explicitly selected `.xcodeproj` or `.xcworkspace` confined inside `canonical_root`.
+    // Never follow or swallow escaping symlinks (relative or absolute).
+    let mut explicit_xcodeproj_selected = false;
+    if let Some(raw_container) = explicit_container {
+        let rel = if raw_container.is_absolute() {
+            if let Ok(r) = raw_container.strip_prefix(&canonical_root) {
+                r.to_path_buf()
+            } else if let Ok(r) = raw_container.strip_prefix(repo_root) {
+                r.to_path_buf()
+            } else if let (Some(parent), Some(leaf)) =
+                (raw_container.parent(), raw_container.file_name())
+                && let Ok(canon_parent) = fs::canonicalize(parent)
+                && let Ok(rel_parent) = canon_parent.strip_prefix(&canonical_root)
+            {
+                rel_parent.join(leaf)
+            } else {
+                let target =
+                    fs::canonicalize(raw_container).unwrap_or_else(|_| raw_container.to_path_buf());
+                return Err(DetectError::SymlinkEscape {
+                    path: raw_container.to_path_buf(),
+                    target,
+                    repo_root: canonical_root.clone(),
+                });
+            }
+        } else {
+            raw_container.to_path_buf()
+        };
+
+        if let Some(confined_dir) = probe_confined_dir(&canonical_root, &rel)? {
+            let ext = confined_dir
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if ext.eq_ignore_ascii_case("xcodeproj")
+                && probe_confined_file(&canonical_root, &rel.join("project.pbxproj"))?.is_some()
+            {
+                workspace_or_project = Some(confined_dir);
+                explicit_xcodeproj_selected = true;
+            } else if ext.eq_ignore_ascii_case("xcworkspace")
+                && probe_confined_file(&canonical_root, &rel.join("contents.xcworkspacedata"))?
+                    .is_some()
+            {
+                workspace_or_project = Some(confined_dir);
+            }
+        }
+    }
+
+    // Do not hard-block an independent pure-SPM / non-CocoaPods `.xcodeproj` due to a sibling
+    // `Podfile` in the same directory targeting a different `.xcodeproj`.
+    if let (Some(pf), Some(xp)) = (&podfile, &workspace_or_project)
+        && xp
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xcodeproj"))
+    {
+        let xp_stem = xp.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let pbx_integrates =
+            xcloom_core::pbxproj_cocoapods::xcodeproj_integrates_cocoapods(xp).unwrap_or(true);
+        if xcloom_core::pbxproj_cocoapods::xcodeproj_exempt_from_sibling_podfile(
+            xp_stem,
+            pbx_integrates,
+            explicit_xcodeproj_selected,
+            Some(pf),
+        ) {
+            podfile = None;
+            pod_base_dir = None;
+        }
+    }
 
     if workspace_or_project.is_none()
         && !is_flutter
@@ -1657,8 +1736,13 @@ fn inspect_container_app_signals(
                 continue;
             };
             if let Ok(rel_f) = f.strip_prefix(canonical_root)
-                && let Some(confined_f) = probe_confined_file(canonical_root, rel_f)?
-                && let Ok(raw) = read_text_bounded(&confined_f, 2 * 1024 * 1024)
+                && probe_confined_file(canonical_root, rel_f)?.is_some()
+                && let Ok(bytes) = xcloom_core::fs_safe::read_bounded_regular_bytes(
+                    &f,
+                    xcloom_core::fs_safe::MAX_SCHEME_FILE_BYTES,
+                    Some(canonical_root),
+                )
+                && let Ok(raw) = String::from_utf8(bytes)
                 && xcscheme_xml_is_primary_app(&raw)
                 && !shared_app_schemes.iter().any(|s| s == stem)
             {
@@ -2609,6 +2693,98 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pure_spm_xcodeproj_ignores_sibling_podfile_while_cocoapods_xcodeproj_requires_pods()
+    {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "Podfile",
+            "platform :ios, '13.0'\ntarget 'FLEXample' do\n  project 'FLEXample-Cocoapods'\n  pod 'FLEX', :path => '../'\nend\n",
+        );
+        write_file(
+            dir.path(),
+            "FLEXample-SPM.xcodeproj/project.pbxproj",
+            "// !$*UTF8*$!\n{\n  objects = {\n    B1 = {isa = PBXFileReference; path = \"libPods-FLEXample.a\"; sourceTree = BUILT_PRODUCTS_DIR; };\n    R = {isa = PBXProject; targets = (); };\n  };\n  rootObject = R;\n}\n",
+        );
+        write_file(
+            dir.path(),
+            "FLEXample-Cocoapods.xcodeproj/project.pbxproj",
+            "// !$*UTF8*$!\n{\n  objects = {\n    F1 = {isa = PBXFileReference; name = \"Pods-FLEXample.debug.xcconfig\"; path = \"Pods/Target Support Files/Pods-FLEXample/Pods-FLEXample.debug.xcconfig\"; sourceTree = \"<group>\"; };\n    C1 = {isa = XCBuildConfiguration; baseConfigurationReference = F1; name = Debug; };\n    P1 = {isa = PBXShellScriptBuildPhase; name = \"[CP] Check Pods Manifest.lock\"; shellScript = \"echo ok\"; };\n    R = {isa = PBXProject; targets = (); };\n  };\n  rootObject = R;\n}\n",
+        );
+
+        // Explicit pure-SPM `.xcodeproj`: sibling Podfile must NOT emit `missing_pods_dir`.
+        let spm_det =
+            detect_project_for_container(dir.path(), Some(Path::new("FLEXample-SPM.xcodeproj")))
+                .unwrap();
+        assert_eq!(spm_det.framework, FrameworkKind::NativeXcode);
+        assert!(spm_det.podfile.is_none());
+        assert!(
+            !spm_det
+                .missing_prerequisites
+                .iter()
+                .any(|p| p.code == "missing_pods_dir"),
+            "pure-SPM .xcodeproj must not be blocked by sibling Podfile: {:?}",
+            spm_det.missing_prerequisites
+        );
+
+        // Explicit CocoaPods `.xcodeproj`: missing `Pods/` MUST still fail closed with `missing_pods_dir`.
+        let pods_det = detect_project_for_container(
+            dir.path(),
+            Some(Path::new("FLEXample-Cocoapods.xcodeproj")),
+        )
+        .unwrap();
+        assert_eq!(pods_det.framework, FrameworkKind::CocoaPodsOnly);
+        assert!(
+            pods_det
+                .missing_prerequisites
+                .iter()
+                .any(|p| p.code == "missing_pods_dir"),
+            "CocoaPods .xcodeproj referencing Pods/ must still report missing_pods_dir: {:?}",
+            pods_det.missing_prerequisites
+        );
+
+        // Escaping explicit container paths (relative `..`, relative symlink, absolute symlink,
+        // and absolute outside path) MUST fail closed with DetectError::SymlinkEscape.
+        let outside = TempDir::new().unwrap();
+        write_file(
+            outside.path(),
+            "Outside.xcodeproj/project.pbxproj",
+            "// !$*UTF8*$!\n{ objects = { R = { isa = PBXProject; targets = (); }; }; rootObject = R; }\n",
+        );
+        let rel_trav =
+            detect_project_for_container(dir.path(), Some(Path::new("../Outside.xcodeproj")));
+        assert!(
+            matches!(rel_trav, Err(DetectError::SymlinkEscape { .. })),
+            "relative traversal explicit_container must return SymlinkEscape, got: {rel_trav:?}"
+        );
+        let abs_out = detect_project_for_container(
+            dir.path(),
+            Some(&outside.path().join("Outside.xcodeproj")),
+        );
+        assert!(
+            matches!(abs_out, Err(DetectError::SymlinkEscape { .. })),
+            "absolute outside explicit_container must return SymlinkEscape, got: {abs_out:?}"
+        );
+        #[cfg(unix)]
+        {
+            let link_in_repo = dir.path().join("EscapeLink.xcodeproj");
+            std::os::unix::fs::symlink(outside.path().join("Outside.xcodeproj"), &link_in_repo)
+                .unwrap();
+            let rel_sym =
+                detect_project_for_container(dir.path(), Some(Path::new("EscapeLink.xcodeproj")));
+            assert!(
+                matches!(rel_sym, Err(DetectError::SymlinkEscape { .. })),
+                "relative escaping symlink explicit_container must return SymlinkEscape, got: {rel_sym:?}"
+            );
+            let abs_sym = detect_project_for_container(dir.path(), Some(&link_in_repo));
+            assert!(
+                matches!(abs_sym, Err(DetectError::SymlinkEscape { .. })),
+                "absolute escaping symlink explicit_container must return SymlinkEscape, got: {abs_sym:?}"
+            );
+        }
+    }
+
+    #[test]
     fn detects_depth2_monorepo_ignoring_root_danger_package_swift_modeling_firefox_ios() {
         let outer = TempDir::new().unwrap();
         let repo = outer.path().join("firefox-ios");
@@ -2813,6 +2989,75 @@ let package = Package(
             .workspace_or_project
             .as_ref()
             .is_some_and(|p| p.ends_with("AppSub/Demo.xcodeproj")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_container_app_signals_ignores_symlinked_and_oversized_schemes() {
+        use std::os::unix::fs::symlink;
+
+        let td = TempDir::new().unwrap();
+        let repo = td.path().join("repo");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        write_file(
+            &repo,
+            "Demo.xcodeproj/project.pbxproj",
+            r#"// !$*UTF8*$!
+{
+    objects = {
+        AAAA = {
+            isa = PBXNativeTarget;
+            name = DemoLib;
+            productType = "com.apple.product-type.framework";
+        };
+    };
+}
+"#,
+        );
+        let app_xml = r#"<Scheme><BuildAction><BuildActionEntries><BuildActionEntry buildForRunning = "YES"><BuildableReference BuildableName = "Demo.app"/></BuildActionEntry></BuildActionEntries></BuildAction></Scheme>"#;
+        let in_repo_target = repo.join("target.xcscheme");
+        fs::write(&in_repo_target, app_xml).unwrap();
+
+        let sdir = repo.join("Demo.xcodeproj/xcshareddata/xcschemes");
+        fs::create_dir_all(&sdir).unwrap();
+        // In-repo symlinked `.xcscheme` must NOT be followed/classified as a primary app scheme.
+        symlink(&in_repo_target, sdir.join("Symlinked.xcscheme")).unwrap();
+        // Oversized (> MAX_SCHEME_FILE_BYTES) `.xcscheme` must NOT be classified.
+        let oversized = format!(
+            "{app_xml}{}",
+            " ".repeat((xcloom_core::fs_safe::MAX_SCHEME_FILE_BYTES as usize) + 1)
+        );
+        fs::write(sdir.join("Oversized.xcscheme"), oversized).unwrap();
+        // Non-UTF-8 `.xcscheme` must be ignored cleanly.
+        fs::write(sdir.join("NonUtf8.xcscheme"), [0xff, 0xfe, 0x00]).unwrap();
+
+        let canon_repo = fs::canonicalize(&repo).unwrap();
+        let canon_proj = fs::canonicalize(repo.join("Demo.xcodeproj")).unwrap();
+        let (has_app, schemes) = inspect_container_app_signals(&canon_repo, &canon_proj).unwrap();
+        assert!(
+            !has_app,
+            "refused schemes must not trigger has_app: {schemes:?}"
+        );
+        assert!(schemes.is_empty(), "{schemes:?}");
+
+        // Valid regular `.xcscheme` still classifies normally.
+        fs::write(sdir.join("RealApp.xcscheme"), app_xml).unwrap();
+        let (has_app, schemes) = inspect_container_app_signals(&canon_repo, &canon_proj).unwrap();
+        assert!(has_app);
+        assert_eq!(schemes, vec!["RealApp"]);
+
+        // Escaping symlink continues to fail closed with `DetectError::SymlinkEscape`.
+        let ext_scheme = outside.join("ext.xcscheme");
+        fs::write(&ext_scheme, app_xml).unwrap();
+        symlink(&ext_scheme, sdir.join("Escaping.xcscheme")).unwrap();
+        let err = inspect_container_app_signals(&canon_repo, &canon_proj).unwrap_err();
+        assert!(
+            matches!(err, DetectError::SymlinkEscape { .. }),
+            "expected SymlinkEscape, got {err:?}"
+        );
     }
 
     proptest! {

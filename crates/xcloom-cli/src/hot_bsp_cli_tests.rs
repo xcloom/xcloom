@@ -380,12 +380,10 @@ async fn cloud_uploads_forward_build_id_from_arg_and_env() {
     };
     fs::write(&creds_path, serde_json::to_string(&creds).unwrap()).unwrap();
 
-    let mut env = xcloom_test_support::EnvGuard::cleared(&[
-        "XCLOOM_CLOUD_URL",
-        "XCLOOM_TOKEN",
-        "XCLOOM_BUILD_ID",
-    ]);
-    env.set("XCLOOM_CLOUD_CONFIG", &creds_path);
+    // Only the local mock's credentials: no host cloud URL or token (XCLOOM_URL included).
+    let mut env = xcloom_test_support::EnvGuard::cleared(&["XCLOOM_BUILD_ID"]);
+    env.isolate_cloud(&td.path().join("cloud"))
+        .set("XCLOOM_CLOUD_CONFIG", &creds_path);
 
     // 1. Explicit build_id on audit upload.
     let audit_res = upload_cloud_audit(CloudAuditUploadRequest {
@@ -816,10 +814,10 @@ fn surface4_copy_has_no_banned_tells_in_cli_help() {
         }
     }
 
-    let notice = crate::telemetry::format_first_run_notice();
     assert!(
-        !notice.contains("to improve build speed and reliability"),
-        "{notice}"
+        crate::telemetry::FALLBACK_PARITY_REPORT_CMD.contains("verify parity --redact-report"),
+        "unexpected parity hint: {}",
+        crate::telemetry::FALLBACK_PARITY_REPORT_CMD
     );
 }
 

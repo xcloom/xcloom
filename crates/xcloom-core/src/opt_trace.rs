@@ -13,7 +13,7 @@
 //! that on disk.
 
 use anyhow::{Context, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use sha2::Sha256;
 use std::fs::{self, OpenOptions};
@@ -166,7 +166,8 @@ impl TraceKey {
         }
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let mut bytes = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes)
+            .expect("OS CSPRNG failed");
         let tmp = dir.join(format!(".trace-key.tmp.{}", std::process::id()));
         write_private(&tmp, &bytes)?;
         let linked = fs::hard_link(&tmp, &path);

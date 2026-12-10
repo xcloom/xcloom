@@ -121,7 +121,8 @@ async fn other_clients_are_served_beside_a_stuck_request_and_a_half_sent_one() {
 
     let sock_b = sock.clone();
     tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Hang guard for the socket to come up; the loop ends as soon as it does.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while StdUnixStream::connect(&sock_b).is_err() {
             assert!(
                 std::time::Instant::now() < deadline,

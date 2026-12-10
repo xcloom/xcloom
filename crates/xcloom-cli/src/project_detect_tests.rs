@@ -505,29 +505,40 @@ fn xcodebuild_list_schemes_times_out_and_kills_stalled_process() {
     let proj = td.path().join("Stall.xcodeproj");
     fs::create_dir_all(&proj).unwrap();
     let fake_bin = td.path().join("stalled-xcodebuild");
-    xcloom_test_support::write_cached_stub_script(&fake_bin, "#!/bin/sh\nexec /bin/sleep 30\n");
+    // The stand-in writes `done` only once its 30 s are up: a timeout that waited for it instead
+    // of killing it leaves the file behind.
+    let done = td.path().join("stalled-xcodebuild.done");
+    xcloom_test_support::write_cached_stub_script(
+        &fake_bin,
+        &format!("#!/bin/sh\n/bin/sleep 30\n: > '{}'\n", done.display()),
+    );
 
     let container = Container {
         kind: ContainerKind::Project,
         rel: "Stall.xcodeproj".to_string(),
         path: proj,
     };
-    let t0 = Instant::now();
-    let err = xcodebuild_list_schemes_with(
-        fake_bin.to_str().unwrap(),
-        td.path(),
-        &container,
-        Duration::from_millis(50),
-    )
-    .unwrap_err();
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "timeout guard took too long: {:?}",
-        t0.elapsed()
+    let cwd = td.path().to_path_buf();
+    let err = xcloom_test_support::hang_guard(
+        Duration::from_secs(60),
+        "xcodebuild -list past its 50 ms timeout",
+        move || {
+            xcodebuild_list_schemes_with(
+                fake_bin.to_str().unwrap(),
+                &cwd,
+                &container,
+                Duration::from_millis(50),
+            )
+            .unwrap_err()
+        },
     );
     assert!(
         err.contains("timed out"),
         "expected explicit timeout error, got: {err}"
+    );
+    assert!(
+        !done.exists(),
+        "the stalled xcodebuild ran to its end instead of being killed"
     );
 }
 
@@ -536,34 +547,42 @@ fn xcodebuild_list_schemes_times_out_and_kills_stalled_process() {
 fn run_command_with_timeout_sigkills_grandchild_holding_stdout_open() {
     let td = tempfile::tempdir().unwrap();
     let pid_file = td.path().join("grandchild.pid");
+    let done = td.path().join("grandchild.done");
     let fake_bin = td.path().join("spawns-grandchild");
-    // Fork a background grandchild `/bin/sleep 30` that inherits stdout/stderr. Without
-    // process-group SIGKILL, killing only the shell leaves the grandchild alive holding
-    // stdout open and hanging `stdout_thread.join()` for 30s.
+    // Fork a background grandchild that sleeps 30 s with the inherited stdout/stderr, then writes
+    // `done`. Without process-group SIGKILL, killing only the shell leaves the grandchild alive
+    // holding stdout open, and `stdout_thread.join()` waits until it ends: the call would then
+    // return only after `done` exists.
     xcloom_test_support::write_cached_stub_script(
         &fake_bin,
         &format!(
-            "#!/bin/sh\n/bin/sleep 30 &\necho \"$!\" > '{}'\nwait\n",
+            "#!/bin/sh\n/bin/sh -c 'sleep 30; : > \"$1\"' g '{}' &\necho \"$!\" > '{}'\nwait\n",
+            done.display(),
             pid_file.display()
         ),
     );
 
-    let mut cmd = Command::new(&fake_bin);
-    let t0 = Instant::now();
-    let err = run_command_with_timeout(&mut cmd, Duration::from_millis(70), "grandchild-test")
-        .unwrap_err();
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "grandchild holding stdout hung timeout cleanup: {elapsed:?}"
+    let err = xcloom_test_support::hang_guard(
+        Duration::from_secs(60),
+        "run_command_with_timeout with a grandchild holding stdout",
+        move || {
+            let mut cmd = Command::new(&fake_bin);
+            run_command_with_timeout(&mut cmd, Duration::from_millis(70), "grandchild-test")
+                .unwrap_err()
+        },
     );
     assert!(err.contains("timed out"), "unexpected error: {err}");
+    assert!(
+        !done.exists(),
+        "timeout cleanup waited for the grandchild holding stdout to end"
+    );
 
     if let Ok(raw_pid) = fs::read_to_string(&pid_file)
         && let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>()
     {
-        // Wait briefly for kernel to reap SIGKILLed grandchild without wall-clock sleep.
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // Wait for the kernel to reap the SIGKILLed grandchild without wall-clock sleep. Generous
+        // for a loaded host, yet far below the grandchild's own 30 s.
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut alive = true;
         while Instant::now() < deadline {
             let rc = unsafe { libc::kill(gpid, 0) };
@@ -576,6 +595,118 @@ fn run_command_with_timeout_sigkills_grandchild_holding_stdout_open() {
         assert!(
             !alive,
             "grandchild pid {gpid} must be SIGKILLed with the process group"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_shared_scheme_candidates_uses_bounded_confined_reader() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use xcloom_direct::xcscheme::MAX_SCHEME_FILE_BYTES;
+
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let outside = td.path().join("outside");
+    fs::create_dir_all(outside.join("xcshareddata/xcschemes")).unwrap();
+
+    // Workspace + member project inside repo.
+    let ws = repo.join("Demo.xcworkspace");
+    let member = repo.join("Member.xcodeproj");
+    let escaped_proj = repo.join("Escaped.xcodeproj");
+    fs::create_dir_all(ws.join("xcshareddata/xcschemes")).unwrap();
+    fs::create_dir_all(member.join("xcshareddata/xcschemes")).unwrap();
+    fs::create_dir_all(&escaped_proj).unwrap();
+    fs::write(
+        ws.join("contents.xcworkspacedata"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version = "1.0">
+   <FileRef location = "group:Member.xcodeproj"></FileRef>
+   <FileRef location = "group:Escaped.xcodeproj"></FileRef>
+</Workspace>
+"#,
+    )
+    .unwrap();
+    fs::write(member.join("project.pbxproj"), "// !$*UTF8*$!\n{}\n").unwrap();
+    fs::write(escaped_proj.join("project.pbxproj"), "// !$*UTF8*$!\n{}\n").unwrap();
+
+    // 1. Valid in-root workspace member scheme parses normally.
+    write_scheme(
+        &member,
+        "ValidApp",
+        &app_scheme_xml("ValidApp", "ValidApp.app"),
+    );
+
+    let sdir = ws.join("xcshareddata/xcschemes");
+
+    // 2. Symlinked `.xcscheme` pointing to an IN-ROOT regular file must NOT be followed or parsed
+    //    (proving leaf-symlink rejection independently of out-of-root confinement).
+    let target_xml = repo.join("in_root_target.xcscheme");
+    fs::write(&target_xml, app_scheme_xml("LeakedApp", "LeakedApp.app")).unwrap();
+    symlink(&target_xml, sdir.join("Symlinked.xcscheme")).unwrap();
+
+    // 3. Oversized (> MAX_SCHEME_FILE_BYTES) `.xcscheme` must NOT be read/parsed.
+    let oversized = format!(
+        "{}{}",
+        app_scheme_xml("HugeApp", "HugeApp.app"),
+        " ".repeat((MAX_SCHEME_FILE_BYTES as usize) + 1)
+    );
+    fs::write(sdir.join("Oversized.xcscheme"), oversized).unwrap();
+
+    // 4. Non-UTF-8 `.xcscheme` must be handled cleanly without panicking.
+    fs::write(sdir.join("NonUtf8.xcscheme"), [0xff, 0xfe, 0x00]).unwrap();
+
+    // 5. FIFO `.xcscheme` must NOT block discovery.
+    let fifo = sdir.join("Fifo.xcscheme");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    // 6. Regular file outside repo reached via symlinked `xcshareddata/` directory.
+    fs::write(
+        outside.join("xcshareddata/xcschemes/Escaped.xcscheme"),
+        app_scheme_xml("EscapedApp", "EscapedApp.app"),
+    )
+    .unwrap();
+    symlink(
+        outside.join("xcshareddata"),
+        escaped_proj.join("xcshareddata"),
+    )
+    .unwrap();
+
+    let container = find_container(&repo).expect("workspace container must be detected");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cont_clone = container.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(discover_shared_scheme_candidates(&cont_clone));
+    });
+    let cands = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("discover_shared_scheme_candidates blocked on a FIFO .xcscheme");
+
+    let by_name = |name: &str| {
+        cands
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing candidate {name} in {cands:?}"))
+    };
+
+    let valid = by_name("ValidApp");
+    assert!(valid.has_xml);
+    assert!(valid.is_primary_app);
+    assert_eq!(valid.primary_blueprint.as_deref(), Some("ValidApp"));
+    assert_eq!(
+        valid.primary_buildable_name.as_deref(),
+        Some("ValidApp.app")
+    );
+
+    for refused in ["Symlinked", "Oversized", "NonUtf8", "Fifo", "Escaped"] {
+        let cand = by_name(refused);
+        assert_eq!(
+            cand,
+            &SchemeCandidate::from_name(refused),
+            "{refused} must fall back to name-only SchemeCandidate without parsing XML"
         );
     }
 }

@@ -602,6 +602,19 @@ final class XCLoomDevPairSheetController: UIViewController, UIAdaptivePresentati
         super.viewDidLoad()
         view.accessibilityIdentifier = "\(Self.identifierPrefix).sheet"
         XCLoomDevSheetStyle.applyGroupedBackground(to: view)
+        registerForTraitChanges([
+            UITraitPreferredContentSizeCategory.self,
+            UITraitAccessibilityContrast.self,
+            UITraitUserInterfaceStyle.self
+        ]) { (controller: XCLoomDevPairSheetController, _: UITraitCollection) in
+            XCLoomDevSheetStyle.syncSheetPresentation(controller)
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onReduceTransparencyDidChange),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.keyboardDismissMode = .interactive
@@ -883,6 +896,10 @@ final class XCLoomDevPairSheetController: UIViewController, UIAdaptivePresentati
         present(scanner, animated: true)
     }
     #endif
+
+    @objc private func onReduceTransparencyDidChange() {
+        XCLoomDevSheetStyle.syncSheetPresentation(self)
+    }
 
     @objc private func onCancel() {
         guard !busy, let owner = owner else { return }

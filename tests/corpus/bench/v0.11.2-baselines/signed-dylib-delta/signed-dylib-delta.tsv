@@ -1,0 +1,9 @@
+preset	commit	artifact_kind	sign_mode	old_bytes	new_bytes	whole_zstd_bytes	whole_zstd_pct	patch_from_zstd_bytes	patch_from_zstd_pct	fastcdc_new_zstd_bytes	fastcdc_new_zstd_pct	fixed512k_new_bytes	fixed512k_new_pct
+food-truck	3954a769e99f	hot_patch_dylib	adhoc	124752	124752	21860	17.52	227	0.18	12916	10.35	124752	100.00
+food-truck	3954a769e99f	direct_main_macho	adhoc	6252208	6252368	1023009	16.36	221393	3.54	874641	13.99	6252368	100.00
+food-truck	3954a769e99f	hot_patch_dylib	cms	126640	126640	23237	18.35	593	0.47	14312	11.30	126640	100.00
+food-truck	3954a769e99f	direct_main_macho	cms	6254096	6254256	1024332	16.38	221709	3.54	875880	14.00	6254256	100.00
+food-truck	3954a769e99f	app_debug_dylib	adhoc	6530784	6530944	1055231	16.16	219293	3.36	897429	13.74	6530944	100.00
+food-truck	3954a769e99f	app_debug_dylib	cms	6532640	6532800	1056670	16.17	219596	3.36	898890	13.76	6532800	100.00
+signal-ios	a690a26d2cfe	app_debug_dylib	adhoc	85256992	85257360	14801385	17.36	2977922	3.49	11037747	12.95	85257360	100.00
+signal-ios	a690a26d2cfe	app_debug_dylib	cms	85258848	85259216	14802822	17.36	2977184	3.49	11039259	12.95	85259216	100.00

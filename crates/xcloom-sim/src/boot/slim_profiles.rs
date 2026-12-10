@@ -571,6 +571,28 @@ pub struct KeptCategory {
     pub reasons: Vec<String>,
 }
 
+/// Reason attached to default-kept categories when no `--for` app was inspected.
+pub const DEFAULT_POLICY_KEEP_REASON: &str =
+    "default conservative policy (kept when no --for app is analyzed)";
+pub(crate) const NO_METADATA_KEEP_REASON: &str =
+    "no app bundle or iOS project metadata found (conservative default)";
+pub(crate) const BUNDLE_FRAMEWORKS_CAP_REASON: &str =
+    "embedded framework scan cap (64) reached (preserving all slim categories so uninspected frameworks are not broken)";
+pub(crate) const PROJECT_WALK_CAP_REASON: &str =
+    "project walk/file cap reached (preserving default-kept category defensively)";
+pub(crate) const PROJECT_DIR_CONSERVATIVE_KEEP_REASON: &str =
+    "project_dir analysis preserves default-kept category (external SPM/CocoaPods dependencies require .app inspection to disable safely)";
+
+fn is_generic_conservative_only_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        DEFAULT_POLICY_KEEP_REASON
+            | NO_METADATA_KEEP_REASON
+            | PROJECT_WALK_CAP_REASON
+            | PROJECT_DIR_CONSERVATIVE_KEEP_REASON
+    )
+}
+
 /// Complete resolved slimming plan produced either from app analysis (`--for`) or the safe default
 /// category policy, combined with any user [`SlimPolicy`] overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,11 +610,164 @@ pub struct AppSlimPlan {
     pub protected_overrides_blocked: Vec<String>,
     pub inspected_artifacts: usize,
     pub analysis_ms: u64,
+    /// `true` when scanning hit an analysis safety cap (such as >64 embedded frameworks, which
+    /// preserves all slim categories, or the project-directory walk cap, which preserves
+    /// default-kept categories).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     /// The user asked for this plan (`--for`, `--profile`, category or daemon flags). Only a
     /// requested plan makes XCLoom boot natively instead of through a host `sim-boot` queue on
     /// `PATH`; plans XCLoom derives on its own (`xcloom test`, smoke, matrix) yield to the queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requested: bool,
+}
+
+/// Source tag for [`ALWAYS_PROTECTED_DAEMONS`] violations in [`DisabledRequiredDaemon`].
+pub(crate) const ALWAYS_PROTECTED_SOURCE: &str = "always_protected";
+
+/// One daemon required by an [`AppSlimPlan`] or [`ALWAYS_PROTECTED_DAEMONS`] that was found
+/// disabled in a booted simulator's active `launchd_sim` state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DisabledRequiredDaemon {
+    pub daemon: String,
+    /// Category ID (for example `"icloud"`, `"store"`), `"kept_daemons"`, or [`ALWAYS_PROTECTED_SOURCE`].
+    pub source: String,
+    pub reasons: Vec<String>,
+}
+
+impl DisabledRequiredDaemon {
+    pub(crate) fn is_always_protected(&self) -> bool {
+        self.source == ALWAYS_PROTECTED_SOURCE
+    }
+}
+
+/// Returns `true` when `plan` requires daemons outside `"store"` backed by concrete app evidence,
+/// explicit daemon pins, or embedded-framework truncation (>64 frameworks).
+///
+/// On a shared Mac with a host `sim-boot` queue (whose default slim profile keeps only `store`),
+/// passing `--stock` to `sim-boot` preserves those daemons while staying inside the shared queue.
+pub(crate) fn plan_requires_non_store_for_host_queue(plan: &AppSlimPlan) -> bool {
+    if plan.truncated || !plan.kept_daemons.is_empty() {
+        return true;
+    }
+    plan.kept_categories.iter().any(|kept| {
+        kept.id != "store"
+            && (kept.reasons.is_empty()
+                || kept
+                    .reasons
+                    .iter()
+                    .any(|r| !is_generic_conservative_only_reason(r)))
+    })
+}
+
+/// Verify that `runtime_disabled` (from `launchctl print-disabled system`) does not disable any
+/// daemon in [`ALWAYS_PROTECTED_DAEMONS`], `plan.kept_daemons`, or any strictly required category
+/// of `plan`.
+///
+/// Categories backed by app/bundle evidence, explicit `--keep-category`/profile overrides,
+/// embedded-framework truncation (>64 frameworks), and `"store"` are enforced. A non-`store`
+/// category (`photos`) kept solely by a generic `project_dir` or `default_policy` fallback without
+/// app evidence is not flagged against a host `sim-boot` queue whose default profile only keeps
+/// `store`.
+pub(crate) fn find_disabled_required_daemons(
+    plan: Option<&AppSlimPlan>,
+    runtime_disabled: &BTreeSet<String>,
+) -> Vec<DisabledRequiredDaemon> {
+    if runtime_disabled.is_empty() {
+        return Vec::new();
+    }
+    let is_disabled = |label: &str| {
+        runtime_disabled
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(label))
+    };
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut violations: Vec<DisabledRequiredDaemon> = Vec::new();
+
+    for &daemon in ALWAYS_PROTECTED_DAEMONS {
+        if is_disabled(daemon) && seen.insert(daemon.to_ascii_lowercase()) {
+            violations.push(DisabledRequiredDaemon {
+                daemon: daemon.to_string(),
+                source: ALWAYS_PROTECTED_SOURCE.to_string(),
+                reasons: vec!["system-critical simulator daemon".to_string()],
+            });
+        }
+    }
+
+    let Some(plan) = plan else {
+        return violations;
+    };
+
+    for daemon in &plan.kept_daemons {
+        let trimmed = daemon.trim();
+        if !trimmed.is_empty() && is_disabled(trimmed) && seen.insert(trimmed.to_ascii_lowercase())
+        {
+            violations.push(DisabledRequiredDaemon {
+                daemon: trimmed.to_string(),
+                source: "kept_daemons".to_string(),
+                reasons: vec!["explicitly kept by --keep / profile".to_string()],
+            });
+        }
+    }
+
+    for kept_cat in &plan.kept_categories {
+        let strictly_required = kept_cat.id == "store"
+            || kept_cat.reasons.is_empty()
+            || kept_cat
+                .reasons
+                .iter()
+                .any(|r| !is_generic_conservative_only_reason(r));
+        if !strictly_required {
+            continue;
+        }
+        let Some(cat) = find_slim_category(&kept_cat.id) else {
+            continue;
+        };
+        for &daemon in cat.daemons {
+            if is_disabled(daemon) && seen.insert(daemon.to_ascii_lowercase()) {
+                violations.push(DisabledRequiredDaemon {
+                    daemon: daemon.to_string(),
+                    source: kept_cat.id.clone(),
+                    reasons: kept_cat.reasons.clone(),
+                });
+            }
+        }
+    }
+
+    violations
+}
+
+/// Format an actionable error or warning message when a post-boot daemon check finds required
+/// daemons disabled in a booted simulator.
+pub(crate) fn format_disabled_required_daemons_error(
+    udid: &str,
+    backend: &str,
+    violations: &[DisabledRequiredDaemon],
+) -> String {
+    let mut by_source: BTreeMap<&str, (Vec<&str>, &[String])> = BTreeMap::new();
+    for v in violations {
+        let entry = by_source
+            .entry(v.source.as_str())
+            .or_insert_with(|| (Vec::new(), v.reasons.as_slice()));
+        entry.0.push(v.daemon.as_str());
+    }
+    let detail = by_source
+        .into_iter()
+        .map(|(source, (daemons, reasons))| {
+            let reason_note = if reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", reasons.join("; "))
+            };
+            format!("{source}: {}{reason_note}", daemons.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!(
+        "simulator {udid} booted via `{backend}` has required daemon(s) disabled in launchd_sim ({detail}). \
+         Re-run with `--stock` (or `XCLOOM_SIM_NO_SLIM=1`) or keep those categories enabled in the host `sim-boot` profile / external boot command."
+    )
 }
 
 impl AppSlimPlan {
@@ -715,12 +890,7 @@ pub fn resolve_default_slim_plan(policy: &SlimPolicy) -> Result<AppSlimPlan> {
     let mut base_kept: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     for cat in SLIM_CATEGORIES {
         if !cat.default_disabled {
-            base_kept.insert(
-                cat.id,
-                vec![
-                    "default conservative policy (kept when no --for app is analyzed)".to_string(),
-                ],
-            );
+            base_kept.insert(cat.id, vec![DEFAULT_POLICY_KEEP_REASON.to_string()]);
         }
     }
     resolve_plan_from_kept_reasons(None, "default_policy", base_kept, policy, 0, 0)
@@ -823,6 +993,7 @@ pub(crate) fn resolve_plan_from_kept_reasons(
         protected_overrides_blocked: protected_overrides_blocked.into_iter().collect(),
         inspected_artifacts,
         analysis_ms,
+        truncated: false,
         requested: false,
     })
 }

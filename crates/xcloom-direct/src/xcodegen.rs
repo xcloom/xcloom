@@ -22,12 +22,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_core::config::ApplePlatform;
+use xcloom_core::fs_safe::{read_bounded_regular_bytes, BoundedReadError};
 use xcloom_core::toolchain::SemanticVersion;
 
 mod sources;
+mod spec_guard;
+pub use spec_guard::{
+    xcodegen_declared_scheme_names, xcodegen_resolve_scheme_target_hint,
+    xcodegen_resolve_scheme_testable_names, xcodegen_scheme_unsupported_inputs,
+};
+#[cfg(test)]
+#[path = "xcodegen/spec_guard_tests.rs"]
+mod spec_guard_tests;
 
 /// Hard 2 MiB upper bound on `project.yml` size enforced before parsing.
 pub const MAX_PROJECT_YML_BYTES: usize = 2 * 1024 * 1024;
+/// Hard 2 MiB upper bound on external shell script files referenced via `path:` in `project.yml`.
+pub const MAX_XCODEGEN_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Unified resolved build plan shared by `.xcodeproj` (`project.pbxproj`) and `project.yml` (XcodeGen).
 pub type PbxBuildPlan = PbxProject;
@@ -37,6 +48,8 @@ pub type PbxBuildPlan = PbxProject;
 struct RawXcodeGenSpec {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    include: Option<YamlValue>,
     #[serde(default)]
     options: RawXcodeGenOptions,
     #[serde(default)]
@@ -51,6 +64,12 @@ struct RawXcodeGenSpec {
     packages: BTreeMap<String, RawPackageSpec>,
     #[serde(default)]
     targets: BTreeMap<String, RawTargetSpec>,
+    #[serde(default)]
+    target_templates: Option<YamlValue>,
+    #[serde(default)]
+    schemes: Option<YamlValue>,
+    #[serde(default)]
+    scheme_templates: Option<YamlValue>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -64,6 +83,14 @@ struct RawXcodeGenOptions {
     deployment_target: Option<YamlValue>,
     #[serde(default)]
     default_config: Option<String>,
+    #[serde(default)]
+    pre_gen_command: Option<YamlValue>,
+    #[serde(default)]
+    post_gen_command: Option<YamlValue>,
+    /// Any additional `options:` keys not explicitly modeled above (audited fail-closed by
+    /// `spec_guard::guard_xcodegen_options`).
+    #[serde(flatten)]
+    extra: BTreeMap<String, YamlValue>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -110,6 +137,14 @@ struct RawTargetSpec {
     build_rules: Option<YamlValue>,
     #[serde(default)]
     build_tool_plugins: Option<YamlValue>,
+    #[serde(default)]
+    scheme: Option<YamlValue>,
+    #[serde(default)]
+    templates: Option<YamlValue>,
+    /// Any additional target keys not explicitly modeled above (audited fail-closed by
+    /// `spec_guard::guard_target_extra_keys`).
+    #[serde(flatten)]
+    extra: BTreeMap<String, YamlValue>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -130,6 +165,10 @@ struct RawDependencySpec {
     /// `removeHeaders` (default true): whether the embed copy drops `Headers` and `Modules`.
     #[serde(default)]
     remove_headers: Option<bool>,
+    /// Any additional dependency keys not explicitly modeled above (audited fail-closed by
+    /// `spec_guard::guard_target_dependency_extra_keys`).
+    #[serde(flatten)]
+    extra: BTreeMap<String, YamlValue>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -168,6 +207,7 @@ pub struct XcodeGenUntrustedAudit {
 }
 
 const MAX_XCODEGEN_INCLUDE_DEPTH: usize = 16;
+const MAX_XCODEGEN_TOTAL_INCLUDES: usize = 512;
 
 fn yaml_value_is_non_empty(v: &YamlValue) -> bool {
     match v {
@@ -292,6 +332,7 @@ fn audit_xcodegen_file_recursive(
     yml_path: &Path,
     repo_root: &Path,
     depth: usize,
+    total_includes: &mut usize,
     visited: &mut BTreeSet<PathBuf>,
     out: &mut XcodeGenUntrustedAudit,
 ) -> Result<()> {
@@ -301,34 +342,30 @@ fn audit_xcodegen_file_recursive(
             yml_path.display()
         );
     }
-    ensure_path_confined_to_source_root(yml_path, repo_root, "XcodeGen project.yml")?;
-    let meta = fs::symlink_metadata(yml_path)
-        .with_context(|| format!("stat XcodeGen spec {}", yml_path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing symlinked project.yml '{}'", yml_path.display());
-    }
-    if !meta.is_file() {
-        bail!("project.yml '{}' is not a regular file", yml_path.display());
-    }
-    if meta.len() > MAX_PROJECT_YML_BYTES as u64 {
+    *total_includes += 1;
+    if *total_includes > MAX_XCODEGEN_TOTAL_INCLUDES {
         bail!(
-            "refusing oversized project.yml '{}' ({} bytes > {MAX_PROJECT_YML_BYTES})",
-            yml_path.display(),
-            meta.len()
+            "project.yml include count exceeded limit ({MAX_XCODEGEN_TOTAL_INCLUDES}) at '{}'",
+            yml_path.display()
         );
     }
+    ensure_path_confined_to_source_root(yml_path, repo_root, "XcodeGen project.yml")?;
+    // Short-circuit already-visited regular files before reading, while ensuring leaf symlinks,
+    // FIFOs, directories, and out-of-root paths always flow through `read_bounded_regular_bytes`.
+    if let Ok(meta) = fs::symlink_metadata(yml_path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && let Ok(canon) = fs::canonicalize(yml_path)
+        && visited.contains(&canon)
+    {
+        return Ok(());
+    }
+    let raw_bytes =
+        read_bounded_regular_bytes(yml_path, MAX_PROJECT_YML_BYTES as u64, Some(repo_root))
+            .map_err(|err| err.into_anyhow("project.yml", yml_path, Some(repo_root), None))?;
     let canon = fs::canonicalize(yml_path).unwrap_or_else(|_| yml_path.to_path_buf());
     if !visited.insert(canon) {
         return Ok(());
-    }
-    let raw_bytes = fs::read(yml_path)
-        .with_context(|| format!("reading project.yml '{}'", yml_path.display()))?;
-    if raw_bytes.len() > MAX_PROJECT_YML_BYTES {
-        bail!(
-            "refusing oversized project.yml '{}' ({} bytes > {MAX_PROJECT_YML_BYTES})",
-            yml_path.display(),
-            raw_bytes.len()
-        );
     }
     let raw = std::str::from_utf8(&raw_bytes)
         .with_context(|| format!("non-UTF8 project.yml '{}'", yml_path.display()))?;
@@ -350,15 +387,24 @@ fn audit_xcodegen_file_recursive(
         let mut inc_paths = Vec::new();
         match inc {
             YamlValue::String(s) => inc_paths.push(s.clone()),
+            YamlValue::Object(m) => match m.get("path").and_then(|v| v.as_str()) {
+                Some(p) if !p.trim().is_empty() => inc_paths.push(p.to_string()),
+                _ => bail!(
+                    "unsupported include entry in '{}' (missing string 'path')",
+                    yml_path.display()
+                ),
+            },
             YamlValue::Array(seq) => {
                 for item in seq {
                     match item {
                         YamlValue::String(s) => inc_paths.push(s.clone()),
-                        YamlValue::Object(m) => {
-                            if let Some(p) = m.get("path").and_then(|v| v.as_str()) {
-                                inc_paths.push(p.to_string());
-                            }
-                        }
+                        YamlValue::Object(m) => match m.get("path").and_then(|v| v.as_str()) {
+                            Some(p) if !p.trim().is_empty() => inc_paths.push(p.to_string()),
+                            _ => bail!(
+                                "unsupported include entry in '{}' (missing string 'path')",
+                                yml_path.display()
+                            ),
+                        },
                         _ => bail!("unsupported include entry in '{}'", yml_path.display()),
                     }
                 }
@@ -373,8 +419,15 @@ fn audit_xcodegen_file_recursive(
                 yml_dir.join(&rel)
             };
             ensure_path_confined_to_source_root(&p, repo_root, "project.yml include")?;
-            if p.is_file() {
-                audit_xcodegen_file_recursive(&p, repo_root, depth + 1, visited, out)?;
+            if fs::symlink_metadata(&p).is_ok() {
+                audit_xcodegen_file_recursive(
+                    &p,
+                    repo_root,
+                    depth + 1,
+                    total_includes,
+                    visited,
+                    out,
+                )?;
             }
         }
     }
@@ -396,7 +449,7 @@ fn audit_xcodegen_file_recursive(
             if let Some(rel) = v.as_str().filter(|s| !s.trim().is_empty()) {
                 let p = yml_dir.join(rel);
                 ensure_path_confined_to_source_root(&p, repo_root, "project.yml configFiles")?;
-                if p.is_file() {
+                if fs::symlink_metadata(&p).is_ok() {
                     out.config_files.push(p);
                 }
             }
@@ -420,19 +473,23 @@ fn audit_xcodegen_file_recursive(
         }
     }
 
-    // 5. `targets` and `targetTemplates`
-    for targets_key in ["targets", "targetTemplates"] {
+    // 5. `targets`, `targetTemplates`, and `aggregateTargets`
+    for targets_key in ["targets", "targetTemplates", "aggregateTargets"] {
         if let Some(tmap) = root_map.get(targets_key).and_then(|v| v.as_object()) {
             for (tname, tv) in tmap {
                 let Some(tdict) = tv.as_object() else {
                     continue;
                 };
                 for forbidden in [
+                    "buildScripts",
                     "preBuildScripts",
+                    "prebuildScripts",
                     "postCompileScripts",
                     "postBuildScripts",
+                    "postbuildScripts",
                     "buildRules",
                     "buildToolPlugins",
+                    "legacy",
                 ] {
                     if let Some(v) = tdict.get(forbidden)
                         && yaml_value_is_non_empty(v)
@@ -458,7 +515,7 @@ fn audit_xcodegen_file_recursive(
                                 repo_root,
                                 "project.yml target configFiles",
                             )?;
-                            if p.is_file() {
+                            if fs::symlink_metadata(&p).is_ok() {
                                 out.config_files.push(p);
                             }
                         }
@@ -494,8 +551,16 @@ pub fn audit_xcodegen_for_untrusted_pr(
     repo_root: &Path,
 ) -> Result<XcodeGenUntrustedAudit> {
     let mut visited = BTreeSet::new();
+    let mut total_includes = 0usize;
     let mut audit = XcodeGenUntrustedAudit::default();
-    audit_xcodegen_file_recursive(yml_path, repo_root, 0, &mut visited, &mut audit)?;
+    audit_xcodegen_file_recursive(
+        yml_path,
+        repo_root,
+        0,
+        &mut total_includes,
+        &mut visited,
+        &mut audit,
+    )?;
     Ok(audit)
 }
 
@@ -504,33 +569,28 @@ pub fn parse_xcodegen_file(
     configuration: &str,
     sdk_version: Option<&str>,
 ) -> Result<PbxBuildPlan> {
-    let meta = fs::symlink_metadata(yml_path)
-        .with_context(|| format!("stat XcodeGen spec {}", yml_path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "refusing symlinked project.yml '{}' (symlinks are disallowed for XcodeGen specs)",
-            yml_path.display()
-        );
-    }
-    if !meta.is_file() {
-        bail!("project.yml '{}' is not a regular file", yml_path.display());
-    }
-    if meta.len() > MAX_PROJECT_YML_BYTES as u64 {
-        bail!(
-            "project.yml '{}' is {} bytes, exceeding MAX_PROJECT_YML_BYTES ({} bytes)",
-            yml_path.display(),
-            meta.len(),
-            MAX_PROJECT_YML_BYTES
-        );
-    }
-    let raw =
-        fs::read_to_string(yml_path).with_context(|| format!("reading {}", yml_path.display()))?;
+    let raw_bytes = read_bounded_regular_bytes(yml_path, MAX_PROJECT_YML_BYTES as u64, None)
+        .map_err(|err| {
+            let ctx = matches!(err, BoundedReadError::TooLarge { .. })
+                .then_some("(MAX_PROJECT_YML_BYTES)");
+            err.into_anyhow("project.yml", yml_path, None, ctx)
+        })?;
+    let raw = String::from_utf8(raw_bytes)
+        .with_context(|| format!("non-UTF8 project.yml '{}'", yml_path.display()))?;
     let source_root = yml_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    parse_xcodegen_str(&raw, &source_root, yml_path, configuration, sdk_version)
+    let installed_xcodegen = spec_guard::probe_installed_xcodegen_version();
+    parse_xcodegen_str_with_installed_xcodegen_version(
+        &raw,
+        &source_root,
+        yml_path,
+        configuration,
+        sdk_version,
+        installed_xcodegen,
+    )
 }
 
 /// Parse `project.yml` text under a tight [`serde_saphyr::Budget`] (at most
@@ -577,13 +637,31 @@ fn reject_aliases_inside_anchors(raw_yml: &str) -> Result<()> {
 }
 
 /// Parse an in-memory `project.yml` string (enforcing `MAX_PROJECT_YML_BYTES` before parsing)
-/// and lower it directly into a [`PbxBuildPlan`].
+/// and lower it directly into a [`PbxBuildPlan`]. Pure (never probes the host `xcodegen` binary).
 pub fn parse_xcodegen_str(
     raw_yml: &str,
     source_root: &Path,
     yml_path: &Path,
     configuration: &str,
     sdk_version: Option<&str>,
+) -> Result<PbxBuildPlan> {
+    parse_xcodegen_str_with_installed_xcodegen_version(
+        raw_yml,
+        source_root,
+        yml_path,
+        configuration,
+        sdk_version,
+        None,
+    )
+}
+
+fn parse_xcodegen_str_with_installed_xcodegen_version(
+    raw_yml: &str,
+    source_root: &Path,
+    yml_path: &Path,
+    configuration: &str,
+    sdk_version: Option<&str>,
+    installed_xcodegen_version: Option<&str>,
 ) -> Result<PbxBuildPlan> {
     if raw_yml.len() > MAX_PROJECT_YML_BYTES {
         bail!(
@@ -595,7 +673,18 @@ pub fn parse_xcodegen_str(
     let spec: RawXcodeGenSpec = parse_project_yml(raw_yml)
         .with_context(|| format!("parsing XcodeGen YAML {}", yml_path.display()))?;
 
+    let mut early_include_issues: Vec<UnsupportedInput> = Vec::new();
+    spec_guard::guard_xcodegen_include(spec.include.as_ref(), &mut early_include_issues);
     if spec.targets.is_empty() {
+        if let Some(inc_issue) = early_include_issues.first() {
+            return Err(
+                crate::unsupported::DirectUnsupportedError::prefixed(format!(
+                    "unsupported direct-engine build rule [{}]: {}",
+                    inc_issue.category, inc_issue.item
+                ))
+                .into(),
+            );
+        }
         bail!("project.yml '{}' declares zero targets", yml_path.display());
     }
 
@@ -661,7 +750,7 @@ pub fn parse_xcodegen_str(
             source_root,
             "project.yml project configFiles",
         )?;
-        if xc_path.is_file() {
+        if fs::symlink_metadata(&xc_path).is_ok() {
             proj_xcconfig.push_xcconfig_file(&xc_path, source_root)?;
         }
     }
@@ -695,11 +784,32 @@ pub fn parse_xcodegen_str(
 
     // 3. Lower each target into `ResolvedPbxTarget`
     let mut lowered_targets = Vec::with_capacity(spec.targets.len());
-    let mut unsupported_inputs: Vec<UnsupportedInput> = Vec::new();
+    let mut unsupported_inputs: Vec<UnsupportedInput> = early_include_issues;
+    spec_guard::guard_xcodegen_options(
+        &spec.options,
+        installed_xcodegen_version,
+        &mut unsupported_inputs,
+    );
+    spec_guard::guard_xcodegen_templates(
+        spec.scheme_templates.as_ref(),
+        spec.target_templates.as_ref(),
+        &mut unsupported_inputs,
+    );
     if source_root.join("Podfile").is_file() {
         unsupported_inputs.push(UnsupportedInput::new("cocoapods", None, "Podfile"));
     }
     for (tname, tspec) in &spec.targets {
+        spec_guard::guard_target_templates(
+            tname,
+            tspec.templates.as_ref(),
+            &mut unsupported_inputs,
+        );
+        spec_guard::guard_target_extra_keys(tname, &tspec.extra, &mut unsupported_inputs);
+        spec_guard::guard_target_dependency_extra_keys(
+            tname,
+            &tspec.dependencies,
+            &mut unsupported_inputs,
+        );
         ensure_safe_bundle_leaf_name(tname, "project.yml target name")?;
         let tid = target_id_by_name[tname].clone();
         let product_type = normalize_xcodegen_product_type(&tspec.target_type);
@@ -716,7 +826,7 @@ pub fn parse_xcodegen_str(
                 source_root,
                 "project.yml target configFiles",
             )?;
-            if xc_path.is_file() {
+            if fs::symlink_metadata(&xc_path).is_ok() {
                 tgt_xcconfig.push_xcconfig_file(&xc_path, source_root)?;
             }
         }
@@ -967,7 +1077,7 @@ pub fn parse_xcodegen_str(
 
         // Collect scripts, sources, headers, and resources
         let mut files = crate::pbxproj_build::TargetFiles::new(
-            crate::pbxproj_build::SourceFileFilter::from_settings(&settings)
+            crate::pbxproj_build::SourceFileFilter::from_settings_pure(&settings)
                 .ok()
                 .flatten(),
         );
@@ -1283,6 +1393,8 @@ pub fn parse_xcodegen_str(
             dep_embed_subdirs: BTreeMap::new(),
             dep_keep_headers,
             swift_package_products,
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: settings,
             settings_diagnostics,
         };
@@ -1307,6 +1419,7 @@ pub fn parse_xcodegen_str(
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations,
+        test_target_ids: BTreeMap::new(),
     })
 }
 
@@ -1677,8 +1790,14 @@ fn parse_xcodegen_script_phases(
         {
             let sp = resolve_rel_path(source_root, rel_script);
             ensure_path_confined_to_source_root(&sp, source_root, "project.yml script path")?;
-            fs::read_to_string(&sp)
-                .with_context(|| format!("reading script '{}' in project.yml", sp.display()))?
+            let bytes = read_bounded_regular_bytes(
+                &sp,
+                MAX_XCODEGEN_SCRIPT_BYTES as u64,
+                Some(source_root),
+            )
+            .map_err(|err| err.into_anyhow("project.yml script", &sp, Some(source_root), None))?;
+            String::from_utf8(bytes)
+                .with_context(|| format!("non-UTF8 script '{}' in project.yml", sp.display()))?
         } else {
             String::new()
         };
@@ -2872,6 +2991,240 @@ targets:
                 "expected bad project.yml to fail validation:\n{bad_yml}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xcodegen_audit_and_parse_refuse_fifo_symlink_and_oversized_specs_and_includes() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+        use xcloom_test_support::{hang_guard, mkfifo};
+
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Valid normal project.yml + included YAML passes.
+        fs::write(
+            repo.join("sub.yml"),
+            "settings:\n  SWIFT_VERSION: \"6.0\"\n",
+        )
+        .unwrap();
+        let good = repo.join("project.yml");
+        fs::write(
+            &good,
+            "name: Good\ninclude:\n  - sub.yml\ntargets:\n  App:\n    type: application\n    platform: iOS\n",
+        )
+        .unwrap();
+        let audit = audit_xcodegen_for_untrusted_pr(&good, &repo).unwrap();
+        assert!(audit.forbidden_features.is_empty());
+        assert!(parse_xcodegen_file(&good, "Release", None).is_ok());
+
+        // 2. FIFO at root project.yml fails immediately in both audit and parse.
+        let fifo_yml = repo.join("fifo.yml");
+        mkfifo(&fifo_yml);
+        let (fy, rp) = (fifo_yml.clone(), repo.clone());
+        let err_audit = hang_guard(
+            Duration::from_secs(30),
+            "audit_xcodegen_for_untrusted_pr on FIFO",
+            move || audit_xcodegen_for_untrusted_pr(&fy, &rp).map_err(|e| format!("{e:#}")),
+        )
+        .unwrap_err();
+        assert!(
+            err_audit.contains("refusing non-regular project.yml"),
+            "{err_audit}"
+        );
+
+        let fy2 = fifo_yml.clone();
+        let err_parse = hang_guard(
+            Duration::from_secs(30),
+            "parse_xcodegen_file on FIFO",
+            move || parse_xcodegen_file(&fy2, "Release", None).map_err(|e| format!("{e:#}")),
+        )
+        .unwrap_err();
+        assert!(
+            err_parse.contains("refusing non-regular project.yml"),
+            "{err_parse}"
+        );
+
+        // 3. FIFO at `include:` target fails immediately in audit_xcodegen_for_untrusted_pr.
+        let inc_fifo_yml = repo.join("inc_fifo.yml");
+        fs::write(&inc_fifo_yml, "name: IncFifo\ninclude:\n  - fifo.yml\n").unwrap();
+        let (ifp, rp2) = (inc_fifo_yml.clone(), repo.clone());
+        let err_inc = hang_guard(
+            Duration::from_secs(30),
+            "audit_xcodegen_for_untrusted_pr on included FIFO",
+            move || audit_xcodegen_for_untrusted_pr(&ifp, &rp2).map_err(|e| format!("{e:#}")),
+        )
+        .unwrap_err();
+        assert!(
+            err_inc.contains("refusing non-regular project.yml"),
+            "{err_inc}"
+        );
+
+        // 4. FIFO at `configFiles` is surfaced by audit AND refused immediately by parse_xcodegen_file
+        //    (not silently skipped by `is_file()`).
+        let cfg_fifo = repo.join("cfg_fifo.xcconfig");
+        mkfifo(&cfg_fifo);
+        let with_cfg_fifo = repo.join("with_cfg_fifo.yml");
+        fs::write(
+            &with_cfg_fifo,
+            "name: CfgFifo\nconfigFiles:\n  Release: cfg_fifo.xcconfig\ntargets:\n  App:\n    type: application\n    platform: iOS\n",
+        )
+        .unwrap();
+        let (wcf, rp_cfg) = (with_cfg_fifo.clone(), repo.clone());
+        let cfg_audit = hang_guard(
+            Duration::from_secs(30),
+            "audit_xcodegen_for_untrusted_pr on configFiles FIFO",
+            move || audit_xcodegen_for_untrusted_pr(&wcf, &rp_cfg).unwrap(),
+        );
+        assert_eq!(cfg_audit.config_files, vec![cfg_fifo.clone()]);
+
+        let wcf_parse = with_cfg_fifo.clone();
+        let cfg_parse_err = hang_guard(
+            Duration::from_secs(30),
+            "parse_xcodegen_file on configFiles FIFO",
+            move || parse_xcodegen_file(&wcf_parse, "Release", None).map_err(|e| format!("{e:#}")),
+        )
+        .unwrap_err();
+        assert!(
+            cfg_parse_err.contains("refusing non-regular .xcconfig"),
+            "{cfg_parse_err}"
+        );
+
+        // Target-level `configFiles` pointing to a directory or symlink also fails closed in
+        // `parse_xcodegen_file`, while a genuinely missing optional config file is skipped.
+        let cfg_dir = repo.join("cfg_dir.xcconfig");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let with_tgt_dir_cfg = repo.join("with_tgt_dir_cfg.yml");
+        fs::write(
+            &with_tgt_dir_cfg,
+            "name: TgtDirCfg\ntargets:\n  App:\n    type: application\n    platform: iOS\n    configFiles:\n      Release: cfg_dir.xcconfig\n",
+        )
+        .unwrap();
+        let tgt_dir_err = format!(
+            "{:#}",
+            parse_xcodegen_file(&with_tgt_dir_cfg, "Release", None).unwrap_err()
+        );
+        assert!(
+            tgt_dir_err.contains("refusing non-regular .xcconfig"),
+            "{tgt_dir_err}"
+        );
+
+        let with_missing_cfg = repo.join("with_missing_cfg.yml");
+        fs::write(
+            &with_missing_cfg,
+            "name: MissingCfg\nconfigFiles:\n  Release: DoesNotExist.xcconfig\ntargets:\n  App:\n    type: application\n    platform: iOS\n",
+        )
+        .unwrap();
+        assert!(parse_xcodegen_file(&with_missing_cfg, "Release", None).is_ok());
+
+        // 5. In-root leaf symlink at project.yml and at `include:` is refused — even when the
+        //    leaf symlink targets an already-visited file!
+        let sym_yml = repo.join("sym.yml");
+        symlink(&good, &sym_yml).unwrap();
+        let sym_err = format!(
+            "{:#}",
+            audit_xcodegen_for_untrusted_pr(&sym_yml, &repo).unwrap_err()
+        );
+        assert!(
+            sym_err.contains("refusing symlinked project.yml"),
+            "{sym_err}"
+        );
+
+        let inc_sym = repo.join("inc_sym.yml");
+        fs::write(&inc_sym, "name: IncSym\ninclude:\n  - sym.yml\n").unwrap();
+        let inc_sym_err = format!(
+            "{:#}",
+            audit_xcodegen_for_untrusted_pr(&inc_sym, &repo).unwrap_err()
+        );
+        assert!(
+            inc_sym_err.contains("refusing symlinked project.yml"),
+            "{inc_sym_err}"
+        );
+
+        let self_sym_root = repo.join("self_sym_root.yml");
+        let self_sym_link = repo.join("self_sym_link.yml");
+        fs::write(
+            &self_sym_root,
+            "name: SelfSym\ninclude:\n  - self_sym_link.yml\n",
+        )
+        .unwrap();
+        symlink(&self_sym_root, &self_sym_link).unwrap();
+        let self_sym_err = format!(
+            "{:#}",
+            audit_xcodegen_for_untrusted_pr(&self_sym_root, &repo).unwrap_err()
+        );
+        assert!(
+            self_sym_err.contains("refusing symlinked project.yml"),
+            "leaf symlink to already-visited file must still be refused: {self_sym_err}"
+        );
+
+        // 6. Pre-read deduplication handles repeated/cyclic includes cleanly, while exceeding
+        //    `MAX_XCODEGEN_TOTAL_INCLUDES` fails closed immediately.
+        let self_inc = repo.join("self_inc.yml");
+        fs::write(
+            &self_inc,
+            "name: SelfInc\ninclude:\n  - self_inc.yml\n  - sub.yml\n  - sub.yml\n",
+        )
+        .unwrap();
+        audit_xcodegen_for_untrusted_pr(&self_inc, &repo).unwrap();
+
+        let mut flood = String::from("name: Flood\ninclude:\n");
+        for _ in 0..=MAX_XCODEGEN_TOTAL_INCLUDES {
+            flood.push_str("  - sub.yml\n");
+        }
+        let flood_yml = repo.join("flood.yml");
+        fs::write(&flood_yml, flood).unwrap();
+        let flood_err = format!(
+            "{:#}",
+            audit_xcodegen_for_untrusted_pr(&flood_yml, &repo).unwrap_err()
+        );
+        assert!(
+            flood_err.contains("include count exceeded limit"),
+            "{flood_err}"
+        );
+
+        // 7. Oversized (> MAX_PROJECT_YML_BYTES) sparse file is refused before reading.
+        let big_yml = repo.join("big.yml");
+        let f = fs::File::create(&big_yml).unwrap();
+        f.set_len((MAX_PROJECT_YML_BYTES as u64) + 1).unwrap();
+        let big_err = format!(
+            "{:#}",
+            audit_xcodegen_for_untrusted_pr(&big_yml, &repo).unwrap_err()
+        );
+        assert!(
+            big_err.contains("refusing oversized project.yml"),
+            "{big_err}"
+        );
+
+        // 8. FIFO at preBuildScripts `path:` fails immediately in parse_xcodegen_file.
+        let script_fifo = repo.join("script_fifo.sh");
+        mkfifo(&script_fifo);
+        let script_yml = repo.join("script_fifo.yml");
+        fs::write(
+            &script_yml,
+            "name: ScriptFifo\ntargets:\n  App:\n    type: application\n    platform: iOS\n    preBuildScripts:\n      - name: Run\n        path: script_fifo.sh\n",
+        )
+        .unwrap();
+        let sy = script_yml.clone();
+        let err_script = hang_guard(
+            Duration::from_secs(30),
+            "parse_xcodegen_file on script FIFO",
+            move || parse_xcodegen_file(&sy, "Release", None).map_err(|e| format!("{e:#}")),
+        )
+        .unwrap_err();
+        assert!(
+            err_script.contains("refusing non-regular project.yml script"),
+            "{err_script}"
+        );
+
+        // 9. Out-of-root regular file reached through a symlinked directory is refused.
+        fs::write(outside.join("ext.yml"), "name: Ext\n").unwrap();
+        symlink(&outside, repo.join("ext_dir")).unwrap();
+        assert!(audit_xcodegen_for_untrusted_pr(&repo.join("ext_dir/ext.yml"), &repo).is_err());
     }
 
     proptest! {

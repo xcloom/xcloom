@@ -9,11 +9,10 @@ use super::{constant_time_eq_bytes, fingerprints_match, tunnel_key_fingerprint, 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use p256::elliptic_curve::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,8 +66,7 @@ pub fn resolve_default_trusted_devices_path(
 }
 
 struct PrivateFileLock {
-    #[cfg(unix)]
-    file: fs::File,
+    _lock: crate::fs_safe::LockedFile,
 }
 
 impl PrivateFileLock {
@@ -96,31 +94,9 @@ impl PrivateFileLock {
         let file = opts
             .open(&lock_path)
             .with_context(|| format!("opening lockfile '{}'", lock_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("acquiring flock on '{}'", lock_path.display()));
-            }
-            Ok(Self { file })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-            Ok(Self {})
-        }
-    }
-}
-
-impl Drop for PrivateFileLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        }
+        let lock = crate::fs_safe::LockedFile::lock_exclusive(file)
+            .with_context(|| format!("acquiring exclusive lock on '{}'", lock_path.display()))?;
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -134,51 +110,7 @@ fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
 }
 
 fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    ensure_not_symlink(path, "tunnel identity/trust file")?;
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tunnel.json");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(&tmp)
-        .with_context(|| format!("creating temp private file '{}'", tmp.display()))?;
-    f.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    crate::fs_safe::sync_to_disk(&f)
-        .with_context(|| format!("fsyncing temp private file '{}'", tmp.display()))?;
-    drop(f);
-
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("renaming private file to '{}'", path.display()));
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(df) = fs::File::open(parent)
-    {
-        let _ = crate::fs_safe::sync_to_disk(&df);
-    }
-    Ok(())
+    crate::fs_safe::write_private_bytes_atomic(path, bytes, "tunnel identity/trust file")
 }
 
 fn now_unix_secs() -> u64 {
@@ -236,11 +168,13 @@ impl fmt::Debug for HostTunnelIdentity {
 }
 
 impl HostTunnelIdentity {
-    /// Generate a fresh P-256 host identity using `OsRng`.
+    /// Generate a fresh P-256 host identity using `SysRng`.
     pub fn generate() -> Self {
         loop {
             let mut raw = Zeroizing::new([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(raw.as_mut());
+            rand::rngs::SysRng
+                .try_fill_bytes(raw.as_mut())
+                .expect("OS CSPRNG failed");
             if let Ok(identity) = Self::from_scalar_bytes(*raw, now_unix_secs()) {
                 return identity;
             }

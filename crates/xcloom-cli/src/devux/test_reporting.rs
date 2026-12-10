@@ -107,6 +107,7 @@ pub(crate) fn apply_authoritative(rep: &mut StructuredTestReport, run: Authorita
             file: f.file.clone(),
             line: f.line,
             message: f.message.clone(),
+            label: None,
         });
     }
 
@@ -164,6 +165,7 @@ pub(crate) fn apply_direct_results(
     run: &crate::test_extras_cli::DirectSuiteRun,
     artifacts: TestRunArtifacts,
 ) {
+    rep.host_launch = run.host_launch.clone();
     if run.event_streams.is_empty() || run.swift_testing_without_stream {
         rep.completeness.artifacts = Some(artifacts);
         return;
@@ -268,12 +270,14 @@ fn failure_entry(id: &str, case: &CaseResult) -> TestFailureEntry {
             file: f.file.clone(),
             line: f.line,
             message: f.message.clone(),
+            label: None,
         },
         None => TestFailureEntry {
             test_case: id.to_string(),
             file: None,
             line: None,
             message: "failed".to_string(),
+            label: None,
         },
     }
 }

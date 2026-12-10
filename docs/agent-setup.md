@@ -336,9 +336,10 @@ xcloom preview --live --json
 
 ## 6. Anonymous Telemetry
 
-- Telemetry is on by default on interactive machines and off in CI. The first run sends nothing and prints a one-line notice on `stderr` (not with `--json` or MCP stdio).
-- Events carry only allowlisted fields (command name, build mode and timings, exit and error code, OS, Xcode major version); never source code, paths, project names, credentials, or raw `stderr`. Full field list: [docs/telemetry.md](https://github.com/xcloom/xcloom/blob/main/docs/telemetry.md).
-- Turn it off with `xcloom telemetry off`, `DO_NOT_TRACK=1`, or `XCLOOM_NO_TELEMETRY=1`; `xcloom telemetry status` shows the state without writing anything.
+- Telemetry is off by default (opt-in) on both interactive machines and CI. Fresh installs send zero events, print no `stderr` banner, and write no `~/.config/xcloom/telemetry.json`.
+- Events are sent only when explicitly opted in via `xcloom telemetry on` or `XCLOOM_TELEMETRY=1`, and carry only allowlisted fields (command name, build mode and timings, exit and error code, OS, Xcode major version); never source code, paths, project names, credentials, or raw `stderr`. Full field list: [docs/telemetry.md](https://github.com/xcloom/xcloom/blob/main/docs/telemetry.md).
+- Disable controls (`xcloom telemetry off`, `DO_NOT_TRACK=1`, `XCLOOM_NO_TELEMETRY=1`, and CI environment variables) unconditionally override opt-in; `xcloom telemetry status` shows the state without writing anything.
+- To investigate Direct Engine fallbacks locally without enabling telemetry, run `xcloom verify parity --redact-report <file>`.
 
 ## 7. Agent Rules of Thumb
 
@@ -347,7 +348,7 @@ xcloom preview --live --json
 - Use `xcloom explain <file> --json` (or pipe output to `xcloom explain --stdin --json`) or read structured `diagnostics` in build JSON instead of grepping raw `xcodebuild` output.
 - Always shut down simulators you booted (`xcloom sim shutdown <UDID>`) when a verification pass completes on a shared machine.
 - Never pass `--allow-asc-writes` unless the user explicitly asked to mutate App Store Connect certificates, profiles, or TestFlight uploads.
-- Respect the user's telemetry preference; if the user asks to disable telemetry, run `xcloom telemetry off` or set `DO_NOT_TRACK=1`.
+- Respect the user's telemetry preference; never enable telemetry unless asked, and if the user asks to disable it, run `xcloom telemetry off` or set `DO_NOT_TRACK=1`.
 
 ## 8. Upgrade and Uninstall
 

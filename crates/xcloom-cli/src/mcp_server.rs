@@ -30,8 +30,7 @@ pub(crate) fn normalize_tool_args_for_test(tool: &str, args: Value) -> Result<Va
 use crate::sim_screenshot_cli::run_mcp_sim_screenshot;
 use crate::with_optional_tunnel;
 use crate::{
-    build_provision_options, car_compile_json, execute_order_profile_value, format_summary,
-    run_build_flow, BuildArgs, Cli,
+    car_compile_json, execute_order_profile_value, format_summary, run_build_flow, BuildArgs, Cli,
 };
 use anyhow::{bail, Result};
 use clap::{CommandFactory, Subcommand};
@@ -857,6 +856,7 @@ pub(crate) fn build_args_from_mcp(args_obj: &Value) -> Result<BuildArgs> {
         chain,
         extension_profile,
         adhoc_inspect: opt_bool("adhoc_inspect")?.unwrap_or(false),
+        hot_ready: opt_bool("hot_ready")?.unwrap_or(false),
         untrusted_pr: opt_bool("untrusted_pr")?.unwrap_or(false),
         cloned_source_packages_dir,
         out,
@@ -1012,6 +1012,7 @@ async fn dispatch_mcp_tool_call_with_cancel(
         // an agent ships only committed sources even if that check is bypassed.
         if name == "xcloom_testflight" {
             bargs.dirty = false;
+            bargs.hot_ready = false;
         }
         let mut r = run_build_flow(&bargs, mode).await?;
         if bargs.explain_cache
@@ -1090,8 +1091,6 @@ async fn dispatch_mcp_tool_call_with_cancel(
         }
         Ok(serde_json::to_string_pretty(&v)?)
     } else if name == "xcloom_provision" {
-        let creds = AscCredentials::discover_local()
-            .ok_or_else(|| anyhow::anyhow!("missing local ~/.appstoreconnect credentials"))?;
         let bundle_ids: Vec<String> = args_obj["bundle_ids"]
             .as_array()
             .map(|a| {
@@ -1100,6 +1099,26 @@ async fn dispatch_mcp_tool_call_with_cancel(
                     .collect()
             })
             .unwrap_or_default();
+        let dev_for = args_obj["dev_for"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let scheme = args_obj["scheme"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let bundle_id_suffix = args_obj["bundle_id_suffix"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let profile_type = args_obj["profile_type"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let devices: Vec<String> = args_obj["devices"]
             .as_array()
             .map(|a| {
@@ -1128,44 +1147,65 @@ async fn dispatch_mcp_tool_call_with_cancel(
             .filter(|s| !s.is_empty())
             .map(|s| vec![PathBuf::from(s)])
             .unwrap_or_default();
-        let prov_opts = build_provision_options(
-            bundle_ids,
-            args_obj["profile_type"].as_str().unwrap_or("ios-app-store"),
-            args_obj["cert_type"].as_str(),
-            args_obj["team_id"].as_str().map(String::from),
-            devices,
-            ent_specs,
-            args_obj["revoke_expired"].as_bool().unwrap_or(false),
-            args_obj["revoke_certificate_ids"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            keys,
-            p12s,
-            args_obj["p12_password"].as_str().map(String::from),
-            args_obj["p12_password_env"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("XCLOOM_P12_PASSWORD"),
-            args_obj["cache_dir"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-            args_obj["force_refresh"].as_bool().unwrap_or(false),
+        let resolved = crate::sign_asc_cli::resolve_provision_inputs(
+            crate::sign_asc_cli::ProvisionInputParams {
+                bundle_ids,
+                dev_for,
+                scheme,
+                bundle_id_suffix,
+                profile_type,
+                cert_type: args_obj["cert_type"].as_str().map(String::from),
+                team_id: args_obj["team_id"].as_str().map(String::from),
+                devices,
+                entitlements: ent_specs,
+                revoke_expired: args_obj["revoke_expired"].as_bool().unwrap_or(false),
+                revoke_certificates: args_obj["revoke_certificate_ids"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                keys,
+                p12s,
+                p12_password: args_obj["p12_password"].as_str().map(String::from),
+                p12_password_env: args_obj["p12_password_env"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("XCLOOM_P12_PASSWORD")
+                    .to_string(),
+                cache_dir: args_obj["cache_dir"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from),
+                force_refresh: args_obj["force_refresh"].as_bool().unwrap_or(false),
+                has_asc_api_credentials: true,
+                is_mcp: true,
+            },
         )?;
+        let creds = AscCredentials::discover_local().ok_or_else(|| {
+            crate::sign_asc_cli::missing_asc_credentials_error(resolved.dev_discovery.as_ref())
+        })?;
         let client = AscUploadClient::new(creds, None, 4)?;
         if args_obj["dry_run"].as_bool().unwrap_or(false) {
-            let plan = client.plan_signing_assets(&prov_opts).await?;
+            let mut plan = client.plan_signing_assets(&resolved.prov_opts).await?;
+            if let Some(ref disc) = resolved.dev_discovery {
+                plan.warnings.extend(disc.warnings.iter().cloned());
+            }
+            plan.dev_discovery = resolved.dev_discovery;
+            plan.manual_checklist = resolved.manual_checklist;
             return Ok(serde_json::to_string_pretty(&plan)?);
         }
-        let assets = client
-            .ensure_signing_assets_with_options(&prov_opts)
+        let mut assets = client
+            .ensure_signing_assets_with_options(&resolved.prov_opts)
             .await?;
+        if let Some(ref disc) = resolved.dev_discovery {
+            assets.warnings.extend(disc.warnings.iter().cloned());
+        }
+        assets.dev_discovery = resolved.dev_discovery;
+        assets.manual_checklist = resolved.manual_checklist;
         Ok(serde_json::to_string_pretty(&assets)?)
     } else if name == "xcloom_linux_build" {
         #[cfg(feature = "linux-cross")]

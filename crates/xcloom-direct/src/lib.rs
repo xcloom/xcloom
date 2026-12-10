@@ -18,6 +18,7 @@ pub mod xcconfig;
 pub mod xcframework;
 pub mod xcodegen;
 pub mod xcscheme;
+pub mod xctestplan;
 pub mod xcworkspace;
 
 /// True when `XCLOOM_DIRECT_PROFILE` is set in the process environment.
@@ -32,32 +33,57 @@ pub use affected_tests::{
 };
 pub use bsp::{run_bsp_io, run_bsp_stdio, BspServer};
 pub use direct_macos::{
-    bake_prebaked_sdk_pcm_cache, build_direct_hot_dylib, build_macos_direct,
-    build_macos_direct_tests, canonicalize_module_cache_path, commit_hot_index_additions,
-    compute_actool_cache_key, compute_link_cache_key, compute_swift_target_cache_key,
-    default_global_direct_cas_dir, developer_dir_has_mapc, direct_no_cache_env_enabled,
+    apply_target_resource_hot_routing, bake_prebaked_sdk_pcm_cache, build_direct_hot_dylib,
+    build_incremental_resource_patch_for_direct_target, build_macos_direct,
+    build_macos_direct_tests, candidate_direct_work_dirs, canonicalize_module_cache_path,
+    classify_setting_ownership, commit_hot_index_additions, compute_actool_cache_key,
+    compute_link_cache_key, compute_swift_target_cache_key, contains_vfsoverlay_arg,
+    default_global_direct_cas_dir, developer_dir_has_mapc, direct_build_work_dir,
+    direct_no_cache_env_enabled, discover_direct_hot_work_dir_for_platform,
+    discover_direct_work_dir, emit_content_addressed_vfsoverlay, emit_stable_vfsoverlay,
     filter_first_path_segment, filter_matches_target_aliases, filter_unmatched_target_label,
-    format_swift_testing_filter_regex, looks_like_swift_testing_id, macos_direct_target_triple,
-    macos_direct_target_triple_for_arch, preflight_direct_macos_eligibility,
-    preflight_direct_macos_eligibility_with_cache,
+    format_swift_testing_filter_regex, hot_index_matches_platform, inspect_direct_parity_preflight,
+    is_xcloom_managed_vfsoverlay_path, looks_like_swift_testing_id, macos_direct_target_triple,
+    macos_direct_target_triple_for_arch, materialize_routed_generated_asset_symbols,
+    materialize_transformed_swift_file, merge_vfsoverlay_into_xcodebuild_args,
+    module_resource_shim_supported_for_target, normalize_xcloom_vfsoverlay_argv,
+    plan_and_build_direct_resource_patch, postprocess_generated_asset_symbols_source,
+    preflight_direct_macos_eligibility, preflight_direct_macos_eligibility_with_cache,
     preflight_direct_macos_eligibility_with_developer_dir, preflight_direct_macos_test_eligibility,
     preflight_direct_macos_test_eligibility_with_filters,
-    preflight_direct_macos_test_eligibility_with_specs, probe_host_macos_product_version,
-    probe_macos_direct_toolchain, resolve_prebaked_pcm_root, resolve_shared_module_cache_dir,
-    resolve_shared_module_cache_dir_with_override, resolve_trusted_project_confine_root,
-    run_direct_macos_xctest, swift_testing_event_stream_args, try_seed_prebaked_sdk_pcm_cache,
+    preflight_direct_macos_test_eligibility_with_specs, prepare_module_resource_routing_shim,
+    prepare_repo_source_tags_vfsoverlay, prepare_repo_source_tags_vfsoverlay_for_variant,
+    probe_host_macos_product_version, probe_macos_direct_toolchain, read_hot_index_json,
+    render_module_resource_routing_shim, resolve_dev_layout_from_env, resolve_prebaked_pcm_root,
+    resolve_shared_module_cache_dir, resolve_shared_module_cache_dir_with_override,
+    resolve_trusted_project_confine_root, resource_hot_disabled_by_env, resource_hot_routing_gate,
+    run_direct_macos_xctest, strip_vfsoverlay_argv, strip_xcloom_vfsoverlay_argv,
+    swift_testing_event_stream_args, swift_version_at_least, try_seed_prebaked_sdk_pcm_cache,
     try_seed_prebaked_sdk_pcm_cache_from_root, validate_local_build_configuration,
-    BuiltDirectTestBundle, DirectAutoPreflight, DirectBuildTarget, DirectHotIndex,
-    DirectHotPatchOptions, DirectHotPatchResult, DirectHotTargetEntry, DirectInvalidInputError,
-    DirectInvalidInputKind, DirectProgressCounters, DirectProgressSnapshot, DirectTestFilterSpec,
-    DirectXctestRunResult, HotIndexAddition, HotPatchStage, HotRunControl, MacosDirectBuildOptions,
-    MacosDirectBuildResult, MacosDirectPhaseTimingsMs, MacosDirectTestBuildOptions,
-    MacosDirectTestBuildResult, MacosDirectToolchain, PrebakedPcmManifest, PrebakedPcmSeedOutcome,
-    PrebakedPcmSpec, DEFAULT_PREBAKED_PCM_DIR, PREBAKED_PCM_MANIFEST_SCHEMA_VERSION,
-    SDK_DEFAULT_DEPLOYMENT_TARGET_WARNING, SWIFT_TESTING_IN_XCTEST_ENV,
-    SWIFT_TESTING_NO_MATCH_EXIT_CODE, XCLOOM_DIRECT_NO_CACHE_ENV, XCLOOM_PREBAKED_PCM_DIR_ENV,
-    XCLOOM_SHARED_MODULE_CACHE_PATH_ENV, XCLOOM_ST_EVENT_STREAM_ENV, XCLOOM_ST_FILTERS_ENV,
-    XCLOOM_TEST_BUNDLE_PATH_ENV,
+    xcspec_option_type_map, BaselineHostImage, BuildVariant, BuildVariantId, BuiltDirectTestBundle,
+    DevLayout, DirectAlwaysRunScriptPhase, DirectAutoPreflight, DirectBuildTarget, DirectHotIndex,
+    DirectHotPatchOptions, DirectHotPatchResult, DirectHotResourceTargetMeta, DirectHotTargetEntry,
+    DirectIncrementalResourcePatchOptions, DirectInvalidInputError, DirectInvalidInputKind,
+    DirectParityInspectReport, DirectParityInspectRequest, DirectProgressCounters,
+    DirectProgressSnapshot, DirectResourceChangeFile, DirectResourceHotOutcome,
+    DirectResourceHotRequest, DirectTestFilterSpec, DirectXctestRunResult, HotIndexAddition,
+    HotPatchStage, HotRunControl, HotTargetKind, MacosDirectBuildOptions, MacosDirectBuildResult,
+    MacosDirectPhaseTimingsMs, MacosDirectTestBuildOptions, MacosDirectTestBuildResult,
+    MacosDirectToolchain, PrebakedPcmManifest, PrebakedPcmSeedOutcome, PrebakedPcmSpec,
+    ReceiptSkipReason, RepoSourceTagsOverlay, ResourceHotGateInputs, ResourceHotRoutingConfig,
+    ResourceShimOutcome, ResourceShimSkippedReason, RewrittenAssetSymbols, SettingOwnershipBucket,
+    SettingOwnershipCounts, SettingOwnershipEntry, SourceTransformKind,
+    TargetResourceHotRoutingArgs, TransformPipeline, TransformSourceOutcome,
+    UserRedeclarationFileConflict, VfsOverlayMapping, XcspecOptionTypeInfo,
+    CANONICAL_DISCOVERY_VARIANTS, DEFAULT_PREBAKED_PCM_DIR, PREBAKED_PCM_MANIFEST_SCHEMA_VERSION,
+    RESOURCE_HOT_ROUTING_SCHEMA_VERSION, RESOURCE_ROUTER_KIND_COLOR, RESOURCE_ROUTER_KIND_IMAGE,
+    RESOURCE_ROUTER_KIND_STRINGS, RESOURCE_ROUTER_RESOLVE_BUNDLE_SYMBOL,
+    RESOURCE_ROUTER_RESOLVE_LOCALIZED_BUNDLE_SYMBOL, SDK_DEFAULT_DEPLOYMENT_TARGET_WARNING,
+    SWIFT_TESTING_IN_XCTEST_ENV, SWIFT_TESTING_NO_MATCH_EXIT_CODE, TRANSFORM_PIPELINE_VERSION,
+    VFSOVERLAY_CACHE_KEY_SENTINEL, XCLOOM_DIRECT_NO_CACHE_ENV, XCLOOM_NO_RESOURCE_HOT_ENV,
+    XCLOOM_PREBAKED_PCM_DIR_ENV, XCLOOM_SHARED_MODULE_CACHE_PATH_ENV, XCLOOM_ST_EVENT_STREAM_ENV,
+    XCLOOM_ST_FILTERS_ENV, XCLOOM_TEST_BUNDLE_PATH_ENV, XCLOOM_TWO_LAYER_DEV_ENV,
+    XCLOOM_VFS_OVERLAYS_DIR_NAME,
 };
 pub use flag_policy::{validate_flag_paths, FlagDialect, FlagPathPolicy, FLAG_PATH_CODE};
 pub use pbxproj_build::{
@@ -72,7 +98,7 @@ pub use pbxproj_build::{
     LinuxProjectKind, LocalSpmPackageManifest, LocalSpmProductSpec, LocalSpmTargetSpec, PbxDictRef,
     PbxProject, PbxRemoteSwiftPackageRef, PbxResourceItem, PbxScriptStage, PbxShellScriptPhase,
     PbxSourceFile, PbxSwiftPackageProductDep, PbxValue, PbxValueRef, ResolvedPbxTarget,
-    ResolvedWorkspaceGraph, SourceLanguage,
+    ResolvedWorkspaceGraph, SourceLanguage, MAX_PBXPROJ_BYTES,
 };
 pub use sandbox::{
     probe_sandbox_backend, resolve_command_sandbox, CommandSandbox, SandboxBackend, SandboxMode,
@@ -95,21 +121,24 @@ pub use spm_macros::{
     MAX_PACKAGE_SWIFT_BYTES,
 };
 pub use unsupported::{
-    enforce_supported_inputs, parse_allow_unsupported, UnsupportedInput, PRODUCT_TYPE_AGGREGATE,
-    UNSUPPORTED_CATEGORIES, UNSUPPORTED_INPUT_CODE,
+    all_fallback_rules, enforce_supported_inputs, lookup_fallback_rule, parse_allow_unsupported,
+    structured_fallback_from_direct, structured_fallback_from_unsupported,
+    structured_fallbacks_from_reason, DirectUnsupportedError, FallbackAttribution,
+    FallbackRuleSpec, StructuredFallback, UnsupportedInput, EXTRA_FALLBACK_RULES,
+    PRODUCT_TYPE_AGGREGATE, UNSUPPORTED_CATEGORIES, UNSUPPORTED_INPUT_CODE,
 };
 pub use xcconfig::{
     apply_build_settings_map, eval_xcconfig_str, expand_xcconfig_value, load_and_eval_xcconfig,
     parse_setting_key, wildcard_match, ConditionalClause, ParsedSettingKey, SettingAssignment,
-    SettingsStack, XcconfigContext, MAX_BUILD_SETTING_VALUE_BYTES,
+    SettingsStack, XcconfigContext, MAX_BUILD_SETTING_VALUE_BYTES, MAX_XCCONFIG_FILE_BYTES,
 };
 pub use xcframework::{
     classify_binary_linkage_bytes, extract_thin_macho_slice_bytes,
-    parse_xcframework_info_plist_bytes, resolve_xcframework_slice,
-    select_matching_xcframework_slice, stage_dynamic_xcframework_into_app,
-    stage_xcframework_companion_bundles, thin_fat_macho_if_needed,
-    validate_xcframework_relative_subpath, ResolvedXcFrameworkSlice, XcFrameworkLinkage,
-    XcFrameworkSliceInfo,
+    parse_xcframework_info_plist_bytes, preflight_check_xcframework_slice,
+    resolve_xcframework_slice, select_matching_xcframework_slice,
+    stage_dynamic_xcframework_into_app, stage_xcframework_companion_bundles,
+    thin_fat_macho_if_needed, validate_xcframework_relative_subpath, ResolvedXcFrameworkSlice,
+    XcFrameworkLinkage, XcFrameworkSliceInfo, MAX_XCFRAMEWORK_INFO_PLIST_BYTES,
 };
 pub use xcodegen::{
     audit_xcodegen_for_untrusted_pr, parse_xcodegen_file, parse_xcodegen_str, PbxBuildPlan,
@@ -120,10 +149,24 @@ pub use xcscheme::{
     resolve_scheme_primary_blueprint, resolve_scheme_storekit_configuration,
     resolve_scheme_testable_names, resolve_workspace_scheme, select_primary_buildable,
     strip_xml_comments, ParsedXcscheme, ResolvedWorkspaceScheme, SchemeBuildActionEntry,
-    SchemeBuildableRef, SchemeTestableRef,
+    SchemeBuildableRef, SchemeTestPlanRef, SchemeTestableRef,
+};
+pub use xctestplan::{
+    classify_hosted_launch_outcome, console_indicates_crash_or_launch_failure,
+    expand_safe_build_macros, expand_scheme_test_args_env,
+    format_swift_testing_exact_selection_regex, looks_like_xctest_relative_id,
+    normalize_target_relative_test_id, parse_xctestplan_json, partition_selection_ids_for_bundle,
+    read_hosted_test_status, read_xctestplan_file, resolve_scheme_test_config_for_file,
+    validate_testplan_targets_against_project, write_xctest_configuration_file, DirectExecutedPass,
+    DirectSwiftTestingPassRequest, DirectTestPassContext, DirectXctestPassRequest,
+    HostedLaunchOutcome, HostedTestStatus, ParsedXctestplan, ResolvedSchemeTestConfig,
+    TargetTestSelection, XctestplanArgEntry, XctestplanConfiguration, XctestplanEnvEntry,
+    XctestplanOptions, XctestplanTarget, XctestplanTargetRef, HOSTED_LAUNCH_KIND,
+    MAX_XCTESTPLAN_BYTES, XCLOOM_HOSTED_TEST_STATUS_PATH_ENV, XCLOOM_ST_SKIPS_ENV,
 };
 pub use xcworkspace::{
     parse_xcworkspace, parse_xcworkspace_confined, parse_xcworkspacedata_xml, ParsedXcWorkspace,
+    MAX_XCWORKSPACE_DATA_BYTES,
 };
 
 #[cfg(test)]

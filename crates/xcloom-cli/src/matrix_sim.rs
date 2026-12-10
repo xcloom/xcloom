@@ -237,6 +237,7 @@ impl MainSim {
                 slim,
                 wanted_plan.cloned(),
                 opts.lease_token.as_deref(),
+                false,
             )
             .context("leasing an iOS Simulator to keep warm for xcloom matrix --keep-sim")?;
             return Ok(Self::from_session(session));

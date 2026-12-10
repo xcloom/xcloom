@@ -18,8 +18,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use xcloom_core::config::home_dir;
 use xcloom_core::plist_ext::{read_plist_preserving_format, write_plist_with_format, PlistFormat};
@@ -191,11 +189,10 @@ pub(crate) const PREBOOT_SLIM_LOCK_NAME: &str = ".xcloom-plist.lock";
 /// Per-key record of what XCLoom wrote in the `disabled.plist` of the same directory.
 pub(crate) const SLIM_LEDGER_NAME: &str = ".xcloom-slim-ledger.json";
 
-/// Exclusive `flock(LOCK_EX)` on a lock file, released on drop. Serializes slim apply/restore on
-/// one simulator and updates of one device state ledger.
+/// Exclusive file lock (`std::fs::File::lock`) on a lock file, explicitly unlocked on drop.
+/// Serializes slim apply/restore on one simulator and updates of one device state ledger.
 pub(crate) struct FileLock {
-    #[cfg(unix)]
-    file: fs::File,
+    _lock: xcloom_core::fs_safe::LockedFile,
 }
 
 impl FileLock {
@@ -210,36 +207,9 @@ impl FileLock {
         let file = opts
             .open(lock_path)
             .with_context(|| format!("opening lock file {}", lock_path.display()))?;
-        #[cfg(unix)]
-        {
-            loop {
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err)
-                    .with_context(|| format!("flock(LOCK_EX) on {}", lock_path.display()));
-            }
-            Ok(Self { file })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-            Ok(Self {})
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(file)
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -253,7 +223,8 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp_file = None;
     for _ in 0..16 {
         let mut nonce = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut nonce)
+            .expect("OS CSPRNG failed");
         let cand = parent.join(format!(".{base_name}.tmp.{}", hex::encode(nonce)));
         match OpenOptions::new().write(true).create_new(true).open(&cand) {
             Ok(f) => {

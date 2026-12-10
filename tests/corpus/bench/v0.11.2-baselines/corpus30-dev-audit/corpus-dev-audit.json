@@ -1,0 +1,5139 @@
+{
+  "schema": 2,
+  "audit_date": "2026-12-09",
+  "timestamp_utc": "2026-12-09T12:55:52Z",
+  "xcloom_version": "xcloom 0.11.2 (eaf98a9bee43)",
+  "xcode": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "signing_identity_kind": "synthetic_self_signed_team000000",
+  "collector_script": "scripts/bench/collect-corpus-dev-audit.py",
+  "summary": {
+    "total_apps": 34,
+    "build_source_counts": {
+      "direct": 28,
+      "xcodebuild": 6
+    },
+    "headerpad_bytes": {
+      "min": 936,
+      "median": 7312,
+      "max": 10440,
+      "lt_128_apps": [],
+      "lt_256_apps": []
+    },
+    "signed_inputs_count": 28,
+    "unsigned_inputs_count": 6,
+    "auto_pass_signed_count": 10,
+    "auto_block_signed_count": 18,
+    "auto_unsigned_na_count": 6,
+    "auto_mode_block_codes": {
+      "XCLOOM-PREVIEW-ENTITLEMENT-LOSS": 18
+    },
+    "strip_mode_pass_count": 34,
+    "strip_mode_failed_apps": [],
+    "installability_pass_count": 34,
+    "dev_plutil_pass_count": 34,
+    "dev_apple_codesign_pass_count": 34,
+    "dev_xcloom_sign_verify_pass_count": 34,
+    "ipa_pass_count": 34,
+    "main_otool_pass_count": 34,
+    "both_runtime_dylibs_injected_count": 34,
+    "apps_with_nested_bundles_count": 23,
+    "nested_bundles_by_kind": {
+      "top_level_appex": 53,
+      "watch_app": 5,
+      "watch_appex": 4
+    },
+    "total_nested_bundles_found": 62,
+    "total_nested_bundles_checked": 62,
+    "nested_zero_injection_apps_with_nested_pass_count": 23,
+    "crash_reporter_apps_count": 5,
+    "crash_reporters_by_sdk": {
+      "FirebaseCrashlytics": [
+        "kickstarter-ios"
+      ],
+      "PLCrashReporter": [
+        "owncloud-ios"
+      ],
+      "Sentry": [
+        "bookplayer",
+        "damus",
+        "wordpress-ios"
+      ]
+    },
+    "rasp_apps_count": 0,
+    "rasp_by_indicator": {},
+    "google_service_mismatch_apps": {},
+    "third_party_login_callback_apps": {
+      "keepassium": [
+        "Google Sign-In:com.googleusercontent.apps.563540931668-qep200es3dnjajnjcnk1dgfsdnm1v9f2"
+      ],
+      "kickstarter-ios": [
+        "Facebook Login:fb69103156693"
+      ],
+      "thunderbird-ios": [
+        "Microsoft MSAL:msauth.net.thunderbird.ios"
+      ]
+    },
+    "ungranted_entitlement_apps": {},
+    "other_findings_apps": {},
+    "runtime_compat_scan_incomplete_apps": {
+      "home-assistant-ios": [
+        "main app:Home Assistant \u0394:LC_SYMTAB symbol name exceeded 256-byte bounded seek cap"
+      ],
+      "kickstarter-ios": [
+        "main app:KickDebug:undefined/external symbol count (118379) exceeds 50000-symbol scan cap"
+      ],
+      "swiftfin": [
+        "main app:Swiftfin:undefined/external symbol count (101605) exceeds 50000-symbol scan cap"
+      ],
+      "wordpress-ios": [
+        "main app:WordPress:undefined/external symbol count (205944) exceeds 50000-symbol scan cap"
+      ],
+      "yattee": [
+        "main app:Yattee:undefined/external symbol count (52878) exceeds 50000-symbol scan cap"
+      ]
+    },
+    "minos_bumped_apps": [
+      "aidoku (15.0 -> 17.0)",
+      "apple-food-truck (16.4 -> 17.0)",
+      "audiokit-cookbook (16.6 -> 17.0)",
+      "damus (16.0 -> 17.0)",
+      "feather (16.0 -> 17.0)",
+      "home-assistant-ios (16.4 -> 17.0)",
+      "owncloud-ios (15.4 -> 17.0)",
+      "pulse-demo (15.6 -> 17.0)",
+      "runestone (15.2 -> 17.0)",
+      "signal-ios (15.0 -> 17.0)"
+    ]
+  },
+  "apps": [
+    {
+      "id": "aidoku",
+      "repo": "https://github.com/Aidoku/Aidoku",
+      "commit": "40e3311a597e2debfb1b530da63b883248a68a04",
+      "scheme": "Aidoku",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Aidoku.app",
+      "bundle_id": "app.aidoku.Aidoku",
+      "minimum_os_version": "15.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 1,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 1,
+        "macho_platform": "2",
+        "macho_minos": "15.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 92,
+          "sizeofcmds": 10360,
+          "load_commands_end_offset": 10392,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 5992
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 5525032,
+        "lproj_count": 41,
+        "lproj_sample": [
+          "af.lproj",
+          "ar.lproj",
+          "bg.lproj",
+          "cs.lproj",
+          "de.lproj",
+          "el.lproj",
+          "en.lproj",
+          "eo.lproj",
+          "es.lproj",
+          "fr.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 43,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 1,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "ZIPFoundation_ZIPFoundation.bundle"
+        ],
+        "loose_icon_png_count": 3,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 8,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "app.aidoku.Aidoku.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 26080025,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: aps-environment",
+          "main app: com.apple.developer.icloud-services",
+          "main app: com.apple.developer.user-fonts"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.icloud-services(dropped)",
+            "main app:com.apple.developer.user-fonts(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "amperfy",
+      "repo": "https://github.com/BLeeEZ/amperfy",
+      "commit": "dd74c681e812caa73802b6092f4b786b1bb38b3c",
+      "scheme": "Amperfy",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Amperfy.app",
+      "bundle_id": "de.familie-zimba.amperfy-music",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 3,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 3,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 76,
+          "sizeofcmds": 8992,
+          "load_commands_end_offset": 9024,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7360
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 97860056,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "Base.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "Base.lproj/Main.storyboardc",
+          "LaunchScreen.storyboardc"
+        ],
+        "nib_count": 20,
+        "momd_count": 1,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "MarqueeLabel_MarqueeLabel.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 8,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `com.apple.developer.carplay-audio` dropped",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "de.familie-zimba.amperfy-music.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 120231304,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.developer.carplay-audio",
+          "main app: com.apple.developer.siri"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:com.apple.developer.carplay-audio(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.siri(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "anishelf",
+      "repo": "https://github.com/samuelhe52/AniShelf",
+      "commit": "4de48e8bb5244b2863ce0fa8504ae5c831cbaca4",
+      "scheme": "MyAnimeList",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "AniShelf.app",
+      "bundle_id": "com.samuelhe.MyAnimeList",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [
+        "PlugIns/AiringNotificationContent.appex",
+        "PlugIns/AniShelfWidgets.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/AiringNotificationContent.appex",
+        "PlugIns/AniShelfWidgets.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 87,
+          "sizeofcmds": 9624,
+          "load_commands_end_offset": 9656,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 6728
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 16327128,
+        "lproj_count": 3,
+        "lproj_sample": [
+          "en.lproj",
+          "ja.lproj",
+          "zh-Hans.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 3,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Kingfisher_Kingfisher.bundle",
+          "ZIPFoundation_ZIPFoundation.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 7,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.samuelhe.MyAnimeList.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 39309189,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 2,
+        "nested_checked_count": 2,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: aps-environment",
+          "main app: com.apple.developer.icloud-services",
+          "PlugIns/AniShelfWidgets.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 3,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.icloud-services(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "apple-backyard-birds",
+      "repo": "https://github.com/apple/sample-backyard-birds",
+      "commit": "1843d5655bf884b501e2889ad9862ec58978fdbe",
+      "scheme": "Backyard Birds",
+      "shapes": [
+        "swiftui",
+        "watch",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Backyard Birds.app",
+      "bundle_id": "com.example.apple-samplecode.Backyard-Birds",
+      "minimum_os_version": "17.2",
+      "nested_bundles": [
+        "PlugIns/Widgets.appex",
+        "Watch/Backyard Birds.app",
+        "Watch/Backyard Birds.app/PlugIns/Widgets.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/Widgets.appex"
+      ],
+      "nested_frameworks_count": 3,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 3,
+        "macho_platform": "2",
+        "macho_minos": "17.2",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 50,
+          "sizeofcmds": 5912,
+          "load_commands_end_offset": 5944,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 10440
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 1594536,
+        "lproj_count": 8,
+        "lproj_sample": [
+          "ar.lproj",
+          "he.lproj",
+          "ja.lproj",
+          "pt-BR.lproj",
+          "ru.lproj",
+          "sv.lproj",
+          "uk.lproj",
+          "zh-Hans.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 16,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "BackyardBirdsData_BackyardBirdsData.bundle",
+          "BackyardBirdsUI_BackyardBirdsUI.bundle",
+          "LayeredArtworkLibrary_LayeredArtworkLibrary.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 1,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `com.apple.security.application-groups` dropped (no",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.example.apple-samplecode.Backyard-Birds.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "17.2",
+        "dev_minimum_os_version": "17.2",
+        "ipa_ok": true,
+        "ipa_bytes": 47448975,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 3,
+        "nested_checked_count": 3,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "PlugIns/Widgets.appex: com.apple.security.application-groups",
+          "Watch/Backyard Birds.app/PlugIns/Widgets.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 4,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "apple-food-truck",
+      "repo": "https://github.com/apple/sample-food-truck",
+      "commit": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+      "scheme": "Food Truck",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Food Truck.app",
+      "bundle_id": "com.example.apple-samplecode.Food-Truck",
+      "minimum_os_version": "16.4",
+      "nested_bundles": [
+        "PlugIns/Widgets.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/Widgets.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "16.4",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 56,
+          "sizeofcmds": 6792,
+          "load_commands_end_offset": 6824,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 9560
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 659608,
+        "lproj_count": 2,
+        "lproj_sample": [
+          "ar.lproj",
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 2,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "FoodTruckKit_FoodTruckKit.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 2,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.example.apple-samplecode.Food-Truck.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "16.4",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 70756052,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "audiokit-cookbook",
+      "repo": "https://github.com/AudioKit/Cookbook",
+      "commit": "c37d41daedf161b47315b7ae24b07f41213b73be",
+      "scheme": "Cookbook",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Cookbook.app",
+      "bundle_id": "com.audiokitpro.Cookbook9W69ZP8S5F",
+      "minimum_os_version": "16.6",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "16.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 76,
+          "sizeofcmds": 8760,
+          "load_commands_end_offset": 8792,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7592
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 2659488,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "Base.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "AudioKitUI_AudioKitUI.bundle",
+          "AudioKit_AudioKit.bundle",
+          "CookbookCommon_CookbookCommon.bundle",
+          "STKAudioKit_Stk.bundle",
+          "Tonic_Tonic.bundle",
+          "Waveform_Waveform.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 6,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.audiokitpro.Cookbook9W69ZP8S5F.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "16.6",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 22191909,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "bitchat",
+      "repo": "https://github.com/permissionlesstech/bitchat",
+      "commit": "1c782c1221455e4009789aefac0ce2cc397d8f75",
+      "scheme": "bitchat (iOS)",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "bitchat.app",
+      "bundle_id": "chat.bitchat.ABC123",
+      "minimum_os_version": "17.0",
+      "nested_bundles": [
+        "PlugIns/bitchatNotificationServiceExtension.appex",
+        "PlugIns/bitchatShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/bitchatNotificationServiceExtension.appex",
+        "PlugIns/bitchatShareExtension.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "17.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 74,
+          "sizeofcmds": 8320,
+          "load_commands_end_offset": 8352,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 8032
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 102360,
+        "lproj_count": 61,
+        "lproj_sample": [
+          "am.lproj",
+          "ar.lproj",
+          "az.lproj",
+          "be.lproj",
+          "bg.lproj",
+          "bn.lproj",
+          "ckb.lproj",
+          "cs.lproj",
+          "da.lproj",
+          "de.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 61,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 8,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "chat.bitchat.ABC123.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "17.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 21161054,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 2,
+        "nested_checked_count": 2,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.associated-domains",
+          "main app: aps-environment",
+          "main app: com.apple.developer.push-to-talk",
+          "main app: com.apple.developer.usernotifications.time-sensitive",
+          "PlugIns/bitchatNotificationServiceExtension.appex: keychain-access-groups",
+          "PlugIns/bitchatNotificationServiceExtension.appex: com.apple.security.application-groups",
+          "PlugIns/bitchatShareExtension.appex: keychain-access-groups",
+          "PlugIns/bitchatShareExtension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 3,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.push-to-talk(dropped)",
+            "main app:com.apple.developer.usernotifications.time-sensitive(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "bookplayer",
+      "repo": "https://github.com/TortugaPower/BookPlayer",
+      "commit": "5841a39afddb6de14d06d46feb25a829f6d41eea",
+      "scheme": "BookPlayer",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "watch",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "xcodebuild",
+      "app_bundle_name": "BookPlayer.app",
+      "bundle_id": "com.replace.me",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [
+        "PlugIns/BookPlayerShareExtension.appex",
+        "PlugIns/BookPlayerWidgetsPhone.appex",
+        "Watch/BookPlayerWatch.app",
+        "Watch/BookPlayerWatch.app/PlugIns/BookPlayerWidgetsWatch.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/BookPlayerShareExtension.appex",
+        "PlugIns/BookPlayerWidgetsPhone.appex"
+      ],
+      "nested_frameworks_count": 5,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 3,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 96,
+          "sizeofcmds": 11920,
+          "load_commands_end_offset": 11952,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 4432
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 6623208,
+        "lproj_count": 26,
+        "lproj_sample": [
+          "Base.lproj",
+          "ar.lproj",
+          "ca.lproj",
+          "cs.lproj",
+          "da.lproj",
+          "de.lproj",
+          "el.lproj",
+          "en.lproj",
+          "es.lproj",
+          "fi.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 76,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreen.storyboardc",
+          "Base.lproj/Main.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 1,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "DeviceKit_DeviceKit.bundle",
+          "Kingfisher_Kingfisher.bundle",
+          "MarqueeLabel_MarqueeLabel.bundle",
+          "RevenueCat_RevenueCat.bundle",
+          "SwiftBrowserDrop_BrowserDrop.bundle"
+        ],
+        "loose_icon_png_count": 10,
+        "loose_cgbi_png_count": 58
+      },
+      "dev_packaging": {
+        "input_signed": false,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "unsigned_input_na",
+        "auto_mode_ok": null,
+        "auto_block_code": null,
+        "auto_detail": "input .app is unsigned (CODE_SIGNING_ALLOWED=NO); --entitlements auto not applicable",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.replace.me.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 59294765,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 4,
+        "nested_checked_count": 4,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 5,
+          "crash_reporters": [
+            "Sentry"
+          ],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "damus",
+      "repo": "https://github.com/damus-io/damus",
+      "commit": "4a94f666d7e159e380e10b4dbbb2967d1688709e",
+      "scheme": "damus",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "damus.app",
+      "bundle_id": "com.jb55.damus2",
+      "minimum_os_version": "16.0",
+      "nested_bundles": [
+        "PlugIns/DamusNotificationService.appex",
+        "PlugIns/HighlighterActionExtension.appex",
+        "PlugIns/ShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/DamusNotificationService.appex",
+        "PlugIns/HighlighterActionExtension.appex",
+        "PlugIns/ShareExtension.appex"
+      ],
+      "nested_frameworks_count": 1,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "16.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 94,
+          "sizeofcmds": 11040,
+          "load_commands_end_offset": 11072,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 5312
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 9263736,
+        "lproj_count": 31,
+        "lproj_sample": [
+          "ar.lproj",
+          "bg.lproj",
+          "cs.lproj",
+          "de.lproj",
+          "el-GR.lproj",
+          "en-US.lproj",
+          "es-419.lproj",
+          "es-ES.lproj",
+          "fa.lproj",
+          "fi.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 61,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Launch.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "CodeScanner_CodeScanner.bundle",
+          "CryptoSwift_CryptoSwift.bundle",
+          "EmojiKit_EmojiKit.bundle",
+          "EmojiPicker_EmojiPicker.bundle",
+          "Kingfisher_Kingfisher.bundle",
+          "SwiftyCrop_SwiftyCrop.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 13,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.jb55.damus2.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "16.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 94239962,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 3,
+        "nested_checked_count": 3,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.associated-domains",
+          "main app: com.apple.developer.usernotifications.communication",
+          "main app: aps-environment",
+          "main app: com.apple.developer.kernel.extended-virtual-addressing",
+          "PlugIns/DamusNotificationService.appex: keychain-access-groups",
+          "PlugIns/DamusNotificationService.appex: com.apple.security.application-groups",
+          "PlugIns/DamusNotificationService.appex: com.apple.developer.usernotifications.communication",
+          "PlugIns/DamusNotificationService.appex: com.apple.developer.kernel.extended-virtual-addressing",
+          "PlugIns/HighlighterActionExtension.appex: keychain-access-groups",
+          "PlugIns/HighlighterActionExtension.appex: com.apple.security.application-groups",
+          "PlugIns/HighlighterActionExtension.appex: com.apple.developer.kernel.extended-virtual-addressing",
+          "PlugIns/ShareExtension.appex: keychain-access-groups",
+          "PlugIns/ShareExtension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 4,
+          "crash_reporters": [
+            "Sentry"
+          ],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "PlugIns/DamusNotificationService.appex:com.apple.developer.kernel.extended-virtual-addressing(dropped)",
+            "PlugIns/DamusNotificationService.appex:com.apple.developer.usernotifications.communication(dropped)",
+            "PlugIns/HighlighterActionExtension.appex:com.apple.developer.kernel.extended-virtual-addressing(dropped)",
+            "main app:com.apple.developer.kernel.extended-virtual-addressing(dropped)",
+            "main app:com.apple.developer.usernotifications.communication(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "feather",
+      "repo": "https://github.com/khcrysalis/Feather",
+      "commit": "c6711cff7760d4571bc4cad2d4ffaa7150363df2",
+      "scheme": "Feather",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "build_source": "xcodebuild",
+      "app_bundle_name": "Feather.app",
+      "bundle_id": "thewonderofyou.Feather",
+      "minimum_os_version": "16.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 1,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 1,
+        "macho_platform": "2",
+        "macho_minos": "16.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 69,
+          "sizeofcmds": 8512,
+          "load_commands_end_offset": 8544,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7840
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 5128360,
+        "lproj_count": 15,
+        "lproj_sample": [
+          "ar.lproj",
+          "cs.lproj",
+          "de.lproj",
+          "en.lproj",
+          "es.lproj",
+          "fr.lproj",
+          "id.lproj",
+          "it.lproj",
+          "ko.lproj",
+          "lt.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 15,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Launch Screen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 1,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "BitByteData_BitByteData.bundle",
+          "SWCompression_SWCompression.bundle",
+          "swift-crypto_Crypto.bundle",
+          "swift-nio-ssl_NIOSSL.bundle",
+          "swift-nio_NIOPosix.bundle",
+          "swift-nio__NIOFileSystem.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": false,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "unsigned_input_na",
+        "auto_mode_ok": null,
+        "auto_block_code": null,
+        "auto_detail": "input .app is unsigned (CODE_SIGNING_ALLOWED=NO); --entitlements auto not applicable",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "thewonderofyou.Feather.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "16.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 31703700,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "fsnotes",
+      "repo": "https://github.com/glushchenko/fsnotes",
+      "commit": "e91d3190e6f34575205c2eb1b91fc2ef03dfa716",
+      "scheme": "FSNotes iOS",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "share-extension",
+        "app-extension",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "FSNotes iOS.app",
+      "bundle_id": "co.fluder.mobile.FSNotes-iOS",
+      "minimum_os_version": "18.0",
+      "nested_bundles": [
+        "PlugIns/FSNotes iOS Controls.appex",
+        "PlugIns/FSNotes iOS Share Extension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/FSNotes iOS Controls.appex",
+        "PlugIns/FSNotes iOS Share Extension.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 70,
+          "sizeofcmds": 8608,
+          "load_commands_end_offset": 8640,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7744
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 18895032,
+        "lproj_count": 15,
+        "lproj_sample": [
+          "ar.lproj",
+          "cs.lproj",
+          "de.lproj",
+          "en.lproj",
+          "fa.lproj",
+          "fr.lproj",
+          "hi.lproj",
+          "it.lproj",
+          "ja.lproj",
+          "nl-NL.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 27,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "LaunchScreenBrand.storyboardc",
+          "Main.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "DropDown_DropDown.bundle",
+          "TOCropViewController_TOCropViewController.bundle",
+          "ZipArchive_ZipArchive.bundle"
+        ],
+        "loose_icon_png_count": 0,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 9,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "co.fluder.mobile.FSNotes-iOS.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "ipa_ok": true,
+        "ipa_bytes": 29019487,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 2,
+        "nested_checked_count": 2,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: aps-environment",
+          "main app: com.apple.developer.icloud-container-environment",
+          "main app: com.apple.developer.icloud-services",
+          "PlugIns/FSNotes iOS Controls.appex: com.apple.security.application-groups",
+          "PlugIns/FSNotes iOS Share Extension.appex: com.apple.security.application-groups",
+          "PlugIns/FSNotes iOS Share Extension.appex: com.apple.developer.icloud-container-identifiers",
+          "PlugIns/FSNotes iOS Share Extension.appex: com.apple.developer.ubiquity-container-identifiers",
+          "PlugIns/FSNotes iOS Share Extension.appex: com.apple.developer.ubiquity-kvstore-identifier",
+          "PlugIns/FSNotes iOS Share Extension.appex: com.apple.developer.icloud-services"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 3,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "PlugIns/FSNotes iOS Share Extension.appex:com.apple.developer.icloud-services(dropped)",
+            "main app:com.apple.developer.icloud-container-environment(dropped)",
+            "main app:com.apple.developer.icloud-services(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "home-assistant-ios",
+      "repo": "https://github.com/home-assistant/iOS",
+      "commit": "ac2896d2f14a0e80d18e612eef7633d06b5be501",
+      "scheme": "App-Debug",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm-heavy",
+        "watch",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "xcodebuild",
+      "app_bundle_name": "Home Assistant \u0394.app",
+      "bundle_id": "io.robbie.HomeAssistant.dev",
+      "minimum_os_version": "16.4",
+      "nested_bundles": [
+        "PlugIns/HomeAssistant-Extensions-Intents.appex",
+        "PlugIns/HomeAssistant-Extensions-Matter.appex",
+        "PlugIns/HomeAssistant-Extensions-NotificationContent.appex",
+        "PlugIns/HomeAssistant-Extensions-NotificationService.appex",
+        "PlugIns/HomeAssistant-Extensions-PushProvider.appex",
+        "PlugIns/HomeAssistant-Extensions-Share.appex",
+        "PlugIns/HomeAssistant-Extensions-Widgets.appex",
+        "Watch/HomeAssistant-WatchApp.app",
+        "Watch/HomeAssistant-WatchApp.app/PlugIns/Extensions-WatchWidgets.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/HomeAssistant-Extensions-Intents.appex",
+        "PlugIns/HomeAssistant-Extensions-Matter.appex",
+        "PlugIns/HomeAssistant-Extensions-NotificationContent.appex",
+        "PlugIns/HomeAssistant-Extensions-NotificationService.appex",
+        "PlugIns/HomeAssistant-Extensions-PushProvider.appex",
+        "PlugIns/HomeAssistant-Extensions-Share.appex",
+        "PlugIns/HomeAssistant-Extensions-Widgets.appex"
+      ],
+      "nested_frameworks_count": 8,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 8,
+        "macho_platform": "2",
+        "macho_minos": "16.4",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 111,
+          "sizeofcmds": 13272,
+          "load_commands_end_offset": 13304,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 3080
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 43341288,
+        "lproj_count": 35,
+        "lproj_sample": [
+          "Base.lproj",
+          "bg.lproj",
+          "ca-ES.lproj",
+          "cs.lproj",
+          "cy-GB.lproj",
+          "da.lproj",
+          "de.lproj",
+          "el.lproj",
+          "en-GB.lproj",
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 103,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Alamofire_Alamofire.bundle",
+          "Firebase_FirebaseCore.bundle",
+          "Firebase_FirebaseCoreInternal.bundle",
+          "Firebase_FirebaseInstallations.bundle",
+          "Firebase_FirebaseMessaging.bundle",
+          "GRDB_GRDB.bundle",
+          "GoogleDataTransport_GoogleDataTransport.bundle",
+          "GoogleUtilities_GoogleUtilities-AppDelegateSwizzler.bundle",
+          "GoogleUtilities_GoogleUtilities-Environment.bundle",
+          "GoogleUtilities_GoogleUtilities-Logger.bundle",
+          "GoogleUtilities_GoogleUtilities-NSData.bundle",
+          "GoogleUtilities_GoogleUtilities-Network.bundle",
+          "GoogleUtilities_GoogleUtilities-Reachability.bundle",
+          "GoogleUtilities_GoogleUtilities-UserDefaults.bundle",
+          "HAIconic_HAIconic.bundle",
+          "PromiseKit_PromiseKit.bundle",
+          "Promises_FBLPromises.bundle",
+          "XCGLogger_ObjcExceptionBridging.bundle",
+          "XCGLogger_XCGLogger.bundle",
+          "ZIPFoundation_ZIPFoundation.bundle",
+          "nanopb_nanopb.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": false,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "unsigned_input_na",
+        "auto_mode_ok": null,
+        "auto_block_code": null,
+        "auto_detail": "input .app is unsigned (CODE_SIGNING_ALLOWED=NO); --entitlements auto not applicable",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "io.robbie.HomeAssistant.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "16.4",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 248840605,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 9,
+        "nested_checked_count": 9,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 10,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [
+            "main app:Home Assistant \u0394:LC_SYMTAB symbol name exceeded 256-byte bounded seek cap"
+          ],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "icecubes",
+      "repo": "https://github.com/Dimillian/IceCubesApp",
+      "commit": "98098b9c4b5928f89f338203193c2bf40ab7f38c",
+      "scheme": "IceCubesApp",
+      "shapes": [
+        "swiftui",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Ice Cubes.app",
+      "bundle_id": "com.example.IceCubesApp",
+      "minimum_os_version": "18.5",
+      "nested_bundles": [
+        "PlugIns/IceCubesActionExtension.appex",
+        "PlugIns/IceCubesAppWidgetsExtensionExtension.appex",
+        "PlugIns/IceCubesNotifications.appex",
+        "PlugIns/IceCubesShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/IceCubesActionExtension.appex",
+        "PlugIns/IceCubesAppWidgetsExtensionExtension.appex",
+        "PlugIns/IceCubesNotifications.appex",
+        "PlugIns/IceCubesShareExtension.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "18.5",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 97,
+          "sizeofcmds": 10616,
+          "load_commands_end_offset": 10648,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 5736
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 81453288,
+        "lproj_count": 19,
+        "lproj_sample": [
+          "be.lproj",
+          "ca.lproj",
+          "de.lproj",
+          "en-GB.lproj",
+          "en.lproj",
+          "es.lproj",
+          "eu.lproj",
+          "fr.lproj",
+          "it.lproj",
+          "ja.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 19,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "DesignSystem_DesignSystem.bundle",
+          "RevenueCat_RevenueCat.bundle",
+          "SQLite.swift_SQLite.bundle",
+          "TelemetryDeck_TelemetryDeck.bundle",
+          "wishkit-ios_WishKit.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 12,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.example.IceCubesApp.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.5",
+        "dev_minimum_os_version": "18.5",
+        "ipa_ok": true,
+        "ipa_bytes": 137534718,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 4,
+        "nested_checked_count": 4,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: aps-environment",
+          "main app: com.apple.developer.icloud-services",
+          "main app: com.apple.developer.usernotifications.communication",
+          "PlugIns/IceCubesAppWidgetsExtensionExtension.appex: keychain-access-groups",
+          "PlugIns/IceCubesAppWidgetsExtensionExtension.appex: com.apple.security.application-groups",
+          "PlugIns/IceCubesNotifications.appex: keychain-access-groups",
+          "PlugIns/IceCubesNotifications.appex: com.apple.security.application-groups",
+          "PlugIns/IceCubesShareExtension.appex: keychain-access-groups",
+          "PlugIns/IceCubesShareExtension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 5,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.icloud-services(dropped)",
+            "main app:com.apple.developer.usernotifications.communication(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "icysky",
+      "repo": "https://github.com/Dimillian/IcySky",
+      "commit": "03560c6a30277175ea91a6bfc63b50380542017c",
+      "scheme": "IcySky",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "IcySky.app",
+      "bundle_id": "com.thomasricouard.GlowSky",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 60,
+          "sizeofcmds": 7360,
+          "load_commands_end_offset": 7392,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 8992
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 1711288,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Features_DesignSystem.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 4,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.thomasricouard.GlowSky.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 16871660,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "keepassium",
+      "repo": "https://github.com/keepassium/KeePassium",
+      "commit": "ffd930d6836fe449b0a9569e12f9eaccbd7db8bf",
+      "scheme": "KeePassium",
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "build_source": "xcodebuild",
+      "app_bundle_name": "KeePassium.app",
+      "bundle_id": "com.keepassium.ios",
+      "minimum_os_version": "18.6",
+      "nested_bundles": [
+        "PlugIns/KPM AutoFill Confirmation.appex",
+        "PlugIns/KeePassium AutoFill.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/KPM AutoFill Confirmation.appex",
+        "PlugIns/KeePassium AutoFill.appex"
+      ],
+      "nested_frameworks_count": 1,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 1,
+        "macho_platform": "2",
+        "macho_minos": "18.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 66,
+          "sizeofcmds": 9088,
+          "load_commands_end_offset": 9120,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7264
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 8133192,
+        "lproj_count": 22,
+        "lproj_sample": [
+          "Base.lproj",
+          "ar.lproj",
+          "cs.lproj",
+          "de.lproj",
+          "en.lproj",
+          "es.lproj",
+          "fr.lproj",
+          "it.lproj",
+          "ja.lproj",
+          "ko.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 198,
+        "storyboardc_count": 13,
+        "storyboardc_names": [
+          "AppCoverVC.storyboardc",
+          "Base.lproj/DestinationGroupPickerVC.storyboardc",
+          "Base.lproj/EntryFieldEditorVC.storyboardc",
+          "Base.lproj/EntryFieldViewerVC.storyboardc",
+          "Base.lproj/EntryFileViewerVC.storyboardc",
+          "Base.lproj/EntryHistoryViewerVC.storyboardc",
+          "Base.lproj/ExpiryDateEditorVC.storyboardc",
+          "Base.lproj/FileInfoVC.storyboardc",
+          "Base.lproj/LaunchScreen.storyboardc",
+          "PasswordAuditResultsVC.storyboardc",
+          "PasswordAuditVC.storyboardc",
+          "PasswordGeneratorVC.storyboardc",
+          "SyncConflictAlert.storyboardc"
+        ],
+        "nib_count": 2,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "DomainParser_DomainParser.bundle",
+          "Zxcvbn_Zxcvbn.bundle"
+        ],
+        "loose_icon_png_count": 32,
+        "loose_cgbi_png_count": 32
+      },
+      "dev_packaging": {
+        "input_signed": false,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "unsigned_input_na",
+        "auto_mode_ok": null,
+        "auto_block_code": null,
+        "auto_detail": "input .app is unsigned (CODE_SIGNING_ALLOWED=NO); --entitlements auto not applicable",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.keepassium.ios.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.6",
+        "dev_minimum_os_version": "18.6",
+        "ipa_ok": true,
+        "ipa_bytes": 40618255,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 2,
+        "nested_checked_count": 2,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 3,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [
+            "Google Sign-In:com.googleusercontent.apps.563540931668-qep200es3dnjajnjcnk1dgfsdnm1v9f2"
+          ],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "kickstarter-ios",
+      "repo": "https://github.com/kickstarter/ios-oss",
+      "commit": "2c710dec9ec2e96f3739a42078c77c7306d1f066",
+      "scheme": "Kickstarter iOS",
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "KickDebug.app",
+      "bundle_id": "com.kickstarter.kickstarter.debug",
+      "minimum_os_version": "18.0",
+      "nested_bundles": [
+        "PlugIns/RichPushNotifications.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/RichPushNotifications.appex"
+      ],
+      "nested_frameworks_count": 10,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "@executable_path/Frameworks",
+          "@loader_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 109,
+          "sizeofcmds": 12104,
+          "load_commands_end_offset": 12136,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 4248
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 21999032,
+        "lproj_count": 5,
+        "lproj_sample": [
+          "de.lproj",
+          "en.lproj",
+          "es.lproj",
+          "fr.lproj",
+          "ja.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 5,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "LaunchScreen.storyboardc",
+          "Main.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Alamofire_Alamofire.bundle",
+          "Apollo_Apollo.bundle",
+          "Apollo_ApolloAPI.bundle",
+          "Firebase_FirebaseABTesting.bundle",
+          "Firebase_FirebaseCore.bundle",
+          "Firebase_FirebaseCoreExtension.bundle",
+          "Firebase_FirebaseCoreInternal.bundle",
+          "Firebase_FirebaseCrashlytics.bundle",
+          "Firebase_FirebaseInstallations.bundle",
+          "Firebase_FirebaseRemoteConfig.bundle",
+          "GoogleDataTransport_GoogleDataTransport.bundle",
+          "GoogleUtilities_GoogleUtilities-AppDelegateSwizzler.bundle",
+          "GoogleUtilities_GoogleUtilities-Environment.bundle",
+          "GoogleUtilities_GoogleUtilities-Logger.bundle",
+          "GoogleUtilities_GoogleUtilities-MethodSwizzler.bundle",
+          "GoogleUtilities_GoogleUtilities-NSData.bundle",
+          "GoogleUtilities_GoogleUtilities-Network.bundle",
+          "GoogleUtilities_GoogleUtilities-Reachability.bundle",
+          "GoogleUtilities_GoogleUtilities-UserDefaults.bundle",
+          "KDS_KDS.bundle",
+          "Kickstarter-Framework_Kickstarter-Framework.bundle",
+          "Kingfisher_Kingfisher.bundle",
+          "Library_Library.bundle",
+          "Lottie_Lottie.bundle",
+          "Promises_FBLPromises.bundle",
+          "Promises_Promises.bundle",
+          "Segment_Segment.bundle",
+          "Stripe_Stripe.bundle",
+          "Stripe_Stripe3DS2.bundle",
+          "Stripe_StripeCore.bundle",
+          "Stripe_StripePaymentSheet.bundle",
+          "Stripe_StripePayments.bundle",
+          "Stripe_StripePaymentsUI.bundle",
+          "Stripe_StripeUICore.bundle",
+          "braze-swift-sdk_BrazeUI.bundle",
+          "nanopb_nanopb.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 8,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.kickstarter.kickstarter.debug.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "ipa_ok": true,
+        "ipa_bytes": 111961527,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: com.apple.developer.associated-domains",
+          "main app: aps-environment",
+          "main app: com.apple.developer.applesignin",
+          "main app: com.apple.developer.in-app-payments"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [
+            "FirebaseCrashlytics"
+          ],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [
+            "main app:KickDebug:undefined/external symbol count (118379) exceeds 50000-symbol scan cap"
+          ],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [
+            "Facebook Login:fb69103156693"
+          ],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)",
+            "main app:com.apple.developer.applesignin(dropped)",
+            "main app:com.apple.developer.in-app-payments(dropped)"
+          ],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "mastodon-ios",
+      "repo": "https://github.com/mastodon/mastodon-ios",
+      "commit": "93d2cddc3af75e43d6974546ea134c32c9ea4228",
+      "scheme": "Mastodon",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "share-extension",
+        "widget-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Mastodon.app",
+      "bundle_id": "org.joinmastodon.app",
+      "minimum_os_version": "18.6",
+      "nested_bundles": [
+        "PlugIns/MastodonIntent.appex",
+        "PlugIns/NotificationService.appex",
+        "PlugIns/OpenInActionExtension.appex",
+        "PlugIns/ShareActionExtension.appex",
+        "PlugIns/WidgetExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/MastodonIntent.appex",
+        "PlugIns/NotificationService.appex",
+        "PlugIns/OpenInActionExtension.appex",
+        "PlugIns/ShareActionExtension.appex",
+        "PlugIns/WidgetExtension.appex"
+      ],
+      "nested_frameworks_count": 1,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 1,
+        "macho_platform": "2",
+        "macho_minos": "18.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 79,
+          "sizeofcmds": 8992,
+          "load_commands_end_offset": 9024,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7360
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 8863928,
+        "lproj_count": 54,
+        "lproj_sample": [
+          "Base.lproj",
+          "an.lproj",
+          "ar.lproj",
+          "be.lproj",
+          "ca.lproj",
+          "ckb-IR.lproj",
+          "ckb.lproj",
+          "cs.lproj",
+          "cy.lproj",
+          "da.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 159,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreen.storyboardc",
+          "Base.lproj/Main.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Alamofire_Alamofire.bundle",
+          "Kanna_Kanna.bundle",
+          "MastodonSDK_CoreDataStack.bundle",
+          "MastodonSDK_MastodonAsset.bundle",
+          "MastodonSDK_MastodonLocalization.bundle",
+          "SDWebImageSwiftUI_SDWebImageSwiftUI.bundle",
+          "SDWebImage_SDWebImage.bundle",
+          "SQLite.swift_SQLite.bundle",
+          "swift-nio_NIOPosix.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 6,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "org.joinmastodon.app.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.6",
+        "dev_minimum_os_version": "18.6",
+        "ipa_ok": true,
+        "ipa_bytes": 90124420,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 5,
+        "nested_checked_count": 5,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.associated-domains",
+          "main app: aps-environment",
+          "main app: com.apple.developer.siri",
+          "PlugIns/MastodonIntent.appex: com.apple.security.application-groups",
+          "PlugIns/NotificationService.appex: com.apple.security.application-groups",
+          "PlugIns/OpenInActionExtension.appex: com.apple.security.application-groups",
+          "PlugIns/ShareActionExtension.appex: com.apple.security.application-groups",
+          "PlugIns/WidgetExtension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 6,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.siri(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "mlem",
+      "repo": "https://github.com/mlemgroup/mlem",
+      "commit": "0d0301f88182541ea960f86483d6f03434d0bb7f",
+      "scheme": "Mlem",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Mlem.app",
+      "bundle_id": "com.hanners.Mlem",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [
+        "PlugIns/OpenInMlem.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/OpenInMlem.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 82,
+          "sizeofcmds": 9816,
+          "load_commands_end_offset": 9848,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 6536
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 35187896,
+        "lproj_count": 4,
+        "lproj_sample": [
+          "en-GB.lproj",
+          "en.lproj",
+          "es.lproj",
+          "fr.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 6,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Haptics_Haptics.bundle",
+          "HighlightSwift_HighlightSwift.bundle",
+          "SDWebImage_SDWebImage.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 6,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.hanners.Mlem.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 62140008,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "netnewswire",
+      "repo": "https://github.com/Ranchero-Software/NetNewsWire",
+      "commit": "cf07204cce7f1c5371140eb314a01bec6b840965",
+      "scheme": "NetNewsWire-iOS",
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "NetNewsWire.app",
+      "bundle_id": "com.ranchero.NetNewsWire.iOS-DEBUG",
+      "minimum_os_version": "18.0",
+      "nested_bundles": [
+        "PlugIns/NetNewsWire iOS Share Extension.appex",
+        "PlugIns/NetNewsWire iOS Widget Extension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/NetNewsWire iOS Share Extension.appex",
+        "PlugIns/NetNewsWire iOS Widget Extension.appex"
+      ],
+      "nested_frameworks_count": 15,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 15,
+        "macho_platform": "2",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 75,
+          "sizeofcmds": 8528,
+          "load_commands_end_offset": 8560,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7824
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 6579144,
+        "lproj_count": 3,
+        "lproj_sample": [
+          "Base.lproj",
+          "en.lproj",
+          "es.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 4,
+        "storyboardc_count": 4,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreenPad.storyboardc",
+          "Base.lproj/LaunchScreenPhone.storyboardc",
+          "Base.lproj/Main.storyboardc",
+          "Inspector.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "ActivityLog_ActivityLog.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 9,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: Production)",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.ranchero.NetNewsWire.iOS-DEBUG.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "ipa_ok": true,
+        "ipa_bytes": 24258880,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 2,
+        "nested_checked_count": 2,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: aps-environment",
+          "main app: com.apple.developer.icloud-container-environment",
+          "main app: com.apple.developer.icloud-services",
+          "PlugIns/NetNewsWire iOS Share Extension.appex: keychain-access-groups",
+          "PlugIns/NetNewsWire iOS Share Extension.appex: com.apple.security.application-groups",
+          "PlugIns/NetNewsWire iOS Widget Extension.appex: keychain-access-groups",
+          "PlugIns/NetNewsWire iOS Widget Extension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 3,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.icloud-container-environment(dropped)",
+            "main app:com.apple.developer.icloud-services(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "owncloud-ios",
+      "repo": "https://github.com/owncloud/ios-app",
+      "commit": "81caf4b36026f3451de324ae5ebf7f0a93bd363c",
+      "scheme": "ownCloud",
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "xcodebuild",
+      "app_bundle_name": "ownCloud.app",
+      "bundle_id": "com.owncloud.ios-app",
+      "minimum_os_version": "15.4",
+      "nested_bundles": [
+        "PlugIns/ownCloud Action Extension.appex",
+        "PlugIns/ownCloud File Provider UI.appex",
+        "PlugIns/ownCloud File Provider.appex",
+        "PlugIns/ownCloud Intents.appex",
+        "PlugIns/ownCloud Share Extension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/ownCloud Action Extension.appex",
+        "PlugIns/ownCloud File Provider UI.appex",
+        "PlugIns/ownCloud File Provider.appex",
+        "PlugIns/ownCloud Intents.appex",
+        "PlugIns/ownCloud Share Extension.appex"
+      ],
+      "nested_frameworks_count": 7,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 7,
+        "macho_platform": "2",
+        "macho_minos": "15.4",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 91,
+          "sizeofcmds": 10800,
+          "load_commands_end_offset": 10832,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 5552
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 5594328,
+        "lproj_count": 24,
+        "lproj_sample": [
+          "Base.lproj",
+          "ar.lproj",
+          "ca.lproj",
+          "cs.lproj",
+          "de.lproj",
+          "en-GB.lproj",
+          "en.lproj",
+          "es.lproj",
+          "eu.lproj",
+          "fr.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 115,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Down_Down.bundle",
+          "PLCrashReporter_CrashReporter.bundle",
+          "PocketSVG_PocketSVG.bundle"
+        ],
+        "loose_icon_png_count": 3,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": false,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "unsigned_input_na",
+        "auto_mode_ok": null,
+        "auto_block_code": null,
+        "auto_detail": "input .app is unsigned (CODE_SIGNING_ALLOWED=NO); --entitlements auto not applicable",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.owncloud.ios-app.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.4",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 59129740,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 5,
+        "nested_checked_count": 5,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 6,
+          "crash_reporters": [
+            "PLCrashReporter"
+          ],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "owntracks-ios",
+      "repo": "https://github.com/owntracks/ios",
+      "commit": "5413984e8fe7960ea55c9a9634ed2db39a6e1b32",
+      "scheme": "OwnTracks",
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "OwnTracks.app",
+      "bundle_id": "org.mqttitude.MQTTitude",
+      "minimum_os_version": "18.6",
+      "nested_bundles": [
+        "PlugIns/OwnTracksIntents.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/OwnTracksIntents.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "18.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 63,
+          "sizeofcmds": 7640,
+          "load_commands_end_offset": 7672,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 8712
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 369896,
+        "lproj_count": 13,
+        "lproj_sample": [
+          "Base.lproj",
+          "da.lproj",
+          "de.lproj",
+          "en.lproj",
+          "fr.lproj",
+          "gl.lproj",
+          "nl.lproj",
+          "pl.lproj",
+          "ro.lproj",
+          "ru.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 49,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "Base.lproj/Storyboard.storyboardc",
+          "Launch Screen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 1,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 6,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `com.apple.security.application-groups` dropped (no",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "org.mqttitude.MQTTitude.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.6",
+        "dev_minimum_os_version": "18.6",
+        "ipa_ok": true,
+        "ipa_bytes": 3010779,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.networking.wifi-info",
+          "main app: com.apple.developer.siri",
+          "PlugIns/OwnTracksIntents.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.networking.wifi-info(dropped)",
+            "main app:com.apple.developer.siri(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "pathtracker",
+      "repo": "https://github.com/lxyeternal/PathTracker",
+      "commit": "2c6cffd3c0a3ba02477447ae4794fdd1fecaa39a",
+      "scheme": "RecordPath",
+      "shapes": [
+        "swiftui",
+        "watch",
+        "widget-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "RecordPath.app",
+      "bundle_id": "com.honywen.waytrace",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [
+        "PlugIns/WaytraceLiveActivity.appex",
+        "Watch/WaytraceWatch.app",
+        "Watch/WaytraceWatch.app/PlugIns/WaytraceWidgets.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/WaytraceLiveActivity.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 85,
+          "sizeofcmds": 9096,
+          "load_commands_end_offset": 9128,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 7256
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 2387712,
+        "lproj_count": 4,
+        "lproj_sample": [
+          "en.lproj",
+          "ja.lproj",
+          "zh-Hans.lproj",
+          "zh-Hant.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 7,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 13,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.honywen.waytrace.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 46177095,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 3,
+        "nested_checked_count": 3,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: com.apple.developer.associated-domains",
+          "main app: aps-environment",
+          "main app: com.apple.developer.applesignin",
+          "main app: com.apple.developer.healthkit",
+          "main app: com.apple.developer.healthkit.access",
+          "main app: com.apple.developer.icloud-extended-share-access",
+          "main app: com.apple.developer.icloud-services",
+          "main app: com.apple.developer.weatherkit",
+          "PlugIns/WaytraceLiveActivity.appex: com.apple.security.application-groups",
+          "Watch/WaytraceWatch.app: com.apple.security.application-groups",
+          "Watch/WaytraceWatch.app: com.apple.developer.healthkit",
+          "Watch/WaytraceWatch.app: com.apple.developer.healthkit.access",
+          "Watch/WaytraceWatch.app/PlugIns/WaytraceWidgets.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 4,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "Watch/WaytraceWatch.app:com.apple.developer.healthkit(dropped)",
+            "Watch/WaytraceWatch.app:com.apple.developer.healthkit.access(dropped)",
+            "main app:aps-environment(dropped)",
+            "main app:com.apple.developer.applesignin(dropped)",
+            "main app:com.apple.developer.healthkit(dropped)",
+            "main app:com.apple.developer.healthkit.access(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.icloud-extended-share-access(dropped)",
+            "main app:com.apple.developer.icloud-services(dropped)",
+            "main app:com.apple.developer.weatherkit(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "pocketdex",
+      "repo": "https://github.com/brillcp/PocketDex",
+      "commit": "c2e77c41ca9f27f19e2cefecdc967a829f6886e5",
+      "scheme": "PokedexUI",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "PokedexUI.app",
+      "bundle_id": "com.viktorgidlof.Pokedex-UI",
+      "minimum_os_version": "26.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 55,
+          "sizeofcmds": 6696,
+          "load_commands_end_offset": 6728,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 9656
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 4819688,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 1,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "PokeBattleKit_PokeBattleKit.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.viktorgidlof.Pokedex-UI.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "ipa_ok": true,
+        "ipa_bytes": 8244478,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "pulse-demo",
+      "repo": "https://github.com/kean/Pulse",
+      "commit": "37b4702fced8a829d5af29a13f9e48666885ea52",
+      "scheme": "Pulse Demo iOS",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Pulse Demo iOS.app",
+      "bundle_id": "com.github.kean.pulse-demo",
+      "minimum_os_version": "15.6",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "15.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 62,
+          "sizeofcmds": 7360,
+          "load_commands_end_offset": 7392,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 8992
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 66320,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.github.kean.pulse-demo.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.6",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 5058748,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "runestone",
+      "repo": "https://github.com/simonbs/Runestone",
+      "commit": "7a6d485f2a27711f8954b9060b0ca8054c18f8e9",
+      "scheme": "Example",
+      "shapes": [
+        "uikit",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Example.app",
+      "bundle_id": "dk.simonbs.Example",
+      "minimum_os_version": "15.2",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "15.2",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 51,
+          "sizeofcmds": 6032,
+          "load_commands_end_offset": 6064,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 10320
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 80208,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Runestone_Runestone.bundle",
+          "Themes_RunestoneOneDarkTheme.bundle",
+          "Themes_RunestoneTomorrowNightTheme.bundle",
+          "Themes_RunestoneTomorrowTheme.bundle",
+          "TreeSitterLanguages_TreeSitterJavaScriptQueries.bundle",
+          "TreeSitterLanguages_TreeSitterMarkdownInlineQueries.bundle",
+          "TreeSitterLanguages_TreeSitterMarkdownQueries.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 4,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "dk.simonbs.Example.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.2",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 3153763,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "signal-ios",
+      "repo": "https://github.com/signalapp/Signal-iOS",
+      "commit": "a690a26d2cfe1bc15f99d73d2ef2054d41ba5e45",
+      "scheme": "Signal",
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Signal.app",
+      "bundle_id": "org.whispersystems.signal",
+      "minimum_os_version": "15.0",
+      "nested_bundles": [
+        "PlugIns/SignalNSE.appex",
+        "PlugIns/SignalShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/SignalNSE.appex",
+        "PlugIns/SignalShareExtension.appex"
+      ],
+      "nested_frameworks_count": 3,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 3,
+        "macho_platform": "2",
+        "macho_minos": "15.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 109,
+          "sizeofcmds": 11904,
+          "load_commands_end_offset": 11936,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 4448
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 79174264,
+        "lproj_count": 47,
+        "lproj_sample": [
+          "ar.lproj",
+          "be.lproj",
+          "bg.lproj",
+          "bn.lproj",
+          "ca.lproj",
+          "cs.lproj",
+          "da.lproj",
+          "de.lproj",
+          "el.lproj",
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 94,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Launch Screen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Lottie_Lottie.bundle",
+          "SDWebImage_SDWebImage.bundle",
+          "SQLCipher_SQLCipher.bundle",
+          "SwiftProtobuf_SwiftProtobuf.bundle",
+          "libPhoneNumber_libPhoneNumber.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 20,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "org.whispersystems.signal.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 204663983,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 2,
+        "nested_checked_count": 2,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: com.apple.developer.associated-domains",
+          "main app: aps-environment",
+          "main app: com.apple.developer.default-data-protection",
+          "main app: com.apple.developer.in-app-payments",
+          "main app: com.apple.developer.networking.carrier-constrained.app-optimized",
+          "main app: com.apple.developer.networking.carrier-constrained.appcategory",
+          "main app: com.apple.developer.usernotifications.communication",
+          "main app: com.apple.developer.wifi-aware",
+          "main app: com.apple.security.hardened-process",
+          "main app: com.apple.security.hardened-process.checked-allocations",
+          "main app: com.apple.security.hardened-process.dyld-ro",
+          "main app: com.apple.security.hardened-process.enhanced-security-version-string",
+          "main app: com.apple.security.hardened-process.hardened-heap",
+          "main app: com.apple.security.hardened-process.platform-restrictions-string",
+          "PlugIns/SignalNSE.appex: keychain-access-groups",
+          "PlugIns/SignalNSE.appex: com.apple.security.application-groups",
+          "PlugIns/SignalNSE.appex: com.apple.developer.default-data-protection",
+          "PlugIns/SignalNSE.appex: com.apple.developer.networking.carrier-constrained.app-optimized",
+          "PlugIns/SignalNSE.appex: com.apple.developer.networking.carrier-constrained.appcategory",
+          "PlugIns/SignalNSE.appex: com.apple.security.hardened-process",
+          "PlugIns/SignalNSE.appex: com.apple.security.hardened-process.checked-allocations",
+          "PlugIns/SignalNSE.appex: com.apple.security.hardened-process.dyld-ro",
+          "PlugIns/SignalNSE.appex: com.apple.security.hardened-process.enhanced-security-version-string",
+          "PlugIns/SignalNSE.appex: com.apple.security.hardened-process.hardened-heap",
+          "PlugIns/SignalNSE.appex: com.apple.security.hardened-process.platform-restrictions-string",
+          "PlugIns/SignalShareExtension.appex: keychain-access-groups",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.application-groups",
+          "PlugIns/SignalShareExtension.appex: com.apple.developer.default-data-protection",
+          "PlugIns/SignalShareExtension.appex: com.apple.developer.networking.carrier-constrained.app-optimized",
+          "PlugIns/SignalShareExtension.appex: com.apple.developer.networking.carrier-constrained.appcategory",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.hardened-process",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.hardened-process.checked-allocations",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.hardened-process.dyld-ro",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.hardened-process.enhanced-security-version-string",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.hardened-process.hardened-heap",
+          "PlugIns/SignalShareExtension.appex: com.apple.security.hardened-process.platform-restrictions-string"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 3,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)",
+            "main app:com.apple.developer.in-app-payments(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "PlugIns/SignalNSE.appex:com.apple.developer.default-data-protection(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.developer.networking.carrier-constrained.app-optimized(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.developer.networking.carrier-constrained.appcategory(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.security.hardened-process(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.security.hardened-process.checked-allocations(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.security.hardened-process.dyld-ro(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.security.hardened-process.enhanced-security-version-string(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.security.hardened-process.hardened-heap(dropped)",
+            "PlugIns/SignalNSE.appex:com.apple.security.hardened-process.platform-restrictions-string(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.developer.default-data-protection(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.developer.networking.carrier-constrained.app-optimized(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.developer.networking.carrier-constrained.appcategory(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.security.hardened-process(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.security.hardened-process.checked-allocations(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.security.hardened-process.dyld-ro(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.security.hardened-process.enhanced-security-version-string(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.security.hardened-process.hardened-heap(dropped)",
+            "PlugIns/SignalShareExtension.appex:com.apple.security.hardened-process.platform-restrictions-string(dropped)",
+            "main app:com.apple.developer.default-data-protection(dropped)",
+            "main app:com.apple.developer.networking.carrier-constrained.app-optimized(dropped)",
+            "main app:com.apple.developer.networking.carrier-constrained.appcategory(dropped)",
+            "main app:com.apple.developer.usernotifications.communication(dropped)",
+            "main app:com.apple.developer.wifi-aware(dropped)",
+            "main app:com.apple.security.hardened-process(dropped)",
+            "main app:com.apple.security.hardened-process.checked-allocations(dropped)",
+            "main app:com.apple.security.hardened-process.dyld-ro(dropped)",
+            "main app:com.apple.security.hardened-process.enhanced-security-version-string(dropped)",
+            "main app:com.apple.security.hardened-process.hardened-heap(dropped)",
+            "main app:com.apple.security.hardened-process.platform-restrictions-string(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "swift-paperless",
+      "repo": "https://github.com/paulgessinger/swift-paperless",
+      "commit": "07745001f403c07d05a85fdcd4b9d28b104bf8b7",
+      "scheme": "swift-paperless",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "xcodegen",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "xcodebuild",
+      "app_bundle_name": "Paperless.app",
+      "bundle_id": "com.paulgessinger.swift-paperless",
+      "minimum_os_version": "17.0",
+      "nested_bundles": [
+        "PlugIns/ShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/ShareExtension.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "17.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 87,
+          "sizeofcmds": 9384,
+          "load_commands_end_offset": 9416,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 6968
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 15489336,
+        "lproj_count": 8,
+        "lproj_sample": [
+          "da.lproj",
+          "de.lproj",
+          "en.lproj",
+          "fr.lproj",
+          "it.lproj",
+          "nl.lproj",
+          "pl.lproj",
+          "tr.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 16,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "AppShared_AppShared.bundle",
+          "GRDB_GRDB.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": false,
+        "input_entitlements_count": 0,
+        "auto_mode_status": "unsigned_input_na",
+        "auto_mode_ok": null,
+        "auto_block_code": null,
+        "auto_detail": "input .app is unsigned (CODE_SIGNING_ALLOWED=NO); --entitlements auto not applicable",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.paulgessinger.swift-paperless.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "17.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 46059755,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "swiftfin",
+      "repo": "https://github.com/jellyfin/Swiftfin",
+      "commit": "5d48ca973c9e4891a416096c72b06a01dc6f3078",
+      "scheme": "Swiftfin",
+      "shapes": [
+        "swiftui",
+        "spm-heavy",
+        "tvos"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Swiftfin.app",
+      "bundle_id": "org.jellyfin.swiftfin",
+      "minimum_os_version": "18.6",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 2,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 3,
+        "macho_platform": "2",
+        "macho_minos": "18.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 106,
+          "sizeofcmds": 11880,
+          "load_commands_end_offset": 11912,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 4472
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 46364712,
+        "lproj_count": 58,
+        "lproj_sample": [
+          "af.lproj",
+          "ar.lproj",
+          "bg.lproj",
+          "ca.lproj",
+          "cs.lproj",
+          "da.lproj",
+          "de.lproj",
+          "el.lproj",
+          "en-GB.lproj",
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 58,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "CocoaLumberjack_CocoaLumberjack.bundle",
+          "Defaults_Defaults.bundle",
+          "Factory_FactoryKit.bundle",
+          "GTMSessionFetcher_GTMSessionFetcherCore.bundle",
+          "GTMSessionFetcher_GTMSessionFetcherFull.bundle",
+          "Mantis_Mantis.bundle",
+          "swift-nio_NIOPosix.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 1,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "org.jellyfin.swiftfin.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.6",
+        "dev_minimum_os_version": "18.6",
+        "ipa_ok": true,
+        "ipa_bytes": 103720360,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.developer.networking.wifi-info"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [
+            "main app:Swiftfin:undefined/external symbol count (101605) exceeds 50000-symbol scan cap"
+          ],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.networking.wifi-info(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "thunderbird-ios",
+      "repo": "https://github.com/thunderbird/thunderbird-ios",
+      "commit": "b41cfaa9662c2837114619e4ba42ce0b965a2268",
+      "scheme": "Thunderbird",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Thunderbird.app",
+      "bundle_id": "net.thunderbird.ios",
+      "minimum_os_version": "18.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 1,
+        "macho_platform": "2",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 60,
+          "sizeofcmds": 7616,
+          "load_commands_end_offset": 7648,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 8736
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 9146424,
+        "lproj_count": 74,
+        "lproj_sample": [
+          "am.lproj",
+          "ar.lproj",
+          "ast.lproj",
+          "az.lproj",
+          "be.lproj",
+          "bg.lproj",
+          "bn.lproj",
+          "br.lproj",
+          "brh.lproj",
+          "bs.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 74,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "BoltDesignSystem_BoltDesignSystem.bundle",
+          "InfomaniakRichHTMLEditor_InfomaniakRichHTMLEditor.bundle",
+          "swift-nio-ssl_NIOSSL.bundle",
+          "swift-nio_NIOPosix.bundle"
+        ],
+        "loose_icon_png_count": 0,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 2,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "net.thunderbird.ios.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "ipa_ok": true,
+        "ipa_bytes": 21943830,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [
+            "Microsoft MSAL:msauth.net.thunderbird.ios"
+          ],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "unwrap",
+      "repo": "https://github.com/twostraws/Unwrap",
+      "commit": "f5fdfcd31bd91bc62683c84f3b693b4e8a0151b9",
+      "scheme": "Unwrap",
+      "shapes": [
+        "swiftui",
+        "uikit"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Unwrap.app",
+      "bundle_id": "com.hackingwithswift.unwrapswift",
+      "minimum_os_version": "27.0",
+      "nested_bundles": [],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "27.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 56,
+          "sizeofcmds": 6560,
+          "load_commands_end_offset": 6592,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 9792
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 14802696,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 3,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `com.apple.developer.ubiquity-kvstore-identifier` d",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.hackingwithswift.unwrapswift.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "27.0",
+        "dev_minimum_os_version": "27.0",
+        "ipa_ok": true,
+        "ipa_bytes": 68415611,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 0,
+        "nested_checked_count": 0,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.developer.ubiquity-kvstore-identifier"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 1,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "whisperkit",
+      "repo": "https://github.com/argmaxinc/WhisperKit",
+      "commit": "9f99b5cb6a907730543823ad271b82532782a899",
+      "scheme": "WhisperAX",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "WhisperAX.app",
+      "bundle_id": "com.argmax.whisperkit.WhisperAX",
+      "minimum_os_version": "17.0",
+      "nested_bundles": [
+        "Watch/WhisperAX Watch App.app"
+      ],
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "17.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 59,
+          "sizeofcmds": 6888,
+          "load_commands_end_offset": 6920,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 9464
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 72960,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 7,
+        "auto_mode_status": "pass",
+        "auto_mode_ok": true,
+        "auto_block_code": null,
+        "auto_detail": null,
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "com.argmax.whisperkit.WhisperAX.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "17.0",
+        "dev_minimum_os_version": "17.0",
+        "ipa_ok": true,
+        "ipa_bytes": 5222587,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.developer.kernel.increased-memory-limit"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.kernel.increased-memory-limit(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "wikipedia-ios",
+      "repo": "https://github.com/wikimedia/wikipedia-ios",
+      "commit": "11a763dea0c88c140ff8888772aa87ce6fa00c40",
+      "scheme": "Wikipedia",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Wikipedia.app",
+      "bundle_id": "org.wikimedia.wikipedia",
+      "minimum_os_version": "17.6",
+      "nested_bundles": [
+        "PlugIns/ContinueReadingWidget.appex",
+        "PlugIns/NotificationServiceExtension.appex",
+        "PlugIns/WidgetsExtension.appex",
+        "PlugIns/Wikipedia Stickers.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/ContinueReadingWidget.appex",
+        "PlugIns/NotificationServiceExtension.appex",
+        "PlugIns/WidgetsExtension.appex",
+        "PlugIns/Wikipedia Stickers.appex"
+      ],
+      "nested_frameworks_count": 2,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 2,
+        "macho_platform": "2",
+        "macho_minos": "17.6",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 78,
+          "sizeofcmds": 9672,
+          "load_commands_end_offset": 9704,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 6680
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 26817608,
+        "lproj_count": 95,
+        "lproj_sample": [
+          "af.lproj",
+          "ar.lproj",
+          "as.lproj",
+          "ast.lproj",
+          "az.lproj",
+          "be.lproj",
+          "bg.lproj",
+          "bn.lproj",
+          "br.lproj",
+          "bs.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 95,
+        "storyboardc_count": 16,
+        "storyboardc_names": [
+          "DescriptionEditViewController.storyboardc",
+          "DescriptionWelcome.storyboardc",
+          "EditSaveViewController.storyboardc",
+          "Launch Screen.storyboardc",
+          "LibrariesUsed.storyboardc",
+          "Places.storyboardc",
+          "SavedProgressViewController.storyboardc",
+          "WMFAccountCreationViewController.storyboardc",
+          "WMFBarButtonItemPopoverMessageViewController.storyboardc",
+          "WMFCaptchaViewController.storyboardc",
+          "WMFChangePasswordViewController.storyboardc",
+          "WMFForgotPasswordViewController.storyboardc",
+          "WMFLoginViewController.storyboardc",
+          "WMFReferencePanels.storyboardc",
+          "WMFReferencePopoverMessageViewController.storyboardc",
+          "WMFTwoFactorPasswordViewController.storyboardc"
+        ],
+        "nib_count": 47,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "CocoaLumberjack_CocoaLumberjack.bundle",
+          "HCaptcha_HCaptcha.bundle",
+          "SDWebImage_SDWebImage.bundle",
+          "WMFComponents_WMFComponents.bundle",
+          "WMFData_WMFData.bundle",
+          "WMFData_WMFDataMocks.bundle",
+          "WMFLocalizations_WMFNativeLocalizations.bundle"
+        ],
+        "loose_icon_png_count": 8,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 7,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "org.wikimedia.wikipedia.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "17.6",
+        "dev_minimum_os_version": "17.6",
+        "ipa_ok": true,
+        "ipa_bytes": 103796561,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 4,
+        "nested_checked_count": 4,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.associated-domains",
+          "main app: aps-environment",
+          "main app: com.apple.developer.in-app-payments",
+          "main app: com.apple.developer.usernotifications.time-sensitive",
+          "PlugIns/ContinueReadingWidget.appex: com.apple.security.application-groups",
+          "PlugIns/ContinueReadingWidget.appex: com.apple.developer.associated-domains",
+          "PlugIns/NotificationServiceExtension.appex: com.apple.security.application-groups",
+          "PlugIns/WidgetsExtension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 5,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)",
+            "main app:com.apple.developer.in-app-payments(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.usernotifications.time-sensitive(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "wordpress-ios",
+      "repo": "https://github.com/wordpress-mobile/WordPress-iOS",
+      "commit": "a78af4a5a301a7aa539584302a210938680b73d6",
+      "scheme": "WordPress",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "WordPress.app",
+      "bundle_id": "org.wordpress",
+      "minimum_os_version": "18.0",
+      "nested_bundles": [
+        "PlugIns/WordPressDraftActionExtension.appex",
+        "PlugIns/WordPressNotificationServiceExtension.appex",
+        "PlugIns/WordPressShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/WordPressDraftActionExtension.appex",
+        "PlugIns/WordPressNotificationServiceExtension.appex",
+        "PlugIns/WordPressShareExtension.appex"
+      ],
+      "nested_frameworks_count": 14,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 11,
+        "macho_platform": "2",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 144,
+          "sizeofcmds": 15416,
+          "load_commands_end_offset": 15448,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 936
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 8182344,
+        "lproj_count": 34,
+        "lproj_sample": [
+          "ar.lproj",
+          "bg.lproj",
+          "cs.lproj",
+          "cy.lproj",
+          "da.lproj",
+          "de.lproj",
+          "en-AU.lproj",
+          "en-CA.lproj",
+          "en-GB.lproj",
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 68,
+        "storyboardc_count": 15,
+        "storyboardc_names": [
+          "BloggingPromptsViewController.storyboardc",
+          "CommentsList.storyboardc",
+          "DeleteSite.storyboardc",
+          "LaunchScreen.storyboardc",
+          "MenuItemEditing.storyboardc",
+          "Menus.storyboardc",
+          "Notifications.storyboardc",
+          "Pages.storyboardc",
+          "People.storyboardc",
+          "PostStatsTableViewController.storyboardc",
+          "PostingActivityViewController.storyboardc",
+          "ReaderDetailViewController.storyboardc",
+          "Revisions.storyboardc",
+          "SiteStatsDetailTableViewController.storyboardc",
+          "ThemeBrowser.storyboardc"
+        ],
+        "nib_count": 62,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "AutomatticAbout_AutomatticAbout.bundle",
+          "AutomatticTracksiOS_AutomatticTracksModelObjC.bundle",
+          "CocoaLumberjack_CocoaLumberjack.bundle",
+          "DGCharts_DGCharts.bundle",
+          "Down_Down.bundle",
+          "Gravatar_Gravatar.bundle",
+          "Gravatar_GravatarUI.bundle",
+          "Gridicons_Gridicons.bundle",
+          "Lottie_Lottie.bundle",
+          "MediaEditor_MediaEditor.bundle",
+          "Modules_DesignSystem.bundle",
+          "Modules_JetpackSocial.bundle",
+          "Modules_JetpackStats.bundle",
+          "Modules_ShareExtensionCore.bundle",
+          "Modules_WordPressData.bundle",
+          "Modules_WordPressReader.bundle",
+          "Modules_WordPressShared.bundle",
+          "Modules_WordPressSharedObjCUI.bundle",
+          "Modules_WordPressUI.bundle",
+          "SVProgressHUD_SVProgressHUD.bundle",
+          "Starscream_Starscream.bundle",
+          "TOCropViewController_TOCropViewController.bundle",
+          "WordPress-AztecEditor-iOS_Aztec.bundle",
+          "ZIPFoundation_ZIPFoundation.bundle"
+        ],
+        "loose_icon_png_count": 94,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 12,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "org.wordpress.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "ipa_ok": true,
+        "ipa_bytes": 159218357,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 3,
+        "nested_checked_count": 3,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: keychain-access-groups",
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: com.apple.developer.associated-domains",
+          "main app: com.apple.developer.declared-age-range",
+          "main app: aps-environment",
+          "main app: com.apple.developer.applesignin",
+          "main app: com.apple.developer.icloud-services",
+          "PlugIns/WordPressDraftActionExtension.appex: keychain-access-groups",
+          "PlugIns/WordPressDraftActionExtension.appex: com.apple.security.application-groups",
+          "PlugIns/WordPressNotificationServiceExtension.appex: keychain-access-groups",
+          "PlugIns/WordPressNotificationServiceExtension.appex: com.apple.security.application-groups",
+          "PlugIns/WordPressShareExtension.appex: keychain-access-groups",
+          "PlugIns/WordPressShareExtension.appex: com.apple.security.application-groups"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 4,
+          "crash_reporters": [
+            "Sentry"
+          ],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [
+            "main app:WordPress:undefined/external symbol count (205944) exceeds 50000-symbol scan cap"
+          ],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)",
+            "main app:com.apple.developer.applesignin(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.declared-age-range(dropped)",
+            "main app:com.apple.developer.icloud-services(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    },
+    {
+      "id": "yattee",
+      "repo": "https://github.com/yattee/yattee",
+      "commit": "10ea2798eee437b70cb4670a0d1ec2763d52596b",
+      "scheme": "Yattee",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "share-extension",
+        "app-extension",
+        "multiplatform"
+      ],
+      "build_source": "direct",
+      "app_bundle_name": "Yattee.app",
+      "bundle_id": "stream.yattee.app",
+      "minimum_os_version": "18.0",
+      "nested_bundles": [
+        "PlugIns/YatteeShareExtension.appex"
+      ],
+      "nested_appex": [
+        "PlugIns/YatteeShareExtension.appex"
+      ],
+      "nested_frameworks_count": 28,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "2",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2",
+        "macho_headerpad": {
+          "macho_header_bytes": 32,
+          "ncmds": 86,
+          "sizeofcmds": 9968,
+          "load_commands_end_offset": 10000,
+          "first_sect_offset": 16384,
+          "first_data_offset": 16384,
+          "free_headerpad_bytes": 6384
+        }
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 6901032,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 1,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 0,
+        "loose_cgbi_png_count": 2
+      },
+      "dev_packaging": {
+        "input_signed": true,
+        "input_entitlements_count": 8,
+        "auto_mode_status": "blocked",
+        "auto_mode_ok": false,
+        "auto_block_code": "XCLOOM-PREVIEW-ENTITLEMENT-LOSS",
+        "auto_detail": "xcloom: error [runtime_error]: XCLOOM-PREVIEW-ENTITLEMENT-LOSS: the .dev build would lose entitlements or configuration the app relies on: main app: `aps-environment` dropped (not granted: development",
+        "strip_mode_ok": true,
+        "strip_error": null,
+        "dev_bundle_id": "stream.yattee.app.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "installability_ok": true,
+        "installability_problems": [],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_apple_codesign_error": null,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "ipa_ok": true,
+        "ipa_bytes": 47000151,
+        "ipa_error": null,
+        "main_otool_ok": true,
+        "main_otool_errors": [],
+        "main_xcloom_dylibs": [
+          "libXCLoomDevOverlay.dylib",
+          "libXCLoomHotKernel.dylib"
+        ],
+        "nested_found_count": 1,
+        "nested_checked_count": 1,
+        "nested_zero_injection_ok": true,
+        "nested_leaked_dylibs": [],
+        "nested_check_errors": [],
+        "stripped_entitlements": [
+          "main app: com.apple.security.application-groups",
+          "main app: com.apple.developer.icloud-container-identifiers",
+          "main app: com.apple.developer.ubiquity-kvstore-identifier",
+          "main app: aps-environment",
+          "main app: com.apple.developer.icloud-container-environment",
+          "main app: com.apple.developer.icloud-services"
+        ],
+        "compat_audit_summary": {
+          "audited_bundles_count": 2,
+          "crash_reporters": [],
+          "rasp_indicators": [],
+          "runtime_compat_scan_incomplete": [
+            "main app:Yattee:undefined/external symbol count (52878) exceeds 50000-symbol scan cap"
+          ],
+          "google_service_mismatches": [],
+          "third_party_login_callbacks": [],
+          "high_risk_entitlement_losses": [
+            "main app:aps-environment(dropped)"
+          ],
+          "other_entitlement_losses": [
+            "main app:com.apple.developer.icloud-container-environment(dropped)",
+            "main app:com.apple.developer.icloud-services(dropped)"
+          ],
+          "ungranted_entitlements": [],
+          "missing_profiles": [],
+          "other_findings": []
+        }
+      }
+    }
+  ]
+}

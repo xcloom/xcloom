@@ -317,6 +317,8 @@ fn make_pbx_target(
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
     }
@@ -1384,14 +1386,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
         mat_dir: None,
     };
 
-    let empty_graph = FullSpmGraph {
-        packages: BTreeMap::new(),
-        scoped_products: BTreeMap::new(),
-        products_by_name: BTreeMap::new(),
-        targets: BTreeMap::new(),
-        checkouts_by_identity: BTreeMap::new(),
-        artifacts_by_key: BTreeMap::new(),
-    };
+    let empty_graph = FullSpmGraph::default();
     let release_tuning = SpmBuildTuning::from_build_settings(&BTreeMap::new(), false, "arm64");
     assert!(release_tuning.use_wholemodule);
 
@@ -1435,6 +1430,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         plugin_usages: Vec::new(),
         swift_language_mode: "5".into(),
         deployment_target: Some("17.0".into()),
@@ -1456,6 +1452,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
             spec: &res_target,
             graph: &empty_graph,
             dep_arts: &[],
+            declared_dep_arts: &[],
             source_root: &repo,
             work_root: &work_root,
             min_os: "17.0",
@@ -1517,6 +1514,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
             spec: &solo_target,
             graph: &empty_graph,
             dep_arts: &[],
+            declared_dep_arts: &[],
             source_root: &repo,
             work_root: &work_root,
             min_os: "17.0",
@@ -1567,6 +1565,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
             spec: &exec_target,
             graph: &empty_graph,
             dep_arts: &[],
+            declared_dep_arts: &[],
             source_root: &repo,
             work_root: &work_root,
             min_os: "17.0",
@@ -2002,4 +2001,300 @@ fn restore_with_mismatched_sources_does_not_reuse_stale_objects() {
     fs::write(&a, &original_a).unwrap();
     let back = fx.compile(&wt2, "wt2").unwrap();
     assert_compiler_read_sources(&back, &wt2, "back to the restored sources");
+}
+
+/// Cold-build Swift and pure-C SwiftPM targets must use compile-only implicit sibling edges
+/// (`dep_arts`) for compiler flags while publishing ONLY declared dependency metadata
+/// (`declared_dep_arts`) onto both `SpmInterfaceInfo` (including pure-C early publish) and
+/// `BuiltDirectSpmTarget`.
+#[cfg(unix)]
+#[test]
+fn cold_spm_swift_and_pure_c_targets_do_not_publish_implicit_macros_or_xcframeworks() {
+    use crate::spm_graph::{FullSpmGraph, ResolvedSpmTarget, SpmTargetType};
+    use crate::spm_macros::CompiledHostMacroPlugin;
+    use crate::xcframework::{ResolvedXcFrameworkSlice, XcFrameworkLinkage, XcFrameworkSliceInfo};
+
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let pkg_root = repo.join("Packages/DemoPkg");
+    let swift_dir = pkg_root.join("Sources/SwiftClient");
+    let c_dir = pkg_root.join("Sources/CClient");
+    let c_inc = c_dir.join("include");
+    let work_root = td.path().join("work");
+    let cache_dir = td.path().join("cache");
+    let mod_cache = td.path().join("mc");
+    let slice_dir = td.path().join("Fake.xcframework/ios-arm64-simulator");
+    let fw_dir = slice_dir.join("Fake.framework");
+    let macro_bin = td.path().join("bin/FakeMacroPlugin");
+    for d in [
+        &swift_dir,
+        &c_inc,
+        &work_root,
+        &cache_dir,
+        &mod_cache,
+        &fw_dir,
+        macro_bin.parent().unwrap(),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let swift_src = swift_dir.join("Client.swift");
+    fs::write(&swift_src, "public struct Client {}\n").unwrap();
+    let c_hdr = c_inc.join("CClient.h");
+    fs::write(&c_hdr, "int c_client_val(void);\n").unwrap();
+    let c_src = c_dir.join("CClient.c");
+    fs::write(
+        &c_src,
+        "#include \"CClient.h\"\nint c_client_val(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(&macro_bin, "#!/bin/sh\n").unwrap();
+    let fw_bin = fw_dir.join("Fake");
+    fs::write(&fw_bin, "MOCK-DYLIB").unwrap();
+
+    let (mut tc, _, sc_log, _) = build_mock_toolchain(td.path(), false, false);
+    let mock_ar = td.path().join("mock-bin/ar");
+    xcloom_test_support::write_cached_stub_script(
+        &mock_ar,
+        "#!/bin/sh\nset -eu\narchive=\"$2\"\nmkdir -p \"$(dirname \"$archive\")\"\nprintf '!<arch>\\n' > \"$archive\"\n",
+    );
+    tc.ar_bin = mock_ar;
+    let mock_clang = td.path().join("mock-bin/clang");
+    xcloom_test_support::write_cached_stub_script(
+        &mock_clang,
+        "#!/bin/sh\nset -eu\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n[ -n \"$out\" ] && mkdir -p \"$(dirname \"$out\")\" && printf 'MOCK-C-OBJ' > \"$out\"\n",
+    );
+    tc.clang_bin = mock_clang;
+
+    let tc_domain = [0x88u8; 32];
+    let stat_cache = StatHashCache::in_memory();
+    let hdr_cache = Mutex::new(BTreeMap::new());
+    let counters = CasCounters::default();
+    let budget = CoreBudget::new(2);
+    let ctx = DirectBuildCtx {
+        tc: &tc,
+        tc_domain: Some(&tc_domain),
+        cache_dir: &cache_dir,
+        global_cache_dir: None,
+        shared_module_cache: &mod_cache,
+        session_file: None,
+        sandbox: None,
+        flag_policy: None,
+        stat_cache: &stat_cache,
+        hdr_dir_cache: &hdr_cache,
+        budget: Some(&budget),
+        pcm_gate: None,
+        counters: &counters,
+        cocoapods_state_digest: None,
+        source_packages_dirs: &[],
+        index_store_path: None,
+        mat_dir: None,
+    };
+
+    let implicit_dep = SpmInterfaceInfo {
+        module_name: "ImplicitSibling".into(),
+        swiftmodule_dir: Some(td.path().join("implicit-smod")),
+        swiftmodule_digest: Some([0x33u8; 32]),
+        abi_pruned: false,
+        recompiled_this_build: false,
+        public_headers_dir: None,
+        modulemap_path: None,
+        macro_plugins: vec![CompiledHostMacroPlugin {
+            target_name: "FakeMacro".into(),
+            module_name: "FakeMacro".into(),
+            executable_path: macro_bin.clone(),
+            is_wasm: false,
+            sha256_hex: "deadbeef".into(),
+        }],
+        xcframeworks: vec![ResolvedXcFrameworkSlice {
+            xcframework_dir: td.path().join("Fake.xcframework"),
+            xcframework_name: "Fake".into(),
+            info: XcFrameworkSliceInfo {
+                library_identifier: "ios-arm64-simulator".into(),
+                library_path: "Fake.framework".into(),
+                binary_path: None,
+                headers_path: None,
+                bitcode_symbol_maps_path: None,
+                debug_symbols_path: None,
+                supported_platform: "ios".into(),
+                supported_platform_variant: Some("simulator".into()),
+                supported_architectures: vec!["arm64".into()],
+            },
+            slice_dir: slice_dir.clone(),
+            library_path: fw_dir.clone(),
+            binary_path: fw_bin,
+            binary_rel_in_framework: Some(PathBuf::from("Fake")),
+            framework_name: Some("Fake".into()),
+            headers_dir: None,
+            modulemap_path: None,
+            swiftmodule_search_dir: None,
+            companion_bundles: Vec::new(),
+            linkage: XcFrameworkLinkage::DynamicFramework,
+        }],
+        linker_frameworks: vec!["ImplicitSystemKit".into()],
+        linker_libraries: vec!["z".into()],
+        has_cxx: true,
+    };
+
+    let empty_graph = FullSpmGraph::default();
+    let release_tuning = SpmBuildTuning::from_build_settings(&BTreeMap::new(), false, "arm64");
+    let blank_prof = |name: &str| SpmTargetProfile {
+        name: name.into(),
+        start_ms: 0,
+        wait_iface_ms: 0,
+        plugin_ms: 0,
+        res_ms: 0,
+        c_ms: 0,
+        emit_wait_ms: 0,
+        emit_ms: 0,
+        codegen_wait_ms: 0,
+        codegen_ms: 0,
+        ar_ms: 0,
+        cas_ms: 0,
+        end_ms: 0,
+        swift_files: 0,
+        c_files: 0,
+        is_leaf: true,
+        mode: "",
+        slots: 0,
+    };
+
+    // 1. Cold Swift SPM target: sees implicit sibling flags at compile time, but publishes ZERO
+    //    implicit macros / xcframeworks / linker flags / has_cxx on either SpmInterfaceInfo or
+    //    BuiltDirectSpmTarget.
+    let swift_target = ResolvedSpmTarget {
+        key: "demopkg::SwiftClient".into(),
+        package_identity: "demopkg".into(),
+        package_name: "DemoPkg".into(),
+        package_root: pkg_root.clone(),
+        name: "SwiftClient".into(),
+        module_name: "SwiftClient".into(),
+        target_type: SpmTargetType::Regular,
+        target_dir: swift_dir,
+        public_headers_dir: None,
+        sources: vec![pbx_swift_file(swift_src)],
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "5".into(),
+        deployment_target: Some("17.0".into()),
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+    let mut swift_published: Option<SpmInterfaceInfo> = None;
+    let mut prof_swift = blank_prof("SwiftClient");
+    let built_swift = compile_single_spm_target_pipelined(
+        &SpmSingleTargetSpec {
+            spec: &swift_target,
+            graph: &empty_graph,
+            dep_arts: std::slice::from_ref(&implicit_dep),
+            declared_dep_arts: &[],
+            source_root: &repo,
+            work_root: &work_root,
+            min_os: "17.0",
+            triple: "arm64-apple-ios17.0-simulator",
+            is_debug: false,
+            tuning: &release_tuning,
+            is_spm_leaf: true,
+            is_external_pkg: false,
+            allow_untrusted_plugins: true,
+            host_plugin_flags: &[],
+            priority_boost: false,
+        },
+        &ctx,
+        &mut prof_swift,
+        |iface| {
+            swift_published = Some(iface);
+        },
+    )
+    .unwrap();
+    let sc_args = fs::read_to_string(&sc_log).unwrap();
+    assert!(
+        sc_args.contains(&format!("-F {}", slice_dir.display())),
+        "compile-time invocation must receive implicit sibling framework search path: {sc_args}"
+    );
+    assert!(
+        sc_args.contains(&format!(
+            "-Xfrontend -load-plugin-executable -Xfrontend {}#FakeMacro",
+            macro_bin.display()
+        )),
+        "compile-time invocation must receive implicit sibling macro plugin: {sc_args}"
+    );
+    let swift_iface = swift_published.expect("Swift target must publish interface");
+    assert!(swift_iface.macro_plugins.is_empty());
+    assert!(swift_iface.xcframeworks.is_empty());
+    assert!(swift_iface.linker_frameworks.is_empty());
+    assert!(swift_iface.linker_libraries.is_empty());
+    assert!(!swift_iface.has_cxx);
+    assert!(built_swift.macro_plugins.is_empty());
+    assert!(built_swift.xcframeworks.is_empty());
+    assert!(built_swift.linker_frameworks.is_empty());
+    assert!(built_swift.linker_libraries.is_empty());
+    assert!(!built_swift.has_cxx);
+
+    // 2. Cold pure-C SPM target: early publish_iface and returned BuiltDirectSpmTarget must both
+    //    strip implicit-only macros / xcframeworks / linker flags / has_cxx.
+    let c_target = ResolvedSpmTarget {
+        key: "demopkg::CClient".into(),
+        name: "CClient".into(),
+        module_name: "CClient".into(),
+        target_dir: c_dir,
+        public_headers_dir: Some(c_inc),
+        sources: vec![PbxSourceFile {
+            path: c_src,
+            language: SourceLanguage::C,
+            compiler_flags: Vec::new(),
+        }],
+        ..swift_target
+    };
+    let mut c_published: Option<SpmInterfaceInfo> = None;
+    let mut prof_c = blank_prof("CClient");
+    let built_c = compile_single_spm_target_pipelined(
+        &SpmSingleTargetSpec {
+            spec: &c_target,
+            graph: &empty_graph,
+            dep_arts: std::slice::from_ref(&implicit_dep),
+            declared_dep_arts: &[],
+            source_root: &repo,
+            work_root: &work_root,
+            min_os: "17.0",
+            triple: "arm64-apple-ios17.0-simulator",
+            is_debug: false,
+            tuning: &release_tuning,
+            is_spm_leaf: true,
+            is_external_pkg: false,
+            allow_untrusted_plugins: true,
+            host_plugin_flags: &[],
+            priority_boost: false,
+        },
+        &ctx,
+        &mut prof_c,
+        |iface| {
+            c_published = Some(iface);
+        },
+    )
+    .unwrap();
+    let c_iface = c_published.expect("pure-C target must publish interface");
+    assert!(c_iface.macro_plugins.is_empty());
+    assert!(c_iface.xcframeworks.is_empty());
+    assert!(c_iface.linker_frameworks.is_empty());
+    assert!(c_iface.linker_libraries.is_empty());
+    assert!(!c_iface.has_cxx);
+    assert!(built_c.macro_plugins.is_empty());
+    assert!(built_c.xcframeworks.is_empty());
+    assert!(built_c.linker_frameworks.is_empty());
+    assert!(built_c.linker_libraries.is_empty());
+    assert!(!built_c.has_cxx);
 }

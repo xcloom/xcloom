@@ -165,6 +165,70 @@ func subtitle() -> String {
 }
 
 #[test]
+fn classifies_parameter_some_body_edit_hot_and_inlinable_indirect_regex_appex_cold() {
+    // Parameter-position `some` is NOT an opaque return type: body edits stay in-process.
+    let param_base = "import SwiftUI\nfunc row(_ content: some View) -> Int { return 1 }\n";
+    let param_branch = "import SwiftUI\nfunc row(_ content: some View) -> Int { return 2 }\n";
+    assert_eq!(
+        classify_branch_switch_gear(&[BranchFileDiff {
+            path: "Sources/Row.swift".into(),
+            base_contents: Some(param_base.into()),
+            branch_contents: Some(param_branch.into()),
+            target_extension: None,
+        }]),
+        SwitchGear::InProcessDylib
+    );
+
+    // `@inlinable` body edit, `indirect enum`, `isolated deinit`, and opaque closure initializer
+    // all require the cold OTA gear.
+    for (label, base, branch) in [
+        (
+            "inlinable",
+            "@inlinable public func f() -> Int { 1 }\n",
+            "@inlinable public func f() -> Int { 2 }\n",
+        ),
+        (
+            "indirect-enum",
+            "enum E { case a(Int) }\n",
+            "indirect enum E { case a(Int) }\n",
+        ),
+        (
+            "isolated-deinit",
+            "actor A { deinit {} }\n",
+            "actor A { isolated deinit {} }\n",
+        ),
+        (
+            "opaque-closure-init",
+            "struct S { static let v: some Equatable = { 1 }() }\n",
+            "struct S { static let v: some Equatable = { \"x\" }() }\n",
+        ),
+    ] {
+        let gear = classify_branch_switch_gear(&[BranchFileDiff {
+            path: "Sources/Guard.swift".into(),
+            base_contents: Some(base.into()),
+            branch_contents: Some(branch.into()),
+            target_extension: None,
+        }]);
+        assert!(
+            matches!(gear, SwitchGear::IncrementalOta { .. }),
+            "{label} must classify as IncrementalOta, got {gear:?}"
+        );
+    }
+
+    // Bare-slash regex before `WidgetBundle` still routes to appex OTA (fail-closed via CST).
+    let appex_gear = classify_branch_switch_gear(&[BranchFileDiff {
+        path: "Sources/W.swift".into(),
+        base_contents: Some("let r = /foo bar/\nstruct W: WidgetBundle { var body: some Widget { EmptyWidget() } }\n".into()),
+        branch_contents: Some("let r = /foo baz/\nstruct W: WidgetBundle { var body: some Widget { EmptyWidget() } }\n".into()),
+        target_extension: None,
+    }]);
+    assert!(
+        matches!(appex_gear, SwitchGear::IncrementalOta { .. }),
+        "appex WidgetBundle after regex must route to OTA: {appex_gear:?}"
+    );
+}
+
+#[test]
 fn regression_b10_opaque_some_body_edit_is_cold() {
     let base = "import SwiftUI\nstruct HomeView: View {\nlet title: String\nvar body: some View { Text(title) }\nfunc badge() -> some View { Text(\"1\") }\n}\n";
     let body_edit = "import SwiftUI\nstruct HomeView: View {\nlet title: String\nvar body: some View {\n    VStack { Text(title) }\n}\nfunc badge() -> some View { Text(\"1\") }\n}\n";
@@ -507,9 +571,13 @@ fn regression_05_9_broken_swift_parse_fails_safe_to_ota() {
         branch_contents: Some(broken_swift.into()),
         target_extension: None,
     }]);
+    let SwitchGear::IncrementalOta { reasons, .. } = &gear_parse_err else {
+        panic!("Swift parse failure must fail safe to IncrementalOta, got: {gear_parse_err:?}");
+    };
     assert!(
-        matches!(gear_parse_err, SwitchGear::IncrementalOta { .. }),
-        "Swift parse failure must fail safe to IncrementalOta, got: {gear_parse_err:?}"
+        reasons.iter().any(|r| r.contains("Swift parse failed"))
+            && !reasons.iter().any(|r| r.contains(".appex")),
+        "parse error must report Swift parse failure (not .appex): {reasons:?}"
     );
 
     let unbalanced_swift = "struct Unbalanced { var x: Int\n";
@@ -519,9 +587,18 @@ fn regression_05_9_broken_swift_parse_fails_safe_to_ota() {
         branch_contents: Some(unbalanced_swift.into()),
         target_extension: None,
     }]);
+    let SwitchGear::IncrementalOta {
+        reasons: u_reasons, ..
+    } = &gear_unbalanced
+    else {
+        panic!(
+            "unbalanced Swift braces must fail safe to IncrementalOta, got: {gear_unbalanced:?}"
+        );
+    };
     assert!(
-        matches!(gear_unbalanced, SwitchGear::IncrementalOta { .. }),
-        "unbalanced Swift braces must fail safe to IncrementalOta, got: {gear_unbalanced:?}"
+        u_reasons.iter().any(|r| r.contains("Swift parse failed"))
+            && !u_reasons.iter().any(|r| r.contains(".appex")),
+        "unbalanced Swift braces must report Swift parse failure (not .appex): {u_reasons:?}"
     );
 }
 
@@ -985,7 +1062,7 @@ public struct CheckoutCard: View {
     }
 }
 "#;
-    let tagged = rewrite_swiftui_opaque_bodies_with_source_tags(
+    let tagged = rewrite_swiftui_source_tags_line_preserving(
         src,
         Some("Features/Checkout/CheckoutCard.swift"),
     )
@@ -996,14 +1073,23 @@ public struct CheckoutCard: View {
     assert_eq!(tagged.tagged_sites[0].line, 5);
     assert_eq!(tagged.tagged_sites[1].view_type, "CheckoutCard");
     assert_eq!(tagged.tagged_sites[1].line, 10);
-    assert!(tagged.rewritten_source.contains("XCLoomSourceTag.attach("));
-    assert!(tagged.rewritten_source.contains("accessibilityIdentifier"));
+    assert!(tagged.rewritten_source.contains("SwiftUI.Group {"));
     assert!(tagged
         .rewritten_source
-        .contains(r#""Features/Checkout/CheckoutCard.swift""#));
+        .contains(".background(_xcloomSourceTagOverlay("));
+    assert!(tagged
+        .rewritten_source
+        .contains("_XCLoomSourceTagRepresentable(tag: tag)"));
+    assert!(tagged
+        .rewritten_source
+        .contains("xcloom.src:Features/Checkout/CheckoutCard.swift:5:CheckoutCard.NestedBadge"));
+    assert!(tagged
+        .rewritten_source
+        .contains("xcloom.src:Features/Checkout/CheckoutCard.swift:10:CheckoutCard"));
+    assert!(!tagged.rewritten_source.contains("var body: AnyView"));
 
     // Second pass is strictly idempotent.
-    let second = rewrite_swiftui_opaque_bodies_with_source_tags(
+    let second = rewrite_swiftui_source_tags_line_preserving(
         &tagged.rewritten_source,
         Some("Features/Checkout/CheckoutCard.swift"),
     )
@@ -1011,9 +1097,11 @@ public struct CheckoutCard: View {
     assert_eq!(second.rewritten_count, 0);
     assert_eq!(second.rewritten_source, tagged.rewritten_source);
 
-    // Default #fileID mode emits literal #fileID token for Swift compiler expansion.
-    let file_id_mode = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
-    assert!(file_id_mode.rewritten_source.contains("file: #fileID"));
+    // Default #fileID mode emits literal #fileID interpolation for Swift compiler expansion.
+    let file_id_mode = rewrite_swiftui_source_tags_line_preserving(src, None).unwrap();
+    assert!(file_id_mode
+        .rewritten_source
+        .contains("xcloom.src:\\(#fileID):"));
 
     // Wire tag roundtrip.
     let wire = format_xcloom_source_tag("App/Views/Hero.swift", 42, "HeroView");
@@ -1041,7 +1129,7 @@ public struct CheckoutCard: View {
     assert_eq!(staged_res.rewritten_count, 2);
     assert!(std::fs::read_to_string(&staged_path)
         .unwrap()
-        .contains("XCLoomSourceTag"));
+        .contains("_xcloomSourceTagOverlay"));
 }
 
 /// Source tags skip what they could break: a file without a top-level `import SwiftUI`, and a
@@ -1064,8 +1152,7 @@ struct Plain: View {
     }
 }
 "#;
-    let r =
-        rewrite_swiftui_opaque_bodies_with_source_tags(with_return, Some("Gate.swift")).unwrap();
+    let r = rewrite_swiftui_source_tags_line_preserving(with_return, Some("Gate.swift")).unwrap();
     assert_eq!(r.rewritten_count, 1, "{}", r.rewritten_source);
     assert_eq!(r.tagged_sites[0].view_type, "Plain");
     assert!(r
@@ -1080,19 +1167,20 @@ struct Plain: View {
         .ends_with("#endif"));
     assert!(
         r.rewritten_source[footer_start..].starts_with("#if canImport(SwiftUI)\n// ")
-            && r.rewritten_source[footer_start..].contains("\nimport SwiftUI\n"),
-        "the footer imports what it uses"
+            && !r.rewritten_source[footer_start..].contains("\nimport SwiftUI\n")
+            && !r.rewritten_source[footer_start..].contains("\nimport UIKit\n"),
+        "the footer omits bare imports so Swift 6 internal/private imports stay valid"
     );
     assert!(
         r.rewritten_source
-            .find("fileprivate enum XCLoomSourceTag")
+            .find("fileprivate func _xcloomSourceTagOverlay")
             .unwrap()
             > footer_start
     );
 
     // `return` inside a nested closure of the body also leaves the body alone.
     let closure_return = "import SwiftUI\nstruct L: View {\n    var body: some View {\n        List(items, id: \\.self) { i in\n            return Text(i)\n        }\n    }\n}\n";
-    let r = rewrite_swiftui_opaque_bodies_with_source_tags(closure_return, None).unwrap();
+    let r = rewrite_swiftui_source_tags_line_preserving(closure_return, None).unwrap();
     assert_eq!(
         (r.rewritten_count, r.rewritten_source.as_str()),
         (0, closure_return)
@@ -1103,24 +1191,30 @@ struct Plain: View {
         "import SwiftUI\nstruct F: View {\n    var body: some View {\n        TextField(\"a\", text: .constant(\"\")).submitLabel(.return)\n    }\n}\n",
         "import SwiftUI\nstruct F: View {\n    var body: some View {\n        Key(return: true)\n    }\n}\n",
     ] {
-        let r = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
+        let r = rewrite_swiftui_source_tags_line_preserving(src, None).unwrap();
         assert_eq!(r.rewritten_count, 1, "{src}");
     }
 
-    // No top-level SwiftUI import: untouched, even with a `var body: some View`.
+    // No top-level SwiftUI import: untouched, even with a `var body: some View` or Swift 5.7+ bare-slash regexes.
     for src in [
         "import Foundation\nstruct V: View { var body: some View { Text(\"x\") } }\n",
         "struct V: View { var body: some View { Text(\"x\") } }\n",
         "import Foundation\nstruct T { func f() { import_SwiftUI() } }\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+        "import Foundation\nlet re = /\\\"([^\\\"]*)\\\"/\n",
     ] {
-        let r = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
+        let r = rewrite_swiftui_source_tags_line_preserving(src, None).unwrap();
         assert_eq!((r.rewritten_count, r.rewritten_source.as_str()), (0, src), "{src}");
     }
     for src in [
         "@_exported import SwiftUI\nstruct V: View { var body: some View { Text(\"x\") } }\n",
         "@preconcurrency import SwiftUI\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+        "internal import SwiftUI\nstruct V: View { var body: some View { Text(\"x\") } }\n",
+        "private import SwiftUI\nprivate struct V: View { var body: some View { Text(\"x\") } }\n",
     ] {
-        let r = rewrite_swiftui_opaque_bodies_with_source_tags(src, None).unwrap();
+        let r = rewrite_swiftui_source_tags_line_preserving(src, None).unwrap();
         assert_eq!(r.rewritten_count, 1, "{src}");
+        let fs = r.rewritten_source.find("#if canImport(SwiftUI)").unwrap();
+        assert!(!r.rewritten_source[fs..].contains("\nimport SwiftUI\n"));
+        assert!(!r.rewritten_source[fs..].contains("\nimport UIKit\n"));
     }
 }

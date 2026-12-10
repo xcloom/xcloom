@@ -19,6 +19,7 @@ use xcloom_core::config::XCLoomRepoConfig;
 use xcloom_core::macho::PLATFORM_IOS;
 use xcloom_sim::EdgeTunnelHostClient;
 use xcloom_sim::SlimPolicy;
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 #[test]
 fn parse_test_output_ignores_swift_testing_run_summary_lines() {
@@ -383,7 +384,7 @@ fn cached_signed_valid_appstore_app() -> &'static [(PathBuf, Vec<u8>, u32)] {
             plist::Value::String("18.5".into()),
         );
         plist::Value::Dictionary(pl)
-            .to_file_xml(app.join("Info.plist"))
+            .write_xml_nosync(app.join("Info.plist"))
             .unwrap();
 
         sign_appstore_app_dir(&app, "TEAM123456", false, true);
@@ -1607,12 +1608,15 @@ mod direct_sim_boot_tests {
 fn failed_simulator_shutdown_only_fails_the_run_with_shutdown_after() {
     let failed = TestSimulatorReport {
         udid: "SIM-1".into(),
+        device_name: None,
+        runtime: None,
         booted_by_xcloom: true,
         boot_backend: "sim-boot".into(),
         shut_down: false,
         kept_running_reason: None,
         shutdown_error: Some("simctl shutdown failed".into()),
         slim_source: None,
+        slim: false,
     };
 
     let mut lenient = parse_test_output("direct", true, "", 0.1, Vec::new(), None);

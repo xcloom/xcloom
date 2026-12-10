@@ -589,13 +589,19 @@ pub async fn run_smoke_cmd(args: &RunArgs) -> Result<()> {
                     .map(|c| c.scheme.trim())
                     .filter(|s| !s.is_empty())
             });
+        let confine_root = crate::devux::run_helpers::resolve_cli_confine_root(
+            &repo_real,
+            container_path.as_deref(),
+            vcfg.as_ref(),
+            false,
+        );
         let effective_configuration = crate::devux::run_helpers::resolve_cli_configuration(
             &args.configuration,
             vcfg.as_ref(),
             container_path.as_deref(),
             scheme_hint,
             "build",
-            Some(&repo_real),
+            Some(&confine_root),
         );
         let build_res = run_local_pipeline(LocalBuildOptions {
             repo_dir: repo_real.clone(),

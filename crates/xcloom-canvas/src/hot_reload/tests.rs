@@ -588,6 +588,74 @@ let active: Int = 1
     assert_eq!(chk.modified_fields, vec!["BannerCard.active"]);
 }
 
+#[test]
+fn stored_property_detector_fails_closed_on_cst_parse_error_and_unbalanced_directive() {
+    let valid = "struct Card { let title: String }\n";
+    let broken = "struct Card { let title: String\n";
+    let chk_err = detect_stored_property_layout_change(valid, broken);
+    assert!(chk_err.requires_full_rebuild);
+    assert!(chk_err
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Swift CST parse failed"));
+
+    let unclosed_if = "#if DEBUG\nstruct Card { let title: String }\n";
+    let chk_if = detect_stored_property_layout_change(valid, unclosed_if);
+    assert!(chk_if.requires_full_rebuild);
+    assert!(chk_if
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("unclosed #if"));
+}
+
+#[test]
+fn stored_property_detector_allows_everyday_swiftui_scalar_literal_and_conditional_body_edits() {
+    let v1 = r#"import SwiftUI
+struct CounterView: View {
+    @State private var count = 0
+    var title = "Hello"
+    var body: some View {
+#if os(iOS)
+        Text("a")
+#else
+        Text("b")
+#endif
+    }
+}
+"#;
+    let v2_hot = r#"import SwiftUI
+struct CounterView: View {
+    @State private var count = 5
+    var title = "World"
+    var body: some View {
+#if os(iOS)
+        Text("c")
+#else
+        Text("b")
+#endif
+    }
+}
+"#;
+    let hot_chk = detect_stored_property_layout_change(v1, v2_hot);
+    assert!(
+        !hot_chk.requires_full_rebuild,
+        "scalar literal defaults and conditional body edits must stay hot: {hot_chk:?}"
+    );
+
+    // Changing the inferred literal type (`0` -> `"0"`) must still require full rebuild.
+    let v3_type_change = v1.replace(
+        "@State private var count = 0",
+        "@State private var count = \"0\"",
+    );
+    let type_chk = detect_stored_property_layout_change(v1, &v3_type_change);
+    assert!(
+        type_chk.requires_full_rebuild,
+        "inferred scalar literal type swap must fail closed"
+    );
+}
+
 #[tokio::test]
 async fn push_compiled_hot_patch_via_tunnel_rejects_failed_patch_and_unconfigured_tunnel() {
     let tmp = TempDir::new().unwrap();

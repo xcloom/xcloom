@@ -22,17 +22,40 @@ pub(super) struct ActoolResult {
     pub(super) generated_symbols_swift: Option<PathBuf>,
 }
 
+/// Whether `actool --generate-swift-asset-symbols` should run for this target.
+/// Matches Xcode `AssetCatalogCompiler.xcspec`: `ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS`
+/// defaults to `YES` when unset, and is disabled when explicitly empty, `NO`, `0`, or `false`.
 pub(super) fn target_generates_swift_asset_symbols(
     target: &crate::pbxproj_build::ResolvedPbxTarget,
 ) -> bool {
     target
         .build_settings
-        .get("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS")
+        .get("ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS")
         .map(|v| {
             let t = v.trim();
-            !t.eq_ignore_ascii_case("NO") && t != "0" && !t.eq_ignore_ascii_case("false")
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("NO")
+                && t != "0"
+                && !t.eq_ignore_ascii_case("false")
         })
         .unwrap_or(true)
+}
+
+/// Whether `actool --generate-swift-asset-symbol-extensions` should emit SwiftUI/UIKit/AppKit
+/// framework extensions in addition to `ColorResource`/`ImageResource`.
+/// Matches Xcode `AssetCatalogCompiler.xcspec`:
+/// `ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS` defaults to `NO` (enabled only
+/// when explicitly `YES`/`1`/`true`).
+pub(super) fn target_generates_swift_asset_symbol_extensions(
+    target: &crate::pbxproj_build::ResolvedPbxTarget,
+) -> bool {
+    target
+        .build_settings
+        .get("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS")
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("YES") || t == "1" || t.eq_ignore_ascii_case("true")
+        })
 }
 
 pub(super) fn target_generates_string_catalog_symbols(
@@ -152,7 +175,9 @@ pub(crate) fn resolve_target_alternate_app_icons(
             if trimmed.is_empty() || primary_icon.as_deref() == Some(trimmed) {
                 continue;
             }
-            if catalogs.is_empty() || catalog_contains_named_set(catalogs, trimmed, "appiconset") {
+            if catalogs.is_empty()
+                || xcloom_car::catalog_contains_named_set(catalogs, trimmed, "appiconset")
+            {
                 names.insert(trimmed.to_string());
             }
         }
@@ -171,12 +196,105 @@ pub(super) struct ActoolRequest<'a> {
     pub(super) device_families: &'a [String],
     pub(super) dev_lang: &'a str,
     /// Generate `GeneratedAssetSymbols.swift` via `actool --generate-swift-asset-symbols`.
-    /// Xcode native targets enable this by default (gated by
-    /// `ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS`), whereas SwiftPM package
-    /// targets never auto-generate asset symbol extensions.
+    /// Enabled by default for Xcode native targets (gated by
+    /// `ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS`) and for SwiftPM targets containing Swift
+    /// sources and `.xcassets` catalogs (with `generate_swift_asset_symbol_extensions: false`,
+    /// matching Xcode's SwiftPM `actool` invocation).
     pub(super) generate_swift_asset_symbols: bool,
+    /// Value forwarded to `actool --generate-swift-asset-symbol-extensions` (`YES` or `NO`).
+    /// Xcode native targets default to `false` (controlled by
+    /// `ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS`).
+    pub(super) generate_swift_asset_symbol_extensions: bool,
     /// Optional `ASSETCATALOG_COMPILER_OPTIMIZATION` mode (`"space"` or `"time"`).
     pub(super) asset_optimization: Option<&'a str>,
+}
+
+fn resolve_catalog_named_set<'a>(
+    catalogs: &[PathBuf],
+    raw_name: Option<&'a str>,
+    suffix: &str,
+) -> Option<&'a str> {
+    let trimmed = raw_name.map(str::trim).filter(|s| !s.is_empty())?;
+    xcloom_car::catalog_contains_named_set(catalogs, trimmed, suffix).then_some(trimmed)
+}
+
+pub(super) fn resolve_catalog_app_icon<'a>(
+    catalogs: &[PathBuf],
+    raw_name: Option<&'a str>,
+) -> Option<&'a str> {
+    let trimmed = raw_name.map(str::trim).filter(|s| !s.is_empty())?;
+    xcloom_car::APP_ICON_SET_DIR_EXTS
+        .iter()
+        .any(|ext| xcloom_car::catalog_contains_named_set(catalogs, trimmed, ext))
+        .then_some(trimmed)
+}
+
+/// Whether `catalogs` contain a resolved primary app icon or any app-icon set directory matching
+/// [`xcloom_car::APP_ICON_SET_DIR_EXTS`] (`*.appiconset`, `*.stickersiconset`, `*.brandassets`,
+/// `*.iconstack`, `*.solidimagestack`). Used to decide when
+/// `ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR = all|none` must delegate to Apple `actool`
+/// instead of `xcloom-car` (iconless catalogs such as color-only widget extensions are unaffected
+/// by `--standalone-icon-behavior` and stay on the `xcloom-car` fast path). Fails closed (`true`,
+/// delegating to `actool`) on unreadable directories, excessive nesting (`> 16`), or symlinked
+/// directories.
+pub(super) fn catalogs_contain_any_app_icon(
+    catalogs: &[PathBuf],
+    app_icon_name: Option<&str>,
+) -> bool {
+    if resolve_catalog_app_icon(catalogs, app_icon_name).is_some() {
+        return true;
+    }
+    fn walk(dir: &Path, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return true;
+        };
+        for entry_res in rd {
+            let Ok(ent) = entry_res else {
+                return true;
+            };
+            let path = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return true;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                // Ordinary symlinked asset files (e.g. a symlinked `.png`) cannot be an app-icon
+                // set directory; symlinked directories and broken/non-regular symlinks fail closed.
+                if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                    return true;
+                }
+                continue;
+            }
+            if !ft.is_dir() {
+                continue;
+            }
+            if let Some(ext) = path.extension().and_then(|s| s.to_str())
+                && xcloom_car::APP_ICON_SET_DIR_EXTS
+                    .iter()
+                    .any(|want| ext.eq_ignore_ascii_case(want))
+            {
+                return true;
+            }
+            if walk(&path, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+    catalogs.iter().any(|c| match fs::symlink_metadata(c) {
+        Ok(meta) if meta.file_type().is_symlink() => true,
+        Ok(meta) if meta.is_dir() => walk(c, 0),
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    })
+}
+
+fn resolve_catalog_color<'a>(catalogs: &[PathBuf], raw_name: Option<&'a str>) -> Option<&'a str> {
+    resolve_catalog_named_set(catalogs, raw_name, "colorset")
 }
 
 fn rust_car_fast_path_enabled() -> bool {
@@ -190,49 +308,63 @@ fn rust_car_fast_path_enabled() -> bool {
         })
 }
 
-fn try_compile_xcassets_with_rust_car(
+#[cfg(test)]
+pub(super) fn try_compile_xcassets_with_rust_car(
+    req: &ActoolRequest<'_>,
+    include_all_app_icons: bool,
+    alternate_app_icon_names: &[String],
+    standalone_icon_behavior: Option<&str>,
+    stage_out: &Path,
+    stage_partial: &Path,
+    platform: ApplePlatform,
+) -> bool {
+    if resolve_actool_backend_tag(
+        req.catalogs,
+        req.app_icon_name,
+        req.asset_optimization,
+        standalone_icon_behavior,
+        &[],
+    ) != "rust-car"
+    {
+        return false;
+    }
+    try_compile_xcassets_with_rust_car_selected(
+        req,
+        include_all_app_icons,
+        alternate_app_icon_names,
+        stage_out,
+        stage_partial,
+        xcloom_core::config::SdkTarget::from_platform(platform),
+    )
+}
+
+fn try_compile_xcassets_with_rust_car_selected(
     req: &ActoolRequest<'_>,
     include_all_app_icons: bool,
     alternate_app_icon_names: &[String],
     stage_out: &Path,
     stage_partial: &Path,
-    platform: ApplePlatform,
+    sdk_target: xcloom_core::config::SdkTarget,
 ) -> bool {
-    if !rust_car_fast_path_enabled() {
-        return false;
-    }
-    // Delegate `ASSETCATALOG_COMPILER_OPTIMIZATION=space` (Release size parity via deepmap2/HEVC)
-    // and any non-`.xcassets` catalog (`.icon` Icon Composer bundles, `.xcstickers`, `.spriteatlas`)
-    // directly to Apple `actool` so layered icons and space-optimized catalogs are never skipped.
-    if req.asset_optimization == Some("space") {
-        return false;
-    }
     let catalogs = req.catalogs;
-    if catalogs.iter().any(|c| {
-        !c.extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("xcassets"))
-    }) {
-        return false;
-    }
-    let resolved_app_icon = req
-        .app_icon_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && catalog_contains_named_set(catalogs, s, "appiconset"))
-        .map(str::to_string);
+    let resolved_app_icon =
+        resolve_catalog_named_set(catalogs, req.app_icon_name, "appiconset").map(str::to_string);
     let opts = xcloom_car::CompileXcassetsOptions {
-        platform: actool_platform_name(platform).to_string(),
+        platform: sdk_target.sdk_platform_name().to_string(),
         minimum_deployment_target: req.min_os.to_string(),
         app_icon_name: resolved_app_icon,
     };
     let t_car = std::time::Instant::now();
-    match xcloom_car::compile_xcassets_multi_with_alternate_icons(
+    match xcloom_car::compile_xcassets_multi_with_icon_policy(
         catalogs,
         stage_out,
         &opts,
         false,
-        include_all_app_icons,
-        alternate_app_icon_names,
+        xcloom_car::AppIconCompilePolicy {
+            include_all_app_icons,
+            alternate_app_icon_names,
+            auto_detect_primary_icon: false,
+        },
     ) {
         Ok(compiled) => {
             if crate::direct_profile_enabled() {
@@ -244,23 +376,13 @@ fn try_compile_xcassets_with_rust_car(
                 );
             }
             let mut partial = compiled.partial_info_plist;
-            if let Some(accent) = req
-                .accent_color_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && catalog_contains_named_set(catalogs, accent, "colorset")
-            {
+            if let Some(accent) = resolve_catalog_color(catalogs, req.accent_color_name) {
                 partial.insert(
                     "NSAccentColorName".to_string(),
                     PlistValue::String(accent.to_string()),
                 );
             }
-            if let Some(wbg) = req
-                .widget_bg_color_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && catalog_contains_named_set(catalogs, wbg, "colorset")
-            {
+            if let Some(wbg) = resolve_catalog_color(catalogs, req.widget_bg_color_name) {
                 partial.insert(
                     "NSWidgetBackgroundColorName".to_string(),
                     PlistValue::String(wbg.to_string()),
@@ -294,23 +416,63 @@ fn try_compile_xcassets_with_rust_car(
     }
 }
 
+/// Single canonical backend selector shared by CAS key construction and catalog execution so each
+/// compile walks `.xcassets` at most once.
+///
+/// Delegates `ASSETCATALOG_COMPILER_OPTIMIZATION=space` (Release size parity via deepmap2/HEVC),
+/// non-default `ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR` (`all`/`none`) on catalogs with
+/// an app icon (which changes loose PNG emission and `CFBundleIconFiles` in partial Info.plist),
+/// non-empty Layer A `actool` extra flags (`ASSETCATALOG_OTHER_FLAGS`,
+/// `ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE`, etc.), and any non-`.xcassets` catalog (`.icon`
+/// Icon Composer bundles, `.xcstickers`, `.spriteatlas`) directly to Apple `actool` so output
+/// matches Xcode exactly.
 pub(super) fn resolve_actool_backend_tag(
     catalogs: &[PathBuf],
+    app_icon_name: Option<&str>,
     asset_optimization: Option<&str>,
+    standalone_icon_behavior: Option<&str>,
+    extra_flags: &[String],
 ) -> &'static str {
+    if !rust_car_fast_path_enabled()
+        || asset_optimization == Some("space")
+        || !extra_flags.is_empty()
+    {
+        return "actool";
+    }
     let all_xcassets = catalogs.iter().all(|c| {
         c.extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("xcassets"))
     });
-    if rust_car_fast_path_enabled() && asset_optimization != Some("space") && all_xcassets {
-        "rust-car"
-    } else {
-        "actool"
+    if !all_xcassets {
+        return "actool";
     }
+    if standalone_icon_behavior.is_some() && catalogs_contain_any_app_icon(catalogs, app_icon_name)
+    {
+        return "actool";
+    }
+    "rust-car"
 }
 
-fn fold_alternate_icons_into_actool_key(
+pub(super) fn fold_standalone_icon_behavior_into_actool_key(
+    base_key: String,
+    standalone_icon_behavior: Option<&str>,
+) -> String {
+    let Some(behavior) = standalone_icon_behavior
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+    else {
+        return base_key;
+    };
+    let mut h = Sha256::new();
+    h.update(b"xcloom-actool-standalone-icon-v1\0");
+    h.update(base_key.as_bytes());
+    h.update(b"\0");
+    h.update(behavior.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub(super) fn fold_alternate_icons_into_actool_key(
     base_key: String,
     include_all_app_icons: bool,
     alternate_app_icon_names: &[String],
@@ -337,67 +499,383 @@ fn fold_alternate_icons_into_actool_key(
     hex::encode(h.finalize())
 }
 
-pub(super) fn compile_xcassets_actool_cached(
+#[cfg(test)]
+pub(super) fn build_actool_compile_args(
     req: &ActoolRequest<'_>,
-    ctx: &DirectBuildCtx<'_>,
-) -> Result<ActoolResult> {
-    compile_xcassets_actool_cached_with_alternate_icons(req, false, &[], ctx)
+    platform: ApplePlatform,
+    stage_out: &Path,
+    stage_partial: &Path,
+    include_all_app_icons: bool,
+    effective_alt_icons: &[String],
+    standalone_icon_behavior: Option<&str>,
+) -> Vec<String> {
+    let opts = TargetActoolIconOptions {
+        include_all_app_icons,
+        alternate_app_icon_names: effective_alt_icons.to_vec(),
+        standalone_icon_behavior: standalone_icon_behavior.map(str::to_string),
+        extra_flags: Vec::new(),
+    };
+    build_actool_compile_args_for_options(
+        req,
+        xcloom_core::config::SdkTarget::from_platform(platform),
+        stage_out,
+        stage_partial,
+        &opts,
+    )
 }
 
-pub(super) fn compile_xcassets_actool_cached_with_alternate_icons(
+pub(super) fn build_actool_compile_args_for_options(
     req: &ActoolRequest<'_>,
-    include_all_app_icons: bool,
-    alternate_app_icon_names: &[String],
+    sdk_target: xcloom_core::config::SdkTarget,
+    stage_out: &Path,
+    stage_partial: &Path,
+    opts: &TargetActoolIconOptions,
+) -> Vec<String> {
+    let mut compile_args = vec![
+        "--compile".to_string(),
+        stage_out.display().to_string(),
+        "--platform".to_string(),
+        sdk_target.sdk_platform_name().to_string(),
+        "--minimum-deployment-target".to_string(),
+        req.min_os.to_string(),
+        "--output-partial-info-plist".to_string(),
+        stage_partial.display().to_string(),
+    ];
+    // Matches Xcode platform defaults: MacOSX.platform sets COMPRESS_PNG_FILES = NO while
+    // embedded platforms (iOS/tvOS/watchOS/visionOS) default to YES (`CopyPNGFile.xcspec`).
+    if sdk_target.platform != ApplePlatform::MacOs {
+        compile_args.push("--compress-pngs".to_string());
+    }
+    compile_args.extend([
+        "--enable-on-demand-resources".to_string(),
+        "NO".to_string(),
+        "--development-region".to_string(),
+        req.dev_lang.to_string(),
+        "--notices".to_string(),
+        "--warnings".to_string(),
+        "--errors".to_string(),
+        "--output-format".to_string(),
+        "human-readable-text".to_string(),
+    ]);
+    if let Some(opt) = req.asset_optimization {
+        compile_args.push("--optimization".to_string());
+        compile_args.push(opt.to_string());
+    }
+    if let Some(behavior) = opts
+        .standalone_icon_behavior
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+    {
+        compile_args.push("--standalone-icon-behavior".to_string());
+        compile_args.push(behavior.to_string());
+    }
+    for dev in req.device_families {
+        compile_args.push("--target-device".into());
+        compile_args.push(dev.clone());
+    }
+    if let Some(icon) = resolve_catalog_app_icon(req.catalogs, req.app_icon_name) {
+        compile_args.push("--app-icon".into());
+        compile_args.push(icon.to_string());
+    }
+    if opts.include_all_app_icons {
+        compile_args.push("--include-all-app-icons".into());
+    }
+    for alt_icon in &opts.alternate_app_icon_names {
+        compile_args.push("--alternate-app-icon".into());
+        compile_args.push(alt_icon.clone());
+    }
+    if let Some(accent) = resolve_catalog_color(req.catalogs, req.accent_color_name) {
+        compile_args.push("--accent-color".into());
+        compile_args.push(accent.to_string());
+    }
+    if let Some(wbg) = resolve_catalog_color(req.catalogs, req.widget_bg_color_name) {
+        compile_args.push("--widget-background-color".into());
+        compile_args.push(wbg.to_string());
+    }
+    compile_args.extend(opts.extra_flags.iter().cloned());
+    for cat in req.catalogs {
+        compile_args.push(cat.display().to_string());
+    }
+    compile_args
+}
+
+/// Oracle-only helper calling [`resolve_target_actool_icon_options`] and
+/// [`build_actool_compile_args_for_options`] directly for real-`xcodebuild` T1 differential tests.
+#[cfg(feature = "oracle-tests")]
+pub fn oracle_build_actool_compile_args(
+    settings: &std::collections::BTreeMap<String, String>,
+    catalog: &Path,
+    platform: ApplePlatform,
+) -> Vec<String> {
+    let target = super::objc_fw::oracle_minimal_target(
+        settings,
+        vec![crate::pbxproj_build::PbxResourceItem::XcAssets(
+            catalog.to_path_buf(),
+        )],
+    );
+    let catalogs = vec![catalog.to_path_buf()];
+    let icon_opts = resolve_target_actool_icon_options(&target, &catalogs, platform);
+    let device_families = vec!["iphone".to_string()];
+    let req = ActoolRequest {
+        catalogs: &catalogs,
+        source_root: catalog.parent().unwrap_or_else(|| Path::new("/tmp")),
+        app_icon_name: None,
+        accent_color_name: None,
+        widget_bg_color_name: None,
+        min_os: "17.0",
+        device_families: &device_families,
+        dev_lang: "en",
+        generate_swift_asset_symbols: false,
+        generate_swift_asset_symbol_extensions: false,
+        asset_optimization: None,
+        dest_bundle_dir: Some(Path::new("/tmp/out")),
+    };
+    build_actool_compile_args_for_options(
+        &req,
+        xcloom_core::config::SdkTarget::from_platform(platform),
+        Path::new("/tmp/out"),
+        Path::new("/tmp/partial.plist"),
+        &icon_opts,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn build_actool_symbols_args(
+    req: &ActoolRequest<'_>,
+    platform: ApplePlatform,
+    stage_sym_out: &Path,
+    stage_symbols: &Path,
+) -> Vec<String> {
+    build_actool_symbols_args_with_extra(
+        req,
+        xcloom_core::config::SdkTarget::from_platform(platform),
+        stage_sym_out,
+        stage_symbols,
+        &[],
+    )
+}
+
+pub(super) fn build_actool_symbols_args_with_extra(
+    req: &ActoolRequest<'_>,
+    sdk_target: xcloom_core::config::SdkTarget,
+    stage_sym_out: &Path,
+    stage_symbols: &Path,
+    extra_flags: &[String],
+) -> Vec<String> {
+    let mut sym_args = vec![
+        "--compile".to_string(),
+        stage_sym_out.display().to_string(),
+        "--bundle-identifier".to_string(),
+        "com.xcloom.actool".to_string(),
+        "--platform".to_string(),
+        sdk_target.sdk_platform_name().to_string(),
+        "--minimum-deployment-target".to_string(),
+        req.min_os.to_string(),
+        "--generate-swift-asset-symbols".to_string(),
+        stage_symbols.display().to_string(),
+        "--generate-swift-asset-symbol-extensions".to_string(),
+        if req.generate_swift_asset_symbol_extensions {
+            "YES"
+        } else {
+            "NO"
+        }
+        .to_string(),
+        "--development-region".to_string(),
+        req.dev_lang.to_string(),
+        "--errors".to_string(),
+        "--output-format".to_string(),
+        "human-readable-text".to_string(),
+    ];
+    for dev in req.device_families {
+        sym_args.push("--target-device".into());
+        sym_args.push(dev.clone());
+    }
+    sym_args.extend(extra_flags.iter().cloned());
+    for cat in req.catalogs {
+        sym_args.push(cat.display().to_string());
+    }
+    sym_args
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct TargetActoolIconOptions {
+    pub(super) include_all_app_icons: bool,
+    pub(super) alternate_app_icon_names: Vec<String>,
+    pub(super) standalone_icon_behavior: Option<String>,
+    pub(super) extra_flags: Vec<String>,
+}
+
+/// Canonical resolver for a target's alternate-icon, standalone-icon, and Layer A extra actool
+/// flags (`ASSETCATALOG_OTHER_FLAGS`, `ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE`, etc.).
+///
+/// Shared by every target-owned actool compile site (`app_build.rs`, `non_app.rs`,
+/// `bundle/staging.rs`, `spm_build/pbx_overlap.rs`, `watch.rs`, `tests_build.rs`) so precompile
+/// and bundle-staging steps cannot drift on flags or CAS keys.
+pub(super) fn resolve_target_actool_icon_options_for_developer_dir(
+    target: &crate::pbxproj_build::ResolvedPbxTarget,
+    catalogs: &[PathBuf],
+    platform: ApplePlatform,
+    developer_dir: Option<&Path>,
+) -> TargetActoolIconOptions {
+    let (include_all_app_icons, alternate_app_icon_names) =
+        resolve_target_alternate_app_icons(target, catalogs);
+    let standalone_icon_behavior =
+        super::actool_settings::standalone_icon_behavior_opt(target, platform).map(str::to_string);
+    let extra_flags = super::actool_settings::extra_actool_flags_opt_for_developer_dir(
+        target,
+        platform,
+        developer_dir,
+    );
+    TargetActoolIconOptions {
+        include_all_app_icons,
+        alternate_app_icon_names,
+        standalone_icon_behavior,
+        extra_flags,
+    }
+}
+
+#[cfg(any(test, feature = "oracle-tests"))]
+pub(super) fn resolve_target_actool_icon_options(
+    target: &crate::pbxproj_build::ResolvedPbxTarget,
+    catalogs: &[PathBuf],
+    platform: ApplePlatform,
+) -> TargetActoolIconOptions {
+    resolve_target_actool_icon_options_for_developer_dir(target, catalogs, platform, None)
+}
+
+/// Compile a PBX/XcodeGen target's `.xcassets` catalogs through the canonical icon-option
+/// resolver so precompile and bundle staging always compute identical actool arguments and CAS
+/// keys.
+pub(super) fn compile_target_xcassets_actool_cached(
+    target: &crate::pbxproj_build::ResolvedPbxTarget,
+    req: &ActoolRequest<'_>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<ActoolResult> {
-    let ActoolRequest {
-        catalogs,
-        source_root,
-        dest_bundle_dir,
-        min_os,
-        app_icon_name,
-        accent_color_name,
-        widget_bg_color_name,
-        device_families,
-        dev_lang,
-        generate_swift_asset_symbols,
-        asset_optimization,
-    } = *req;
-    let tc = ctx.tc;
-    let cache_dir = ctx.cache_dir;
-    let counters = ctx.counters;
+    let icon_opts = resolve_target_actool_icon_options_for_developer_dir(
+        target,
+        req.catalogs,
+        ctx.tc.platform,
+        Some(ctx.tc.developer_dir.as_path()),
+    );
+    compile_xcassets_actool_cached_with_options(req, &icon_opts, ctx)
+}
+
+pub(super) fn compute_effective_actool_cas_key(
+    req: &ActoolRequest<'_>,
+    icon_opts: &TargetActoolIconOptions,
+    sdk_target: xcloom_core::config::SdkTarget,
+    xcode_product_build: &str,
+    stat_cache: Option<&StatHashCache>,
+) -> Result<(String, &'static str)> {
     let effective_alt_icons: Vec<String> = {
         let mut set = BTreeSet::new();
-        for name in alternate_app_icon_names {
+        for name in &icon_opts.alternate_app_icon_names {
             let trimmed = name.trim();
             if !trimmed.is_empty()
-                && app_icon_name.map(str::trim) != Some(trimmed)
-                && catalog_contains_named_set(catalogs, trimmed, "appiconset")
+                && req.app_icon_name.map(str::trim) != Some(trimmed)
+                && xcloom_car::catalog_contains_named_set(req.catalogs, trimmed, "appiconset")
             {
                 set.insert(trimmed.to_string());
             }
         }
         set.into_iter().collect()
     };
-    let backend_tag = resolve_actool_backend_tag(catalogs, asset_optimization);
-    let base_key = compute_actool_cache_key_with_backend_and_stat_cache(
+    let backend_tag = resolve_actool_backend_tag(
+        req.catalogs,
+        req.app_icon_name,
+        req.asset_optimization,
+        icon_opts.standalone_icon_behavior.as_deref(),
+        &icon_opts.extra_flags,
+    );
+    let base_key = compute_actool_cache_key_for_inputs(
+        &ActoolKeyInputs {
+            catalogs: req.catalogs,
+            source_root: req.source_root,
+            app_icon_name: req.app_icon_name,
+            accent_color_name: req.accent_color_name,
+            widget_bg_color_name: req.widget_bg_color_name,
+            sdk_target,
+            min_os: req.min_os,
+            xcode_product_build,
+            device_families: req.device_families,
+            dev_lang: req.dev_lang,
+            generate_swift_asset_symbols: req.generate_swift_asset_symbols,
+            generate_swift_asset_symbol_extensions: req.generate_swift_asset_symbol_extensions,
+            asset_optimization: req.asset_optimization,
+            extra_flags: &icon_opts.extra_flags,
+            backend_tag,
+        },
+        stat_cache,
+    )?;
+    let alt_key = fold_alternate_icons_into_actool_key(
+        base_key,
+        icon_opts.include_all_app_icons,
+        &effective_alt_icons,
+    );
+    let key = fold_standalone_icon_behavior_into_actool_key(
+        alt_key,
+        icon_opts.standalone_icon_behavior.as_deref(),
+    );
+    Ok((key, backend_tag))
+}
+
+pub(super) fn compile_xcassets_actool_cached(
+    req: &ActoolRequest<'_>,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<ActoolResult> {
+    compile_xcassets_actool_cached_with_options(req, &TargetActoolIconOptions::default(), ctx)
+}
+
+fn compile_xcassets_actool_cached_with_options(
+    req: &ActoolRequest<'_>,
+    opts: &TargetActoolIconOptions,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<ActoolResult> {
+    let ActoolRequest {
         catalogs,
-        source_root,
+        source_root: _,
+        dest_bundle_dir,
+        min_os: _,
         app_icon_name,
-        accent_color_name,
-        widget_bg_color_name,
-        tc.platform,
-        min_os,
-        &tc.xcode_product_build,
-        device_families,
-        dev_lang,
+        accent_color_name: _,
+        widget_bg_color_name: _,
+        device_families: _,
+        dev_lang: _,
         generate_swift_asset_symbols,
-        asset_optimization,
-        backend_tag,
+        generate_swift_asset_symbol_extensions: _,
+        asset_optimization: _,
+    } = *req;
+    let tc = ctx.tc;
+    let cache_dir = ctx.cache_dir;
+    let counters = ctx.counters;
+    let effective_alt_icons: Vec<String> = {
+        let mut set = BTreeSet::new();
+        for name in &opts.alternate_app_icon_names {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && app_icon_name.map(str::trim) != Some(trimmed)
+                && xcloom_car::catalog_contains_named_set(catalogs, trimmed, "appiconset")
+            {
+                set.insert(trimmed.to_string());
+            }
+        }
+        set.into_iter().collect()
+    };
+    let icon_opts = TargetActoolIconOptions {
+        include_all_app_icons: opts.include_all_app_icons,
+        alternate_app_icon_names: effective_alt_icons.clone(),
+        standalone_icon_behavior: opts.standalone_icon_behavior.clone(),
+        extra_flags: opts.extra_flags.clone(),
+    };
+    let sdk_target = tc.sdk_target();
+    let (key, backend_tag) = compute_effective_actool_cas_key(
+        req,
+        &icon_opts,
+        sdk_target,
+        &tc.xcode_product_build,
         Some(ctx.stat_cache),
     )?;
-    let key =
-        fold_alternate_icons_into_actool_key(base_key, include_all_app_icons, &effective_alt_icons);
     let cas_entry = cache_dir.join("actool").join(&key);
     let cas_outputs = cas_entry.join("outputs");
     let cas_partial = cas_entry.join("partial-info.plist");
@@ -447,104 +925,37 @@ pub(super) fn compile_xcassets_actool_cached_with_alternate_icons(
         // When Swift asset symbols are requested, run both invocations in parallel so `Assets.car`,
         // `partial-info.plist`, and `GeneratedAssetSymbols.swift` land atomically in the same CAS
         // entry with zero extra critical-path latency.
-        let mut compile_args = vec![
-            "--compile".to_string(),
-            stage_out.display().to_string(),
-            "--platform".to_string(),
-            actool_platform_name(tc.platform).to_string(),
-            "--minimum-deployment-target".to_string(),
-            min_os.to_string(),
-            "--output-partial-info-plist".to_string(),
-            stage_partial.display().to_string(),
-            "--compress-pngs".to_string(),
-            "--enable-on-demand-resources".to_string(),
-            "NO".to_string(),
-            "--development-region".to_string(),
-            dev_lang.to_string(),
-            "--notices".to_string(),
-            "--warnings".to_string(),
-            "--errors".to_string(),
-            "--output-format".to_string(),
-            "human-readable-text".to_string(),
-        ];
-        if let Some(opt) = asset_optimization {
-            compile_args.push("--optimization".to_string());
-            compile_args.push(opt.to_string());
-        }
-        let mut sym_args = if generate_swift_asset_symbols {
-            vec![
-                "--compile".to_string(),
-                stage_sym_out.display().to_string(),
-                "--bundle-identifier".to_string(),
-                "com.xcloom.actool".to_string(),
-                "--platform".to_string(),
-                actool_platform_name(tc.platform).to_string(),
-                "--minimum-deployment-target".to_string(),
-                min_os.to_string(),
-                "--generate-swift-asset-symbols".to_string(),
-                stage_symbols.display().to_string(),
-                "--generate-swift-asset-symbol-extensions".to_string(),
-                "YES".to_string(),
-                "--development-region".to_string(),
-                dev_lang.to_string(),
-                "--errors".to_string(),
-                "--output-format".to_string(),
-                "human-readable-text".to_string(),
-            ]
+        let compile_args = build_actool_compile_args_for_options(
+            req,
+            sdk_target,
+            &stage_out,
+            &stage_partial,
+            &icon_opts,
+        );
+        let sym_args = if generate_swift_asset_symbols {
+            build_actool_symbols_args_with_extra(
+                req,
+                sdk_target,
+                &stage_sym_out,
+                &stage_symbols,
+                &icon_opts.extra_flags,
+            )
         } else {
             Vec::new()
         };
-        for dev in device_families {
-            compile_args.push("--target-device".into());
-            compile_args.push(dev.clone());
-            if generate_swift_asset_symbols {
-                sym_args.push("--target-device".into());
-                sym_args.push(dev.clone());
-            }
-        }
-        if let Some(icon) = app_icon_name.filter(|s| !s.trim().is_empty())
-            && catalog_contains_named_set(catalogs, icon, "appiconset")
-        {
-            compile_args.push("--app-icon".into());
-            compile_args.push(icon.to_string());
-        }
-        if include_all_app_icons {
-            compile_args.push("--include-all-app-icons".into());
-        }
-        for alt_icon in &effective_alt_icons {
-            compile_args.push("--alternate-app-icon".into());
-            compile_args.push(alt_icon.clone());
-        }
-        if let Some(accent) = accent_color_name.filter(|s| !s.trim().is_empty())
-            && catalog_contains_named_set(catalogs, accent, "colorset")
-        {
-            compile_args.push("--accent-color".into());
-            compile_args.push(accent.to_string());
-        }
-        if let Some(wbg) = widget_bg_color_name.filter(|s| !s.trim().is_empty())
-            && catalog_contains_named_set(catalogs, wbg, "colorset")
-        {
-            compile_args.push("--widget-background-color-name".into());
-            compile_args.push(wbg.to_string());
-        }
-        for cat in catalogs {
-            let s = cat.display().to_string();
-            compile_args.push(s.clone());
-            if generate_swift_asset_symbols {
-                sym_args.push(s);
-            }
-        }
 
         let run_compile_catalog = || -> Result<()> {
             let _permit = ctx.budget.map(|b| b.acquire_c_slot());
-            if try_compile_xcassets_with_rust_car(
-                req,
-                include_all_app_icons,
-                &effective_alt_icons,
-                &stage_out,
-                &stage_partial,
-                tc.platform,
-            ) {
+            if backend_tag == "rust-car"
+                && try_compile_xcassets_with_rust_car_selected(
+                    req,
+                    icon_opts.include_all_app_icons,
+                    &icon_opts.alternate_app_icon_names,
+                    &stage_out,
+                    &stage_partial,
+                    sdk_target,
+                )
+            {
                 return Ok(());
             }
             run_direct_tool_ctx(&tc.actool_bin, &compile_args, None, ctx, "actool")
@@ -702,8 +1113,78 @@ pub(super) struct CompiledIbtoolCas {
     staged_copies: Vec<(Option<String>, PathBuf)>,
 }
 
+fn ibtool_lproj_from_path(ib: &Path) -> Option<String> {
+    ib.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|n| n.ends_with(".lproj"))
+        .map(str::to_string)
+}
+
 pub(super) fn compile_ibtool_to_cas(
     ib_files: &[PathBuf],
+    source_root: &Path,
+    module_name: &str,
+    min_os: &str,
+    device_families: &[String],
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<CompiledIbtoolCas> {
+    let entries: Vec<(Option<String>, PathBuf)> = ib_files
+        .iter()
+        .map(|ib| (ibtool_lproj_from_path(ib), ib.clone()))
+        .collect();
+    compile_ibtool_entries_to_cas(
+        &entries,
+        source_root,
+        module_name,
+        min_os,
+        device_families,
+        ctx,
+    )
+}
+
+fn validate_ibtool_output_dir(dir: &Path, ib: &Path, is_storyboard: bool) -> Result<Vec<PathBuf>> {
+    let mut storyboards = Vec::new();
+    let mut has_nib = false;
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
+        let p = ent.path();
+        if is_storyboard {
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("storyboardc"))
+            {
+                storyboards.push(p);
+            }
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nib"))
+        {
+            has_nib = true;
+        }
+    }
+    if is_storyboard {
+        storyboards.sort();
+        if storyboards.is_empty() {
+            bail!(
+                "ibtool compiled {} without producing a .storyboardc bundle in {}",
+                ib.display(),
+                dir.display()
+            );
+        }
+    } else if !has_nib {
+        bail!(
+            "ibtool compiled {} without producing a .nib output in {}",
+            ib.display(),
+            dir.display()
+        );
+    }
+    Ok(storyboards)
+}
+
+pub(super) fn compile_ibtool_entries_to_cas(
+    ib_entries: &[(Option<String>, PathBuf)],
     source_root: &Path,
     module_name: &str,
     min_os: &str,
@@ -713,16 +1194,18 @@ pub(super) fn compile_ibtool_to_cas(
     let tc = ctx.tc;
     let cache_dir = ctx.cache_dir;
     let counters = ctx.counters;
-    if ib_files.is_empty() {
+    if ib_entries.is_empty() {
         return Ok(CompiledIbtoolCas {
             keys: Vec::new(),
             staged_copies: Vec::new(),
         });
     }
-    let ibtool = tc
-        .ibtool_bin
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("ibtool not found in Xcode DEVELOPER_DIR"))?;
+    let ibtool = tc.ibtool_bin.as_ref().ok_or_else(|| {
+        crate::unsupported::DirectUnsupportedError::prefixed(
+            "unsupported direct-engine build rule [interface-builder]: ibtool not found in Xcode DEVELOPER_DIR"
+                .to_string(),
+        )
+    })?;
 
     struct CompiledIbOne {
         key: String,
@@ -732,8 +1215,10 @@ pub(super) fn compile_ibtool_to_cas(
         storyboards: Vec<PathBuf>,
     }
 
-    let compiled_items =
-        run_resource_items_parallel(ib_files, ctx, |ib| -> Result<CompiledIbOne> {
+    let compiled_items = run_resource_items_parallel(
+        ib_entries,
+        ctx,
+        |(lproj_opt, ib)| -> Result<CompiledIbOne> {
             let rel = display_rel(ib, source_root);
             let ext = ib
                 .extension()
@@ -746,12 +1231,16 @@ pub(super) fn compile_ibtool_to_cas(
                 .hash_file(ib)
                 .with_context(|| format!("hashing {}", ib.display()))?;
             let mut h = Sha256::new();
-            h.update(b"xcloom-direct-ibtool-v3\0");
+            h.update(b"xcloom-direct-ibtool-v4\0");
             h.update(rel.as_bytes());
+            h.update(b"\0");
+            if let Some(lp) = lproj_opt.as_deref() {
+                h.update(lp.as_bytes());
+            }
             h.update(b"\0");
             h.update(module_name.as_bytes());
             h.update(b"\0");
-            h.update(tc.platform.as_str().as_bytes());
+            h.update(tc.sdk_target().sdk_platform_name().as_bytes());
             h.update(b"\0");
             h.update(min_os.as_bytes());
             h.update(b"\0");
@@ -801,48 +1290,26 @@ pub(super) fn compile_ibtool_to_cas(
                     let _ = fs::remove_dir_all(&stage);
                     return Err(err);
                 }
+                if let Err(err) = validate_ibtool_output_dir(&stage, ib, is_storyboard) {
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err(err);
+                }
                 let commit_res =
                     atomic_commit_dir_to_cas(&stage, &cas_entry, PublishMeta::default());
                 let _ = fs::remove_dir_all(&stage);
                 commit_res?;
             }
 
-            let lproj_opt = ib
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .filter(|n| n.ends_with(".lproj"))
-                .map(str::to_string);
-
-            let mut storyboards = Vec::new();
-            if is_storyboard {
-                for ent in fs::read_dir(&cas_entry)? {
-                    let ent = ent?;
-                    let p = ent.path();
-                    if p.extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("storyboardc"))
-                    {
-                        storyboards.push(p);
-                    }
-                }
-                storyboards.sort();
-                if storyboards.is_empty() {
-                    bail!(
-                        "ibtool compiled {} without producing a .storyboardc bundle in {}",
-                        ib.display(),
-                        cas_entry.display()
-                    );
-                }
-            }
+            let storyboards = validate_ibtool_output_dir(&cas_entry, ib, is_storyboard)?;
             Ok(CompiledIbOne {
                 key,
                 cas_entry,
-                lproj_opt,
+                lproj_opt: lproj_opt.clone(),
                 is_storyboard,
                 storyboards,
             })
-        })?;
+        },
+    )?;
 
     let mut keys = Vec::new();
     let mut staged_copies: Vec<(Option<String>, PathBuf)> = Vec::new();
@@ -880,7 +1347,7 @@ pub(super) fn compile_ibtool_to_cas(
             lh.update(b"xcloom-direct-ibtool-link-v1\0");
             lh.update(module_name.as_bytes());
             lh.update(b"\0");
-            lh.update(tc.platform.as_str().as_bytes());
+            lh.update(tc.sdk_target().sdk_platform_name().as_bytes());
             lh.update(b"\0");
             lh.update(min_os.as_bytes());
             lh.update(b"\0");
@@ -906,7 +1373,7 @@ pub(super) fn compile_ibtool_to_cas(
             let link_key = hex::encode(lh.finalize());
             let link_cas_entry = cache_dir.join("ibtool-link").join(&link_key);
 
-            if link_cas_entry.is_dir() {
+            if cas_hit_dir(&link_cas_entry) {
                 counters.hit();
             } else {
                 counters.miss_resource("Interface Builder link (ibtool)");
@@ -1011,22 +1478,33 @@ pub(super) fn compile_ibtool_cached(
     Ok(compiled.keys)
 }
 
-fn metal_min_os_flag(platform: ApplePlatform, min_os: &str) -> Option<String> {
-    let ver = min_os.trim();
-    if ver.is_empty() {
-        return None;
-    }
-    let flag = match platform {
-        ApplePlatform::Ios => "-mios-version-min",
-        ApplePlatform::IosSimulator => "-mios-simulator-version-min",
-        ApplePlatform::MacOs => "-mmacosx-version-min",
-        ApplePlatform::WatchOs => "-mwatchos-version-min",
-        ApplePlatform::TvOs => "-mtvos-version-min",
-        ApplePlatform::VisionOs => "-mxros-version-min",
-    };
-    Some(format!("{flag}={ver}"))
+pub(super) fn compile_ibtool_entries_cached(
+    ib_entries: &[(Option<String>, PathBuf)],
+    source_root: &Path,
+    dest_bundle_dir: &Path,
+    module_name: &str,
+    min_os: &str,
+    device_families: &[String],
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<Vec<String>> {
+    let compiled = compile_ibtool_entries_to_cas(
+        ib_entries,
+        source_root,
+        module_name,
+        min_os,
+        device_families,
+        ctx,
+    )?;
+    materialize_ibtool_cas(&compiled, dest_bundle_dir)?;
+    Ok(compiled.keys)
 }
 
+fn metal_min_os_flag_for_toolchain(tc: &MacosDirectToolchain, min_os: &str) -> Option<String> {
+    let ver = min_os.trim();
+    (!ver.is_empty()).then(|| tc.sdk_target().metal_min_os_flag(ver))
+}
+
+#[cfg(test)]
 fn metal_sdk_name(platform: ApplePlatform) -> &'static str {
     match platform {
         ApplePlatform::Ios => "iphoneos",
@@ -1054,7 +1532,7 @@ fn resolve_metal_compiler_bin(tc: &MacosDirectToolchain) -> Result<PathBuf> {
     }
     static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<(PathBuf, String), PathBuf>>> =
         std::sync::OnceLock::new();
-    let sdk_name = metal_sdk_name(tc.platform).to_string();
+    let sdk_name = tc.sdk_target().sdk_platform_name().to_string();
     let cache_key = (tc.developer_dir.clone(), sdk_name.clone());
     let map = CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
     if let Some(cached) = map
@@ -1105,15 +1583,10 @@ pub(super) fn sanitize_spm_bundle_id_component(raw: &str) -> String {
     }
 }
 
-fn platform_supported_name(platform: ApplePlatform) -> &'static str {
-    match platform {
-        ApplePlatform::Ios => "iPhoneOS",
-        ApplePlatform::IosSimulator => "iPhoneSimulator",
-        ApplePlatform::MacOs => "MacOSX",
-        ApplePlatform::WatchOs => "WatchOS",
-        ApplePlatform::TvOs => "AppleTVOS",
-        ApplePlatform::VisionOs => "XROS",
-    }
+pub(super) fn spm_resource_bundle_id(package_name: &str, target_name: &str) -> String {
+    let pkg_id = sanitize_spm_bundle_id_component(&package_name.to_ascii_lowercase());
+    let tgt_id = sanitize_spm_bundle_id_component(target_name);
+    format!("{pkg_id}.{tgt_id}.resources")
 }
 
 pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
@@ -1125,8 +1598,6 @@ pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
     host_os_build: &str,
     sdk_manifest: &xcloom_core::toolchain::SdkManifest,
 ) -> Dictionary {
-    let pkg_id = sanitize_spm_bundle_id_component(&package_name.to_ascii_lowercase());
-    let tgt_id = sanitize_spm_bundle_id_component(target_name);
     let mut binfo = Dictionary::new();
     let trimmed_build_os = host_os_build.trim();
     if !trimmed_build_os.is_empty() {
@@ -1141,7 +1612,7 @@ pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
     );
     binfo.insert(
         "CFBundleIdentifier".into(),
-        PlistValue::String(format!("{pkg_id}.{tgt_id}.resources")),
+        PlistValue::String(spm_resource_bundle_id(package_name, target_name)),
     );
     binfo.insert(
         "CFBundleInfoDictionaryVersion".into(),
@@ -1155,10 +1626,14 @@ pub(super) fn build_spm_resource_bundle_info_plist_from_manifest(
         "CFBundlePackageType".into(),
         PlistValue::String("BNDL".into()),
     );
+    let sdk_target = xcloom_core::config::SdkTarget::from_platform_and_sdk_name(
+        platform,
+        &sdk_manifest.platform,
+    );
     binfo.insert(
         "CFBundleSupportedPlatforms".into(),
         PlistValue::Array(vec![PlistValue::String(
-            platform_supported_name(platform).into(),
+            sdk_target.cf_bundle_supported_platform().into(),
         )]),
     );
     for (dt_k, dt_v) in sdk_manifest.dt_info_plist_entries(min_os) {
@@ -1290,7 +1765,7 @@ pub(super) fn compile_metal_to_cas(
         h.update(crate::pbxproj_build::normalize_cache_key_arg(a, source_root).as_bytes());
         h.update(b"\0");
     }
-    h.update(tc.platform.as_str().as_bytes());
+    h.update(tc.sdk_target().sdk_platform_name().as_bytes());
     h.update(b"\0");
     h.update(min_os.as_bytes());
     h.update(b"\0");
@@ -1345,7 +1820,7 @@ pub(super) fn compile_metal_to_cas(
         fs::create_dir_all(&stage)?;
         let out_lib = stage.join("default.metallib");
         let mut args = vec!["-isysroot".into(), tc.sdk_path.display().to_string()];
-        if let Some(min_flag) = metal_min_os_flag(tc.platform, min_os) {
+        if let Some(min_flag) = metal_min_os_flag_for_toolchain(tc, min_os) {
             args.push(min_flag);
         }
         args.extend(setting_args.iter().cloned());
@@ -1421,6 +1896,8 @@ mod resource_parity_tests {
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         }
     }
 
@@ -1775,16 +2252,18 @@ pub(super) fn generate_xcstrings_swift_symbols_cached(
         .collect()
 }
 
-pub(super) fn momc_deployment_target_flag(platform: ApplePlatform, min_os: &str) -> String {
-    match platform {
-        ApplePlatform::Ios | ApplePlatform::IosSimulator => {
-            format!("--iphoneos-deployment-target={min_os}")
-        }
-        ApplePlatform::MacOs => format!("--macosx-deployment-target={min_os}"),
-        ApplePlatform::WatchOs => format!("--watchos-deployment-target={min_os}"),
-        ApplePlatform::TvOs => format!("--appletvos-deployment-target={min_os}"),
-        ApplePlatform::VisionOs => format!("--xros-deployment-target={min_os}"),
-    }
+/// Two-argument deployment-target flag pair for Xcode's `momc` (`--<platform>-deployment-target`
+/// followed by `<min_os>` as a separate argv element; Apple's `momc` silently ignores the
+/// single-token `=<min_os>` form).
+pub(super) fn momc_deployment_target_args(platform: ApplePlatform, min_os: &str) -> [String; 2] {
+    let flag = match platform {
+        ApplePlatform::Ios | ApplePlatform::IosSimulator => "--iphoneos-deployment-target",
+        ApplePlatform::MacOs => "--macosx-deployment-target",
+        ApplePlatform::WatchOs => "--watchos-deployment-target",
+        ApplePlatform::TvOs => "--appletvos-deployment-target",
+        ApplePlatform::VisionOs => "--xros-deployment-target",
+    };
+    [flag.to_string(), min_os.to_string()]
 }
 
 /// Compile Core Data `.xcdatamodeld` / `.xcdatamodel` bundles into `.momd` / `.mom` via Xcode's
@@ -1836,12 +2315,12 @@ pub(super) fn compile_momc_to_cas(
         model_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut h = Sha256::new();
-        h.update(b"xcloom-direct-momc-v1\0");
+        h.update(b"xcloom-direct-momc-v2\0");
         h.update(rel.as_bytes());
         h.update(b"\0");
         h.update(module_name.as_bytes());
         h.update(b"\0");
-        h.update(tc.platform.as_str().as_bytes());
+        h.update(tc.sdk_target().sdk_platform_name().as_bytes());
         h.update(b"\0");
         h.update(min_os.as_bytes());
         h.update(b"\0");
@@ -1871,9 +2350,11 @@ pub(super) fn compile_momc_to_cas(
             ));
             fs::create_dir_all(&stage)?;
             let out_target = stage.join(&out_name);
+            let [dt_flag, dt_ver] = momc_deployment_target_args(tc.platform, min_os);
             let args = vec![
                 format!("--sdkroot={}", tc.sdk_path.display()),
-                momc_deployment_target_flag(tc.platform, min_os),
+                dt_flag,
+                dt_ver,
                 "--action".into(),
                 "compile".into(),
                 "--module".into(),
@@ -2109,12 +2590,12 @@ pub(super) fn generate_momc_sources_cached(
         model_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut h = Sha256::new();
-        h.update(b"xcloom-direct-momc-gen-v1\0");
+        h.update(b"xcloom-direct-momc-gen-v2\0");
         h.update(rel.as_bytes());
         h.update(b"\0");
         h.update(module_name.as_bytes());
         h.update(b"\0");
-        h.update(tc.platform.as_str().as_bytes());
+        h.update(tc.sdk_target().sdk_platform_name().as_bytes());
         h.update(b"\0");
         h.update(min_os.as_bytes());
         h.update(b"\0");
@@ -2148,9 +2629,11 @@ pub(super) fn generate_momc_sources_cached(
                 NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir_all(&stage)?;
+            let [dt_flag, dt_ver] = momc_deployment_target_args(tc.platform, min_os);
             let mut args = vec![
                 format!("--sdkroot={}", tc.sdk_path.display()),
-                momc_deployment_target_flag(tc.platform, min_os),
+                dt_flag,
+                dt_ver,
                 "--action".into(),
                 "generate".into(),
                 "--module".into(),
@@ -2235,7 +2718,7 @@ pub(super) fn compile_mapc_to_cas(
         h.update(b"xcloom-direct-mapc-v1\0");
         h.update(rel.as_bytes());
         h.update(b"\0");
-        h.update(tc.platform.as_str().as_bytes());
+        h.update(tc.sdk_target().sdk_platform_name().as_bytes());
         h.update(b"\0");
         h.update(tc.xcode_product_build.as_bytes());
         h.update(b"\0");
@@ -2530,159 +3013,4 @@ pub(super) fn lipo_universal_cached(
     clone_or_copy_entry(&cas_bin, out_path)?;
     set_exec_permissions(out_path)?;
     Ok((key, cas_bin))
-}
-
-#[cfg(test)]
-mod alternate_app_icon_resource_tests {
-    use super::*;
-    use crate::pbxproj_build::ResolvedPbxTarget;
-
-    const TINY_1X1_RGBA_PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x10,
-        0x08, 0x38, 0xF1, 0x1F, 0x00, 0x03, 0xC4, 0x02, 0x28, 0x7B, 0xA4, 0x6F, 0xA6, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-
-    fn write_icon_set(catalog: &Path, name: &str) {
-        let dir = catalog.join(format!("{name}.appiconset"));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("icon.png"), TINY_1X1_RGBA_PNG).unwrap();
-        fs::write(
-            dir.join("Contents.json"),
-            r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
-        )
-        .unwrap();
-    }
-
-    fn minimal_app_target(build_settings: BTreeMap<String, String>) -> ResolvedPbxTarget {
-        ResolvedPbxTarget {
-            id: "T_APP".into(),
-            name: "DemoApp".into(),
-            product_name: "DemoApp".into(),
-            module_name: "DemoApp".into(),
-            product_type: "com.apple.product-type.application".into(),
-            bundle_id: "com.example.demo".into(),
-            marketing_version: "1.0".into(),
-            current_project_version: "1".into(),
-            deployment_target: "17.0".into(),
-            explicit_deployment_target: None,
-            infoplist_file: None,
-            info_plist_properties: Dictionary::new(),
-            generate_infoplist: true,
-            code_sign_entitlements: None,
-            inline_entitlements: None,
-            bridging_header: None,
-            public_headers: Vec::new(),
-            private_headers: Vec::new(),
-            project_headers: Vec::new(),
-            prefix_header: None,
-            modulemap_file: None,
-            sources: Vec::new(),
-            header_search_dirs: Vec::new(),
-            resources: Vec::new(),
-            interface_builder_files: Vec::new(),
-            metal_sources: Vec::new(),
-            icon_bundles: Vec::new(),
-            core_data_models: Vec::new(),
-            core_data_mapping_models: Vec::new(),
-            intent_definitions: Vec::new(),
-            ml_models: Vec::new(),
-            scn_assets: Vec::new(),
-            sprite_atlases: Vec::new(),
-            build_rules: Vec::new(),
-            extra_build_rule_inputs: Vec::new(),
-            copy_files: Vec::new(),
-            legacy_target: None,
-            shell_script_phases: Vec::new(),
-            xcframeworks: Vec::new(),
-            system_frameworks: Vec::new(),
-            system_libraries: Vec::new(),
-            dependency_target_ids: Vec::new(),
-            dep_embed_subdirs: Default::default(),
-            dep_keep_headers: Default::default(),
-            swift_package_products: Vec::new(),
-            build_settings,
-            settings_diagnostics: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn resolves_target_alternate_app_icon_settings_and_emits_partial_plist() {
-        let td = tempfile::tempdir().unwrap();
-        let catalog = td.path().join("Assets.xcassets");
-        fs::create_dir_all(&catalog).unwrap();
-        fs::write(
-            catalog.join("Contents.json"),
-            r#"{"info":{"author":"xcode","version":1}}"#,
-        )
-        .unwrap();
-        write_icon_set(&catalog, "AppIcon");
-        write_icon_set(&catalog, "AltDark");
-        write_icon_set(&catalog, "AltRetro");
-
-        let target = minimal_app_target(BTreeMap::from([
-            (
-                "ASSETCATALOG_COMPILER_APPICON_NAME".into(),
-                "AppIcon".into(),
-            ),
-            (
-                "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS".into(),
-                "YES".into(),
-            ),
-            (
-                "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES".into(),
-                "AltRetro, AltDark MissingIcon AppIcon".into(),
-            ),
-        ]));
-
-        let catalogs = vec![catalog.clone()];
-        let (include_all, alt_names) = resolve_target_alternate_app_icons(&target, &catalogs);
-        assert!(include_all);
-        assert_eq!(alt_names, vec!["AltDark", "AltRetro"]);
-
-        // Cache key changes when alternate icon settings change.
-        let k_default = fold_alternate_icons_into_actool_key("base".into(), false, &[]);
-        let k_all = fold_alternate_icons_into_actool_key("base".into(), true, &[]);
-        let k_one = fold_alternate_icons_into_actool_key("base".into(), false, &["AltDark".into()]);
-        assert_eq!(k_default, "base");
-        assert_ne!(k_default, k_all);
-        assert_ne!(k_all, k_one);
-
-        // Rust-CAR fast path compiles both alternates and writes CFBundleAlternateIcons into partial-info.plist.
-        let stage_out = td.path().join("stage_out");
-        let stage_partial = td.path().join("partial-info.plist");
-        fs::create_dir_all(&stage_out).unwrap();
-        let req = ActoolRequest {
-            catalogs: &catalogs,
-            source_root: td.path(),
-            dest_bundle_dir: None,
-            min_os: "17.0",
-            app_icon_name: Some("AppIcon"),
-            accent_color_name: None,
-            widget_bg_color_name: None,
-            device_families: &["iphone".into(), "ipad".into()],
-            dev_lang: "en",
-            generate_swift_asset_symbols: false,
-            asset_optimization: None,
-        };
-        assert!(try_compile_xcassets_with_rust_car(
-            &req,
-            include_all,
-            &alt_names,
-            &stage_out,
-            &stage_partial,
-            ApplePlatform::Ios,
-        ));
-        let (partial, _) = read_plist_preserving_format(&stage_partial).unwrap();
-        let alts = partial
-            .get("CFBundleIcons")
-            .and_then(PlistValue::as_dictionary)
-            .and_then(|d| d.get("CFBundleAlternateIcons"))
-            .and_then(PlistValue::as_dictionary)
-            .expect("partial-info.plist must contain CFBundleAlternateIcons");
-        assert!(alts.contains_key("AltDark"));
-        assert!(alts.contains_key("AltRetro"));
-    }
 }

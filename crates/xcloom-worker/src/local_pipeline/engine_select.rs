@@ -39,6 +39,7 @@ pub struct LocalEnginePreflightOutcome {
     pub spm_verified_for_publish: bool,
     pub spm_published_early: bool,
     pub spm_resolve_ms: u64,
+    pub scheme_pre_actions_ran: bool,
 }
 
 /// The options of a local run that only the xcodebuild path honors.
@@ -116,6 +117,7 @@ struct AutoEngineResolveState {
     spm_verified_for_publish: bool,
     spm_published_early: bool,
     spm_resolve_ms: u64,
+    scheme_pre_actions_ran: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -141,6 +143,7 @@ async fn resolve_auto_engine_for_macos(
             spm_verified_for_publish: verified,
             spm_published_early: published_early,
             spm_resolve_ms: spm_ms,
+            scheme_pre_actions_ran: false,
         }
     };
 
@@ -299,6 +302,7 @@ async fn resolve_auto_engine_for_macos(
 
     let t_spm_resolve = std::time::Instant::now();
     let mut spm_published_early = false;
+    let mut scheme_pre_actions_ran = false;
     if is_standalone_spm {
         let pkg_bg = if project_path.is_file() {
             project_path.parent().unwrap_or(project_path).to_path_buf()
@@ -386,6 +390,88 @@ async fn resolve_auto_engine_for_macos(
             }
         }
     } else {
+        // Run any trusted scheme `BuildAction` `<PreActions>` before `xcodebuild
+        // -resolvePackageDependencies` so schemes that download/generate local SwiftPM packages
+        // in `<PreActions>` (such as prebuilt Rust/C++ packages) resolve cleanly.
+        if !inp.opts.security().untrusted_source() && !inp.opts.security().lock_hooks_and_plugins {
+            let pre_proj = project_path.to_path_buf();
+            let pre_scheme = effective_resolve_scheme.clone().unwrap_or_default();
+            let pre_cfg = inp.cfg_early.to_string();
+            let pre_plat = inp.platform_early;
+            let pre_dev = early_dev_dir.map(Path::to_path_buf);
+            let pre_work = inp.dd_dir.join("direct-build");
+            let pre_cache = inp.cache_base.to_path_buf();
+            let pre_confine = Some(if inp.opts.hosted_ephemeral_vm {
+                inp.repo_real.to_path_buf()
+            } else {
+                xcloom_direct::resolve_trusted_project_confine_root(
+                    inp.repo_real,
+                    project_path,
+                    inp.effective_vcfg,
+                    inp.opts.security().untrusted_source(),
+                )
+            });
+            let pre_extra = preflight_extra_settings.clone();
+            let (pre_script_env, _) = super::direct::resolve_direct_script_env(
+                inp.repo_real,
+                inp.effective_vcfg,
+                inp.opts.security().lock_hooks_and_plugins,
+            );
+            let pre_sp_dirs = sp_dirs_early.clone();
+            let pre_res = tokio::task::spawn_blocking(move || {
+                xcloom_direct::direct_macos::run_trusted_scheme_pre_actions_for_spm_resolve(
+                    &xcloom_direct::direct_macos::SchemePreActionsResolveRequest {
+                        project_path: &pre_proj,
+                        scheme: &pre_scheme,
+                        configuration: &pre_cfg,
+                        platform: pre_plat,
+                        developer_dir: pre_dev.as_deref(),
+                        work_dir: &pre_work,
+                        cache_dir: &pre_cache,
+                        extra_build_settings: &pre_extra,
+                        script_env: &pre_script_env,
+                        source_packages_dirs: &pre_sp_dirs,
+                        workspace_confine_root: pre_confine.as_deref(),
+                        trusted: true,
+                    },
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(anyhow::anyhow!(
+                    "joining scheme PreActions task failed: {e}"
+                ))
+            });
+            match pre_res {
+                Ok(n) if n > 0 => {
+                    scheme_pre_actions_ran = true;
+                    if !inp.opts.quiet {
+                        eprintln!(
+                            "xcloom (local): ran {n} scheme BuildAction PreAction(s) before SwiftPM resolution"
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let (eng, fb) = auto_fallback_outcome(
+                        format!(
+                            "scheme BuildAction PreActions failed before SwiftPM resolution ({err}); falling back from direct engine"
+                        ),
+                        inp.opts.quiet,
+                    );
+                    return make_state(
+                        eng,
+                        fb,
+                        resolved_path,
+                        usable_dd_source_packages,
+                        spm_verified_for_publish,
+                        false,
+                        t_spm_resolve.elapsed().as_millis() as u64,
+                    );
+                }
+            }
+        }
+
         // Clear any stale `.xcloom-resolved-hash` before invoking `xcodebuild -resolvePackageDependencies`
         // so an interrupted resolve can never look verified.
         worktree_cache::clear_source_packages_marker(inp.dd_dir);
@@ -500,7 +586,7 @@ async fn resolve_auto_engine_for_macos(
         preflight_cache_opt,
         &preflight_extra_settings,
     );
-    match recheck {
+    let mut out = match recheck {
         DirectAutoPreflight::Eligible { .. } => make_state(
             LocalBuildEngine::Direct,
             None,
@@ -552,7 +638,9 @@ async fn resolve_auto_engine_for_macos(
                 spm_resolve_ms,
             )
         }
-    }
+    };
+    out.scheme_pre_actions_ran = scheme_pre_actions_ran;
+    out
 }
 
 /// Seed shared worktree `SourcePackages` BEFORE direct preflight, verify checkout freshness
@@ -612,6 +700,7 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
                 spm_verified_for_publish: false,
                 spm_published_early: false,
                 spm_resolve_ms: 0,
+                scheme_pre_actions_ran: false,
             };
         }
     };
@@ -812,6 +901,7 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
             spm_verified_for_publish: spm_verified_initial,
             spm_published_early: false,
             spm_resolve_ms: 0,
+            scheme_pre_actions_ran: false,
         },
         LocalBuildEngine::Xcodebuild => AutoEngineResolveState {
             engine: LocalBuildEngine::Xcodebuild,
@@ -823,6 +913,7 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
             spm_verified_for_publish: spm_verified_initial,
             spm_published_early: false,
             spm_resolve_ms: 0,
+            scheme_pre_actions_ran: false,
         },
         LocalBuildEngine::Auto
             if let Some(reason) = xcodebuild_only_reason(
@@ -840,6 +931,7 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
                 spm_verified_for_publish: spm_verified_initial,
                 spm_published_early: false,
                 spm_resolve_ms: 0,
+                scheme_pre_actions_ran: false,
             }
         }
         LocalBuildEngine::Auto => {
@@ -896,6 +988,7 @@ pub(crate) async fn select_local_engine_with_spm_preflight(
         spm_verified_for_publish: state.spm_verified_for_publish,
         spm_published_early: state.spm_published_early,
         spm_resolve_ms: state.spm_resolve_ms,
+        scheme_pre_actions_ran: state.scheme_pre_actions_ran,
     }
 }
 

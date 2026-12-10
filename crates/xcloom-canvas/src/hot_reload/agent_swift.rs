@@ -372,47 +372,84 @@ public final class XCLoomHotAgent: @unchecked Sendable {
         }
     }
 
-    private func readFullHttpRequest(_ fd: Int32) -> (head: String, body: Data)? {
-        let maxBytes = 1_048_576
+    private enum ParsedHttpRead {
+        case ok(head: String, body: Data)
+        case payloadTooLarge(limitBytes: Int)
+        case invalid
+    }
+
+    private static let defaultMaxBodyBytes = 32 * 1024 * 1024
+    private static let maxResourceBodyBytes = XCLoomResourcePatchConstants.maxBundleBytes
+
+    private func readFullHttpRequest(_ fd: Int32) -> ParsedHttpRead {
+        let maxHeaderBytes = 64 * 1024
         var raw: [UInt8] = []
         raw.reserveCapacity(4096)
         var chunk = [UInt8](repeating: 0, count: 16384)
         let sep: [UInt8] = [13, 10, 13, 10]
         var bodyStart: Int? = nil
         var expectedBodyLen = 0
+        var activeMaxBodyBytes = Self.defaultMaxBodyBytes
 
-        while raw.count < maxBytes {
+        while true {
             let n = read(fd, &chunk, chunk.count)
             if n <= 0 { break }
             raw.append(contentsOf: chunk[0..<n])
 
-            if bodyStart == nil, raw.count >= 4 {
-                for i in 0...(raw.count - 4) {
-                    if raw[i] == sep[0] && raw[i + 1] == sep[1] && raw[i + 2] == sep[2] && raw[i + 3] == sep[3] {
-                        bodyStart = i + 4
-                        let headStr = String(decoding: raw[0..<i], as: UTF8.self)
-                        for line in headStr.components(separatedBy: "\r\n") {
-                            let parts = line.split(separator: ":", maxSplits: 1)
-                            if parts.count == 2 && parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
-                                let val = parts[1].trimmingCharacters(in: .whitespaces)
-                                expectedBodyLen = min(max(Int(val) ?? 0, 0), maxBytes)
+            if bodyStart == nil {
+                if raw.count >= 4 {
+                    for i in 0...(raw.count - 4) {
+                        if raw[i] == sep[0] && raw[i + 1] == sep[1] && raw[i + 2] == sep[2] && raw[i + 3] == sep[3] {
+                            bodyStart = i + 4
+                            let headStr = String(decoding: raw[0..<i], as: UTF8.self)
+                            let lines = headStr.components(separatedBy: "\r\n")
+                            let reqPath = lines.first?.split(separator: " ").dropFirst().first
+                                .map { String($0).split(separator: "?", maxSplits: 1).first.map(String.init) ?? String($0) }
+                                ?? ""
+                            activeMaxBodyBytes = (reqPath == "/reload_resources")
+                                ? Self.maxResourceBodyBytes
+                                : Self.defaultMaxBodyBytes
+                            for line in lines.dropFirst() {
+                                let parts = line.split(separator: ":", maxSplits: 1)
+                                if parts.count == 2 && parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
+                                    let val = parts[1].trimmingCharacters(in: .whitespaces)
+                                    guard let parsed = UInt64(val) else {
+                                        return .invalid
+                                    }
+                                    if parsed > UInt64(activeMaxBodyBytes) {
+                                        return .payloadTooLarge(limitBytes: activeMaxBodyBytes)
+                                    }
+                                    expectedBodyLen = Int(parsed)
+                                }
                             }
+                            break
                         }
-                        break
                     }
+                }
+                if bodyStart == nil && raw.count > maxHeaderBytes {
+                    return .invalid
                 }
             }
 
-            if let bs = bodyStart, (raw.count - bs) >= expectedBodyLen {
-                break
+            if let bs = bodyStart {
+                let receivedBody = raw.count - bs
+                if receivedBody > activeMaxBodyBytes {
+                    return .payloadTooLarge(limitBytes: activeMaxBodyBytes)
+                }
+                if receivedBody >= expectedBodyLen {
+                    break
+                }
             }
         }
 
-        guard let bs = bodyStart else { return nil }
+        guard let bs = bodyStart else { return .invalid }
         let headStr = String(decoding: raw[0..<(bs - 4)], as: UTF8.self)
-        let endIdx = min(raw.count, bs + max(expectedBodyLen, raw.count - bs))
-        let sliceEnd = expectedBodyLen > 0 ? min(raw.count, bs + expectedBodyLen) : endIdx
-        return (head: headStr, body: Data(raw[bs..<sliceEnd]))
+        let receivedBody = raw.count - bs
+        if receivedBody > activeMaxBodyBytes {
+            return .payloadTooLarge(limitBytes: activeMaxBodyBytes)
+        }
+        let sliceEnd = expectedBodyLen > 0 ? min(raw.count, bs + expectedBodyLen) : raw.count
+        return .ok(head: headStr, body: Data(raw[bs..<sliceEnd]))
     }
 
     private func parseCoordTarget(_ rawTarget: String?) -> (Double, Double)? {
@@ -434,7 +471,21 @@ public final class XCLoomHotAgent: @unchecked Sendable {
     }
 
     private func handleClient(_ fd: Int32) {
-        guard let req = readFullHttpRequest(fd) else { return }
+        let req: (head: String, body: Data)
+        switch readFullHttpRequest(fd) {
+        case .ok(let head, let body):
+            req = (head, body)
+        case .payloadTooLarge(let limitBytes):
+            let limitMiB = limitBytes / (1024 * 1024)
+            writeJson(fd, status: "413 Payload Too Large", obj: [
+                "ok": false,
+                "code": "payload_too_large",
+                "error": "Content-Length exceeds \(limitMiB) MiB limit"
+            ])
+            return
+        case .invalid:
+            return
+        }
         let reqLine = req.head.components(separatedBy: "\r\n").first ?? ""
         let tokens = reqLine.split(separator: " ")
         guard tokens.count >= 2 else { return }
@@ -545,6 +596,122 @@ public final class XCLoomHotAgent: @unchecked Sendable {
                     "rebound_objc": lastReboundObjc,
                     "rebound_symbols": lastReboundSwift + lastReboundObjc,
                     "invalidated_hosting_views": invalidatedHostingViews
+                ])
+            }
+
+        case ("POST", "/reload_resources"):
+            let ct = headers["content-type"]?.split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+            let isOctet = ct == "application/octet-stream"
+            let isJson = isJsonContentType(headers: headers)
+            guard isOctet || isJson else {
+                writeJson(fd, status: "415 Unsupported Media Type", obj: [
+                    "ok": false,
+                    "code": "unsupported_media_type",
+                    "error": "Content-Type must be application/octet-stream or application/json"
+                ])
+                return
+            }
+            var bundleData: Data? = nil
+            var doReset = false
+            if isOctet {
+                bundleData = req.body
+            } else if let json = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] {
+                if (json["reset"] as? Bool) == true {
+                    doReset = true
+                } else if let b64 = (json["bundle_base64"] as? String) ?? (json["bundle_b64"] as? String),
+                          let decoded = Data(base64Encoded: b64) {
+                    bundleData = decoded
+                } else if let dirPath = (json["patch_dir"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !dirPath.isEmpty {
+                    do {
+                        bundleData = try XCLoomResourcePatchWireCodec.encodeDirectoryToBundle(
+                            dirURL: URL(fileURLWithPath: dirPath, isDirectory: true)
+                        )
+                    } catch let err as XCLoomResourcePatchValidationError {
+                        writeJson(fd, status: "422 Unprocessable Entity", obj: [
+                            "ok": false,
+                            "error_kind": err.kind.rawValue,
+                            "error": err.description
+                        ])
+                        return
+                    } catch {
+                        writeJson(fd, status: "422 Unprocessable Entity", obj: [
+                            "ok": false,
+                            "error": "\(error)"
+                        ])
+                        return
+                    }
+                }
+            }
+            if doReset {
+                XCLoomResourceRouter.shared.resetToBaseline(triggerRedraw: true, sweepStandaloneLayers: true)
+                DispatchQueue.main.sync {
+                    NotificationCenter.default.post(name: Self.reloadedNotification, object: nil)
+                    _ = self.invalidateSwiftUIViewGraphsOnMain()
+                }
+                writeJson(fd, status: "200 OK", obj: [
+                    "ok": true,
+                    "reset": true,
+                    "persisted_clear": true,
+                    "generation": 0,
+                    "pid": ProcessInfo.processInfo.processIdentifier
+                ])
+                return
+            }
+            guard let wire = bundleData, !wire.isEmpty else {
+                writeJson(fd, status: "400 Bad Request", obj: [
+                    "ok": false,
+                    "error": "missing XCLRP1 bundle payload, bundle_base64, patch_dir, or reset"
+                ])
+                return
+            }
+            do {
+                let res = try XCLoomResourceRouter.shared.applyPatchBundleData(wire, triggerRedraw: false)
+                var invalidatedHostingViews = 0
+                DispatchQueue.main.sync {
+                    self.patchGen += 1
+                    NotificationCenter.default.post(name: Self.reloadedNotification, object: nil)
+                    invalidatedHostingViews = self.invalidateSwiftUIViewGraphsOnMain()
+                    #if os(macOS)
+                    for win in NSApplication.shared.windows {
+                        win.contentView?.needsLayout = true
+                        win.contentView?.layoutSubtreeIfNeeded()
+                        win.contentView?.needsDisplay = true
+                    }
+                    #elseif canImport(UIKit)
+                    for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                        for win in scene.windows {
+                            win.setNeedsLayout()
+                            win.layoutIfNeeded()
+                            win.rootViewController?.view.setNeedsLayout()
+                            win.rootViewController?.view.layoutIfNeeded()
+                            win.rootViewController?.view.setNeedsDisplay()
+                        }
+                    }
+                    #endif
+                }
+                writeJson(fd, status: "200 OK", obj: [
+                    "ok": true,
+                    "pid": ProcessInfo.processInfo.processIdentifier,
+                    "generation": res.generation,
+                    "active_layers": res.activeLayerCount,
+                    "updated_assets": res.updatedAssets,
+                    "updated_localized": res.updatedLocalized,
+                    "tombstones": res.tombstones,
+                    "apply_ms": res.applyMs,
+                    "invalidated_hosting_views": invalidatedHostingViews
+                ])
+            } catch let valErr as XCLoomResourcePatchValidationError {
+                writeJson(fd, status: "422 Unprocessable Entity", obj: [
+                    "ok": false,
+                    "error_kind": valErr.kind.rawValue,
+                    "error": valErr.description
+                ])
+            } catch {
+                writeJson(fd, status: "422 Unprocessable Entity", obj: [
+                    "ok": false,
+                    "error": "\(error)"
                 ])
             }
 
@@ -1625,6 +1792,69 @@ pub(crate) fn send_loopback_reload_request_with_token(
     packet.extend_from_slice(req_head.as_bytes());
     packet.extend_from_slice(&body);
     stream.write_all(&packet)?;
+    stream.flush()?;
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp)?;
+    parse_loopback_reload_reply(&resp)
+}
+
+/// Push an `XCLRP1` incremental resource-patch wire bundle over loopback `POST /reload_resources`
+/// to an active `libXCLoomHotAgent.dylib` or `libXCLoomHotKernel.dylib` listener.
+pub fn send_loopback_reload_resources_request(
+    port: u16,
+    bundle_bytes: &[u8],
+) -> Result<serde_json::Value> {
+    let tok = resolve_hot_agent_token(port);
+    send_loopback_reload_resources_request_with_token(port, bundle_bytes, tok.as_deref())
+}
+
+/// Variant of [`send_loopback_reload_resources_request`] with an explicit bearer token.
+pub fn send_loopback_reload_resources_request_with_token(
+    port: u16,
+    bundle_bytes: &[u8],
+    runner_token: Option<&str>,
+) -> Result<serde_json::Value> {
+    if !xcloom_core::edge_tunnel::is_resource_patch_bytes(bundle_bytes) {
+        anyhow::bail!(
+            "resource patch payload ({} bytes) does not start with XCLRP1 magic header",
+            bundle_bytes.len()
+        );
+    }
+    send_loopback_resources_http(port, "application/octet-stream", bundle_bytes, runner_token)
+}
+
+/// Reset active in-process resource overlays back to Gen 0 via loopback `POST /reload_resources`
+/// (`{"reset": true}`), used to recover cleanly from `resource_stack_full`.
+pub fn send_loopback_reset_resources_request_with_token(
+    port: u16,
+    runner_token: Option<&str>,
+) -> Result<serde_json::Value> {
+    send_loopback_resources_http(port, "application/json", br#"{"reset":true}"#, runner_token)
+}
+
+fn send_loopback_resources_http(
+    port: u16,
+    content_type: &str,
+    body: &[u8],
+    runner_token: Option<&str>,
+) -> Result<serde_json::Value> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+
+    let mut req_head = format!(
+        "POST /reload_resources HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(tok) = runner_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req_head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req_head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(req_head.as_bytes())?;
+    stream.write_all(body)?;
     stream.flush()?;
 
     let mut resp = Vec::new();

@@ -237,16 +237,30 @@ pub(crate) struct ProvisionArgs {
     #[arg(
         long = "bundle-id",
         value_delimiter = ',',
-        required = true,
-        help = "Comma-separated bundle identifiers (main app + extensions)"
+        help = "Comma-separated bundle identifiers (main app + extensions); required unless --dev-for is given"
     )]
     pub(crate) bundle_ids: Vec<String>,
     #[arg(
-        long = "profile-type",
-        default_value = "ios-app-store",
-        help = "ios-app-store, ios-app-adhoc, ios-app-development, mac-app-store, mac-app-development, mac-app-direct, tvos-app-store"
+        long = "dev-for",
+        value_name = "REPO_OR_APP",
+        help = "Discover main app + nested extension/Watch bundle IDs and entitlements from an Xcode repo, project, workspace, project.yml, or .app and provision .dev Development profiles"
     )]
-    pub(crate) profile_type: String,
+    pub(crate) dev_for: Option<PathBuf>,
+    #[arg(
+        long = "scheme",
+        help = "Optional Xcode scheme or app target name to inspect with --dev-for"
+    )]
+    pub(crate) scheme: Option<String>,
+    #[arg(
+        long = "bundle-id-suffix",
+        help = "Bundle ID suffix for --dev-for (default: .dev)"
+    )]
+    pub(crate) bundle_id_suffix: Option<String>,
+    #[arg(
+        long = "profile-type",
+        help = "ios-app-store, ios-app-adhoc, ios-app-development, mac-app-store, mac-app-development, mac-app-direct, tvos-app-store (default: ios-app-development with --dev-for, else ios-app-store)"
+    )]
+    pub(crate) profile_type: Option<String>,
     #[arg(
         long = "cert-type",
         help = "Optional override: ios-distribution, ios-development, mac-app-distribution, distribution, development, developer-id"

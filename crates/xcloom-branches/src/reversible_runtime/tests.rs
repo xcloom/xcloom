@@ -160,6 +160,7 @@ fn runtime_c_source_skips_dyld_shared_cache_and_exports_required_symbols() {
         "XCLoomBranchRuntime",
         "xcloom_branch_apply_hot_patch",
         "xcloom_branch_host_uuid",
+        ".debug.dylib",
         "xcloom_branch_last_applied_swift_count",
         "xcloom_branch_last_applied_objc_count",
         "LC_UUID",
@@ -402,5 +403,189 @@ int main(int argc, const char **argv) {
     assert!(
         stdout.contains("valA=100 valB=200 patches=27"),
         "unexpected harness output: {stdout}"
+    );
+}
+
+// T1: compiles a real macOS stub linking `@rpath/DebugHost.debug.dylib` with clang and proves
+// `xcloom_branch_host_uuid()` agrees with host `resolve_executable_code_uuid` on the `.debug.dylib`
+// UUID (not the stub's), and that `xcloom_branch_apply_hot_patch` rebinds a `TX` slot inside the
+// companion `.debug.dylib` automatically at boot.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn runtime_c_resolves_debug_dylib_companion_uuid() {
+    use std::process::Command;
+    use std::time::Duration;
+    use xcloom_core::process_guard::output_within;
+
+    assert!(
+        Path::new("/usr/bin/clang").is_file(),
+        "/usr/bin/clang is required on macOS"
+    );
+    let td = tempfile::tempdir().unwrap();
+    let rt_c = td.path().join("branch_runtime.c");
+    fs::write(&rt_c, XCLOOM_BRANCH_RUNTIME_C).unwrap();
+
+    // 1. Build `DebugHost.debug.dylib` holding the app symbol and a Swift-style `_$s...TX` slot.
+    let dbg_c = td.path().join("dbg.c");
+    fs::write(
+        &dbg_c,
+        r#"
+#include <stddef.h>
+static int xcloom_dbg_impl_v1(void) { return 7; }
+struct xcloom_tx_slot { void *impl; void *next; };
+__attribute__((visibility("default"), used))
+struct xcloom_tx_slot _$s9DebugHost4bodyyyFTX __asm__("_$s9DebugHost4bodyyyFTX") = {
+    (void *)&xcloom_dbg_impl_v1,
+    NULL
+};
+int xcloom_debug_dylib_entry(void) {
+    int (*fn)(void) = (int (*)(void))_$s9DebugHost4bodyyyFTX.impl;
+    return fn();
+}
+"#,
+    )
+    .unwrap();
+    let dbg_dylib = td.path().join("DebugHost.debug.dylib");
+    let mut cmd = Command::new("/usr/bin/clang");
+    cmd.args([
+        "-dynamiclib",
+        "-install_name",
+        "@rpath/DebugHost.debug.dylib",
+        "-o",
+    ])
+    .arg(&dbg_dylib)
+    .arg(&dbg_c);
+    let st = output_within(
+        cmd,
+        Duration::from_secs(30),
+        true,
+        "clang DebugHost.debug.dylib",
+    )
+    .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // 2. Build a hot-patch dylib overriding `_$s9DebugHost4bodyyyF` (target of `_$s9DebugHost4bodyyyFTX`).
+    let patch_c = td.path().join("patch_dbg.c");
+    fs::write(
+        &patch_c,
+        r#"
+__attribute__((visibility("default"), used))
+int xcloom_dbg_impl_v2(void) __asm__("_$s9DebugHost4bodyyyF");
+int xcloom_dbg_impl_v2(void) { return 777; }
+"#,
+    )
+    .unwrap();
+    let patch_dylib = td.path().join("patch_dbg.dylib");
+    let mut cmd = Command::new("/usr/bin/clang");
+    cmd.args(["-dynamiclib", "-o"])
+        .arg(&patch_dylib)
+        .arg(&patch_c);
+    let st = output_within(cmd, Duration::from_secs(30), true, "clang patch_dbg.dylib").unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // 3. Build `DebugHost` stub linking `@rpath/DebugHost.debug.dylib` + `branch_runtime.c`.
+    let stub_m = td.path().join("stub.m");
+    fs::write(
+        &stub_m,
+        r#"
+#import <Foundation/Foundation.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int xcloom_debug_dylib_entry(void);
+extern const char *xcloom_branch_host_uuid(void);
+extern int xcloom_branch_snapshot_baseline(void);
+extern int xcloom_branch_apply_hot_patch(const char *dylib_path);
+extern size_t xcloom_branch_last_applied_swift_count(void);
+
+int main(int argc, const char **argv) {
+    @autoreleasepool {
+        if (xcloom_debug_dylib_entry() != 7 || argc < 2) {
+            return 2;
+        }
+        const char *u1 = xcloom_branch_host_uuid();
+        const char *u2 = xcloom_branch_host_uuid();
+        if (!u1 || u1[0] == '\0' || strcmp(u1, u2) != 0) {
+            fprintf(stderr, "xcloom_branch_host_uuid was empty or unstable\n");
+            return 3;
+        }
+        if (xcloom_branch_snapshot_baseline() < 1) {
+            fprintf(stderr, "snapshot baseline did not capture debug dylib TX slot\n");
+            return 4;
+        }
+        if (xcloom_branch_apply_hot_patch(argv[1]) != 0) {
+            fprintf(stderr, "hot patch on debug dylib failed\n");
+            return 5;
+        }
+        if (xcloom_branch_last_applied_swift_count() < 1 || xcloom_debug_dylib_entry() != 777) {
+            fprintf(stderr, "debug dylib TX slot was not rebound: count=%zu val=%d\n",
+                    xcloom_branch_last_applied_swift_count(), xcloom_debug_dylib_entry());
+            return 6;
+        }
+        printf("HOST_UUID=%s\nREBOUND=%d\n", u1, xcloom_debug_dylib_entry());
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let stub_bin = td.path().join("DebugHost");
+    let mut cmd = Command::new("/usr/bin/clang");
+    cmd.args([
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-framework",
+        "Foundation",
+        "-Wl,-rpath,@executable_path",
+        "-o",
+    ])
+    .arg(&stub_bin)
+    .arg(&rt_c)
+    .arg(&stub_m)
+    .arg(&dbg_dylib);
+    let st = output_within(cmd, Duration::from_secs(30), true, "clang DebugHost").unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let stub_only_uuid = xcloom_core::macho::parse_macho_uuids(&stub_bin)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .uuid;
+    let host_identity = xcloom_core::macho::resolve_executable_code_uuid(&stub_bin).unwrap();
+    assert_eq!(host_identity.code_image_path, dbg_dylib);
+    assert_ne!(host_identity.code_uuid, stub_only_uuid);
+
+    let mut run_cmd = Command::new(&stub_bin);
+    run_cmd.arg(&patch_dylib);
+    let run = output_within(run_cmd, Duration::from_secs(15), true, "run DebugHost").unwrap();
+    assert!(
+        run.status.success(),
+        "DebugHost failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        out.contains(&format!("HOST_UUID={}", host_identity.code_uuid)),
+        "expected HOST_UUID={}, got:\n{out}",
+        host_identity.code_uuid
+    );
+    assert!(
+        out.contains("REBOUND=777"),
+        "expected REBOUND=777, got:\n{out}"
     );
 }

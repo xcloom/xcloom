@@ -1,10 +1,13 @@
 use anyhow::{bail, Context, Result};
+use flate2::bufread::DeflateDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use plist::{Dictionary, Value as PlistValue};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufWriter, Cursor};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use xcloom_core::plist_ext::read_plist_preserving_format;
+use xcloom_core::fs_safe::{atomic_write_bytes, read_bounded_regular_bytes};
 
 /// PNG `tEXt` chunk keyword used to record idempotent badge application (`XCLoomBadge=<label>`).
 pub const BADGE_TEXT_CHUNK_KEYWORD: &str = "XCLoomBadge";
@@ -14,6 +17,8 @@ const MAX_BADGE_DIMENSION: u32 = 8_192;
 const MAX_BADGE_PIXELS: u64 = 33_554_432; // 32 megapixels
 const MAX_BADGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RENDERED_LABEL_CHARS: usize = 10;
+const MAX_ICON_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ICON_PNG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Normalize and validate a badge label (trims ASCII whitespace, uppercases ASCII letters, rejects empty or control chars).
 pub fn normalize_badge_label(label: &str) -> Result<String> {
@@ -94,14 +99,15 @@ struct DecodedRgba8 {
     rgba: Vec<u8>,
 }
 
-fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<DecodedRgba8> {
-    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().context("decoding PNG header")?;
+struct NormalizedCgbiPng {
+    standard_png: Vec<u8>,
+    ihdr_color_type: u8,
+    /// Apple CgBI chunk flags (big-endian u32): bit `0x04` indicates opaque RGBX padding in the
+    /// alpha channel (ImageIO forces alpha to 255 without unpremultiplying).
+    cgbi_flags: u32,
+}
 
-    let info = reader.info();
-    let w = info.width;
-    let h = info.height;
+fn check_badge_dimensions(w: u32, h: u32) -> Result<()> {
     if w == 0
         || h == 0
         || w > MAX_BADGE_DIMENSION
@@ -115,8 +121,312 @@ fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<DecodedRgba8> {
             MAX_BADGE_DIMENSION
         );
     }
+    Ok(())
+}
 
-    let buf_size = reader.output_buffer_size();
+/// Exact unfiltered raw PNG scanline byte count (including 1 filter byte per non-empty scanline)
+/// implied by `IHDR` `(width, height, bit_depth, color_type, interlace)`.
+fn expected_png_raw_scanline_bytes(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+) -> Result<usize> {
+    let channels: u64 = match (color_type, bit_depth) {
+        (2, 8 | 16) => 3,
+        (6, 8 | 16) => 4,
+        _ => bail!("unsupported CgBI PNG color_type={color_type} bit_depth={bit_depth}"),
+    };
+    let bits_per_pixel = channels * (bit_depth as u64);
+    let pass_bytes = |pw: u64, ph: u64| -> Option<u64> {
+        if pw == 0 || ph == 0 {
+            return Some(0);
+        }
+        let row_bits = pw.checked_mul(bits_per_pixel)?;
+        let row_bytes = row_bits.checked_add(7)? / 8;
+        ph.checked_mul(row_bytes.checked_add(1)?)
+    };
+    let total: u64 = match interlace {
+        0 => pass_bytes(width as u64, height as u64)
+            .ok_or_else(|| anyhow::anyhow!("CgBI PNG scanline size overflow"))?,
+        1 => {
+            // Standard Adam7 7-pass starting offsets and strides.
+            const ADAM7: [(u64, u64, u64, u64); 7] = [
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ];
+            let mut sum = 0u64;
+            for (x0, y0, dx, dy) in ADAM7 {
+                let pw = if (width as u64) > x0 {
+                    ((width as u64) - x0).div_ceil(dx)
+                } else {
+                    0
+                };
+                let ph = if (height as u64) > y0 {
+                    ((height as u64) - y0).div_ceil(dy)
+                } else {
+                    0
+                };
+                let pb = pass_bytes(pw, ph)
+                    .ok_or_else(|| anyhow::anyhow!("CgBI Adam7 scanline size overflow"))?;
+                sum = sum
+                    .checked_add(pb)
+                    .ok_or_else(|| anyhow::anyhow!("CgBI Adam7 scanline total overflow"))?;
+            }
+            sum
+        }
+        other => bail!("unsupported CgBI PNG interlace method {other}"),
+    };
+    // Allow 1 filter byte per scanline above MAX_BADGE_DECODED_BYTES (for 8-bit 32 MP images, or
+    // 2x for 16-bit images before STRIP_16) while staying tightly bounded.
+    let max_raw = (MAX_BADGE_DECODED_BYTES as u64) * (if bit_depth == 16 { 2 } else { 1 })
+        + (MAX_BADGE_DIMENSION as u64) * 2;
+    if total == 0 || total > max_raw {
+        bail!("CgBI PNG expected scanline bytes ({total}) exceed safety limit");
+    }
+    usize::try_from(total).context("CgBI PNG expected scanline size overflow")
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) -> Result<()> {
+    let len = u32::try_from(data.len()).context("PNG chunk length exceeds u32")?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(ctype);
+    out.extend_from_slice(data);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(ctype);
+    hasher.update(data);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
+    Ok(())
+}
+
+/// Detect and convert an Apple-optimized `CgBI` PNG (as emitted by `xcrun pngcrush -iphone` or
+/// `xcrun actool --compress-pngs` in Xcode iOS device builds) into a standard zlib-framed PNG so
+/// the standard `png` decoder can unfilter and expand it. Returns `Ok(None)` for non-`CgBI` PNGs.
+fn normalize_apple_cgbi_png(png_bytes: &[u8]) -> Result<Option<NormalizedCgbiPng>> {
+    if png_bytes.len() < 20 || png_bytes[..8] != PNG_SIGNATURE {
+        return Ok(None);
+    }
+    if &png_bytes[12..16] != b"CgBI" {
+        return Ok(None);
+    }
+
+    let mut pos = 8usize;
+    let mut saw_cgbi = false;
+    let mut cgbi_flags = 0u32;
+    let mut saw_ihdr = false;
+    let mut saw_iend = false;
+    let mut ihdr_color_type = 0u8;
+    let mut expected_inflated = 0usize;
+    let mut idat_raw = Vec::new();
+    // Forward only decoding-essential chunks (`IHDR`, `PLTE`, `tRNS`): Apple `pngcrush -iphone`
+    // also strips zlib headers from `iCCP`/`zTXt`, and `encode_badged_rgba8_png` re-encodes fresh
+    // standard RGBA8 chunks while `has_badge_marker` inspects the original input bytes.
+    let mut decode_chunks: Vec<([u8; 4], &[u8])> = Vec::new();
+    let mut saw_idat = false;
+    let mut idat_ended = false;
+
+    while let Some(hdr) = png_bytes.get(pos..pos.saturating_add(8)) {
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let ctype: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let data_start = pos
+            .checked_add(8)
+            .ok_or_else(|| anyhow::anyhow!("CgBI PNG offset overflow"))?;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("CgBI PNG chunk length overflow"))?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| anyhow::anyhow!("CgBI PNG chunk CRC overflow"))?;
+        if crc_end > png_bytes.len() {
+            bail!("truncated CgBI PNG chunk");
+        }
+
+        let expected_crc = u32::from_be_bytes([
+            png_bytes[data_end],
+            png_bytes[data_end + 1],
+            png_bytes[data_end + 2],
+            png_bytes[data_end + 3],
+        ]);
+        let actual_crc = crc32fast::hash(&png_bytes[pos + 4..data_end]);
+        if expected_crc != actual_crc {
+            bail!("corrupt CRC in CgBI PNG chunk");
+        }
+
+        let data = &png_bytes[data_start..data_end];
+        match &ctype {
+            b"CgBI" => {
+                if saw_cgbi || saw_ihdr || len != 4 {
+                    bail!("malformed Apple CgBI chunk");
+                }
+                cgbi_flags = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                saw_cgbi = true;
+            }
+            b"IHDR" => {
+                if saw_ihdr || len != 13 {
+                    bail!("malformed IHDR chunk in CgBI PNG");
+                }
+                let w = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let h = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                check_badge_dimensions(w, h)?;
+                let bit_depth = data[8];
+                ihdr_color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                if compression != 0 || filter != 0 {
+                    bail!("unsupported CgBI PNG compression={compression} filter={filter}");
+                }
+                expected_inflated =
+                    expected_png_raw_scanline_bytes(w, h, bit_depth, ihdr_color_type, interlace)?;
+                saw_ihdr = true;
+                decode_chunks.push((ctype, data));
+            }
+            b"iDOT" => {
+                if !saw_ihdr {
+                    bail!("iDOT appeared before IHDR in CgBI PNG");
+                }
+                if saw_idat {
+                    bail!("iDOT appeared after IDAT in CgBI PNG");
+                }
+                // Apple parallel-decode strip index: offsets are invalidated once IDAT is re-framed.
+            }
+            b"IDAT" => {
+                if !saw_ihdr {
+                    bail!("IDAT appeared before IHDR in CgBI PNG");
+                }
+                if idat_ended {
+                    bail!("non-consecutive IDAT chunks in CgBI PNG");
+                }
+                if idat_raw.len().saturating_add(data.len()) > MAX_BADGE_DECODED_BYTES {
+                    bail!("CgBI PNG compressed IDAT exceeds safety limit");
+                }
+                saw_idat = true;
+                idat_raw.extend_from_slice(data);
+            }
+            b"IEND" => {
+                if len != 0 {
+                    bail!("malformed IEND chunk in CgBI PNG");
+                }
+                saw_iend = true;
+                break;
+            }
+            _ => {
+                if !saw_ihdr {
+                    bail!("unexpected chunk before IHDR in CgBI PNG");
+                }
+                if saw_idat {
+                    idat_ended = true;
+                } else if matches!(&ctype, b"PLTE" | b"tRNS") {
+                    decode_chunks.push((ctype, data));
+                }
+            }
+        }
+        pos = crc_end;
+    }
+
+    if !saw_cgbi || !saw_ihdr || !saw_idat || !saw_iend {
+        bail!("incomplete CgBI PNG stream");
+    }
+
+    // Apple CgBI omits the 2-byte zlib header and 4-byte Adler-32 trailer (raw RFC 1951 deflate).
+    // Real `actool --compress-pngs` writes one continuous raw-deflate stream split across IDATs
+    // (`BFINAL=0` on the first strip); the loop defensively handles independently terminated
+    // `BFINAL=1` strips as well while rejecting trailing streams and excess scanline bytes.
+    let mut inflated = Vec::with_capacity(expected_inflated.min(4 * 1024 * 1024));
+    let mut offset = 0usize;
+    let mut decoder = DeflateDecoder::new(&idat_raw[..]);
+    while offset < idat_raw.len() {
+        let remaining = expected_inflated
+            .saturating_sub(inflated.len())
+            .saturating_add(1);
+        decoder.reset(&idat_raw[offset..]);
+        let before = inflated.len();
+        decoder
+            .by_ref()
+            .take(remaining as u64)
+            .read_to_end(&mut inflated)
+            .context("inflating Apple CgBI raw-deflate IDAT stream")?;
+        if inflated.len() > expected_inflated {
+            bail!(
+                "CgBI PNG inflated scanlines exceed expected IHDR size ({expected_inflated} bytes)"
+            );
+        }
+        let consumed = usize::try_from(decoder.total_in())
+            .context("CgBI deflate consumed byte count overflow")?;
+        if consumed == 0 || inflated.len() == before {
+            bail!("empty or stalled deflate stream in Apple CgBI IDAT");
+        }
+        offset += consumed;
+        if inflated.len() == expected_inflated {
+            break;
+        }
+    }
+    if offset != idat_raw.len() {
+        bail!(
+            "unexpected trailing data ({} bytes) after Apple CgBI IDAT stream",
+            idat_raw.len() - offset
+        );
+    }
+    if inflated.len() != expected_inflated {
+        bail!(
+            "truncated Apple CgBI scanlines: got {} bytes, expected {expected_inflated}",
+            inflated.len()
+        );
+    }
+
+    let mut zlib_enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    zlib_enc
+        .write_all(&inflated)
+        .context("re-framing CgBI scanlines into standard zlib IDAT")?;
+    let standard_idat = zlib_enc
+        .finish()
+        .context("finishing standard zlib IDAT for CgBI PNG")?;
+
+    let mut standard_png = Vec::with_capacity(png_bytes.len() + 32);
+    standard_png.extend_from_slice(&PNG_SIGNATURE);
+    for (ctype, data) in decode_chunks {
+        push_png_chunk(&mut standard_png, &ctype, data)?;
+    }
+    push_png_chunk(&mut standard_png, b"IDAT", &standard_idat)?;
+    push_png_chunk(&mut standard_png, b"IEND", &[])?;
+
+    Ok(Some(NormalizedCgbiPng {
+        standard_png,
+        ihdr_color_type,
+        cgbi_flags,
+    }))
+}
+
+fn unpremultiply_cgbi_channel(premultiplied: u8, alpha: u8) -> u8 {
+    match alpha {
+        0 => 0,
+        255 => premultiplied,
+        a => ((((premultiplied as u32) * 255) + ((a as u32) / 2)) / (a as u32)).min(255) as u8,
+    }
+}
+
+fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<DecodedRgba8> {
+    let cgbi = normalize_apple_cgbi_png(png_bytes)?;
+    let input = cgbi
+        .as_ref()
+        .map_or(png_bytes, |n| n.standard_png.as_slice());
+
+    let mut decoder = png::Decoder::new(Cursor::new(input));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("decoding PNG header")?;
+
+    let info = reader.info();
+    check_badge_dimensions(info.width, info.height)?;
+
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow::anyhow!("PNG decoded frame buffer size overflow"))?;
     if buf_size > MAX_BADGE_DECODED_BYTES {
         bail!("PNG decoded frame buffer ({buf_size} bytes) exceeds safety limit");
     }
@@ -151,6 +461,36 @@ fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<DecodedRgba8> {
         }
         png::ColorType::Indexed => {
             bail!("unexpected unexpanded Indexed PNG color type");
+        }
+    }
+
+    // Apple CgBI stores RGB/RGBA channels in BGR/BGRA byte order with premultiplied alpha.
+    // When flag bit `0x04` is set, Apple ImageIO treats the 4th byte as opaque padding (A=255)
+    // without unpremultiplying RGB.
+    if let Some(cgbi_meta) = cgbi {
+        let opaque_padding = (cgbi_meta.cgbi_flags & 0x04) != 0;
+        match cgbi_meta.ihdr_color_type {
+            2 => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            6 if opaque_padding => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+            }
+            6 => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    let a = px[3];
+                    px[0] = unpremultiply_cgbi_channel(px[0], a);
+                    px[1] = unpremultiply_cgbi_channel(px[1], a);
+                    px[2] = unpremultiply_cgbi_channel(px[2], a);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -470,6 +810,8 @@ fn encode_badged_rgba8_png(width: u32, height: u32, rgba: &[u8], label: &str) ->
         let mut encoder = png::Encoder::new(w, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
         encoder
             .add_text_chunk(BADGE_TEXT_CHUNK_KEYWORD.to_string(), label.to_string())
             .context("adding XCLoomBadge PNG tEXt chunk")?;
@@ -572,12 +914,23 @@ fn collect_plist_icon_prefixes(plist_dict: &Dictionary, out: &mut BTreeSet<Strin
     }
 }
 
-fn load_bundle_icon_prefixes(dir: &Path) -> BTreeSet<String> {
+fn load_bundle_icon_prefixes(dir: &Path, root_canon: &Path) -> BTreeSet<String> {
     let mut prefixes = BTreeSet::new();
     for cand in [dir.join("Info.plist"), dir.join("Contents/Info.plist")] {
-        if let Ok(sm) = fs::symlink_metadata(&cand)
-            && sm.file_type().is_file()
-            && let Ok((dict, _)) = read_plist_preserving_format(&cand)
+        let is_regular = fs::symlink_metadata(&cand)
+            .ok()
+            .is_some_and(|sm| sm.file_type().is_file());
+        if !is_regular {
+            continue;
+        }
+        let Ok(raw) =
+            read_bounded_regular_bytes(&cand, MAX_ICON_INFO_PLIST_BYTES, Some(root_canon))
+        else {
+            continue;
+        };
+        if let Some(dict) = PlistValue::from_reader(Cursor::new(&raw))
+            .ok()
+            .and_then(PlistValue::into_dictionary)
         {
             collect_plist_icon_prefixes(&dict, &mut prefixes);
         }
@@ -616,25 +969,29 @@ fn is_app_icon_png_path(path: &Path, active_prefixes: &BTreeSet<String>) -> bool
 }
 
 fn walk_and_collect_icon_pngs(
+    root_dir: &Path,
+    root_canon: &Path,
     cur: &Path,
     inherited_prefixes: &BTreeSet<String>,
     out: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut active_prefixes = inherited_prefixes.clone();
-    for p in load_bundle_icon_prefixes(cur) {
+    for p in load_bundle_icon_prefixes(cur, root_canon) {
         active_prefixes.insert(p);
     }
 
     let mut entries: Vec<PathBuf> = fs::read_dir(cur)
         .with_context(|| format!("reading directory {}", cur.display()))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("iterating directory {}", cur.display()))?
+        .into_iter()
+        .map(|x| x.path())
         .collect();
     entries.sort();
 
     for p in entries {
-        let Ok(sm) = fs::symlink_metadata(&p) else {
-            continue;
-        };
+        let sm = fs::symlink_metadata(&p)
+            .with_context(|| format!("inspecting bundle entry {}", p.display()))?;
         if sm.file_type().is_symlink() {
             continue;
         }
@@ -643,20 +1000,15 @@ fn walk_and_collect_icon_pngs(
             continue;
         }
         if sm.is_dir() {
-            walk_and_collect_icon_pngs(&p, &active_prefixes, out)?;
+            walk_and_collect_icon_pngs(root_dir, root_canon, &p, &active_prefixes, out)?;
         } else if sm.is_file() && is_app_icon_png_path(&p, &active_prefixes) {
-            out.push(p);
+            out.push(p.strip_prefix(root_dir).unwrap_or(&p).to_path_buf());
         }
     }
     Ok(())
 }
 
-/// Discover and badge all app-icon `.png` files inside an `.app` bundle or asset directory
-/// (`AppIcon*.png`, `Icon*.png`, `*.appiconset/*.png`, and any `CFBundleIconFiles` entries in `Info.plist`).
-/// Idempotent: already-badged PNGs with the same `label` retain exact bytes on disk.
-/// Returns the number of app-icon PNG files processed.
-pub fn badge_app_icons_in_dir(dir: &Path, label: &str) -> Result<usize> {
-    let norm = normalize_badge_label(label)?;
+fn collect_app_icon_pngs_with_canon(dir: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
     let sm = fs::symlink_metadata(dir)
         .with_context(|| format!("inspecting badge target directory {}", dir.display()))?;
     if sm.file_type().is_symlink() {
@@ -668,55 +1020,50 @@ pub fn badge_app_icons_in_dir(dir: &Path, label: &str) -> Result<usize> {
     if !sm.is_dir() {
         bail!("badge target is not a directory: {}", dir.display());
     }
+    let root_canon = fs::canonicalize(dir)
+        .with_context(|| format!("canonicalizing badge target directory {}", dir.display()))?;
+    let empty_prefixes = BTreeSet::new();
+    let mut rel_paths = Vec::new();
+    walk_and_collect_icon_pngs(dir, &root_canon, dir, &empty_prefixes, &mut rel_paths)?;
+    Ok((root_canon, rel_paths))
+}
 
-    let initial_prefixes = load_bundle_icon_prefixes(dir);
-    let mut icon_paths = Vec::new();
-    walk_and_collect_icon_pngs(dir, &initial_prefixes, &mut icon_paths)?;
+/// Discover all app-icon `.png` files inside an `.app` bundle or asset directory
+/// (`AppIcon*.png`, `Icon*.png`, `*.appiconset/*.png`, and any `CFBundleIconFiles` entries in
+/// `Info.plist`), returning deterministic paths relative to `dir`.
+///
+/// Fails closed if `dir` is a symlink or not a directory, reads `Info.plist` files via bounded
+/// regular-file reads confined to `dir`, and skips symlinks, `_CodeSignature`, `SC_Info`, and
+/// AppleDouble `._*` entries.
+pub fn collect_app_icon_pngs(dir: &Path) -> Result<Vec<PathBuf>> {
+    Ok(collect_app_icon_pngs_with_canon(dir)?.1)
+}
 
-    for icon_path in &icon_paths {
-        let raw = fs::read(icon_path)
-            .with_context(|| format!("reading app icon PNG {}", icon_path.display()))?;
+/// Discover and badge all app-icon `.png` files inside an `.app` bundle or asset directory
+/// (`AppIcon*.png`, `Icon*.png`, `*.appiconset/*.png`, and any `CFBundleIconFiles` entries in `Info.plist`).
+/// Idempotent: already-badged PNGs with the same `label` retain exact bytes on disk.
+/// Returns the number of app-icon PNG files processed.
+pub fn badge_app_icons_in_dir(dir: &Path, label: &str) -> Result<usize> {
+    let norm = normalize_badge_label(label)?;
+    let (root_canon, rel_paths) = collect_app_icon_pngs_with_canon(dir)?;
+
+    for rel_path in &rel_paths {
+        let icon_path = dir.join(rel_path);
+        let perms = fs::symlink_metadata(&icon_path)
+            .with_context(|| format!("inspecting app icon PNG {}", icon_path.display()))?
+            .permissions();
+        let raw = read_bounded_regular_bytes(&icon_path, MAX_ICON_PNG_BYTES, Some(&root_canon))
+            .map_err(|e| e.into_anyhow("app icon PNG", &icon_path, Some(&root_canon), None))?;
         let badged = badge_png_bytes(&raw, &norm)
             .with_context(|| format!("badging app icon PNG {}", icon_path.display()))?;
         if badged != raw {
-            let perms = fs::metadata(icon_path).ok().map(|m| m.permissions());
-            let tmp = unique_badge_tmp_path(icon_path);
-            if let Err(err) = fs::write(&tmp, &badged) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err)
-                    .with_context(|| format!("writing temporary badged PNG {}", tmp.display()));
-            }
-            if let Some(p) = perms {
-                let _ = fs::set_permissions(&tmp, p);
-            }
-            if let Err(err) = fs::rename(&tmp, icon_path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err)
-                    .with_context(|| format!("replacing app icon PNG {}", icon_path.display()));
-            }
+            atomic_write_bytes(&icon_path, &badged)
+                .with_context(|| format!("replacing app icon PNG {}", icon_path.display()))?;
+            let _ = fs::set_permissions(&icon_path, perms);
         }
     }
 
-    Ok(icon_paths.len())
-}
-
-fn unique_badge_tmp_path(icon_path: &Path) -> PathBuf {
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static BADGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = BADGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nonce = RandomState::new().hash_one((std::process::id(), seq, icon_path));
-    let fname = icon_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("icon.png");
-    icon_path.with_file_name(format!(
-        ".{fname}.{}-{seq}-{nonce:016x}.xcloom-badge.tmp",
-        std::process::id()
-    ))
+    Ok(rel_paths.len())
 }
 
 #[cfg(test)]
@@ -837,6 +1184,20 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(
+            collect_app_icon_pngs(&app).unwrap(),
+            vec![
+                PathBuf::from("AppIcon60x60@2x.png"),
+                PathBuf::from("BrandPrimary60x60@3x.png"),
+            ]
+        );
+        #[cfg(unix)]
+        {
+            let link_root = tmp.path().join("Link.app");
+            std::os::unix::fs::symlink(&app, &link_root).unwrap();
+            assert!(collect_app_icon_pngs(&link_root).is_err());
+        }
+
         let n1 = badge_app_icons_in_dir(&app, "DEV").unwrap();
         assert_eq!(n1, 2);
 
@@ -873,16 +1234,203 @@ mod tests {
         assert!(badge_png_bytes(b"not-a-png", "DEV").is_err());
     }
 
+    fn encode_synthetic_cgbi_png(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        scanlines: &[u8],
+        split_into_two_idat_with_idot: bool,
+    ) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(&mut out, b"CgBI", &[0x30, 0x00, 0x20, 0x02]).unwrap();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(color_type);
+        ihdr.extend_from_slice(&[0, 0, 0]);
+        push_png_chunk(&mut out, b"IHDR", &ihdr).unwrap();
+
+        if split_into_two_idat_with_idot {
+            push_png_chunk(&mut out, b"iDOT", &[0u8; 28]).unwrap();
+            let mid = scanlines.len() / 2;
+            for part in [&scanlines[..mid], &scanlines[mid..]] {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+                enc.write_all(part).unwrap();
+                let raw_deflate = enc.finish().unwrap();
+                push_png_chunk(&mut out, b"IDAT", &raw_deflate).unwrap();
+            }
+        } else {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(scanlines).unwrap();
+            let raw_deflate = enc.finish().unwrap();
+            push_png_chunk(&mut out, b"IDAT", &raw_deflate).unwrap();
+        }
+        push_png_chunk(&mut out, b"IEND", &[]).unwrap();
+        out
+    }
+
     #[test]
-    fn badge_tmp_paths_include_pid_and_unique_nonce() {
-        let p = Path::new("/tmp/App.app/AppIcon60x60@2x.png");
-        let a = unique_badge_tmp_path(p);
-        let b = unique_badge_tmp_path(p);
-        assert_ne!(a, b);
-        assert_eq!(a.parent(), p.parent());
-        let name = a.file_name().unwrap().to_string_lossy();
-        assert!(name.contains(&std::process::id().to_string()));
-        assert!(name.ends_with(".xcloom-badge.tmp"));
+    fn badges_apple_cgbi_rgba_bgra_premultiplied_multi_idat_and_rgb_pngs() {
+        // 1. 24x24 RGBA Apple CgBI PNG with iDOT + 2 independent raw-deflate IDAT chunks:
+        //    logical straight RGBA pixel is [R=200, G=100, B=50, A=128] ->
+        //    CgBI premultiplied BGRA is [B'=25, G'=50, R'=100, A=128].
+        let w = 24u32;
+        let h = 24u32;
+        let mut row = Vec::with_capacity(1 + (w as usize) * 4);
+        row.push(0); // Filter: None
+        row.extend_from_slice(&[25u8, 50, 100, 128].repeat(w as usize));
+        let scanlines = row.repeat(h as usize);
+        let cgbi_rgba = encode_synthetic_cgbi_png(w, h, 6, &scanlines, true);
+        let badged = badge_png_bytes(&cgbi_rgba, "DEV").unwrap();
+        assert!(has_badge_marker(&badged, "DEV"));
+        // Output is a standard PNG (no CgBI/iDOT) and strictly idempotent on second call.
+        assert_ne!(&badged[12..16], b"CgBI");
+        assert_eq!(badge_png_bytes(&badged, "DEV").unwrap(), badged);
+
+        let dec = decode_png_to_rgba8(&badged).unwrap();
+        assert_eq!((dec.width, dec.height), (w, h));
+        // Top-left pixel (outside bottom-right badge) must be restored to straight RGBA
+        // (within +/-1 rounding from 8-bit premultiplication).
+        assert!((dec.rgba[0] as i16 - 200).abs() <= 1, "R={}", dec.rgba[0]);
+        assert!((dec.rgba[1] as i16 - 100).abs() <= 1, "G={}", dec.rgba[1]);
+        assert!((dec.rgba[2] as i16 - 50).abs() <= 1, "B={}", dec.rgba[2]);
+        assert_eq!(dec.rgba[3], 128);
+
+        // 2. 20x20 RGB (color_type=2) Apple CgBI PNG stored as BGR [50, 100, 200].
+        let mut rgb_row = Vec::with_capacity(1 + 20 * 3);
+        rgb_row.push(0);
+        rgb_row.extend_from_slice(&[50u8, 100, 200].repeat(20));
+        let rgb_scanlines = rgb_row.repeat(20);
+        let cgbi_rgb = encode_synthetic_cgbi_png(20, 20, 2, &rgb_scanlines, false);
+        let badged_rgb = badge_png_bytes(&cgbi_rgb, "DEV").unwrap();
+        let dec_rgb = decode_png_to_rgba8(&badged_rgb).unwrap();
+        assert_eq!(&dec_rgb.rgba[0..4], &[200, 100, 50, 255]);
+
+        // 3. `badge_app_icons_in_dir` handles CgBI `AppIcon60x60@2x.png` in place.
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("CgbiApp.app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("AppIcon60x60@2x.png"), &cgbi_rgba).unwrap();
+        assert_eq!(badge_app_icons_in_dir(&app, "DEV").unwrap(), 1);
+        let on_disk = fs::read(app.join("AppIcon60x60@2x.png")).unwrap();
+        assert!(has_badge_marker(&on_disk, "DEV"));
+        assert_eq!(badge_app_icons_in_dir(&app, "DEV").unwrap(), 1);
+        assert_eq!(fs::read(app.join("AppIcon60x60@2x.png")).unwrap(), on_disk);
+
+        // 4. Corrupt CgBI CRC and malformed CgBI payload length fail closed.
+        let mut bad_crc = cgbi_rgba.clone();
+        bad_crc[20] ^= 0xff;
+        assert!(badge_png_bytes(&bad_crc, "DEV").is_err());
+
+        let mut ihdr_1x1 = Vec::with_capacity(13);
+        ihdr_1x1.extend_from_slice(&1u32.to_be_bytes());
+        ihdr_1x1.extend_from_slice(&1u32.to_be_bytes());
+        ihdr_1x1.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut raw_1x1_enc = flate2::write::DeflateEncoder::new(Vec::new(), Compression::fast());
+        raw_1x1_enc.write_all(&[0, 50, 100, 200, 255]).unwrap();
+        let raw_1x1 = raw_1x1_enc.finish().unwrap();
+
+        let mut bad_len = Vec::new();
+        bad_len.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(&mut bad_len, b"CgBI", &[1, 2, 3]).unwrap();
+        push_png_chunk(&mut bad_len, b"IHDR", &ihdr_1x1).unwrap();
+        push_png_chunk(&mut bad_len, b"IDAT", &raw_1x1).unwrap();
+        push_png_chunk(&mut bad_len, b"IEND", &[]).unwrap();
+        let bad_len_err = badge_png_bytes(&bad_len, "DEV").unwrap_err().to_string();
+        assert!(
+            bad_len_err.contains("malformed Apple CgBI chunk"),
+            "{bad_len_err}"
+        );
+
+        // 5. Strict chunk ordering: iDOT before IHDR, non-consecutive IDAT, and unsupported ct4 fail closed.
+        let mut idot_before_ihdr = Vec::new();
+        idot_before_ihdr.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(&mut idot_before_ihdr, b"CgBI", &[0x30, 0x00, 0x20, 0x02]).unwrap();
+        push_png_chunk(&mut idot_before_ihdr, b"iDOT", &[0u8; 28]).unwrap();
+        push_png_chunk(&mut idot_before_ihdr, b"IHDR", &ihdr_1x1).unwrap();
+        push_png_chunk(&mut idot_before_ihdr, b"IDAT", &raw_1x1).unwrap();
+        push_png_chunk(&mut idot_before_ihdr, b"IEND", &[]).unwrap();
+        assert!(badge_png_bytes(&idot_before_ihdr, "DEV")
+            .unwrap_err()
+            .to_string()
+            .contains("iDOT appeared before IHDR"));
+
+        let mut split_idat_with_text = Vec::new();
+        split_idat_with_text.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(
+            &mut split_idat_with_text,
+            b"CgBI",
+            &[0x30, 0x00, 0x20, 0x02],
+        )
+        .unwrap();
+        push_png_chunk(&mut split_idat_with_text, b"IHDR", &ihdr_1x1).unwrap();
+        push_png_chunk(&mut split_idat_with_text, b"IDAT", &raw_1x1[..2]).unwrap();
+        push_png_chunk(&mut split_idat_with_text, b"tEXt", b"k\0v").unwrap();
+        push_png_chunk(&mut split_idat_with_text, b"IDAT", &raw_1x1[2..]).unwrap();
+        push_png_chunk(&mut split_idat_with_text, b"IEND", &[]).unwrap();
+        assert!(badge_png_bytes(&split_idat_with_text, "DEV")
+            .unwrap_err()
+            .to_string()
+            .contains("non-consecutive IDAT"));
+
+        // 6. Trailing empty or excess raw-deflate blocks fail closed immediately at IHDR scanline bound.
+        let mut trailing_empty = raw_1x1.clone();
+        trailing_empty.extend_from_slice(&[0x03, 0x00]); // empty final raw-deflate block
+        let mut with_trailing = Vec::new();
+        with_trailing.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(&mut with_trailing, b"CgBI", &[0x30, 0x00, 0x20, 0x02]).unwrap();
+        push_png_chunk(&mut with_trailing, b"IHDR", &ihdr_1x1).unwrap();
+        push_png_chunk(&mut with_trailing, b"IDAT", &trailing_empty).unwrap();
+        push_png_chunk(&mut with_trailing, b"IEND", &[]).unwrap();
+        assert!(badge_png_bytes(&with_trailing, "DEV")
+            .unwrap_err()
+            .to_string()
+            .contains("trailing data"));
+
+        let mut excess_enc = flate2::write::DeflateEncoder::new(Vec::new(), Compression::fast());
+        excess_enc.write_all(&[0u8; 64]).unwrap();
+        let excess_raw = excess_enc.finish().unwrap();
+        let mut with_excess = Vec::new();
+        with_excess.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(&mut with_excess, b"CgBI", &[0x30, 0x00, 0x20, 0x02]).unwrap();
+        push_png_chunk(&mut with_excess, b"IHDR", &ihdr_1x1).unwrap();
+        push_png_chunk(&mut with_excess, b"IDAT", &excess_raw).unwrap();
+        push_png_chunk(&mut with_excess, b"IEND", &[]).unwrap();
+        assert!(badge_png_bytes(&with_excess, "DEV")
+            .unwrap_err()
+            .to_string()
+            .contains("exceed expected IHDR size"));
+
+        // 7. CgBI flag bit 0x04 treats 4th byte as opaque RGBX padding (alpha=255, no unpremultiply)
+        //    and raw-deflate iCCP/zTXt chunks are stripped cleanly from the normalized standard PNG.
+        let mut opaque_flag_png = Vec::new();
+        opaque_flag_png.extend_from_slice(&PNG_SIGNATURE);
+        push_png_chunk(&mut opaque_flag_png, b"CgBI", &[0x30, 0x00, 0x20, 0x06]).unwrap();
+        push_png_chunk(&mut opaque_flag_png, b"IHDR", &ihdr_1x1).unwrap();
+        push_png_chunk(&mut opaque_flag_png, b"iCCP", b"P3\0\0\x95\xd0\x3f\x6b").unwrap();
+        push_png_chunk(&mut opaque_flag_png, b"zTXt", b"k\0\0\xf3\x48\xcd\xc9").unwrap();
+        let mut opaque_enc = flate2::write::DeflateEncoder::new(Vec::new(), Compression::fast());
+        opaque_enc.write_all(&[0, 25, 50, 100, 128]).unwrap();
+        let opaque_idat = opaque_enc.finish().unwrap();
+        push_png_chunk(&mut opaque_flag_png, b"IDAT", &opaque_idat).unwrap();
+        push_png_chunk(&mut opaque_flag_png, b"IEND", &[]).unwrap();
+        let norm = normalize_apple_cgbi_png(&opaque_flag_png).unwrap().unwrap();
+        assert!(!norm
+            .standard_png
+            .windows(4)
+            .any(|w| w == b"iCCP" || w == b"zTXt"));
+        let dec_opaque = decode_png_to_rgba8(&opaque_flag_png).unwrap();
+        assert_eq!(dec_opaque.rgba, vec![100, 50, 25, 255]);
+
+        // 8. 8192x4096 (MAX_BADGE_PIXELS = 32 MP) RGBA CgBI scanline budget allows filter bytes.
+        assert_eq!(
+            expected_png_raw_scanline_bytes(8192, 4096, 8, 6, 0).unwrap(),
+            4096 * (1 + 8192 * 4)
+        );
     }
 
     proptest! {

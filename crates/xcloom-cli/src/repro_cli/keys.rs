@@ -1,8 +1,8 @@
 //! Repro capsule key material: hex parsing, key files, environment resolution, and `keygen`.
 
 use anyhow::{bail, Context, Result};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -135,7 +135,7 @@ pub(crate) fn write_key_file_0600(out: &Path, key_hex: &str, force: bool) -> Res
 
 pub(super) fn execute_keygen(out: Option<&Path>, force: bool) -> Result<Value> {
     let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
+    SysRng.try_fill_bytes(&mut key).expect("OS CSPRNG failed");
     let key_hex = hex::encode(key);
     if let Some(out_path) = out {
         write_key_file_0600(out_path, &key_hex, force)?;

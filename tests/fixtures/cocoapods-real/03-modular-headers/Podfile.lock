@@ -1,0 +1,16 @@
+PODS:
+  - ObjCModKit (1.0.0)
+
+DEPENDENCIES:
+  - ObjCModKit (from `LocalPods/ObjCModKit`)
+
+EXTERNAL SOURCES:
+  ObjCModKit:
+    :path: LocalPods/ObjCModKit
+
+SPEC CHECKSUMS:
+  ObjCModKit: a0d7f633d4c77905ecc3f348790a203b4b0a4d9a
+
+PODFILE CHECKSUM: 165a75b593c9d1b7565992f7868a6acec09b0f28
+
+COCOAPODS: 1.17.0

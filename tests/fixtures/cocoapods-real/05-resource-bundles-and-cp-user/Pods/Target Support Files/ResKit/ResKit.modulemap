@@ -1,0 +1,6 @@
+framework module ResKit {
+  umbrella header "ResKit-umbrella.h"
+
+  export *
+  module * { export * }
+}

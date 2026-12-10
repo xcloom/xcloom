@@ -1,0 +1,6 @@
+platform :ios, '17.0'
+use_modular_headers!
+
+target 'PodApp' do
+  pod 'ObjCModKit', :path => 'LocalPods/ObjCModKit'
+end

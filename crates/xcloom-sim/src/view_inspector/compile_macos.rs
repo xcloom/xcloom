@@ -14,7 +14,7 @@ use crate::runtime_launch::{
 use crate::tree::invalidate_tree_cache;
 use crate::udid::SimUdid;
 use anyhow::{bail, Result};
-use rand::RngCore;
+use rand::TryRng;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -69,7 +69,9 @@ fn active_state_path(udid: &SimUdid) -> PathBuf {
 
 fn generate_inspector_token() -> String {
     let mut bytes = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS CSPRNG failed");
     hex::encode(bytes)
 }
 

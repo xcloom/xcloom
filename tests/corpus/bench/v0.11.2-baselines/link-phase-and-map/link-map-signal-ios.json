@@ -1,0 +1,176 @@
+{
+  "preset": "signal-ios",
+  "commit": "a690a26d2cfe1bc15f99d73d2ef2054d41ba5e45",
+  "engine": "xcodebuild-fallback",
+  "fallback_reason": "XCLOOM-LINUX-UNSUPPORTED: the Linux builder cannot reproduce 23 input(s) of this project:\n  - [unmodeled-setting] target 'Signal': CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'Signal': CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'Signal': CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'Signal': CLANG_UNDEFINED_BEHAVIOR_SANITIZER_INTEGER = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'Signal': CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'Signal': GCC_STRICT_ALIASING = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalServiceKit': CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalServiceKit': CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalServiceKit': CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalUI': CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalUI': CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalUI': CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalShareExtension': CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalShareExtension': CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalShareExtension': CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalNSE': CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalNSE': CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalNSE': CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY = YES -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'Signal': EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES = $(MAYBE_INPUT_VIDEO_PATH) -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalServiceKit': EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES = $(MAYBE_INPUT_VIDEO_PATH) -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalUI': EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES = $(MAYBE_INPUT_VIDEO_PATH) -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalShareExtension': EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES = $(MAYBE_INPUT_VIDEO_PATH) -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\n  - [unmodeled-setting] target 'SignalNSE': EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES = $(MAYBE_INPUT_VIDEO_PATH) -- compiler or linker build setting set to a value the engine does not reproduce; alternative: build with `--engine xcodebuild`, or remove the setting if the default is fine\nTo build anyway and leave these inputs out of the app, pass `--allow-unsupported unmodeled-setting` (the app may not work).",
+  "xcloom_version": "xcloom 0.11.2 (3b9cf870860e)",
+  "xcode_version": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "edit_wall_s": 37.387,
+  "timings_ms": {
+    "plan_ms": null,
+    "spm_ms": null,
+    "compile_ms": 23058,
+    "link_ms": 1246,
+    "assets_ms": null,
+    "bundle_sign_ms": null,
+    "process_total_ms": 37387.0,
+    "link_share_of_wall_pct": 3.33
+  },
+  "app_binary_name": "Signal",
+  "app_binary_bytes": 85633544,
+  "link_map_file": "Signal-LinkMap-normal-arm64.txt",
+  "total_symbol_bytes": 34667679,
+  "categories_bytes": {
+    "first_party": 34112315,
+    "local_spm": 0,
+    "third_party": 3976,
+    "other": 551388
+  },
+  "categories_pct": {
+    "first_party": 98.4,
+    "local_spm": 0.0,
+    "third_party": 0.01,
+    "other": 1.59
+  },
+  "object_counts": {
+    "first_party": 836,
+    "local_spm": 0,
+    "third_party": 9,
+    "other": 81
+  },
+  "top_20_modules": [
+    {
+      "module": "first_party:Signal",
+      "bytes": 34112315,
+      "pct": 98.4
+    },
+    {
+      "module": "other:linker-synthesized",
+      "bytes": 388672,
+      "pct": 1.12
+    },
+    {
+      "module": "other:apple-sdk",
+      "bytes": 82704,
+      "pct": 0.24
+    },
+    {
+      "module": "other:SignalServiceKit.tbd",
+      "bytes": 55480,
+      "pct": 0.16
+    },
+    {
+      "module": "other:SignalUI.tbd",
+      "bytes": 24532,
+      "pct": 0.07
+    },
+    {
+      "module": "third_party:LibSignalClient_-379C53AEA1C291D_PackageProduct",
+      "bytes": 1204,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:GRDB_5DC4DB053_PackageProduct",
+      "bytes": 1100,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:SignalRingRTC_5A63726BF07452E4_PackageProduct",
+      "bytes": 664,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:Lottie_19F76E9844E937_PackageProduct",
+      "bytes": 492,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:BonMot_1760A186445495_PackageProduct",
+      "bytes": 276,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:SwiftProtobuf_7CEE9AB92C12BC6B_PackageProduct",
+      "bytes": 108,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:MobileCoinCore_50FF61D552B47778_PackageProduct",
+      "bytes": 92,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:WebRTC",
+      "bytes": 20,
+      "pct": 0.0
+    },
+    {
+      "module": "third_party:SQLCipher_6ABC871F80100B54_PackageProduct",
+      "bytes": 20,
+      "pct": 0.0
+    }
+  ],
+  "embedded_dynamic_frameworks_top15": [
+    {
+      "framework": "SignalServiceKit.framework",
+      "binary_bytes": 111664752
+    },
+    {
+      "framework": "MobileCoinCore_50FF61D552B47778_PackageProduct.framework",
+      "binary_bytes": 32255344
+    },
+    {
+      "framework": "LibSignalClient_-379C53AEA1C291D_PackageProduct.framework",
+      "binary_bytes": 29342560
+    },
+    {
+      "framework": "SignalUI.framework",
+      "binary_bytes": 23011528
+    },
+    {
+      "framework": "WebRTC.framework",
+      "binary_bytes": 19517616
+    },
+    {
+      "framework": "GRDB_5DC4DB053_PackageProduct.framework",
+      "binary_bytes": 8829056
+    },
+    {
+      "framework": "Lottie_19F76E9844E937_PackageProduct.framework",
+      "binary_bytes": 8792008
+    },
+    {
+      "framework": "SwiftProtobuf_7CEE9AB92C12BC6B_PackageProduct.framework",
+      "binary_bytes": 7642592
+    },
+    {
+      "framework": "SignalRingRTC_5A63726BF07452E4_PackageProduct.framework",
+      "binary_bytes": 7358720
+    },
+    {
+      "framework": "SQLCipher_6ABC871F80100B54_PackageProduct.framework",
+      "binary_bytes": 5014984
+    },
+    {
+      "framework": "libwebp_4647D9071D10D7EC_PackageProduct.framework",
+      "binary_bytes": 2142888
+    },
+    {
+      "framework": "SDWebImage_-382901E92613C85E_PackageProduct.framework",
+      "binary_bytes": 1424776
+    },
+    {
+      "framework": "BonMot_1760A186445495_PackageProduct.framework",
+      "binary_bytes": 1297176
+    },
+    {
+      "framework": "CocoaLumberjack_-500FEF4A7B3EDA0C_PackageProduct.framework",
+      "binary_bytes": 474032
+    },
+    {
+      "framework": "Logging_35C93DA702091ECE_PackageProduct.framework",
+      "binary_bytes": 446760
+    }
+  ]
+}

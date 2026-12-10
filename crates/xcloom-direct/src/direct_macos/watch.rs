@@ -1,3 +1,8 @@
+use super::app_bundle::{
+    bundle_swift_stdlib_scan_folders, compile_codeless_framework_stub_cached,
+    embed_spm_dynamic_frameworks, embed_swift_stdlib_dylibs, should_embed_static_xcf_stub,
+    target_always_embed_swift_stdlib, SpmDynFwEmbedPolicy, SpmDynFwEmbedSpec, SwiftStdlibEmbedSpec,
+};
 use super::*;
 use crate::pbxproj_build::{
     build_resolved_app_info_plist_with_manifest, build_resolved_appex_info_plist_with_manifest,
@@ -6,13 +11,11 @@ use crate::pbxproj_build::{
     SourceLanguage,
 };
 use crate::spm_graph::{collect_and_reconcile_pbx_spm_seeds, load_full_spm_graph, FullSpmGraph};
-use crate::spm_macros::{
-    discover_host_swift_plugin_dirs, swiftc_host_plugin_args, CompiledHostMacroPlugin,
-};
+use crate::spm_macros::{discover_host_swift_plugin_dirs, swiftc_host_plugin_args};
 use crate::unsupported::is_supported_product_type;
 use crate::xcframework::{
-    resolve_xcframework_slice, stage_dynamic_xcframework_into_app,
-    stage_xcframework_companion_bundles, ResolvedXcFrameworkSlice, XcFrameworkLinkage,
+    stage_dynamic_xcframework_into_app, stage_static_xcframework_stub_into_app,
+    ResolvedXcFrameworkSlice, XcFrameworkLinkage,
 };
 use anyhow::Result;
 use plist::{Dictionary, Value as PlistValue};
@@ -23,9 +26,420 @@ use std::time::Instant;
 use xcloom_car::merge_partial_info_plist;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
-use xcloom_sign::{write_entitlements_plist_file, ProvisioningProfileMeta, SigningMaterial};
+use xcloom_sign::{ProvisioningProfileMeta, SigningMaterial};
 
 use crate::direct_profile_enabled;
+
+/// Collect embedded watchOS companion application targets (and their transitive watchOS target
+/// IDs) for an iOS / iOS Simulator build. Shared by both `preflight.rs` and `app_build.rs` so
+/// `--engine auto` preflight and direct execution evaluate the exact same target set.
+pub(super) fn collect_watchos_companion_targets<'a>(
+    proj: &'a PbxProject,
+    app_target: &'a ResolvedPbxTarget,
+    platform: ApplePlatform,
+) -> (Vec<&'a ResolvedPbxTarget>, BTreeSet<&'a str>) {
+    let mut watchos_companion_apps: Vec<&ResolvedPbxTarget> = Vec::new();
+    let mut watchos_owned_ids: BTreeSet<&str> = BTreeSet::new();
+    if matches!(platform, ApplePlatform::Ios | ApplePlatform::IosSimulator) {
+        for dep_id in &app_target.dependency_target_ids {
+            if let Some(dep_t) = proj.targets.iter().find(|t| &t.id == dep_id)
+                && (dep_t.product_type == "com.apple.product-type.application"
+                    || dep_t.is_watch_app())
+                && target_supports_platform(dep_t, ApplePlatform::WatchOs)
+                && !target_supports_platform(dep_t, platform)
+            {
+                watchos_companion_apps.push(dep_t);
+                match proj.topological_build_order(&dep_t.id) {
+                    Ok(w_order) => {
+                        for wt in w_order {
+                            if target_supports_platform(wt, ApplePlatform::WatchOs) {
+                                watchos_owned_ids.insert(wt.id.as_str());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        watchos_owned_ids.insert(dep_t.id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    (watchos_companion_apps, watchos_owned_ids)
+}
+
+/// Append watchOS-owned targets to `build_order` without duplicates for unified preflight/eligibility
+/// checks across `app_build.rs` and `preflight.rs`.
+pub(super) fn extend_plan_targets_with_watch<'a>(
+    proj: &'a PbxProject,
+    build_order: &[&'a ResolvedPbxTarget],
+    watchos_owned_ids: &BTreeSet<&str>,
+) -> Vec<&'a ResolvedPbxTarget> {
+    let mut out = build_order.to_vec();
+    for &wid in watchos_owned_ids {
+        if let Some(wt) = proj.targets.iter().find(|t| t.id == wid)
+            && !out.iter().any(|x| x.id == wt.id)
+        {
+            out.push(wt);
+        }
+    }
+    out
+}
+
+fn watch_ctx_for<'a>(
+    base: &DirectBuildCtx<'a>,
+    tc: &'a MacosDirectToolchain,
+    tc_domain: Option<&'a [u8; 32]>,
+    cache_dir: &'a Path,
+) -> DirectBuildCtx<'a> {
+    DirectBuildCtx {
+        tc,
+        tc_domain,
+        cache_dir,
+        budget: None,
+        pcm_gate: None,
+        ..*base
+    }
+}
+
+#[derive(Default)]
+struct WatchBuiltLinkOut {
+    link_path: Option<PathBuf>,
+    unstripped_macho_path: Option<PathBuf>,
+    framework_bundle: Option<PathBuf>,
+    dynamic_export_digest: Option<[u8; 32]>,
+    is_mergeable: bool,
+}
+
+struct WatchBundleMeta<'a> {
+    wt: &'a ResolvedPbxTarget,
+    dir: &'a Path,
+    leaf: &'a str,
+    bid: &'a str,
+    products_dir: &'a Path,
+    twd: &'a Path,
+    min_os: &'a str,
+}
+
+struct WatchAssemblyEnv<'a> {
+    proj: &'a PbxProject,
+    resolved_project_path: &'a Path,
+    opts: &'a MacosDirectBuildOptions,
+    is_debug: bool,
+    trusted_scripts: bool,
+    signing_platform: ApplePlatform,
+    signing_material: &'a SigningMaterial,
+    candidate_profiles: &'a [ProvisioningProfileMeta],
+    effective_team: &'a str,
+    ctx: &'a DirectBuildCtx<'a>,
+}
+
+impl<'a> WatchAssemblyEnv<'a> {
+    fn script_env<'b>(&'b self, b: &'b WatchBundleMeta<'b>) -> ScriptPhaseEnv<'b> {
+        ScriptPhaseEnv {
+            target: b.wt,
+            source_root: &self.proj.source_root,
+            project_path: Some(self.resolved_project_path),
+            target_work_dir: b.twd,
+            products_dir: b.products_dir,
+            bundle_dir: b.dir,
+            bundle_rel_name: b.leaf,
+            bundle_id: b.bid,
+            configuration: &self.opts.configuration,
+            is_archive: self.opts.generate_dsyms,
+            tc: self.ctx.tc,
+            script_env: &self.opts.script_env,
+        }
+    }
+
+    fn assemble_bundle_core(
+        &self,
+        b: &WatchBundleMeta<'_>,
+        slices: &[(&str, &Path)],
+        kind: (bool, bool),
+        dsym_jobs: &mut Vec<DsymJob>,
+        post_link_ran: &mut bool,
+    ) -> Result<(String, PathBuf, String, String, PathBuf, String)> {
+        let (is_appex, is_framework) = kind;
+        let exec_path = b.dir.join(&b.wt.product_name);
+        let (lipo_key, fat_unstripped, strip_tag) = self.lipo_dsym_and_strip(
+            b.wt,
+            slices,
+            &exec_path,
+            (b.leaf, &b.wt.product_name, b.bid),
+            is_framework,
+            dsym_jobs,
+        )?;
+        let (res_key, partial) = self.stage_resources(b, post_link_ran)?;
+        let (info_plist, info_hash) = self.write_info_plist(b, &partial, is_appex, is_framework)?;
+        Ok((
+            lipo_key,
+            fat_unstripped,
+            strip_tag,
+            res_key,
+            info_plist,
+            info_hash,
+        ))
+    }
+
+    fn lipo_dsym_and_strip(
+        &self,
+        wt: &ResolvedPbxTarget,
+        slices: &[(&str, &Path)],
+        dst_exec: &Path,
+        dsym_meta: (&str, &str, &str),
+        is_dylib: bool,
+        dsym_jobs: &mut Vec<DsymJob>,
+    ) -> Result<(String, PathBuf, String)> {
+        let (bundle_name, exec_name, bundle_id) = dsym_meta;
+        let (lipo_key, fat_unstripped) = lipo_universal_cached(slices, dst_exec, self.ctx)?;
+        dsym_jobs.push(DsymJob {
+            bundle_name: bundle_name.to_string(),
+            exec_name: exec_name.to_string(),
+            bundle_id: bundle_id.to_string(),
+            short_version: wt.marketing_version.clone(),
+            macho_path: fat_unstripped.clone(),
+        });
+        let do_strip = should_strip_installed_product(wt, self.is_debug, self.opts.generate_dsyms);
+        let style = resolve_strip_style(wt);
+        let strip_swift = should_strip_swift_symbols(wt);
+        let strip_tag = format_strip_tag(do_strip, style, strip_swift);
+        if do_strip {
+            strip_installed_macho_in_place(
+                dst_exec,
+                style,
+                is_dylib,
+                strip_swift,
+                self.ctx.tc,
+                self.ctx.sandbox,
+            )?;
+        }
+        Ok((lipo_key, fat_unstripped, strip_tag))
+    }
+
+    fn run_scripts(
+        &self,
+        b: &WatchBundleMeta<'_>,
+        stage: PbxScriptStage,
+        post_link_ran: &mut bool,
+    ) -> Result<()> {
+        if !self.trusted_scripts || !b.wt.shell_script_phases.iter().any(|p| p.stage == stage) {
+            return Ok(());
+        }
+        fs::create_dir_all(b.twd)?;
+        if stage == PbxScriptStage::PreResources {
+            ensure_tree_owner_writable(b.dir);
+        }
+        let senv = self.script_env(b);
+        if run_trusted_shell_script_phases(&b.wt.shell_script_phases, stage, &senv, self.ctx)?
+            .any_executed
+        {
+            *post_link_ran = true;
+        }
+        Ok(())
+    }
+
+    fn stage_resources(
+        &self,
+        b: &WatchBundleMeta<'_>,
+        post_link_ran: &mut bool,
+    ) -> Result<(String, Dictionary)> {
+        let dev_lang =
+            b.wt.build_settings
+                .get("DEVELOPMENT_LANGUAGE")
+                .map(String::as_str)
+                .unwrap_or("en");
+        let fams = resolve_target_devices(
+            ApplePlatform::WatchOs,
+            b.wt.build_settings
+                .get("TARGETED_DEVICE_FAMILY")
+                .map(String::as_str),
+        );
+        self.run_scripts(b, PbxScriptStage::PreResources, post_link_ran)?;
+        let res_key = compute_bundle_resources_digest(
+            b.wt,
+            &self.proj.source_root,
+            b.min_os,
+            self.ctx.tc,
+            &fams,
+            dev_lang,
+        )?;
+        let (partial, _) = populate_direct_bundle_resources(
+            b.wt,
+            &self.proj.source_root,
+            b.dir,
+            b.min_os,
+            &fams,
+            dev_lang,
+            self.ctx,
+        )?;
+        Ok((res_key, partial))
+    }
+
+    fn extract_appintents(
+        &self,
+        b: &WatchBundleMeta<'_>,
+        info_plist_path: Option<&Path>,
+        triple: &str,
+        bin: &WatchSliceBinaryOut,
+        binary_file: &Path,
+    ) -> Result<String> {
+        Ok(extract_appintents_metadata_cached(
+            &AppIntentsExtractSpec {
+                target_name: &b.wt.name,
+                module_name: &b.wt.module_name,
+                bundle_id: Some(b.bid),
+                info_plist_path,
+                is_debug: self.is_debug,
+                min_os: b.min_os,
+                triple,
+                source_root: &self.proj.source_root,
+                compile_cwd: bin.compile_cwd.as_deref().unwrap_or(&self.proj.source_root),
+                swift_sources: &bin.swift_source_files,
+                const_values_files: &bin.const_values_files,
+                binary_file,
+                dest_resources_dir: b.dir,
+            },
+            self.ctx,
+        )?
+        .unwrap_or_default())
+    }
+
+    fn write_info_plist(
+        &self,
+        b: &WatchBundleMeta<'_>,
+        partial: &Dictionary,
+        is_appex: bool,
+        is_framework: bool,
+    ) -> Result<(PathBuf, String)> {
+        let mut info = if is_framework {
+            build_framework_info_plist(
+                b.wt,
+                b.bid,
+                b.min_os,
+                &self.ctx.tc.sdk_version,
+                Some(&self.ctx.tc.sdk_manifest),
+            )?
+        } else {
+            let build_plist = if is_appex {
+                build_resolved_appex_info_plist_with_manifest
+            } else {
+                build_resolved_app_info_plist_with_manifest
+            };
+            build_plist(
+                b.wt,
+                b.bid,
+                &b.wt.marketing_version,
+                &b.wt.current_project_version,
+                b.min_os,
+                &self.ctx.tc.sdk_version,
+                Some(&self.ctx.tc.sdk_manifest),
+            )?
+        };
+        merge_partial_info_plist(&mut info, partial);
+        let fmt =
+            b.wt.build_settings
+                .get("INFOPLIST_OUTPUT_FORMAT")
+                .map(String::as_str);
+        let mut buf = vec![u8::from(should_write_binary_info_plist(
+            ApplePlatform::WatchOs,
+            fmt,
+        ))];
+        plist::to_writer_xml(&mut buf, &PlistValue::Dictionary(info.clone()))?;
+        let hash = hash_bytes_hex(&buf);
+        let path = b.dir.join("Info.plist");
+        write_bundle_info_plist_file(&path, &info, ApplePlatform::WatchOs, fmt)?;
+        Ok((path, hash))
+    }
+
+    fn stage_profile(
+        &self,
+        b: &WatchBundleMeta<'_>,
+        ent_rel: PathBuf,
+        insert_first: bool,
+        embedded_ids: &mut Vec<String>,
+        uuids: &mut BTreeMap<String, String>,
+        entitlements: &mut BTreeMap<PathBuf, Dictionary>,
+    ) -> Result<String> {
+        let staged = stage_bundle_profile_and_entitlements(&BundleProfileStageSpec {
+            target: b.wt,
+            bundle_dir: b.dir,
+            bundle_id: b.bid,
+            platform: self.signing_platform,
+            signing_material: self.signing_material,
+            explicit_profile: None,
+            candidate_profiles: self.candidate_profiles,
+            initial_team_id: self.effective_team,
+            prev_embedded_profile_digest: None,
+            remove_stale_when_unmatched: false,
+        })?;
+        if staged.profile_matched && !embedded_ids.iter().any(|x| x == b.bid) {
+            if insert_first {
+                embedded_ids.insert(0, b.bid.to_string());
+            } else {
+                embedded_ids.push(b.bid.to_string());
+            }
+            uuids.insert(b.bid.to_string(), staged.profile_uuid);
+        }
+        if let Some(ent) = staged.entitlements {
+            entitlements.insert(ent_rel, ent);
+        }
+        Ok(staged.profile_digest)
+    }
+}
+
+fn copy_watch_spm_resource_bundles(
+    spm_deps: &[BuiltDirectSpmTarget],
+    dest_dir: &Path,
+    digest_prefix: &str,
+    digest_parts: &mut Vec<String>,
+) -> Result<()> {
+    for sa in spm_deps {
+        if let Some(ref bpath) = sa.resource_bundle
+            && let Some(fname) = bpath.file_name()
+        {
+            clone_or_copy_entry(bpath, &dest_dir.join(fname))?;
+            digest_parts.push(format!("{digest_prefix}:{}", sa.resource_bundle_digest));
+        }
+    }
+    Ok(())
+}
+
+fn make_watch_built_target(
+    wt: &ResolvedPbxTarget,
+    compiled: CompiledNonAppObjects,
+    mut public_header_dirs: Vec<PathBuf>,
+    link_out: WatchBuiltLinkOut,
+    resolved_xcframeworks: Vec<ResolvedXcFrameworkSlice>,
+    has_cxx: bool,
+) -> BuiltDirectTarget {
+    if let Some(ref gh) = compiled.generated_hdr_dir
+        && !public_header_dirs.contains(gh)
+    {
+        public_header_dirs.push(gh.clone());
+    }
+    BuiltDirectTarget {
+        module_name: wt.module_name.clone(),
+        product_name: wt.product_name.clone(),
+        bundle_id: wt.bundle_id.clone(),
+        short_version: wt.marketing_version.clone(),
+        product_type: wt.product_type.clone(),
+        link_path: link_out.link_path,
+        unstripped_macho_path: link_out.unstripped_macho_path,
+        swiftmodule_dir: compiled.swiftmodule_dir,
+        swiftmodule_abi_digest: compiled.swiftmodule_abi_digest,
+        swiftmodule_abi_pruned: compiled.swiftmodule_abi_pruned,
+        swift_recompiled_this_build: compiled.swift_recompiled_this_build,
+        dynamic_export_digest: link_out.dynamic_export_digest,
+        is_mergeable: link_out.is_mergeable,
+        public_header_dirs,
+        compile_framework_dir: compiled.compile_framework_dir,
+        modulemap_path: compiled.modulemap_path,
+        framework_bundle: link_out.framework_bundle,
+        resolved_xcframeworks,
+        has_cxx,
+        ..Default::default()
+    }
+}
 
 pub(super) struct BuiltWatchCompanion {
     pub(super) app_bundle_dir: PathBuf,
@@ -37,29 +451,62 @@ pub(super) struct BuiltWatchCompanion {
     pub(super) dsym_jobs: Vec<DsymJob>,
 }
 
-pub(super) struct WatchSliceExtOut {
+pub(super) struct WatchSliceBinaryOut {
+    pub(super) is_framework: bool,
     pub(super) unstripped_macho: PathBuf,
+    pub(super) swiftmodule_dir: Option<PathBuf>,
     pub(super) spm_deps: Vec<BuiltDirectSpmTarget>,
+    pub(super) xcframeworks: Vec<ResolvedXcFrameworkSlice>,
     pub(super) const_values_files: Vec<PathBuf>,
     pub(super) swift_source_files: Vec<PathBuf>,
     pub(super) compile_cwd: Option<PathBuf>,
 }
 
+impl WatchSliceBinaryOut {
+    fn from_compiled(
+        is_framework: bool,
+        unstripped_macho: PathBuf,
+        compiled: &CompiledNonAppObjects,
+        spm_deps: Vec<BuiltDirectSpmTarget>,
+        xcframeworks: Vec<ResolvedXcFrameworkSlice>,
+    ) -> Self {
+        Self {
+            is_framework,
+            unstripped_macho,
+            swiftmodule_dir: is_framework
+                .then(|| compiled.swiftmodule_dir.clone())
+                .flatten(),
+            spm_deps,
+            xcframeworks,
+            const_values_files: compiled.const_values_files.clone(),
+            swift_source_files: compiled.compiled_swift_sources.clone(),
+            compile_cwd: compiled.swift_compile_cwd.clone(),
+        }
+    }
+}
+
+fn watch_tc_domain(tc: &MacosDirectToolchain, triple: &str) -> [u8; 32] {
+    compute_object_cache_toolchain_digest(
+        &tc.swift_version,
+        &tc.clang_version,
+        &tc.sdk_version,
+        &tc.sdk_build_version,
+        triple,
+    )
+}
+
 pub(super) struct WatchSliceOutput {
     pub(super) arch: String,
-    pub(super) app_unstripped_macho: PathBuf,
-    pub(super) app_spm_deps: Vec<BuiltDirectSpmTarget>,
-    pub(super) app_xcframeworks: Vec<ResolvedXcFrameworkSlice>,
-    pub(super) app_const_values: Vec<PathBuf>,
-    pub(super) app_swift_sources: Vec<PathBuf>,
-    pub(super) app_compile_cwd: Option<PathBuf>,
-    pub(super) ext_outputs: BTreeMap<String, WatchSliceExtOut>,
+    pub(super) app: WatchSliceBinaryOut,
+    pub(super) ext_outputs: BTreeMap<String, WatchSliceBinaryOut>,
+    pub(super) fw_outputs: BTreeMap<String, WatchSliceBinaryOut>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_embedded_watchos_companion_direct(
     watch_app_target: &ResolvedPbxTarget,
     proj: &PbxProject,
+    resolved_project_path: &Path,
     opts: &MacosDirectBuildOptions,
     signing_material: &SigningMaterial,
     candidate_profiles: &[ProvisioningProfileMeta],
@@ -67,13 +514,15 @@ pub(super) fn build_embedded_watchos_companion_direct(
     is_debug: bool,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<BuiltWatchCompanion> {
-    let shared_module_cache = ctx.shared_module_cache;
-    let stat_cache = ctx.stat_cache;
-    let hdr_dir_cache = ctx.hdr_dir_cache;
     let counters = ctx.counters;
     let t_watch = Instant::now();
-    let watch_tc = probe_macos_direct_toolchain_with_cache(
-        ApplePlatform::WatchOs,
+    let watch_sdk_target = if opts.platform == ApplePlatform::IosSimulator {
+        xcloom_core::config::SdkTarget::watch_simulator()
+    } else {
+        xcloom_core::config::SdkTarget::from_platform(ApplePlatform::WatchOs)
+    };
+    let watch_tc = probe_macos_direct_toolchain_for_target(
+        watch_sdk_target,
         opts.developer_dir.as_deref(),
         opts.global_cache_dir.as_deref().or(Some(&opts.cache_dir)),
     )?;
@@ -86,7 +535,12 @@ pub(super) fn build_embedded_watchos_companion_direct(
         .collect();
     let watch_min_os = resolve_target_min_os(watch_app_target, &watch_tc, None)?;
 
-    let archs: Vec<String> = {
+    let archs: Vec<String> = if watch_sdk_target.is_simulator() {
+        vec![macos_direct_target_arch(
+            ApplePlatform::IosSimulator,
+            &opts.extra_build_settings,
+        )]
+    } else {
         let raw = watch_app_target
             .build_settings
             .get("ARCHS")
@@ -97,7 +551,7 @@ pub(super) fn build_embedded_watchos_companion_direct(
             .filter(|a| matches!(a.as_str(), "arm64" | "arm64_32"))
             .collect();
         if explicit.is_empty() {
-            vec!["arm64".to_string(), "arm64_32".to_string()]
+            vec!["arm64".into(), "arm64_32".into()]
         } else {
             explicit
         }
@@ -155,23 +609,28 @@ pub(super) fn build_embedded_watchos_companion_direct(
 
     let watch_root_work = opts
         .work_dir
-        .join("watchos")
-        .join(ApplePlatform::WatchOs.products_dir_name(&opts.configuration))
+        .join(watch_sdk_target.sdk_platform_name())
+        .join(format!(
+            "{}-{}",
+            opts.configuration,
+            watch_sdk_target.sdk_platform_name()
+        ))
         .join(&watch_app_target.module_name);
     fs::create_dir_all(&watch_root_work)?;
     let watch_cas_root = opts.global_cache_dir.as_deref().unwrap_or(&opts.cache_dir);
 
-    // Compile and link every watchOS architecture slice (`arm64` + `arm64_32`) in parallel!
-    let slice_results: Vec<Result<WatchSliceOutput>> = std::thread::scope(|s| {
+    let slices: Vec<WatchSliceOutput> = std::thread::scope(|s| {
+        let (order_ref, watch_tc_ref, watch_min_ref, watch_work_ref, host_pf_ref) = (
+            &watch_order,
+            &watch_tc,
+            &watch_min_os,
+            &watch_root_work,
+            &host_plugin_flags,
+        );
         let handles: Vec<_> = archs
             .iter()
             .map(|arch| {
                 let graph_clone = watch_spm_graph.clone();
-                let order_ref = &watch_order;
-                let watch_tc_ref = &watch_tc;
-                let watch_min_ref = &watch_min_os;
-                let watch_work_ref = &watch_root_work;
-                let host_pf_ref = &host_plugin_flags;
                 s.spawn(move || -> Result<WatchSliceOutput> {
                     let slice_work = watch_work_ref.join(arch);
                     fs::create_dir_all(&slice_work)?;
@@ -180,25 +639,7 @@ pub(super) fn build_embedded_watchos_companion_direct(
                         is_debug,
                         arch,
                     );
-                    let watch_spm_ctx = DirectBuildCtx {
-                        tc: watch_tc_ref,
-                        tc_domain: None,
-                        cache_dir: &opts.cache_dir,
-                        global_cache_dir: opts.global_cache_dir.as_deref(),
-                        shared_module_cache,
-                        session_file: ctx.session_file,
-                        mat_dir: ctx.mat_dir,
-                        sandbox: ctx.sandbox,
-                        flag_policy: ctx.flag_policy,
-                        stat_cache,
-                        hdr_dir_cache,
-                        budget: None,
-                        pcm_gate: None,
-                        counters,
-                        cocoapods_state_digest: ctx.cocoapods_state_digest,
-                        source_packages_dirs: ctx.source_packages_dirs,
-                        index_store_path: ctx.index_store_path,
-                    };
+                    let watch_spm_ctx = watch_ctx_for(ctx, watch_tc_ref, None, &opts.cache_dir);
                     let empty_delegated = BTreeSet::new();
                     let spm_compiled = if has_watch_spm {
                         compile_full_spm_graph_direct(
@@ -208,6 +649,7 @@ pub(super) fn build_embedded_watchos_companion_direct(
                                 delegated_target_ids: &empty_delegated,
                                 extra_spm_roots: &[],
                                 app_target_id: &watch_app_target.id,
+                                project_path: Some(resolved_project_path),
                                 source_root: &proj.source_root,
                                 work_root: &slice_work,
                                 min_os: watch_min_ref,
@@ -221,6 +663,7 @@ pub(super) fn build_embedded_watchos_companion_direct(
                                 generate_dsyms: opts.generate_dsyms,
                                 script_env: &opts.script_env,
                                 host_plugin_flags: host_pf_ref,
+                                phase2_origin: None,
                             },
                             &watch_spm_ctx,
                         )?
@@ -228,402 +671,134 @@ pub(super) fn build_embedded_watchos_companion_direct(
                         CompiledSpmGraphOut::default()
                     };
 
-                    type WatchCompiledObjs =
-                        (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Option<PathBuf>);
                     let trusted_scripts = opts.allow_untrusted_plugins && opts.allow_run_scripts;
-                    let compile_or_reuse_objs = |t: &ResolvedPbxTarget,
-                                                 spm_deps: &[BuiltDirectSpmTarget],
-                                                 xcfs: &[ResolvedXcFrameworkSlice],
-                                                 built_map: &BTreeMap<
-                        String,
-                        BuiltDirectTarget,
-                    >,
-                                                 t_min_os: &str,
-                                                 t_triple: &str,
-                                                 t_tc_dom: &[u8; 32],
-                                                 is_appex: bool|
-                     -> Result<WatchCompiledObjs> {
-                        if let Some(pre) = spm_compiled.precompiled_pbx.get(&t.id) {
-                            return Ok((
-                                pre.object_files.clone(),
-                                pre.const_values_files.clone(),
-                                pre.swift_source_files.clone(),
-                                pre.swift_compile_cwd.clone(),
-                            ));
-                        }
-                        let t_ctx = DirectBuildCtx {
-                            tc: watch_tc_ref,
-                            tc_domain: Some(t_tc_dom),
-                            cache_dir: &opts.cache_dir,
-                            global_cache_dir: opts.global_cache_dir.as_deref(),
-                            shared_module_cache,
-                            session_file: ctx.session_file,
-                            mat_dir: ctx.mat_dir,
-                            sandbox: ctx.sandbox,
-                            flag_policy: ctx.flag_policy,
-                            stat_cache,
-                            hdr_dir_cache,
-                            budget: None,
-                            pcm_gate: None,
-                            counters,
-                            cocoapods_state_digest: ctx.cocoapods_state_digest,
-                            source_packages_dirs: ctx.source_packages_dirs,
-                            index_store_path: ctx.index_store_path,
+                    let empty_bstate = BundleIncrementalState::default();
+                    let slice_state_path = slice_work.join("state.json");
+                    let compile_or_reuse_objs =
+                        |t: &ResolvedPbxTarget,
+                         inputs: &TargetCompileInputs,
+                         built_deps: &BTreeMap<String, BuiltDirectTarget>,
+                         t_min_os: &str,
+                         t_triple: &str,
+                         t_tc_dom: &[u8; 32],
+                         is_appex: bool|
+                         -> Result<CompiledNonAppObjects> {
+                            let t_ctx =
+                                watch_ctx_for(ctx, watch_tc_ref, Some(t_tc_dom), &opts.cache_dir);
+                            let twd = slice_work
+                                .join("targets")
+                                .join("watchos")
+                                .join(&t.module_name);
+                            fs::create_dir_all(&twd)?;
+                            let swift_files: Vec<&PbxSourceFile> = t
+                                .sources
+                                .iter()
+                                .filter(|s| s.language == SourceLanguage::Swift)
+                                .collect();
+                            let script_rel = match () {
+                                _ if t.product_type == "com.apple.product-type.application"
+                                    || t.is_watch_app() =>
+                                {
+                                    format!("{}.app", t.product_name)
+                                }
+                                _ if is_appex => format!("{}.appex", t.product_name),
+                                _ if t.product_type == "com.apple.product-type.framework" => {
+                                    format!("{}.framework", t.product_name)
+                                }
+                                _ => String::new(),
+                            };
+                            let spec = NonAppTargetBuildSpec {
+                                target: t,
+                                proj,
+                                resolved_project_path,
+                                built_deps,
+                                spm_compiled: &spm_compiled,
+                                opts,
+                                signing_material,
+                                effective_team_hint: effective_team,
+                                candidate_profiles,
+                                repo_min_dt: None,
+                                is_debug,
+                                state_root: &slice_work,
+                                host_plugin_flags: host_pf_ref,
+                                jobs_override: None,
+                            };
+                            let env = NonAppPhaseEnv {
+                                spec: &spec,
+                                target_ctx: &t_ctx,
+                                inputs,
+                                min_os: t_min_os,
+                                triple: t_triple,
+                                is_appex,
+                                trusted_scripts,
+                                target_work_dir: &twd,
+                                products_dir: &slice_work,
+                                script_bundle_rel: &script_rel,
+                                script_bundle_dir: &twd,
+                                script_bundle_id: t.bundle_id.trim(),
+                                bundle_state_path: &slice_state_path,
+                                prev_bstate: &empty_bstate,
+                                swift_files: &swift_files,
+                                target_has_cxx: false,
+                            };
+                            let mut slice_timings = MacosDirectPhaseTimingsMs::default();
+                            compile_non_app_target_objects(&env, &mut slice_timings)
                         };
-                        let twd = slice_work
-                            .join("targets")
-                            .join("watchos")
-                            .join(&t.module_name);
-                        fs::create_dir_all(&twd)?;
-                        let swift_files: Vec<&PbxSourceFile> = t
-                            .sources
-                            .iter()
-                            .filter(|s| s.language == SourceLanguage::Swift)
-                            .collect();
-                        let mut extra_gen = Vec::new();
-                        let script_rel = if t.product_type == "com.apple.product-type.application" {
-                            format!("{}.app", t.product_name)
-                        } else if is_appex {
-                            format!("{}.appex", t.product_name)
+                    let link_slice_bin = |t: &ResolvedPbxTarget,
+                                          kind: (bool, bool, Option<&str>),
+                                          triple: &str,
+                                          tc_dom: &[u8; 32],
+                                          compiled: &CompiledNonAppObjects,
+                                          built_deps: &BTreeMap<String, BuiltDirectTarget>,
+                                          inputs: &TargetCompileInputs,
+                                          force_load: Option<&BTreeSet<String>>,
+                                          out_path: &Path|
+                     -> Result<PathBuf> {
+                        let (is_dylib, is_appex, install_name) = kind;
+                        let lctx = watch_ctx_for(ctx, watch_tc_ref, Some(tc_dom), watch_cas_root);
+                        let sim_ent = if !is_dylib && watch_sdk_target.is_simulator() {
+                            let bid = require_target_bundle_id(t, None)?;
+                            resolve_simulator_embedded_entitlements(
+                                t,
+                                effective_team,
+                                &bid,
+                                ApplePlatform::IosSimulator,
+                            )?
                         } else {
-                            String::new()
+                            None
                         };
-                        if trusted_scripts && !t.shell_script_phases.is_empty() {
-                            let pre_out = run_trusted_shell_script_phases(
-                                &t.shell_script_phases,
-                                PbxScriptStage::PreCompile,
-                                &ScriptPhaseEnv {
-                                    target: t,
-                                    source_root: &proj.source_root,
-                                    target_work_dir: &twd,
-                                    products_dir: &slice_work,
-                                    bundle_dir: &twd,
-                                    bundle_rel_name: &script_rel,
-                                    bundle_id: t.bundle_id.trim(),
-                                    configuration: &opts.configuration,
-                                    is_archive: opts.generate_dsyms,
-                                    tc: watch_tc_ref,
-                                    script_env: &opts.script_env,
-                                },
-                                &t_ctx,
-                            )?;
-                            for gf in pre_out.output_swift_files {
-                                if !swift_files.iter().any(|s| s.path == gf)
-                                    && !extra_gen.contains(&gf)
-                                {
-                                    extra_gen.push(gf);
-                                }
-                            }
-                        }
-                        let cats = target_asset_catalogs(t);
-                        if !cats.is_empty() {
-                            let dev_lang = t
-                                .build_settings
-                                .get("DEVELOPMENT_LANGUAGE")
-                                .cloned()
-                                .unwrap_or_else(|| "en".to_string());
-                            let fams = resolve_target_devices(
-                                ApplePlatform::WatchOs,
-                                t.build_settings
-                                    .get("TARGETED_DEVICE_FAMILY")
-                                    .map(String::as_str),
-                            );
-                            let app_icon = resolve_target_app_icon_name(t, &cats);
-                            let asset_optimization =
-                                resolve_asset_catalog_optimization(&t.build_settings);
-                            let act = compile_xcassets_actool_cached(
-                                &ActoolRequest {
-                                    catalogs: &cats,
-                                    source_root: &proj.source_root,
-                                    dest_bundle_dir: None,
-                                    min_os: t_min_os,
-                                    app_icon_name: app_icon.as_deref(),
-                                    accent_color_name: t
-                                        .build_settings
-                                        .get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
-                                        .map(String::as_str)
-                                        .filter(|s| !s.is_empty()),
-                                    widget_bg_color_name: t
-                                        .build_settings
-                                        .get("ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME")
-                                        .map(String::as_str)
-                                        .filter(|s| !s.is_empty()),
-                                    device_families: &fams,
-                                    dev_lang: &dev_lang,
-                                    generate_swift_asset_symbols:
-                                        target_generates_swift_asset_symbols(t),
-                                    asset_optimization,
-                                },
-                                &t_ctx.with_cache_dir(watch_cas_root),
-                            )?;
-                            if let Some(sym) = act.generated_symbols_swift {
-                                extra_gen.push(sym);
-                            }
-                        }
-                        if target_generates_string_catalog_symbols(t) {
-                            let xcstrings_files = target_xcstrings_files(t);
-                            if !xcstrings_files.is_empty() {
-                                for sym in generate_xcstrings_swift_symbols_cached(
-                                    &xcstrings_files,
-                                    &proj.source_root,
-                                    &t_ctx.with_cache_dir(watch_cas_root),
-                                )? {
-                                    if !extra_gen.contains(&sym) {
-                                        extra_gen.push(sym);
-                                    }
-                                }
-                            }
-                        }
-                        let mut dep_smods = Vec::new();
-                        let mut dep_mms = Vec::new();
-                        let mut dep_fw_dirs = Vec::new();
-                        let mut hdr_dirs = t.header_search_dirs.clone();
-                        let mut macro_plugs: Vec<CompiledHostMacroPlugin> = Vec::new();
-                        for did in &t.dependency_target_ids {
-                            if let Some(da) = built_map.get(did) {
-                                if let Some(ref sm) = da.swiftmodule_dir {
-                                    dep_smods.push((da.module_name.clone(), sm.clone(), None));
-                                }
-                                for hd in &da.public_header_dirs {
-                                    if !hdr_dirs.contains(hd) {
-                                        hdr_dirs.push(hd.clone());
-                                    }
-                                }
-                                if let Some(ref mm) = da.modulemap_path
-                                    && !dep_mms.contains(mm)
-                                {
-                                    dep_mms.push(mm.clone());
-                                }
-                                if let Some(ref fp) = da.compile_framework_dir
-                                    && !dep_fw_dirs.contains(fp)
-                                {
-                                    dep_fw_dirs.push(fp.clone());
-                                }
-                            }
-                        }
-                        for sa in spm_deps {
-                            if let Some(ref sm) = sa.swiftmodule_dir {
-                                dep_smods.push((
-                                    sa.module_name.clone(),
-                                    sm.clone(),
-                                    sa.swiftmodule_digest,
-                                ));
-                            }
-                            if let Some(ref mm) = sa.modulemap_path
-                                && !dep_mms.contains(mm)
-                            {
-                                dep_mms.push(mm.clone());
-                            }
-                            if let Some(ref ph) = sa.public_headers_dir
-                                && !hdr_dirs.contains(ph)
-                            {
-                                hdr_dirs.push(ph.clone());
-                            }
-                            for mp in &sa.macro_plugins {
-                                if !macro_plugs.iter().any(|x| x.module_name == mp.module_name) {
-                                    macro_plugs.push(mp.clone());
-                                }
-                            }
-                        }
-                        let c_family: Vec<&PbxSourceFile> = t
-                            .sources
-                            .iter()
-                            .filter(|s| s.language != SourceLanguage::Swift)
-                            .collect();
-                        let extra_c_defs: Vec<String> = t
-                            .build_settings
-                            .get("GCC_PREPROCESSOR_DEFINITIONS")
-                            .map(|s| {
-                                split_shell_words(s)
-                                    .into_iter()
-                                    .filter(|tok| !tok.is_empty() && tok != "$(inherited)")
-                                    .map(|tok| {
-                                        if tok.starts_with("-D") {
-                                            tok
-                                        } else {
-                                            format!("-D{tok}")
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let (emit_dbg, _) = crate::pbxproj_build::debug_info_mode(t, is_debug);
-                        let mut objs = Vec::new();
-                        let mut cvs = Vec::new();
-                        let mut ssrcs = Vec::new();
-                        let mut compile_cwd = None;
-                        let mut generated_hdr_dir: Option<PathBuf> = None;
-                        let objc_header_name = resolve_swift_objc_header_name(t, false)?;
-                        if !swift_files.is_empty() || !extra_gen.is_empty() {
-                            let so = compile_swift_target_direct(
-                                &SwiftTargetCompileSpec {
-                                    target: t,
-                                    swift_files: &swift_files,
-                                    extra_generated_swift: &extra_gen,
-                                    source_root: &proj.source_root,
-                                    target_work_dir: &twd,
-                                    triple: t_triple,
-                                    is_debug,
-                                    is_appex,
-                                    emit_debug_info: emit_dbg,
-                                    emit_module: t.product_type
-                                        != "com.apple.product-type.application"
-                                        && !is_appex,
-                                    objc_header_name: objc_header_name.as_deref(),
-                                    effective_header_dirs: &hdr_dirs,
-                                    dep_swiftmodules: &dep_smods,
-                                    dep_modulemaps: &dep_mms,
-                                    dep_framework_dirs: &dep_fw_dirs,
-                                    underlying_framework_dir: None,
-                                    resolved_xcframeworks: xcfs,
-                                    host_plugin_flags: host_pf_ref,
-                                    target_macro_plugins: &macro_plugs,
-                                    extra_c_defs: &extra_c_defs,
-                                    jobs_override: None,
-                                    budget_tier: 1,
-                                    has_recompiled_abi_pruned_dep: spm_deps
-                                        .iter()
-                                        .any(|sa| sa.recompiled_this_build && sa.abi_pruned),
-                                },
-                                &t_ctx,
-                            )?;
-                            objs.extend(so.object_files);
-                            cvs = so.const_values_files;
-                            ssrcs = so.swift_source_files;
-                            compile_cwd = Some(so.compile_cwd);
-                            generated_hdr_dir = so.generated_header_dir;
-                        }
-                        if !c_family.is_empty() {
-                            let extra_cflags: Vec<String> = t
-                                .build_settings
-                                .get("OTHER_CFLAGS")
-                                .map(|s| {
-                                    split_shell_words(s)
-                                        .into_iter()
-                                        .filter(|tok| !tok.is_empty() && tok != "$(inherited)")
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            validate_direct_flags_with_policy(
-                                &extra_cflags,
-                                crate::flag_policy::FlagDialect::Clang,
-                                &proj.source_root,
-                                t_ctx.flag_policy,
-                                "OTHER_CFLAGS",
-                            )?;
-                            let extra_cxxflags: Vec<String> = t
-                                .build_settings
-                                .get("OTHER_CPLUSPLUSFLAGS")
-                                .map(|s| {
-                                    split_shell_words(s)
-                                        .into_iter()
-                                        .filter(|tok| !tok.is_empty() && tok != "$(inherited)")
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            validate_direct_flags_with_policy(
-                                &extra_cxxflags,
-                                crate::flag_policy::FlagDialect::Clang,
-                                &proj.source_root,
-                                t_ctx.flag_policy,
-                                "OTHER_CPLUSPLUSFLAGS",
-                            )?;
-                            let hdr_fps = compute_c_target_hdr_fingerprints(
-                                &hdr_dirs,
-                                generated_hdr_dir.as_deref(),
-                                &dep_fw_dirs,
-                                &dep_mms,
-                                xcfs,
-                                t.prefix_header.as_deref(),
-                                &proj.source_root,
-                                hdr_dir_cache,
-                                stat_cache,
-                            )?;
-                            let mut xcf_clang_flags = Vec::new();
-                            for xcf in xcfs {
-                                xcf_clang_flags.extend(xcf.compiler_flags_clang());
-                            }
-                            let shared_c_norm = build_shared_c_dep_normalizer(
-                                &proj.source_root,
-                                Some(&slice_work),
-                                &t_ctx,
-                            );
-                            for src in &c_family {
-                                if !src.compiler_flags.is_empty() {
-                                    validate_direct_flags_with_policy(
-                                        &src.compiler_flags,
-                                        crate::flag_policy::FlagDialect::Clang,
-                                        &proj.source_root,
-                                        t_ctx.flag_policy,
-                                        "COMPILER_FLAGS",
-                                    )?;
-                                }
-                                let (flags, unhashed, hdr_fp) =
-                                    build_c_source_compile_args(&CSourceCompileArgsSpec {
-                                        target: t,
-                                        src,
-                                        triple: t_triple,
-                                        sdk_path: &watch_tc_ref.sdk_path,
-                                        is_debug,
-                                        is_appex,
-                                        emit_debug_info: emit_dbg,
-                                        source_root: &proj.source_root,
-                                        shared_module_cache,
-                                        generated_hdr_dir: generated_hdr_dir.as_deref(),
-                                        effective_header_dirs: &hdr_dirs,
-                                        framework_dirs: &dep_fw_dirs,
-                                        dep_modulemaps: &dep_mms,
-                                        own_framework_module_name: None,
-                                        extra_c_defs: &extra_c_defs,
-                                        extra_cflags: &extra_cflags,
-                                        extra_cxxflags: &extra_cxxflags,
-                                        xcf_clang_flags: &xcf_clang_flags,
-                                        extra_pre_flags: &[],
-                                        hdr_fps: &hdr_fps,
-                                    });
-                                let obj = compile_c_file_cached_direct(
-                                    &CCompileSpec {
-                                        src: &src.path,
-                                        source_root: &proj.source_root,
-                                        work_root: Some(&slice_work),
-                                        flags: &flags,
-                                        unhashed_flags: &unhashed,
-                                        hdr_fingerprint: &hdr_fp,
-                                        use_global_cache: false,
-                                        normalizer: shared_c_norm.clone(),
-                                    },
-                                    &t_ctx,
-                                )?;
-                                objs.push(obj);
-                            }
-                        }
-                        if trusted_scripts && !t.shell_script_phases.is_empty() {
-                            let _ = run_trusted_shell_script_phases(
-                                &t.shell_script_phases,
-                                PbxScriptStage::PostCompile,
-                                &ScriptPhaseEnv {
-                                    target: t,
-                                    source_root: &proj.source_root,
-                                    target_work_dir: &twd,
-                                    products_dir: &slice_work,
-                                    bundle_dir: &twd,
-                                    bundle_rel_name: &script_rel,
-                                    bundle_id: t.bundle_id.trim(),
-                                    configuration: &opts.configuration,
-                                    is_archive: opts.generate_dsyms,
-                                    tc: watch_tc_ref,
-                                    script_env: &opts.script_env,
-                                },
-                                &t_ctx,
-                            )?;
-                        }
-                        Ok((objs, cvs, ssrcs, compile_cwd))
+                        let (_, _, unstripped) = link_target_cached_direct(
+                            &LinkTargetSpec {
+                                target: t,
+                                is_dylib,
+                                is_appex,
+                                is_unit_test: false,
+                                export_dynamic: false,
+                                bundle_loader: None,
+                                is_debug,
+                                install_name,
+                                triple,
+                                source_root: &proj.source_root,
+                                object_files: &compiled.object_files,
+                                built_deps,
+                                dep_graph: Some(proj),
+                                spm_deps: &inputs.target_spm_deps,
+                                force_load_spm_keys: force_load,
+                                xcframeworks: &inputs.resolved_xcframeworks,
+                                out_path,
+                                prev_link_key: None,
+                                simulator_entitlements: sim_ent.as_ref(),
+                            },
+                            &lctx,
+                        )?;
+                        Ok(unstripped)
                     };
 
                     let linked_dir = slice_work.join("linked");
                     fs::create_dir_all(&linked_dir)?;
                     let mut slice_built: BTreeMap<String, BuiltDirectTarget> = BTreeMap::new();
-                    let mut ext_outputs: BTreeMap<String, WatchSliceExtOut> = BTreeMap::new();
+                    let mut ext_outputs: BTreeMap<String, WatchSliceBinaryOut> = BTreeMap::new();
+                    let mut fw_outputs: BTreeMap<String, WatchSliceBinaryOut> = BTreeMap::new();
 
                     for &wt in order_ref {
                         if wt.id == watch_app_target.id
@@ -632,201 +807,200 @@ pub(super) fn build_embedded_watchos_companion_direct(
                             continue;
                         }
                         let wt_min = resolve_target_min_os(wt, watch_tc_ref, None)?;
-                        let wt_triple = macos_direct_target_triple_for_arch(
-                            ApplePlatform::WatchOs,
-                            arch,
-                            &wt_min,
-                        );
-                        let wt_tc_dom = compute_object_cache_toolchain_digest(
-                            &watch_tc_ref.swift_version,
-                            &watch_tc_ref.clang_version,
-                            &watch_tc_ref.sdk_version,
-                            &watch_tc_ref.sdk_build_version,
-                            &wt_triple,
-                        );
-                        let wt_spm = resolve_direct_spm_artifacts(
-                            &wt.swift_package_products,
-                            &spm_compiled,
-                        )?;
-                        let mut wt_xcfs = Vec::new();
-                        for xp in &wt.xcframeworks {
-                            wt_xcfs.push(resolve_xcframework_slice(
-                                xp,
-                                ApplePlatform::WatchOs,
+                        let wt_triple = watch_sdk_target.target_triple(arch, &wt_min);
+                        let wt_tc_dom = watch_tc_domain(watch_tc_ref, &wt_triple);
+                        let wt_inputs =
+                            collect_target_compile_inputs(&TargetCompileInputsRequest {
+                                target: wt,
+                                proj,
+                                built_deps: &slice_built,
+                                spm_compiled: &spm_compiled,
+                                tc: watch_tc_ref,
                                 arch,
-                            )?);
-                        }
-                        for sa in &wt_spm {
-                            for xs in &sa.xcframeworks {
-                                if !wt_xcfs
-                                    .iter()
-                                    .any(|x| x.xcframework_dir == xs.xcframework_dir)
-                                {
-                                    wt_xcfs.push(xs.clone());
-                                }
-                            }
-                        }
+                                flag_policy: ctx.flag_policy,
+                                source_packages_dirs: ctx.source_packages_dirs,
+                            })?;
                         let is_appex = wt.is_app_extension();
-                        let (objs, wt_cvs, wt_ssrcs, wt_cwd) = compile_or_reuse_objs(
+                        let wt_compiled = compile_or_reuse_objs(
                             wt,
-                            &wt_spm,
-                            &wt_xcfs,
+                            &wt_inputs,
                             &slice_built,
                             &wt_min,
                             &wt_triple,
                             &wt_tc_dom,
                             is_appex,
                         )?;
-                        if wt.product_type == "com.apple.product-type.library.static" {
-                            let ar_p = linked_dir.join(format!("lib{}.a", wt.product_name));
-                            let mut ar_args = vec!["rcs".to_string(), ar_p.display().to_string()];
-                            for o in &objs {
-                                ar_args.push(o.display().to_string());
-                            }
-                            run_direct_tool_with_sandbox(
-                                &watch_tc_ref.ar_bin,
-                                &ar_args,
-                                None,
-                                watch_tc_ref,
-                                ctx.sandbox,
-                                "ar rcs (watchos)",
-                            )?;
+                        let wt_has_cxx = wt.sources.iter().any(|s| {
+                            matches!(s.language, SourceLanguage::Cpp | SourceLanguage::ObjCpp)
+                        }) || super::toolchain::target_enables_swift_cxx_interop(
+                            &wt.build_settings,
+                        ) || wt_inputs.target_spm_deps.iter().any(|s| s.has_cxx)
+                            || wt_inputs.transitive_dep_spm_deps.iter().any(|s| s.has_cxx)
+                            || wt
+                                .dependency_target_ids
+                                .iter()
+                                .any(|id| slice_built.get(id).is_some_and(|d| d.has_cxx));
+
+                        let is_static = wt.product_type == "com.apple.product-type.library.static"
+                            || is_static_framework_target(wt);
+                        let is_dyn = wt.product_type == "com.apple.product-type.framework"
+                            || wt.product_type == "com.apple.product-type.library.dynamic";
+                        if is_static || is_dyn {
+                            let link_out = if is_static {
+                                let link_path = if !wt_compiled.object_files.is_empty() {
+                                    let ar_p = linked_dir.join(format!("lib{}.a", wt.product_name));
+                                    if ar_p.exists() {
+                                        fs::remove_file(&ar_p)?;
+                                    }
+                                    let mut ar_args =
+                                        vec!["rcs".into(), ar_p.display().to_string()];
+                                    ar_args.extend(
+                                        wt_compiled
+                                            .object_files
+                                            .iter()
+                                            .map(|o| o.display().to_string()),
+                                    );
+                                    run_direct_tool_with_sandbox(
+                                        &watch_tc_ref.ar_bin,
+                                        &ar_args,
+                                        None,
+                                        watch_tc_ref,
+                                        ctx.sandbox,
+                                        "ar rcs (watchos)",
+                                    )?;
+                                    Some(ar_p)
+                                } else {
+                                    None
+                                };
+                                WatchBuiltLinkOut {
+                                    link_path,
+                                    ..Default::default()
+                                }
+                            } else if wt_compiled.object_files.is_empty()
+                                && (!wt.dependency_target_ids.is_empty()
+                                    || !wt.xcframeworks.is_empty()
+                                    || wt.name.starts_with("Pods-")
+                                    || wt.name.starts_with("Pods_"))
+                            {
+                                WatchBuiltLinkOut::default()
+                            } else {
+                                let is_fw = wt.product_type == "com.apple.product-type.framework";
+                                let (out_bin, slice_fw_dir, default_install) = if is_fw {
+                                    let fwb =
+                                        linked_dir.join(format!("{}.framework", wt.product_name));
+                                    fs::create_dir_all(&fwb)?;
+                                    (
+                                        fwb.join(&wt.product_name),
+                                        Some(fwb),
+                                        format!("{0}.framework/{0}", wt.product_name),
+                                    )
+                                } else {
+                                    (
+                                        linked_dir.join(format!("lib{}.dylib", wt.product_name)),
+                                        None,
+                                        format!("lib{}.dylib", wt.product_name),
+                                    )
+                                };
+                                let install_name = super::link_settings::dylib_install_name(
+                                    &wt.build_settings,
+                                    &default_install,
+                                )
+                                .map_err(|(k, v)| {
+                                    anyhow::anyhow!(
+                                        "{k} = {v} names a build setting the engine does not know"
+                                    )
+                                })?;
+                                let force_load_spm_keys = collect_dylib_force_load_spm_keys(
+                                    wt,
+                                    proj,
+                                    &wt_inputs.target_spm_deps,
+                                    &spm_compiled,
+                                );
+                                let fw_unstripped = link_slice_bin(
+                                    wt,
+                                    (true, false, Some(&install_name)),
+                                    &wt_triple,
+                                    &wt_tc_dom,
+                                    &wt_compiled,
+                                    &slice_built,
+                                    &wt_inputs,
+                                    Some(&force_load_spm_keys),
+                                    &out_bin,
+                                )?;
+                                let dynamic_export_digest =
+                                    compute_macho_dynamic_export_digest(&fw_unstripped);
+                                let is_mergeable = target_is_mergeable_library(wt);
+                                fw_outputs.insert(
+                                    wt.id.clone(),
+                                    WatchSliceBinaryOut::from_compiled(
+                                        is_fw,
+                                        fw_unstripped.clone(),
+                                        &wt_compiled,
+                                        wt_inputs.target_spm_deps,
+                                        wt_inputs.resolved_xcframeworks.clone(),
+                                    ),
+                                );
+                                WatchBuiltLinkOut {
+                                    link_path: Some(out_bin),
+                                    unstripped_macho_path: Some(fw_unstripped),
+                                    framework_bundle: slice_fw_dir,
+                                    dynamic_export_digest,
+                                    is_mergeable,
+                                }
+                            };
                             slice_built.insert(
                                 wt.id.clone(),
-                                BuiltDirectTarget {
-                                    module_name: wt.module_name.clone(),
-                                    product_name: wt.product_name.clone(),
-                                    bundle_id: wt.bundle_id.clone(),
-                                    short_version: wt.marketing_version.clone(),
-                                    product_type: wt.product_type.clone(),
-                                    link_path: Some(ar_p),
-                                    unstripped_macho_path: None,
-                                    swiftmodule_dir: spm_compiled
-                                        .precompiled_pbx
-                                        .get(&wt.id)
-                                        .and_then(|p| p.swiftmodule_dir.clone()),
-                                    swiftmodule_abi_digest: spm_compiled
-                                        .precompiled_pbx
-                                        .get(&wt.id)
-                                        .and_then(|p| p.swiftmodule_abi_digest),
-                                    swiftmodule_abi_pruned: spm_compiled
-                                        .precompiled_pbx
-                                        .get(&wt.id)
-                                        .is_some_and(|p| p.swiftmodule_abi_pruned),
-                                    swift_recompiled_this_build: spm_compiled
-                                        .precompiled_pbx
-                                        .get(&wt.id)
-                                        .is_some_and(|p| p.swift_recompiled_this_build),
-                                    dynamic_export_digest: None,
-                                    is_mergeable: false,
-                                    public_header_dirs: Vec::new(),
-                                    compile_framework_dir: None,
-                                    modulemap_path: None,
-                                    framework_bundle: None,
-                                    appex_bundle: None,
-                                    resource_bundle: None,
-                                    bundle_digest: String::new(),
-                                    explicit_entitlements: None,
-                                    resolved_xcframeworks: wt_xcfs,
-                                    has_cxx: wt_spm.iter().any(|s| s.has_cxx),
-                                    pre_signed: false,
-                                    embedded_profile_bundle_id: None,
-                                    hot_entry: None,
-                                },
+                                make_watch_built_target(
+                                    wt,
+                                    wt_compiled,
+                                    wt_inputs.effective_header_dirs,
+                                    link_out,
+                                    wt_inputs.resolved_xcframeworks,
+                                    wt_has_cxx,
+                                ),
                             );
                         } else if is_appex {
                             let out_bin = linked_dir.join(&wt.product_name);
-                            let wt_link_ctx = DirectBuildCtx {
-                                tc: watch_tc_ref,
-                                tc_domain: Some(&wt_tc_dom),
-                                cache_dir: watch_cas_root,
-                                global_cache_dir: opts.global_cache_dir.as_deref(),
-                                shared_module_cache,
-                                session_file: ctx.session_file,
-                                mat_dir: ctx.mat_dir,
-                                sandbox: ctx.sandbox,
-                                flag_policy: ctx.flag_policy,
-                                stat_cache,
-                                hdr_dir_cache,
-                                budget: None,
-                                pcm_gate: None,
-                                counters,
-                                cocoapods_state_digest: ctx.cocoapods_state_digest,
-                                source_packages_dirs: ctx.source_packages_dirs,
-                                index_store_path: ctx.index_store_path,
-                            };
-                            let (_, _, unstripped) = link_target_cached_direct(
-                                &LinkTargetSpec {
-                                    target: wt,
-                                    is_dylib: false,
-                                    is_appex: true,
-                                    is_unit_test: false,
-                                    export_dynamic: false,
-                                    bundle_loader: None,
-                                    is_debug,
-                                    install_name: None,
-                                    triple: &wt_triple,
-                                    source_root: &proj.source_root,
-                                    object_files: &objs,
-                                    built_deps: &slice_built,
-                                    dep_graph: Some(proj),
-                                    spm_deps: &wt_spm,
-                                    force_load_spm_keys: None,
-                                    xcframeworks: &wt_xcfs,
-                                    out_path: &out_bin,
-                                    prev_link_key: None,
-                                    simulator_entitlements: None,
-                                },
-                                &wt_link_ctx,
+                            let unstripped = link_slice_bin(
+                                wt,
+                                (false, true, None),
+                                &wt_triple,
+                                &wt_tc_dom,
+                                &wt_compiled,
+                                &slice_built,
+                                &wt_inputs,
+                                None,
+                                &out_bin,
                             )?;
                             ext_outputs.insert(
                                 wt.id.clone(),
-                                WatchSliceExtOut {
-                                    unstripped_macho: unstripped,
-                                    spm_deps: wt_spm,
-                                    const_values_files: wt_cvs,
-                                    swift_source_files: wt_ssrcs,
-                                    compile_cwd: wt_cwd,
-                                },
+                                WatchSliceBinaryOut::from_compiled(
+                                    false,
+                                    unstripped,
+                                    &wt_compiled,
+                                    wt_inputs.target_spm_deps,
+                                    Vec::new(),
+                                ),
                             );
                         }
                     }
 
                     // Link watchOS companion app executable for this arch slice
-                    let app_triple = macos_direct_target_triple_for_arch(
-                        ApplePlatform::WatchOs,
+                    let app_triple = watch_sdk_target.target_triple(arch, watch_min_ref);
+                    let app_tc_dom = watch_tc_domain(watch_tc_ref, &app_triple);
+                    let app_inputs = collect_target_compile_inputs(&TargetCompileInputsRequest {
+                        target: watch_app_target,
+                        proj,
+                        built_deps: &slice_built,
+                        spm_compiled: &spm_compiled,
+                        tc: watch_tc_ref,
                         arch,
-                        watch_min_ref,
-                    );
-                    let app_tc_dom = compute_object_cache_toolchain_digest(
-                        &watch_tc_ref.swift_version,
-                        &watch_tc_ref.clang_version,
-                        &watch_tc_ref.sdk_version,
-                        &watch_tc_ref.sdk_build_version,
-                        &app_triple,
-                    );
-                    let app_spm = resolve_direct_spm_artifacts(
-                        &watch_app_target.swift_package_products,
-                        &spm_compiled,
-                    )?;
-                    let mut app_xcfs = Vec::new();
-                    for xp in &watch_app_target.xcframeworks {
-                        app_xcfs.push(resolve_xcframework_slice(xp, ApplePlatform::WatchOs, arch)?);
-                    }
-                    for sa in &app_spm {
-                        for xs in &sa.xcframeworks {
-                            if !app_xcfs
-                                .iter()
-                                .any(|x| x.xcframework_dir == xs.xcframework_dir)
-                            {
-                                app_xcfs.push(xs.clone());
-                            }
-                        }
-                    }
-                    let (app_objs, app_cvs, app_ssrcs, app_cwd) = compile_or_reuse_objs(
+                        flag_policy: ctx.flag_policy,
+                        source_packages_dirs: ctx.source_packages_dirs,
+                    })?;
+                    let app_compiled = compile_or_reuse_objs(
                         watch_app_target,
-                        &app_spm,
-                        &app_xcfs,
+                        &app_inputs,
                         &slice_built,
                         watch_min_ref,
                         &app_triple,
@@ -834,69 +1008,37 @@ pub(super) fn build_embedded_watchos_companion_direct(
                         false,
                     )?;
                     let app_out = linked_dir.join(&watch_app_target.product_name);
-                    let app_link_ctx = DirectBuildCtx {
-                        tc: watch_tc_ref,
-                        tc_domain: Some(&app_tc_dom),
-                        cache_dir: watch_cas_root,
-                        global_cache_dir: opts.global_cache_dir.as_deref(),
-                        shared_module_cache,
-                        session_file: ctx.session_file,
-                        mat_dir: ctx.mat_dir,
-                        sandbox: ctx.sandbox,
-                        flag_policy: ctx.flag_policy,
-                        stat_cache,
-                        hdr_dir_cache,
-                        budget: None,
-                        pcm_gate: None,
-                        counters,
-                        cocoapods_state_digest: ctx.cocoapods_state_digest,
-                        source_packages_dirs: ctx.source_packages_dirs,
-                        index_store_path: ctx.index_store_path,
-                    };
-                    let (_, _, app_unstripped) = link_target_cached_direct(
-                        &LinkTargetSpec {
-                            target: watch_app_target,
-                            is_dylib: false,
-                            is_appex: false,
-                            is_unit_test: false,
-                            export_dynamic: false,
-                            bundle_loader: None,
-                            is_debug,
-                            install_name: None,
-                            triple: &app_triple,
-                            source_root: &proj.source_root,
-                            object_files: &app_objs,
-                            built_deps: &slice_built,
-                            dep_graph: Some(proj),
-                            spm_deps: &app_spm,
-                            force_load_spm_keys: None,
-                            xcframeworks: &app_xcfs,
-                            out_path: &app_out,
-                            prev_link_key: None,
-                            simulator_entitlements: None,
-                        },
-                        &app_link_ctx,
+                    let app_unstripped = link_slice_bin(
+                        watch_app_target,
+                        (false, false, None),
+                        &app_triple,
+                        &app_tc_dom,
+                        &app_compiled,
+                        &slice_built,
+                        &app_inputs,
+                        None,
+                        &app_out,
                     )?;
                     Ok(WatchSliceOutput {
                         arch: arch.clone(),
-                        app_unstripped_macho: app_unstripped,
-                        app_spm_deps: app_spm,
-                        app_xcframeworks: app_xcfs,
-                        app_const_values: app_cvs,
-                        app_swift_sources: app_ssrcs,
-                        app_compile_cwd: app_cwd,
+                        app: WatchSliceBinaryOut::from_compiled(
+                            false,
+                            app_unstripped,
+                            &app_compiled,
+                            app_inputs.target_spm_deps,
+                            app_inputs.resolved_xcframeworks,
+                        ),
                         ext_outputs,
+                        fw_outputs,
                     })
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut slices: Vec<WatchSliceOutput> = Vec::with_capacity(slice_results.len());
-    for r in slice_results {
-        slices.push(r?);
-    }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
 
     let watch_bundle_name = format!("{}.app", watch_app_target.product_name);
     let watch_app_dir = watch_root_work.join("bundle").join(&watch_bundle_name);
@@ -911,29 +1053,132 @@ pub(super) fn build_embedded_watchos_companion_direct(
     let mut dsym_jobs: Vec<DsymJob> = Vec::new();
     let mut digest_parts: Vec<String> = Vec::new();
 
-    let watch_res_ctx = DirectBuildCtx {
-        tc: &watch_tc,
-        tc_domain: None,
-        cache_dir: watch_cas_root,
-        global_cache_dir: opts.global_cache_dir.as_deref(),
-        shared_module_cache,
-        session_file: ctx.session_file,
-        mat_dir: ctx.mat_dir,
-        sandbox: ctx.sandbox,
-        flag_policy: ctx.flag_policy,
-        stat_cache,
-        hdr_dir_cache,
-        budget: None,
-        pcm_gate: None,
-        counters,
-        cocoapods_state_digest: ctx.cocoapods_state_digest,
-        source_packages_dirs: ctx.source_packages_dirs,
-        index_store_path: ctx.index_store_path,
+    let watch_res_ctx = watch_ctx_for(ctx, &watch_tc, None, watch_cas_root);
+    let asm = WatchAssemblyEnv {
+        proj,
+        resolved_project_path,
+        opts,
+        is_debug,
+        trusted_scripts: opts.allow_untrusted_plugins && opts.allow_run_scripts,
+        signing_platform: watch_sdk_target.signing_platform(),
+        signing_material,
+        candidate_profiles,
+        effective_team,
+        ctx: &watch_res_ctx,
     };
 
-    // Lipo & assemble embedded watchOS extensions (e.g. `PlugIns/<WatchWidgets>.appex`)
-    let trusted_scripts = opts.allow_untrusted_plugins && opts.allow_run_scripts;
+    // Lipo & assemble embedded watchOS dynamic frameworks and libraries under `Frameworks/`
     let mut watch_post_link_script_ran = false;
+    let watch_merges_fws = target_merges_frameworks(watch_app_target, is_debug);
+    for &wt in &watch_order {
+        if wt.id == watch_app_target.id
+            || wt.is_app_extension()
+            || (target_is_mergeable_library(wt) && watch_merges_fws)
+        {
+            continue;
+        }
+        let fw_slices: Vec<(&str, &Path)> = slices
+            .iter()
+            .filter_map(|s| {
+                s.fw_outputs
+                    .get(&wt.id)
+                    .map(|fo| (s.arch.as_str(), fo.unstripped_macho.as_path()))
+            })
+            .collect();
+        if fw_slices.is_empty() {
+            continue;
+        }
+        let is_framework = slices[0]
+            .fw_outputs
+            .get(&wt.id)
+            .is_some_and(|fo| fo.is_framework);
+        let frameworks_root = watch_app_dir.join("Frameworks");
+        fs::create_dir_all(&frameworks_root)?;
+        if !is_framework {
+            let dylib_leaf = format!("lib{}.dylib", wt.product_name);
+            let dst_dylib = frameworks_root.join(&dylib_leaf);
+            let dylib_bid = resolve_target_plist_bundle_id(wt).unwrap_or_default();
+            let (lipo_key, _, strip_fw_tag) = asm.lipo_dsym_and_strip(
+                wt,
+                &fw_slices,
+                &dst_dylib,
+                (&dylib_leaf, &dylib_leaf, &dylib_bid),
+                true,
+                &mut dsym_jobs,
+            )?;
+            digest_parts.push(format!("dylib:{}:{lipo_key}:{strip_fw_tag}", wt.name));
+            continue;
+        }
+
+        let fw_leaf = format!("{}.framework", wt.product_name);
+        let fw_dir = frameworks_root.join(&fw_leaf);
+        fs::create_dir_all(&fw_dir)?;
+        let fw_bundle_id = match resolve_target_plist_bundle_id(wt) {
+            Some(bid) => bid,
+            None => require_target_bundle_id(wt, None)?,
+        };
+        let wt_min = resolve_target_min_os(wt, &watch_tc, None)?;
+        let fw_twd = watch_root_work.join("fw-scripts").join(&wt.module_name);
+        let fw_meta = WatchBundleMeta {
+            wt,
+            dir: &fw_dir,
+            leaf: &fw_leaf,
+            bid: &fw_bundle_id,
+            products_dir: &frameworks_root,
+            twd: &fw_twd,
+            min_os: &wt_min,
+        };
+        let (lipo_key, fat_unstripped, strip_fw_tag, wt_res_key, _, fw_info_hash) = asm
+            .assemble_bundle_core(
+                &fw_meta,
+                &fw_slices,
+                (false, true),
+                &mut dsym_jobs,
+                &mut watch_post_link_script_ran,
+            )?;
+
+        let mut fw_intents_key = String::new();
+        if let Some(fo) = slices[0].fw_outputs.get(&wt.id) {
+            copy_watch_spm_resource_bundles(
+                &fo.spm_deps,
+                &fw_dir,
+                &format!("fw-spm:{}", wt.name),
+                &mut digest_parts,
+            )?;
+            let wt_triple = watch_sdk_target.target_triple(&slices[0].arch, &wt_min);
+            fw_intents_key =
+                asm.extract_appintents(&fw_meta, None, &wt_triple, fo, &fat_unstripped)?;
+        }
+        asm.run_scripts(
+            &fw_meta,
+            PbxScriptStage::PostLink,
+            &mut watch_post_link_script_ran,
+        )?;
+        let mut fw_iface_key = String::new();
+        if super::swift_settings::swift_emit_module_interface(&wt.build_settings) {
+            for sl in &slices {
+                if let Some(smd) = sl
+                    .fw_outputs
+                    .get(&wt.id)
+                    .and_then(|fo| fo.swiftmodule_dir.as_deref())
+                {
+                    let sl_triple = watch_sdk_target.target_triple(&sl.arch, &wt_min);
+                    fw_iface_key.push_str(&stage_module_interfaces(
+                        &fw_dir,
+                        smd,
+                        &wt.module_name,
+                        &sl_triple,
+                    )?);
+                }
+            }
+        }
+        digest_parts.push(format!(
+            "fw:{}:{lipo_key}:{wt_res_key}:{fw_info_hash}:{fw_intents_key}:{fw_iface_key}:{strip_fw_tag}",
+            wt.name
+        ));
+    }
+
+    // Lipo & assemble embedded watchOS extensions (e.g. `PlugIns/<WatchWidgets>.appex`)
     for &wt in &watch_order {
         if wt.id == watch_app_target.id || !wt.is_app_extension() {
             continue;
@@ -959,408 +1204,279 @@ pub(super) fn build_embedded_watchos_companion_direct(
         let ext_rel = PathBuf::from(embed_subdir).join(&ext_leaf);
         let ext_dir = watch_app_dir.join(&ext_rel);
         fs::create_dir_all(&ext_dir)?;
-        let ext_exec = ext_dir.join(&wt.product_name);
-        let (lipo_key, fat_unstripped) =
-            lipo_universal_cached(&ext_slices, &ext_exec, &watch_res_ctx)?;
-        let ext_bid_for_dsym = require_target_bundle_id(wt, None).unwrap_or_default();
-        dsym_jobs.push(DsymJob {
-            bundle_name: ext_leaf.clone(),
-            exec_name: wt.product_name.clone(),
-            bundle_id: ext_bid_for_dsym,
-            short_version: wt.marketing_version.clone(),
-            macho_path: fat_unstripped.clone(),
-        });
-        let strip_ext = should_strip_installed_product(wt, is_debug, opts.generate_dsyms);
-        let strip_ext_style = resolve_strip_style(wt);
-        let strip_ext_swift = should_strip_swift_symbols(wt);
-        let strip_ext_tag = format_strip_tag(strip_ext, strip_ext_style, strip_ext_swift);
-        if strip_ext {
-            strip_installed_macho_in_place(
-                &ext_exec,
-                strip_ext_style,
-                false,
-                strip_ext_swift,
-                &watch_tc,
-                ctx.sandbox,
-            )?;
-        }
-
-        let wt_min = resolve_target_min_os(wt, &watch_tc, None)?;
-        let wt_dev_lang = wt
-            .build_settings
-            .get("DEVELOPMENT_LANGUAGE")
-            .cloned()
-            .unwrap_or_else(|| "en".to_string());
-        let wt_fams = resolve_target_devices(
-            ApplePlatform::WatchOs,
-            wt.build_settings
-                .get("TARGETED_DEVICE_FAMILY")
-                .map(String::as_str),
-        );
-        if trusted_scripts
-            && wt
-                .shell_script_phases
-                .iter()
-                .any(|p| p.stage == PbxScriptStage::PreResources)
-        {
-            let ext_twd = watch_root_work.join("ext-scripts").join(&wt.module_name);
-            fs::create_dir_all(&ext_twd)?;
-            ensure_tree_owner_writable(&ext_dir);
-            let ext_bid_pre = require_target_bundle_id(wt, None)?;
-            let pr = run_trusted_shell_script_phases(
-                &wt.shell_script_phases,
-                PbxScriptStage::PreResources,
-                &ScriptPhaseEnv {
-                    target: wt,
-                    source_root: &proj.source_root,
-                    target_work_dir: &ext_twd,
-                    products_dir: watch_app_dir.parent().unwrap_or(&watch_root_work),
-                    bundle_dir: &ext_dir,
-                    bundle_rel_name: &ext_leaf,
-                    bundle_id: &ext_bid_pre,
-                    configuration: &opts.configuration,
-                    is_archive: opts.generate_dsyms,
-                    tc: &watch_tc,
-                    script_env: &opts.script_env,
-                },
-                &watch_res_ctx,
-            )?;
-            if pr.any_executed {
-                watch_post_link_script_ran = true;
-            }
-        }
-        let wt_res_key = compute_bundle_resources_digest(
-            wt,
-            &proj.source_root,
-            &wt_min,
-            &watch_tc,
-            &wt_fams,
-            &wt_dev_lang,
-        )?;
-        let (wt_partial, _) = populate_direct_bundle_resources(
-            wt,
-            &proj.source_root,
-            &ext_dir,
-            &wt_min,
-            &wt_fams,
-            &wt_dev_lang,
-            &watch_res_ctx,
-        )?;
         let ext_bid = require_target_bundle_id(wt, None)?;
-        let mut ext_info = build_resolved_appex_info_plist_with_manifest(
+        let wt_min = resolve_target_min_os(wt, &watch_tc, None)?;
+        let ext_twd = watch_root_work.join("ext-scripts").join(&wt.module_name);
+        let ext_products_dir = watch_app_dir.parent().unwrap_or(&watch_root_work);
+        let ext_meta = WatchBundleMeta {
             wt,
-            &ext_bid,
-            &wt.marketing_version,
-            &wt.current_project_version,
-            &wt_min,
-            &watch_tc.sdk_version,
-            Some(&watch_tc.sdk_manifest),
-        )?;
-        merge_partial_info_plist(&mut ext_info, &wt_partial);
-        let ext_info_plist = ext_dir.join("Info.plist");
-        write_entitlements_plist_file(&ext_info_plist, &ext_info)?;
+            dir: &ext_dir,
+            leaf: &ext_leaf,
+            bid: &ext_bid,
+            products_dir: ext_products_dir,
+            twd: &ext_twd,
+            min_os: &wt_min,
+        };
+        let (lipo_key, fat_unstripped, strip_ext_tag, wt_res_key, ext_info_plist, ext_info_hash) =
+            asm.assemble_bundle_core(
+                &ext_meta,
+                &ext_slices,
+                (true, false),
+                &mut dsym_jobs,
+                &mut watch_post_link_script_ran,
+            )?;
 
         let mut ext_intents_key = String::new();
         if let Some(eo) = slices[0].ext_outputs.get(&wt.id) {
-            for sa in &eo.spm_deps {
-                if let Some(ref bpath) = sa.resource_bundle
-                    && let Some(fname) = bpath.file_name()
-                {
-                    clone_or_copy_entry(bpath, &ext_dir.join(fname))?;
-                    digest_parts.push(format!("ext-spm:{}:{}", wt.name, sa.resource_bundle_digest));
-                }
-            }
-            let wt_triple = macos_direct_target_triple_for_arch(
-                ApplePlatform::WatchOs,
-                &slices[0].arch,
-                &wt_min,
-            );
-            if let Some(ik) = extract_appintents_metadata_cached(
-                &AppIntentsExtractSpec {
-                    target_name: &wt.name,
-                    module_name: &wt.module_name,
-                    bundle_id: Some(&ext_bid),
-                    info_plist_path: Some(&ext_info_plist),
-                    is_debug,
-                    min_os: &wt_min,
-                    triple: &wt_triple,
-                    source_root: &proj.source_root,
-                    compile_cwd: eo.compile_cwd.as_deref().unwrap_or(&proj.source_root),
-                    swift_sources: &eo.swift_source_files,
-                    const_values_files: &eo.const_values_files,
-                    binary_file: &fat_unstripped,
-                    dest_resources_dir: &ext_dir,
-                },
+            copy_watch_spm_resource_bundles(
+                &eo.spm_deps,
+                &ext_dir,
+                &format!("ext-spm:{}", wt.name),
+                &mut digest_parts,
+            )?;
+            let ext_slice_deps: Vec<(&str, &[BuiltDirectSpmTarget])> = slices
+                .iter()
+                .filter_map(|s| {
+                    s.ext_outputs
+                        .get(&wt.id)
+                        .map(|o| (s.arch.as_str(), o.spm_deps.as_slice()))
+                })
+                .collect();
+            let ext_fw_digests = embed_watch_spm_dynamic_frameworks(
+                &ext_dir.join("Frameworks"),
+                &ext_slice_deps,
+                SpmDynFwEmbedPolicy::Listed(&wt.embedded_spm_products),
                 &watch_res_ctx,
-            )? {
-                ext_intents_key = ik;
+                &mut dsym_jobs,
+            )?;
+            for (k, v) in ext_fw_digests {
+                digest_parts.push(format!("ext-spm-fw:{}:{k}:{v}", wt.name));
             }
+            let wt_triple = watch_sdk_target.target_triple(&slices[0].arch, &wt_min);
+            ext_intents_key = asm.extract_appintents(
+                &ext_meta,
+                Some(&ext_info_plist),
+                &wt_triple,
+                eo,
+                &fat_unstripped,
+            )?;
         }
 
-        let ext_staged = stage_bundle_profile_and_entitlements(&BundleProfileStageSpec {
-            target: wt,
-            bundle_dir: &ext_dir,
-            bundle_id: &ext_bid,
-            platform: ApplePlatform::WatchOs,
-            signing_material,
-            explicit_profile: None,
-            candidate_profiles,
-            initial_team_id: effective_team,
-            prev_embedded_profile_digest: None,
-            remove_stale_when_unmatched: false,
-        })?;
-        if ext_staged.profile_matched && !embedded_profile_bundle_ids.contains(&ext_bid) {
-            embedded_profile_bundle_ids.push(ext_bid.clone());
-            watch_profile_uuids.insert(ext_bid.clone(), ext_staged.profile_uuid.clone());
-        }
-        if let Some(ent) = ext_staged.entitlements {
-            entitlements_by_rel_path.insert(ext_rel, ent);
-        }
-        if trusted_scripts && !wt.shell_script_phases.is_empty() {
-            let ext_twd = watch_root_work.join("ext-scripts").join(&wt.module_name);
-            fs::create_dir_all(&ext_twd)?;
-            let pl = run_trusted_shell_script_phases(
-                &wt.shell_script_phases,
-                PbxScriptStage::PostLink,
-                &ScriptPhaseEnv {
-                    target: wt,
-                    source_root: &proj.source_root,
-                    target_work_dir: &ext_twd,
-                    products_dir: watch_app_dir.parent().unwrap_or(&watch_root_work),
-                    bundle_dir: &ext_dir,
-                    bundle_rel_name: &ext_leaf,
-                    bundle_id: &ext_bid,
-                    configuration: &opts.configuration,
-                    is_archive: opts.generate_dsyms,
-                    tc: &watch_tc,
-                    script_env: &opts.script_env,
-                },
-                &watch_res_ctx,
-            )?;
-            if pl.any_executed {
-                watch_post_link_script_ran = true;
-            }
-        }
+        let ext_profile_digest = asm.stage_profile(
+            &ext_meta,
+            ext_rel,
+            false,
+            &mut embedded_profile_bundle_ids,
+            &mut watch_profile_uuids,
+            &mut entitlements_by_rel_path,
+        )?;
+        asm.run_scripts(
+            &ext_meta,
+            PbxScriptStage::PostLink,
+            &mut watch_post_link_script_ran,
+        )?;
         digest_parts.push(format!(
-            "ext:{}:{}:{}:{}:{}:{}",
-            wt.name,
-            lipo_key,
-            wt_res_key,
-            ext_staged.profile_digest,
-            ext_intents_key,
-            strip_ext_tag
+            "ext:{}:{lipo_key}:{wt_res_key}:{ext_info_hash}:{ext_profile_digest}:{ext_intents_key}:{strip_ext_tag}",
+            wt.name
         ));
     }
 
     // Lipo & assemble watchOS companion `.app`
     let app_slices: Vec<(&str, &Path)> = slices
         .iter()
-        .map(|s| (s.arch.as_str(), s.app_unstripped_macho.as_path()))
+        .map(|s| (s.arch.as_str(), s.app.unstripped_macho.as_path()))
         .collect();
     let watch_app_exec = watch_app_dir.join(&watch_app_target.product_name);
-    let (app_lipo_key, app_fat_unstripped) =
-        lipo_universal_cached(&app_slices, &watch_app_exec, &watch_res_ctx)?;
-    let watch_bid_for_dsym = require_target_bundle_id(watch_app_target, None).unwrap_or_default();
-    dsym_jobs.push(DsymJob {
-        bundle_name: watch_bundle_name.clone(),
-        exec_name: watch_app_target.product_name.clone(),
-        bundle_id: watch_bid_for_dsym,
-        short_version: watch_app_target.marketing_version.clone(),
-        macho_path: app_fat_unstripped.clone(),
-    });
-    let strip_watch_app =
-        should_strip_installed_product(watch_app_target, is_debug, opts.generate_dsyms);
-    let strip_watch_style = resolve_strip_style(watch_app_target);
-    let strip_watch_swift = should_strip_swift_symbols(watch_app_target);
-    let strip_watch_tag = format_strip_tag(strip_watch_app, strip_watch_style, strip_watch_swift);
-    if strip_watch_app {
-        strip_installed_macho_in_place(
-            &watch_app_exec,
-            strip_watch_style,
-            false,
-            strip_watch_swift,
-            &watch_tc,
-            ctx.sandbox,
-        )?;
+    let watch_bid = require_target_bundle_id(watch_app_target, None)?;
+    let app_twd = watch_root_work.join("app-scripts");
+    let app_products_dir = watch_app_dir.parent().unwrap_or(&watch_root_work);
+    let app_meta = WatchBundleMeta {
+        wt: watch_app_target,
+        dir: &watch_app_dir,
+        leaf: &watch_bundle_name,
+        bid: &watch_bid,
+        products_dir: app_products_dir,
+        twd: &app_twd,
+        min_os: &watch_min_os,
+    };
+    let (
+        app_lipo_key,
+        app_fat_unstripped,
+        strip_watch_tag,
+        app_res_key,
+        watch_app_info_plist,
+        watch_info_hash,
+    ) = asm.assemble_bundle_core(
+        &app_meta,
+        &app_slices,
+        (false, false),
+        &mut dsym_jobs,
+        &mut watch_post_link_script_ran,
+    )?;
+    copy_watch_spm_resource_bundles(
+        &slices[0].app.spm_deps,
+        &watch_app_dir,
+        "watch-spm",
+        &mut digest_parts,
+    )?;
+    let combined_slice_spm_vecs: Vec<Vec<BuiltDirectSpmTarget>> = slices
+        .iter()
+        .map(|s| {
+            let mut seen = BTreeSet::new();
+            s.app
+                .spm_deps
+                .iter()
+                .chain(s.fw_outputs.values().flat_map(|fo| fo.spm_deps.iter()))
+                .filter(|sa| seen.insert(sa.key.clone()))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let app_slice_deps: Vec<(&str, &[BuiltDirectSpmTarget])> = slices
+        .iter()
+        .zip(&combined_slice_spm_vecs)
+        .map(|(s, deps)| (s.arch.as_str(), deps.as_slice()))
+        .collect();
+    for (k, v) in embed_watch_spm_dynamic_frameworks(
+        &watch_app_dir.join("Frameworks"),
+        &app_slice_deps,
+        SpmDynFwEmbedPolicy::All,
+        &watch_res_ctx,
+        &mut dsym_jobs,
+    )? {
+        digest_parts.push(format!("watch-spm-fw:{k}:{v}"));
     }
 
-    let dev_lang = watch_app_target
-        .build_settings
-        .get("DEVELOPMENT_LANGUAGE")
+    let mut allow_watch_static_xcf_dirs: BTreeSet<PathBuf> = watch_app_target
+        .embedded_xcframeworks
+        .iter()
         .cloned()
-        .unwrap_or_else(|| "en".to_string());
-    let fams = resolve_target_devices(
-        ApplePlatform::WatchOs,
-        watch_app_target
-            .build_settings
-            .get("TARGETED_DEVICE_FAMILY")
-            .map(String::as_str),
-    );
-    if trusted_scripts
-        && watch_app_target
-            .shell_script_phases
+        .collect();
+    allow_watch_static_xcf_dirs.extend(
+        watch_order
             .iter()
-            .any(|p| p.stage == PbxScriptStage::PreResources)
-    {
-        let app_twd = watch_root_work.join("app-scripts");
-        fs::create_dir_all(&app_twd)?;
-        ensure_tree_owner_writable(&watch_app_dir);
-        let watch_bid_pre = require_target_bundle_id(watch_app_target, None)?;
-        let pr = run_trusted_shell_script_phases(
-            &watch_app_target.shell_script_phases,
-            PbxScriptStage::PreResources,
-            &ScriptPhaseEnv {
-                target: watch_app_target,
-                source_root: &proj.source_root,
-                target_work_dir: &app_twd,
-                products_dir: watch_app_dir.parent().unwrap_or(&watch_root_work),
-                bundle_dir: &watch_app_dir,
-                bundle_rel_name: &watch_bundle_name,
-                bundle_id: &watch_bid_pre,
-                configuration: &opts.configuration,
-                is_archive: opts.generate_dsyms,
-                tc: &watch_tc,
-                script_env: &opts.script_env,
-            },
-            &watch_res_ctx,
-        )?;
-        if pr.any_executed {
-            watch_post_link_script_ran = true;
-        }
-    }
-    let app_res_key = compute_bundle_resources_digest(
-        watch_app_target,
-        &proj.source_root,
-        &watch_min_os,
-        &watch_tc,
-        &fams,
-        &dev_lang,
-    )?;
-    let (app_partial, _) = populate_direct_bundle_resources(
-        watch_app_target,
-        &proj.source_root,
-        &watch_app_dir,
-        &watch_min_os,
-        &fams,
-        &dev_lang,
-        &watch_res_ctx,
-    )?;
-    for sa in &slices[0].app_spm_deps {
-        if let Some(ref bpath) = sa.resource_bundle
-            && let Some(fname) = bpath.file_name()
-        {
-            clone_or_copy_entry(bpath, &watch_app_dir.join(fname))?;
-            digest_parts.push(format!("watch-spm:{}", sa.resource_bundle_digest));
-        }
-    }
+            .filter(|wt| slices[0].fw_outputs.contains_key(&wt.id))
+            .flat_map(|wt| wt.embedded_xcframeworks.iter().cloned()),
+    );
+    allow_watch_static_xcf_dirs.extend(
+        combined_slice_spm_vecs[0]
+            .iter()
+            .flat_map(|sa| sa.xcframeworks.iter().map(|x| x.xcframework_dir.clone())),
+    );
+    let mut seen_xcf_dirs = BTreeSet::new();
+    let all_watch_xcfs: Vec<&ResolvedXcFrameworkSlice> = slices[0]
+        .app
+        .xcframeworks
+        .iter()
+        .chain(
+            slices[0]
+                .fw_outputs
+                .values()
+                .flat_map(|fo| fo.xcframeworks.iter()),
+        )
+        .filter(|x| seen_xcf_dirs.insert(&x.xcframework_dir))
+        .collect();
     let primary_watch_arch = archs.first().map(String::as_str).unwrap_or("arm64");
-    for xcf in &slices[0].app_xcframeworks {
+    let watch_app_triple = watch_sdk_target.target_triple(&slices[0].arch, &watch_min_os);
+    for xcf in all_watch_xcfs {
+        let mut embedded_as_fw = false;
         if xcf.linkage == XcFrameworkLinkage::DynamicFramework {
             stage_dynamic_xcframework_into_app(xcf, &watch_app_dir, primary_watch_arch)?;
+            embedded_as_fw = true;
+        } else if should_embed_static_xcf_stub(xcf, &allow_watch_static_xcf_dirs) {
+            let fw_stem = xcf
+                .framework_name
+                .as_deref()
+                .unwrap_or(&xcf.xcframework_name);
+            crate::spm_graph::validate_single_path_component(
+                fw_stem,
+                "watchOS codeless framework stub name",
+            )?;
+            let slice_stubs: Vec<(&str, PathBuf)> = slices
+                .iter()
+                .map(|sl| {
+                    let sl_triple = watch_sdk_target.target_triple(&sl.arch, &watch_min_os);
+                    let (_, bin) = compile_codeless_framework_stub_cached(
+                        fw_stem,
+                        &sl_triple,
+                        &watch_res_ctx,
+                    )?;
+                    Ok((sl.arch.as_str(), bin))
+                })
+                .collect::<Result<_>>()?;
+            let (stub_key, final_stub) = if slice_stubs.len() == 1 {
+                let (_, dig) = watch_res_ctx.stat_cache.hash_file(&slice_stubs[0].1)?;
+                (hex::encode(dig), slice_stubs[0].1.clone())
+            } else {
+                let lipo_refs: Vec<(&str, &Path)> =
+                    slice_stubs.iter().map(|(a, p)| (*a, p.as_path())).collect();
+                let lipo_out = watch_root_work
+                    .join("stub-lipo")
+                    .join(format!("{fw_stem}.stub"));
+                fs::create_dir_all(lipo_out.parent().unwrap_or(&watch_root_work))?;
+                lipo_universal_cached(&lipo_refs, &lipo_out, &watch_res_ctx)?
+            };
+            stage_static_xcframework_stub_into_app(xcf, &watch_app_dir, &final_stub)?;
+            digest_parts.push(format!("watch-static-xcf:{fw_stem}:{stub_key}"));
+            embedded_as_fw = true;
         }
-        stage_xcframework_companion_bundles(xcf, &watch_app_dir)?;
+        for comp in xcf
+            .companion_bundles
+            .iter()
+            .filter(|c| !(embedded_as_fw && c.starts_with(&xcf.library_path)))
+        {
+            if let Some(fname) = comp.file_name() {
+                let dst = watch_app_dir.join(fname);
+                let _ = fs::remove_dir_all(&dst);
+                clone_or_copy_entry(comp, &dst)?;
+            }
+        }
     }
     fs::write(watch_app_dir.join("PkgInfo"), b"APPL????")?;
 
-    let watch_bid = require_target_bundle_id(watch_app_target, None)?;
-    let mut watch_info = build_resolved_app_info_plist_with_manifest(
-        watch_app_target,
-        &watch_bid,
-        &watch_app_target.marketing_version,
-        &watch_app_target.current_project_version,
-        &watch_min_os,
-        &watch_tc.sdk_version,
-        Some(&watch_tc.sdk_manifest),
+    let watch_app_intents_key = asm.extract_appintents(
+        &app_meta,
+        Some(&watch_app_info_plist),
+        &watch_app_triple,
+        &slices[0].app,
+        &app_fat_unstripped,
     )?;
-    merge_partial_info_plist(&mut watch_info, &app_partial);
-    let watch_info_fmt = watch_app_target
-        .build_settings
-        .get("INFOPLIST_OUTPUT_FORMAT")
-        .map(String::as_str);
-    let mut plist_buf = Vec::new();
-    plist_buf.push(u8::from(should_write_binary_info_plist(
-        ApplePlatform::WatchOs,
-        watch_info_fmt,
-    )));
-    plist::to_writer_xml(&mut plist_buf, &PlistValue::Dictionary(watch_info.clone()))?;
-    let watch_info_hash = hash_bytes_hex(&plist_buf);
-    let watch_app_info_plist = watch_app_dir.join("Info.plist");
-    write_bundle_info_plist_file(
-        &watch_app_info_plist,
-        &watch_info,
-        ApplePlatform::WatchOs,
-        watch_info_fmt,
+    let watch_profile_digest = asm.stage_profile(
+        &app_meta,
+        PathBuf::new(),
+        true,
+        &mut embedded_profile_bundle_ids,
+        &mut watch_profile_uuids,
+        &mut entitlements_by_rel_path,
+    )?;
+    asm.run_scripts(
+        &app_meta,
+        PbxScriptStage::PostLink,
+        &mut watch_post_link_script_ran,
     )?;
 
-    let watch_app_triple =
-        macos_direct_target_triple_for_arch(ApplePlatform::WatchOs, &slices[0].arch, &watch_min_os);
-    let watch_app_intents_key = extract_appintents_metadata_cached(
-        &AppIntentsExtractSpec {
-            target_name: &watch_app_target.name,
-            module_name: &watch_app_target.module_name,
-            bundle_id: Some(&watch_bid),
-            info_plist_path: Some(&watch_app_info_plist),
-            is_debug,
-            min_os: &watch_min_os,
-            triple: &watch_app_triple,
-            source_root: &proj.source_root,
-            compile_cwd: slices[0]
-                .app_compile_cwd
-                .as_deref()
-                .unwrap_or(&proj.source_root),
-            swift_sources: &slices[0].app_swift_sources,
-            const_values_files: &slices[0].app_const_values,
-            binary_file: &app_fat_unstripped,
-            dest_resources_dir: &watch_app_dir,
+    let mut watch_stdlib_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut watch_stdlib_unsigned: Vec<PathBuf> = Vec::new();
+    let watch_fw_dir = watch_app_dir.join("Frameworks");
+    let watch_stdlib_scan = bundle_swift_stdlib_scan_folders(&watch_app_dir, &watch_fw_dir);
+    embed_swift_stdlib_dylibs(
+        &SwiftStdlibEmbedSpec {
+            exec_path: &watch_app_exec,
+            scan_folders: &watch_stdlib_scan,
+            frameworks_dir: &watch_fw_dir,
+            frameworks_key_prefix: "Frameworks",
+            deployment_target: &watch_min_os,
+            always_embed: target_always_embed_swift_stdlib(watch_app_target),
+            code_sign: opts.code_sign,
+            prev_signed: false,
+            prev_digests: &BTreeMap::new(),
         },
         &watch_res_ctx,
-    )?
-    .unwrap_or_default();
-
-    let watch_staged = stage_bundle_profile_and_entitlements(&BundleProfileStageSpec {
-        target: watch_app_target,
-        bundle_dir: &watch_app_dir,
-        bundle_id: &watch_bid,
-        platform: ApplePlatform::WatchOs,
-        signing_material,
-        explicit_profile: None,
-        candidate_profiles,
-        initial_team_id: effective_team,
-        prev_embedded_profile_digest: None,
-        remove_stale_when_unmatched: false,
-    })?;
-    if watch_staged.profile_matched && !embedded_profile_bundle_ids.contains(&watch_bid) {
-        embedded_profile_bundle_ids.insert(0, watch_bid.clone());
-        watch_profile_uuids.insert(watch_bid.clone(), watch_staged.profile_uuid.clone());
-    }
-    if let Some(ent) = watch_staged.entitlements {
-        entitlements_by_rel_path.insert(PathBuf::new(), ent);
-    }
-
-    if trusted_scripts && !watch_app_target.shell_script_phases.is_empty() {
-        let app_twd = watch_root_work.join("app-scripts");
-        fs::create_dir_all(&app_twd)?;
-        let pl = run_trusted_shell_script_phases(
-            &watch_app_target.shell_script_phases,
-            PbxScriptStage::PostLink,
-            &ScriptPhaseEnv {
-                target: watch_app_target,
-                source_root: &proj.source_root,
-                target_work_dir: &app_twd,
-                products_dir: watch_app_dir.parent().unwrap_or(&watch_root_work),
-                bundle_dir: &watch_app_dir,
-                bundle_rel_name: &watch_bundle_name,
-                bundle_id: &watch_bid,
-                configuration: &opts.configuration,
-                is_archive: opts.generate_dsyms,
-                tc: &watch_tc,
-                script_env: &opts.script_env,
-            },
-            &watch_res_ctx,
-        )?;
-        if pl.any_executed {
-            watch_post_link_script_ran = true;
-        }
+        &mut watch_stdlib_digests,
+        &mut watch_stdlib_unsigned,
+    )?;
+    for (k, v) in &watch_stdlib_digests {
+        digest_parts.push(format!("watch-stdlib:{k}:{v}"));
     }
 
     let ent_hash = hash_entitlements_map(&entitlements_by_rel_path, None);
@@ -1375,20 +1491,22 @@ pub(super) fn build_embedded_watchos_companion_direct(
         String::new()
     };
     digest_parts.push(format!(
-        "signed-watch-v2:{app_lipo_key}:{app_res_key}:{watch_info_hash}:{}:{ent_hash}:{sign_id_dig}:{watch_app_intents_key}:{strip_watch_tag}:{post_link_tag}",
-        watch_staged.profile_digest
+        "signed-watch-v4:{}:{app_lipo_key}:{app_res_key}:{watch_info_hash}:{watch_profile_digest}:{ent_hash}:{sign_id_dig}:{watch_app_intents_key}:{strip_watch_tag}:{post_link_tag}",
+        watch_sdk_target.sdk_platform_name(),
     ));
     let bundle_digest = hash_bytes_hex(digest_parts.join("|").as_bytes());
 
-    let mut full_watch_emap: BTreeMap<PathBuf, Dictionary> = BTreeMap::new();
-    for (rel, ed) in &entitlements_by_rel_path {
-        let p = if rel.as_os_str().is_empty() {
-            watch_app_dir.clone()
-        } else {
-            watch_app_dir.join(rel)
-        };
-        full_watch_emap.insert(p, ed.clone());
-    }
+    let full_watch_emap: BTreeMap<PathBuf, Dictionary> = entitlements_by_rel_path
+        .iter()
+        .map(|(rel, ed)| {
+            let p = if rel.as_os_str().is_empty() {
+                watch_app_dir.clone()
+            } else {
+                watch_app_dir.join(rel)
+            };
+            (p, ed.clone())
+        })
+        .collect();
     let sign_out = sign_bundle(
         &watch_app_dir,
         opts.code_sign,
@@ -1436,4 +1554,72 @@ pub(super) fn build_embedded_watchos_companion_direct(
         embedded_profile_bundle_ids,
         dsym_jobs,
     })
+}
+
+/// Embed dynamic SwiftPM frameworks into a watchOS app or extension `Frameworks/` directory via
+/// [`embed_spm_dynamic_frameworks`], lipoing binaries across all architecture slices on multi-arch
+/// watchOS device builds and registering `DsymJob`s.
+fn embed_watch_spm_dynamic_frameworks(
+    frameworks_dir: &Path,
+    slice_deps: &[(&str, &[BuiltDirectSpmTarget])],
+    policy: SpmDynFwEmbedPolicy<'_>,
+    ctx: &DirectBuildCtx<'_>,
+    dsym_jobs: &mut Vec<DsymJob>,
+) -> Result<BTreeMap<String, String>> {
+    let Some((_, primary_deps)) = slice_deps.first() else {
+        return Ok(BTreeMap::new());
+    };
+    let primary_refs: Vec<&BuiltDirectSpmTarget> = primary_deps.iter().collect();
+    let mut digests = BTreeMap::new();
+    embed_spm_dynamic_frameworks(
+        &SpmDynFwEmbedSpec {
+            frameworks_dir,
+            frameworks_key_prefix: "Frameworks",
+            spm_deps: &primary_refs,
+            policy,
+            code_sign: false,
+            prev_digests: &BTreeMap::new(),
+        },
+        &mut digests,
+        None,
+    )?;
+
+    // For multi-arch watchOS device builds (`arm64` + `arm64_32`), replace each staged thin binary
+    // with the universal lipo across every slice and record a universal dSYM job.
+    for (key, dig_val) in &mut digests {
+        let Some(fname) = key.strip_prefix("Frameworks/") else {
+            continue;
+        };
+        let exec_name = fname.trim_end_matches(".framework");
+        let dst_fw = frameworks_dir.join(fname);
+        let dst_bin = dst_fw.join(exec_name);
+        let arch_bins: Vec<(&str, PathBuf)> = slice_deps
+            .iter()
+            .filter_map(|(arch, deps)| {
+                let fw = deps
+                    .iter()
+                    .filter_map(|d| d.dynamic_framework_bundle.as_ref())
+                    .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(fname))?;
+                let bin = fw.join(exec_name);
+                bin.is_file().then_some((*arch, bin))
+            })
+            .collect();
+        let dsym_macho = if arch_bins.len() > 1 {
+            let lipo_refs: Vec<(&str, &Path)> =
+                arch_bins.iter().map(|(a, p)| (*a, p.as_path())).collect();
+            let (lipo_key, fat_unstripped) = lipo_universal_cached(&lipo_refs, &dst_bin, ctx)?;
+            *dig_val = format!("{dig_val}:lipo:{lipo_key}");
+            fat_unstripped
+        } else {
+            arch_bins
+                .first()
+                .map_or_else(|| dst_bin.clone(), |(_, p)| p.clone())
+        };
+        if !dsym_jobs.iter().any(|j| j.bundle_name == fname)
+            && let Some(job) = dsym_job_for_dynamic_spm_framework(&dst_fw, dsym_macho, exec_name)
+        {
+            dsym_jobs.push(job);
+        }
+    }
+    Ok(digests)
 }

@@ -766,7 +766,7 @@ fn is_scannable_macho_file(path: &Path, file_len: u64) -> bool {
 /// `<bundle>/PrivacyInfo.xcprivacy`, `<bundle>/Resources/PrivacyInfo.xcprivacy`,
 /// `<bundle>/Contents/Resources/PrivacyInfo.xcprivacy`, or
 /// `<bundle>/Versions/<ver>/Resources/PrivacyInfo.xcprivacy`.
-fn is_apple_privacy_manifest_location(parent_rel: &Path) -> bool {
+pub(crate) fn is_apple_privacy_manifest_location(parent_rel: &Path) -> bool {
     let comps: Vec<&str> = parent_rel
         .components()
         .filter_map(|c| match c {

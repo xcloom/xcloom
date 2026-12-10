@@ -158,7 +158,7 @@ fn mcp_schema_includes_iphone_duo_ota_preview_bisect_sim_status_and_canvas_matri
     let branch_props = props_of("xcloom_branch");
     assert_eq!(
         branch_props["platform"]["enum"],
-        json!(["ios-simulator", "ios", "macos"])
+        json!(["ios-simulator", "ios", "ios-bundle", "macos"])
     );
 
     let matrix_props = props_of("xcloom_matrix");

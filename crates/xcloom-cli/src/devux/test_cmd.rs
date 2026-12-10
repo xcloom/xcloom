@@ -28,7 +28,7 @@ use xcloom_direct::{
     preflight_direct_macos_test_eligibility_with_specs, DirectAutoPreflight, DirectTestFilterSpec,
     MacosDirectTestBuildOptions,
 };
-use xcloom_sim::{SlimPlanSummary, SymbolicatedCrashSummary};
+use xcloom_sim::{SlimPlanSummary, SlimSuspectReport, SymbolicatedCrashSummary};
 use xcloom_worker::{
     resolve_direct_remote_cas, resolve_local_build_engine, LocalBuildEngine, RemoteCasResolution,
 };
@@ -77,6 +77,11 @@ pub struct TestArgs {
         help = "Boot the test simulator in full stock mode (all Apple daemons enabled, e.g. for App Intents, CoreSpotlight, or MapKit integration tests) instead of slimming background daemons"
     )]
     pub stock: bool,
+    #[arg(
+        long = "rerun-failed-stock",
+        help = "When a slim-mode simulator test run fails, rerun only the failing tests once under `--stock` and label tests that pass on stock as `slim_suspect` (also enabled by XCLOOM_TEST_RERUN_FAILED_STOCK=1)"
+    )]
+    pub rerun_failed_stock: bool,
     #[arg(
         long = "no-cache",
         help = "Bypass compilation and test-binary caches (also enabled by XCLOOM_DIRECT_NO_CACHE=1) and compile tests fresh"
@@ -246,6 +251,8 @@ pub struct TestArgs {
     pub(crate) extra_filter_specs: Vec<DirectTestFilterSpec>,
     #[arg(skip)]
     pub(crate) swift_testing_filter_ids: std::collections::BTreeSet<String>,
+    #[arg(skip)]
+    pub(crate) skip_warm_caller_lease: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +263,8 @@ pub struct TestFailureEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +275,10 @@ pub struct StructuredTestReport {
     pub engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_fallback_reason: Option<String>,
+    /// Hosted iOS Simulator launch path (`"launch"` via `simctl launch --console`) when Direct
+    /// Engine executed one or more hosted iOS Simulator test bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_launch: Option<String>,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
@@ -311,6 +324,8 @@ pub struct StructuredTestReport {
     pub affected_tests: Option<crate::test_extras_cli::AffectedSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flake_report: Option<xcloom_worker::test_flakes::FlakeRunReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slim_suspect: Option<SlimSuspectReport>,
     pub failures: Vec<TestFailureEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub diagnostics: Vec<CompilerDiagnostic>,
@@ -403,6 +418,59 @@ pub(crate) fn test_source_packages_dirs(
     .collect()
 }
 
+/// The cache directory a direct test run keeps between runs: `--cache-dir`, else the shared
+/// `direct-cas` directory (under `untrusted/` for `--untrusted-pr`). `None` under `--no-cache`,
+/// where the run uses a temporary one. The test preflight reads the same directory.
+pub(crate) fn persistent_direct_test_cache_dir(args: &TestArgs) -> Option<PathBuf> {
+    if let Some(dir) = &args.cache_dir {
+        return Some(dir.clone());
+    }
+    if args.no_cache || direct_no_cache_env_enabled() {
+        return None;
+    }
+    let cache_root = xcloom_core::cache_root::cache_root();
+    Some(if args.untrusted_pr {
+        cache_root.join("untrusted").join("direct-cas")
+    } else {
+        cache_root.join("direct-cas")
+    })
+}
+
+/// Pre-build unsupported-input error surfaced by `build_macos_direct_tests` before any simulator
+/// is leased or test runs. Under `--engine auto` (trusted runs), callers fall back to `xcodebuild`
+/// (or `swift test`) with `reason`; under `--engine direct` or `--untrusted-pr`, `source` is
+/// returned unchanged without falling back.
+#[derive(Debug)]
+struct DirectTestAutoFallbackError {
+    reason: String,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for DirectTestAutoFallbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for DirectTestAutoFallbackError {}
+
+fn direct_test_auto_fallback_reason(err: &anyhow::Error) -> Option<String> {
+    let unsup = xcloom_direct::DirectUnsupportedError::find(err)?;
+    let detail = unsup.reason().trim();
+    if detail.is_empty() {
+        Some("direct test build reported unsupported input".to_string())
+    } else {
+        Some(detail.to_string())
+    }
+}
+
+fn unwrap_direct_test_fallback_err(err: anyhow::Error) -> anyhow::Error {
+    match err.downcast::<DirectTestAutoFallbackError>() {
+        Ok(fb) => fb.source,
+        Err(other) => other,
+    }
+}
+
 async fn execute_direct_test_suite(
     args: &TestArgs,
     repo_real: &Path,
@@ -414,27 +482,18 @@ async fn execute_direct_test_suite(
     let repo_id = repo_id_for_dir(repo_real);
     let cache_root = xcloom_core::cache_root::cache_root();
     let no_cache = args.no_cache || direct_no_cache_env_enabled();
-    let _no_cache_cas_tmp = if no_cache && args.cache_dir.is_none() {
-        Some(tempfile::tempdir()?)
-    } else {
-        None
+    let (cache_dir, _no_cache_cas_tmp) = match persistent_direct_test_cache_dir(args) {
+        Some(dir) => (dir, None),
+        None => {
+            let tmp = tempfile::tempdir()?;
+            (tmp.path().to_path_buf(), Some(tmp))
+        }
     };
     let _no_cache_work_tmp = if no_cache && args.work_dir.is_none() {
         Some(tempfile::tempdir()?)
     } else {
         None
     };
-    let cache_dir = args
-        .cache_dir
-        .clone()
-        .or_else(|| _no_cache_cas_tmp.as_ref().map(|t| t.path().to_path_buf()))
-        .unwrap_or_else(|| {
-            if args.untrusted_pr {
-                cache_root.join("untrusted").join("direct-cas")
-            } else {
-                cache_root.join("direct-cas")
-            }
-        });
     let work_dir = args
         .work_dir
         .clone()
@@ -467,13 +526,19 @@ async fn execute_direct_test_suite(
             sp_dirs.push(d.clone());
         }
     }
+    let workspace_confine_root = run_helpers::resolve_cli_confine_root(
+        repo_real,
+        Some(&project_path),
+        vcfg,
+        args.untrusted_pr,
+    );
     let effective_config = run_helpers::resolve_cli_configuration(
         &args.configuration,
         vcfg,
         Some(&project_path),
         scheme_opt.as_deref(),
         "test",
-        Some(repo_real),
+        Some(&workspace_confine_root),
     );
     let mut build_opts = build_direct_test_options(
         args,
@@ -497,12 +562,7 @@ async fn execute_direct_test_suite(
         }
     }
     build_opts.script_env = direct_script_env;
-    build_opts.workspace_confine_root = Some(xcloom_direct::resolve_trusted_project_confine_root(
-        repo_real,
-        &build_opts.project_path,
-        vcfg,
-        args.untrusted_pr,
-    ));
+    build_opts.workspace_confine_root = Some(workspace_confine_root);
 
     let remote_cas_cfg = if no_cache {
         None
@@ -578,9 +638,21 @@ async fn execute_direct_test_suite(
     let build_start_sys = SystemTime::now();
     let global_cas_for_push = build_opts.global_cache_dir.clone();
     let sp_dirs_for_push = build_opts.cloned_source_packages_dirs.clone();
-    let built = tokio::task::spawn_blocking(move || build_macos_direct_tests(&build_opts))
+    let built = match tokio::task::spawn_blocking(move || build_macos_direct_tests(&build_opts))
         .await
-        .context("joining direct test build task")??;
+        .context("joining direct test build task")?
+    {
+        Ok(b) => b,
+        Err(err) => {
+            if let Some(reason) = direct_test_auto_fallback_reason(&err) {
+                return Err(anyhow::Error::new(DirectTestAutoFallbackError {
+                    reason,
+                    source: err,
+                }));
+            }
+            return Err(err);
+        }
+    };
 
     // Overlap remote CAS upload with simulator boot and test execution so network latency never
     // sits on the critical path before tests start; flush with a bounded deadline after tests end.
@@ -653,6 +725,7 @@ async fn execute_direct_test_suite(
             !sim_defaults.stock,
             derived_plan,
             args.lease_token.as_deref(),
+            args.skip_warm_caller_lease,
         )?)
     } else {
         None
@@ -916,6 +989,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                         Some(&repo_real),
                         &effective_filter_specs,
                         &args.swift_testing_filter_ids,
+                        args.developer_dir.as_deref(),
+                        persistent_direct_test_cache_dir(args).as_deref(),
                     );
                     if let DirectAutoPreflight::NeedsRemoteSpmResolve {
                         ref missing_identities,
@@ -938,7 +1013,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                     &sp_dirs,
                     t0,
                 )
-                .await;
+                .await
+                .map_err(unwrap_direct_test_fallback_err);
             }
             LocalBuildEngine::Xcodebuild => {
                 if spm_platform == ApplePlatform::IosSimulator {
@@ -973,6 +1049,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                     Some(&repo_real),
                     &effective_filter_specs,
                     &args.swift_testing_filter_ids,
+                    args.developer_dir.as_deref(),
+                    persistent_direct_test_cache_dir(args).as_deref(),
                 );
                 if let DirectAutoPreflight::NeedsRemoteSpmResolve {
                     ref missing_identities,
@@ -998,6 +1076,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                                 Some(&repo_real),
                                 &effective_filter_specs,
                                 &args.swift_testing_filter_ids,
+                                args.developer_dir.as_deref(),
+                                persistent_direct_test_cache_dir(args).as_deref(),
                             );
                         }
                         Err(err) => {
@@ -1009,7 +1089,7 @@ pub(crate) async fn execute_test_suite_single_pass(
                 }
                 match verdict {
                     DirectAutoPreflight::Eligible { .. } => {
-                        return execute_direct_test_suite(
+                        match execute_direct_test_suite(
                             args,
                             &repo_real,
                             vcfg.as_ref(),
@@ -1017,7 +1097,44 @@ pub(crate) async fn execute_test_suite_single_pass(
                             &sp_dirs,
                             t0,
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(rep) => return Ok(rep),
+                            Err(err) => {
+                                if !args.untrusted_pr {
+                                    match err.downcast::<DirectTestAutoFallbackError>() {
+                                        Ok(fb) => {
+                                            if spm_platform == ApplePlatform::IosSimulator {
+                                                if !args.json {
+                                                    eprintln!(
+                                                        "xcloom test (local): engine=auto falling back to xcodebuild: {}",
+                                                        fb.reason
+                                                    );
+                                                }
+                                                return test_xcodebuild::execute_xcodebuild_test_pass(
+                                                    args,
+                                                    &repo_real,
+                                                    vcfg.as_ref(),
+                                                    spm_platform,
+                                                    &effective_filters,
+                                                    Some(fb.reason),
+                                                    t0,
+                                                );
+                                            }
+                                            if !args.json {
+                                                eprintln!(
+                                                    "xcloom test (local): engine=auto falling back to swift test: {}",
+                                                    fb.reason
+                                                );
+                                            }
+                                            return run_swiftpm_test_fallback(Some(fb.reason));
+                                        }
+                                        Err(other) => return Err(other),
+                                    }
+                                }
+                                return Err(unwrap_direct_test_fallback_err(err));
+                            }
+                        }
                     }
                     DirectAutoPreflight::InvalidInput { kind, reason } => {
                         return Err(
@@ -1105,6 +1222,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                     Some(&resolved_test_project),
                     &effective_filter_specs,
                     &args.swift_testing_filter_ids,
+                    args.developer_dir.as_deref(),
+                    persistent_direct_test_cache_dir(args).as_deref(),
                 );
                 if let DirectAutoPreflight::NeedsRemoteSpmResolve {
                     ref missing_identities,
@@ -1132,6 +1251,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                 Some(&resolved_test_project),
                 &effective_filter_specs,
                 &args.swift_testing_filter_ids,
+                args.developer_dir.as_deref(),
+                persistent_direct_test_cache_dir(args).as_deref(),
             );
             if let DirectAutoPreflight::NeedsRemoteSpmResolve {
                 ref missing_identities,
@@ -1159,6 +1280,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                             Some(&resolved_test_project),
                             &effective_filter_specs,
                             &args.swift_testing_filter_ids,
+                            args.developer_dir.as_deref(),
+                            persistent_direct_test_cache_dir(args).as_deref(),
                         );
                     }
                     Err(err) => {
@@ -1187,7 +1310,7 @@ pub(crate) async fn execute_test_suite_single_pass(
     };
 
     if effective_engine == LocalBuildEngine::Direct {
-        return execute_direct_test_suite(
+        match execute_direct_test_suite(
             args,
             &repo_real,
             vcfg.as_ref(),
@@ -1195,7 +1318,35 @@ pub(crate) async fn execute_test_suite_single_pass(
             &sp_dirs,
             t0,
         )
-        .await;
+        .await
+        {
+            Ok(rep) => return Ok(rep),
+            Err(err) => {
+                if requested_engine == LocalBuildEngine::Auto && !args.untrusted_pr {
+                    match err.downcast::<DirectTestAutoFallbackError>() {
+                        Ok(fb) => {
+                            if !args.json {
+                                eprintln!(
+                                    "xcloom test (local): engine=auto falling back to xcodebuild: {}",
+                                    fb.reason
+                                );
+                            }
+                            return test_xcodebuild::execute_xcodebuild_test_pass(
+                                args,
+                                &repo_real,
+                                vcfg.as_ref(),
+                                test_platform,
+                                &effective_filters,
+                                Some(fb.reason),
+                                t0,
+                            );
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                return Err(unwrap_direct_test_fallback_err(err));
+            }
+        }
     }
 
     test_xcodebuild::execute_xcodebuild_test_pass(
@@ -1244,6 +1395,7 @@ pub fn parse_test_output(
                     file: issue.file,
                     line: issue.line,
                     message: issue.message,
+                    label: None,
                 };
                 let (new, located) = record_swift_failure(&mut failures, entry);
                 failed += usize::from(new);
@@ -1258,6 +1410,7 @@ pub fn parse_test_output(
                         file: None,
                         line: None,
                         message: line.clone(),
+                        label: None,
                     };
                     failed += usize::from(record_swift_failure(&mut failures, entry).0);
                 }
@@ -1282,6 +1435,7 @@ pub fn parse_test_output(
                             file: None,
                             line: None,
                             message: line.clone(),
+                            label: None,
                         });
                     }
                 }
@@ -1320,6 +1474,7 @@ pub fn parse_test_output(
         runner: runner.to_string(),
         engine: None,
         engine_fallback_reason: None,
+        host_launch: None,
         passed,
         failed,
         skipped,
@@ -1345,6 +1500,7 @@ pub fn parse_test_output(
         selected_filters: Vec::new(),
         affected_tests: None,
         flake_report: None,
+        slim_suspect: None,
         failures,
         diagnostics,
         crashes,
@@ -1414,6 +1570,7 @@ fn record_xctest_assertion(line: &str, target: Option<&str>, failures: &mut Vec<
             file: Some(parts[0].to_string()),
             line: Some(ln),
             message: msg_raw.to_string(),
+            label: None,
         });
     }
 }
@@ -1436,4 +1593,129 @@ pub async fn run_test_cmd(args: &TestArgs) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_test_auto_fallback_classifier_distinguishes_unsupported_from_compile_errors() {
+        // 1. Typed `DirectUnsupportedError::prefixed` (including wrapped in `.context(...)`)
+        //    routes cleanly to auto-fallback with the stripped reason.
+        let unsup = anyhow::Error::new(xcloom_direct::DirectUnsupportedError::prefixed(
+            "SwiftPM binary target 'SecretSDK' has no .xcframework",
+        ))
+        .context("building SwiftPM dependencies");
+        assert_eq!(
+            direct_test_auto_fallback_reason(&unsup).as_deref(),
+            Some("SwiftPM binary target 'SecretSDK' has no .xcframework")
+        );
+
+        // 2. Real `resolve_xcframework_slice` missing-slice error produced from an on-disk
+        //    macOS-only `.xcframework` fixture carries typed `DirectUnsupportedError`.
+        let td = tempfile::tempdir().unwrap();
+        let xcf = td.path().join("Sparkle.xcframework");
+        std::fs::create_dir_all(xcf.join("macos-arm64/Sparkle.framework")).unwrap();
+        std::fs::write(
+            xcf.join("macos-arm64/Sparkle.framework/Sparkle"),
+            b"\xCF\xFA\xED\xFE",
+        )
+        .unwrap();
+        std::fs::write(
+            xcf.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>AvailableLibraries</key>
+  <array><dict>
+    <key>BinaryPath</key><string>Sparkle.framework/Sparkle</string>
+    <key>LibraryIdentifier</key><string>macos-arm64</string>
+    <key>LibraryPath</key><string>Sparkle.framework</string>
+    <key>SupportedArchitectures</key><array><string>arm64</string></array>
+    <key>SupportedPlatform</key><string>macos</string>
+  </dict></array>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let missing_slice =
+            xcloom_direct::resolve_xcframework_slice(&xcf, ApplePlatform::IosSimulator, "arm64")
+                .expect_err("macOS-only Sparkle.xcframework must fail on ios-simulator")
+                .context("resolving target xcframeworks");
+        let slice_reason = direct_test_auto_fallback_reason(&missing_slice)
+            .expect("real missing xcframework slice error must produce an auto-fallback reason");
+        assert!(slice_reason.contains("no compatible slice"));
+        assert!(slice_reason.contains("Sparkle.xcframework"));
+
+        // 3. Regular compiler errors MUST NEVER trigger xcodebuild fallback, even if Swift/Clang
+        //    diagnostics echo the `XCLOOM-DIRECT-UNSUPPORTED:` or `no compatible slice in '`
+        //    substrings (e.g. from user `#error(...)` or string literals).
+        let compile_err =
+            anyhow::anyhow!("swiftc (AppTests) failed (exit 1): error: cannot find 'foo' in scope");
+        assert!(
+            direct_test_auto_fallback_reason(&compile_err).is_none(),
+            "regular compiler errors must never trigger xcodebuild fallback"
+        );
+        let spoofed_unsup = anyhow::anyhow!(
+            "swiftc (AppTests) failed (exit 1): Tests.swift:4:1: error: XCLOOM-DIRECT-UNSUPPORTED: user #error"
+        );
+        assert!(
+            direct_test_auto_fallback_reason(&spoofed_unsup).is_none(),
+            "untyped compile diagnostic containing XCLOOM-DIRECT-UNSUPPORTED text must not trigger fallback"
+        );
+        let spoofed_slice = anyhow::anyhow!(
+            "swiftc (AppTests) failed (exit 1): Tests.swift:9:1: error: no compatible slice in 'Foo.xcframework'"
+        );
+        assert!(
+            direct_test_auto_fallback_reason(&spoofed_slice).is_none(),
+            "untyped compile diagnostic containing 'no compatible slice' text must not trigger fallback"
+        );
+
+        let wrapped = anyhow::Error::new(DirectTestAutoFallbackError {
+            reason: slice_reason,
+            source: missing_slice,
+        });
+        let unwrapped = unwrap_direct_test_fallback_err(wrapped);
+        assert!(format!("{unwrapped:#}").contains("no compatible slice"));
+    }
+
+    #[test]
+    fn structured_test_report_serializes_host_launch_only_when_present() {
+        let console = "Test Suite 'DemoTests.xctest' started at direct.\n\
+Test Case '-[DemoTests.SmokeTests testOk]' passed (0.001 seconds).\n\
+\t Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds\n\
+Test Suite 'DemoTests.xctest' passed at direct.\n";
+        let mut suite_run = crate::test_extras_cli::DirectSuiteRun {
+            all_ok: true,
+            console: console.to_string(),
+            diagnostics: Vec::new(),
+            event_streams: Vec::new(),
+            swift_testing_without_stream: false,
+            host_launch: None,
+        };
+        let mut rep = parse_test_output(
+            "direct",
+            suite_run.all_ok,
+            &suite_run.console,
+            0.5,
+            Vec::new(),
+            None,
+        );
+        test_reporting::apply_direct_results(&mut rep, &suite_run, Default::default());
+        let without = serde_json::to_value(&rep).unwrap();
+        assert!(
+            without.get("host_launch").is_none(),
+            "host_launch must be omitted for non-hosted direct runs: {without}"
+        );
+        assert_eq!(without.get("passed").and_then(|v| v.as_u64()), Some(1));
+
+        suite_run.host_launch = Some("launch".to_string());
+        test_reporting::apply_direct_results(&mut rep, &suite_run, Default::default());
+        let with = serde_json::to_value(&rep).unwrap();
+        assert_eq!(
+            with.get("host_launch").and_then(|v| v.as_str()),
+            Some("launch"),
+            "apply_direct_results must propagate host_launch=\"launch\" for hosted runs: {with}"
+        );
+    }
 }

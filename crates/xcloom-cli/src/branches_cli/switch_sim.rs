@@ -154,10 +154,13 @@ pub(super) fn validate_ios_sim_dylib_file(
     Ok((canonical, build_ver))
 }
 
-#[cfg(target_os = "macos")]
+/// `--platform ios`: the zero-UI `libXCLoomHotKernel.dylib` (E2EE hot agent + branch runtime)
+/// that `xcloom preview` injects and `--runtime-dylib` accepts. Its install name is always
+/// `@executable_path/Frameworks/libXCLoomHotKernel.dylib`, whatever `out` is called.
 fn compile_ios_device_runtime_dylib(out: &Path) -> Result<Value> {
-    let compiled = xcloom_sim::compile_ios_device_hot_agent_dylib(
+    let compiled = xcloom_sim::compile_ios_hot_kernel_dylib(
         out,
+        None,
         &[("xcloom_branch_runtime.c", XCLOOM_BRANCH_RUNTIME_C)],
     )?;
     Ok(json!({
@@ -165,6 +168,7 @@ fn compile_ios_device_runtime_dylib(out: &Path) -> Result<Value> {
         "platform": "ios",
         "macho_platform": "ios",
         "macho_platform_id": xcloom_core::macho::PLATFORM_IOS,
+        "dylib": xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME,
         "arch": compiled.arch,
         "target_triple": compiled.target_triple,
         "minos": compiled.minos,
@@ -177,9 +181,132 @@ fn compile_ios_device_runtime_dylib(out: &Path) -> Result<Value> {
     }))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn compile_ios_device_runtime_dylib(_out: &Path) -> Result<Value> {
-    bail!("XCLOOM-BRANCH-PLATFORM-UNSUPPORTED: compiling 'ios' libXCLoomRuntime.dylib requires macOS with xcrun --sdk iphoneos swiftc")
+/// `--platform ios-bundle`: compile the paired `arm64-apple-ios17.0` split preview runtime dylibs
+/// (`libXCLoomHotKernel.dylib` + `libXCLoomDevOverlay.dylib`) with `-file-prefix-map`, ad-hoc sign
+/// both via `xcloom-sign`, emit the content-addressed `manifest.json`, round-trip verify the
+/// staged bundle, and atomically publish it into directory `out_dir`.
+fn compile_ios_device_runtime_bundle(out_dir: &Path) -> Result<Value> {
+    use xcloom_core::fs_safe::atomic_write_bytes;
+    use xcloom_core::toolchain::parse_swift_compiler_version;
+    use xcloom_pack::ota::prebuilt_runtime::{
+        build_prebuilt_ios_runtime_manifest_from_dir, load_verified_prebuilt_ios_runtime,
+        write_prebuilt_ios_runtime_manifest, PrebuiltManifestMetadata,
+        CODE_PREBUILT_RUNTIME_INVALID, DEV_OVERLAY_DYLIB_NAME, HOT_KERNEL_DYLIB_NAME,
+        PREBUILT_RUNTIME_MANIFEST_FILENAME, RUNTIME_MIN_IOS_VERSION,
+    };
+    use xcloom_sim::device_agent_sources::{
+        ios_runtime_sources_sha256, probe_ios_runtime_toolchain_versions,
+    };
+
+    if std::env::var("XCLOOM_REPRO_IOS_STATICLIB")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        bail!(
+            "{CODE_PREBUILT_RUNTIME_INVALID}: refusing `build-runtime --platform ios-bundle` while \
+             XCLOOM_REPRO_IOS_STATICLIB is set (a distributable prebuilt runtime bundle cannot \
+             embed repro staticlib code under the standard source_sha256); unset \
+             XCLOOM_REPRO_IOS_STATICLIB and retry"
+        );
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(out_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked ios-bundle output directory {}",
+                out_dir.display()
+            );
+        }
+        if !meta.is_dir() {
+            bail!(
+                "ios-bundle output path exists and is not a directory: {}",
+                out_dir.display()
+            );
+        }
+    }
+
+    let stage = tempfile::tempdir().context("creating staging dir for ios-bundle runtime")?;
+    let stage_kernel = stage.path().join(HOT_KERNEL_DYLIB_NAME);
+    let stage_overlay = stage.path().join(DEV_OVERLAY_DYLIB_NAME);
+    let extra_c = [("xcloom_branch_runtime.c", XCLOOM_BRANCH_RUNTIME_C)];
+    let (kernel_meta, overlay_meta) =
+        xcloom_sim::compile_ios_hot_runtime_dylibs(&stage_kernel, Some(&stage_overlay), &extra_c)?;
+    let overlay_meta = overlay_meta
+        .ok_or_else(|| anyhow::anyhow!("compile_ios_hot_runtime_dylibs did not emit overlay"))?;
+
+    let tc = probe_ios_runtime_toolchain_versions()?;
+    let swift_ver = parse_swift_compiler_version(&tc.swift_version)?.to_string();
+    let source_sha256 = ios_runtime_sources_sha256(XCLOOM_BRANCH_RUNTIME_C);
+    let manifest = build_prebuilt_ios_runtime_manifest_from_dir(
+        stage.path(),
+        &PrebuiltManifestMetadata {
+            swift_version: &swift_ver,
+            sdk_version: &tc.sdk_version,
+            sdk_build_version: (!tc.sdk_build_version.trim().is_empty())
+                .then_some(tc.sdk_build_version.as_str()),
+            source_sha256: &source_sha256,
+            min_ios: RUNTIME_MIN_IOS_VERSION,
+        },
+    )?;
+    write_prebuilt_ios_runtime_manifest(stage.path(), &manifest)?;
+    let verified = load_verified_prebuilt_ios_runtime(stage.path(), true, Some(&source_sha256))?;
+
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("creating ios-bundle directory {}", out_dir.display()))?;
+    let out_meta = fs::symlink_metadata(out_dir)
+        .with_context(|| format!("inspecting {}", out_dir.display()))?;
+    if out_meta.file_type().is_symlink() || !out_meta.is_dir() {
+        bail!(
+            "ios-bundle output path is not a non-symlink directory: {}",
+            out_dir.display()
+        );
+    }
+
+    let out_kernel = out_dir.join(HOT_KERNEL_DYLIB_NAME);
+    let out_overlay = out_dir.join(DEV_OVERLAY_DYLIB_NAME);
+    for dylib in &verified.verified_dylibs {
+        let dest = out_dir.join(&dylib.bundle_filename);
+        atomic_write_bytes(&dest, &dylib.bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("chmod 0755 {}", dest.display()))?;
+        }
+    }
+    let out_manifest = write_prebuilt_ios_runtime_manifest(out_dir, &verified.manifest)?;
+    let total_bytes = kernel_meta.bytes.saturating_add(overlay_meta.bytes);
+
+    Ok(json!({
+        "ok": true,
+        "platform": "ios-bundle",
+        "macho_platform": "ios",
+        "macho_platform_id": xcloom_core::macho::PLATFORM_IOS,
+        "arch": verified.manifest.arch,
+        "min_ios": verified.manifest.min_ios,
+        "swift_version": verified.manifest.swift_version,
+        "sdk_version": verified.manifest.sdk_version,
+        "sdk_build_version": verified.manifest.sdk_build_version,
+        "source_sha256": verified.manifest.source_sha256,
+        "out": out_dir,
+        "manifest": out_manifest,
+        "manifest_filename": PREBUILT_RUNTIME_MANIFEST_FILENAME,
+        "kernel": {
+            "filename": verified.manifest.kernel.filename,
+            "path": out_kernel,
+            "bytes": verified.manifest.kernel.bytes,
+            "sha256": verified.manifest.kernel.sha256,
+            "adhoc_signed": kernel_meta.adhoc_signed,
+        },
+        "overlay": {
+            "filename": verified.manifest.overlay.filename,
+            "path": out_overlay,
+            "bytes": verified.manifest.overlay.bytes,
+            "sha256": verified.manifest.overlay.sha256,
+            "adhoc_signed": overlay_meta.adhoc_signed,
+        },
+        "bytes": total_bytes,
+    }))
 }
 
 pub fn execute_build_runtime(out: &Path, platform: &str) -> Result<Value> {
@@ -209,6 +336,7 @@ pub fn execute_build_runtime(out: &Path, platform: &str) -> Result<Value> {
             }))
         }
         "ios" | "iphoneos" => compile_ios_device_runtime_dylib(out),
+        "ios-bundle" => compile_ios_device_runtime_bundle(out),
         "macos" => {
             let built_path = compile_branch_runtime_dylib(out)?;
             let bytes = fs::read(&built_path)
@@ -224,7 +352,7 @@ pub fn execute_build_runtime(out: &Path, platform: &str) -> Result<Value> {
             }))
         }
         other => bail!(
-            "XCLOOM-BRANCH-PLATFORM-UNSUPPORTED: unsupported platform '{other}'; expected 'ios-simulator', 'ios', or 'macos'"
+            "XCLOOM-BRANCH-PLATFORM-UNSUPPORTED: unsupported platform '{other}'; expected 'ios-simulator', 'ios', 'ios-bundle', or 'macos'"
         ),
     }
 }
@@ -1072,13 +1200,11 @@ pub(super) fn default_branch_sim_lock_dir() -> PathBuf {
     xcloom_core::cache_root::home_state_dir().join("branch-sim-locks")
 }
 
-/// Advisory per-`(udid, bundle_id)` exclusive `flock(LOCK_EX | LOCK_NB)` preventing concurrent
-/// `switch-sim` or `clean-store` operations from interleaving on the same simulator app container.
+/// Advisory per-`(udid, bundle_id)` exclusive non-blocking lock (`std::fs::File::try_lock`)
+/// preventing concurrent `switch-sim` or `clean-store` operations from interleaving on the same
+/// simulator app container.
 pub(super) struct BranchSimProcessLock {
-    #[cfg(unix)]
-    file: fs::File,
-    #[cfg(not(unix))]
-    _file: fs::File,
+    _lock: xcloom_core::fs_safe::LockedFile,
 }
 
 impl BranchSimProcessLock {
@@ -1095,40 +1221,19 @@ impl BranchSimProcessLock {
             .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("opening branch lock file {}", lock_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let io_err = std::io::Error::last_os_error();
-                if io_err.kind() == std::io::ErrorKind::WouldBlock {
-                    bail!(
-                        "another branch switch or clean-store is already in progress for '{udid}' / '{bundle_id}'"
-                    );
-                }
-                return Err(io_err).with_context(|| {
-                    format!(
-                        "acquiring exclusive flock on {} for '{udid}' / '{bundle_id}'",
-                        lock_path.display()
-                    )
-                });
-            }
-            Ok(Self { file })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self { _file: file })
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for BranchSimProcessLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let Some(lock) =
+            xcloom_core::fs_safe::LockedFile::try_lock_exclusive(file).with_context(|| {
+                format!(
+                    "acquiring exclusive lock on {} for '{udid}' / '{bundle_id}'",
+                    lock_path.display()
+                )
+            })?
+        else {
+            bail!(
+                "another branch switch or clean-store is already in progress for '{udid}' / '{bundle_id}'"
+            );
+        };
+        Ok(Self { _lock: lock })
     }
 }
 

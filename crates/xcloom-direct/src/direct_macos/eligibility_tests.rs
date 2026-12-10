@@ -52,6 +52,8 @@ pub(crate) fn target(pairs: &[(&str, &str)]) -> ResolvedPbxTarget {
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         shell_script_phases: Vec::new(),
         settings_diagnostics: Vec::new(),
     }
@@ -81,9 +83,14 @@ fn only_unmodeled_non_default_settings_are_reported() {
     // A codegen setting the engine does not implement, set to a non-default value.
     let name = TOOL_OPTIONS
         .iter()
-        .find(|(n, d, _)| setting_registry::lookup(n).is_none() && !d.contains("$(") && *d == "NO")
-        .map(|(n, _, _)| *n)
-        .expect("an unmodeled boolean option with default NO");
+        .find(|(n, d, _, _, conds)| {
+            setting_registry::lookup(n).is_none()
+                && conds.is_empty()
+                && !d.contains("$(")
+                && *d == "NO"
+        })
+        .map(|(n, _, _, _, _)| *n)
+        .expect("an unconditional unmodeled boolean option with default NO");
     let bad = target(&[(name, "YES")]);
     assert_eq!(
         unmodeled_settings(&bad),
@@ -92,7 +99,7 @@ fn only_unmodeled_non_default_settings_are_reported() {
     // Setting it to its default is fine; `$(inherited)` alone is fine.
     assert!(unmodeled_settings(&target(&[(name, "NO")])).is_empty());
     assert!(unmodeled_settings(&target(&[(name, "$(inherited)")])).is_empty());
-    let inputs = unmodeled_setting_inputs([&bad]);
+    let inputs = unmodeled_setting_inputs([&bad], ApplePlatform::IosSimulator);
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].category, "unmodeled-setting");
 }
@@ -136,6 +143,124 @@ fn settings_that_reach_an_option_through_its_default_are_reported() {
         unmodeled_settings(&target(&[("LINK_WITH_STANDARD_LIBRARIES", "NO")])),
         vec![("LINK_WITH_STANDARD_LIBRARIES".to_string(), "NO".to_string())]
     );
+    // Modeled AssetCatalog, Metal, Mach-O and indirect-default settings do not fall back, while
+    // unmodeled AssetCatalog/MetalLinker flags and platform-divergent COMPRESS_PNG_FILES do.
+    let asset_ok = target(&[
+        ("ASSETCATALOG_COMPILER_APPICON_NAME", "AppIcon"),
+        ("ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES", "AltDark"),
+        ("ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS", "YES"),
+        (
+            "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME",
+            "AccentColor",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME",
+            "WidgetBackground",
+        ),
+        ("ASSETCATALOG_COMPILER_OPTIMIZATION", "space"),
+        ("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", "all"),
+        ("CLANG_MODULES_AUTOLINK", "NO"),
+        ("DEVELOPMENT_LANGUAGE", "en"),
+        ("MACH_O_TYPE", "staticlib"),
+        ("COMPRESS_PNG_FILES", "YES"),
+        ("ENABLE_ON_DEMAND_RESOURCES", "NO"),
+        ("ASSETCATALOG_NOTICES", "NO"),
+        ("ASSETCATALOG_WARNINGS", "NO"),
+        ("MTL_IGNORE_WARNINGS", "YES"),
+    ]);
+    assert!(
+        unmodeled_settings_for_platform(&asset_ok, ApplePlatform::IosSimulator).is_empty(),
+        "{:?}",
+        unmodeled_settings_for_platform(&asset_ok, ApplePlatform::IosSimulator)
+    );
+    // Platform-aware COMPRESS_PNG_FILES default: macOS defaults to NO (matching
+    // MacOSX.platform/Info.plist and build_actool_compile_args omitting `--compress-pngs`), while
+    // iOS/embedded platforms default to YES.
+    let png_no = target(&[("COMPRESS_PNG_FILES", "NO")]);
+    let png_yes = target(&[("COMPRESS_PNG_FILES", "YES")]);
+    assert!(unmodeled_settings_for_platform(&png_no, ApplePlatform::MacOs).is_empty());
+    assert_eq!(
+        unmodeled_settings_for_platform(&png_yes, ApplePlatform::MacOs),
+        vec![("COMPRESS_PNG_FILES".to_string(), "YES".to_string())]
+    );
+    assert!(unmodeled_settings_for_platform(&png_yes, ApplePlatform::Ios).is_empty());
+    assert_eq!(
+        unmodeled_settings_for_platform(&png_no, ApplePlatform::Ios),
+        vec![("COMPRESS_PNG_FILES".to_string(), "NO".to_string())]
+    );
+    let asset_t = target(&[
+        ("ASSETCATALOG_OTHER_FLAGS", "--enable-on-demand-resources"),
+        ("ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT", "YES"),
+        ("COMPRESS_PNG_FILES", "NO"),
+        ("MTLLINKER_FLAGS", "-N"),
+    ]);
+    let mut asset_unmodeled =
+        unmodeled_settings_for_platform(&asset_t, ApplePlatform::IosSimulator);
+    asset_unmodeled.sort();
+    assert_eq!(
+        asset_unmodeled,
+        vec![
+            (
+                "ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT".to_string(),
+                "YES".to_string()
+            ),
+            ("COMPRESS_PNG_FILES".to_string(), "NO".to_string()),
+            ("MTLLINKER_FLAGS".to_string(), "-N".to_string()),
+        ]
+    );
+    // `ASSETCATALOG_OTHER_FLAGS` is modeled by `actool_settings` with a strict engine-owned flag
+    // denylist, so `--enable-on-demand-resources` fails closed via `platform_inputs`.
+    assert!(
+        platform_inputs([&asset_t], ApplePlatform::IosSimulator)
+            .iter()
+            .any(|u| u.category == "unmodeled-setting"
+                && u.item == "ASSETCATALOG_OTHER_FLAGS = --enable-on-demand-resources"),
+        "engine-owned flag inside ASSETCATALOG_OTHER_FLAGS must fail closed via platform_inputs"
+    );
+}
+
+#[test]
+fn mach_o_type_accepts_only_product_default_or_static_framework() {
+    use ApplePlatform::{Ios, IosSimulator};
+    let check = |product_type: &str, mach_o_type: &str, platform: ApplePlatform| {
+        let mut t = target(&[("MACH_O_TYPE", mach_o_type)]);
+        t.product_type = product_type.into();
+        categories(&t, platform)
+            .into_iter()
+            .filter(|c| c.contains("MACH_O_TYPE"))
+            .collect::<Vec<_>>()
+    };
+    // Accepted: product type's own default or static framework.
+    for (ptype, val) in [
+        ("com.apple.product-type.framework", "staticlib"),
+        ("com.apple.product-type.framework", "STATICLIB"),
+        ("com.apple.product-type.framework", "mh_dylib"),
+        ("com.apple.product-type.library.dynamic", "mh_dylib"),
+        ("com.apple.product-type.library.static", "staticlib"),
+        ("com.apple.product-type.application", "mh_execute"),
+    ] {
+        assert!(
+            check(ptype, val, IosSimulator).is_empty(),
+            "{ptype} + {val} should be accepted"
+        );
+    }
+    // Rejected: any non-default Mach-O kind outside static frameworks, or unresolved macro.
+    for (ptype, val) in [
+        ("com.apple.product-type.framework", "mh_object"),
+        ("com.apple.product-type.framework", "mh_bundle"),
+        ("com.apple.product-type.framework", "mh_execute"),
+        ("com.apple.product-type.library.dynamic", "staticlib"),
+        ("com.apple.product-type.library.static", "mh_dylib"),
+        ("com.apple.product-type.application", "mh_dylib"),
+        ("com.apple.product-type.framework", "$(CUSTOM_MACH_O)"),
+    ] {
+        let got = check(ptype, val, Ios);
+        assert_eq!(
+            got,
+            vec![format!("unmodeled-setting: MACH_O_TYPE = {val}")],
+            "{ptype} + {val} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -1624,5 +1749,766 @@ fn archive_mode_runs_direct_only_for_signed_device_archives() {
             reason(mode, platform, signed).is_some(),
             "{mode} {platform:?} {signed}"
         );
+    }
+}
+
+/// A-2: how each difference between the active Xcode's specifications and the table reaches a
+/// target. A target that sets the option is affected by an added option (unless it sets the
+/// active Xcode's literal default), a dropped or moved option, and a re-defaulted option it sets
+/// to the table's default (which the table check reads as unset); a target that leaves it unset
+/// gets the active Xcode's default, so any changed or moved option, and an added or dropped
+/// option with a non-empty default, is one project-level input. Settings with no product effect
+/// and settings Xcode injects (`PRODUCT_NAME`, `SRCROOT`) never count by themselves.
+#[test]
+fn spec_drift_fails_closed_where_the_active_xcode_changes_what_a_target_gets() {
+    use crate::product_spec::live::{ActiveXcodeSpecs, OptionDrift, ToolOptionDrift};
+    use crate::product_spec::tool_options::TOOL_OPTIONS_XCODE_BUILD;
+    let drift = |name: &str, tool: &str, drift: OptionDrift| ToolOptionDrift {
+        name: name.into(),
+        tool: tool.into(),
+        drift,
+    };
+    let added = |d: &str| OptionDrift::Added { default: d.into() };
+    let removed = |d: &str| OptionDrift::Removed { default: d.into() };
+    let changed = |table: &str, live: &str, table_tool: &str| OptionDrift::Changed {
+        table_default: table.into(),
+        live_default: live.into(),
+        table_tool: table_tool.into(),
+        table_rule_hash: "0123456789abcdef".into(),
+        live_rule_hash: "0123456789abcdef".into(),
+    };
+    let remapped = |default: &str, tool: &str, table_h: &str, live_h: &str| OptionDrift::Changed {
+        table_default: default.into(),
+        live_default: default.into(),
+        table_tool: tool.into(),
+        table_rule_hash: table_h.into(),
+        live_rule_hash: live_h.into(),
+    };
+    // An unconditional table option the engine does not model (`setting_registry`), default `NO`.
+    const UNMODELED: &str = "CLANG_ENABLE_BOUNDS_ATTRIBUTES";
+    let builtins: &[(&str, &str)] = &[("PRODUCT_NAME", "Demo"), ("SRCROOT", "/src")];
+
+    // (difference, settings of the target, inputs it gets: (per-target?, reason substring))
+    type Case<'a> = (
+        ToolOptionDrift,
+        &'a [(&'a str, &'a str)],
+        &'a [(bool, &'a str)],
+    );
+    let cases: Vec<Case<'_>> = vec![
+        // Added.
+        (
+            drift("SWIFT_XCLOOM_TEST_NEW", "Swift", added("NO")),
+            &[("SWIFT_XCLOOM_TEST_NEW", "YES")],
+            &[(true, "SWIFT_XCLOOM_TEST_NEW = YES: declared by Xcode 99A1 (Swift, default `NO`) but not by Xcode")],
+        ),
+        // Its literal default too: Xcode passes it (as it does when the option is unset), the
+        // engine does not.
+        (
+            drift("SWIFT_XCLOOM_TEST_NEW", "Swift", added("NO")),
+            &[("SWIFT_XCLOOM_TEST_NEW", "no")],
+            &[(true, "SWIFT_XCLOOM_TEST_NEW = no: declared by Xcode 99A1 (Swift, default `NO`) but not by Xcode")],
+        ),
+        (
+            drift("SWIFT_XCLOOM_TEST_NEW", "Swift", added("-x")),
+            &[("SWIFT_XCLOOM_TEST_NEW", "-x")],
+            &[(true, "SWIFT_XCLOOM_TEST_NEW = -x: declared by Xcode 99A1 (Swift, default `-x`)")],
+        ),
+        (
+            drift("SWIFT_XCLOOM_TEST_NEW", "Swift", added("NO")),
+            builtins,
+            &[(false, "SWIFT_XCLOOM_TEST_NEW (unset): declared by Xcode 99A1 (Swift, default `NO`)")],
+        ),
+        (
+            drift("LD_XCLOOM_TEST_FROM", "Ld", added("$(ENABLE_XCLOOM_TEST)")),
+            &[("LD_XCLOOM_TEST_FROM", "YES")],
+            &[(true, "LD_XCLOOM_TEST_FROM = YES: declared by Xcode 99A1")],
+        ),
+        (
+            drift("LD_XCLOOM_TEST_FROM", "Ld", added("$(ENABLE_XCLOOM_TEST)")),
+            &[],
+            &[(false, "LD_XCLOOM_TEST_FROM (unset): declared by Xcode 99A1 (Ld, default `$(ENABLE_XCLOOM_TEST)`)")],
+        ),
+        (drift("LD_XCLOOM_TEST_EMPTY", "Ld", added("")), builtins, &[]),
+        (
+            drift("LD_XCLOOM_TEST_EMPTY", "Ld", added("")),
+            &[("LD_XCLOOM_TEST_EMPTY", "-x")],
+            &[(true, "LD_XCLOOM_TEST_EMPTY = -x: declared by Xcode 99A1")],
+        ),
+        // Removed.
+        (
+            drift("LD_XCLOOM_TEST_OLD", "Ld", removed("")),
+            &[("LD_XCLOOM_TEST_OLD", "-x")],
+            &[(true, "LD_XCLOOM_TEST_OLD = -x: no longer declared by Xcode 99A1 (Ld in Xcode")],
+        ),
+        (drift("LD_XCLOOM_TEST_OLD", "Ld", removed("")), builtins, &[]),
+        (
+            drift("LD_XCLOOM_TEST_OLD", "Ld", removed("YES")),
+            &[],
+            &[(false, "LD_XCLOOM_TEST_OLD (unset): default `YES` in Xcode")],
+        ),
+        // Changed default of an option the engine does not model.
+        (
+            drift(UNMODELED, "Clang", changed("NO", "YES", "Clang")),
+            builtins,
+            &[(false, "(unset): default changed from `NO` (Xcode")],
+        ),
+        // The table's default: the table check reads it as unset, the active Xcode does not.
+        (
+            drift(UNMODELED, "Clang", changed("NO", "YES", "Clang")),
+            &[(UNMODELED, "NO")],
+            &[(true, "= NO: the default in Xcode")],
+        ),
+        // Any other value is reported by the table check (`unmodeled-setting`, asserted below).
+        (
+            drift(UNMODELED, "Clang", changed("NO", "YES", "Clang")),
+            &[(UNMODELED, "YES")],
+            &[],
+        ),
+        (
+            drift(UNMODELED, "Clang", changed("NO", "$(XCLOOM_TEST_X)", "Clang")),
+            &[(UNMODELED, "NO")],
+            &[(true, "default is `$(XCLOOM_TEST_X)`")],
+        ),
+        // Any value, when the active Xcode's default is an expression.
+        (
+            drift(UNMODELED, "Clang", changed("NO", "$(XCLOOM_TEST_X)", "Clang")),
+            &[(UNMODELED, "YES")],
+            &[(true, "= YES: Xcode 99A1's default is the expression `$(XCLOOM_TEST_X)` (Clang; `NO`")],
+        ),
+        // Moved to another tool: set or not.
+        (
+            drift("OTHER_XCLOOM_TEST_MOVED", "Ld", changed("", "", "Clang")),
+            &[("OTHER_XCLOOM_TEST_MOVED", "-x")],
+            &[(true, "OTHER_XCLOOM_TEST_MOVED = -x: moved from Clang (Xcode")],
+        ),
+        (
+            drift("OTHER_XCLOOM_TEST_MOVED", "Ld", changed("", "", "Clang")),
+            &[],
+            &[(false, "OTHER_XCLOOM_TEST_MOVED (unset): moved from Clang")],
+        ),
+        // A modeled option the target sets is built from its value; left unset, its default
+        // changed.
+        (
+            drift("CLANG_ENABLE_MODULES", "Clang", changed("NO", "YES", "Clang")),
+            &[("CLANG_ENABLE_MODULES", "NO")],
+            &[],
+        ),
+        (
+            drift("CLANG_ENABLE_MODULES", "Clang", changed("NO", "YES", "Clang")),
+            &[],
+            &[(false, "CLANG_ENABLE_MODULES (unset): default changed")],
+        ),
+        // No product effect, set or not (even when its rule hash changes).
+        (
+            drift("CLANG_WARN_XCLOOM_TEST", "Clang", changed("NO", "YES", "Clang")),
+            builtins,
+            &[],
+        ),
+        (
+            drift(
+                "CLANG_WARN_XCLOOM_TEST",
+                "Clang",
+                remapped("NO", "Clang", "1111111111111111", "2222222222222222"),
+            ),
+            &[("CLANG_WARN_XCLOOM_TEST", "YES")],
+            &[],
+        ),
+        (
+            drift("CLANG_WARN_XCLOOM_TEST", "Clang", added("$(PRODUCT_NAME)")),
+            &[("CLANG_WARN_XCLOOM_TEST", "YES")],
+            &[],
+        ),
+        // Rule-closure drift on a modeled option (identical name, default, and tool) fails
+        // closed both when set and when left unset.
+        (
+            drift(
+                "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME",
+                "AssetCatalogCompiler",
+                remapped(
+                    "",
+                    "AssetCatalogCompiler",
+                    "aaaaaaaaaaaaaaaa",
+                    "bbbbbbbbbbbbbbbb",
+                ),
+            ),
+            &[(
+                "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME",
+                "WidgetBackground",
+            )],
+            &[(
+                true,
+                "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground: command-line mapping changed (AssetCatalogCompiler, rule `aaaaaaaaaaaaaaaa` in Xcode",
+            )],
+        ),
+        (
+            drift(
+                "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME",
+                "AssetCatalogCompiler",
+                remapped(
+                    "",
+                    "AssetCatalogCompiler",
+                    "aaaaaaaaaaaaaaaa",
+                    "bbbbbbbbbbbbbbbb",
+                ),
+            ),
+            builtins,
+            &[(
+                false,
+                "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME (unset): command-line mapping changed (AssetCatalogCompiler, rule `aaaaaaaaaaaaaaaa` in Xcode",
+            )],
+        ),
+    ];
+    for (d, settings, want) in &cases {
+        let specs = ActiveXcodeSpecs::Compared {
+            xcode_build: "99A1".into(),
+            spec_sets: 1,
+            options: 401,
+            drift: vec![d.clone()],
+            spec_block_drift: Vec::new(),
+        };
+        let t = target(settings);
+        let got = spec_drift_inputs([&t], &specs);
+        assert_eq!(got.len(), want.len(), "{d:?} {settings:?}: {got:?}");
+        for (g, (per_target, w)) in got.iter().zip(want.iter()) {
+            assert_eq!(g.category, "xcode-spec-drift");
+            let want_target = per_target.then_some(t.name.as_str());
+            assert_eq!(g.target.as_deref(), want_target, "{d:?} {settings:?}");
+            assert!(g.item.contains(w), "{d:?} {settings:?}: {}", g.item);
+            assert!(
+                g.item.contains(TOOL_OPTIONS_XCODE_BUILD) && g.item.contains("99A1"),
+                "{}",
+                g.item
+            );
+        }
+    }
+    // A value of a re-defaulted option other than the table's default is the table check's.
+    assert_eq!(
+        unmodeled_settings(&target(&[(UNMODELED, "YES")])),
+        [(UNMODELED.to_string(), "YES".to_string())]
+    );
+    // The table check does not know an option the table lacks: it passes silently.
+    assert!(unmodeled_settings(&target(&[("SWIFT_XCLOOM_TEST_NEW", "YES")])).is_empty());
+
+    // Several targets: one project-level input however many leave the option unset, and one
+    // per target that sets it to the table's default.
+    let specs = ActiveXcodeSpecs::Compared {
+        xcode_build: "99A1".into(),
+        spec_sets: 1,
+        options: 401,
+        drift: vec![drift(UNMODELED, "Clang", changed("NO", "YES", "Clang"))],
+        spec_block_drift: Vec::new(),
+    };
+    let mut a = target(&[]);
+    a.name = "A".into();
+    let mut b = target(&[(UNMODELED, "NO")]);
+    b.name = "B".into();
+    let mut c = target(&[]);
+    c.name = "C".into();
+    let got = spec_drift_inputs([&a, &b, &c], &specs);
+    let owners: Vec<Option<&str>> = got.iter().map(|g| g.target.as_deref()).collect();
+    assert_eq!(owners, [Some("B"), None], "{got:?}");
+    // Every target sets the active Xcode's default: nothing differs.
+    let mut d = target(&[(UNMODELED, "YES")]);
+    d.name = "D".into();
+    assert!(spec_drift_inputs([&d], &specs).is_empty());
+
+    let t = target(&[("SWIFT_XCLOOM_TEST_NEW", "YES")]);
+    let no_xcode = spec_drift_inputs([&t], &ActiveXcodeSpecs::NoXcode);
+    assert_eq!(
+        no_xcode.len(),
+        1,
+        "NoXcode must emit one project-level xcode-spec-drift: {no_xcode:?}"
+    );
+    assert_eq!(no_xcode[0].category, "xcode-spec-drift");
+    assert_eq!(no_xcode[0].target, None);
+    assert!(
+        no_xcode[0].item.contains("no active Xcode"),
+        "{}",
+        no_xcode[0].item
+    );
+    assert!(spec_drift_inputs([&t], &ActiveXcodeSpecs::TestAssumeMatched).is_empty());
+    let unreadable = spec_drift_inputs(
+        [&t],
+        &ActiveXcodeSpecs::Unreadable {
+            xcode_build: "99A1".into(),
+            reason: "moved".into(),
+        },
+    );
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(unreadable[0].category, "xcode-spec-drift");
+    assert_eq!(unreadable[0].target, None);
+    assert!(unreadable[0].item.contains("Xcode 99A1: moved"));
+}
+
+#[test]
+fn condition_evaluation_suppresses_inactive_sanitizers_and_fails_closed() {
+    // Signal's sanitizer sub-options are inactive when ASan / UBSan are off (their defaults).
+    let inactive = target(&[
+        ("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW", "YES"),
+        ("CLANG_UNDEFINED_BEHAVIOR_SANITIZER_INTEGER", "YES"),
+        ("CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY", "YES"),
+    ]);
+    assert!(
+        unmodeled_settings(&inactive).is_empty(),
+        "inactive conditional sanitizer options must not block direct eligibility: {:?}",
+        unmodeled_settings(&inactive)
+    );
+
+    // Turning on ASan (either via the underlying var or the Xcode scheme-style gate) activates
+    // CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW.
+    let asan_on = target(&[
+        ("ENABLE_ADDRESS_SANITIZER", "YES"),
+        ("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW", "YES"),
+    ]);
+    let asan_keys: Vec<String> = unmodeled_settings(&asan_on)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        asan_keys.contains(&"CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW".to_string()),
+        "expected active ASan sub-option in {asan_keys:?}"
+    );
+
+    // Turning on UBSan activates both UBSan sub-options.
+    let ubsan_on = target(&[
+        ("ENABLE_UNDEFINED_BEHAVIOR_SANITIZER", "YES"),
+        ("CLANG_UNDEFINED_BEHAVIOR_SANITIZER_INTEGER", "YES"),
+        ("CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY", "YES"),
+    ]);
+    let ubsan_keys: Vec<String> = unmodeled_settings(&ubsan_on)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        ubsan_keys.contains(&"CLANG_UNDEFINED_BEHAVIOR_SANITIZER_INTEGER".to_string())
+            && ubsan_keys.contains(&"CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY".to_string()),
+        "expected active UBSan sub-options in {ubsan_keys:?}"
+    );
+
+    // Unresolved macro in the gating variable fails closed (treats sub-option as active).
+    let unresolved_gate = target(&[
+        ("CLANG_ADDRESS_SANITIZER", "$(CUSTOM_ASAN)"),
+        ("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW", "YES"),
+    ]);
+    let unresolved_keys: Vec<String> = unmodeled_settings(&unresolved_gate)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        unresolved_keys.contains(&"CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW".to_string()),
+        "unresolved gating macro must fail closed: {unresolved_keys:?}"
+    );
+
+    // `CLANG_COVERAGE_MAPPING` is cross-referenced by `CLANG_COVERAGE_MAPPING_LINKER_ARGS`
+    // outside `Condition`, so it stays unconditional and active even when both code-coverage
+    // toggles are explicitly NO.
+    let cov = target(&[
+        ("CLANG_COVERAGE_MAPPING", "YES"),
+        ("ENABLE_CODE_COVERAGE", "NO"),
+        ("CLANG_ENABLE_CODE_COVERAGE", "NO"),
+    ]);
+    assert!(
+        unmodeled_settings(&cov)
+            .iter()
+            .any(|(k, _)| k == "CLANG_COVERAGE_MAPPING"),
+        "CLANG_COVERAGE_MAPPING must remain active even when ENABLE_CODE_COVERAGE=NO"
+    );
+
+    // Explicit empty override (`ENABLE_ADDRESS_SANITIZER = ""`) is distinguished from unset /
+    // `$(inherited)` (still False in boolean context), while `CLANG_MODULE_LSV = YES` and
+    // `LD_DONT_RUN_DEDUPLICATION = NO` (whose gating vars `CLANG_ENABLE_MODULES` and
+    // `GCC_OPTIMIZATION_LEVEL` are NOT in the safe unset-default allowlist because XcodeGen
+    // SettingPresets and Direct Engine override them) MUST stay active when unset.
+    let explicit_empty_asan = target(&[
+        ("ENABLE_ADDRESS_SANITIZER", ""),
+        ("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW", "YES"),
+    ]);
+    assert!(unmodeled_settings(&explicit_empty_asan).is_empty());
+
+    let lsv_unset_modules = target(&[("CLANG_MODULE_LSV", "YES")]);
+    assert!(
+        unmodeled_settings(&lsv_unset_modules)
+            .iter()
+            .any(|(k, _)| k == "CLANG_MODULE_LSV"),
+        "CLANG_MODULE_LSV=YES must fail closed when CLANG_ENABLE_MODULES is unset (XcodeGen/Direct default is YES)"
+    );
+    let dedup_unset_opt = target(&[("LD_DONT_RUN_DEDUPLICATION", "NO")]);
+    assert!(
+        unmodeled_settings(&dedup_unset_opt)
+            .iter()
+            .any(|(k, _)| k == "LD_DONT_RUN_DEDUPLICATION"),
+        "LD_DONT_RUN_DEDUPLICATION=NO must fail closed when GCC_OPTIMIZATION_LEVEL is unset (Debug default is 0)"
+    );
+
+    // End-to-end XcodeGen `project.yml` regression: setting ONLY `CLANG_MODULE_LSV: YES` (without
+    // setting `CLANG_ENABLE_MODULES`, which XcodeGen SettingPresets/base.yml sets to YES) must
+    // fall back naming `CLANG_MODULE_LSV = YES` instead of selecting Direct.
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("XcodeGenLsvApp");
+    std::fs::create_dir_all(repo.join("Sources")).unwrap();
+    std::fs::write(
+        repo.join("Sources/App.swift"),
+        "@main struct XcodeGenLsvApp { static func main() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("project.yml"),
+        "name: XcodeGenLsvApp\n\
+options:\n  bundleIdPrefix: com.example\n\
+targets:\n  XcodeGenLsvApp:\n    type: application\n    platform: iOS\n    deploymentTarget: \"17.0\"\n    sources:\n      - path: Sources\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.lsv\n        CLANG_MODULE_LSV: YES\n",
+    )
+    .unwrap();
+    let verdict = crate::direct_macos::preflight::preflight_direct_macos_eligibility(
+        &repo,
+        None,
+        "XcodeGenLsvApp",
+        ApplePlatform::IosSimulator,
+        "Debug",
+        "build",
+        false,
+        false,
+        false,
+        &[],
+    );
+    match verdict {
+        crate::direct_macos::preflight::DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("CLANG_MODULE_LSV = YES"),
+                "expected CLANG_MODULE_LSV = YES in fallback reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Fallback for XcodeGen CLANG_MODULE_LSV=YES, got {other:?}"),
+    }
+
+    // End-to-end XcodeGen `project.yml` regression for evaluated `$(inherited)` -> `""`:
+    // `SettingsStack` collapses `KEY = $(inherited)` with nothing below it to `""`. When
+    // `CLANG_ENABLE_MODULES: $(inherited)` is combined with `CLANG_MODULE_LSV: YES`, the engine
+    // MUST fail closed (report `CLANG_MODULE_LSV = YES`) rather than reading `""` as `NO`!
+    let repo_inh = td.path().join("XcodeGenInheritedLsvApp");
+    std::fs::create_dir_all(repo_inh.join("Sources")).unwrap();
+    std::fs::write(
+        repo_inh.join("Sources/App.swift"),
+        "@main struct XcodeGenInheritedLsvApp { static func main() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_inh.join("project.yml"),
+        "name: XcodeGenInheritedLsvApp\n\
+options:\n  bundleIdPrefix: com.example\n\
+targets:\n  XcodeGenInheritedLsvApp:\n    type: application\n    platform: iOS\n    deploymentTarget: \"17.0\"\n    sources:\n      - path: Sources\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.inhlsv\n        CLANG_ENABLE_MODULES: \"$(inherited)\"\n        CLANG_MODULE_LSV: YES\n",
+    )
+    .unwrap();
+    let verdict_inh = crate::direct_macos::preflight::preflight_direct_macos_eligibility(
+        &repo_inh,
+        None,
+        "XcodeGenInheritedLsvApp",
+        ApplePlatform::IosSimulator,
+        "Debug",
+        "build",
+        false,
+        false,
+        false,
+        &[],
+    );
+    match verdict_inh {
+        crate::direct_macos::preflight::DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("CLANG_MODULE_LSV = YES"),
+                "evaluated CLANG_ENABLE_MODULES=$(inherited) must fail closed and report CLANG_MODULE_LSV = YES, got: {reason}"
+            );
+        }
+        other => panic!(
+            "expected Fallback for XcodeGen CLANG_ENABLE_MODULES=$(inherited) + CLANG_MODULE_LSV=YES, got {other:?}"
+        ),
+    }
+
+    // End-to-end XcodeGen `project.yml` regression: App Extension setting
+    // `ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR: $(inherited)` (or `""`) collapses to `""`
+    // in `SettingsStack`, which conflicts with the App Extension product-type default (`all`), so
+    // preflight must fail closed naming `ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR`.
+    let repo_ext_inh = td.path().join("XcodeGenExtIconInhApp");
+    std::fs::create_dir_all(repo_ext_inh.join("AppSrc")).unwrap();
+    std::fs::create_dir_all(repo_ext_inh.join("ExtSrc")).unwrap();
+    std::fs::write(
+        repo_ext_inh.join("AppSrc/App.swift"),
+        "@main struct HostApp { static func main() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_ext_inh.join("ExtSrc/Ext.swift"),
+        "public struct ExtMarker {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_ext_inh.join("project.yml"),
+        "name: XcodeGenExtIconInhApp\n\
+options:\n  bundleIdPrefix: com.example\n\
+targets:\n  HostApp:\n    type: application\n    platform: iOS\n    deploymentTarget: \"17.0\"\n    sources:\n      - path: AppSrc\n    dependencies:\n      - target: WidgetExt\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.host\n  WidgetExt:\n    type: app-extension\n    platform: iOS\n    deploymentTarget: \"17.0\"\n    sources:\n      - path: ExtSrc\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.host.widget\n        ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR: \"$(inherited)\"\n",
+    )
+    .unwrap();
+    let verdict_ext = crate::direct_macos::preflight::preflight_direct_macos_eligibility(
+        &repo_ext_inh,
+        None,
+        "HostApp",
+        ApplePlatform::IosSimulator,
+        "Debug",
+        "build",
+        false,
+        false,
+        false,
+        &[],
+    );
+    match verdict_ext {
+        crate::direct_macos::preflight::DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR"),
+                "evaluated $(inherited) standalone icon behavior on app-extension must fail closed, got: {reason}"
+            );
+        }
+        other => panic!(
+            "expected Fallback for app-extension ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR=$(inherited), got {other:?}"
+        ),
+    }
+
+    // Evaluated `CLANG_ADDRESS_SANITIZER = ""` (from `$(inherited)`) while
+    // `ENABLE_ADDRESS_SANITIZER = YES` MUST stay active (fail closed).
+    let asan_inh = target(&[
+        ("ENABLE_ADDRESS_SANITIZER", "YES"),
+        ("CLANG_ADDRESS_SANITIZER", ""),
+        ("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW", "YES"),
+    ]);
+    assert!(
+        unmodeled_settings(&asan_inh)
+            .iter()
+            .any(|(k, _)| k == "CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW"),
+        "CLANG_ADDRESS_SANITIZER=\"\" with ENABLE_ADDRESS_SANITIZER=YES must keep ASan sub-option active"
+    );
+}
+
+#[test]
+fn clang_modules_autolink_and_standalone_icon_and_odr_eligibility_parity() {
+    let all_issues = |t: &ResolvedPbxTarget, p: ApplePlatform| -> Vec<String> {
+        let mut out: Vec<String> = unmodeled_settings_for_platform(t, p)
+            .into_iter()
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect();
+        out.extend(platform_inputs([t], p).into_iter().map(|u| u.item));
+        out
+    };
+
+    // wikipedia-ios pattern: CLANG_MODULES_AUTOLINK = NO with modules enabled is modeled.
+    let wiki = target(&[
+        ("CLANG_ENABLE_MODULES", "YES"),
+        ("CLANG_MODULES_AUTOLINK", "NO"),
+    ]);
+    assert!(
+        all_issues(&wiki, ApplePlatform::IosSimulator).is_empty(),
+        "expected CLANG_MODULES_AUTOLINK=NO to be eligible: {:?}",
+        all_issues(&wiki, ApplePlatform::IosSimulator)
+    );
+
+    // Invalid / unresolved CLANG_MODULES_AUTOLINK fails closed via Owner::Clang issues.
+    for bad in ["maybe", "$(UNRESOLVED)"] {
+        let t = target(&[
+            ("CLANG_ENABLE_MODULES", "YES"),
+            ("CLANG_MODULES_AUTOLINK", bad),
+        ]);
+        let issues = all_issues(&t, ApplePlatform::IosSimulator);
+        assert!(
+            issues
+                .iter()
+                .any(|s| s.starts_with("CLANG_MODULES_AUTOLINK =")),
+            "invalid CLANG_MODULES_AUTOLINK={bad:?} must fail closed: {issues:?}"
+        );
+    }
+
+    // IceCubesApp pattern: explicit ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR = all / none / default.
+    for valid in ["default", "all", "none"] {
+        let t = target(&[("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", valid)]);
+        let issues = all_issues(&t, ApplePlatform::IosSimulator);
+        assert!(
+            issues.is_empty(),
+            "valid ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR={valid:?} must be eligible: {issues:?}"
+        );
+    }
+    let bad_icon = target(&[("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", "invalid")]);
+    let bad_icon_issues = all_issues(&bad_icon, ApplePlatform::IosSimulator);
+    assert!(
+        bad_icon_issues
+            .iter()
+            .any(|s| s.starts_with("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR =")),
+        "unknown standalone icon behavior must fail closed: {bad_icon_issues:?}"
+    );
+
+    // Product-type defaults: App Clip (`none`) and iOS Application (`ENABLE_ON_DEMAND_RESOURCES =
+    // $(__IS_NOT_MACOS)` -> `YES`) are eligible without ODR tags, and an iOS Application whose
+    // `.xcassets` contains `on-demand-resource-tags` fails closed via the product-type default!
+    use crate::pbxproj_build::PbxResourceItem;
+    let td = tempfile::tempdir().unwrap();
+    let tagged_cat = td.path().join("Assets.xcassets");
+    let data_dir = tagged_cat.join("Level1.dataset");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        tagged_cat.join("Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("Contents.json"),
+        r#"{"data":[{"filename":"d.bin","idiom":"universal"}],"info":{"author":"xcode","version":1},"properties":{"on-demand-resource-tags":["level-1"]}}"#,
+    )
+    .unwrap();
+
+    let mut ios_app_tagged = target(&[]);
+    ios_app_tagged.product_type = "com.apple.product-type.application".into();
+    ios_app_tagged
+        .resources
+        .push(PbxResourceItem::XcAssets(tagged_cat.clone()));
+    assert!(
+        all_issues(&ios_app_tagged, ApplePlatform::Ios)
+            .iter()
+            .any(|s| s.starts_with("ENABLE_ON_DEMAND_RESOURCES =")),
+        "iOS app with ODR-tagged asset catalog must fail closed via product-type default ENABLE_ON_DEMAND_RESOURCES=YES"
+    );
+    // macOS application resolves `$(__IS_NOT_MACOS)` to `NO`, so ODR is disabled there.
+    assert!(
+        all_issues(&ios_app_tagged, ApplePlatform::MacOs).is_empty(),
+        "macOS app resolves ENABLE_ON_DEMAND_RESOURCES=$(__IS_NOT_MACOS) to NO"
+    );
+    // Explicitly disabling ODR on iOS allows the catalog.
+    let mut ios_app_odr_off = target(&[("ENABLE_ON_DEMAND_RESOURCES", "NO")]);
+    ios_app_odr_off.product_type = "com.apple.product-type.application".into();
+    ios_app_odr_off
+        .resources
+        .push(PbxResourceItem::XcAssets(tagged_cat.clone()));
+    assert!(all_issues(&ios_app_odr_off, ApplePlatform::Ios).is_empty());
+
+    // App Clip inherits `ENABLE_ON_DEMAND_RESOURCES = NO` and `STANDALONE_ICON_BEHAVIOR = none`.
+    // (Use `IosSimulator` because device App Clips separately report `app-clip-device`.)
+    let mut clip = target(&[]);
+    clip.product_type = "com.apple.product-type.application.on-demand-install-capable".into();
+    clip.resources.push(PbxResourceItem::XcAssets(tagged_cat));
+    assert!(
+        all_issues(&clip, ApplePlatform::IosSimulator).is_empty(),
+        "App Clip on simulator inherits ODR=NO and standalone_icon_behavior=none: {:?}",
+        all_issues(&clip, ApplePlatform::IosSimulator)
+    );
+}
+
+#[test]
+fn preflight_reports_all_unmodeled_settings_deterministically_without_truncating() {
+    use crate::direct_macos::preflight::{
+        format_unsupported_preflight_reason, preflight_direct_macos_eligibility,
+        DirectAutoPreflight,
+    };
+    use crate::unsupported::UnsupportedInput;
+
+    // 1. Single unique issue preserves exact historical format (no target parenthetical).
+    let single = vec![UnsupportedInput::new(
+        "unmodeled-setting",
+        Some("App"),
+        "GCC_STRICT_ALIASING = NO",
+    )];
+    assert_eq!(
+        format_unsupported_preflight_reason("unsupported direct-engine build rule", &single, false),
+        "unsupported direct-engine build rule [unmodeled-setting]: GCC_STRICT_ALIASING = NO"
+    );
+
+    // 2. Multiple issues across multiple targets are ALL reported, sorted deterministically,
+    //    with deduplicated sorted target lists.
+    let multi = vec![
+        UnsupportedInput::new(
+            "unmodeled-setting",
+            Some("TargetB"),
+            "GCC_STRICT_ALIASING = NO",
+        ),
+        UnsupportedInput::new(
+            "unmodeled-setting",
+            Some("TargetB"),
+            "CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO",
+        ),
+        UnsupportedInput::new(
+            "unmodeled-setting",
+            Some("TargetA"),
+            "CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO",
+        ),
+        UnsupportedInput::new(
+            "unmodeled-setting",
+            Some("TargetA"),
+            "CLANG_ENABLE_BOUNDS_ATTRIBUTES = YES",
+        ),
+    ];
+    let formatted =
+        format_unsupported_preflight_reason("unsupported direct-engine build rule", &multi, false);
+    assert_eq!(
+        formatted,
+        "unsupported direct-engine build rule \
+[unmodeled-setting]: CLANG_ENABLE_BOUNDS_ATTRIBUTES = YES (TargetA); \
+[unmodeled-setting]: CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO (TargetA, TargetB); \
+[unmodeled-setting]: GCC_STRICT_ALIASING = NO (TargetB)"
+    );
+
+    // 3. End-to-end preflight_direct_macos_eligibility reports ALL active unmodeled settings
+    //    and suppresses inactive conditional sanitizer settings.
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("MultiSettingApp");
+    std::fs::create_dir_all(repo.join("Sources")).unwrap();
+    std::fs::write(
+        repo.join("Sources/App.swift"),
+        "@main struct MultiSettingApp { static func main() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("project.yml"),
+        "name: MultiSettingApp\n\
+options:\n  bundleIdPrefix: com.example\n\
+targets:\n  MultiSettingApp:\n    type: application\n    platform: iOS\n    deploymentTarget: \"17.0\"\n    sources:\n      - path: Sources\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.multi\n        CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW: YES\n        CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY: YES\n        GCC_STRICT_ALIASING: NO\n        CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT: NO\n        CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT: YES\n        GCC_DYNAMIC_NO_PIC: YES\n        CLANG_ENABLE_BOUNDS_ATTRIBUTES: YES\n",
+    )
+    .unwrap();
+
+    let verdict = preflight_direct_macos_eligibility(
+        &repo,
+        None,
+        "MultiSettingApp",
+        ApplePlatform::IosSimulator,
+        "Debug",
+        "build",
+        false,
+        false,
+        false,
+        &[],
+    );
+    match verdict {
+        DirectAutoPreflight::Fallback { reason } => {
+            assert!(
+                reason.contains("GCC_DYNAMIC_NO_PIC = YES"),
+                "missing GCC_DYNAMIC_NO_PIC in {reason}"
+            );
+            assert!(
+                reason.contains("CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = YES"),
+                "missing fail-closed CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT = YES in {reason}"
+            );
+            assert!(
+                reason.contains("CLANG_ENABLE_BOUNDS_ATTRIBUTES = YES"),
+                "missing CLANG_ENABLE_BOUNDS_ATTRIBUTES in {reason}"
+            );
+            assert!(
+                !reason.contains("GCC_STRICT_ALIASING"),
+                "modeled GCC_STRICT_ALIASING = NO must not be reported: {reason}"
+            );
+            assert!(
+                !reason.contains("CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT"),
+                "modeled CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT = NO must not be reported: {reason}"
+            );
+            assert!(
+                !reason.contains("CLANG_ADDRESS_SANITIZER_CONTAINER_OVERFLOW"),
+                "inactive conditional sanitizer setting must not be reported: {reason}"
+            );
+            assert!(
+                !reason.contains("CLANG_UNDEFINED_BEHAVIOR_SANITIZER_NULLABILITY"),
+                "inactive conditional UBSan setting must not be reported: {reason}"
+            );
+        }
+        other => panic!("expected Fallback listing all 3 active settings, got {other:?}"),
     }
 }

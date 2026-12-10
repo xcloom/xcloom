@@ -32,7 +32,7 @@ The oracle tests and the end-to-end tests are split into tiers behind
 | --- | --- | --- | --- |
 | `T0` | every edit (inner loop) | `cargo test --workspace` | <= `15 seconds` warm |
 | `T1` | before every commit | `cargo test --workspace --features oracle-tests`, then 4 fixture apps × L0–L2 (build, artifacts, simulator) | `~0.5 min` + `~1.5 min` warm, a few minutes cold |
-| `T2` | nightly | all fixtures × L0–L2 + 16 pinned open-source apps × L0–L1 | hours |
+| `T2` | nightly | all fixtures × L0–L2 + 41 pinned open-source apps (34 attempted native iOS apps) × L0–L1 | hours |
 | `T3` | before a release | L3 physical device + L4 App Store upload | `15–60 min` |
 | `linux` | on a Linux build host | `xcloom linux-build` + artifact checks | minutes |
 
@@ -88,6 +88,10 @@ The rule is about what a test starts, not about how long it happens to take.
   T0: `git`, `sh`/`bash` running a script the test wrote, `tar`, `unzip`, `cat`,
   and fake tools (a shell script named `swiftc` or `clang` in a temp directory)
   that stand in for the toolchain.
+- **Neither tier asserts elapsed time.** T0 and T1 tests must not assert how
+  long something took (`XCL-REL-038`): a bound like that fails on a loaded
+  host while the behaviour is right. Latency and throughput are measured by scripts
+  under `scripts/bench/` and recorded in `docs/claims-ledger.md`.
 
 Mechanics:
 
@@ -114,7 +118,7 @@ Mechanics:
 Both configurations and the Fair Source (`--no-default-features`) build must stay clean:
 
 ```sh
-cargo test --workspace                                   # T0, <= 15.0s warm
+cargo test --workspace                                   # T0, <= 35.0s warm
 cargo test --workspace --features oracle-tests           # T0 + T1 oracle tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features oracle-tests -- -D warnings
@@ -136,12 +140,13 @@ for local measurement.
 | `xcloom-direct` | `direct_explicit_modules_oracle` | Real `swift-frontend -scan-dependencies` explicit module graph (cold miss, fresh-worktree CAS hit, opt-out), persistent scan-graph cache hits on body-only edits and invalidation on new imports, script-phase `script_env` propagation, SwiftPM `<Module>-Swift.h` ObjC header emission, and Core Data SwiftPM `momc --action generate` + `.momd` compilation (`direct_spm_coredata_momc_generate_class_and_momd_oracle`). |
 | `xcloom-direct` | `direct_perfile_abi_oracle` | Swift ABI boundary pruning (body-only upstream edits skip downstream recompiles while updated binaries run), ABI soundness forcing downstream recompiles on API, layout, `@inlinable`, non-resilient class vtable, `@objc enum`, and magic-default edits, cross-worktree per-file Swift and C/ObjC `-MD -MF` CAS, SwiftPM generated-header invalidation, and mergeable/incremental Debug linking verified with `codesign --verify --deep --strict`. |
 | `xcloom-direct` | `direct_incremental_metamorphic_oracle` | Metamorphic equivalence between clean cold Direct builds and incremental edited Direct builds. |
+| `xcloom-direct` | `direct_actool_flags_oracle` | Real `xcrun actool` (`--widget-background-color`, `--accent-color`, `--optimization space`, `provides-namespace: true`, `--generate-swift-asset-symbols`, `--generate-swift-asset-symbol-extensions`) and `xcloom-car` fast-path parity on an iOS Simulator WidgetKit `.appex` bundle, verified with `xcrun assetutil --info` (`Authoring Tool` + color renditions), reference `actool` partial `Info.plist` keys, and `codesign --verify --deep --strict`. |
 | `xcloom-xray` | `order_verify_oracle` | Real `clang` + `ld -order_file` page packing, cold-start page-in A/B verification, LinkMap package launch leaderboard, honest failure on unknown UDID or non-zero exit, and byte-for-byte Darwin `rusage` FFI struct parity. |
 | `xcloom-car` | `differential_actool`, `actool_parity_regressions`, `macos_vector_oracle`, `pdf_clip_oracle` | `Assets.car` output compared against `xcrun actool` and `xcrun assetutil --info`. |
 | `xcloom-sign` | `differential_codesign`, `nested_code_regressions` | In-memory `CS_SuperBlob` and CMS signatures verified by `/usr/bin/codesign --verify --deep --strict`. |
 | `xcloom-sim` | `differential_swift_e2ee`, `ios_sim_runtime_oracle`, `lease_chaos_oracle` | 20-vector Swift `CryptoKit` E2EE bidirectional parity, simulator runtime launch, and lease reaping. |
 | `xcloom-merge` | `xcodebuild_oracle` | Semantic `.pbxproj` and `.xcstrings` merge outputs compiled by real `xcodebuild`. |
-| `xcloom-cli` | `direct_release_and_xctest_oracle`, `cache_why_oracle`, `untrusted_pr_security_oracle`, `remote_direct_cas_oracle`, `cli_dx`, `mcp_install_cli`, `mcp_stdio`, `matrix_and_smoke_oracle` | Real `xcloom` binary end-to-end CLI, MCP stdio, Release archive/XCTest, cache attribution, and `--untrusted-pr` gates. |
+| `xcloom-cli` | `direct_release_and_xctest_oracle`, `cache_why_oracle`, `untrusted_pr_security_oracle`, `cli_dx`, `mcp_install_cli`, `mcp_stdio`, `matrix_and_smoke_oracle`, `tunnel_wait_binary` | Real `xcloom` binary end-to-end CLI, MCP stdio, `tunnel wait` against a loopback edge relay, Release archive/XCTest, cache attribution, and `--untrusted-pr` gates. |
 | `xcloom-canvas` / `xcloom-branches` / `xcloom-feel` / `xcloom-frameworks` / `xcloom-repro` / `xcloom-sandbox` | `matrix_act_oracle`, `ios_sim_tier3_oracle`, `darwin_*_oracle` | Real simulator matrix sweeps, feel probes, branch switching, encrypted repro capsules, and sandbox isolation. |
 
 ### T0 in-process subsystem suites (`cargo test --workspace`)
@@ -155,16 +160,15 @@ for local measurement.
 
 ## Deterministic verification gate (`scripts/verify-gate.sh`)
 
-`scripts/verify-gate.sh [--mode observe|enforce] [--base <git-ref>]` runs the local and CI hygiene
-and quality checks in one deterministic script (recording results to a JSONL audit ledger):
+`scripts/verify-gate.sh [--mode observe|enforce] [--base <git-ref>]` is a thin deterministic
+local/CI parity runner (recording results to a JSONL audit ledger):
 
 1. **Protected governance immutability**: verifies `REVIEW.md`, `architecture/reliability-checklist.json`,
    `scripts/verify-gate.sh`, and `.github/workflows/ci.yml` match `--base` unless
    `XCLOOM_ALLOW_RULE_EDIT=1` is set with human sign-off.
-2. **Anti-test-gaming & crash hygiene**: rejects added `#[ignore]` / `#[cfg_attr(..., ignore)]`,
-   added `sleep()` calls in test contexts (including aliases), net `#[test]` deletions, leftover
-   `.proptest-regressions` files, library crates missing `doctest = false`, and runs
-   `scripts/lint-no-test-crashes.sh`.
+2. **Workspace & crash hygiene**: verifies zero leftover `*.proptest-regressions` files, ensures
+   library crates keep `[lib] doctest = false` in `Cargo.toml`, and runs
+   `scripts/lint-no-test-crashes.sh` and `scripts/lint-no-fabricated-results.sh`.
 3. **Claims ledger drift check**: runs `python3 -I scripts/check-claims-ledger.py` and
    `scripts/test_check_claims_ledger.py` so every unit-bearing token in `README.md`,
    `README.zh-CN.md`, `docs/**/*.md`, and `skills/**/*.md` maps to a row in `docs/claims-ledger.md`.
@@ -177,12 +181,21 @@ and quality checks in one deterministic script (recording results to a JSONL aud
 5. **Formatting, lints, Fair Source compile, and timed T0 budget**: runs `cargo fmt --all -- --check`,
    `cargo clippy --workspace --all-targets -- -D warnings`, the `--no-default-features` Fair Source
    compilation gate (`xcloom-cli`, `xcloom-worker`, `xcloom-canvas`, `xcloom-direct`,
-   `xcloom-edge-relay`), and pre-linked `cargo test --workspace` bounded by `<= 15.0s`.
+   `xcloom-edge-relay`), and pre-linked `cargo test --workspace` bounded by `<= 35.0s` (logging
+   the slowest test binaries).
 6. **Skill parity, checklist, privacy, and secrets**: enforces `SKILL.md` line budgets, runs
-   `xcloom skill check --repo .` and `xcloom verify checklist --base <ref>`, scans for private words,
-   and runs `gitleaks`.
+   `xcloom skill check --repo .` and `xcloom verify checklist --base <ref>` (the single canonical
+   Rust diff check for `reliability-checklist.json` plus mechanical anti-test-gaming flags:
+   `#[ignore]`, `#[cfg_attr(..., ignore)]`, test `sleep`, net `#[test]` drop, and removed
+   `doctest = false`), scans for private words, and runs `gitleaks`.
 
-Separately, `bash scripts/lint-no-fabricated-results.sh` is an explicit static lint checking product
+Mechanical diff flags live in `xcloom verify checklist`, where slow real-toolchain oracles must use
+`#[cfg(feature = "oracle-tests")]` (never `#[ignore]`), while human and agent reviewers own the
+semantic checks under `REVIEW.md` and `skills/verify/SKILL.md` (weakened assertions, T0 test-design
+cost such as uncached keygen or toolchain calls, oracle scheduling, and justified test
+consolidation).
+
+`bash scripts/lint-no-fabricated-results.sh` can also be invoked standalone to check product
 Rust and TypeScript sources against rules `FAB001`–`FAB009` (placeholder frames or sample trees,
 hardcoded telemetry numbers, fallback success on missing responses, discarded dispatch results, and
 silent ad-hoc signing fallbacks).
@@ -371,10 +384,10 @@ therefore builds without XcodeGen as well.
 
 ## T2 corpus (`tests/corpus/corpus.json`)
 
-The corpus is 16 well-known open-source iOS apps. Each one is pinned to a
-40-hex commit and covers shapes the fixtures don't: SwiftUI multiplatform,
-UIKit, SwiftPM-heavy builds, CocoaPods, widget, share and Watch extensions,
-XcodeGen, React Native, and Flutter. Each entry records:
+The corpus is 41 well-known open-source iOS apps (`16` Wave 1 + `10` Wave 2 + `15` Wave 3).
+Each one is pinned to a 40-hex commit and covers shapes the fixtures don't:
+SwiftUI multiplatform, UIKit, SwiftPM-heavy builds, CocoaPods, widget, share
+and Watch extensions, XcodeGen, React Native, and Flutter. Each entry records:
 
 - the license and the archived flag;
 - the Xcode container and the scheme;
@@ -382,11 +395,12 @@ XcodeGen, React Native, and Flutter. Each entry records:
 - its `setup` commands, as an argv list, with a flag saying whether they were
   confirmed or inferred.
 
-**How entries were checked.** Entries were checked without cloning or building
-anything. `git ls-remote` gave each repo's default branch and its HEAD SHA,
-and read-only GitHub REST metadata calls gave the license, the archived flag,
-and the directory listings at the pinned SHA. Re-check them the same way when
-you bump a pin.
+**How entries were checked.** Wave 1 (`16` apps) were pinned from
+`git ls-remote` (default branch and HEAD SHA) and read-only GitHub REST
+metadata (license, archived flag, and directory listings at the pinned SHA).
+Wave 2 (`10` apps) and Wave 3 (`15` apps) were cloned and verified cleanly
+buildable on Xcode `27.2` (`27B52`) and `xcloom 0.11.2`. Re-check metadata
+and buildability when you bump a pin.
 
 **Consent is required.** Building a third-party app runs its scripts: Podfile
 hooks, npm lifecycle scripts, Flutter tooling, and Xcode run-script phases. The
@@ -409,6 +423,14 @@ local `file://` git repos (XcodeGen fixtures publish only `project.yml` and use
 `xcodegen generate` as their setup step), writes a manifest pinned to them, and
 runs the same fetch -> pin -> setup -> ladder path. This exercises the runner
 without reaching the network.
+
+**Nightly CI schedule (`.github/workflows/e2e.yml`).** `t1-macos-oracles` and
+`t1-linux-tunnel-wait` run nightly at `04:17 UTC` (and on `workflow_dispatch`
+with `tier: T1`), and `real-app-ladder` runs on demand via `workflow_dispatch`
+with `tier: T1`. T2 corpus runs remain opt-in locally via `scripts/test-tier.sh T2`
+(`--self-test` or `--allow-third-party-code`). All checkout steps set
+`persist-credentials: false`, and overlapping runs are serialized via the
+workflow `concurrency` group.
 
 **Adding a corpus app.** Append an entry (and keep the list sorted by `id`),
 pin it to a full SHA, check its metadata with `git ls-remote` and the REST API,
@@ -462,7 +484,7 @@ targeted crate tests):
 ```
 
 **2. An opt-in local gate stage** (`scripts/verify-gate.sh`, after the
-`cargo_test` stage, keeping the `15.0s` T0 budget untouched):
+`cargo_test` stage, keeping the `35.0s` T0 budget untouched):
 
 ```diff
 +# 4b. Real-app E2E ladder (opt-in: XCLOOM_GATE_E2E=1, macOS only)

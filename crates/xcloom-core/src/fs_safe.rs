@@ -1,13 +1,18 @@
 //! Canonical OS filesystem safety primitives shared across XCLoom crates.
 //!
 //! Centralizes symlink rejection, root-confined path joining, canonical prefix resolution for
-//! not-yet-created paths, atomic byte writes, APFS CoW clone-or-copy, and owner-safe `mtime`
-//! updates so higher layers never duplicate subtle POSIX/macOS edge cases.
+//! not-yet-created paths, atomic byte writes, APFS CoW clone-or-copy, owner-safe `mtime`
+//! updates, and EINTR-safe advisory file locking ([`LockedFile`] + `lock_file_*`/`unlock_file`)
+//! so higher layers never duplicate subtle POSIX/macOS edge cases.
+//!
+//! All workspace advisory file locks route through this module and explicitly unlock on drop; the
+//! sole intentional exception that drops a locked [`File`] without calling [`unlock_file`] is
+//! `process_guard::spec::acquire_watchdog_flock` (see [`unlock_file`]).
 
 use anyhow::{bail, Context, Result};
 use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -350,6 +355,81 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Write `bytes` to `path` with mode `0600` (on Unix) via a sibling `NamedTempFile`, `fsync`,
+/// atomic rename, and parent-directory `fsync`. Creates missing parent directories and refuses
+/// symlink targets.
+pub fn write_private_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    if let Ok(sm) = fs::symlink_metadata(path)
+        && sm.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to overwrite symlinked {label} '{}'",
+            path.display()
+        );
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp {label} in '{}'", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    sync_to_disk(tmp.as_file())
+        .with_context(|| format!("fsyncing {label} for '{}'", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("renaming {label} to '{}'", path.display()))?;
+    if let Ok(df) = File::open(parent) {
+        let _ = sync_to_disk(&df);
+    }
+    Ok(())
+}
+
+/// Serialize `val` as pretty JSON with a trailing newline and persist it atomically with `0600`
+/// permissions and `fsync` via [`write_private_bytes_atomic`].
+pub fn write_private_json_atomic_fsync(
+    path: &Path,
+    val: &impl serde::Serialize,
+    label: &str,
+) -> Result<()> {
+    let mut body = serde_json::to_vec_pretty(val)?;
+    body.push(b'\n');
+    write_private_bytes_atomic(path, &body, label)
+}
+
+/// Create a brand-new regular file at `path` (never following symlinks, refusing pre-existing
+/// entries) with `O_NOFOLLOW | O_CLOEXEC` and Unix permission `mode`, writing `bytes` atomically
+/// with cleanup on write error.
+pub fn create_new_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("creating private file '{}'", path.display()))?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err).with_context(|| format!("writing private file '{}'", path.display()));
+    }
+    Ok(())
+}
+
 /// Clone a regular file via macOS APFS `clonefile(2)` returning `Ok(true)` on a CoW hit, or fall
 /// back to a regular-file copy (preserving file permissions) returning `Ok(false)`.
 ///
@@ -555,7 +635,8 @@ pub fn write_repo_backup(repo_root: &Path, target: &Path, original: &[u8]) -> Re
 
     for _ in 0..16 {
         let mut nonce = [0u8; 6];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut nonce)
+            .expect("OS CSPRNG failed");
         let cand = canon_backups.join(format!("{rel_slug}.xcloom-backup-{}", hex::encode(nonce)));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -632,6 +713,412 @@ fn ensure_backups_gitignore(path: &Path) -> Result<()> {
         .and_then(|()| f.rewind())
         .and_then(|()| f.write_all(BACKUPS_GITIGNORE))
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Largest `.xcscheme` file XCLoom reads. Xcode writes a few KiB; anything past this is not a
+/// scheme Xcode produced and is rejected instead of read.
+pub const MAX_SCHEME_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Why [`read_bounded_regular_bytes`] refused to read a file.
+#[derive(Debug)]
+pub enum BoundedReadError {
+    /// The leaf entry is a symbolic link.
+    Symlink,
+    /// The leaf entry is a directory.
+    Directory,
+    /// The leaf entry is neither a regular file nor a directory (for example a FIFO or socket).
+    NotRegularFile,
+    /// The file size exceeds `limit` (`observed` is `Some` when reported by metadata up front).
+    TooLarge { observed: Option<u64>, limit: u64 },
+    /// The canonical path resolves outside `confine_root`.
+    OutsideRoot,
+    /// The entry changed type or `(dev, ino)` between metadata inspection and `open`.
+    ChangedDuringRead,
+    /// An OS I/O error inspecting, opening, or reading the file.
+    Io(io::Error),
+}
+
+impl BoundedReadError {
+    /// Format this refusal into a structured `anyhow::Error` for `kind` at `path`, optionally
+    /// naming `confine_root` for [`Self::OutsideRoot`], appending a policy context suffix, and
+    /// preserving any underlying `io::Error` in the chain.
+    pub fn into_anyhow(
+        self,
+        kind: &str,
+        path: &Path,
+        confine_root: Option<&Path>,
+        policy_context: Option<&str>,
+    ) -> anyhow::Error {
+        let suffix = match policy_context {
+            Some(ctx) if !ctx.is_empty() => format!(" {ctx}"),
+            _ => String::new(),
+        };
+        match self {
+            Self::Symlink => {
+                anyhow::anyhow!("refusing symlinked {kind} '{}'{}", path.display(), suffix)
+            }
+            Self::Directory | Self::NotRegularFile => {
+                anyhow::anyhow!("refusing non-regular {kind} '{}'{}", path.display(), suffix)
+            }
+            Self::TooLarge {
+                observed: Some(len),
+                limit,
+            } => anyhow::anyhow!(
+                "refusing oversized {kind} '{}' ({len} bytes > {limit}){suffix}",
+                path.display()
+            ),
+            Self::TooLarge {
+                observed: None,
+                limit,
+            } => anyhow::anyhow!(
+                "refusing oversized {kind} '{}' (> {limit} bytes){suffix}",
+                path.display()
+            ),
+            Self::OutsideRoot => match confine_root {
+                Some(root) => anyhow::anyhow!(
+                    "refusing {kind} '{}' outside confined root '{}'{suffix}",
+                    path.display(),
+                    root.display()
+                ),
+                None => anyhow::anyhow!(
+                    "refusing {kind} '{}' outside confined root{suffix}",
+                    path.display()
+                ),
+            },
+            Self::ChangedDuringRead => anyhow::anyhow!(
+                "refusing {kind} '{}' that changed while being read{suffix}",
+                path.display()
+            ),
+            Self::Io(e) => {
+                anyhow::Error::new(e).context(format!("reading {kind} '{}'", path.display()))
+            }
+        }
+    }
+
+    /// Short path-free refusal reason for diagnostic summaries such as scheme guard entries.
+    pub fn short_reason(&self) -> String {
+        match self {
+            Self::Symlink => "file is a symbolic link".to_string(),
+            Self::Directory | Self::NotRegularFile => "file is not a regular file".to_string(),
+            Self::TooLarge {
+                observed: Some(len),
+                limit,
+            } => format!("file is {len} bytes, over the {limit}-byte limit"),
+            Self::TooLarge {
+                observed: None,
+                limit,
+            } => format!("file is over the {limit}-byte limit"),
+            Self::OutsideRoot => "file lies outside the project root".to_string(),
+            Self::ChangedDuringRead => "file changed while it was being read".to_string(),
+            Self::Io(e) => format!("could not be read ({e})"),
+        }
+    }
+}
+
+/// Read at most `max_bytes` from a non-symlink regular file without following a leaf symlink or
+/// blocking on a FIFO.
+///
+/// Checks leaf `symlink_metadata`, rejects symlinks, directories and non-regular files, verifies
+/// canonical confinement strictly inside `confine_root` (normalizing an empty root to `"."` and
+/// running before the size check so out-of-root paths do not leak byte sizes), enforces
+/// `meta.len() <= max_bytes`, opens the file with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix,
+/// confirms the opened descriptor still names the same regular file (`(dev, ino)` on Unix), and
+/// caps the read at `max_bytes + 1` bytes.
+pub fn read_bounded_regular_bytes(
+    path: &Path,
+    max_bytes: u64,
+    confine_root: Option<&Path>,
+) -> std::result::Result<Vec<u8>, BoundedReadError> {
+    read_bounded_regular_bytes_with_metadata(path, max_bytes, confine_root).map(|(bytes, _)| bytes)
+}
+
+/// Open a non-symlink regular file confined inside `confine_root` (when given) without following
+/// a leaf symlink or blocking on a FIFO, confirming post-open `(dev, ino)` identity and enforcing
+/// an optional `max_bytes` upper bound.
+pub fn open_bounded_regular_file(
+    path: &Path,
+    max_bytes: Option<u64>,
+    confine_root: Option<&Path>,
+) -> std::result::Result<(File, fs::Metadata), BoundedReadError> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let meta = fs::symlink_metadata(path).map_err(BoundedReadError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(BoundedReadError::Symlink);
+    }
+    if meta.is_dir() {
+        return Err(BoundedReadError::Directory);
+    }
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    if let Some(root) = confine_root {
+        let effective_root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        let canon_root =
+            fs::canonicalize(effective_root).map_err(|_| BoundedReadError::OutsideRoot)?;
+        let canon_file = match fs::canonicalize(path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(BoundedReadError::ChangedDuringRead);
+            }
+            Err(e) => return Err(BoundedReadError::Io(e)),
+        };
+        if !canon_file.starts_with(&canon_root) || canon_file == canon_root {
+            return Err(BoundedReadError::OutsideRoot);
+        }
+        #[cfg(unix)]
+        {
+            let canon_meta = fs::symlink_metadata(&canon_file).map_err(BoundedReadError::Io)?;
+            if !canon_meta.is_file()
+                || (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino())
+            {
+                return Err(BoundedReadError::ChangedDuringRead);
+            }
+        }
+    }
+    if let Some(limit) = max_bytes
+        && meta.len() > limit
+    {
+        return Err(BoundedReadError::TooLarge {
+            observed: Some(meta.len()),
+            limit,
+        });
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let f = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => {
+            return Err(BoundedReadError::ChangedDuringRead);
+        }
+        Err(e) => return Err(BoundedReadError::Io(e)),
+    };
+    let opened = f.metadata().map_err(BoundedReadError::Io)?;
+    #[cfg(unix)]
+    let identity_ok = opened.is_file() && (opened.dev(), opened.ino()) == (meta.dev(), meta.ino());
+    #[cfg(not(unix))]
+    let identity_ok = opened.is_file();
+    if !identity_ok {
+        return Err(BoundedReadError::ChangedDuringRead);
+    }
+
+    Ok((f, opened))
+}
+
+/// Like [`read_bounded_regular_bytes`], also returning the verified `fstat` [`fs::Metadata`] of
+/// the exact file descriptor that was read so callers can record stat-hash stamps without a
+/// second disk read or check-then-read TOCTOU window.
+pub fn read_bounded_regular_bytes_with_metadata(
+    path: &Path,
+    max_bytes: u64,
+    confine_root: Option<&Path>,
+) -> std::result::Result<(Vec<u8>, fs::Metadata), BoundedReadError> {
+    use std::io::Read;
+
+    let (f, opened) = open_bounded_regular_file(path, Some(max_bytes), confine_root)?;
+    let mut bytes = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge {
+            observed: None,
+            limit: max_bytes,
+        });
+    }
+    Ok((bytes, opened))
+}
+
+/// Read up to `prefix_len` bytes from a non-symlink regular file without loading the whole file
+/// into memory. Rejects symlinks, FIFOs, devices, and directories.
+pub fn read_bounded_regular_prefix(
+    path: &Path,
+    prefix_len: usize,
+) -> std::result::Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let meta = fs::symlink_metadata(path).map_err(BoundedReadError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(BoundedReadError::Symlink);
+    }
+    if !meta.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let f = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => {
+            return Err(BoundedReadError::ChangedDuringRead);
+        }
+        Err(e) => return Err(BoundedReadError::Io(e)),
+    };
+    let opened = f.metadata().map_err(BoundedReadError::Io)?;
+    #[cfg(unix)]
+    let identity_ok = opened.is_file() && (opened.dev(), opened.ino()) == (meta.dev(), meta.ino());
+    #[cfg(not(unix))]
+    let identity_ok = opened.is_file();
+    if !identity_ok {
+        return Err(BoundedReadError::ChangedDuringRead);
+    }
+    let mut bytes = Vec::with_capacity(prefix_len.min(4096));
+    f.take(prefix_len as u64)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    Ok(bytes)
+}
+
+/// Acquire an exclusive advisory file lock via [`File::lock`], retrying on `EINTR`.
+pub fn lock_file_exclusive(file: &File) -> io::Result<()> {
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Acquire a shared advisory file lock via [`File::lock_shared`], retrying on `EINTR`.
+pub fn lock_file_shared(file: &File) -> io::Result<()> {
+    loop {
+        match file.lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Attempt a non-blocking exclusive advisory file lock via [`File::try_lock`], retrying on
+/// `EINTR`.
+///
+/// Returns `Ok(true)` when acquired, `Ok(false)` on contention ([`TryLockError::WouldBlock`]), or
+/// `Err(err)` on an underlying I/O error.
+pub fn try_lock_file_exclusive(file: &File) -> io::Result<bool> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+    }
+}
+
+/// Attempt a non-blocking shared advisory file lock via [`File::try_lock_shared`], retrying on
+/// `EINTR`.
+///
+/// Returns `Ok(true)` when acquired, `Ok(false)` on contention ([`TryLockError::WouldBlock`]), or
+/// `Err(err)` on an underlying I/O error.
+pub fn try_lock_file_shared(file: &File) -> io::Result<bool> {
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+    }
+}
+
+/// Explicitly release an advisory file lock via [`File::unlock`], retrying on `EINTR`.
+///
+/// Call this on every `Drop` and release path before dropping `File`: on Unix, closing an
+/// `O_CLOEXEC` descriptor alone leaves the open-file-description lock held until any concurrently
+/// `fork()`ed child reaches `exec()` or exits.
+///
+/// Intentional exception: `crate::process_guard::spec::acquire_watchdog_flock` returns a raw
+/// locked `File` that is shared with the detached parent-death watchdog over the same open file
+/// description so closing the parent's descriptor transfers continuous lock ownership to the
+/// watchdog without unlocking it.
+pub fn unlock_file(file: &File) {
+    while let Err(err) = file.unlock() {
+        if err.kind() != io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+}
+
+/// RAII guard holding an advisory file lock acquired via this module.
+///
+/// Explicitly calls [`unlock_file`] on [`Drop`] before closing the underlying [`File`], preventing
+/// Unix fork-window lock retention across pre-`exec()` child processes.
+#[derive(Debug)]
+pub struct LockedFile(File);
+
+impl LockedFile {
+    /// Acquire a blocking exclusive advisory lock on `file` (retrying `EINTR`).
+    pub fn lock_exclusive(file: File) -> io::Result<Self> {
+        lock_file_exclusive(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Acquire a blocking shared advisory lock on `file` (retrying `EINTR`).
+    pub fn lock_shared(file: File) -> io::Result<Self> {
+        lock_file_shared(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Attempt a non-blocking exclusive advisory lock on `file` (retrying `EINTR`).
+    ///
+    /// Returns `Ok(Some(guard))` when acquired, `Ok(None)` on contention
+    /// ([`TryLockError::WouldBlock`]), or `Err(err)` on an underlying I/O error.
+    pub fn try_lock_exclusive(file: File) -> io::Result<Option<Self>> {
+        if try_lock_file_exclusive(&file)? {
+            Ok(Some(Self(file)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Attempt a non-blocking shared advisory lock on `file` (retrying `EINTR`).
+    ///
+    /// Returns `Ok(Some(guard))` when acquired, `Ok(None)` on contention
+    /// ([`TryLockError::WouldBlock`]), or `Err(err)` on an underlying I/O error.
+    pub fn try_lock_shared(file: File) -> io::Result<Option<Self>> {
+        if try_lock_file_shared(&file)? {
+            Ok(Some(Self(file)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Wrap a `file` whose advisory lock was already acquired via `try_lock_file_*` or
+    /// `lock_file_*` so it is guaranteed to call [`unlock_file`] on drop.
+    pub fn from_locked(file: File) -> Self {
+        Self(file)
+    }
+
+    /// Borrow the locked [`File`].
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+
+    /// Mutably borrow the locked [`File`].
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        unlock_file(&self.0);
+    }
 }
 
 #[cfg(test)]

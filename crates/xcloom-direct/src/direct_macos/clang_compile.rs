@@ -1,7 +1,5 @@
 use super::*;
-use crate::pbxproj_build::{
-    display_rel, normalize_cache_key_arg_with_roots, unique_cache_tmp_path,
-};
+use crate::pbxproj_build::{display_rel, unique_cache_tmp_path};
 use crate::spm_graph::StatHashCache;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -125,45 +123,98 @@ pub(super) fn compute_c_file_cache_key_with_cas_roots_and_pods(
     cocoapods_state_digest: Option<[u8; 32]>,
 ) -> Result<String> {
     let rel = normalize_c_source_rel(src, source_root, cache_dir, global_cache_dir);
-    let mut h = Sha256::new();
-    h.update(b"xcloom-direct-clang-v3\0");
-    h.update(tc_domain);
-    h.update(rel.as_bytes());
-    h.update(b"\0");
-    let app_ext_api_only = flags.iter().any(|f| f == "-fapplication-extension");
-    h.update([u8::from(app_ext_api_only)]);
-    let lto_tag: u8 = if flags.iter().any(|f| f == "-flto=thin") {
-        1
-    } else if flags.iter().any(|f| f == "-flto=full" || f == "-flto") {
-        2
-    } else {
-        0
-    };
-    if lto_tag != 0 {
-        h.update(b"LTO\0");
-        h.update([lto_tag]);
-    }
-    for f in flags {
-        let norm = normalize_cache_key_arg_with_roots(f, source_root, repo_root);
-        h.update(norm.as_bytes());
-        h.update(b"\0");
-    }
-    h.update(hdr_fingerprint);
-    if let Some(sc) = stat_cache {
-        let (len, d) = sc.hash_file(src)?;
-        h.update(len.to_le_bytes());
-        h.update(d);
+    let (source_len, source_digest) = if let Some(sc) = stat_cache {
+        sc.hash_file(src)?
     } else {
         let src_bytes = fs::read(src).with_context(|| format!("reading {}", src.display()))?;
         let d: [u8; 32] = Sha256::digest(&src_bytes).into();
-        h.update((src_bytes.len() as u64).to_le_bytes());
-        h.update(d);
-    }
-    if let Some(cp_digest) = cocoapods_state_digest {
-        h.update(b"CP\0");
-        h.update(cp_digest);
-    }
-    Ok(hex::encode(h.finalize()))
+        (src_bytes.len() as u64, d)
+    };
+    let norm_roots = NormalizationRoots::for_cache_key(source_root, repo_root);
+    Ok(compute_clang_cache_key_pure(&ClangCacheKeyInput {
+        rel: &rel,
+        norm_roots: &norm_roots,
+        flags,
+        tc_domain,
+        hdr_fingerprint,
+        source_len,
+        source_digest: &source_digest,
+        cocoapods_state_digest,
+    }))
+}
+
+struct ClangBreakdownRecordContext<'a> {
+    target_name: &'a str,
+    src: &'a Path,
+    source_root: &'a Path,
+    repo_root: Option<&'a Path>,
+    work_root: Option<&'a Path>,
+    flags: &'a [String],
+    hdr_fingerprint: &'a [u8; 32],
+    key: Option<&'a str>,
+    outcome: ActionCacheOutcome,
+    precomputed_roots: Option<&'a NormalizationRoots>,
+}
+
+fn record_clang_action_breakdown(
+    rec: ClangBreakdownRecordContext<'_>,
+    ctx: &DirectBuildCtx<'_>,
+    tc_domain: &[u8; 32],
+) {
+    let rel = normalize_c_source_rel(
+        rec.src,
+        rec.source_root,
+        Some(ctx.cache_dir),
+        ctx.global_cache_dir,
+    );
+    let action_id = format!("clang:{}:{rel}", rec.target_name);
+    ctx.counters
+        .try_record_action_breakdown_with(&action_id, rec.outcome, || {
+            let Ok((source_len, source_digest)) = ctx.stat_cache.hash_file(rec.src) else {
+                return None;
+            };
+            let owned_roots;
+            let roots = match rec.precomputed_roots {
+                Some(r) => r,
+                None => {
+                    owned_roots = NormalizationRoots::from_roots(NormalizationRootPaths {
+                        source_root: Some(rec.source_root),
+                        repo_root: rec.repo_root,
+                        work_root: rec.work_root.or_else(|| ctx.work_root_from_mat_dir()),
+                        cache_dir: Some(ctx.cache_dir),
+                        global_cache_dir: ctx.global_cache_dir,
+                        mat_dir: ctx.mat_dir,
+                        shared_module_cache: Some(ctx.shared_module_cache),
+                    });
+                    &owned_roots
+                }
+            };
+            let digest = match rec.key {
+                Some(k) if !k.is_empty() => k.to_string(),
+                _ => compute_clang_cache_key_pure(&ClangCacheKeyInput {
+                    rel: &rel,
+                    norm_roots: roots,
+                    flags: rec.flags,
+                    tc_domain,
+                    hdr_fingerprint: rec.hdr_fingerprint,
+                    source_len,
+                    source_digest: &source_digest,
+                    cocoapods_state_digest: ctx.cocoapods_state_digest,
+                }),
+            };
+            Some(build_clang_action_breakdown(ClangBreakdownSpec {
+                target_name: rec.target_name,
+                rel: &rel,
+                source_digest,
+                hdr_fingerprint: *rec.hdr_fingerprint,
+                flags: rec.flags,
+                roots,
+                tool_ver: format_tool_ver_from_tc(ctx.tc, tc_domain),
+                cocoapods_state_digest: ctx.cocoapods_state_digest,
+                key: digest,
+                outcome: rec.outcome,
+            }))
+        });
 }
 
 pub(super) struct CCompileSpec<'a> {
@@ -220,7 +271,8 @@ fn is_c_depfile_eligible_source(src: &Path) -> bool {
     matches!(ext.as_str(), "c" | "m" | "cc" | "cpp" | "cxx" | "mm")
 }
 
-pub(super) fn compile_c_file_cached_direct(
+pub(super) fn compile_c_file_cached_direct_for_target(
+    target_name: &str,
     spec: &CCompileSpec<'_>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<PathBuf> {
@@ -292,6 +344,22 @@ pub(super) fn compile_c_file_cached_direct(
         )
     {
         counters.hit();
+        record_clang_action_breakdown(
+            ClangBreakdownRecordContext {
+                target_name,
+                src,
+                source_root,
+                repo_root: None,
+                work_root,
+                flags,
+                hdr_fingerprint,
+                key: None,
+                outcome: ActionCacheOutcome::Hit,
+                precomputed_roots: None,
+            },
+            ctx,
+            tc_domain,
+        );
         return Ok(hit_obj);
     }
 
@@ -311,6 +379,22 @@ pub(super) fn compile_c_file_cached_direct(
     if cas_hit_file(&cas_obj) {
         counters.hit();
         counters.record_diagnostics(&read_cached_sidecar_diagnostics(&cas_obj));
+        record_clang_action_breakdown(
+            ClangBreakdownRecordContext {
+                target_name,
+                src,
+                source_root,
+                repo_root: None,
+                work_root,
+                flags,
+                hdr_fingerprint,
+                key: Some(&key),
+                outcome: ActionCacheOutcome::Hit,
+                precomputed_roots: None,
+            },
+            ctx,
+            tc_domain,
+        );
         return Ok(cas_obj);
     }
     if let Some(gdir) = global_cache_dir {
@@ -333,11 +417,43 @@ pub(super) fn compile_c_file_cached_direct(
                 g_obj
             };
             counters.record_diagnostics(&read_cached_sidecar_diagnostics(&resolved));
+            record_clang_action_breakdown(
+                ClangBreakdownRecordContext {
+                    target_name,
+                    src,
+                    source_root,
+                    repo_root: None,
+                    work_root,
+                    flags,
+                    hdr_fingerprint,
+                    key: Some(&key),
+                    outcome: ActionCacheOutcome::Hit,
+                    precomputed_roots: None,
+                },
+                ctx,
+                tc_domain,
+            );
             return Ok(resolved);
         }
     }
     let unit_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("unit");
     counters.miss_clang(format!("Clang/ObjC '{unit_name}'"));
+    record_clang_action_breakdown(
+        ClangBreakdownRecordContext {
+            target_name,
+            src,
+            source_root,
+            repo_root: None,
+            work_root,
+            flags,
+            hdr_fingerprint,
+            key: Some(&key),
+            outcome: ActionCacheOutcome::Miss,
+            precomputed_roots: None,
+        },
+        ctx,
+        tc_domain,
+    );
     if use_perfile_dep {
         counters.perfile_o_misses.fetch_add(1, Ordering::Relaxed);
     }
@@ -346,26 +462,15 @@ pub(super) fn compile_c_file_cached_direct(
     if let Some(parent) = tmp.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut args = vec![
-        "-c".to_string(),
-        src.display().to_string(),
-        "-o".to_string(),
-        tmp.display().to_string(),
-    ];
-    if use_perfile_dep {
-        args.push("-MD".into());
-        args.push("-MF".into());
-        args.push(tmp_dep.display().to_string());
-    }
-    args.extend(flags.iter().cloned());
-    args.extend(unhashed_flags.iter().cloned());
-    if is_c_depfile_eligible_source(src)
-        && let Some(isp) = ctx.index_store_path
-        && !args.iter().any(|a| a == "-index-store-path")
-    {
-        args.push("-index-store-path".into());
-        args.push(isp.display().to_string());
-    }
+    let args = build_clang_single_file_argv_pure(
+        src,
+        &tmp,
+        use_perfile_dep.then_some(tmp_dep.as_path()),
+        flags,
+        unhashed_flags,
+        ctx.index_store_path,
+        is_c_depfile_eligible_source(src),
+    );
     let t_compile = Instant::now();
     let tool_out =
         match run_direct_tool_ctx_capture(&tc.clang_bin, &args, Some(source_root), ctx, "clang -c")
@@ -446,20 +551,34 @@ pub(super) fn clang_flags_all_include_dirs_absolute(flags: &[String]) -> bool {
     true
 }
 
+pub(super) struct BatchedClangSpec<'a> {
+    pub(super) target_name: &'a str,
+    pub(super) items: &'a [(PathBuf, Vec<String>)],
+    pub(super) source_root: &'a Path,
+    pub(super) repo_root: Option<&'a Path>,
+    pub(super) work_root: Option<&'a Path>,
+    pub(super) unhashed_flags: &'a [String],
+    pub(super) hdr_fingerprint: &'a [u8; 32],
+    pub(super) budget: &'a CoreBudget,
+}
+
 /// Compile a batch of C/C++/ObjC/Assembly files with local + optional global CAS lookup and
 /// multi-file `clang -c` batching (up to 8 files with identical flags and unique stems per spawn)
 /// for large targets such as 400-file C crypto libraries.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_c_files_batched_direct(
-    items: &[(PathBuf, Vec<String>)],
-    source_root: &Path,
-    repo_root: Option<&Path>,
-    work_root: Option<&Path>,
-    unhashed_flags: &[String],
-    hdr_fingerprint: &[u8; 32],
-    budget: &CoreBudget,
+    spec: &BatchedClangSpec<'_>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<Vec<PathBuf>> {
+    let BatchedClangSpec {
+        target_name,
+        items,
+        source_root,
+        repo_root,
+        work_root,
+        unhashed_flags,
+        hdr_fingerprint,
+        budget,
+    } = *spec;
     let tc_domain = ctx.tc_domain()?;
     let tc = ctx.tc;
     let cache_dir = ctx.cache_dir;
@@ -469,6 +588,15 @@ pub(super) fn compile_c_files_batched_direct(
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    let batch_norm_roots = NormalizationRoots::from_roots(NormalizationRootPaths {
+        source_root: Some(source_root),
+        repo_root,
+        work_root: work_root.or_else(|| ctx.work_root_from_mat_dir()),
+        cache_dir: Some(cache_dir),
+        global_cache_dir,
+        mat_dir: ctx.mat_dir,
+        shared_module_cache: Some(ctx.shared_module_cache),
+    });
     let normalizer = DepPathNormalizer::new(
         source_root,
         repo_root,
@@ -574,8 +702,40 @@ pub(super) fn compile_c_files_batched_direct(
         *total_by_flags.entry(flags.clone()).or_insert(0) += 1;
         if let Some(p) = hit {
             counters.hit();
+            record_clang_action_breakdown(
+                ClangBreakdownRecordContext {
+                    target_name,
+                    src: &src,
+                    source_root,
+                    repo_root,
+                    work_root,
+                    flags: &flags,
+                    hdr_fingerprint,
+                    key: (!key.is_empty()).then_some(key.as_str()),
+                    outcome: ActionCacheOutcome::Hit,
+                    precomputed_roots: Some(&batch_norm_roots),
+                },
+                ctx,
+                tc_domain,
+            );
             objs.push(p);
         } else {
+            record_clang_action_breakdown(
+                ClangBreakdownRecordContext {
+                    target_name,
+                    src: &src,
+                    source_root,
+                    repo_root,
+                    work_root,
+                    flags: &flags,
+                    hdr_fingerprint,
+                    key: Some(key.as_str()),
+                    outcome: ActionCacheOutcome::Miss,
+                    precomputed_roots: Some(&batch_norm_roots),
+                },
+                ctx,
+                tc_domain,
+            );
             misses.push((src, flags, key, pf_base));
         }
     }
@@ -668,26 +828,15 @@ pub(super) fn compile_c_files_batched_direct(
                         let cas_obj = clang_dir_ref.join(format!("{key}.o"));
                         let tmp = unique_cache_tmp_path(clang_dir_ref, key, "o");
                         let tmp_dep = unique_cache_tmp_path(clang_dir_ref, key, "d");
-                        let mut args = vec![
-                            "-c".to_string(),
-                            src.display().to_string(),
-                            "-o".to_string(),
-                            tmp.display().to_string(),
-                        ];
-                        if pf_base.is_some() {
-                            args.push("-MD".into());
-                            args.push("-MF".into());
-                            args.push(tmp_dep.display().to_string());
-                        }
-                        args.extend(flags.iter().cloned());
-                        args.extend(unhashed_flags.iter().cloned());
-                        if is_c_depfile_eligible_source(src)
-                            && let Some(isp) = ctx.index_store_path
-                            && !args.iter().any(|a| a == "-index-store-path")
-                        {
-                            args.push("-index-store-path".into());
-                            args.push(isp.display().to_string());
-                        }
+                        let args = build_clang_single_file_argv_pure(
+                            src,
+                            &tmp,
+                            pf_base.is_some().then_some(tmp_dep.as_path()),
+                            flags,
+                            unhashed_flags,
+                            ctx.index_store_path,
+                            is_c_depfile_eligible_source(src),
+                        );
                         let t_compile = Instant::now();
                         let tool_out = match run_direct_tool_ctx_capture(
                             &tc.clang_bin,

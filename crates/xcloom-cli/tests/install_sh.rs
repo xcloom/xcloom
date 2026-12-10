@@ -161,15 +161,15 @@ fn install_sh_installs_archive_whose_sha256_matches_checksums_txt() {
         msg.contains("doctor")
             && !msg.contains("License: Fair Source")
             && !msg.contains('\u{2014}')
-            && msg.contains("enabled by default")
-            && msg.contains("not sent on first run or in CI")
-            && msg.contains("xcloom telemetry off")
-            && msg.contains("DO_NOT_TRACK=1")
+            && msg.contains("off by default")
+            && msg.contains("opt-in")
+            && msg.contains("xcloom telemetry on")
+            && msg.contains("XCLOOM_TELEMETRY=1")
             && msg.contains("docs/telemetry.md")
             && msg.contains("export PATH=")
             && msg.contains(&format!("\"{}/xcloom\" init", sb.install_dir().display()))
             && msg.contains(&format!("\"{}/xcloom\" build", sb.install_dir().display())),
-        "expected next-step onboarding and opt-out telemetry notice:\n{msg}"
+        "expected next-step onboarding and opt-in telemetry notice:\n{msg}"
     );
     // The three next steps are doctor, init and build; skills come with `init`.
     assert!(!msg.contains("skill install"), "{msg}");
@@ -278,7 +278,7 @@ fn install_sh_installs_the_arm64_build_under_rosetta() {
     sb.set_rosetta(true);
     let archive = sb.publish_archive();
     sb.publish_checksums(&format!("{}  {ARCHIVE}\n", sha256_hex(&archive)));
-    // DO_NOT_TRACK turns telemetry off, so the installer does not say it is on.
+    // DO_NOT_TRACK hides the telemetry info line.
     let out = sb.run_with(
         &sb.base_url(),
         &[("SHELL", "/bin/bash"), ("DO_NOT_TRACK", "1")],
@@ -286,55 +286,28 @@ fn install_sh_installs_the_arm64_build_under_rosetta() {
     let msg = text(&out);
     assert!(out.status.success(), "install failed:\n{msg}");
     assert!(msg.contains("Rosetta") && msg.contains(TARGET), "{msg}");
-    assert!(!msg.contains("enabled by default"), "{msg}");
+    assert!(!msg.contains("Telemetry:"), "{msg}");
     assert!(msg.contains(">> ~/.bash_profile"), "{msg}");
     assert!(sb.install_dir().join("xcloom").is_file());
 }
 
 #[test]
 fn install_sh_prints_path_setup_for_the_users_shell() {
-    // zsh and bash PATH setup are asserted alongside the main and Rosetta installs above;
-    // run fish and already-on-PATH concurrently here to keep every shell branch covered
-    // without multiplying serialized macOS first-exec scans on fresh extracted binaries.
-    // The same runs cover the telemetry line: XCLOOM_NO_TELEMETRY=1 hides it, and `0` (as in
-    // the CLI) leaves telemetry on, so the line stays.
-    let sandboxes: Vec<Sandbox> = (0..2)
-        .map(|_| {
-            let sb = Sandbox::new("Darwin", "arm64");
-            let archive = sb.publish_archive();
-            sb.publish_checksums(&format!("{}  {ARCHIVE}\n", sha256_hex(&archive)));
-            sb
-        })
-        .collect();
-    let on_path_env = format!(
-        "{}:{}:/usr/bin:/bin",
-        sandboxes[1].install_dir().display(),
-        sandboxes[1].root.join("bin").display()
-    );
-    let runs: [(&Sandbox, Vec<(&str, &str)>); 2] = [
-        (
-            &sandboxes[0],
-            vec![
-                ("SHELL", "/opt/homebrew/bin/fish"),
-                ("XCLOOM_NO_TELEMETRY", "1"),
-            ],
-        ),
-        // Already on PATH: the short next steps with the bare command.
-        (
-            &sandboxes[1],
-            vec![("PATH", on_path_env.as_str()), ("DO_NOT_TRACK", "0")],
-        ),
-    ];
-    let outs: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = runs
-            .iter()
-            .map(|(sb, env)| s.spawn(move || text(&sb.run_with(&sb.base_url(), env))))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let [fish, on_path] = <[String; 2]>::try_from(outs).unwrap();
+    // zsh, bash, and already-on-PATH setup are asserted alongside the main, Rosetta, and
+    // bundled-runtime installs to keep every shell and telemetry branch covered without
+    // multiplying serialized macOS first-exec scans on fresh extracted binaries.
+    let sb = Sandbox::new("Darwin", "arm64");
+    let archive = sb.publish_archive();
+    sb.publish_checksums(&format!("{}  {ARCHIVE}\n", sha256_hex(&archive)));
+    let fish = text(&sb.run_with(
+        &sb.base_url(),
+        &[
+            ("SHELL", "/opt/homebrew/bin/fish"),
+            ("XCLOOM_NO_TELEMETRY", "1"),
+        ],
+    ));
 
-    let fish_dir = sandboxes[0].install_dir().display().to_string();
+    let fish_dir = sb.install_dir().display().to_string();
     assert!(
         fish.contains(&format!("fish_add_path \"{fish_dir}\"")),
         "{fish}"
@@ -342,6 +315,74 @@ fn install_sh_prints_path_setup_for_the_users_shell() {
     assert!(
         !fish.contains("export PATH="),
         "fish has no export:\n{fish}"
+    );
+    assert!(!fish.contains("Telemetry:"), "{fish}");
+}
+
+#[test]
+fn install_sh_installs_bundled_prebuilt_ios_runtime_when_present() {
+    static BUNDLED_ARCHIVE_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let archive_bytes = BUNDLED_ARCHIVE_BYTES.get_or_init(|| {
+        let stage = tempfile::tempdir().unwrap();
+        let stub = stage.path().join("xcloom");
+        fs::write(&stub, "#!/bin/sh\necho \"xcloom 0.0.0-test\"\n").unwrap();
+        make_executable(&stub);
+
+        let rt_dir = stage.path().join("runtime/ios");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::write(rt_dir.join("libXCLoomHotKernel.dylib"), b"KERNEL_PAYLOAD").unwrap();
+        fs::write(rt_dir.join("libXCLoomDevOverlay.dylib"), b"OVERLAY_PAYLOAD").unwrap();
+        fs::write(rt_dir.join("manifest.json"), b"{\"schema_version\":1}\n").unwrap();
+
+        let archive = stage.path().join(ARCHIVE);
+        let st = Command::new("tar")
+            .arg("-C")
+            .arg(stage.path())
+            .arg("-czf")
+            .arg(&archive)
+            .args([
+                "xcloom",
+                "runtime/ios/libXCLoomHotKernel.dylib",
+                "runtime/ios/libXCLoomDevOverlay.dylib",
+                "runtime/ios/manifest.json",
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        fs::read(&archive).unwrap()
+    });
+
+    let sb = Sandbox::new("Darwin", "arm64");
+    let archive = sb.release().join(ARCHIVE);
+    fs::write(&archive, archive_bytes).unwrap();
+    sb.publish_checksums(&format!("{}  {ARCHIVE}\n", sha256_hex(&archive)));
+
+    // Also exercise already-on-PATH + `DO_NOT_TRACK=0` (opt-in telemetry notice stays visible)
+    // in the same extracted-binary run to avoid an extra serialized macOS first-exec scan.
+    let on_path_env = format!(
+        "{}:{}:/usr/bin:/bin",
+        sb.install_dir().display(),
+        sb.root.join("bin").display()
+    );
+    let out = sb.run_with(
+        &sb.base_url(),
+        &[("PATH", on_path_env.as_str()), ("DO_NOT_TRACK", "0")],
+    );
+    let on_path = text(&out);
+    assert!(out.status.success(), "install failed:\n{on_path}");
+
+    let installed_rt = sb.root.join("home/.local/share/xcloom/runtime/ios");
+    assert_eq!(
+        fs::read(installed_rt.join("libXCLoomHotKernel.dylib")).unwrap(),
+        b"KERNEL_PAYLOAD"
+    );
+    assert_eq!(
+        fs::read(installed_rt.join("libXCLoomDevOverlay.dylib")).unwrap(),
+        b"OVERLAY_PAYLOAD"
+    );
+    assert_eq!(
+        fs::read(installed_rt.join("manifest.json")).unwrap(),
+        b"{\"schema_version\":1}\n"
     );
     assert!(!on_path.contains("not on your PATH"), "{on_path}");
     let next: Vec<&str> = on_path
@@ -360,6 +401,5 @@ fn install_sh_prints_path_setup_for_the_users_shell() {
         "{on_path}"
     );
     assert!(!on_path.contains("skill install"), "{on_path}");
-    assert!(!fish.contains("enabled by default"), "{fish}");
-    assert!(on_path.contains("enabled by default"), "{on_path}");
+    assert!(on_path.contains("off by default"), "{on_path}");
 }

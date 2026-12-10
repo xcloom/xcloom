@@ -1,5 +1,6 @@
 use super::*;
 use tempfile::TempDir;
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 fn sample_report(
     content_drawn: bool,
@@ -78,7 +79,7 @@ fn resolve_launch_plan_validates_flags_and_handles_explicit_launch_without_info_
         plist::Value::String("Sample".into()),
     );
     plist::Value::Dictionary(dict)
-        .to_file_binary(app.join("Info.plist"))
+        .write_binary_nosync(app.join("Info.plist"))
         .unwrap();
 
     // --clean-install without --install is rejected

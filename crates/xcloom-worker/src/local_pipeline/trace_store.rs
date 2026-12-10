@@ -309,6 +309,15 @@ pub fn build_trace_report_from_direct_result_with_scheme(
                 spm_cached,
             );
         }
+        if pt.scripts_ms > 0 {
+            pb.push(
+                "Run script phases",
+                "other",
+                &target,
+                pt.scripts_ms as f64,
+                false,
+            );
+        }
 
         let swift_cached = res.compiled_swift_targets == 0 && res.cached_swift_targets > 0;
         let compile_cat = if res.explicit_module_hits + res.explicit_module_misses > 0
@@ -359,6 +368,24 @@ pub fn build_trace_report_from_direct_result_with_scheme(
         }
         if pt.dsym_ms > 0 {
             pb.push("Generate dSYMs", "other", &target, pt.dsym_ms as f64, false);
+        }
+        if pt.finalize_ms > 0 {
+            pb.push(
+                "Finalize build",
+                "other",
+                &target,
+                pt.finalize_ms as f64,
+                false,
+            );
+        }
+        if pt.receipt_ms > 0 {
+            pb.push(
+                "Build receipt",
+                "other",
+                &target,
+                pt.receipt_ms as f64,
+                false,
+            );
         }
         if let Some(exp) = export_ms.filter(|&v| v.is_finite() && v > 0.0) {
             pb.push("Archive & pack IPA", "other", &target, exp, false);
@@ -657,11 +684,14 @@ mod tests {
             phase_timings_ms: MacosDirectPhaseTimingsMs {
                 plan_ms: 45,
                 spm_ms: 0,
+                scripts_ms: 0,
                 compile_ms: 1120,
                 assets_ms: 140,
                 link_ms: 360,
                 bundle_sign_ms: 185,
                 dsym_ms: 0,
+                finalize_ms: 0,
+                receipt_ms: 0,
             },
             cas_hits: 14,
             cas_misses: 2,
@@ -696,6 +726,14 @@ mod tests {
             used_global_cas_entries: Vec::new(),
             trace_spans: Vec::new(),
             perf_audit: Default::default(),
+            always_run_scripts: Vec::new(),
+            receipt_skip_reason: None,
+            receipt_skip_path: None,
+            action_key_breakdowns: Vec::new(),
+            action_breakdowns_truncated: 0,
+            variant_id: None,
+            transformed_swift_files: 0,
+            source_tagged_sites: 0,
         }
     }
 

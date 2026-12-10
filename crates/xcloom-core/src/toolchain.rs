@@ -1092,6 +1092,10 @@ pub struct SdkManifest {
     pub swift_interface_compiler_version: Option<String>,
     #[serde(default)]
     pub swift_concurrency_min_target: Option<String>,
+    #[serde(default)]
+    pub swift_os_runtime_min_target: Option<String>,
+    #[serde(default)]
+    pub swift_compat_not_needed_starting_in: BTreeMap<String, String>,
 }
 
 impl SdkManifest {
@@ -1117,10 +1121,13 @@ impl SdkManifest {
                 || resolved_sdk.join("SDKSettings.plist").is_file();
             let is_fresh = if has_live_sdk_settings {
                 let current_fp = compute_sdk_source_fingerprint(&resolved_sdk);
-                val.get("source_fingerprint")
-                    .and_then(|v| v.as_str())
-                    .map(|saved_fp| saved_fp == current_fp)
-                    .unwrap_or(false)
+                let schema_ok = val.get("schema_version").and_then(|v| v.as_u64()) == Some(2);
+                schema_ok
+                    && val
+                        .get("source_fingerprint")
+                        .and_then(|v| v.as_str())
+                        .map(|saved_fp| saved_fp == current_fp)
+                        .unwrap_or(false)
             } else {
                 true
             };
@@ -1140,6 +1147,10 @@ impl SdkManifest {
         let resolved_sdk = fs::canonicalize(sdk_dir).unwrap_or_else(|_| sdk_dir.to_path_buf());
         let mut json_val = serde_json::to_value(self)?;
         if let Some(obj) = json_val.as_object_mut() {
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::Number(2u64.into()),
+            );
             obj.insert(
                 "source_fingerprint".to_string(),
                 serde_json::Value::String(compute_sdk_source_fingerprint(&resolved_sdk)),
@@ -1293,6 +1304,28 @@ impl SdkManifest {
                     .and_then(|t| t.get("SwiftCompatibilityLibraryNotNeededStartingIn"))
                     .and_then(|m| json_str(m, "libswift_Concurrency.dylib"))
             });
+        let swift_os_runtime_min_target =
+            primary_target.and_then(|t| json_str(t, "SwiftOSRuntimeMinimumDeploymentTarget"));
+        let mut swift_compat_not_needed_starting_in: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(t) = primary_target {
+            if let Some(v) = json_str(t, "SwiftConcurrencyMinimumDeploymentTarget") {
+                swift_compat_not_needed_starting_in.insert("libswift_Concurrency.dylib".into(), v);
+            }
+            if let Some(v) = json_str(t, "SwiftSpanMinimumDeploymentTarget") {
+                swift_compat_not_needed_starting_in
+                    .insert("libswiftCompatibilitySpan.dylib".into(), v);
+            }
+            if let Some(map) = t
+                .get("SwiftCompatibilityLibraryNotNeededStartingIn")
+                .and_then(|v| v.as_object())
+            {
+                for (lib, ver_val) in map {
+                    if let Some(v) = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        swift_compat_not_needed_starting_in.insert(lib.clone(), v.to_string());
+                    }
+                }
+            }
+        }
 
         let sdk_build_version = dict_str(sys_ver_plist.as_ref(), "ProductBuildVersion")
             .or_else(|| concrete_plist_str(additional_info, "DTSDKBuild"))
@@ -1343,6 +1376,8 @@ impl SdkManifest {
             build_version_platform_id,
             swift_interface_compiler_version,
             swift_concurrency_min_target,
+            swift_os_runtime_min_target,
+            swift_compat_not_needed_starting_in,
         })
     }
 
@@ -1910,6 +1945,7 @@ fn extract_swiftinterface_compiler_version(header_text: &str) -> Option<String> 
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use xcloom_test_support::PlistWriteNoSyncExt;
 
     fn fast_proptest_config() -> ProptestConfig {
         ProptestConfig {
@@ -1941,7 +1977,7 @@ mod tests {
             plist::Value::String(build_ver.into()),
         );
         plist::Value::Dictionary(ver_dict)
-            .to_file_xml(contents.join("version.plist"))
+            .write_xml_nosync(contents.join("version.plist"))
             .unwrap();
 
         let mut info_dict = plist::Dictionary::new();
@@ -1954,7 +1990,7 @@ mod tests {
             plist::Value::String(short_ver.into()),
         );
         plist::Value::Dictionary(info_dict)
-            .to_file_xml(contents.join("Info.plist"))
+            .write_xml_nosync(contents.join("Info.plist"))
             .unwrap();
 
         app
@@ -2027,7 +2063,7 @@ mod tests {
         let mut info_dict = read_plist_dict_nonsymlink(&info_p).unwrap();
         info_dict.insert("DTXcode".into(), plist::Value::String("1620".into()));
         plist::Value::Dictionary(info_dict)
-            .to_file_xml(&info_p)
+            .write_xml_nosync(&info_p)
             .unwrap();
 
         let inst = XcodeInstall::from_app_bundle(&app).unwrap();
@@ -2381,7 +2417,7 @@ mod tests {
         let mut plat_info = plist::Dictionary::new();
         plat_info.insert("AdditionalInfo".into(), plist::Value::Dictionary(add_info));
         plist::Value::Dictionary(plat_info)
-            .to_file_xml(plat_dir.join("Info.plist"))
+            .write_xml_nosync(plat_dir.join("Info.plist"))
             .unwrap();
 
         let mut sys_ver = plist::Dictionary::new();
@@ -2391,7 +2427,7 @@ mod tests {
         );
         sys_ver.insert("ProductVersion".into(), plist::Value::String("27.2".into()));
         plist::Value::Dictionary(sys_ver)
-            .to_file_xml(
+            .write_xml_nosync(
                 sdk_dir
                     .join("System")
                     .join("Library")
@@ -2465,7 +2501,7 @@ mod tests {
             plist::Value::String("27C9100".into()),
         );
         plist::Value::Dictionary(gm_ver)
-            .to_file_xml(app.join("Contents").join("version.plist"))
+            .write_xml_nosync(app.join("Contents").join("version.plist"))
             .unwrap();
 
         let refreshed = SdkManifest::load_or_probe(&sdk_dir).unwrap();
@@ -2524,7 +2560,7 @@ mod tests {
             plist::Value::Dictionary(supported),
         );
         plist::Value::Dictionary(root)
-            .to_file_binary(sdk_dir.join("SDKSettings.plist"))
+            .write_binary_nosync(sdk_dir.join("SDKSettings.plist"))
             .unwrap();
 
         let m = SdkManifest::load_or_probe(&sdk_dir).unwrap();
@@ -2560,6 +2596,8 @@ mod tests {
             build_version_platform_id: 2,
             swift_interface_compiler_version: Some("6.4".into()),
             swift_concurrency_min_target: Some("15.0".into()),
+            swift_os_runtime_min_target: Some("12.2".into()),
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         };
 
         assert_eq!(m.resolve_deployment_target(None).unwrap(), "27.0");
@@ -2603,6 +2641,8 @@ mod tests {
             build_version_platform_id: 2,
             swift_interface_compiler_version: Some("6.4".into()),
             swift_concurrency_min_target: Some("15.0".into()),
+            swift_os_runtime_min_target: Some("12.2".into()),
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         };
 
         // Older Linux Swift 6.0.3 -> hard error
@@ -3007,6 +3047,78 @@ mod tests {
                 " /Library/Developer/CommandLineTools\n"
             ))),
             Some(PathBuf::from(COMMAND_LINE_TOOLS_DIR))
+        );
+    }
+
+    #[test]
+    fn sdk_manifest_probe_parses_swift_runtime_cutoffs_and_fails_closed_on_malformed_json() {
+        let td = tempfile::tempdir().unwrap();
+        let valid_sdk = td.path().join("iPhoneSimulator27.0.sdk");
+        fs::create_dir_all(&valid_sdk).unwrap();
+        fs::write(
+            valid_sdk.join("SDKSettings.json"),
+            r#"{
+  "CanonicalName": "iphonesimulator27.0",
+  "Version": "27.0",
+  "DefaultDeploymentTarget": "27.0",
+  "SupportedTargets": {
+    "iphonesimulator": {
+      "MinimumDeploymentTarget": "15.0",
+      "BuildVersionPlatformID": 7,
+      "SwiftOSRuntimeMinimumDeploymentTarget": "12.2",
+      "SwiftConcurrencyMinimumDeploymentTarget": "15.0",
+      "SwiftSpanMinimumDeploymentTarget": "26.0",
+      "SwiftCompatibilityLibraryNotNeededStartingIn": {
+        "libswiftCompatibilityPacks.dylib": "17.0",
+        "libswiftCompatibilitySpan.dylib": "26.1"
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let manifest = SdkManifest::probe(&valid_sdk).expect("valid SDKSettings.json must parse");
+        assert_eq!(manifest.platform, "iphonesimulator");
+        assert_eq!(
+            manifest.swift_os_runtime_min_target.as_deref(),
+            Some("12.2")
+        );
+        assert_eq!(
+            manifest.swift_concurrency_min_target.as_deref(),
+            Some("15.0")
+        );
+        assert_eq!(
+            manifest
+                .swift_compat_not_needed_starting_in
+                .get("libswift_Concurrency.dylib")
+                .map(String::as_str),
+            Some("15.0")
+        );
+        assert_eq!(
+            manifest
+                .swift_compat_not_needed_starting_in
+                .get("libswiftCompatibilityPacks.dylib")
+                .map(String::as_str),
+            Some("17.0")
+        );
+        assert_eq!(
+            manifest
+                .swift_compat_not_needed_starting_in
+                .get("libswiftCompatibilitySpan.dylib")
+                .map(String::as_str),
+            Some("26.1"),
+            "explicit SwiftCompatibilityLibraryNotNeededStartingIn entry must override fallback"
+        );
+
+        // Negative fixture: malformed SDKSettings.json must fail closed.
+        let bad_sdk = td.path().join("BadSDK.sdk");
+        fs::create_dir_all(&bad_sdk).unwrap();
+        fs::write(bad_sdk.join("SDKSettings.json"), "{ invalid json").unwrap();
+        let err = SdkManifest::probe(&bad_sdk).expect_err("malformed SDKSettings.json must fail");
+        assert!(
+            err.to_string().contains("SDKSettings.json"),
+            "error should identify SDKSettings.json, got: {err}"
         );
     }
 }

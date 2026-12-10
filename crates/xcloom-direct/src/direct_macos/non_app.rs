@@ -6,7 +6,7 @@ use crate::pbxproj_build::{
     PbxScriptStage, PbxSourceFile, ResolvedPbxTarget, SourceLanguage, PRODUCT_TYPE_RESOURCE_BUNDLE,
 };
 use crate::spm_macros::CompiledHostMacroPlugin;
-use crate::xcframework::{resolve_xcframework_slice, ResolvedXcFrameworkSlice};
+use crate::xcframework::{resolve_xcframework_slice_for_target, ResolvedXcFrameworkSlice};
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value as PlistValue};
 use rayon::prelude::*;
@@ -133,6 +133,70 @@ pub(super) fn dir_tree_stat_signature_excluding(
     }
 }
 
+/// Stat signature for a single signable code item returned by `xcloom_sign::code_items`:
+/// recurses for bundle directories and hashes the file's own metadata for standalone Mach-O files
+/// (e.g. `Frameworks/libfoo.dylib`, `Contents/Helpers/tool`, `Contents/MacOS/extra-bin`).
+fn stat_sig_for_code_item(item: &Path) -> DirTreeStatSig {
+    let Ok(meta) = fs::symlink_metadata(item) else {
+        return DirTreeStatSig::default();
+    };
+    if meta.file_type().is_dir() {
+        return dir_tree_stat_signature(item);
+    }
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|mt| mt.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let kind: u8 = if meta.file_type().is_symlink() {
+        b'L'
+    } else {
+        b'F'
+    };
+    #[cfg(unix)]
+    let (mtime_sec, mtime_nsec, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.mtime(), meta.mtime_nsec() as u32, meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (mtime_sec, mtime_nsec, ino) = {
+        let (sec, nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        (sec, nsec, 0u64)
+    };
+    let mut h = Sha256::new();
+    h.update(b"xcloom-code-item-stat-v1\0");
+    h.update([kind]);
+    h.update(meta.len().to_le_bytes());
+    h.update(mtime_sec.to_le_bytes());
+    h.update(mtime_nsec.to_le_bytes());
+    h.update(ino.to_le_bytes());
+    DirTreeStatSig {
+        count: 1,
+        max_ns: ns,
+        tree_sha256: h.finalize().into(),
+    }
+}
+
+/// Snapshot all nested signable code items inside `app_dir` (excluding `app_dir` itself) using
+/// `xcloom_sign::code_items`, covering `Frameworks`, `SharedFrameworks`, `PlugIns`, `Extensions`,
+/// `XPCServices`, `Helpers`, `Library`, `AppClips`, `Watch`, and standalone Mach-O executables.
+pub(super) fn snapshot_nested_code_items(app_dir: &Path) -> BTreeMap<PathBuf, DirTreeStatSig> {
+    xcloom_sign::code_items(app_dir)
+        .into_iter()
+        .filter(|p| p != app_dir)
+        .map(|p| {
+            let sig = stat_sig_for_code_item(&p);
+            (p, sig)
+        })
+        .collect()
+}
+
 /// Resolved dependency & compiler-flag inputs shared by app and non-app Xcode targets.
 pub(super) struct TargetCompileInputs {
     pub(super) target_spm_deps: Vec<BuiltDirectSpmTarget>,
@@ -155,15 +219,30 @@ pub(super) struct TargetCompileInputs {
     pub(super) device_families: Vec<String>,
 }
 
+pub(super) struct TargetCompileInputsRequest<'a> {
+    pub(super) target: &'a ResolvedPbxTarget,
+    pub(super) proj: &'a PbxProject,
+    pub(super) built_deps: &'a BTreeMap<String, BuiltDirectTarget>,
+    pub(super) spm_compiled: &'a CompiledSpmGraphOut,
+    pub(super) tc: &'a MacosDirectToolchain,
+    pub(super) arch: &'a str,
+    pub(super) flag_policy: Option<&'a crate::flag_policy::FlagPathPolicy>,
+    pub(super) source_packages_dirs: &'a [PathBuf],
+}
+
 pub(super) fn collect_target_compile_inputs(
-    target: &ResolvedPbxTarget,
-    proj: &PbxProject,
-    built_deps: &BTreeMap<String, BuiltDirectTarget>,
-    spm_compiled: &CompiledSpmGraphOut,
-    tc: &MacosDirectToolchain,
-    arch: &str,
-    flag_policy: Option<&crate::flag_policy::FlagPathPolicy>,
+    req: &TargetCompileInputsRequest<'_>,
 ) -> Result<TargetCompileInputs> {
+    let TargetCompileInputsRequest {
+        target,
+        proj,
+        built_deps,
+        spm_compiled,
+        tc,
+        arch,
+        flag_policy,
+        source_packages_dirs,
+    } = *req;
     let target_spm_deps =
         resolve_direct_spm_artifacts(&target.swift_package_products, spm_compiled)?;
     // Collect SwiftPM products from transitive non-appex Xcode target dependencies (e.g. an app
@@ -213,11 +292,76 @@ pub(super) fn collect_target_compile_inputs(
             .collect()
     };
 
+    let mut implicit_compile_spm_deps: Vec<BuiltDirectSpmTarget> = {
+        let mut all_prods = target.swift_package_products.clone();
+        for p in &transitive_spm_prods {
+            if !all_prods.contains(p) {
+                all_prods.push(p.clone());
+            }
+        }
+        let declared_keys: std::collections::BTreeSet<&str> = target_spm_deps
+            .iter()
+            .chain(transitive_dep_spm_deps.iter())
+            .map(|a| a.key.as_str())
+            .collect();
+        resolve_direct_spm_compile_only_artifacts(&all_prods, spm_compiled)
+            .into_iter()
+            .filter(|a| !declared_keys.contains(a.key.as_str()))
+            .collect()
+    };
+    let mut shared_graph_imported_spm_deps: Vec<BuiltDirectSpmTarget> = Vec::new();
+    {
+        let already_keys: std::collections::BTreeSet<String> = target_spm_deps
+            .iter()
+            .chain(transitive_dep_spm_deps.iter())
+            .chain(implicit_compile_spm_deps.iter())
+            .map(|a| a.key.clone())
+            .collect();
+        let needed_keys: std::collections::BTreeSet<String> =
+            spm_compiled.built_targets.keys().cloned().collect();
+        let matched = discover_shared_spm_import_keys_for_xcode_target(
+            &target.sources,
+            &proj.source_root,
+            &spm_compiled.graph,
+            &needed_keys,
+            &already_keys,
+            tc.platform,
+        );
+        let mut seen = already_keys;
+        let mut stack = matched;
+        while let Some(tk) = stack.pop() {
+            if !seen.insert(tk.clone()) {
+                continue;
+            }
+            if let Some(spec) = spm_compiled.graph.targets.get(&tk)
+                && spec.target_type != crate::spm_graph::SpmTargetType::Macro
+            {
+                for dk in spm_compiled.graph.compile_dep_keys(&tk) {
+                    if !seen.contains(dk) {
+                        stack.push(dk.to_string());
+                    }
+                }
+            }
+            if let Some(art) = spm_compiled.built_targets.get(&tk) {
+                shared_graph_imported_spm_deps.push(art.clone());
+            }
+        }
+    }
+    implicit_compile_spm_deps.extend(shared_graph_imported_spm_deps.iter().cloned());
+
     let mut resolved_xcframeworks: Vec<ResolvedXcFrameworkSlice> = Vec::new();
     for xcf_path in &target.xcframeworks {
-        resolved_xcframeworks.push(resolve_xcframework_slice(xcf_path, tc.platform, arch)?);
+        resolved_xcframeworks.push(resolve_xcframework_slice_for_target(
+            xcf_path,
+            tc.sdk_target(),
+            arch,
+        )?);
     }
-    for spm_art in target_spm_deps.iter().chain(transitive_dep_spm_deps.iter()) {
+    for spm_art in target_spm_deps
+        .iter()
+        .chain(transitive_dep_spm_deps.iter())
+        .chain(shared_graph_imported_spm_deps.iter())
+    {
         for xcf_slice in &spm_art.xcframeworks {
             if !resolved_xcframeworks
                 .iter()
@@ -229,7 +373,11 @@ pub(super) fn collect_target_compile_inputs(
     }
 
     let mut target_macro_plugins: Vec<CompiledHostMacroPlugin> = Vec::new();
-    for spm_art in target_spm_deps.iter().chain(transitive_dep_spm_deps.iter()) {
+    for spm_art in target_spm_deps
+        .iter()
+        .chain(transitive_dep_spm_deps.iter())
+        .chain(implicit_compile_spm_deps.iter())
+    {
         for mp in &spm_art.macro_plugins {
             if !target_macro_plugins
                 .iter()
@@ -243,17 +391,20 @@ pub(super) fn collect_target_compile_inputs(
     let mut effective_header_dirs: Vec<PathBuf> = target
         .header_search_dirs
         .iter()
-        .map(|hd| {
-            if crate::pbxproj_build::is_safe_sdk_usr_include_path(hd) {
-                hd.strip_prefix("/")
-                    .map(|rel| tc.sdk_path.join(rel))
-                    .unwrap_or_else(|_| hd.clone())
-            } else {
-                hd.clone()
-            }
+        .filter_map(|hd| {
+            crate::pbxproj_build::remap_header_search_dir(
+                hd,
+                &tc.sdk_path,
+                &proj.source_root,
+                source_packages_dirs,
+            )
         })
         .collect();
-    for spm_art in target_spm_deps.iter().chain(transitive_dep_spm_deps.iter()) {
+    for spm_art in target_spm_deps
+        .iter()
+        .chain(transitive_dep_spm_deps.iter())
+        .chain(implicit_compile_spm_deps.iter())
+    {
         if let Some(ref pub_hdr) = spm_art.public_headers_dir
             && !effective_header_dirs.contains(pub_hdr)
         {
@@ -337,7 +488,11 @@ pub(super) fn collect_target_compile_inputs(
         &mut dep_framework_dirs,
         &mut effective_header_dirs,
     );
-    for spm_art in target_spm_deps.iter().chain(transitive_dep_spm_deps.iter()) {
+    for spm_art in target_spm_deps
+        .iter()
+        .chain(transitive_dep_spm_deps.iter())
+        .chain(implicit_compile_spm_deps.iter())
+    {
         if spm_art.recompiled_this_build && spm_art.abi_pruned {
             has_recompiled_abi_pruned_dep = true;
         }
@@ -356,6 +511,24 @@ pub(super) fn collect_target_compile_inputs(
             && !dep_modulemaps.contains(mm)
         {
             dep_modulemaps.push(mm.clone());
+        }
+    }
+    for spm_art in &implicit_compile_spm_deps {
+        for xcf in &spm_art.xcframeworks {
+            if xcf.framework_name.is_some() && !dep_framework_dirs.contains(&xcf.slice_dir) {
+                dep_framework_dirs.push(xcf.slice_dir.clone());
+            }
+            if let Some(ref hd) = xcf.headers_dir
+                && !effective_header_dirs.contains(hd)
+            {
+                effective_header_dirs.push(hd.clone());
+            }
+            if xcf.framework_name.is_none()
+                && let Some(ref mm) = xcf.modulemap_path
+                && !dep_modulemaps.contains(mm)
+            {
+                dep_modulemaps.push(mm.clone());
+            }
         }
     }
     let provided_dep_mods = collect_provided_dep_module_names(&dep_framework_dirs, &dep_modulemaps);
@@ -395,9 +568,11 @@ pub(super) fn collect_target_compile_inputs(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct NonAppTargetBuildSpec<'a> {
     pub(super) target: &'a ResolvedPbxTarget,
     pub(super) proj: &'a PbxProject,
+    pub(super) resolved_project_path: &'a Path,
     pub(super) built_deps: &'a BTreeMap<String, BuiltDirectTarget>,
     pub(super) spm_compiled: &'a CompiledSpmGraphOut,
     pub(super) opts: &'a MacosDirectBuildOptions,
@@ -408,7 +583,7 @@ pub(super) struct NonAppTargetBuildSpec<'a> {
     pub(super) is_debug: bool,
     pub(super) state_root: &'a Path,
     pub(super) host_plugin_flags: &'a [String],
-    pub(super) jobs_override: usize,
+    pub(super) jobs_override: Option<usize>,
 }
 
 /// Whether a dependency target of an app or test build is built by
@@ -449,9 +624,9 @@ pub(super) fn build_dependency_target(
             ctx,
         )?
     } else if aggregate {
-        build_aggregate_target_direct(t, spec.proj, spec.opts, ctx)?
+        build_aggregate_target_direct(t, spec.proj, spec.resolved_project_path, spec.opts, ctx)?
     } else {
-        build_legacy_target_direct(t, spec.proj, spec.opts, ctx)?
+        build_legacy_target_direct(t, spec.proj, spec.resolved_project_path, spec.opts, ctx)?
     };
     ctx.counters.record_target_completed(Some(&t.name));
     Ok(out)
@@ -462,6 +637,7 @@ pub(super) fn build_dependency_target(
 pub(super) fn build_aggregate_target_direct(
     target: &ResolvedPbxTarget,
     proj: &PbxProject,
+    resolved_project_path: &Path,
     opts: &MacosDirectBuildOptions,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<(BuiltDirectTarget, MacosDirectPhaseTimingsMs)> {
@@ -483,6 +659,7 @@ pub(super) fn build_aggregate_target_direct(
         let env = ScriptPhaseEnv {
             target,
             source_root: &proj.source_root,
+            project_path: Some(resolved_project_path),
             target_work_dir: &target_work_dir,
             products_dir: &products_dir,
             bundle_dir: &target_work_dir,
@@ -501,7 +678,7 @@ pub(super) fn build_aggregate_target_direct(
         ] {
             let _ = run_trusted_shell_script_phases(&target.shell_script_phases, stage, &env, ctx)?;
         }
-        timings.compile_ms += t_scripts.elapsed().as_millis() as u64;
+        timings.scripts_ms += t_scripts.elapsed().as_millis() as u64;
     }
     Ok((
         BuiltDirectTarget {
@@ -510,71 +687,51 @@ pub(super) fn build_aggregate_target_direct(
             bundle_id: target.bundle_id.clone(),
             short_version: target.marketing_version.clone(),
             product_type: target.product_type.clone(),
-            link_path: None,
-            unstripped_macho_path: None,
-            swiftmodule_dir: None,
-            swiftmodule_abi_digest: None,
-            swiftmodule_abi_pruned: false,
-            swift_recompiled_this_build: false,
-            dynamic_export_digest: None,
-            is_mergeable: false,
-            public_header_dirs: Vec::new(),
-            compile_framework_dir: None,
-            modulemap_path: None,
-            framework_bundle: None,
-            appex_bundle: None,
-            resource_bundle: None,
-            bundle_digest: String::new(),
-            explicit_entitlements: None,
-            resolved_xcframeworks: Vec::new(),
-            has_cxx: false,
-            pre_signed: false,
-            embedded_profile_bundle_id: None,
-            hot_entry: None,
+            ..Default::default()
         },
         timings,
     ))
 }
 
-struct CompiledNonAppObjects {
-    extra_generated_swift: Vec<PathBuf>,
-    object_files: Vec<PathBuf>,
-    const_values_files: Vec<PathBuf>,
-    compiled_swift_sources: Vec<PathBuf>,
-    swift_compile_cwd: Option<PathBuf>,
-    swiftmodule_dir: Option<PathBuf>,
-    swiftmodule_abi_digest: Option<[u8; 32]>,
-    swiftmodule_abi_pruned: bool,
-    swift_recompiled_this_build: bool,
-    generated_hdr_dir: Option<PathBuf>,
-    compile_framework_dir: Option<PathBuf>,
-    modulemap_path: Option<PathBuf>,
-    swift_base_flags: Option<Vec<String>>,
-    swift_inc_dir: Option<PathBuf>,
-    swift_dep_search_args: Vec<String>,
-    swift_header_and_bridge_args: Vec<String>,
+pub(super) struct CompiledNonAppObjects {
+    pub(super) extra_generated_swift: Vec<PathBuf>,
+    pub(super) object_files: Vec<PathBuf>,
+    pub(super) const_values_files: Vec<PathBuf>,
+    pub(super) compiled_swift_sources: Vec<PathBuf>,
+    pub(super) swift_compile_cwd: Option<PathBuf>,
+    pub(super) swiftmodule_dir: Option<PathBuf>,
+    pub(super) swiftmodule_abi_digest: Option<[u8; 32]>,
+    pub(super) swiftmodule_abi_pruned: bool,
+    pub(super) swift_recompiled_this_build: bool,
+    pub(super) generated_hdr_dir: Option<PathBuf>,
+    pub(super) compile_framework_dir: Option<PathBuf>,
+    pub(super) modulemap_path: Option<PathBuf>,
+    pub(super) swift_base_flags: Option<Vec<String>>,
+    pub(super) swift_inc_dir: Option<PathBuf>,
+    pub(super) swift_dep_search_args: Vec<String>,
+    pub(super) swift_header_and_bridge_args: Vec<String>,
 }
 
-struct NonAppPhaseEnv<'a> {
-    spec: &'a NonAppTargetBuildSpec<'a>,
-    target_ctx: &'a DirectBuildCtx<'a>,
-    inputs: &'a TargetCompileInputs,
-    min_os: &'a str,
-    triple: &'a str,
-    is_appex: bool,
-    trusted_scripts: bool,
-    target_work_dir: &'a Path,
-    products_dir: &'a Path,
-    script_bundle_rel: &'a str,
-    script_bundle_dir: &'a Path,
-    script_bundle_id: &'a str,
-    bundle_state_path: &'a Path,
-    prev_bstate: &'a BundleIncrementalState,
-    swift_files: &'a [&'a PbxSourceFile],
-    target_has_cxx: bool,
+pub(super) struct NonAppPhaseEnv<'a> {
+    pub(super) spec: &'a NonAppTargetBuildSpec<'a>,
+    pub(super) target_ctx: &'a DirectBuildCtx<'a>,
+    pub(super) inputs: &'a TargetCompileInputs,
+    pub(super) min_os: &'a str,
+    pub(super) triple: &'a str,
+    pub(super) is_appex: bool,
+    pub(super) trusted_scripts: bool,
+    pub(super) target_work_dir: &'a Path,
+    pub(super) products_dir: &'a Path,
+    pub(super) script_bundle_rel: &'a str,
+    pub(super) script_bundle_dir: &'a Path,
+    pub(super) script_bundle_id: &'a str,
+    pub(super) bundle_state_path: &'a Path,
+    pub(super) prev_bstate: &'a BundleIncrementalState,
+    pub(super) swift_files: &'a [&'a PbxSourceFile],
+    pub(super) target_has_cxx: bool,
 }
 
-fn compile_non_app_target_objects(
+pub(super) fn compile_non_app_target_objects(
     env: &NonAppPhaseEnv<'_>,
     timings: &mut MacosDirectPhaseTimingsMs,
 ) -> Result<CompiledNonAppObjects> {
@@ -585,8 +742,7 @@ fn compile_non_app_target_objects(
     let inputs = env.inputs;
 
     if let Some(precomp) = spec.spm_compiled.precompiled_pbx.get(&target.id) {
-        timings.compile_ms += precomp.compile_ms;
-        timings.assets_ms += precomp.assets_ms;
+        // Phase-2 sweep-line attribution already accounted for precompiled targets; do not double-count.
         return Ok(CompiledNonAppObjects {
             extra_generated_swift: precomp.extra_generated_swift.clone(),
             object_files: precomp.object_files.clone(),
@@ -627,12 +783,14 @@ fn compile_non_app_target_objects(
     let mut swift_header_and_bridge_args: Vec<String> = Vec::new();
 
     if env.trusted_scripts && !target.shell_script_phases.is_empty() {
+        let t_pre_scripts = Instant::now();
         let pre_out = run_trusted_shell_script_phases(
             &target.shell_script_phases,
             PbxScriptStage::PreCompile,
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: env.script_bundle_dir,
@@ -645,6 +803,7 @@ fn compile_non_app_target_objects(
             },
             env.target_ctx,
         )?;
+        timings.scripts_ms += t_pre_scripts.elapsed().as_millis() as u64;
         for gen_sf in pre_out.output_swift_files {
             if !env.swift_files.iter().any(|s| s.path == gen_sf)
                 && !extra_generated_swift.contains(&gen_sf)
@@ -658,8 +817,6 @@ fn compile_non_app_target_objects(
     if !catalogs.is_empty() {
         let t_assets = Instant::now();
         let app_icon = resolve_target_app_icon_name(target, &catalogs);
-        let (include_all_app_icons, alternate_app_icon_names) =
-            resolve_target_alternate_app_icons(target, &catalogs);
         let accent = target
             .build_settings
             .get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
@@ -671,7 +828,8 @@ fn compile_non_app_target_objects(
             .map(String::as_str)
             .filter(|s| !s.is_empty());
         let asset_optimization = resolve_asset_catalog_optimization(&target.build_settings);
-        let act = compile_xcassets_actool_cached_with_alternate_icons(
+        let act = compile_target_xcassets_actool_cached(
+            target,
             &ActoolRequest {
                 catalogs: &catalogs,
                 source_root: &proj.source_root,
@@ -683,10 +841,10 @@ fn compile_non_app_target_objects(
                 device_families: &inputs.device_families,
                 dev_lang: &inputs.dev_lang,
                 generate_swift_asset_symbols: target_generates_swift_asset_symbols(target),
+                generate_swift_asset_symbol_extensions:
+                    target_generates_swift_asset_symbol_extensions(target),
                 asset_optimization,
             },
-            include_all_app_icons,
-            &alternate_app_icon_names,
             env.target_ctx,
         )?;
         if let Some(sym) = act.generated_symbols_swift {
@@ -765,10 +923,12 @@ fn compile_non_app_target_objects(
 
     let mut own_gen_hdr_dirs = model_gen.objc_header_dirs.clone();
     if env.trusted_scripts && !target.build_rules.is_empty() {
+        let t_rules = Instant::now();
         let rule_out = run_custom_pbx_build_rules_cached(
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: env.script_bundle_dir,
@@ -781,6 +941,7 @@ fn compile_non_app_target_objects(
             },
             env.target_ctx,
         )?;
+        timings.scripts_ms += t_rules.elapsed().as_millis() as u64;
         for sf in rule_out.swift_files {
             if !extra_generated_swift.contains(&sf) {
                 extra_generated_swift.push(sf);
@@ -806,7 +967,9 @@ fn compile_non_app_target_objects(
 
     let (emit_debug_info, _want_dsym) =
         crate::pbxproj_build::debug_info_mode(target, spec.is_debug);
-    let is_lib = !env.is_appex;
+    let is_lib = !env.is_appex
+        && target.product_type != "com.apple.product-type.application"
+        && !target.is_watch_app();
 
     let objc_header_name = resolve_swift_objc_header_name(
         target,
@@ -827,6 +990,24 @@ fn compile_non_app_target_objects(
     let t_compile = Instant::now();
 
     if !env.swift_files.is_empty() || !extra_generated_swift.is_empty() {
+        apply_pbx_resource_hot_routing(
+            ResourceHotGateInputs {
+                is_debug: spec.is_debug,
+                explicit_hot_ready: spec.opts.hot_ready,
+                generate_dsyms: spec.opts.generate_dsyms,
+                is_appex: env.is_appex,
+                is_test_bundle: is_pbx_test_product_type(&target.product_type),
+                is_external_pkg: false,
+                disabled_by_env: resource_hot_disabled_from_process_env(),
+                swift_at_least_6_2: swift_version_at_least(&tc.swift_version, 6, 2),
+                platform: tc.platform,
+            },
+            env.min_os,
+            env.script_bundle_id,
+            env.target_ctx.cache_dir,
+            env.swift_files,
+            &mut extra_generated_swift,
+        )?;
         let swift_out = compile_swift_target_direct(
             &SwiftTargetCompileSpec {
                 target,
@@ -849,7 +1030,7 @@ fn compile_non_app_target_objects(
                 host_plugin_flags: spec.host_plugin_flags,
                 target_macro_plugins: &inputs.target_macro_plugins,
                 extra_c_defs: &inputs.extra_c_defs,
-                jobs_override: Some(spec.jobs_override),
+                jobs_override: spec.jobs_override,
                 budget_tier: 1,
                 has_recompiled_abi_pruned_dep: inputs.has_recompiled_abi_pruned_dep,
             },
@@ -940,6 +1121,7 @@ fn compile_non_app_target_objects(
                         src,
                         triple: env.triple,
                         sdk_path: &tc.sdk_path,
+                        developer_dir: Some(tc.developer_dir.as_path()),
                         is_debug: spec.is_debug,
                         is_appex: env.is_appex,
                         emit_debug_info,
@@ -957,7 +1139,8 @@ fn compile_non_app_target_objects(
                         extra_pre_flags: &[],
                         hdr_fps: &hdr_fps,
                     });
-                compile_c_file_cached_direct(
+                compile_c_file_cached_direct_for_target(
+                    &target.name,
                     &CCompileSpec {
                         src: &src.path,
                         source_root: &proj.source_root,
@@ -982,12 +1165,14 @@ fn compile_non_app_target_objects(
     timings.compile_ms += t_compile.elapsed().as_millis() as u64;
 
     if env.trusted_scripts && !target.shell_script_phases.is_empty() {
+        let t_post_scripts = Instant::now();
         let _ = run_trusted_shell_script_phases(
             &target.shell_script_phases,
             PbxScriptStage::PostCompile,
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: env.script_bundle_dir,
@@ -1000,6 +1185,7 @@ fn compile_non_app_target_objects(
             },
             env.target_ctx,
         )?;
+        timings.scripts_ms += t_post_scripts.elapsed().as_millis() as u64;
     }
 
     Ok(CompiledNonAppObjects {
@@ -1025,6 +1211,7 @@ fn compile_non_app_target_objects(
 fn make_non_app_hot_entry(
     env: &NonAppPhaseEnv<'_>,
     compiled: &CompiledNonAppObjects,
+    target_kind: HotTargetKind,
     bundle_p: PathBuf,
     exec_p: PathBuf,
 ) -> Option<DirectHotTargetEntry> {
@@ -1060,6 +1247,7 @@ fn make_non_app_hot_entry(
         is_appex: env.is_appex,
         application_extension_api_only: target_application_extension_api_only(target, env.is_appex),
         is_local_spm: false,
+        target_kind,
         enable_testability,
         source_root: &spec.proj.source_root,
         target_source_dirs: src_dirs,
@@ -1081,7 +1269,6 @@ fn make_non_app_hot_entry(
         dep_search_args: compiled.swift_dep_search_args.clone(),
         header_and_bridge_args: compiled.swift_header_and_bridge_args.clone(),
         stat_cache: Some(env.target_ctx.stat_cache),
-        cache_dir: Some(env.target_ctx.cache_dir),
     }))
 }
 
@@ -1149,12 +1336,14 @@ fn build_static_library_product(
     timings.link_ms += t_link.elapsed().as_millis() as u64;
 
     if env.trusted_scripts && !target.shell_script_phases.is_empty() {
+        let t_post_scripts = Instant::now();
         let _ = run_trusted_shell_script_phases(
             &target.shell_script_phases,
             PbxScriptStage::PostLink,
             &ScriptPhaseEnv {
                 target,
                 source_root: &spec.proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: env.target_work_dir,
@@ -1167,9 +1356,16 @@ fn build_static_library_product(
             },
             env.target_ctx,
         )?;
+        timings.scripts_ms += t_post_scripts.elapsed().as_millis() as u64;
     }
 
-    let hot_entry = make_non_app_hot_entry(env, &compiled, PathBuf::new(), archive_path.clone());
+    let hot_entry = make_non_app_hot_entry(
+        env,
+        &compiled,
+        HotTargetKind::StaticLibrary,
+        PathBuf::new(),
+        archive_path.clone(),
+    );
     Ok((
         BuiltDirectTarget {
             module_name: target.module_name.clone(),
@@ -1178,32 +1374,23 @@ fn build_static_library_product(
             short_version: target.marketing_version.clone(),
             product_type: target.product_type.clone(),
             link_path: Some(archive_path),
-            unstripped_macho_path: None,
             swiftmodule_dir: compiled.swiftmodule_dir,
             swiftmodule_abi_digest: compiled.swiftmodule_abi_digest,
             swiftmodule_abi_pruned: compiled.swiftmodule_abi_pruned,
             swift_recompiled_this_build: compiled.swift_recompiled_this_build,
-            dynamic_export_digest: None,
-            is_mergeable: false,
             public_header_dirs: exported_header_dirs,
             compile_framework_dir: compiled.compile_framework_dir,
             modulemap_path: compiled.modulemap_path,
-            framework_bundle: None,
-            appex_bundle: None,
-            resource_bundle: None,
-            bundle_digest: String::new(),
-            explicit_entitlements: None,
             resolved_xcframeworks: env.inputs.resolved_xcframeworks.clone(),
             has_cxx: env.target_has_cxx,
-            pre_signed: false,
-            embedded_profile_bundle_id: None,
             hot_entry,
+            ..Default::default()
         },
         timings,
     ))
 }
 
-fn resolve_target_plist_bundle_id(target: &ResolvedPbxTarget) -> Option<String> {
+pub(super) fn resolve_target_plist_bundle_id(target: &ResolvedPbxTarget) -> Option<String> {
     let trimmed = target.bundle_id.trim();
     if !trimmed.is_empty() {
         return Some(trimmed.to_string());
@@ -1357,27 +1544,10 @@ fn build_resource_bundle_product(
             bundle_id: resolved_bid,
             short_version: short_ver,
             product_type: target.product_type.clone(),
-            link_path: None,
-            unstripped_macho_path: None,
-            swiftmodule_dir: None,
-            swiftmodule_abi_digest: None,
-            swiftmodule_abi_pruned: false,
-            swift_recompiled_this_build: false,
-            dynamic_export_digest: None,
-            is_mergeable: false,
-            public_header_dirs: Vec::new(),
-            compile_framework_dir: None,
-            modulemap_path: None,
-            framework_bundle: None,
-            appex_bundle: None,
             resource_bundle: Some(bundle_dir),
             bundle_digest,
-            explicit_entitlements: None,
             resolved_xcframeworks: env.inputs.resolved_xcframeworks.clone(),
-            has_cxx: false,
-            pre_signed: false,
-            embedded_profile_bundle_id: None,
-            hot_entry: None,
+            ..Default::default()
         },
         timings,
     ))
@@ -1407,6 +1577,7 @@ fn build_framework_or_dylib_product(
                     .iter()
                     .any(|p| p.stage == PbxScriptStage::PreResources)
             {
+                let t_pre_res = Instant::now();
                 ensure_tree_owner_writable(&fwb);
                 let _ = run_trusted_shell_script_phases(
                     &target.shell_script_phases,
@@ -1414,6 +1585,7 @@ fn build_framework_or_dylib_product(
                     &ScriptPhaseEnv {
                         target,
                         source_root: &proj.source_root,
+                        project_path: Some(spec.resolved_project_path),
                         target_work_dir: env.target_work_dir,
                         products_dir: env.products_dir,
                         bundle_dir: &fwb,
@@ -1426,6 +1598,7 @@ fn build_framework_or_dylib_product(
                     },
                     env.target_ctx,
                 )?;
+                timings.scripts_ms += t_pre_res.elapsed().as_millis() as u64;
             }
             let t_assets = Instant::now();
             let rk = compute_bundle_resources_digest_with_stat_cache(
@@ -1456,29 +1629,13 @@ fn build_framework_or_dylib_product(
                     Some(bid) => bid,
                     None => require_target_bundle_id(target, None)?,
                 };
-                // Same Info.plist synthesis as apps (source Info.plist, `INFOPLIST_KEY_*`,
-                // development region, supported platforms, device family, DT stamps), then the
-                // framework package type and without the keys only an app's generated plist has.
-                let mut fw_info =
-                    crate::pbxproj_build::build_resolved_app_info_plist_with_manifest(
-                        target,
-                        &fw_bundle_id,
-                        &target.marketing_version,
-                        &target.current_project_version,
-                        env.min_os,
-                        &tc.sdk_version,
-                        Some(&tc.sdk_manifest),
-                    )?;
-                fw_info.insert(
-                    "CFBundlePackageType".into(),
-                    PlistValue::String("FMWK".into()),
-                );
-                if !target
-                    .build_settings
-                    .contains_key("INFOPLIST_KEY_LSRequiresIPhoneOS")
-                {
-                    fw_info.remove("LSRequiresIPhoneOS");
-                }
+                let mut fw_info = build_framework_info_plist(
+                    target,
+                    &fw_bundle_id,
+                    env.min_os,
+                    &tc.sdk_version,
+                    Some(&tc.sdk_manifest),
+                )?;
                 merge_partial_info_plist(&mut fw_info, &partial);
                 let fmt = target
                     .build_settings
@@ -1641,6 +1798,7 @@ fn build_framework_or_dylib_product(
             .iter()
             .any(|p| p.stage == PbxScriptStage::PostLink);
     if has_post_link {
+        let t_post_link = Instant::now();
         let bdir = fw_bundle.as_deref().unwrap_or(env.target_work_dir);
         let brel = if fw_bundle.is_some() {
             env.script_bundle_rel
@@ -1653,6 +1811,7 @@ fn build_framework_or_dylib_product(
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: bdir,
@@ -1669,6 +1828,7 @@ fn build_framework_or_dylib_product(
         // counter so unchanged framework outputs preserve `bundle_digest` across builds & worktrees.
         post_link_nonce =
             dir_tree_content_digest_excluding(bdir, &["_CodeSignature"], env.target_ctx.stat_cache);
+        timings.scripts_ms += t_post_link.elapsed().as_millis() as u64;
     }
 
     // SWIFT_EMIT_MODULE_INTERFACE (BUILD_LIBRARY_FOR_DISTRIBUTION): the framework carries the
@@ -1706,6 +1866,7 @@ fn build_framework_or_dylib_product(
     let hot_entry = make_non_app_hot_entry(
         env,
         &compiled,
+        HotTargetKind::DynamicFramework,
         fw_bundle.clone().unwrap_or_default(),
         out_bin.clone(),
     );
@@ -1728,15 +1889,11 @@ fn build_framework_or_dylib_product(
             compile_framework_dir: compiled.compile_framework_dir,
             modulemap_path: compiled.modulemap_path,
             framework_bundle: fw_bundle,
-            appex_bundle: None,
-            resource_bundle: None,
             bundle_digest,
-            explicit_entitlements: None,
             resolved_xcframeworks: env.inputs.resolved_xcframeworks.clone(),
             has_cxx: env.target_has_cxx,
-            pre_signed: false,
-            embedded_profile_bundle_id: None,
             hot_entry,
+            ..Default::default()
         },
         timings,
     ))
@@ -1759,10 +1916,42 @@ fn module_triple_name(triple: &str) -> String {
         .join("-")
 }
 
+/// Synthesize a framework's `Info.plist` dictionary (matching app synthesis plus
+/// `CFBundlePackageType = FMWK` and stripping app-only `LSRequiresIPhoneOS` unless set via
+/// `INFOPLIST_KEY_LSRequiresIPhoneOS`). Shared by `non_app.rs` and `watch.rs`.
+pub(super) fn build_framework_info_plist(
+    target: &ResolvedPbxTarget,
+    bundle_id: &str,
+    min_os: &str,
+    sdk_version: &str,
+    sdk_manifest: Option<&xcloom_core::toolchain::SdkManifest>,
+) -> Result<Dictionary> {
+    let mut info = crate::pbxproj_build::build_resolved_app_info_plist_with_manifest(
+        target,
+        bundle_id,
+        &target.marketing_version,
+        &target.current_project_version,
+        min_os,
+        sdk_version,
+        sdk_manifest,
+    )?;
+    info.insert(
+        "CFBundlePackageType".into(),
+        PlistValue::String("FMWK".into()),
+    );
+    if !target
+        .build_settings
+        .contains_key("INFOPLIST_KEY_LSRequiresIPhoneOS")
+    {
+        info.remove("LSRequiresIPhoneOS");
+    }
+    Ok(info)
+}
+
 /// Copy `<Module>.swiftinterface` and `<Module>.private.swiftinterface` from the compile's
 /// module directory into `Modules/<Module>.swiftmodule/<triple>.(private.)swiftinterface` of the
 /// framework. Returns a digest of what was staged; fails when the compile wrote no interface.
-fn stage_module_interfaces(
+pub(super) fn stage_module_interfaces(
     fw_bundle: &Path,
     swiftmodule_dir: &Path,
     module_name: &str,
@@ -1957,6 +2146,7 @@ fn build_appex_product(
             .iter()
             .any(|p| p.stage == PbxScriptStage::PreResources)
     {
+        let t_pre_res = Instant::now();
         ensure_tree_owner_writable(&appex_dir);
         let pr = run_trusted_shell_script_phases(
             &target.shell_script_phases,
@@ -1964,6 +2154,7 @@ fn build_appex_product(
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: &appex_dir,
@@ -1976,6 +2167,7 @@ fn build_appex_product(
             },
             &appex_cas_ctx,
         )?;
+        timings.scripts_ms += t_pre_res.elapsed().as_millis() as u64;
         appex_pre_res_ran = pr.any_executed;
         appex_mutated |= appex_pre_res_ran;
     }
@@ -2020,6 +2212,11 @@ fn build_appex_product(
 
     let t_bundle = Instant::now();
     let mut embedded_digests = BTreeMap::new();
+    let (appex_fw_dir, appex_fw_prefix) = if is_macos_contents_bundle {
+        (appex_dir.join("Contents/Frameworks"), "Contents/Frameworks")
+    } else {
+        (appex_dir.join("Frameworks"), "Frameworks")
+    };
     for spm_art in &env.inputs.target_spm_deps {
         if let Some(ref bpath) = spm_art.resource_bundle
             && let Some(fname) = bpath.file_name().and_then(|s| s.to_str())
@@ -2042,6 +2239,21 @@ fn build_appex_product(
             }
             embedded_digests.insert(fname.to_string(), d);
         }
+    }
+    let appex_spm_refs: Vec<&BuiltDirectSpmTarget> = env.inputs.target_spm_deps.iter().collect();
+    if super::app_bundle::embed_spm_dynamic_frameworks(
+        &super::app_bundle::SpmDynFwEmbedSpec {
+            frameworks_dir: &appex_fw_dir,
+            frameworks_key_prefix: appex_fw_prefix,
+            spm_deps: &appex_spm_refs,
+            policy: super::app_bundle::SpmDynFwEmbedPolicy::Listed(&target.embedded_spm_products),
+            code_sign: spec.opts.code_sign,
+            prev_digests: &env.prev_bstate.embedded_digests,
+        },
+        &mut embedded_digests,
+        None,
+    )? {
+        appex_mutated = true;
     }
 
     let mut ext_info = if is_embedded_app {
@@ -2125,6 +2337,14 @@ fn build_appex_product(
         );
         ext_profile_uuids.insert(ext_bundle_id.clone(), ext_staged.profile_uuid.clone());
     }
+    if super::app_bundle::prune_stale_embedded_bundles(
+        &appex_dir,
+        &appex_res_dir,
+        &env.prev_bstate.embedded_digests,
+        &embedded_digests,
+    ) {
+        appex_mutated = true;
+    }
     let appex_intents_key = extract_appintents_metadata_cached(
         &AppIntentsExtractSpec {
             target_name: &target.name,
@@ -2156,12 +2376,14 @@ fn build_appex_product(
             )
         });
     let mut appex_post_link_ran = appex_pre_res_ran;
+    let mut appex_post_link_scripts_ms = 0u64;
     if env.trusted_scripts
         && target
             .shell_script_phases
             .iter()
             .any(|p| p.stage == PbxScriptStage::PostLink)
     {
+        let t_post_link = Instant::now();
         ensure_tree_owner_writable(&appex_dir);
         let pl = run_trusted_shell_script_phases(
             &target.shell_script_phases,
@@ -2169,6 +2391,7 @@ fn build_appex_product(
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(spec.resolved_project_path),
                 target_work_dir: env.target_work_dir,
                 products_dir: env.products_dir,
                 bundle_dir: &appex_dir,
@@ -2181,6 +2404,8 @@ fn build_appex_product(
             },
             &appex_cas_ctx,
         )?;
+        appex_post_link_scripts_ms = t_post_link.elapsed().as_millis() as u64;
+        timings.scripts_ms += appex_post_link_scripts_ms;
         appex_post_link_ran |= pl.any_executed;
     }
     appex_mutated |= appex_post_link_ran;
@@ -2274,10 +2499,33 @@ fn build_appex_product(
             ..Default::default()
         },
     )?;
-    timings.bundle_sign_ms += t_bundle.elapsed().as_millis() as u64;
+    timings.bundle_sign_ms +=
+        (t_bundle.elapsed().as_millis() as u64).saturating_sub(appex_post_link_scripts_ms);
 
-    let hot_entry =
-        make_non_app_hot_entry(env, &compiled, appex_dir.clone(), appex_exec_path.clone());
+    let embedded_dynamic_spm_frameworks: Vec<(String, PathBuf)> = if is_ui_test {
+        Vec::new()
+    } else {
+        env.inputs
+            .target_spm_deps
+            .iter()
+            .filter_map(|spm_art| {
+                let fw_dir = spm_art.dynamic_framework_bundle.as_ref()?;
+                let prod_name = spm_art.dynamic_framework_product_name.as_deref()?;
+                target
+                    .embedded_spm_products
+                    .iter()
+                    .any(|p| p == prod_name)
+                    .then(|| (prod_name.to_string(), fw_dir.clone()))
+            })
+            .collect()
+    };
+    let hot_entry = make_non_app_hot_entry(
+        env,
+        &compiled,
+        HotTargetKind::AppExtension,
+        appex_dir.clone(),
+        appex_exec_path.clone(),
+    );
     Ok((
         BuiltDirectTarget {
             module_name: target.module_name.clone(),
@@ -2291,22 +2539,17 @@ fn build_appex_product(
             swiftmodule_abi_digest: compiled.swiftmodule_abi_digest,
             swiftmodule_abi_pruned: compiled.swiftmodule_abi_pruned,
             swift_recompiled_this_build: compiled.swift_recompiled_this_build,
-            dynamic_export_digest: None,
-            is_mergeable: false,
-            public_header_dirs: Vec::new(),
-            compile_framework_dir: None,
-            modulemap_path: None,
-            framework_bundle: None,
             // Never embed UI test bundles (`bundle.ui-testing`) inside the host application.
             appex_bundle: (!is_ui_test).then_some(appex_dir),
-            resource_bundle: None,
             bundle_digest,
             explicit_entitlements: ext_ent,
             resolved_xcframeworks: env.inputs.resolved_xcframeworks.clone(),
             has_cxx: env.target_has_cxx,
             pre_signed,
             embedded_profile_bundle_id: ext_staged.profile_matched.then_some(ext_bundle_id),
+            embedded_dynamic_spm_frameworks,
             hot_entry,
+            ..Default::default()
         },
         timings,
     ))
@@ -2320,10 +2563,22 @@ pub(super) fn build_non_app_target_direct(
     let proj = spec.proj;
     let tc = ctx.tc;
     if target.product_type == crate::unsupported::PRODUCT_TYPE_AGGREGATE {
-        return build_aggregate_target_direct(target, proj, spec.opts, ctx);
+        return build_aggregate_target_direct(
+            target,
+            proj,
+            spec.resolved_project_path,
+            spec.opts,
+            ctx,
+        );
     }
     if target.product_type == crate::pbxproj_build::PRODUCT_TYPE_LEGACY {
-        return build_legacy_target_direct(target, proj, spec.opts, ctx);
+        return build_legacy_target_direct(
+            target,
+            proj,
+            spec.resolved_project_path,
+            spec.opts,
+            ctx,
+        );
     }
 
     let mut timings = MacosDirectPhaseTimingsMs::default();
@@ -2376,15 +2631,16 @@ pub(super) fn build_non_app_target_direct(
         .join(&work_key);
     fs::create_dir_all(&target_work_dir)?;
 
-    let inputs = collect_target_compile_inputs(
+    let inputs = collect_target_compile_inputs(&TargetCompileInputsRequest {
         target,
         proj,
-        spec.built_deps,
-        spec.spm_compiled,
+        built_deps: spec.built_deps,
+        spm_compiled: spec.spm_compiled,
         tc,
-        &target_arch,
-        target_ctx.flag_policy,
-    )?;
+        arch: &target_arch,
+        flag_policy: target_ctx.flag_policy,
+        source_packages_dirs: target_ctx.source_packages_dirs,
+    })?;
     let bundle_state_path = spec.state_root.join(format!("{work_key}.json"));
     let prev_bstate = load_bundle_state(&bundle_state_path);
     let target_has_cxx = target
@@ -2472,27 +2728,16 @@ pub(super) fn build_non_app_target_direct(
                     bundle_id: target.bundle_id.clone(),
                     short_version: target.marketing_version.clone(),
                     product_type: target.product_type.clone(),
-                    link_path: None,
-                    unstripped_macho_path: None,
                     swiftmodule_dir: compiled.swiftmodule_dir,
                     swiftmodule_abi_digest: compiled.swiftmodule_abi_digest,
                     swiftmodule_abi_pruned: compiled.swiftmodule_abi_pruned,
                     swift_recompiled_this_build: compiled.swift_recompiled_this_build,
-                    dynamic_export_digest: None,
-                    is_mergeable: false,
                     public_header_dirs: exported_header_dirs,
                     compile_framework_dir: compiled.compile_framework_dir,
                     modulemap_path: compiled.modulemap_path,
-                    framework_bundle: None,
-                    appex_bundle: None,
-                    resource_bundle: None,
-                    bundle_digest: String::new(),
-                    explicit_entitlements: None,
                     resolved_xcframeworks: env.inputs.resolved_xcframeworks.clone(),
                     has_cxx: env.target_has_cxx,
-                    pre_signed: false,
-                    embedded_profile_bundle_id: None,
-                    hot_entry: None,
+                    ..Default::default()
                 },
                 timings,
             ));

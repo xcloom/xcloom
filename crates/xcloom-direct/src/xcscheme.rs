@@ -45,6 +45,60 @@ pub struct SchemeBuildActionEntry {
 pub struct SchemeTestableRef {
     pub buildable: SchemeBuildableRef,
     pub skipped: bool,
+    /// `Identifier`s under `<SkippedTests>`: tests xcodebuild leaves out.
+    pub skipped_tests: Vec<String>,
+    /// `Identifier`s under `<SelectedTests>`, used when `useTestSelectionWhitelist="YES"`.
+    pub selected_tests: Vec<String>,
+    /// `useTestSelectionWhitelist="YES"`: only `selected_tests` run.
+    pub selection_is_allowlist: bool,
+    /// All `(name, value)` attributes on `<TestableReference>` in document order.
+    pub attributes: Vec<(String, String)>,
+    /// Direct child element names of `<TestableReference>` other than `BuildableReference`,
+    /// `SkippedTests`, and `SelectedTests` (such as `LocationScenarioReference`).
+    pub extra_elements: Vec<String>,
+}
+
+/// One `<ExecutionAction>` under an action's `<PreActions>` or `<PostActions>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemeExecutionAction {
+    /// The scheme action it belongs to (`BuildAction`, `TestAction`, `LaunchAction`, ...).
+    pub owner: &'static str,
+    /// `true` for `<PostActions>`, `false` for `<PreActions>`.
+    pub post: bool,
+    /// `ActionType` (shell script or send email).
+    pub action_type: String,
+    /// `<ActionContent title>`; empty when untitled.
+    pub title: String,
+    /// `<ActionContent scriptText>` (XML-unescaped).
+    pub script_text: String,
+    /// `<ActionContent shellToInvoke>`; empty means `/bin/sh`.
+    pub shell_to_invoke: String,
+    /// Optional `<EnvironmentBuildable><BuildableReference .../>` target context.
+    pub environment_buildable: Option<SchemeBuildableRef>,
+}
+
+impl SchemeExecutionAction {
+    /// Xcode's shell script action type.
+    pub const SHELL_SCRIPT: &'static str =
+        "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction";
+    /// Xcode's send-email action type.
+    pub const SEND_EMAIL: &'static str =
+        "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.SendEmailAction";
+}
+
+/// One `<TestPlanReference reference="..." default="YES"/>` inside `<TestAction><TestPlans>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemeTestPlanRef {
+    pub reference: String,
+    pub is_default: bool,
+}
+
+/// Enabled `<EnvironmentVariables>` keys/values and `<CommandLineArguments>` of a Launch or Test action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemeArgsEnv {
+    pub environment: Vec<String>,
+    pub environment_entries: Vec<(String, String)>,
+    pub arguments: Vec<String>,
 }
 
 /// Structured representation of an Xcode `.xcscheme` XML file.
@@ -62,8 +116,27 @@ pub struct ParsedXcscheme {
     pub launch_storekit_configuration: Option<String>,
     /// `identifier` attribute of `<StoreKitConfigurationFileReference>` under `<TestAction>`.
     pub test_storekit_configuration: Option<String>,
-    /// Whether `<TestAction shouldUseLaunchSchemeArgsEnv="YES">` inherits `<LaunchAction>` settings.
-    pub test_uses_launch_scheme_args_env: bool,
+    /// `shouldUseLaunchSchemeArgsEnv` of `<TestAction>`: `Some(true)` for `"YES"` (the
+    /// tests take `<LaunchAction>`'s arguments, environment and StoreKit file), `Some(false)` for
+    /// `"NO"` (the tests take their own), `None` when the attribute is absent or has another value.
+    /// The guard reads it through [`ParsedXcscheme::test_process_args_env`].
+    pub test_uses_launch_args_env: Option<bool>,
+    /// `reference` of each `<TestAction><TestPlans><TestPlanReference>`.
+    pub test_plans: Vec<String>,
+    /// Whether `<TestAction>` contained a `<TestPlans>` element (even if empty).
+    pub has_test_plans_element: bool,
+    /// Structured `<TestPlanReference>` entries in document order.
+    pub test_plan_refs: Vec<SchemeTestPlanRef>,
+    /// `<BuildableReference>` inside `<TestAction><MacroExpansion>` (for build-variable expansion).
+    pub test_macro_expansion: Option<SchemeBuildableRef>,
+    /// `<BuildableReference>` inside `<LaunchAction><MacroExpansion>`.
+    pub launch_macro_expansion: Option<SchemeBuildableRef>,
+    /// Pre- and post-actions of every scheme action, in document order.
+    pub execution_actions: Vec<SchemeExecutionAction>,
+    /// Arguments and environment of `<LaunchAction>`.
+    pub launch_args_env: SchemeArgsEnv,
+    /// Arguments and environment of `<TestAction>` (used when it does not inherit the launch ones).
+    pub test_args_env: SchemeArgsEnv,
     /// `buildConfiguration` attribute of `<LaunchAction>`.
     pub launch_configuration: Option<String>,
     /// `buildConfiguration` attribute of `<TestAction>`.
@@ -74,9 +147,54 @@ pub struct ParsedXcscheme {
     pub profile_configuration: Option<String>,
     /// `buildConfiguration` attribute of `<AnalyzeAction>`.
     pub analyze_configuration: Option<String>,
+    /// Explicit `buildImplicitDependencies` attribute values observed on `<BuildAction>` in
+    /// document order (absent means Xcode's default `YES`).
+    pub build_implicit_dependencies: Vec<String>,
+    /// Sanitizer `(name, value)` attributes observed on `<LaunchAction>` in document order
+    /// (affecting `xcodebuild build` linking).
+    pub launch_sanitizer_attributes: Vec<(String, String)>,
+    /// All `(name, value)` attributes on `<TestAction>` in document order, checked against an
+    /// explicit allowlist by the scheme guard.
+    pub test_action_attributes: Vec<(String, String)>,
+    /// Direct child element names of `<TestAction>` (and unrecognized children of modeled
+    /// `<TestAction>` containers) not covered by the allowlist.
+    pub test_action_extra_elements: Vec<String>,
+    /// Enabled `<AdditionalOption key="...">` entries under `<TestAction><AdditionalOptions>`.
+    pub test_additional_options: Vec<String>,
+    /// Why the document is not a complete scheme: malformed XML, malformed or duplicate XML
+    /// attributes, an end tag that does not close the open element, an element left open at the
+    /// end, a root other than `<Scheme>`, or more than one `<BuildAction>` or `<TestAction>`. The
+    /// fields above may then miss what came after the problem, so a caller that must see every
+    /// action treats the scheme as unreadable.
+    pub parse_error: Option<String>,
 }
 
 impl ParsedXcscheme {
+    /// The arguments and environment that can reach the test process, each with the scheme
+    /// action it comes from: `<LaunchAction>`'s under `shouldUseLaunchSchemeArgsEnv="YES"`,
+    /// `<TestAction>`'s under `"NO"`, and both when the attribute is absent (readers of the
+    /// format disagree on that default, so neither set may be missed).
+    pub fn test_process_args_env(&self) -> Vec<(&'static str, &SchemeArgsEnv)> {
+        let launch = ("LaunchAction", &self.launch_args_env);
+        let test = ("TestAction", &self.test_args_env);
+        match self.test_uses_launch_args_env {
+            Some(true) => vec![launch],
+            Some(false) => vec![test],
+            None => vec![launch, test],
+        }
+    }
+
+    /// Active `<StoreKitConfigurationFileReference>` identifier declared for the Test action
+    /// (directly on `<TestAction>`, or inherited from `<LaunchAction>` unless
+    /// `shouldUseLaunchSchemeArgsEnv="NO"`).
+    pub(crate) fn declared_test_storekit_ref(&self) -> Option<&str> {
+        self.test_storekit_configuration.as_deref().or_else(|| {
+            (self.test_uses_launch_args_env != Some(false))
+                .then_some(self.launch_storekit_configuration.as_deref())
+                .flatten()
+        })
+    }
+
     /// Extract the declared `buildConfiguration` names for each scheme action.
     pub fn build_configurations(&self) -> SchemeBuildConfigurations {
         SchemeBuildConfigurations {
@@ -117,19 +235,46 @@ pub fn strip_xml_comments(raw: &str) -> String {
     out
 }
 
-fn collect_qxml_attrs(e: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    for attr in e.attributes().with_checks(false).flatten() {
+fn collect_qxml_attrs(
+    tag_name: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+) -> (Vec<(String, String)>, Option<String>) {
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    let mut attr_err: Option<String> = None;
+    for res in e.attributes().with_checks(false) {
+        let attr = match res {
+            Ok(attr) => attr,
+            Err(err) => {
+                if attr_err.is_none() {
+                    attr_err = Some(format!("malformed attribute on <{tag_name}>: {err}"));
+                }
+                break;
+            }
+        };
         let key: &str = attr.key.as_ref();
-        let val = attr
-            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            .map(|c| c.trim().to_string())
-            .unwrap_or_else(|_| attr.value.trim().to_string());
+        let val = match attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+            Ok(c) => c.trim().to_string(),
+            Err(err) => {
+                if attr_err.is_none() {
+                    attr_err = Some(format!(
+                        "malformed attribute value for '{key}' on <{tag_name}>: {err}"
+                    ));
+                }
+                attr.value.trim().to_string()
+            }
+        };
         if !key.is_empty() {
+            if attr_err.is_none()
+                && attrs
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            {
+                attr_err = Some(format!("duplicate attribute '{key}' on <{tag_name}>"));
+            }
             attrs.push((key.to_string(), val));
         }
     }
-    attrs
+    (attrs, attr_err)
 }
 
 fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -141,6 +286,37 @@ fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 fn attr_yes(attrs: &[(String, String)], key: &str) -> bool {
     attr_value(attrs, key).is_some_and(|v| v.eq_ignore_ascii_case("YES"))
+}
+
+/// Whether an entry (`<AdditionalOption>`, `<EnvironmentVariable>`, `<CommandLineArgument>`) is
+/// explicitly disabled.
+///
+/// Xcode `IDEFoundation` parses `isEnabled` via `-[NSString boolValue]` (`"1"`, `"true"`, `"y"` =
+/// YES). Fail closed: treat an entry as disabled only when at least one `isEnabled` attribute is
+/// present and every `isEnabled` value is `"NO"` (case-insensitive). Missing `isEnabled`, `"1"`,
+/// `"true"`, or duplicate `"NO"` + `"YES"` all count as enabled.
+fn is_explicitly_disabled(attrs: &[(String, String)]) -> bool {
+    let mut saw = false;
+    for (k, v) in attrs {
+        if k.eq_ignore_ascii_case("isEnabled") {
+            saw = true;
+            if !v.trim().eq_ignore_ascii_case("NO") {
+                return false;
+            }
+        }
+    }
+    saw
+}
+
+/// Exact `<LaunchAction>` sanitizer XML attributes supported by Xcode `IDEFoundation`
+/// (`IDELaunchTestSchemeAction`, verified on Xcode 27.2 `27B52`), which `xcodebuild build`
+/// translates to `ENABLE_*_SANITIZER` compile/link settings.
+fn is_launch_sanitizer_attr(key: &str) -> bool {
+    key.eq_ignore_ascii_case("enableAddressSanitizer")
+        || key.eq_ignore_ascii_case("enableASanStackUseAfterReturn")
+        || key.eq_ignore_ascii_case("enableMemoryTaggingAddressSanitizer")
+        || key.eq_ignore_ascii_case("enableThreadSanitizer")
+        || key.eq_ignore_ascii_case("enableUBSanitizer")
 }
 
 fn buildable_from_attrs(attrs: &[(String, String)]) -> SchemeBuildableRef {
@@ -168,13 +344,74 @@ pub fn parse_xcscheme_xml(raw: &str) -> ParsedXcscheme {
     let mut stack: Vec<String> = Vec::new();
 
     let mut cur_build_entry: Option<(bool, bool, bool, Option<SchemeBuildableRef>)> = None;
-    let mut cur_testable: Option<(bool, Option<SchemeBuildableRef>)> = None;
+    let mut cur_testable: Option<SchemeTestableRef> = None;
+
+    // Document structure the per-element handler cannot see: the root element, and how many
+    // `<BuildAction>`s / `<TestAction>`s there are (a second one would make `BuildAction`
+    // settings or `shouldUseLaunchSchemeArgsEnv` ambiguous, and Xcode never writes one).
+    let mut saw_root = false;
+    let mut build_actions = 0usize;
+    let mut test_actions = 0usize;
+    let mut check_structure =
+        |tag: &str, attrs: &[(String, String)], parsed: &mut ParsedXcscheme| {
+            let mut fail = |why: String| {
+                if parsed.parse_error.is_none() {
+                    parsed.parse_error = Some(why);
+                }
+            };
+            if !saw_root {
+                saw_root = true;
+                if !tag.eq_ignore_ascii_case("Scheme") {
+                    fail(format!("the root element is <{tag}>, not <Scheme>"));
+                }
+            }
+            if tag.eq_ignore_ascii_case("BuildAction") {
+                build_actions += 1;
+                if build_actions > 1 {
+                    fail("it has more than one <BuildAction>".to_string());
+                }
+                for (k, v) in attrs {
+                    if k.eq_ignore_ascii_case("buildImplicitDependencies") {
+                        parsed.build_implicit_dependencies.push(v.clone());
+                    }
+                }
+            }
+            if tag.eq_ignore_ascii_case("LaunchAction") {
+                for (k, v) in attrs {
+                    if is_launch_sanitizer_attr(k) {
+                        parsed
+                            .launch_sanitizer_attributes
+                            .push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            if tag.eq_ignore_ascii_case("TestAction") {
+                test_actions += 1;
+                if test_actions > 1 {
+                    fail("it has more than one <TestAction>".to_string());
+                } else {
+                    parsed.test_action_attributes = attrs.to_vec();
+                }
+                parsed.test_uses_launch_args_env =
+                    match attr_value(attrs, "shouldUseLaunchSchemeArgsEnv") {
+                        Some(v) if v.eq_ignore_ascii_case("YES") => Some(true),
+                        Some(v) if v.eq_ignore_ascii_case("NO") => Some(false),
+                        _ => None,
+                    };
+            }
+        };
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let tag_name = e.name().as_ref().to_string();
-                let attrs = collect_qxml_attrs(&e);
+                let (attrs, attr_err) = collect_qxml_attrs(&tag_name, &e);
+                if let Some(err) = attr_err
+                    && parsed.parse_error.is_none()
+                {
+                    parsed.parse_error = Some(err);
+                }
+                check_structure(&tag_name, &attrs, &mut parsed);
                 handle_xcscheme_open(
                     &tag_name,
                     &attrs,
@@ -188,7 +425,13 @@ pub fn parse_xcscheme_xml(raw: &str) -> ParsedXcscheme {
             }
             Ok(Event::Empty(e)) => {
                 let tag_name = e.name().as_ref().to_string();
-                let attrs = collect_qxml_attrs(&e);
+                let (attrs, attr_err) = collect_qxml_attrs(&tag_name, &e);
+                if let Some(err) = attr_err
+                    && parsed.parse_error.is_none()
+                {
+                    parsed.parse_error = Some(err);
+                }
+                check_structure(&tag_name, &attrs, &mut parsed);
                 handle_xcscheme_open(
                     &tag_name,
                     &attrs,
@@ -202,6 +445,18 @@ pub fn parse_xcscheme_xml(raw: &str) -> ParsedXcscheme {
             Ok(Event::End(e)) => {
                 let close_qname = e.name();
                 let close_name: &str = close_qname.as_ref();
+                // End names are not checked by the reader (so other callers keep reading past a
+                // stray tag); a mismatch still means the document is not the scheme Xcode wrote.
+                if parsed.parse_error.is_none()
+                    && !stack
+                        .last()
+                        .is_some_and(|open| open.eq_ignore_ascii_case(close_name))
+                {
+                    parsed.parse_error = Some(match stack.last() {
+                        Some(open) => format!("</{close_name}> closes <{open}>"),
+                        None => format!("</{close_name}> closes no element"),
+                    });
+                }
                 if close_name.eq_ignore_ascii_case("BuildActionEntry") {
                     if let Some((for_run, for_arch, for_test, Some(buildable))) =
                         cur_build_entry.take()
@@ -214,11 +469,10 @@ pub fn parse_xcscheme_xml(raw: &str) -> ParsedXcscheme {
                         });
                     }
                 } else if close_name.eq_ignore_ascii_case("TestableReference")
-                    && let Some((skipped, Some(buildable))) = cur_testable.take()
+                    && let Some(testable) = cur_testable.take()
+                    && !testable.buildable.blueprint_name.is_empty()
                 {
-                    parsed
-                        .testables
-                        .push(SchemeTestableRef { buildable, skipped });
+                    parsed.testables.push(testable);
                 }
                 if let Some(idx) = stack
                     .iter()
@@ -227,10 +481,26 @@ pub fn parse_xcscheme_xml(raw: &str) -> ParsedXcscheme {
                     stack.truncate(idx);
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if let Some(open) = stack.last()
+                    && parsed.parse_error.is_none()
+                {
+                    parsed.parse_error = Some(format!("<{open}> is not closed"));
+                }
+                break;
+            }
             Ok(_) => {}
-            Err(_) => break,
+            Err(e) => {
+                parsed.parse_error = Some(format!(
+                    "malformed XML at byte {}: {e}",
+                    reader.error_position()
+                ));
+                break;
+            }
         }
+    }
+    if !saw_root && parsed.parse_error.is_none() {
+        parsed.parse_error = Some("there is no <Scheme> element".to_string());
     }
 
     parsed
@@ -243,8 +513,77 @@ fn handle_xcscheme_open(
     parsed: &mut ParsedXcscheme,
     stack: &[String],
     cur_build_entry: &mut Option<(bool, bool, bool, Option<SchemeBuildableRef>)>,
-    cur_testable: &mut Option<(bool, Option<SchemeBuildableRef>)>,
+    cur_testable: &mut Option<SchemeTestableRef>,
 ) {
+    let inside = |name: &str| stack.iter().any(|t| t.eq_ignore_ascii_case(name));
+    if stack
+        .last()
+        .is_some_and(|t| t.eq_ignore_ascii_case("TestAction"))
+    {
+        const ALLOWED_TEST_ACTION_CHILDREN: &[&str] = &[
+            "Testables",
+            "MacroExpansion",
+            "StoreKitConfigurationFileReference",
+            "TestPlans",
+            "PreActions",
+            "PostActions",
+            "CommandLineArguments",
+            "EnvironmentVariables",
+            "AdditionalOptions",
+        ];
+        if !ALLOWED_TEST_ACTION_CHILDREN
+            .iter()
+            .any(|allowed| tag_name.eq_ignore_ascii_case(allowed))
+        {
+            parsed.test_action_extra_elements.push(tag_name.to_string());
+        }
+    }
+    if stack.len() >= 2 && stack[stack.len() - 2].eq_ignore_ascii_case("TestAction") {
+        let parent = stack[stack.len() - 1].as_str();
+        if parent.eq_ignore_ascii_case("AdditionalOptions") {
+            if tag_name.eq_ignore_ascii_case("AdditionalOption") {
+                // Missing `isEnabled`, non-`"NO"` values (`"1"`, `"true"`), or duplicate
+                // `"NO"` + `"YES"` fail closed as enabled.
+                if !is_explicitly_disabled(attrs) {
+                    let key = attr_value(attrs, "key")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unnamed");
+                    parsed.test_additional_options.push(key.to_string());
+                }
+            } else {
+                parsed
+                    .test_action_extra_elements
+                    .push(format!("AdditionalOptions/{tag_name}"));
+            }
+        } else if parent.eq_ignore_ascii_case("TestPlans")
+            && !tag_name.eq_ignore_ascii_case("TestPlanReference")
+        {
+            parsed
+                .test_action_extra_elements
+                .push(format!("TestPlans/{tag_name}"));
+        } else if parent.eq_ignore_ascii_case("Testables")
+            && !tag_name.eq_ignore_ascii_case("TestableReference")
+        {
+            parsed
+                .test_action_extra_elements
+                .push(format!("Testables/{tag_name}"));
+        }
+    }
+    if let Some(testable) = cur_testable.as_mut()
+        && stack
+            .last()
+            .is_some_and(|t| t.eq_ignore_ascii_case("TestableReference"))
+    {
+        const ALLOWED_TESTABLE_CHILDREN: &[&str] =
+            &["BuildableReference", "SkippedTests", "SelectedTests"];
+        if !ALLOWED_TESTABLE_CHILDREN
+            .iter()
+            .any(|allowed| tag_name.eq_ignore_ascii_case(allowed))
+        {
+            testable.extra_elements.push(tag_name.to_string());
+        }
+    }
     if tag_name.eq_ignore_ascii_case("LaunchAction") {
         if parsed.launch_configuration.is_none() {
             parsed.launch_configuration = attr_value(attrs, "buildConfiguration")
@@ -253,9 +592,6 @@ fn handle_xcscheme_open(
                 .map(str::to_string);
         }
     } else if tag_name.eq_ignore_ascii_case("TestAction") {
-        if attr_yes(attrs, "shouldUseLaunchSchemeArgsEnv") {
-            parsed.test_uses_launch_scheme_args_env = true;
-        }
         if parsed.test_configuration.is_none() {
             parsed.test_configuration = attr_value(attrs, "buildConfiguration")
                 .map(str::trim)
@@ -284,17 +620,16 @@ fn handle_xcscheme_open(
                 .map(str::to_string);
         }
     } else if tag_name.eq_ignore_ascii_case("StoreKitConfigurationFileReference") {
-        if let Some(ident) = attr_value(attrs, "identifier")
+        let ident = attr_value(attrs, "identifier")
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let in_test = stack.iter().any(|t| t.eq_ignore_ascii_case("TestAction"));
-            let in_launch = stack.iter().any(|t| t.eq_ignore_ascii_case("LaunchAction"));
-            if in_test && parsed.test_storekit_configuration.is_none() {
-                parsed.test_storekit_configuration = Some(ident.to_string());
-            } else if in_launch && parsed.launch_storekit_configuration.is_none() {
-                parsed.launch_storekit_configuration = Some(ident.to_string());
-            }
+            .unwrap_or("")
+            .to_string();
+        let in_test = stack.iter().any(|t| t.eq_ignore_ascii_case("TestAction"));
+        let in_launch = stack.iter().any(|t| t.eq_ignore_ascii_case("LaunchAction"));
+        if in_test && parsed.test_storekit_configuration.is_none() {
+            parsed.test_storekit_configuration = Some(ident);
+        } else if in_launch && parsed.launch_storekit_configuration.is_none() {
+            parsed.launch_storekit_configuration = Some(ident);
         }
     } else if tag_name.eq_ignore_ascii_case("BuildActionEntry") && !self_closing {
         *cur_build_entry = Some((
@@ -304,9 +639,102 @@ fn handle_xcscheme_open(
             None,
         ));
     } else if tag_name.eq_ignore_ascii_case("TestableReference") && !self_closing {
-        *cur_testable = Some((attr_yes(attrs, "skipped"), None));
+        *cur_testable = Some(SchemeTestableRef {
+            skipped: attr_yes(attrs, "skipped"),
+            selection_is_allowlist: attrs.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("useTestSelectionWhitelist")
+                    && v.trim().eq_ignore_ascii_case("YES")
+            }),
+            attributes: attrs.to_vec(),
+            ..SchemeTestableRef::default()
+        });
+    } else if tag_name.eq_ignore_ascii_case("Test") {
+        if let Some(testable) = cur_testable.as_mut()
+            && let Some(id) = attr_value(attrs, "Identifier").filter(|s| !s.is_empty())
+        {
+            if inside("SkippedTests") {
+                testable.skipped_tests.push(id.to_string());
+            } else if inside("SelectedTests") {
+                testable.selected_tests.push(id.to_string());
+            }
+        }
+    } else if tag_name.eq_ignore_ascii_case("TestPlans") {
+        if inside("TestAction") {
+            parsed.has_test_plans_element = true;
+        }
+    } else if tag_name.eq_ignore_ascii_case("TestPlanReference") {
+        if inside("TestAction") {
+            let reference = attr_value(attrs, "reference")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unnamed");
+            parsed.test_plans.push(reference.to_string());
+            parsed.test_plan_refs.push(SchemeTestPlanRef {
+                reference: reference.to_string(),
+                is_default: attr_yes(attrs, "default"),
+            });
+        }
+    } else if tag_name.eq_ignore_ascii_case("EnvironmentVariable")
+        || tag_name.eq_ignore_ascii_case("CommandLineArgument")
+    {
+        let slot = match enclosing_scheme_action(stack) {
+            Some("TestAction") => &mut parsed.test_args_env,
+            Some("LaunchAction") => &mut parsed.launch_args_env,
+            _ => return,
+        };
+        // Fail closed on `isEnabled`: missing, `"1"`, `"true"`, or duplicate `"NO"` + `"YES"`
+        // count as enabled. Only explicit `"NO"` on every `isEnabled` attribute disables the entry.
+        if is_explicitly_disabled(attrs) {
+            return;
+        }
+        if tag_name.eq_ignore_ascii_case("EnvironmentVariable") {
+            if let Some(key) = attr_value(attrs, "key").filter(|s| !s.is_empty()) {
+                let value = attr_value(attrs, "value").unwrap_or("").to_string();
+                slot.environment.push(key.to_string());
+                slot.environment_entries.push((key.to_string(), value));
+            }
+        } else if let Some(arg) = attr_value(attrs, "argument").filter(|s| !s.is_empty()) {
+            slot.arguments.push(arg.to_string());
+        }
+    } else if tag_name.eq_ignore_ascii_case("ExecutionAction") {
+        let post = stack
+            .iter()
+            .rev()
+            .find(|t| t.eq_ignore_ascii_case("PreActions") || t.eq_ignore_ascii_case("PostActions"))
+            .map(|t| t.eq_ignore_ascii_case("PostActions"));
+        if let (Some(owner), Some(post)) = (enclosing_scheme_action(stack), post) {
+            parsed.execution_actions.push(SchemeExecutionAction {
+                owner,
+                post,
+                action_type: attr_value(attrs, "ActionType").unwrap_or("").to_string(),
+                ..SchemeExecutionAction::default()
+            });
+        }
+    } else if tag_name.eq_ignore_ascii_case("ActionContent") {
+        if inside("ExecutionAction")
+            && let Some(action) = parsed.execution_actions.last_mut()
+        {
+            if action.title.is_empty() {
+                action.title = attr_value(attrs, "title").unwrap_or("").to_string();
+            }
+            if action.script_text.is_empty() {
+                action.script_text = attr_value(attrs, "scriptText").unwrap_or("").to_string();
+            }
+            if action.shell_to_invoke.is_empty() {
+                action.shell_to_invoke =
+                    attr_value(attrs, "shellToInvoke").unwrap_or("").to_string();
+            }
+        }
     } else if tag_name.eq_ignore_ascii_case("BuildableReference") {
         let b = buildable_from_attrs(attrs);
+        if inside("EnvironmentBuildable") && inside("ExecutionAction") {
+            if let Some(action) = parsed.execution_actions.last_mut()
+                && action.environment_buildable.is_none()
+            {
+                action.environment_buildable = Some(b);
+            }
+            return;
+        }
         if !b.blueprint_name.is_empty() {
             parsed.all_buildables.push(b.clone());
         }
@@ -317,19 +745,42 @@ fn handle_xcscheme_open(
         if in_launch_runnable && parsed.launch_runnable.is_none() && !b.blueprint_name.is_empty() {
             parsed.launch_runnable = Some(b.clone());
         }
+        if !b.blueprint_name.is_empty() && inside("MacroExpansion") {
+            if inside("TestAction") && parsed.test_macro_expansion.is_none() {
+                parsed.test_macro_expansion = Some(b.clone());
+            } else if inside("LaunchAction") && parsed.launch_macro_expansion.is_none() {
+                parsed.launch_macro_expansion = Some(b.clone());
+            }
+        }
         if let Some((_, _, _, slot)) = cur_build_entry
             && slot.is_none()
             && !b.blueprint_name.is_empty()
         {
             *slot = Some(b.clone());
         }
-        if let Some((_, slot)) = cur_testable
-            && slot.is_none()
+        if let Some(testable) = cur_testable
+            && testable.buildable.blueprint_name.is_empty()
             && !b.blueprint_name.is_empty()
         {
-            *slot = Some(b);
+            testable.buildable = b;
         }
     }
+}
+
+/// The innermost scheme action (`BuildAction`, `TestAction`, ...) open on `stack`.
+fn enclosing_scheme_action(stack: &[String]) -> Option<&'static str> {
+    const ACTIONS: &[&str] = &[
+        "BuildAction",
+        "TestAction",
+        "LaunchAction",
+        "ProfileAction",
+        "AnalyzeAction",
+        "ArchiveAction",
+    ];
+    stack
+        .iter()
+        .rev()
+        .find_map(|t| ACTIONS.iter().find(|a| t.eq_ignore_ascii_case(a)).copied())
 }
 
 /// Select the primary [`SchemeBuildableRef`] from a parsed `.xcscheme`.
@@ -396,13 +847,56 @@ pub fn resolve_scheme_primary_blueprint(raw: &str) -> Option<String> {
     select_primary_buildable(&parsed).map(|b| b.blueprint_name.clone())
 }
 
+/// Whether `scheme` can name a scheme file: one path component that is not empty, `.` or `..`
+/// and holds no `/`, `\` or NUL, so joining it can only name a file inside `xcschemes/`.
+/// Xcode's scheme names never are or hold these; such a name names no scheme. Other names,
+/// `App..Beta` among them, are file names like any other.
+fn is_plain_scheme_name(scheme: &str) -> bool {
+    !matches!(scheme, "" | "." | "..") && !scheme.contains(['/', '\\', '\0'])
+}
+
+/// Where the shared scheme `scheme` lives inside `container` (an `.xcodeproj` or
+/// `.xcworkspace`): `xcshareddata/xcschemes/<scheme>.xcscheme`, whether or not it exists. `None`
+/// for a name that is not a single plain path component (see `is_plain_scheme_name`).
+pub fn shared_scheme_path(container: &Path, scheme: &str) -> Option<PathBuf> {
+    let scheme = scheme.trim();
+    is_plain_scheme_name(scheme).then(|| {
+        container
+            .join("xcshareddata/xcschemes")
+            .join(format!("{scheme}.xcscheme"))
+    })
+}
+
+/// The shared scheme file `scheme` names inside `xcodeproj` ([`shared_scheme_path`]), when an
+/// entry exists there. A symbolic link, directory or other entry counts, so the scheme guard
+/// reports it instead of the run going on as if there were no scheme.
+pub fn xcodeproj_scheme_file(xcodeproj: &Path, scheme: &str) -> Option<PathBuf> {
+    shared_scheme_path(xcodeproj, scheme).filter(|file| fs::symlink_metadata(file).is_ok())
+}
+
+/// The scheme file at `file`, parsed, when the canonical bounded reader accepts it (a regular
+/// file, not a symbolic link, at most 2 MiB, UTF-8, and inside `root` when provided).
+fn read_parsed_scheme(file: &Path, root: Option<&Path>) -> Option<ParsedXcscheme> {
+    guard::read_scheme_file(file, root)
+        .ok()
+        .map(|raw| parse_xcscheme_xml(&raw))
+}
+
 /// Resolve the primary `BlueprintName` for `scheme` inside `xcodeproj`.
-pub fn resolve_scheme_blueprint_name(xcodeproj: &Path, scheme: &str) -> Option<String> {
-    let scheme_file = xcodeproj
-        .join("xcshareddata/xcschemes")
-        .join(format!("{scheme}.xcscheme"));
-    let raw = fs::read_to_string(scheme_file).ok()?;
-    resolve_scheme_primary_blueprint(&raw)
+///
+/// When `confine_root` is `Some`, the scheme file must resolve inside `confine_root` (matching
+/// [`scheme_file_unsupported_inputs`] so an `.xcodeproj/xcshareddata` symlinked to another
+/// directory inside the same repository is accepted); otherwise it is confined to `xcodeproj`.
+pub fn resolve_scheme_blueprint_name(
+    xcodeproj: &Path,
+    scheme: &str,
+    confine_root: Option<&Path>,
+) -> Option<String> {
+    let parsed = read_parsed_scheme(
+        &xcodeproj_scheme_file(xcodeproj, scheme)?,
+        confine_root.or(Some(xcodeproj)),
+    )?;
+    select_primary_buildable(&parsed).map(|b| b.blueprint_name.clone())
 }
 
 fn collect_non_skipped_testables(parsed: &ParsedXcscheme) -> Vec<String> {
@@ -418,15 +912,31 @@ fn collect_non_skipped_testables(parsed: &ParsedXcscheme) -> Vec<String> {
     out
 }
 
-/// Resolve all non-skipped testable `BlueprintName`s for `scheme` inside `xcodeproj`.
-pub fn resolve_scheme_testable_names(xcodeproj: &Path, scheme: &str) -> Vec<String> {
-    let scheme_file = xcodeproj
-        .join("xcshareddata/xcschemes")
-        .join(format!("{scheme}.xcscheme"));
-    let Ok(raw) = fs::read_to_string(scheme_file) else {
+/// Resolve all non-skipped testable `BlueprintName`s for `scheme` inside `xcodeproj`
+/// (including enabled targets declared by the scheme's default `.xctestplan` when `<TestPlans>` is
+/// present).
+///
+/// When `confine_root` is `Some`, the scheme and any referenced `.xctestplan` must resolve inside
+/// `confine_root` (matching [`scheme_file_unsupported_inputs`]); otherwise it is confined to
+/// `xcodeproj` / its parent directory.
+pub fn resolve_scheme_testable_names(
+    xcodeproj: &Path,
+    scheme: &str,
+    confine_root: Option<&Path>,
+) -> Vec<String> {
+    let Some(file) = xcodeproj_scheme_file(xcodeproj, scheme) else {
         return Vec::new();
     };
-    let parsed = parse_xcscheme_xml(&raw);
+    let Some(parsed) = read_parsed_scheme(&file, confine_root.or(Some(xcodeproj))) else {
+        return Vec::new();
+    };
+    if parsed.has_test_plans_element || !parsed.test_plan_refs.is_empty() {
+        let plan_root = confine_root.or_else(|| xcodeproj.parent());
+        return crate::xctestplan::resolve_scheme_test_config_for_file(
+            &file, &parsed, plan_root, None,
+        )
+        .testable_names;
+    }
     collect_non_skipped_testables(&parsed)
 }
 
@@ -444,8 +954,13 @@ fn validate_confined_storekit_file(cand: &Path, confine_root: Option<&Path>) -> 
     }
     let canon = fs::canonicalize(cand).ok()?;
     if let Some(root) = confine_root {
-        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if !canon.starts_with(&canon_root) {
+        let effective_root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        let canon_root = fs::canonicalize(effective_root).ok()?;
+        if !canon.starts_with(&canon_root) || canon == canon_root {
             return None;
         }
     }
@@ -462,8 +977,7 @@ fn resolve_storekit_ref_for_scheme_file(
         .test_storekit_configuration
         .as_deref()
         .or_else(|| {
-            parsed
-                .test_uses_launch_scheme_args_env
+            (parsed.test_uses_launch_args_env == Some(true))
                 .then_some(parsed.launch_storekit_configuration.as_deref())
                 .flatten()
         })?
@@ -508,6 +1022,27 @@ fn resolve_storekit_ref_for_scheme_file(
     None
 }
 
+fn resolve_workspace_scheme_storekit_configuration(
+    ws: &ParsedXcWorkspace,
+    container_path: &Path,
+    scheme: &str,
+) -> Option<PathBuf> {
+    let (resolved, parsed) = resolve_workspace_scheme_with_parsed(ws, scheme)?;
+    let parsed = parsed?;
+    let owner = resolved
+        .scheme_file
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap_or(container_path);
+    resolve_storekit_ref_for_scheme_file(
+        &resolved.scheme_file,
+        owner,
+        &parsed,
+        Some(&ws.workspace_root),
+    )
+}
+
 /// Resolve the active `.storekit` configuration file declared via
 /// `<StoreKitConfigurationFileReference>` in `scheme` inside an `.xcodeproj` or `.xcworkspace`.
 ///
@@ -532,28 +1067,12 @@ pub fn resolve_scheme_storekit_configuration(
             Some(root) => parse_xcworkspace_confined(container_path, root).ok()?,
             None => parse_xcworkspace(container_path).ok()?,
         };
-        let resolved = resolve_workspace_scheme(&ws, trimmed)?;
-        let raw = fs::read_to_string(&resolved.scheme_file).ok()?;
-        let parsed = parse_xcscheme_xml(&raw);
-        let owner = resolved
-            .scheme_file
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .unwrap_or(container_path);
-        return resolve_storekit_ref_for_scheme_file(
-            &resolved.scheme_file,
-            owner,
-            &parsed,
-            confine_root,
-        );
+        return resolve_workspace_scheme_storekit_configuration(&ws, container_path, trimmed);
     }
-    let scheme_file = container_path
-        .join("xcshareddata/xcschemes")
-        .join(format!("{trimmed}.xcscheme"));
-    let raw = fs::read_to_string(&scheme_file).ok()?;
-    let parsed = parse_xcscheme_xml(&raw);
-    resolve_storekit_ref_for_scheme_file(&scheme_file, container_path, &parsed, confine_root)
+    let scheme_file = xcodeproj_scheme_file(container_path, trimmed)?;
+    let parsed = read_parsed_scheme(&scheme_file, confine_root.or(Some(container_path)))?;
+    let storekit_root = confine_root.or_else(|| container_path.parent());
+    resolve_storekit_ref_for_scheme_file(&scheme_file, container_path, &parsed, storekit_root)
 }
 
 fn match_referenced_container_to_workspace_project(
@@ -730,6 +1249,16 @@ pub fn parse_pbxproj_default_configuration_name(pbxproj_raw: &str) -> Option<Str
     fallback
 }
 
+fn resolve_workspace_scheme_build_configurations(
+    ws: &ParsedXcWorkspace,
+    scheme: &str,
+) -> SchemeBuildConfigurations {
+    resolve_workspace_scheme_with_parsed(ws, scheme)
+        .and_then(|(_, parsed)| parsed)
+        .map(|parsed| parsed.build_configurations())
+        .unwrap_or_default()
+}
+
 /// Resolve the `buildConfiguration` names declared by `scheme` inside an `.xcodeproj` or
 /// `.xcworkspace` container (excluding `Pods.xcodeproj`).
 pub fn resolve_scheme_build_configurations(
@@ -750,13 +1279,9 @@ pub fn resolve_scheme_build_configurations(
             Some(root) => parse_xcworkspace_confined(container_path, root).ok(),
             None => parse_xcworkspace(container_path).ok(),
         };
-        if let Some(ws) = ws
-            && let Some(resolved) = resolve_workspace_scheme(&ws, trimmed)
-            && let Ok(raw) = fs::read_to_string(&resolved.scheme_file)
-        {
-            return parse_xcscheme_configurations(&raw);
-        }
-        return SchemeBuildConfigurations::default();
+        return ws
+            .map(|ws| resolve_workspace_scheme_build_configurations(&ws, trimmed))
+            .unwrap_or_default();
     }
     let xcodeproj_dir =
         if container_path.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj") {
@@ -767,12 +1292,20 @@ pub fn resolve_scheme_build_configurations(
     if is_pods_xcodeproj(xcodeproj_dir) {
         return SchemeBuildConfigurations::default();
     }
-    let scheme_file = xcodeproj_dir
-        .join("xcshareddata/xcschemes")
-        .join(format!("{trimmed}.xcscheme"));
-    fs::read_to_string(scheme_file)
-        .map(|raw| parse_xcscheme_configurations(&raw))
+    xcodeproj_scheme_file(xcodeproj_dir, trimmed)
+        .and_then(|file| read_parsed_scheme(&file, confine_root.or(Some(xcodeproj_dir))))
+        .map(|parsed| parsed.build_configurations())
         .unwrap_or_default()
+}
+
+fn read_bounded_pbxproj_utf8(pbx_path: &Path, confine_root: Option<&Path>) -> Option<String> {
+    let bytes = xcloom_core::fs_safe::read_bounded_regular_bytes(
+        pbx_path,
+        crate::pbxproj_build::MAX_PBXPROJ_BYTES as u64,
+        confine_root,
+    )
+    .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Resolve the default build configuration for `container_path` (`.xcodeproj`, `.xcworkspace`, or
@@ -811,11 +1344,13 @@ pub fn resolve_scheme_default_configuration(
             None => parse_xcworkspace(container_path).ok(),
         };
         if let Some(ws) = ws {
+            let pbx_confine = confine_root.or(Some(ws.workspace_root.as_path()));
             if let Some(s) = scheme.map(str::trim).filter(|s| !s.is_empty())
                 && let Some(res) = resolve_workspace_scheme(&ws, s)
                 && let Some(ref primary_xp) = res.primary_xcodeproj
                 && !is_pods_xcodeproj(primary_xp)
-                && let Ok(raw) = fs::read_to_string(primary_xp.join("project.pbxproj"))
+                && let Some(raw) =
+                    read_bounded_pbxproj_utf8(&primary_xp.join("project.pbxproj"), pbx_confine)
                 && let Some(def) = parse_pbxproj_default_configuration_name(&raw)
             {
                 return Some(def);
@@ -824,7 +1359,8 @@ pub fn resolve_scheme_default_configuration(
                 if is_pods_xcodeproj(proj) {
                     continue;
                 }
-                if let Ok(raw) = fs::read_to_string(proj.join("project.pbxproj"))
+                if let Some(raw) =
+                    read_bounded_pbxproj_utf8(&proj.join("project.pbxproj"), pbx_confine)
                     && let Some(def) = parse_pbxproj_default_configuration_name(&raw)
                 {
                     return Some(def);
@@ -843,8 +1379,7 @@ pub fn resolve_scheme_default_configuration(
         }
         container_path.join("project.pbxproj")
     };
-    fs::read_to_string(pbx_path)
-        .ok()
+    read_bounded_pbxproj_utf8(&pbx_path, confine_root)
         .and_then(|raw| parse_pbxproj_default_configuration_name(&raw))
 }
 
@@ -895,67 +1430,90 @@ pub fn classify_xcscheme_product(parsed: &ParsedXcscheme) -> (bool, bool) {
     (is_primary_app, is_extension)
 }
 
-/// Resolve `scheme` inside an `.xcworkspace` — checking `<Workspace>.xcworkspace/xcshareddata/xcschemes/`
-/// first, then `<Member>.xcodeproj/xcshareddata/xcschemes/` in workspace declaration order.
+/// Every shared scheme file `scheme` can resolve to inside `ws`, in lookup order: the
+/// workspace's own `xcshareddata/xcschemes/`, then each member `.xcodeproj`'s in declaration
+/// order, `Pods.xcodeproj` excepted. Each is `(owner container, scheme file path)`, whether or
+/// not the file exists; none for a name that is not a plain path component
+/// ([`shared_scheme_path`]). [`resolve_workspace_scheme`] takes the first that exists, and a
+/// Direct build receipt records the absent ones, so a scheme created later in any of them is
+/// seen.
+pub fn workspace_scheme_candidates(
+    ws: &ParsedXcWorkspace,
+    scheme: &str,
+) -> Vec<(PathBuf, PathBuf)> {
+    std::iter::once(&ws.workspace_dir)
+        .chain(ws.projects.iter().filter(|p| !is_pods_xcodeproj(p)))
+        .filter_map(|c| shared_scheme_path(c, scheme).map(|file| (c.clone(), file)))
+        .collect()
+}
+
+fn resolve_workspace_scheme_with_parsed(
+    ws: &ParsedXcWorkspace,
+    scheme: &str,
+) -> Option<(ResolvedWorkspaceScheme, Option<ParsedXcscheme>)> {
+    let trimmed = scheme.trim();
+    let (owner_container, scheme_file) = workspace_scheme_candidates(ws, trimmed)
+        .into_iter()
+        .find(|(_, file)| fs::symlink_metadata(file).is_ok())?;
+    let Some(parsed) = read_parsed_scheme(&scheme_file, Some(&ws.workspace_root)) else {
+        return Some((
+            ResolvedWorkspaceScheme {
+                scheme_name: trimmed.to_string(),
+                scheme_file,
+                ..Default::default()
+            },
+            None,
+        ));
+    };
+    let primary = select_primary_buildable(&parsed);
+    let primary_blueprint_name = primary.map(|b| b.blueprint_name.clone());
+    let primary_xcodeproj = primary
+        .and_then(|b| {
+            match_referenced_container_to_workspace_project(
+                &b.referenced_container,
+                &owner_container,
+                ws,
+            )
+        })
+        .or_else(|| {
+            (owner_container.extension().and_then(|s| s.to_str()) == Some("xcodeproj"))
+                .then_some(owner_container)
+        });
+    let testable_names = if parsed.has_test_plans_element || !parsed.test_plan_refs.is_empty() {
+        crate::xctestplan::resolve_scheme_test_config_for_file(
+            &scheme_file,
+            &parsed,
+            Some(&ws.workspace_root),
+            None,
+        )
+        .testable_names
+    } else {
+        collect_non_skipped_testables(&parsed)
+    };
+    let resolved = ResolvedWorkspaceScheme {
+        scheme_name: trimmed.to_string(),
+        scheme_file,
+        primary_blueprint_name,
+        primary_xcodeproj,
+        testable_names,
+    };
+    Some((resolved, Some(parsed)))
+}
+
+/// Resolve `scheme` inside an `.xcworkspace`: the first of [`workspace_scheme_candidates`] with an
+/// entry on disk. An entry the bounded reader rejects (a symbolic link, a directory, a file over
+/// 2 MiB, one that is not UTF-8 or cannot be read) still resolves, with no blueprint, project or
+/// testables, so the scheme guard reports it.
 pub fn resolve_workspace_scheme(
     ws: &ParsedXcWorkspace,
     scheme: &str,
 ) -> Option<ResolvedWorkspaceScheme> {
-    let trimmed = scheme.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let fname = format!("{trimmed}.xcscheme");
-    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(1 + ws.projects.len());
-    candidates.push((
-        ws.workspace_dir.clone(),
-        ws.workspace_dir.join("xcshareddata/xcschemes").join(&fname),
-    ));
-    for proj in &ws.projects {
-        if is_pods_xcodeproj(proj) {
-            continue;
-        }
-        candidates.push((
-            proj.clone(),
-            proj.join("xcshareddata/xcschemes").join(&fname),
-        ));
-    }
-
-    for (owner_container, scheme_file) in candidates {
-        let Ok(raw) = fs::read_to_string(&scheme_file) else {
-            continue;
-        };
-        let parsed = parse_xcscheme_xml(&raw);
-        let primary = select_primary_buildable(&parsed);
-        let primary_blueprint_name = primary.map(|b| b.blueprint_name.clone());
-        let primary_xcodeproj = primary
-            .and_then(|b| {
-                match_referenced_container_to_workspace_project(
-                    &b.referenced_container,
-                    &owner_container,
-                    ws,
-                )
-            })
-            .or_else(|| {
-                (owner_container.extension().and_then(|s| s.to_str()) == Some("xcodeproj"))
-                    .then_some(owner_container)
-            });
-        return Some(ResolvedWorkspaceScheme {
-            scheme_name: trimmed.to_string(),
-            scheme_file,
-            primary_blueprint_name,
-            primary_xcodeproj,
-            testable_names: collect_non_skipped_testables(&parsed),
-        });
-    }
-    None
+    resolve_workspace_scheme_with_parsed(ws, scheme).map(|(resolved, _)| resolved)
 }
 
 fn workspace_member_projects_for_discovery(src_dir: &Path, ws_path: &Path) -> Vec<PathBuf> {
     let mut members: Vec<PathBuf> = Vec::new();
-    let parsed_opt = parse_xcworkspace_confined(ws_path, src_dir)
-        .or_else(|_| parse_xcworkspace(ws_path))
-        .ok();
+    let parsed_opt = parse_xcworkspace_confined(ws_path, src_dir).ok();
     if let Some(ws) = parsed_opt {
         for p in ws.projects {
             if !is_pods_xcodeproj(&p) && !members.contains(&p) {
@@ -964,13 +1522,18 @@ fn workspace_member_projects_for_discovery(src_dir: &Path, ws_path: &Path) -> Ve
         }
     }
     if let Some(parent) = ws_path.parent()
+        && let Ok(canon_src) = fs::canonicalize(src_dir)
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent.starts_with(&canon_src)
         && let Ok(entries) = fs::read_dir(parent)
     {
         let mut sibs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.extension().and_then(|s| s.to_str()) == Some("xcodeproj") && !is_pods_xcodeproj(p)
+                p.extension().and_then(|s| s.to_str()) == Some("xcodeproj")
+                    && !is_pods_xcodeproj(p)
+                    && fs::canonicalize(p).is_ok_and(|c| c.starts_with(&canon_src))
             })
             .collect();
         sibs.sort();
@@ -1228,7 +1791,13 @@ fn collect_shared_schemes_split(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            scheme_dirs.push(container_path.join("xcshareddata").join("xcschemes"));
+            let container_confined = fs::canonicalize(src_dir)
+                .ok()
+                .zip(fs::canonicalize(&container_path).ok())
+                .is_some_and(|(canon_src, canon_c)| canon_c.starts_with(&canon_src));
+            if container_confined {
+                scheme_dirs.push(container_path.join("xcshareddata").join("xcschemes"));
+            }
             if container_args[0] == "-workspace" {
                 ws_members = workspace_member_projects_for_discovery(src_dir, &container_path);
                 for p in &ws_members {
@@ -1259,10 +1828,8 @@ fn collect_shared_schemes_split(
             if !seen.insert(s.clone()) {
                 continue;
             }
-            let (is_app, is_ext, bp, bname) = fs::read_to_string(&p)
-                .ok()
-                .map(|raw| {
-                    let parsed = parse_xcscheme_xml(&raw);
+            let (is_app, is_ext, bp, bname) = read_parsed_scheme(&p, Some(src_dir))
+                .map(|parsed| {
                     let (is_app, is_ext) = classify_xcscheme_product(&parsed);
                     let primary = select_primary_buildable(&parsed);
                     (
@@ -1362,7 +1929,7 @@ pub fn discover_shared_schemes_in_container_for_platform(
     }
     let mut schemes = Vec::new();
     for pbx in pbx_paths {
-        if let Ok(txt) = fs::read_to_string(&pbx) {
+        if let Some(txt) = read_bounded_pbxproj_utf8(&pbx, Some(src_dir)) {
             for block in txt.split("isa = PBXNativeTarget;").skip(1) {
                 let body = extract_pbx_block_body(block);
                 let mut is_app = false;
@@ -1414,182 +1981,13 @@ pub fn discover_shared_schemes_in_container(
     discover_shared_schemes_in_container_for_platform(src_dir, container_args, None)
 }
 
+mod guard;
+pub use guard::{
+    read_scheme_file, scheme_file_has_build_pre_shell_actions, scheme_file_unsupported_inputs,
+    scheme_file_unsupported_inputs_for_build, scheme_file_unsupported_inputs_for_platform,
+    scheme_unsupported_inputs, scheme_unsupported_inputs_for_build, SchemeUse,
+    MAX_SCHEME_FILE_BYTES,
+};
+
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod wave7_xcscheme_tests {
-    use super::*;
-
-    #[test]
-    fn parses_custom_build_configurations_from_xcscheme_and_pbxproj_default() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Scheme LastUpgradeVersion = "1600" version = "1.7">
-   <TestAction buildConfiguration = "DevDebug" shouldUseLaunchSchemeArgsEnv = "YES">
-   </TestAction>
-   <LaunchAction buildConfiguration = "Staging">
-      <BuildableProductRunnable>
-         <BuildableReference BuildableName = "Demo.app" BlueprintName = "Demo" ReferencedContainer = "container:Demo.xcodeproj" />
-      </BuildableProductRunnable>
-   </LaunchAction>
-   <ProfileAction buildConfiguration = "StagingProfile" />
-   <AnalyzeAction buildConfiguration = "DevDebug" />
-   <ArchiveAction buildConfiguration = "ProdRelease" revealArchiveInOrganizer = "YES" />
-</Scheme>"#;
-        let parsed = parse_xcscheme_xml(xml);
-        assert_eq!(parsed.launch_configuration.as_deref(), Some("Staging"));
-        assert_eq!(parsed.test_configuration.as_deref(), Some("DevDebug"));
-        assert_eq!(parsed.archive_configuration.as_deref(), Some("ProdRelease"));
-        assert_eq!(
-            parsed.profile_configuration.as_deref(),
-            Some("StagingProfile")
-        );
-        assert_eq!(parsed.analyze_configuration.as_deref(), Some("DevDebug"));
-
-        let cfgs = parse_xcscheme_configurations(xml);
-        assert_eq!(cfgs, parsed.build_configurations());
-
-        let td = tempfile::tempdir().unwrap();
-        let proj = td.path().join("Demo.xcodeproj");
-        fs::create_dir_all(proj.join("xcshareddata/xcschemes")).unwrap();
-        fs::write(proj.join("xcshareddata/xcschemes/Demo.xcscheme"), xml).unwrap();
-        fs::write(
-            proj.join("project.pbxproj"),
-            r#"// !$*UTF8*$!
-{
-  objects = {
-    T_CL = { isa = XCConfigurationList; buildConfigurations = (C1); defaultConfigurationName = TargetOnly; };
-    P_CL = { isa = XCConfigurationList; buildConfigurations = (C1, C2); defaultConfigurationName = "CustomDefault"; };
-    PROJ = { isa = PBXProject; buildConfigurationList = P_CL /* Build configuration list for PBXProject */; targets = (); };
-  };
-}
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            resolve_scheme_default_configuration(&proj, Some("Demo"), false, false, None)
-                .as_deref(),
-            Some("Staging")
-        );
-        assert_eq!(
-            resolve_scheme_default_configuration(&proj, Some("Demo"), true, false, None).as_deref(),
-            Some("DevDebug")
-        );
-        assert_eq!(
-            resolve_scheme_default_configuration(&proj, Some("Demo"), false, true, None).as_deref(),
-            Some("ProdRelease")
-        );
-        assert_eq!(
-            resolve_scheme_default_configuration(&proj, Some("Missing"), false, false, None)
-                .as_deref(),
-            Some("CustomDefault")
-        );
-        assert_eq!(
-            resolve_scheme_default_configuration(&proj, None, false, false, None).as_deref(),
-            Some("CustomDefault")
-        );
-    }
-
-    #[test]
-    fn deprioritizes_appex_excludes_pods_and_scores_stem_and_platform() {
-        let td = tempfile::tempdir().unwrap();
-        let root = td.path();
-        let proj = root.join("NetNewsWire.xcodeproj");
-        let sdir = proj.join("xcshareddata/xcschemes");
-        fs::create_dir_all(&sdir).unwrap();
-        fs::write(proj.join("project.pbxproj"), "// !$*UTF8*$!\n{}\n").unwrap();
-
-        let app_xml = |bp: &str, app: &str| {
-            format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<Scheme version="1.7">
-  <BuildAction><BuildActionEntries>
-    <BuildActionEntry buildForRunning="YES" buildForArchiving="YES">
-      <BuildableReference BlueprintName="{bp}" BuildableName="{app}" ReferencedContainer="container:NetNewsWire.xcodeproj" />
-    </BuildActionEntry>
-  </BuildActionEntries></BuildAction>
-  <LaunchAction buildConfiguration="Debug"><BuildableProductRunnable>
-    <BuildableReference BlueprintName="{bp}" BuildableName="{app}" ReferencedContainer="container:NetNewsWire.xcodeproj" />
-  </BuildableProductRunnable></LaunchAction>
-</Scheme>"#
-            )
-        };
-        let ext_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Scheme version="1.7">
-  <BuildAction><BuildActionEntries>
-    <BuildActionEntry buildForRunning="YES" buildForArchiving="YES">
-      <BuildableReference BlueprintName="AAAWidgetExtension" BuildableName="AAAWidgetExtension.appex" ReferencedContainer="container:NetNewsWire.xcodeproj" />
-    </BuildActionEntry>
-    <BuildActionEntry buildForRunning="YES" buildForArchiving="YES">
-      <BuildableReference BlueprintName="NetNewsWire-iOS" BuildableName="NetNewsWire.app" ReferencedContainer="container:NetNewsWire.xcodeproj" />
-    </BuildActionEntry>
-  </BuildActionEntries></BuildAction>
-  <LaunchAction buildConfiguration="Debug"><BuildableProductRunnable>
-    <BuildableReference BlueprintName="NetNewsWire-iOS" BuildableName="NetNewsWire.app" ReferencedContainer="container:NetNewsWire.xcodeproj" />
-  </BuildableProductRunnable></LaunchAction>
-</Scheme>"#;
-
-        fs::write(sdir.join("AAAWidgetExtension.xcscheme"), ext_xml).unwrap();
-        fs::write(
-            sdir.join("NetNewsWire-Beta.xcscheme"),
-            app_xml("NetNewsWire-iOS", "NetNewsWire.app"),
-        )
-        .unwrap();
-        fs::write(
-            sdir.join("NetNewsWire-macOS.xcscheme"),
-            app_xml("NetNewsWire-macOS", "NetNewsWire.app"),
-        )
-        .unwrap();
-        fs::write(
-            sdir.join("NetNewsWire-iOS.xcscheme"),
-            app_xml("NetNewsWire-iOS", "NetNewsWire.app"),
-        )
-        .unwrap();
-
-        let args = vec!["-project".to_string(), "NetNewsWire.xcodeproj".to_string()];
-        let ios_apps = discover_shared_app_schemes_in_container_for_platform(
-            root,
-            &args,
-            Some(ApplePlatform::IosSimulator),
-        );
-        assert_eq!(
-            ios_apps.first().map(String::as_str),
-            Some("NetNewsWire-iOS")
-        );
-        assert!(
-            !ios_apps.contains(&"AAAWidgetExtension".to_string()),
-            ".appex scheme must NOT be classified as a primary .app scheme: {ios_apps:?}"
-        );
-
-        let mac_apps = discover_shared_app_schemes_in_container_for_platform(
-            root,
-            &args,
-            Some(ApplePlatform::MacOs),
-        );
-        assert_eq!(
-            mac_apps.first().map(String::as_str),
-            Some("NetNewsWire-macOS")
-        );
-
-        let all = discover_shared_schemes_in_container_for_platform(
-            root,
-            &args,
-            Some(ApplePlatform::IosSimulator),
-        );
-        assert_eq!(all.first().map(String::as_str), Some("NetNewsWire-iOS"));
-        assert_eq!(all.last().map(String::as_str), Some("AAAWidgetExtension"));
-
-        // Pods.xcodeproj must be excluded even when passed directly or inside a workspace.
-        let pods = root.join("Pods/Pods.xcodeproj");
-        fs::create_dir_all(pods.join("xcshareddata/xcschemes")).unwrap();
-        fs::write(
-            pods.join("xcshareddata/xcschemes/PodsApp.xcscheme"),
-            app_xml("PodsApp", "PodsApp.app"),
-        )
-        .unwrap();
-        let pods_args = vec!["-project".to_string(), "Pods/Pods.xcodeproj".to_string()];
-        assert!(discover_shared_schemes_in_container(root, &pods_args).is_empty());
-        assert!(discover_shared_app_schemes_in_container(root, &pods_args).is_empty());
-    }
-}

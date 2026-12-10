@@ -639,25 +639,42 @@ fn plist_value_brief(v: &Value) -> String {
     }
 }
 
-/// Every entitlement in `app_ent` that `profile_ent` does not grant (what `installd` rejects with
-/// "The executable was signed with invalid entitlements").
-pub fn entitlement_violations(app_ent: &Dictionary, profile_ent: &Dictionary) -> Vec<String> {
+/// `(key, problem)` for every entitlement in `app_ent` that `profile_ent` does not grant (what
+/// `installd` rejects with "The executable was signed with invalid entitlements").
+pub fn ungranted_entitlements(
+    app_ent: &Dictionary,
+    profile_ent: &Dictionary,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (key, val) in app_ent {
         match profile_ent.get(key) {
-            None => out.push(format!(
-                "entitlement `{key}` = {} is not in the provisioning profile",
-                plist_value_brief(val)
+            None => out.push((
+                key.clone(),
+                format!(
+                    "entitlement `{key}` = {} is not in the provisioning profile",
+                    plist_value_brief(val)
+                ),
             )),
-            Some(p) if !entitlement_value_allowed(val, p) => out.push(format!(
-                "entitlement `{key}` = {} is not granted by the provisioning profile (profile allows {})",
-                plist_value_brief(val),
-                plist_value_brief(p)
+            Some(p) if !entitlement_value_allowed(val, p) => out.push((
+                key.clone(),
+                format!(
+                    "entitlement `{key}` = {} is not granted by the provisioning profile (profile allows {})",
+                    plist_value_brief(val),
+                    plist_value_brief(p)
+                ),
             )),
             Some(_) => {}
         }
     }
     out
+}
+
+/// The problem lines of [`ungranted_entitlements`].
+pub fn entitlement_violations(app_ent: &Dictionary, profile_ent: &Dictionary) -> Vec<String> {
+    ungranted_entitlements(app_ent, profile_ent)
+        .into_iter()
+        .map(|(_, problem)| problem)
+        .collect()
 }
 
 /// Collect all build-time entitlement & profile compatibility violations for `explicit_entitlements`
@@ -976,7 +993,7 @@ fn normalize_keychain_groups_for_bundle(
 }
 
 /// Keys the profile always sets for the signed bundle; changes to them are not reported.
-fn is_identity_entitlement(key: &str) -> bool {
+pub(crate) fn is_identity_entitlement(key: &str) -> bool {
     matches!(
         key,
         "application-identifier"
@@ -1047,6 +1064,8 @@ pub fn entitlement_narrowing_notes(
 ///   and `com.apple.developer.team-identifier`.
 /// - Guarantees raw `"*"` wildcard entitlements from wildcard provisioning profiles are NEVER
 ///   emitted into signed binary entitlements.
+/// - Gives a bundle that lists no `keychain-access-groups` the profile's groups (a `TEAM.*` one
+///   as the bundle's own group); a bundle whose groups the profile does not grant gets none.
 pub fn resolve_entitlements_intersected_with_profile(
     compiled_entitlements: &Dictionary,
     profile: &ProvisioningProfileMeta,
@@ -1155,7 +1174,10 @@ pub fn resolve_entitlements_intersected_with_profile(
     {
         out.insert("beta-reports-active".into(), Value::Boolean(true));
     }
-    if !out.contains_key("keychain-access-groups")
+    // Only a bundle that lists no keychain group gets the profile's; one whose groups the
+    // profile does not grant loses them rather than getting an unrelated group in their place.
+    if !expanded_compiled.contains_key("keychain-access-groups")
+        && !out.contains_key("keychain-access-groups")
         && let Some(items) = expanded_profile
             .get("keychain-access-groups")
             .and_then(Value::as_array)

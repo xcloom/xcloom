@@ -6,12 +6,14 @@ use super::{
     PLATFORM_TVOSSIMULATOR, PLATFORM_WATCHOS, PLATFORM_WATCHOSSIMULATOR, PLATFORM_XROS,
     PLATFORM_XROSSIMULATOR,
 };
+use crate::fs_safe::{read_bounded_regular_bytes, BoundedReadError};
 use crate::toolchain::SemanticVersion;
 use anyhow::{bail, Context, Result};
 use object::macho::{self, FatHeader, MachHeader32, MachHeader64};
 use object::read::archive::ArchiveFile;
 use object::read::macho::{
     FatArch, LoadCommandIterator, LoadCommandVariant, MachHeader, MachOFatFile32, MachOFatFile64,
+    Nlist,
 };
 use object::{BigEndian, Endianness, ReadRef};
 use serde::{Deserialize, Serialize};
@@ -21,8 +23,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_FAT_ARCHES: usize = 64;
-const MAX_MACHO_SIZEOFCMDS: usize = 16 * 1024 * 1024;
+pub(super) const MAX_MACHO_SIZEOFCMDS: usize = 16 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBERS: usize = 65_536;
+const MAX_MACHO_SYMBOL_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// External defined and undefined symbol names collected across a thin Mach-O object/binary,
+/// Universal FAT binary, BSD/GNU static `.a` archive, or Universal FAT static archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachoSymbolScan {
+    pub defined_external: BTreeSet<String>,
+    pub exported_external: BTreeSet<String>,
+    pub undefined_external: BTreeSet<String>,
+}
 
 /// Container classification returned by [`parse_macho_archive_or_object_summary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +488,15 @@ fn parse_single_macho_reader<R: Read + Seek>(
     Ok(())
 }
 
+pub(crate) fn parse_macho_uuids_from_file(f: &mut File) -> Result<BTreeSet<MachoUuid>> {
+    let slices = enumerate_macho_file_slices(f)?;
+    let mut out = BTreeSet::new();
+    for (offset, size) in slices {
+        parse_single_macho_reader(f, offset, Some(size), Some(&mut out), None, None)?;
+    }
+    Ok(out)
+}
+
 fn parse_macho_file_sections(
     path: &Path,
     mut uuids: Option<&mut BTreeSet<MachoUuid>>,
@@ -818,23 +839,20 @@ pub fn is_macho_magic(bytes: &[u8]) -> bool {
     )
 }
 
+pub(crate) fn parse_macho_dylib_loads_from_file(f: &mut File) -> Result<Vec<MachoDylibLoad>> {
+    let slices = enumerate_macho_file_slices(f)?;
+    let mut out = Vec::new();
+    for (slice_off, slice_sz) in slices {
+        parse_single_macho_reader(f, slice_off, Some(slice_sz), None, None, Some(&mut out))?;
+    }
+    Ok(out)
+}
+
 /// Read ONLY header + load commands (`O(sizeofcmds)` via `File` + `Seek`) from a Mach-O file on
 /// disk and return its dylib load commands across all Thin / `FAT_MAGIC` / `FAT_MAGIC_64` slices.
 pub fn parse_macho_dylib_loads(path: &Path) -> Result<Vec<MachoDylibLoad>> {
     let mut f = File::open(path).with_context(|| format!("opening Mach-O {}", path.display()))?;
-    let slices = enumerate_macho_file_slices(&mut f)?;
-    let mut out = Vec::new();
-    for (slice_off, slice_sz) in slices {
-        parse_single_macho_reader(
-            &mut f,
-            slice_off,
-            Some(slice_sz),
-            None,
-            None,
-            Some(&mut out),
-        )?;
-    }
-    Ok(out)
+    parse_macho_dylib_loads_from_file(&mut f)
 }
 
 fn summarize_thin_macho_slice(
@@ -960,4 +978,196 @@ pub fn parse_macho_archive_or_object_summary(bytes: &[u8]) -> Result<MachoArchiv
         member_count: 1,
         slices: vec![slice],
     })
+}
+
+fn symbol_name_matches_filter(raw: &[u8], filter: Option<&[&str]>) -> bool {
+    match filter {
+        None => true,
+        Some(allowed) => allowed.iter().any(|s| s.as_bytes() == raw),
+    }
+}
+
+fn scan_symtab_entries<H: MachHeader<Endian = Endianness>>(
+    slice: &[u8],
+    header: &H,
+    endian: Endianness,
+    filter_defined: Option<&[&str]>,
+    filter_undefined: Option<&[&str]>,
+    out: &mut MachoSymbolScan,
+) -> Result<()> {
+    let mut cmds = header
+        .load_commands(endian, slice, 0)
+        .map_err(|e| anyhow::anyhow!("invalid Mach-O load commands during symbol scan: {e}"))?;
+    while let Some(cmd) = cmds
+        .next()
+        .map_err(|e| anyhow::anyhow!("invalid Mach-O load command during symbol scan: {e}"))?
+    {
+        let Ok(LoadCommandVariant::Symtab(st)) = cmd.variant() else {
+            continue;
+        };
+        let table = st
+            .symbols::<H, _>(endian, slice)
+            .map_err(|e| anyhow::anyhow!("invalid Mach-O LC_SYMTAB during symbol scan: {e}"))?;
+        let strings = table.strings();
+        for sym in table.iter() {
+            let n_type = sym.n_type();
+            if (n_type & macho::N_STAB) != 0 {
+                continue;
+            }
+            let sym_type = n_type & macho::N_TYPE;
+            let is_ext = (n_type & macho::N_EXT) != 0;
+            let is_pext = (n_type & macho::N_PEXT) != 0;
+            let n_value: u64 = sym.n_value(endian).into();
+
+            if sym_type == macho::N_UNDF && is_ext && n_value == 0 {
+                let raw_name = sym.name(endian, strings).map_err(|e| {
+                    anyhow::anyhow!("invalid Mach-O symbol string offset during symbol scan: {e}")
+                })?;
+                if symbol_name_matches_filter(raw_name, filter_undefined)
+                    && let Ok(name) = std::str::from_utf8(raw_name)
+                {
+                    out.undefined_external.insert(name.to_string());
+                }
+            } else if (is_ext || is_pext)
+                && (matches!(sym_type, macho::N_SECT | macho::N_ABS | macho::N_INDR)
+                    || (sym_type == macho::N_UNDF && n_value != 0))
+            {
+                let raw_name = sym.name(endian, strings).map_err(|e| {
+                    anyhow::anyhow!("invalid Mach-O symbol string offset during symbol scan: {e}")
+                })?;
+                if symbol_name_matches_filter(raw_name, filter_defined)
+                    && let Ok(name) = std::str::from_utf8(raw_name)
+                {
+                    if is_ext && !is_pext {
+                        out.exported_external.insert(name.to_string());
+                    }
+                    out.defined_external.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_thin_macho_slice_symbols(
+    slice: &[u8],
+    filter_defined: Option<&[&str]>,
+    filter_undefined: Option<&[&str]>,
+    out: &mut MachoSymbolScan,
+) -> Result<()> {
+    if slice.len() < 28 {
+        bail!("file too small to be Mach-O ({} bytes)", slice.len());
+    }
+    let raw_be = u32::from_be_bytes(slice[0..4].try_into().unwrap());
+    let Some((is_64, _)) = is_thin_macho_magic(raw_be) else {
+        bail!("unrecognized Mach-O magic {raw_be:#x}");
+    };
+    if is_64 {
+        let header = MachHeader64::<Endianness>::parse(slice, 0)
+            .map_err(|e| anyhow::anyhow!("truncated or invalid 64-bit Mach-O header: {e}"))?;
+        let endian = header
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 64-bit Mach-O endianness: {e}"))?;
+        scan_symtab_entries(slice, header, endian, filter_defined, filter_undefined, out)
+    } else {
+        let header = MachHeader32::<Endianness>::parse(slice, 0)
+            .map_err(|e| anyhow::anyhow!("truncated or invalid 32-bit Mach-O header: {e}"))?;
+        let endian = header
+            .endian()
+            .map_err(|e| anyhow::anyhow!("invalid 32-bit Mach-O endianness: {e}"))?;
+        scan_symtab_entries(slice, header, endian, filter_defined, filter_undefined, out)
+    }
+}
+
+fn scan_archive_bytes_symbols(
+    bytes: &[u8],
+    filter_defined: Option<&[&str]>,
+    filter_undefined: Option<&[&str]>,
+    out: &mut MachoSymbolScan,
+) -> Result<()> {
+    let archive = ArchiveFile::parse(bytes)
+        .map_err(|e| anyhow::anyhow!("invalid static archive container: {e}"))?;
+    for (idx, member_res) in archive.members().enumerate() {
+        if idx >= MAX_ARCHIVE_MEMBERS {
+            bail!("static archive exceeds maximum member limit ({MAX_ARCHIVE_MEMBERS})");
+        }
+        let member =
+            member_res.map_err(|e| anyhow::anyhow!("invalid static archive member {idx}: {e}"))?;
+        if is_archive_symdef_member(member.name()) {
+            continue;
+        }
+        let data = member
+            .data(bytes)
+            .map_err(|e| anyhow::anyhow!("truncated static archive member {idx}: {e}"))?;
+        if data.len() < 4 {
+            continue;
+        }
+        let raw_be = u32::from_be_bytes(data[0..4].try_into().unwrap());
+        if is_thin_macho_magic(raw_be).is_some() {
+            scan_thin_macho_slice_symbols(data, filter_defined, filter_undefined, out)?;
+        } else {
+            let member_name = String::from_utf8_lossy(member.name());
+            bail!(
+                "static archive member '{member_name}' has non-Mach-O magic {raw_be:#x} (e.g. LLVM bitcode)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Scan external defined and undefined symbol names from a thin Mach-O object/binary, Universal
+/// FAT binary, BSD/GNU static `.a` archive, or Universal FAT static archive using
+/// `object::read::{macho, archive}`.
+///
+/// When `filter_defined` or `filter_undefined` is `Some`, only matching symbol names are retained
+/// without allocating strings for unmatched entries.
+pub fn scan_macho_archive_or_object_symbols(
+    bytes: &[u8],
+    filter_defined: Option<&[&str]>,
+    filter_undefined: Option<&[&str]>,
+) -> Result<MachoSymbolScan> {
+    if bytes.len() < 8 {
+        bail!("Mach-O/archive buffer too short ({} bytes)", bytes.len());
+    }
+    let mut out = MachoSymbolScan::default();
+    if ArchiveFile::parse(bytes).is_ok() {
+        scan_archive_bytes_symbols(bytes, filter_defined, filter_undefined, &mut out)?;
+        return Ok(out);
+    }
+
+    let raw_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    if matches!(raw_be, FAT_MAGIC | FAT_MAGIC_64 | FAT_CIGAM | FAT_CIGAM_64) {
+        for slice in extract_in_memory_slices(bytes)? {
+            if ArchiveFile::parse(slice).is_ok() {
+                scan_archive_bytes_symbols(slice, filter_defined, filter_undefined, &mut out)?;
+            } else {
+                scan_thin_macho_slice_symbols(slice, filter_defined, filter_undefined, &mut out)?;
+            }
+        }
+        return Ok(out);
+    }
+
+    scan_thin_macho_slice_symbols(bytes, filter_defined, filter_undefined, &mut out)?;
+    Ok(out)
+}
+
+/// Bounded-read file wrapper around [`scan_macho_archive_or_object_symbols`] for `.o` / `.a`
+/// link inputs (resolving symlinked static libraries while rejecting non-regular or oversized files).
+pub fn scan_macho_archive_or_object_symbols_file(
+    path: &Path,
+    filter_defined: Option<&[&str]>,
+    filter_undefined: Option<&[&str]>,
+) -> Result<MachoSymbolScan> {
+    let bytes = match read_bounded_regular_bytes(path, MAX_MACHO_SYMBOL_SCAN_BYTES, None) {
+        Ok(b) => b,
+        Err(BoundedReadError::Symlink) => {
+            let canon = fs::canonicalize(path)
+                .with_context(|| format!("resolving Mach-O input symlink {}", path.display()))?;
+            read_bounded_regular_bytes(&canon, MAX_MACHO_SYMBOL_SCAN_BYTES, None)
+                .map_err(|e| e.into_anyhow("Mach-O/archive input", path, None, None))?
+        }
+        Err(err) => return Err(err.into_anyhow("Mach-O/archive input", path, None, None)),
+    };
+    scan_macho_archive_or_object_symbols(&bytes, filter_defined, filter_undefined)
+        .with_context(|| format!("scanning Mach-O/archive symbols in {}", path.display()))
 }

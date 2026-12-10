@@ -25,7 +25,8 @@ pub fn probe_local_direct_device_signing(
     mode: &str,
     explicit_team_id: &str,
 ) -> (bool, String) {
-    let prov_cache = cache_base.join("provisioning");
+    let prov_cache_opt =
+        xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")));
     let proj_cand = vcfg
         .and_then(|c| {
             let ws = c.workspace.trim();
@@ -51,7 +52,10 @@ pub fn probe_local_direct_device_signing(
         proj_dev_team.unwrap_or_default()
     };
     let mut store_hit = false;
-    if prov_cache.is_dir() && !bundle_ids.is_empty() {
+    if let Some(ref prov_cache) = prov_cache_opt
+        && prov_cache.is_dir()
+        && !bundle_ids.is_empty()
+    {
         let channels: &[xcloom_sign::profile::ProfileChannel] = if mode == "archive" {
             &[
                 xcloom_sign::profile::ProfileChannel::AppStore,
@@ -76,7 +80,7 @@ pub fn probe_local_direct_device_signing(
                 certificate_type: None,
                 now_unix: None,
             };
-            if xcloom_asc::resolve_local_signing_bundle(&req).is_ok() {
+            if xcloom_asc::resolve_local_signing_bundle_readonly(&req).is_ok() {
                 store_hit = true;
                 break;
             }
@@ -89,10 +93,25 @@ pub async fn run_local_pipeline(opts: LocalBuildOptions) -> Result<Value> {
     xcloom_core::cache_root::warn_if_cache_volume_low();
     // Checked before the build so an unusable --products-dir fails in seconds, not after it.
     let products = match opts.products_dir.as_deref().filter(|_| !opts.dry_run) {
-        Some(dir) => Some((
-            super::products_dir::prepare_products_root(dir, &opts.mode)?,
-            super::resolve_local_configuration(&opts, opts.resolved_repo_config.as_ref()),
-        )),
+        Some(dir) => {
+            let repo_for_cfg = if !opts.repo_dir.as_os_str().is_empty() {
+                opts.repo_dir.as_path()
+            } else {
+                Path::new(".")
+            };
+            let cfg_for_products = super::resolve_local_configuration_for_project(
+                opts.configuration.as_deref(),
+                &opts.mode,
+                opts.resolved_repo_config.as_ref(),
+                repo_for_cfg,
+                Some(opts.scheme.as_str()),
+                None,
+            );
+            Some((
+                super::products_dir::prepare_products_root(dir, &opts.mode)?,
+                cfg_for_products,
+            ))
+        }
         None => None,
     };
     let mut report = Box::pin(run_local_pipeline_inner(opts)).await?;
@@ -159,6 +178,13 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
         validate_scheme_name(&scheme_early)?;
     }
 
+    let explicit_container = super::spm_resolve::explicit_container_override(
+        &repo_real,
+        vcfg_init.as_ref(),
+        &opts.extra_xcode_args,
+    )?
+    .map(|(_, p)| p);
+
     let t_prereq = Instant::now();
     let mut prereq_warnings: Vec<String> = Vec::new();
     if !opts.dry_run && opts.prebuilt_ipa.is_none() && opts.archive_path.is_none() {
@@ -173,7 +199,11 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
                 }
             }
         }
-        match check_local_framework_prerequisites_with_env(&repo_real, Some(&prereq_env)) {
+        match check_local_framework_prerequisites_with_env_and_container(
+            &repo_real,
+            Some(&prereq_env),
+            explicit_container.as_deref(),
+        ) {
             Ok(warnings) => {
                 if !opts.quiet {
                     for w in &warnings {
@@ -204,7 +234,7 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
         }
     }
 
-    if opts.adhoc_inspect {
+    if opts.adhoc_inspect && !opts.suppress_adhoc_inspect_warning {
         if !opts.quiet {
             eprintln!("xcloom (local): warning: {ADHOC_INSPECT_WARNING}");
         }
@@ -259,9 +289,19 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
                 stable_env.insert(k.clone(), v.clone());
             }
         }
-        let fw_warnings = apply_framework_env(&repo_real, &mut stable_env, &user_explicit_keys)
-            .map(|res| collect_framework_env_warnings(&res))
-            .unwrap_or_default();
+        let fw_warnings = match apply_framework_env_for_container(
+            &repo_real,
+            &mut stable_env,
+            &user_explicit_keys,
+            explicit_container.as_deref(),
+        ) {
+            Ok(res) => res
+                .map(|r| collect_framework_env_warnings(&r))
+                .unwrap_or_default(),
+            Err(err) => {
+                return (None, None, vec![format!("{err:#}")]);
+            }
+        };
         let mut own_env: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| {
                 (k.starts_with("XCLOOM_") || k.starts_with("VELOX_") || k == "DEVELOPER_DIR")
@@ -278,22 +318,15 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
         let tree =
             product_reuse::tree_fingerprint_with_snapshot_store(&repo_real, Some(&dep_store)).ok();
         let req = tree.as_ref().map(|t| {
-            product_reuse::request_digest_from_tree(
-                t,
-                &[
-                    opts.mode.clone(),
-                    opts.scheme.clone(),
-                    opts.platform.clone(),
-                    opts.team_id.clone(),
-                    opts.extra_xcode_args.join("\u{1}"),
-                    serde_json::to_string(&vcfg_init).unwrap_or_default(),
-                    worktree_cache::env_fingerprint(&stable_env),
-                    product_reuse::framework_tool_identities_digest(&stable_env),
-                    format!("{own_env:?}"),
-                    xcode_build_version(&xcode),
-                    dd_dir.to_string_lossy().into_owned(),
-                ],
-            )
+            let parts = build_product_reuse_request_parts(
+                &opts,
+                vcfg_init.as_ref(),
+                &stable_env,
+                &own_env,
+                &xcode_build_version(&xcode),
+                &dd_dir,
+            );
+            product_reuse::request_digest_from_tree(t, &parts)
         });
         (tree, req, fw_warnings)
     };
@@ -404,7 +437,6 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
 
     // Resolve `auto` engine on macOS via fast subprocess-free preflight; fall back explicitly to
     // `xcodebuild` (recording `engine_fallback_reason` + stderr note, never silent!).
-    let cfg_early = resolve_local_configuration(&opts, vcfg_init.as_ref());
     let mut has_direct_device_signing = opts.p12_path.is_some()
         || (opts.cert_path.is_some() && opts.key_path.is_some())
         || opts.adhoc_inspect;
@@ -449,6 +481,14 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
         } else {
             vcfg_init.clone()
         };
+    let cfg_early = resolve_local_configuration_for_project(
+        opts.configuration.as_deref(),
+        &opts.mode,
+        effective_vcfg_for_preflight.as_ref(),
+        &repo_real,
+        Some(&scheme_early),
+        None,
+    );
     if !has_direct_device_signing
         && !opts.security().untrusted_source()
         && ((platform_early == ApplePlatform::Ios && opts.mode == "build")
@@ -461,8 +501,9 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
                 )
                 .is_none()))
     {
-        let prov_cache = cache_base.join("provisioning");
-        let (store_hit, eff_team) = probe_local_direct_device_signing(
+        let prov_cache_opt =
+            xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")));
+        let (mut store_hit, eff_team) = probe_local_direct_device_signing(
             &cache_base,
             &repo_real,
             effective_vcfg_for_preflight.as_ref(),
@@ -472,6 +513,21 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
             &opts.mode,
             &opts.team_id,
         );
+        if !store_hit
+            && let Some(ref prov_cache) = prov_cache_opt
+            && let Some(ref prof_path) = opts.explicit_profile
+            && let Ok(pm) = xcloom_sign::ProvisioningProfileMeta::from_file(prof_path)
+            && matches!(
+                xcloom_asc::match_cached_cert_for_explicit_profile_readonly(
+                    prov_cache,
+                    (!eff_team.is_empty()).then_some(eff_team.as_str()),
+                    &pm,
+                ),
+                Ok(xcloom_asc::ExplicitProfileStoreLookup::Matched { .. })
+            )
+        {
+            store_hit = true;
+        }
         if store_hit {
             has_direct_device_signing = true;
         } else {
@@ -487,7 +543,7 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
             if let Some(kc_err) = xcloom_asc::check_unimported_keychain_identity_error_for(
                 (!eff_team.is_empty()).then_some(eff_team.as_str()),
                 hint_ch,
-                Some(&prov_cache),
+                prov_cache_opt.as_deref(),
                 None,
                 &hint_target,
             ) {
@@ -744,6 +800,7 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
                 usable_dd_source_packages: engine_decision.usable_dd_source_packages,
                 spm_verified_for_publish: engine_decision.spm_verified_for_publish,
                 spm_published_early: engine_decision.spm_published_early,
+                scheme_pre_actions_ran: engine_decision.scheme_pre_actions_ran,
                 prewarmed_cas_prefetch: None,
                 stage_hydration_summary: None,
                 deferred_cas_push: None,
@@ -884,6 +941,33 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
     attach_cli_spm_report(&mut xc_out, &cli_spm_report);
     attach_prereq_warnings(&mut xc_out, &prereq_warnings);
     Ok(xc_out)
+}
+
+/// Pure request parts hashed into `product_reuse::request_digest_from_tree`, including the
+/// 3D `BuildVariantId` so `source_tags: false` vs `true` (and `hot_ready` / `dev_layout`) never
+/// collide in `product_reuse`.
+pub(super) fn build_product_reuse_request_parts(
+    opts: &LocalBuildOptions,
+    vcfg: Option<&XCLoomRepoConfig>,
+    stable_env: &HashMap<String, String>,
+    own_env: &[(String, String)],
+    xcode_build: &str,
+    dd_dir: &Path,
+) -> Vec<String> {
+    vec![
+        opts.mode.clone(),
+        opts.scheme.clone(),
+        opts.platform.clone(),
+        opts.team_id.clone(),
+        opts.effective_build_variant().id().to_string(),
+        opts.extra_xcode_args.join("\u{1}"),
+        serde_json::to_string(&vcfg).unwrap_or_default(),
+        worktree_cache::env_fingerprint(stable_env),
+        product_reuse::framework_tool_identities_digest(stable_env),
+        format!("{own_env:?}"),
+        xcode_build.to_string(),
+        dd_dir.to_string_lossy().into_owned(),
+    ]
 }
 
 /// The `scheme` a failed direct build reports: the scheme it built, or, for a SwiftPM package

@@ -1853,6 +1853,121 @@ fn verify_signature_pure_rejects_unsealed_files_malformed_code_resources_and_esc
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn nested_appex_symlink_into_host_app_passes_tree_verify_while_escape_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Host.app");
+    let ext = app.join("PlugIns/Action.appex");
+    let shared = app.join("Shared.bundle");
+    fs::create_dir_all(&ext).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("data.txt"), b"shared").unwrap();
+
+    fs::write(app.join("Host"), synth_macho_64(0x0100_000c, MH_EXECUTE)).unwrap();
+    fs::write(ext.join("Action"), synth_macho_64(0x0100_000c, MH_EXECUTE)).unwrap();
+    fs::write(
+        app.join("Info.plist"),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>io.test.host</string><key>CFBundleExecutable</key><string>Host</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>",
+    )
+    .unwrap();
+    fs::write(
+        ext.join("Info.plist"),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>io.test.host.action</string><key>CFBundleExecutable</key><string>Action</string><key>CFBundlePackageType</key><string>XPC!</string></dict></plist>",
+    )
+    .unwrap();
+
+    // Common iOS app-extension bundle deduplication symlink pointing into the enclosing Host.app.
+    std::os::unix::fs::symlink("../../Shared.bundle", ext.join("Shared.bundle")).unwrap();
+
+    let signed_count = sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc)
+        .expect("appex symlink confined inside enclosing Host.app must pass sign_app_tree_pure");
+    assert_eq!(signed_count, 2);
+
+    // Full host app verification succeeds (matching Apple `codesign --verify --deep --strict Host.app`).
+    verify_signature_pure(&app).expect("host app verification must accept confined appex symlink");
+
+    // Standalone verification of Action.appex without enclosing root still rejects `../../Shared.bundle`
+    // (matching Apple `codesign --verify --strict Host.app/PlugIns/Action.appex`).
+    assert!(verify_signature_pure(&ext)
+        .unwrap_err()
+        .to_string()
+        .contains("escapes bundle root"));
+
+    // Escaping PAST Host.app (`../../../outside`) must still fail closed!
+    std::os::unix::fs::symlink("../../../outside", ext.join("Escape.bundle")).unwrap();
+    let err = sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc)
+        .expect_err("appex symlink escaping enclosing Host.app must fail closed");
+    assert!(
+        format!("{err:#}").contains("escapes bundle root"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_nested_appex_symlink_into_host_app_signs_and_verifies_while_escape_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Host.app");
+    let app_contents = app.join("Contents");
+    let app_macos = app_contents.join("MacOS");
+    let app_res = app_contents.join("Resources");
+    let ext = app_contents.join("PlugIns/Action.appex");
+    let ext_contents = ext.join("Contents");
+    let ext_macos = ext_contents.join("MacOS");
+    let ext_res = ext_contents.join("Resources");
+    for d in [&app_macos, &app_res, &ext_macos, &ext_res] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(app_res.join("S"), b"shared-macos-resource").unwrap();
+    fs::write(
+        app_macos.join("Host"),
+        synth_macho_64(0x0100_000c, MH_EXECUTE),
+    )
+    .unwrap();
+    fs::write(
+        ext_macos.join("Action"),
+        synth_macho_64(0x0100_000c, MH_EXECUTE),
+    )
+    .unwrap();
+    fs::write(
+        app_contents.join("Info.plist"),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>io.test.macos.host</string><key>CFBundleExecutable</key><string>Host</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>",
+    )
+    .unwrap();
+    fs::write(
+        ext_contents.join("Info.plist"),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>io.test.macos.host.action</string><key>CFBundleExecutable</key><string>Action</string><key>CFBundlePackageType</key><string>XPC!</string></dict></plist>",
+    )
+    .unwrap();
+
+    // `Host.app/Contents/PlugIns/Action.appex/Contents/Resources/S -> ../../../../Resources/S`
+    // resolves to `Host.app/Contents/Resources/S`, inside `Host.app`.
+    std::os::unix::fs::symlink("../../../../Resources/S", ext_res.join("S")).unwrap();
+
+    let signed_count = sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc)
+        .expect("macOS-layout appex symlink confined inside Host.app must sign cleanly");
+    assert_eq!(signed_count, 2);
+    verify_signature_pure(&app)
+        .expect("macOS-layout host app verification must accept confined appex symlink");
+
+    // Standalone verification of Action.appex without enclosing Host.app still fails closed.
+    assert!(verify_signature_pure(&ext)
+        .unwrap_err()
+        .to_string()
+        .contains("escapes bundle root"));
+
+    // Escaping past Host.app (`../../../../../../outside`) must fail closed during tree signing.
+    std::os::unix::fs::symlink("../../../../../../outside", ext_res.join("Escape")).unwrap();
+    let err = sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc)
+        .expect_err("macOS-layout appex symlink escaping Host.app must fail closed");
+    assert!(
+        format!("{err:#}").contains("escapes bundle root")
+            || format!("{err:#}").contains("is not signed"),
+        "unexpected error: {err:#}"
+    );
+}
+
 #[test]
 fn universal_fat64_macho_signs_verifies_and_rejects_cross_slice_identity_or_adhoc_mismatch() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2035,7 +2150,7 @@ fn broken_app_appex_framework_bundles_refuse_signing_and_verification() {
     // (matching the pre-fix bug output), verify_signature_pure must still refuse it!
     let forged_app = tmp.path().join("ForgedEmpty.app");
     fs::create_dir_all(forged_app.join("_CodeSignature")).unwrap();
-    let cr_xml = build_bundle_code_resources_xml(&forged_app, &[], false).unwrap();
+    let cr_xml = build_bundle_code_resources_xml(&forged_app, &forged_app, &[], false).unwrap();
     let req_blob = build_requirements_blob("ForgedEmpty", true, false);
     let special = [
         [0u8; 32],
@@ -2105,7 +2220,7 @@ fn broken_app_appex_framework_bundles_refuse_signing_and_verification() {
         // Also verify 0-slot forged signature on an Info.plist-only .app/.appex/.framework fails verify
         let info_raw = fs::read(root.join("Info.plist")).unwrap();
         fs::create_dir_all(root.join("_CodeSignature")).unwrap();
-        let cr = build_bundle_code_resources_xml(&root, &[], macos_contents).unwrap();
+        let cr = build_bundle_code_resources_xml(&bdir, &root, &[], macos_contents).unwrap();
         let rq = build_requirements_blob("com.acme.broken", true, false);
         let sp = [
             Sha256::digest(&info_raw).into(),

@@ -89,6 +89,8 @@ fn each_new_line_runs_the_command_once_in_order_with_the_line_on_stdin() {
 }
 
 /// A command that runs past its limit is killed with its process group and the next one runs.
+/// `finish` waits for every queued command, so line 2 would be in `received.jsonl` (after its
+/// 30 s sleep) had the limit not killed it.
 #[test]
 fn a_hung_command_is_killed_at_its_limit_and_the_next_one_runs() {
     let td = tempfile::tempdir().unwrap();
@@ -97,15 +99,9 @@ fn a_hung_command_is_killed_at_its_limit_and_the_next_one_runs() {
     let mut bridge =
         FeedbackCommand::with_timeout(cmd.into(), dir, std::time::Duration::from_millis(300));
     write_log(dir, &[2, 3]);
-    let started = std::time::Instant::now();
     assert_eq!(bridge.deliver_new(dir), 2);
     bridge.finish();
     assert_eq!(received(dir), [3]);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
 }
 
 /// Stopping the session kills the running command and drops what is queued.
@@ -113,20 +109,23 @@ fn a_hung_command_is_killed_at_its_limit_and_the_next_one_runs() {
 fn stopping_kills_the_running_command_and_drops_the_queue() {
     let td = tempfile::tempdir().unwrap();
     let dir = td.path();
-    let mut bridge = FeedbackCommand::new("cat >> received.jsonl; sleep 30 & wait".into(), dir);
+    // Dropping the bridge joins its worker: had it waited for the command instead of killing
+    // it, the command would have written `finished` after its 30 s sleep.
+    let mut bridge = FeedbackCommand::new(
+        "cat >> received.jsonl; sleep 30 & wait; : > finished".into(),
+        dir,
+    );
     write_log(dir, &[1, 2, 3]);
     assert_eq!(bridge.deliver_new(dir), 3);
-    // Wait until the first command has its line, then stop.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Wait until the first command has its line, then stop. The limit only bounds a hang.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while received(dir).is_empty() && std::time::Instant::now() < deadline {
         std::thread::yield_now();
     }
-    let started = std::time::Instant::now();
     drop(bridge);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+        !dir.join("finished").exists(),
+        "the running command ran to its end instead of being killed"
     );
     assert_eq!(received(dir), [1], "the queued lines were dropped");
 }

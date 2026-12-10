@@ -336,3 +336,338 @@ fn write_repo_backup_refuses_a_fifo_gitignore_without_blocking_and_writes_nothin
     assert!(write_repo_backup(&repo, &target, b"secret").is_err());
     assert!(fs::read_dir(&outside).unwrap().next().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn read_bounded_regular_bytes_enforces_type_size_symlink_fifo_and_root() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    let outside = td.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Regular file within limit and exactly at limit.
+    let ok_file = root.join("ok.xcscheme");
+    fs::write(&ok_file, b"<Scheme/>").unwrap();
+    assert_eq!(
+        read_bounded_regular_bytes(&ok_file, 9, Some(&root)).unwrap(),
+        b"<Scheme/>"
+    );
+    assert_eq!(
+        read_bounded_regular_bytes(&ok_file, 9, None).unwrap(),
+        b"<Scheme/>"
+    );
+
+    // One byte over the limit.
+    assert!(matches!(
+        read_bounded_regular_bytes(&ok_file, 8, Some(&root)),
+        Err(BoundedReadError::TooLarge {
+            observed: Some(9),
+            limit: 8
+        })
+    ));
+
+    // Leaf symlink (in-root and dangling).
+    let link = root.join("link.xcscheme");
+    symlink(&ok_file, &link).unwrap();
+    assert!(matches!(
+        read_bounded_regular_bytes(&link, 1024, Some(&root)),
+        Err(BoundedReadError::Symlink)
+    ));
+    let dangling = root.join("dangling.xcscheme");
+    symlink(root.join("missing.xcscheme"), &dangling).unwrap();
+    assert!(matches!(
+        read_bounded_regular_bytes(&dangling, 1024, Some(&root)),
+        Err(BoundedReadError::Symlink)
+    ));
+
+    // Directory.
+    let dir_entry = root.join("dir.xcscheme");
+    fs::create_dir_all(&dir_entry).unwrap();
+    assert!(matches!(
+        read_bounded_regular_bytes(&dir_entry, 1024, Some(&root)),
+        Err(BoundedReadError::Directory)
+    ));
+
+    // FIFO must fail closed without blocking.
+    let fifo = root.join("fifo.xcscheme");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (fp, rp) = (fifo.clone(), root.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(read_bounded_regular_bytes(&fp, 1024, Some(&rp)));
+    });
+    let fifo_res = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("read_bounded_regular_bytes blocked on a FIFO");
+    assert!(matches!(fifo_res, Err(BoundedReadError::NotRegularFile)));
+
+    // Out-of-root regular file (direct and through a symlinked parent directory).
+    let ext_file = outside.join("ext.xcscheme");
+    fs::write(&ext_file, b"<Scheme/>").unwrap();
+    assert!(matches!(
+        read_bounded_regular_bytes(&ext_file, 1024, Some(&root)),
+        Err(BoundedReadError::OutsideRoot)
+    ));
+    let linked_dir = root.join("linked_dir");
+    symlink(&outside, &linked_dir).unwrap();
+    assert!(matches!(
+        read_bounded_regular_bytes(&linked_dir.join("ext.xcscheme"), 1024, Some(&root)),
+        Err(BoundedReadError::OutsideRoot)
+    ));
+
+    // Out-of-root oversized file must fail with OutsideRoot (never leaking observed byte size).
+    assert!(matches!(
+        read_bounded_regular_bytes(&ext_file, 4, Some(&root)),
+        Err(BoundedReadError::OutsideRoot)
+    ));
+
+    // Missing confine_root and file-as-confine_root both fail closed with OutsideRoot.
+    assert!(matches!(
+        read_bounded_regular_bytes(&ok_file, 1024, Some(&root.join("missing-root"))),
+        Err(BoundedReadError::OutsideRoot)
+    ));
+    assert!(matches!(
+        read_bounded_regular_bytes(&ok_file, 1024, Some(&ok_file)),
+        Err(BoundedReadError::OutsideRoot)
+    ));
+
+    // Empty confine_root normalizes to "." (CWD), matching relative path + relative root behavior.
+    let rel_manifest = Path::new("Cargo.toml");
+    assert!(
+        rel_manifest.is_file(),
+        "Cargo.toml must exist in test working directory"
+    );
+    let via_empty = read_bounded_regular_bytes(rel_manifest, 1024 * 1024, Some(Path::new("")))
+        .expect("empty confine_root should normalize to current directory");
+    let via_dot = read_bounded_regular_bytes(rel_manifest, 1024 * 1024, Some(Path::new(".")))
+        .expect("relative '.' confine_root should accept in-directory relative path");
+    assert!(!via_empty.is_empty());
+    assert_eq!(via_empty, via_dot);
+    assert!(matches!(
+        read_bounded_regular_bytes(&ext_file, 1024, Some(Path::new(""))),
+        Err(BoundedReadError::OutsideRoot)
+    ));
+}
+
+#[test]
+fn bounded_read_error_into_anyhow_formats_outside_root_with_optional_confine_root() {
+    let path = Path::new("/tmp/escape.xcscheme");
+    let root = Path::new("/tmp/App.xcodeproj");
+
+    let with_root = BoundedReadError::OutsideRoot
+        .into_anyhow("runner scheme", path, Some(root), None)
+        .to_string();
+    assert!(
+        with_root.contains("outside confined root '/tmp/App.xcodeproj'"),
+        "{with_root}"
+    );
+    assert!(!with_root.contains("repository root"), "{with_root}");
+
+    let without_root = BoundedReadError::OutsideRoot
+        .into_anyhow(".xcscheme", path, None, Some("under policy"))
+        .to_string();
+    assert!(
+        without_root.contains("outside confined root under policy"),
+        "{without_root}"
+    );
+    assert!(!without_root.contains("repository root"), "{without_root}");
+}
+
+#[test]
+fn create_new_file_nofollow_sets_mode_and_refuses_existing_or_symlink() {
+    let td = tempfile::tempdir().unwrap();
+    let script = td.path().join("Script-0.sh");
+    create_new_file_nofollow(&script, b"echo ok\n", 0o700).unwrap();
+    assert_eq!(fs::read(&script).unwrap(), b"echo ok\n");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "private file mode must be 0o700, got {mode:o}");
+    }
+
+    // Existing regular file must be refused.
+    assert!(create_new_file_nofollow(&script, b"overwrite", 0o700).is_err());
+    assert_eq!(fs::read(&script).unwrap(), b"echo ok\n");
+
+    #[cfg(unix)]
+    {
+        // Pre-existing symlink (pointing to a real file) must be refused without touching target.
+        let victim = td.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let sym = td.path().join("sym.sh");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        assert!(create_new_file_nofollow(&sym, b"evil", 0o700).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // Dangling symlink must also be refused without creating its target.
+        let missing_target = td.path().join("missing-target.txt");
+        let dangling = td.path().join("dangling.sh");
+        std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+        assert!(create_new_file_nofollow(&dangling, b"evil", 0o700).is_err());
+        assert!(!missing_target.exists());
+    }
+}
+
+#[test]
+fn safe_file_lock_exclusive_contention_and_fork_window_unlock() {
+    let td = tempfile::tempdir().unwrap();
+    let lock_path = td.path().join("exclusive.lock");
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap()
+    };
+
+    let holder = open();
+    lock_file_exclusive(&holder).unwrap();
+
+    // Simulate a concurrently forked child inheriting the same open file description.
+    let inherited_dup = holder.try_clone().unwrap();
+
+    let probe = open();
+    assert!(
+        !try_lock_file_exclusive(&probe).unwrap(),
+        "exclusive lock must block competing exclusive try_lock"
+    );
+    assert!(
+        !try_lock_file_shared(&probe).unwrap(),
+        "exclusive lock must block competing shared try_lock"
+    );
+
+    // Explicit unlock must release the open-file-description lock even while `inherited_dup` is open.
+    unlock_file(&holder);
+    drop(holder);
+
+    assert!(
+        try_lock_file_exclusive(&probe).unwrap(),
+        "explicit unlock_file must release lock despite still-open duplicated fd"
+    );
+    unlock_file(&probe);
+    drop(inherited_dup);
+}
+
+#[test]
+fn safe_file_lock_shared_coexists_and_blocks_exclusive() {
+    let td = tempfile::tempdir().unwrap();
+    let lock_path = td.path().join("shared.lock");
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap()
+    };
+
+    let reader_a = open();
+    let reader_b = open();
+    let writer = open();
+
+    lock_file_shared(&reader_a).unwrap();
+    assert!(
+        try_lock_file_shared(&reader_b).unwrap(),
+        "multiple shared locks must coexist"
+    );
+    assert!(
+        !try_lock_file_exclusive(&writer).unwrap(),
+        "shared locks must block exclusive try_lock"
+    );
+
+    unlock_file(&reader_a);
+    assert!(
+        !try_lock_file_exclusive(&writer).unwrap(),
+        "remaining shared lock must still block exclusive try_lock"
+    );
+
+    unlock_file(&reader_b);
+    assert!(
+        try_lock_file_exclusive(&writer).unwrap(),
+        "exclusive try_lock must succeed once all shared locks unlock"
+    );
+    unlock_file(&writer);
+}
+
+#[test]
+fn locked_file_raii_guard_blocks_contention_and_unlocks_on_drop_despite_dup_fd() {
+    let td = tempfile::tempdir().unwrap();
+    let lock_path = td.path().join("raii.lock");
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap()
+    };
+
+    let guard = LockedFile::lock_exclusive(open()).unwrap();
+    let inherited_dup = guard.file().try_clone().unwrap();
+
+    assert!(
+        LockedFile::try_lock_exclusive(open()).unwrap().is_none(),
+        "LockedFile exclusive guard must block competing try_lock_exclusive"
+    );
+    assert!(
+        LockedFile::try_lock_shared(open()).unwrap().is_none(),
+        "LockedFile exclusive guard must block competing try_lock_shared"
+    );
+
+    drop(guard);
+
+    let shared_a = LockedFile::try_lock_shared(open())
+        .unwrap()
+        .expect("LockedFile::drop must unlock even while inherited_dup remains open");
+    let shared_b = LockedFile::try_lock_shared(open())
+        .unwrap()
+        .expect("multiple shared LockedFile guards must coexist");
+    assert!(
+        LockedFile::try_lock_exclusive(open()).unwrap().is_none(),
+        "shared LockedFile guards must block exclusive acquisition"
+    );
+    drop((shared_a, shared_b));
+
+    let reacquired = LockedFile::try_lock_exclusive(open())
+        .unwrap()
+        .expect("dropping shared LockedFile guards must unlock immediately");
+    drop(reacquired);
+    drop(inherited_dup);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn try_lock_file_propagates_io_error_instead_of_swallowing_as_would_block() {
+    use std::os::fd::OwnedFd;
+
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let pipe_as_file = File::from(OwnedFd::from(reader));
+
+    let ex_err = try_lock_file_exclusive(&pipe_as_file)
+        .expect_err("macOS flock on pipe fd must return Err(ENOTSUP), never Ok(false)");
+    assert_eq!(
+        ex_err.raw_os_error(),
+        Some(libc::ENOTSUP),
+        "expected ENOTSUP on pipe fd, got: {ex_err:?}"
+    );
+
+    let sh_err = try_lock_file_shared(&pipe_as_file)
+        .expect_err("macOS shared flock on pipe fd must return Err(ENOTSUP), never Ok(false)");
+    assert_eq!(
+        sh_err.raw_os_error(),
+        Some(libc::ENOTSUP),
+        "expected ENOTSUP on pipe fd, got: {sh_err:?}"
+    );
+}

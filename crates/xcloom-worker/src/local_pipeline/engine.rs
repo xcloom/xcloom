@@ -181,6 +181,93 @@ pub fn resolve_local_configuration_for(
         .unwrap_or_else(|| xcloom_core::config::ConfigurationSpec::Empty.resolve(mode))
 }
 
+/// Build configuration for a local run with project/scheme inference when omitted:
+/// 1. Explicit `--configuration` flag (when non-empty).
+/// 2. Explicit `.xcloom.json` `configuration` for `mode` (when non-empty).
+/// 3. Matching `.xcscheme` action `buildConfiguration` (`<LaunchAction>`, `<ArchiveAction>`,
+///    `<TestAction>`) or custom `XCConfigurationList.defaultConfigurationName` (for projects
+///    without a literal `"Debug"` configuration such as `"Debug-QA"`).
+/// 4. Mode fallback (`Release` for `archive`/`testflight`, `Debug` for `build`/`test`).
+pub fn resolve_local_configuration_for_project(
+    explicit_configuration: Option<&str>,
+    mode: &str,
+    vcfg: Option<&XCLoomRepoConfig>,
+    repo_dir: &Path,
+    scheme_hint: Option<&str>,
+    project_hint: Option<&Path>,
+) -> String {
+    if let Some(c) = explicit_configuration
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return c.to_string();
+    }
+    if let Some(cfg) = vcfg
+        && !matches!(
+            cfg.configuration,
+            xcloom_core::config::ConfigurationSpec::Empty
+        )
+    {
+        return cfg.configuration.resolve(mode);
+    }
+
+    let container_path: Option<PathBuf> = project_hint
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            vcfg.and_then(|c| {
+                let ws = c.workspace.trim();
+                if !ws.is_empty() {
+                    Some(repo_dir.join(ws))
+                } else {
+                    let pj = c.project.trim();
+                    (!pj.is_empty()).then(|| repo_dir.join(pj))
+                }
+            })
+        })
+        .or_else(|| {
+            xcloom_direct::detect_project_kind(repo_dir, xcloom_direct::LinuxProjectKind::Auto)
+                .ok()
+                .and_then(|(kind, p)| match kind {
+                    xcloom_direct::LinuxProjectKind::XcWorkspace
+                    | xcloom_direct::LinuxProjectKind::XcodeProj => Some(p),
+                    _ => None,
+                })
+        });
+    if let Some(ref cpath) = container_path {
+        let ext = cpath
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        let rel = cpath
+            .strip_prefix(repo_dir)
+            .unwrap_or(cpath.as_path())
+            .display()
+            .to_string();
+        let container_args = match ext.as_deref() {
+            Some("xcworkspace") => vec!["-workspace".to_string(), rel],
+            Some("xcodeproj") => vec!["-project".to_string(), rel],
+            _ => Vec::new(),
+        };
+        if !container_args.is_empty() {
+            let eff_scheme = scheme_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| vcfg.map(|c| c.scheme.trim()).filter(|s| !s.is_empty()))
+                .unwrap_or("");
+            let discovered = crate::scheme_discovery::discover_scheme_build_configuration(
+                repo_dir,
+                &container_args,
+                eff_scheme,
+            );
+            if let Some(inferred) = discovered.select_for_local_mode(mode) {
+                return inferred.to_string();
+            }
+        }
+    }
+
+    resolve_local_configuration_for(None, mode, vcfg)
+}
+
 /// Build configuration for a local run: `--configuration`, else `.xcloom.json` `configuration`
 /// for the mode, else `Release` for `archive`/`testflight` and `Debug` for `build`.
 pub fn resolve_local_configuration(

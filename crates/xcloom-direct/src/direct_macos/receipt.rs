@@ -372,7 +372,20 @@ fn compute_direct_build_request_digest_with_env(
     h.update(b"\0");
     h.update(opts.configuration.as_bytes());
     h.update(b"\0");
-    h.update([u8::from(opts.hot_ready), u8::from(opts.untrusted_pr)]);
+    h.update([
+        u8::from(opts.hot_ready),
+        u8::from(opts.source_tags),
+        opts.dev_layout.as_u8(),
+        u8::from(opts.no_runtime),
+        u8::from(opts.untrusted_pr),
+    ]);
+    let variant_id = opts.effective_variant().id();
+    h.update(b"VAR:");
+    h.update(variant_id.as_str().as_bytes());
+    h.update(b"\0");
+    // The scheme checks differ by use (an archive also checks the Archive action), so a receipt
+    // saved by a build must not answer an archive.
+    h.update(format!("SU:{:?}\0", opts.scheme_use).as_bytes());
     h.update(tc.developer_dir.to_string_lossy().as_bytes());
     h.update(b"\0");
     h.update(tc.xcode_product_build.as_bytes());
@@ -447,9 +460,23 @@ fn compute_direct_build_request_digest_with_env(
         h.update(p.to_string_lossy().as_bytes());
         h.update(b"\0");
     }
-    if let Some(ref p) = opts.provisioning_cache_dir {
+    let effective_pcache = if opts.provisioning_cache_dir.is_some()
+        || opts.platform != xcloom_core::config::ApplePlatform::IosSimulator
+    {
+        xcloom_asc::resolve_provisioning_cache_dir(opts.provisioning_cache_dir.as_deref())
+    } else {
+        None
+    };
+    if let Some(ref p) = effective_pcache {
         h.update(b"PC:");
         h.update(p.to_string_lossy().as_bytes());
+        h.update(b"\0");
+    }
+    if let Some(ref raw) = opts.provisioning_cache_dir
+        && effective_pcache.as_ref() != Some(raw)
+    {
+        h.update(b"PCR:");
+        h.update(raw.to_string_lossy().as_bytes());
         h.update(b"\0");
     }
     if let Some(ref p) = opts.output_ipa {
@@ -531,6 +558,7 @@ fn resolve_git_index_path(repo_root: &Path) -> Option<PathBuf> {
 pub(super) fn try_validate_direct_build_receipt(
     work_dir: &Path,
     request_digest: &str,
+    pre_receipt_plan_ms: u64,
     t_total: Instant,
 ) -> Option<MacosDirectBuildResult> {
     if !direct_build_receipt_enabled() {
@@ -660,11 +688,19 @@ pub(super) fn try_validate_direct_build_receipt(
     let mut res = receipt.result;
     let elapsed = t_total.elapsed();
     let elapsed_ms = elapsed.as_millis() as u64;
+    let plan_ms = pre_receipt_plan_ms.min(elapsed_ms);
+    let receipt_ms = elapsed_ms.saturating_sub(plan_ms);
     res.total_seconds = elapsed.as_secs_f64();
     res.phase_timings_ms = MacosDirectPhaseTimingsMs {
-        plan_ms: elapsed_ms,
+        plan_ms,
+        receipt_ms,
         ..Default::default()
     };
+    res.always_run_scripts.clear();
+    res.receipt_skip_reason = None;
+    res.receipt_skip_path = None;
+    res.action_key_breakdowns.clear();
+    res.action_breakdowns_truncated = 0;
     res.cas_hits = res.cas_hits.saturating_add(res.cas_misses);
     res.cas_misses = 0;
     res.cached_swift_targets = res
@@ -758,11 +794,17 @@ pub(super) struct SaveDirectReceiptInput<'a> {
     pub(super) request_digest: &'a str,
     pub(super) build_start_time: SystemTime,
     pub(super) resolved_project_path: &'a Path,
+    /// The `.xcscheme` the run's scheme resolved to; it can live in a workspace member project
+    /// that the other project inputs do not cover.
+    pub(super) scheme_file: Option<&'a Path>,
+    /// The parsed `.xcworkspace` of a workspace build: where else the scheme name could resolve.
+    pub(super) workspace: Option<&'a crate::xcworkspace::ParsedXcWorkspace>,
     pub(super) proj: &'a PbxProject,
     pub(super) build_order: &'a [&'a ResolvedPbxTarget],
     pub(super) trusted_scripts: bool,
     pub(super) has_delegated: bool,
     pub(super) has_watch_companions: bool,
+    pub(super) has_scheme_build_actions: bool,
     pub(super) stat_cache: &'a StatHashCache,
     pub(super) result: &'a MacosDirectBuildResult,
 }
@@ -864,23 +906,323 @@ fn collect_provisioning_dir_for_receipt(
     }
 }
 
-/// Persist a sound [`DirectBuildReceipt`] after a successful build when all scripts and target
-/// types are receipt-eligible; otherwise remove any stale receipt file for this request.
-pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
-    let path = receipt_file_path(&inp.opts.work_dir, inp.request_digest);
-    let log_skip = |reason: &str| {
-        if crate::direct_profile_enabled() {
-            eprintln!("[direct-profile] build_receipt save_skip reason={reason}");
+macro_rules! define_receipt_skip_reasons {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident => $wire:literal),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub const ALL: [Self; 0 $(+ { let _ = stringify!($variant); 1 })*] = [
+                $(Self::$variant),+
+            ];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire),+
+                }
+            }
         }
     };
-    if !direct_build_receipt_enabled()
-        || inp.has_delegated
-        || inp.has_watch_companions
-        || inp.stat_cache.saw_mid_build_toctou()
+}
+
+define_receipt_skip_reasons! {
+    /// Canonical reason why a top-level direct-build receipt was not persisted after a build.
+    ///
+    /// Single source of truth owned by `direct_macos::receipt`; serialized in `snake_case` matching
+    /// `[direct-profile] build_receipt save_skip reason=<reason>`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ReceiptSkipReason {
+        ReceiptDisabled => "receipt_disabled",
+        HasDelegated => "has_delegated",
+        HasWatchCompanions => "has_watch_companions",
+        HasSchemeBuildActions => "has_scheme_build_actions",
+        MidBuildToctou => "mid_build_toctou",
+        ScriptsNotMemoizable => "scripts_not_memoizable",
+        GitHeadUnavailable => "git_head_unavailable",
+        GitDirtyFpUnavailable => "git_dirty_fp_unavailable",
+        CacheEpochUnavailable => "cache_epoch_unavailable",
+        SchemeFileUnavailable => "scheme_file_unavailable",
+        GuardedPathNonFile => "guarded_path_non_file",
+        InputMissing => "input_missing",
+        InputMtimeAfterBuildStart => "input_mtime_after_build_start",
+        InputChangedSinceFirstTouch => "input_changed_since_first_touch",
+        InputHashChanged => "input_hash_changed",
+        InputReadError => "input_read_error",
+        WatchedDirMissing => "watched_dir_missing",
+        AppSwiftmoduleMissing => "app_swiftmodule_missing",
+        OutputFileMissing => "output_file_missing",
+        WriteFailed => "write_failed",
+    }
+}
+
+impl std::fmt::Display for ReceiptSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReceiptSaveOutcome {
+    Saved,
+    Skipped {
+        reason: ReceiptSkipReason,
+        offending_path: Option<String>,
+    },
+}
+
+impl ReceiptSaveOutcome {
+    pub(super) fn skip_reason(&self) -> Option<ReceiptSkipReason> {
+        match self {
+            Self::Saved => None,
+            Self::Skipped { reason, .. } => Some(*reason),
+        }
+    }
+
+    pub(super) fn offending_path(&self) -> Option<&str> {
+        match self {
+            Self::Saved => None,
+            Self::Skipped { offending_path, .. } => offending_path.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputStampFailureKind {
+    Missing,
+    MtimeAfterBuildStart,
+    ChangedSinceFirstTouch,
+    HashChanged,
+    ReadError,
+}
+
+impl InputStampFailureKind {
+    const fn into_skip_reason(self) -> ReceiptSkipReason {
+        match self {
+            Self::Missing => ReceiptSkipReason::InputMissing,
+            Self::MtimeAfterBuildStart => ReceiptSkipReason::InputMtimeAfterBuildStart,
+            Self::ChangedSinceFirstTouch => ReceiptSkipReason::InputChangedSinceFirstTouch,
+            Self::HashChanged => ReceiptSkipReason::InputHashChanged,
+            Self::ReadError => ReceiptSkipReason::InputReadError,
+        }
+    }
+}
+
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => out.push(comp),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn clean_relative_scrubbed(rel: &Path) -> Option<String> {
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        log_skip("disabled_or_delegated_or_toctou");
-        let _ = fs::remove_file(&path);
-        return;
+        return None;
+    }
+    let s = rel.to_string_lossy();
+    (!s.is_empty()).then(|| s.into_owned())
+}
+
+fn strip_prefix_or_canonical(p: &Path, root: &Path) -> Option<String> {
+    let norm_p = normalize_lexical_path(p);
+    let norm_root = normalize_lexical_path(root);
+    if let Ok(rel) = norm_p.strip_prefix(&norm_root)
+        && let Some(clean) = clean_relative_scrubbed(rel)
+    {
+        return Some(clean);
+    }
+    // Handle macOS `/var` <-> `/private/var` (or `/tmp` <-> `/private/tmp`) root symlink aliasing
+    // without following a leaf symlink on `p` itself (also works when `p` was just deleted).
+    let canon_root = fs::canonicalize(&norm_root).ok()?;
+    let parent = norm_p.parent()?;
+    let file_name = norm_p.file_name()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let joined = canon_parent.join(file_name);
+    let rel = joined.strip_prefix(&canon_root).ok()?;
+    clean_relative_scrubbed(rel)
+}
+
+fn scrub_receipt_log_path(p: &Path, project_root: &Path, workspace_root: Option<&Path>) -> String {
+    if let Some(rel) = strip_prefix_or_canonical(p, project_root) {
+        return rel;
+    }
+    if let Some(ws) = workspace_root
+        && let Some(rel) = strip_prefix_or_canonical(p, ws)
+    {
+        return rel;
+    }
+    let norm_p = normalize_lexical_path(p);
+    match norm_p.file_name().and_then(|s| s.to_str()) {
+        Some(name) if !name.is_empty() => format!("<external>/{name}"),
+        _ => "<external>".to_string(),
+    }
+}
+
+fn stamp_receipt_input_file(
+    p: &Path,
+    build_start_ns: u128,
+    recent_cutoff_sec: i64,
+    first_touched: &std::collections::HashMap<PathBuf, crate::spm_graph::TouchedFileRecord>,
+    stat_cache: &StatHashCache,
+) -> std::result::Result<ReceiptFileEntry, InputStampFailureKind> {
+    stamp_receipt_input_file_with_reader(
+        p,
+        build_start_ns,
+        recent_cutoff_sec,
+        first_touched,
+        stat_cache,
+        |path| fs::read(path),
+    )
+}
+
+fn stamp_receipt_input_file_with_reader<F>(
+    p: &Path,
+    build_start_ns: u128,
+    recent_cutoff_sec: i64,
+    first_touched: &std::collections::HashMap<PathBuf, crate::spm_graph::TouchedFileRecord>,
+    stat_cache: &StatHashCache,
+    read_bytes: F,
+) -> std::result::Result<ReceiptFileEntry, InputStampFailureKind>
+where
+    F: Fn(&Path) -> std::io::Result<Vec<u8>>,
+{
+    let Some(cur) = stat_file_stamp(p) else {
+        return Err(InputStampFailureKind::Missing);
+    };
+    if cur.mtime_sec >= 0 {
+        let cur_ns = (cur.mtime_sec as u128) * 1_000_000_000 + (cur.mtime_nsec as u128);
+        if cur_ns >= build_start_ns {
+            return Err(InputStampFailureKind::MtimeAfterBuildStart);
+        }
+    }
+    if let Some(first) = first_touched.get(p) {
+        if cur.len != first.len
+            || cur.mtime_sec != first.mtime_sec
+            || cur.mtime_nsec != first.mtime_nsec
+            || cur.ino != first.ino
+        {
+            return Err(InputStampFailureKind::ChangedSinceFirstTouch);
+        }
+        if cur.mtime_sec >= recent_cutoff_sec {
+            let Ok(bytes) = read_bytes(p) else {
+                return Err(InputStampFailureKind::ReadError);
+            };
+            let fresh: [u8; 32] = Sha256::digest(&bytes).into();
+            if fresh != first.sha256 {
+                return Err(InputStampFailureKind::HashChanged);
+            }
+        }
+        return Ok(ReceiptFileEntry {
+            path: p.to_path_buf(),
+            len: cur.len,
+            mtime_sec: cur.mtime_sec,
+            mtime_nsec: cur.mtime_nsec,
+            ino: cur.ino,
+            sha256: first.sha256,
+        });
+    }
+    match record_file_entry(p, Some(stat_cache)) {
+        Some(entry) => Ok(entry),
+        None => {
+            if stat_file_stamp(p).is_none() {
+                Err(InputStampFailureKind::Missing)
+            } else {
+                Err(InputStampFailureKind::ReadError)
+            }
+        }
+    }
+}
+
+fn receipt_precheck_skip_reason(
+    receipt_enabled: bool,
+    has_delegated: bool,
+    has_watch_companions: bool,
+    has_scheme_build_actions: bool,
+    saw_mid_build_toctou: bool,
+) -> Option<ReceiptSkipReason> {
+    if !receipt_enabled {
+        Some(ReceiptSkipReason::ReceiptDisabled)
+    } else if has_delegated {
+        Some(ReceiptSkipReason::HasDelegated)
+    } else if has_watch_companions {
+        Some(ReceiptSkipReason::HasWatchCompanions)
+    } else if has_scheme_build_actions {
+        Some(ReceiptSkipReason::HasSchemeBuildActions)
+    } else if saw_mid_build_toctou {
+        Some(ReceiptSkipReason::MidBuildToctou)
+    } else {
+        None
+    }
+}
+
+/// Persist a sound [`DirectBuildReceipt`] after a successful build when all scripts and target
+/// types are receipt-eligible; otherwise remove any stale receipt file for this request.
+pub(super) fn maybe_save_direct_build_receipt(
+    inp: SaveDirectReceiptInput<'_>,
+) -> ReceiptSaveOutcome {
+    let saw_mid_build_toctou = inp.stat_cache.saw_mid_build_toctou();
+    maybe_save_direct_build_receipt_inner(inp, direct_build_receipt_enabled(), saw_mid_build_toctou)
+}
+
+fn maybe_save_direct_build_receipt_inner(
+    inp: SaveDirectReceiptInput<'_>,
+    receipt_enabled: bool,
+    saw_mid_build_toctou: bool,
+) -> ReceiptSaveOutcome {
+    let path = receipt_file_path(&inp.opts.work_dir, inp.request_digest);
+    let log_skip_with_path =
+        |reason: ReceiptSkipReason, offending_rel: Option<String>| -> ReceiptSaveOutcome {
+            let _ = fs::remove_file(&path);
+            if crate::direct_profile_enabled() {
+                if let Some(ref rel) = offending_rel {
+                    eprintln!(
+                        "[direct-profile] build_receipt save_skip reason={} path={rel}",
+                        reason.as_str()
+                    );
+                } else {
+                    eprintln!(
+                        "[direct-profile] build_receipt save_skip reason={}",
+                        reason.as_str()
+                    );
+                }
+            }
+            ReceiptSaveOutcome::Skipped {
+                reason,
+                offending_path: offending_rel,
+            }
+        };
+    let log_skip =
+        |reason: ReceiptSkipReason| -> ReceiptSaveOutcome { log_skip_with_path(reason, None) };
+    if let Some(skip_reason) = receipt_precheck_skip_reason(
+        receipt_enabled,
+        inp.has_delegated,
+        inp.has_watch_companions,
+        inp.has_scheme_build_actions,
+        saw_mid_build_toctou,
+    ) {
+        return log_skip(skip_reason);
     }
     let (scripts_ok, needs_git_check, helper_scripts) = scripts_receipt_eligibility(
         inp.build_order,
@@ -889,22 +1231,16 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
         inp.opts.generate_dsyms,
     );
     if !scripts_ok {
-        log_skip("scripts_not_memoizable");
-        let _ = fs::remove_file(&path);
-        return;
+        return log_skip(ReceiptSkipReason::ScriptsNotMemoizable);
     }
     let (git_check, inherited_env_digest) = if needs_git_check {
         let Some((branch, head_sha)) = read_git_branch_and_head_fast(&inp.proj.source_root) else {
             // Memoizable script inside a non-git or unusual repo: fail closed.
-            log_skip("git_head_unavailable");
-            let _ = fs::remove_file(&path);
-            return;
+            return log_skip(ReceiptSkipReason::GitHeadUnavailable);
         };
         let Some(dirty_fp) = git_worktree_fingerprint_only(&inp.proj.source_root, inp.stat_cache)
         else {
-            log_skip("git_dirty_fp_unavailable");
-            let _ = fs::remove_file(&path);
-            return;
+            return log_skip(ReceiptSkipReason::GitDirtyFpUnavailable);
         };
         let git_index_path = resolve_git_index_path(&inp.proj.source_root);
         let git_index_stamp = git_index_path.as_deref().and_then(stat_file_stamp);
@@ -925,7 +1261,7 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
 
     let Some((cache_epoch_path, cache_epoch_stamp)) = ensure_cache_epoch_file(&inp.opts.cache_dir)
     else {
-        return;
+        return log_skip(ReceiptSkipReason::CacheEpochUnavailable);
     };
 
     let mut input_paths: HashSet<PathBuf> = HashSet::new();
@@ -972,6 +1308,52 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
     //    discovered script helpers, explicit/auto-resolved provisioning profiles, and target inputs.
     let mut explicit_files: Vec<PathBuf> = vec![inp.proj.pbxproj_path.clone()];
     explicit_files.extend(helper_scripts);
+    // The scheme guard ran on this file; a receipt hit skips the guard, so editing the scheme
+    // (adding a pre-action) must invalidate the receipt. Its directory is watched below, which
+    // also catches the file being removed or replaced.
+    if let Some(scheme_file) = inp.scheme_file {
+        if !fs::symlink_metadata(scheme_file).is_ok_and(|m| {
+            m.file_type().is_file() && m.len() <= crate::xcscheme::MAX_SCHEME_FILE_BYTES
+        }) {
+            return log_skip(ReceiptSkipReason::SchemeFileUnavailable);
+        }
+        explicit_files.push(scheme_file.to_path_buf());
+    }
+    // A scheme file created later where the name could resolve (any container of a workspace,
+    // including one looked up before the file used here) changes what the guard reads. When
+    // `scheme_or_target` is unset and the scheme was auto-discovered from a member, derive the
+    // scheme name from `scheme_file` so earlier shadowing containers stay guarded too.
+    let effective_scheme_name = inp
+        .opts
+        .scheme_or_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            inp.scheme_file
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+        });
+    if let Some(name) = effective_scheme_name {
+        let candidates: Vec<PathBuf> = match inp.workspace {
+            Some(ws) => crate::xcscheme::workspace_scheme_candidates(ws, name)
+                .into_iter()
+                .map(|(_, file)| file)
+                .collect(),
+            None => inp
+                .proj
+                .pbxproj_path
+                .parent()
+                .and_then(|xcodeproj| crate::xcscheme::shared_scheme_path(xcodeproj, name))
+                .into_iter()
+                .collect(),
+        };
+        absent_paths.extend(
+            candidates
+                .into_iter()
+                .filter(|cand| fs::symlink_metadata(cand).is_err()),
+        );
+    }
     if inp.resolved_project_path.is_file() {
         explicit_files.push(inp.resolved_project_path.to_path_buf());
     } else if inp.resolved_project_path.is_dir() {
@@ -985,8 +1367,19 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
             if let Ok(rd) = fs::read_dir(&schemes_dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
-                    if p.is_file() {
-                        explicit_files.push(p);
+                    let is_xcscheme = p.extension().and_then(|s| s.to_str()) == Some("xcscheme");
+                    match fs::symlink_metadata(&p) {
+                        Ok(m)
+                            if m.file_type().is_file()
+                                && (!is_xcscheme
+                                    || m.len() <= crate::xcscheme::MAX_SCHEME_FILE_BYTES) =>
+                        {
+                            explicit_files.push(p);
+                        }
+                        _ if is_xcscheme => {
+                            return log_skip(ReceiptSkipReason::SchemeFileUnavailable);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1033,8 +1426,7 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
             absent_paths.insert(cand_absent);
         } else {
             // Broken symlink or unexpected non-file at guarded path -> fail closed.
-            let _ = fs::remove_file(&path);
-            return;
+            return log_skip(ReceiptSkipReason::GuardedPathNonFile);
         }
     }
     let mut pods_files = Vec::new();
@@ -1060,39 +1452,54 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
             );
         }
     }
-    if let Some(ref pcache) = inp.opts.provisioning_cache_dir
-        && !is_ephemeral_or_sdk(pcache)
+    let mut pcache_dirs = Vec::new();
+    if inp.opts.provisioning_cache_dir.is_some()
+        || inp.opts.platform != xcloom_core::config::ApplePlatform::IosSimulator
     {
-        collect_provisioning_dir_for_receipt(
-            pcache,
-            &mut watch_dirs,
-            &mut explicit_files,
-            &mut absent_paths,
-        );
-        if pcache.is_dir() {
-            if !inp.opts.team_id.is_empty() {
-                let team_dir = pcache.join(&inp.opts.team_id);
-                collect_provisioning_dir_for_receipt(
-                    &team_dir,
-                    &mut watch_dirs,
-                    &mut explicit_files,
-                    &mut absent_paths,
-                );
-                let team_manifest = team_dir.join("manifest.json");
-                if !team_manifest.is_file() && fs::symlink_metadata(&team_manifest).is_err() {
-                    absent_paths.insert(team_manifest);
+        if let Some(resolved) =
+            xcloom_asc::resolve_provisioning_cache_dir(inp.opts.provisioning_cache_dir.as_deref())
+        {
+            pcache_dirs.push(resolved);
+        }
+        if let Some(ref raw) = inp.opts.provisioning_cache_dir
+            && !pcache_dirs.contains(raw)
+        {
+            pcache_dirs.push(raw.clone());
+        }
+    }
+    for pcache in pcache_dirs {
+        if !is_ephemeral_or_sdk(&pcache) {
+            collect_provisioning_dir_for_receipt(
+                &pcache,
+                &mut watch_dirs,
+                &mut explicit_files,
+                &mut absent_paths,
+            );
+            if pcache.is_dir() {
+                if !inp.opts.team_id.is_empty() {
+                    let team_dir = pcache.join(&inp.opts.team_id);
+                    collect_provisioning_dir_for_receipt(
+                        &team_dir,
+                        &mut watch_dirs,
+                        &mut explicit_files,
+                        &mut absent_paths,
+                    );
+                    let team_manifest = team_dir.join("manifest.json");
+                    if !team_manifest.is_file() && fs::symlink_metadata(&team_manifest).is_err() {
+                        absent_paths.insert(team_manifest);
+                    }
                 }
-            }
-            if let Ok(rd) = fs::read_dir(pcache) {
-                for ent in rd.flatten() {
-                    let sub = ent.path();
-                    if sub.is_dir() {
-                        collect_provisioning_dir_for_receipt(
-                            &sub,
-                            &mut watch_dirs,
-                            &mut explicit_files,
-                            &mut absent_paths,
-                        );
+                if let Ok(rd) = fs::read_dir(&pcache) {
+                    for ent in rd.flatten() {
+                        let sub = ent.path();
+                        if sub.is_dir() {
+                            collect_provisioning_dir_for_receipt(
+                                &sub,
+                                &mut watch_dirs,
+                                &mut explicit_files,
+                                &mut absent_paths,
+                            );
+                        }
                     }
                 }
             }
@@ -1313,47 +1720,33 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
     let recent_cutoff_sec = build_start_sec.saturating_sub(2);
     let mut sorted_inputs: Vec<PathBuf> = input_paths.into_iter().collect();
     sorted_inputs.sort();
-    let input_files: Vec<ReceiptFileEntry> = sorted_inputs
-        .par_iter()
-        .filter_map(|p| {
-            let cur = stat_file_stamp(p)?;
-            if cur.mtime_sec >= 0 {
-                let cur_ns = (cur.mtime_sec as u128) * 1_000_000_000 + (cur.mtime_nsec as u128);
-                if cur_ns >= build_start_ns {
-                    return None;
-                }
+    let stamped: Vec<std::result::Result<ReceiptFileEntry, (InputStampFailureKind, PathBuf)>> =
+        sorted_inputs
+            .par_iter()
+            .map(|p| {
+                stamp_receipt_input_file(
+                    p,
+                    build_start_ns,
+                    recent_cutoff_sec,
+                    &first_touched,
+                    inp.stat_cache,
+                )
+                .map_err(|kind| (kind, p.clone()))
+            })
+            .collect();
+    let mut input_files: Vec<ReceiptFileEntry> = Vec::with_capacity(stamped.len());
+    for item in stamped {
+        match item {
+            Ok(entry) => input_files.push(entry),
+            Err((kind, bad_path)) => {
+                let rel = scrub_receipt_log_path(
+                    &bad_path,
+                    &inp.proj.source_root,
+                    inp.opts.workspace_confine_root.as_deref(),
+                );
+                return log_skip_with_path(kind.into_skip_reason(), Some(rel));
             }
-            if let Some(first) = first_touched.get(p) {
-                if cur.len != first.len
-                    || cur.mtime_sec != first.mtime_sec
-                    || cur.mtime_nsec != first.mtime_nsec
-                    || cur.ino != first.ino
-                {
-                    return None;
-                }
-                if cur.mtime_sec >= recent_cutoff_sec {
-                    let bytes = fs::read(p).ok()?;
-                    let fresh: [u8; 32] = Sha256::digest(&bytes).into();
-                    if fresh != first.sha256 {
-                        return None;
-                    }
-                }
-                return Some(ReceiptFileEntry {
-                    path: p.clone(),
-                    len: cur.len,
-                    mtime_sec: cur.mtime_sec,
-                    mtime_nsec: cur.mtime_nsec,
-                    ino: cur.ino,
-                    sha256: first.sha256,
-                });
-            }
-            record_file_entry(p, Some(inp.stat_cache))
-        })
-        .collect();
-    if input_files.len() != sorted_inputs.len() {
-        log_skip("input_toctou_or_missing");
-        let _ = fs::remove_file(&path);
-        return;
+        }
     }
 
     let sorted_dirs: Vec<PathBuf> = watch_dirs.into_iter().collect();
@@ -1372,9 +1765,7 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
         })
         .collect();
     if watched_dirs.len() != sorted_dirs.len() {
-        log_skip("watched_dir_missing");
-        let _ = fs::remove_file(&path);
-        return;
+        return log_skip(ReceiptSkipReason::WatchedDirMissing);
     }
 
     // 4. Output files to validate on subsequent no-op builds.
@@ -1398,9 +1789,7 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
             }
         }
     }
-    if let Some(ref ipa) = inp.result.ipa_path
-        && ipa.is_file()
-    {
+    if let Some(ref ipa) = inp.result.ipa_path {
         output_paths.insert(ipa.clone());
     }
     for dsym in &inp.result.dsym_paths {
@@ -1420,12 +1809,10 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
     }
     let app_swiftmodule_stat = if inp.opts.emit_app_swiftmodule {
         let Some(ref smdir) = inp.result.app_swiftmodule_dir else {
-            let _ = fs::remove_file(&path);
-            return;
+            return log_skip(ReceiptSkipReason::AppSwiftmoduleMissing);
         };
         if !smdir.is_dir() {
-            let _ = fs::remove_file(&path);
-            return;
+            return log_skip(ReceiptSkipReason::AppSwiftmoduleMissing);
         }
         if let Ok(rd) = fs::read_dir(smdir) {
             for ent in rd.flatten() {
@@ -1440,16 +1827,32 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
         None
     };
     let output_list: Vec<PathBuf> = output_paths.into_iter().collect();
-    let output_files: Vec<ReceiptFileEntry> = output_list
+    let output_stamped: Vec<std::result::Result<ReceiptFileEntry, PathBuf>> = output_list
         .par_iter()
-        .filter_map(|p| record_file_entry(p, Some(inp.stat_cache)))
+        .map(|p| record_file_entry(p, Some(inp.stat_cache)).ok_or_else(|| p.clone()))
         .collect();
-    if output_files.len() != output_list.len() {
-        let _ = fs::remove_file(&path);
-        return;
+    let mut output_files = Vec::with_capacity(output_stamped.len());
+    for item in output_stamped {
+        match item {
+            Ok(entry) => output_files.push(entry),
+            Err(bad_path) => {
+                let rel = scrub_receipt_log_path(
+                    &bad_path,
+                    &inp.proj.source_root,
+                    inp.opts.workspace_confine_root.as_deref(),
+                );
+                return log_skip_with_path(ReceiptSkipReason::OutputFileMissing, Some(rel));
+            }
+        }
     }
 
     let app_dir_stat = dir_tree_stat_signature(app_dir);
+    // Per-build `action_key_breakdowns` describe the build that wrote the receipt (including its
+    // `Miss` outcomes). Never persist them in `direct-receipt.json` or replay them on a future
+    // receipt hit.
+    let mut saved_result = inp.result.clone();
+    saved_result.action_key_breakdowns.clear();
+    saved_result.action_breakdowns_truncated = 0;
     let receipt = DirectBuildReceipt {
         schema_version: DIRECT_BUILD_RECEIPT_SCHEMA,
         request_digest: inp.request_digest.to_string(),
@@ -1463,633 +1866,19 @@ pub(super) fn maybe_save_direct_build_receipt(inp: SaveDirectReceiptInput<'_>) {
         output_files,
         app_dir_stat,
         app_swiftmodule_stat,
-        result: inp.result.clone(),
+        result: saved_result,
     };
-    if let Ok(json) = serde_json::to_string(&receipt) {
-        let tmp = unique_cache_tmp_path(&inp.opts.work_dir, "direct-receipt", "json");
-        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    let Ok(json) = serde_json::to_string(&receipt) else {
+        return log_skip(ReceiptSkipReason::WriteFailed);
+    };
+    let tmp = unique_cache_tmp_path(&inp.opts.work_dir, "direct-receipt", "json");
+    if fs::write(&tmp, json).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return log_skip(ReceiptSkipReason::WriteFailed);
     }
+    ReceiptSaveOutcome::Saved
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pbxproj_build::{
-        LinuxProjectKind, PbxScriptStage, PbxShellScriptPhase, PbxSourceFile, SourceLanguage,
-    };
-    use xcloom_core::config::ApplePlatform;
-    use xcloom_core::diagnostics::CompilerDiagnostic;
-    use xcloom_core::toolchain::SdkManifest;
-
-    fn fake_toolchain() -> MacosDirectToolchain {
-        MacosDirectToolchain {
-            developer_dir: PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
-            toolchain_usr_dir: PathBuf::from("/usr"),
-            platform: ApplePlatform::IosSimulator,
-            sdk_path: PathBuf::from("/SDK"),
-            sdk_version: "26.0".into(),
-            sdk_build_version: "26A000".into(),
-            xcode_product_build: "17A000".into(),
-            host_os_build: "25A000".into(),
-            sdk_manifest: SdkManifest {
-                platform: "iphonesimulator".into(),
-                canonical_name: "iphonesimulator26.0".into(),
-                sdk_version: "26.0".into(),
-                sdk_build_version: "26A000".into(),
-                dt_xcode: None,
-                dt_xcode_build: None,
-                xcode_is_beta: false,
-                default_deployment_target: "17.0".into(),
-                min_deployment_target: None,
-                max_deployment_target: None,
-                build_version_platform_id: 7,
-                swift_interface_compiler_version: None,
-                swift_concurrency_min_target: None,
-            },
-            swiftc_bin: PathBuf::from("/usr/bin/swiftc"),
-            swift_frontend_bin: None,
-            swift_bin: PathBuf::from("/usr/bin/swift"),
-            clang_bin: PathBuf::from("/usr/bin/clang"),
-            ld_bin: PathBuf::from("/usr/bin/ld"),
-            ar_bin: PathBuf::from("/usr/bin/ar"),
-            actool_bin: PathBuf::from("/usr/bin/actool"),
-            ibtool_bin: None,
-            metal_bin: None,
-            metallib_bin: None,
-            xcstringstool_bin: None,
-            momc_bin: None,
-            mapc_bin: None,
-            intentbuilderc_bin: None,
-            coremlc_bin: None,
-            scntool_bin: None,
-            dsymutil_bin: None,
-            lipo_bin: None,
-            strip_bin: None,
-            appintents_processor_bin: None,
-            appintents_nl_processor_bin: None,
-            platform_dev_dir: PathBuf::from("/PlatformDev"),
-            xctest_agent_bin: None,
-            testing_plugin_dir: None,
-            swift_version: "Apple Swift version 6.2".into(),
-            clang_version: "Apple clang version 17.0".into(),
-            frontend_plugin_args: Vec::new(),
-        }
-    }
-
-    fn make_synthetic_fixture(
-        root: &Path,
-        script_phases: Vec<PbxShellScriptPhase>,
-    ) -> (
-        MacosDirectBuildOptions,
-        MacosDirectToolchain,
-        PbxProject,
-        MacosDirectBuildResult,
-        StatHashCache,
-    ) {
-        let repo = root.join("repo");
-        let work_dir = root.join("work");
-        let cache_dir = root.join("cache");
-        let src_dir = repo.join("Sources");
-        let cfg_dir = repo.join("Configs");
-        let xp_dir = repo.join("Demo.xcodeproj");
-        let app_dir = work_dir.join("Products/Debug-iphonesimulator/Demo.app");
-        fs::create_dir_all(&src_dir).unwrap();
-        fs::create_dir_all(&cfg_dir).unwrap();
-        fs::create_dir_all(&xp_dir).unwrap();
-        fs::create_dir_all(app_dir.join("_CodeSignature")).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-
-        let pbx = xp_dir.join("project.pbxproj");
-        let main_swift = src_dir.join("Main.swift");
-        let hdr = src_dir.join("Helper.h");
-        let xcconfig = cfg_dir.join("Base.xcconfig");
-        fs::write(&pbx, "// !$*UTF8*$!\n{}\n").unwrap();
-        fs::write(&main_swift, "let alpha = 1\n").unwrap();
-        fs::write(&hdr, "#define VALUE 1\n").unwrap();
-        fs::write(&xcconfig, "SWIFT_VERSION = 6.0\n").unwrap();
-        fs::write(app_dir.join("Demo"), b"FAKE_MACHO_V1").unwrap();
-        fs::write(app_dir.join("Info.plist"), b"<plist/>").unwrap();
-        fs::write(app_dir.join("_CodeSignature/CodeResources"), b"<plist/>").unwrap();
-
-        let stat_cache = StatHashCache::load(&cache_dir);
-        for f in [&pbx, &main_swift, &hdr, &xcconfig] {
-            stat_cache.hash_file(f).unwrap();
-        }
-
-        let target = ResolvedPbxTarget {
-            id: "T_APP".into(),
-            name: "Demo".into(),
-            product_name: "Demo".into(),
-            module_name: "Demo".into(),
-            product_type: "com.apple.product-type.application".into(),
-            bundle_id: "com.example.demo".into(),
-            marketing_version: "1.0".into(),
-            current_project_version: "1".into(),
-            deployment_target: "17.0".into(),
-            explicit_deployment_target: None,
-            infoplist_file: None,
-            info_plist_properties: plist::Dictionary::new(),
-            generate_infoplist: true,
-            code_sign_entitlements: None,
-            inline_entitlements: None,
-            bridging_header: Some(hdr.clone()),
-            public_headers: Vec::new(),
-            private_headers: Vec::new(),
-            project_headers: Vec::new(),
-            prefix_header: None,
-            modulemap_file: None,
-            sources: vec![PbxSourceFile {
-                path: main_swift,
-                language: SourceLanguage::Swift,
-                compiler_flags: Vec::new(),
-            }],
-            header_search_dirs: vec![src_dir],
-            resources: Vec::new(),
-            interface_builder_files: Vec::new(),
-            metal_sources: Vec::new(),
-            icon_bundles: Vec::new(),
-            core_data_models: Vec::new(),
-            core_data_mapping_models: Vec::new(),
-            intent_definitions: Vec::new(),
-            ml_models: Vec::new(),
-            scn_assets: Vec::new(),
-            sprite_atlases: Vec::new(),
-            build_rules: Vec::new(),
-            extra_build_rule_inputs: Vec::new(),
-            copy_files: Vec::new(),
-            legacy_target: None,
-            shell_script_phases: script_phases,
-            xcframeworks: Vec::new(),
-            system_frameworks: Vec::new(),
-            system_libraries: Vec::new(),
-            dependency_target_ids: Vec::new(),
-            dep_embed_subdirs: Default::default(),
-            dep_keep_headers: Default::default(),
-            swift_package_products: Vec::new(),
-            build_settings: BTreeMap::new(),
-            settings_diagnostics: Vec::new(),
-        };
-        let proj = PbxProject {
-            source_root: repo.clone(),
-            pbxproj_path: pbx,
-            local_spm_packages: Vec::new(),
-            remote_spm_packages: Vec::new(),
-            targets: vec![target],
-            unsupported_inputs: Vec::new(),
-            sync_group_roots: Vec::new(),
-            recursive_header_roots: Vec::new(),
-            cocoapods_pods_root: None,
-            available_configurations: vec!["Debug".into()],
-        };
-        let mut opts = MacosDirectBuildOptions::new(&xp_dir, &work_dir, &cache_dir);
-        opts.allow_run_scripts = true;
-        let tc = fake_toolchain();
-        let result = MacosDirectBuildResult {
-            engine: "direct".into(),
-            project_kind: LinuxProjectKind::XcodeProj,
-            target_name: "Demo".into(),
-            bundle_id: "com.example.demo".into(),
-            short_version: "1.0".into(),
-            build_number: "1".into(),
-            minimum_os_version: "17.0".into(),
-            platform: "ios-simulator".into(),
-            app_path: app_dir,
-            products_dir: work_dir.join("Products/Debug-iphonesimulator"),
-            dsym_paths: Vec::new(),
-            app_swiftmodule_dir: None,
-            ipa_path: None,
-            ipa_bytes: None,
-            embedded_profile_bundle_ids: Vec::new(),
-            total_seconds: 1.5,
-            phase_timings_ms: MacosDirectPhaseTimingsMs::default(),
-            cas_hits: 3,
-            cas_misses: 2,
-            cas_quarantined: 0,
-            cas_entries_reused: 0,
-            cas_hits_with_cost: 0,
-            cas_saved_recompute_ms: 0,
-            warnings: vec!["sample warning".into()],
-            diagnostics: vec![CompilerDiagnostic {
-                severity: "warning".into(),
-                file: Some("Sources/Main.swift".into()),
-                line: Some(1),
-                column: Some(5),
-                message: "unused variable 'alpha'".into(),
-                snippet: None,
-            }],
-            compiled_swift_targets: 1,
-            cached_swift_targets: 2,
-            compiled_spm_targets: 1,
-            cached_spm_targets: 4,
-            compiled_actool_catalogs: 1,
-            cached_actool_catalogs: 0,
-            compiled_clang_units: 0,
-            compiled_resources: 0,
-            compiled_delegated_targets: 0,
-            linked_targets: 0,
-            signed_bundles: 0,
-            cas_miss_examples: Vec::new(),
-            abi_pruned_targets: 0,
-            perfile_o_hits: 0,
-            perfile_o_misses: 0,
-            explicit_module_hits: 0,
-            explicit_module_misses: 0,
-            explicit_scan_cache_hits: 0,
-            explicit_module_fallback: false,
-            delegated_targets: Vec::new(),
-            used_global_cas_entries: Vec::new(),
-            trace_spans: Vec::new(),
-            perf_audit: Default::default(),
-        };
-        (opts, tc, proj, result, stat_cache)
-    }
-
-    #[test]
-    fn direct_build_receipt_preserves_diagnostics_and_invalidates_soundly() {
-        let td = tempfile::tempdir().unwrap();
-        let (mut opts, tc, proj, mut result, stat_cache) =
-            make_synthetic_fixture(td.path(), Vec::new());
-        // What the build that writes the receipt measured: a cold `.pcm` prewarm and `.o` misses.
-        result.perf_audit = crate::perf_audit::PerfAudit {
-            pcm: Some(crate::perf_audit::PerfAuditPcm {
-                outcome: "miss".into(),
-                slot_id: None,
-                reason: Some("no slot".into()),
-                deployment_target: "17.0".into(),
-                prewarm_ms: 688,
-                buckets_built: 3,
-                primary_buckets_built: Some(1),
-                aux_dep_buckets_built: Some(2),
-            }),
-            swift: Some(crate::perf_audit::PerfAuditSwift {
-                perfile_o_hits: 1,
-                perfile_o_misses: 6,
-                skipped_local_only_targets: Vec::new(),
-            }),
-            ..Default::default()
-        };
-        result.perf_audit.finalize();
-        assert!(!result.perf_audit.fallbacks.is_empty());
-        let req = compute_direct_build_request_digest(&opts, &tc);
-        let order: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
-        let build_start = SystemTime::now();
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: build_start,
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache,
-            result: &result,
-        });
-
-        // 1. Clean hit preserves diagnostics, warnings, and folds hits/misses accurately.
-        let hit = try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now())
-            .expect("clean no-op must hit build receipt");
-        assert_eq!(hit.diagnostics, result.diagnostics);
-        assert_eq!(hit.warnings, result.warnings);
-        assert_eq!(hit.cas_hits, 5);
-        assert_eq!(hit.cas_misses, 0);
-        assert_eq!(hit.cached_swift_targets, 3);
-        assert_eq!(hit.compiled_swift_targets, 0);
-        assert_eq!(hit.cached_spm_targets, 5);
-        assert_eq!(hit.cached_actool_catalogs, 1);
-        assert_eq!(hit.explicit_scan_cache_hits, 0);
-        // A no-op build reports only what it did: no seed, no prewarm, no compiles.
-        assert!(hit.perf_audit.is_empty(), "{:?}", hit.perf_audit);
-        assert!(hit.perf_audit.fallbacks.is_empty());
-        let json = serde_json::to_value(&hit).unwrap();
-        assert!(json.get("perf_audit").is_none(), "{json}");
-
-        // 2. Same-second, same-byte-length Swift edit must invalidate immediately!
-        let main_swift = proj.source_root.join("Sources/Main.swift");
-        fs::write(&main_swift, "let brava = 2\n").unwrap();
-        assert!(
-            try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none(),
-            "same-second same-size Swift source edit must invalidate receipt"
-        );
-        fs::write(&main_swift, "let alpha = 1\n").unwrap();
-
-        // Re-save after restoring so mtimes align for subsequent isolated checks.
-        let stat_cache2 = StatHashCache::load(&opts.cache_dir);
-        for f in [
-            proj.pbxproj_path.clone(),
-            main_swift.clone(),
-            proj.source_root.join("Sources/Helper.h"),
-            proj.source_root.join("Configs/Base.xcconfig"),
-        ] {
-            stat_cache2.hash_file(&f).unwrap();
-        }
-        let build_start2 = SystemTime::now();
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: build_start2,
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache2,
-            result: &result,
-        });
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_some());
-
-        // 3. Header edit invalidates.
-        let hdr = proj.source_root.join("Sources/Helper.h");
-        fs::write(&hdr, "#define VALUE 2\n").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::write(&hdr, "#define VALUE 1\n").unwrap();
-
-        // 4. Adding a new file to a watched directory invalidates (same second).
-        let extra = proj.source_root.join("Sources/Added.swift");
-        fs::write(&extra, "let z = 0\n").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::remove_file(&extra).unwrap();
-
-        // 5. Creating a previously absent .xcloom.json invalidates (including broken symlinks!).
-        let cfg_file = proj.source_root.join(".xcloom.json");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("/nonexistent-xcloom-target", &cfg_file).unwrap();
-            assert!(
-                try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none(),
-                "broken symlink at guarded absent path must invalidate receipt"
-            );
-            fs::remove_file(&cfg_file).unwrap();
-        }
-        fs::write(&cfg_file, "{}\n").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::remove_file(&cfg_file).unwrap();
-
-        // 6. Changing extra_build_settings changes request_digest -> miss.
-        opts.extra_build_settings
-            .insert("SWIFT_ACTIVE_COMPILATION_CONDITIONS".into(), "EXTRA".into());
-        let req2 = compute_direct_build_request_digest(&opts, &tc);
-        assert_ne!(req, req2);
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req2, Instant::now()).is_none());
-        opts.extra_build_settings.clear();
-
-        // 7. Modifying or deleting an output file inside .app invalidates.
-        fs::write(result.app_path.join("Demo"), b"FAKE_MACHO_V2").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::remove_file(result.app_path.join("Info.plist")).unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-
-        // 8. Clearing cache_dir (.receipt-epoch removed) invalidates.
-        fs::write(result.app_path.join("Demo"), b"FAKE_MACHO_V1").unwrap();
-        fs::write(result.app_path.join("Info.plist"), b"<plist/>").unwrap();
-        fs::remove_file(opts.cache_dir.join(RECEIPT_EPOCH_FILE)).unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-    }
-
-    #[test]
-    fn direct_build_receipt_aborts_save_on_mid_build_toctou_edit() {
-        let td = tempfile::tempdir().unwrap();
-        let (opts, tc, proj, result, stat_cache) = make_synthetic_fixture(td.path(), Vec::new());
-        let req = compute_direct_build_request_digest(&opts, &tc);
-        let order: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
-        let build_start = SystemTime::now();
-
-        // Simulate a developer editing `Sources/Main.swift` mid-build AFTER `stat_cache` already
-        // hashed it (same byte length so only content/mtime changes).
-        let main_swift = proj.source_root.join("Sources/Main.swift");
-        fs::write(&main_swift, "let delta = 9\n").unwrap();
-
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: build_start,
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache,
-            result: &result,
-        });
-        assert!(
-            try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none(),
-            "mid-build edit must abort receipt persistence rather than recording NEW hash for OLD .app"
-        );
-    }
-
-    #[test]
-    fn direct_build_receipt_tracks_spm_manifests_resolved_env_dsym_and_swiftmodule() {
-        let td = tempfile::tempdir().unwrap();
-        let (mut opts, tc, mut proj, mut result, stat_cache) =
-            make_synthetic_fixture(td.path(), Vec::new());
-
-        // Set up local SPM package + Package.resolved + dSYM Info.plist + app_swiftmodule_dir +
-        // provisioning cache manifest.
-        let pkg_dir = proj.source_root.join("Packages/CoreKit");
-        fs::create_dir_all(pkg_dir.join("Sources/CoreKit")).unwrap();
-        let pkg_manifest = pkg_dir.join("Package.swift");
-        fs::write(&pkg_manifest, "// swift-tools-version: 6.0\n").unwrap();
-        proj.local_spm_packages.push(pkg_dir.clone());
-
-        let spm_resolved = proj
-            .source_root
-            .join("Demo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved");
-        fs::create_dir_all(spm_resolved.parent().unwrap()).unwrap();
-        fs::write(&spm_resolved, "{\"version\":2,\"pins\":[]}\n").unwrap();
-
-        let dsym_dir = opts
-            .work_dir
-            .join("Products/Debug-iphonesimulator/Demo.app.dSYM");
-        fs::create_dir_all(dsym_dir.join("Contents/Resources/DWARF")).unwrap();
-        fs::write(dsym_dir.join("Contents/Info.plist"), b"<plist>v1</plist>").unwrap();
-        fs::write(dsym_dir.join("Contents/Resources/DWARF/Demo"), b"DWARF1").unwrap();
-        result.dsym_paths.push(dsym_dir.clone());
-
-        let sm_dir = opts
-            .work_dir
-            .join("Products/Debug-iphonesimulator/Demo.swiftmodule");
-        fs::create_dir_all(&sm_dir).unwrap();
-        fs::write(
-            sm_dir.join("arm64-apple-ios-simulator.swiftmodule"),
-            b"SMOD1",
-        )
-        .unwrap();
-        opts.emit_app_swiftmodule = true;
-        result.app_swiftmodule_dir = Some(sm_dir.clone());
-        result.explicit_scan_cache_hits = 7;
-
-        let prov_cache = td.path().join("prov-cache");
-        fs::create_dir_all(prov_cache.join("TEAM123")).unwrap();
-        fs::write(prov_cache.join("TEAM123/manifest.json"), b"{\"v\":1}").unwrap();
-        opts.team_id = "TEAM123".into();
-        opts.provisioning_cache_dir = Some(prov_cache.clone());
-
-        let req = compute_direct_build_request_digest(&opts, &tc);
-        let order: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
-        let build_start = SystemTime::now();
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: build_start,
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache,
-            result: &result,
-        });
-
-        let hit = try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now())
-            .expect("initial clean receipt must hit");
-        assert_eq!(hit.explicit_scan_cache_hits, 0);
-
-        // 1. Toggling any XCLOOM_* build flag changes request_digest.
-        let d_base = compute_direct_build_request_digest_with_env(&opts, &tc, Vec::new());
-        for flag in [
-            "XCLOOM_DIRECT_USE_RUST_CAR",
-            "XCLOOM_DIRECT_SINGLE_FE_WMO",
-            "XCLOOM_DIRECT_HOST_MACROS",
-            "XCLOOM_IOS_SDK",
-            "XCLOOM_TOOLCHAIN_BUILD",
-            "XCLOOM_DIRECT_PERFILE_CAS_GLOBAL",
-        ] {
-            let d_alt = compute_direct_build_request_digest_with_env(
-                &opts,
-                &tc,
-                vec![(flag.to_string(), "1".to_string())],
-            );
-            assert_ne!(d_base, d_alt, "toggling {flag} must change request_digest");
-        }
-
-        // 2. Editing local SPM Package.swift invalidates immediately.
-        fs::write(&pkg_manifest, "// swift-tools-version: 6.1\n").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::write(&pkg_manifest, "// swift-tools-version: 6.0\n").unwrap();
-
-        // 3. Re-save with a fresh per-build StatHashCache and verify Package.resolved edit invalidates.
-        let stat_cache2 = StatHashCache::load(&opts.cache_dir);
-        let build_start2 = SystemTime::now();
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: build_start2,
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache2,
-            result: &result,
-        });
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_some());
-        fs::write(&spm_resolved, "{\"version\":3,\"pins\":[]}\n").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::write(&spm_resolved, "{\"version\":2,\"pins\":[]}\n").unwrap();
-
-        // 4. Re-save and verify dSYM Info.plist, app_swiftmodule_dir, and provisioning manifest edits invalidate.
-        let stat_cache3 = StatHashCache::load(&opts.cache_dir);
-        let build_start3 = SystemTime::now();
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: build_start3,
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache3,
-            result: &result,
-        });
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_some());
-        fs::write(dsym_dir.join("Contents/Info.plist"), b"<plist>v2</plist>").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::write(dsym_dir.join("Contents/Info.plist"), b"<plist>v1</plist>").unwrap();
-
-        fs::write(
-            sm_dir.join("arm64-apple-ios-simulator.swiftmodule"),
-            b"SMOD2",
-        )
-        .unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-        fs::write(
-            sm_dir.join("arm64-apple-ios-simulator.swiftmodule"),
-            b"SMOD1",
-        )
-        .unwrap();
-
-        fs::write(prov_cache.join("TEAM123/manifest.json"), b"{\"v\":2}").unwrap();
-        assert!(try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none());
-    }
-
-    #[test]
-    fn direct_build_receipt_fails_closed_for_non_memoizable_date_script() {
-        let td = tempfile::tempdir().unwrap();
-        // Even with `based_on_dependency_analysis = true` AND explicit `output_paths`, a `date`
-        // script MUST fail closed and never persist a build receipt!
-        let phase = PbxShellScriptPhase {
-            name: "Stamp Build Date".into(),
-            shell_path: "/bin/sh".into(),
-            shell_script: "date +%s > \"$TARGET_BUILD_DIR/ts.txt\"".into(),
-            input_paths: Vec::new(),
-            output_paths: vec!["$(TARGET_BUILD_DIR)/ts.txt".into()],
-            input_file_list_paths: Vec::new(),
-            output_file_list_paths: Vec::new(),
-            stage: PbxScriptStage::PostLink,
-            based_on_dependency_analysis: true,
-            run_only_for_deployment_postprocessing: false,
-        };
-        let (opts, tc, proj, result, stat_cache) = make_synthetic_fixture(td.path(), vec![phase]);
-        let req = compute_direct_build_request_digest(&opts, &tc);
-        let order: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
-        maybe_save_direct_build_receipt(SaveDirectReceiptInput {
-            opts: &opts,
-            request_digest: &req,
-            build_start_time: SystemTime::now(),
-            resolved_project_path: &opts.project_path,
-            proj: &proj,
-            build_order: &order,
-            trusted_scripts: true,
-            has_delegated: false,
-            has_watch_companions: false,
-            stat_cache: &stat_cache,
-            result: &result,
-        });
-        assert!(
-            try_validate_direct_build_receipt(&opts.work_dir, &req, Instant::now()).is_none(),
-            "non-memoizable script using `date` must never persist or hit a build receipt even with output_paths"
-        );
-
-        // Quoted `"${PROJECT_DIR}"/Scripts/...` helper calling `date`, python/ruby time/random
-        // tokens, and uninspected relative/sourced helper scripts must all fail closed.
-        let scripts_dir = proj.source_root.join("Scripts");
-        fs::create_dir_all(&scripts_dir).unwrap();
-        fs::write(scripts_dir.join("stamp.sh"), "#!/bin/sh\ndate +%s\n").unwrap();
-        for bad in [
-            "\"${PROJECT_DIR}\"/Scripts/stamp.sh\n",
-            "python3 -c 'import datetime; print(datetime.datetime.now())'\n",
-            "python3 -c 'import time; print(time.time())'\n",
-            "python3 -c 'import uuid; print(uuid.uuid4())'\n",
-            "python3 -c 'import random; print(random.randint(1,9))'\n",
-            "ruby -e 'puts Time.now'\n",
-            "python3 -c 'import time; print(time.strftime(\"%Y\"))'\n",
-            "./uninspected.sh\n",
-            "source ./missing_env.sh\n",
-            ". \"$DYNAMIC_SCRIPT\"\n",
-        ] {
-            assert!(
-                !script_text_is_memoizable(bad, &proj.source_root),
-                "script must fail closed: {bad:?}"
-            );
-        }
-    }
-}
+#[path = "receipt_tests.rs"]
+mod tests;

@@ -32,9 +32,6 @@ const HOT_SCREENSHOT_REL_PATH: &str = ".xcloom/hot-reload-latest.png";
 mod hot_session;
 pub(crate) use hot_session::*;
 
-#[path = "hot_opaque_stage.rs"]
-pub(crate) mod hot_opaque_stage;
-
 /// Extra build settings that make Direct Engine (`extra_settings_enable_hot_ready`) and
 /// `xcodebuild` emit `_TX` dynamic replacement slots and `-Wl,-interposable` for both the host
 /// target and local SwiftPM packages.
@@ -53,17 +50,66 @@ pub(crate) fn simulator_hot_agent_env(hot_port: u16) -> Result<Vec<(String, Stri
     devux::prepare_dev_hot_agent_env(ApplePlatform::IosSimulator, sdk_ref, hot_port)
 }
 
-/// Canonical Direct Engine build work directory (`<derived-data>/<repo_id>/direct-build`) holding
-/// `hot-index.json`. Matches `build_flow::run_cli_hot` and `xcloom_worker::local_pipeline::direct`.
-pub(crate) fn resolve_direct_hot_work_dir(repo_real: &Path) -> PathBuf {
+fn resolve_direct_derived_data_dir(repo_real: &Path) -> PathBuf {
     let repo_id = repo_id_for_dir(repo_real);
     let cache_base = xcloom_core::cache_root::cache_root();
-    let dd_dir = std::env::var("XCLOOM_LOCAL_DERIVED_DATA_DIR")
+    std::env::var("XCLOOM_LOCAL_DERIVED_DATA_DIR")
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| cache_base.join("derived-data").join(&repo_id));
-    dd_dir.join("direct-build")
+        .unwrap_or_else(|| cache_base.join("derived-data").join(&repo_id))
+}
+
+/// Canonical Direct Engine build work directory (`<derived-data>/<repo_id>/direct-build`) for
+/// the plain variant. Matches `build_flow::run_cli_hot` and `xcloom_worker::local_pipeline::direct`.
+pub(crate) fn resolve_direct_hot_work_dir(repo_real: &Path) -> PathBuf {
+    resolve_direct_hot_work_dir_for_variant(repo_real, &xcloom_direct::BuildVariant::plain())
+}
+
+/// Variant-scoped Direct Engine build work directory holding `hot-index.json`.
+pub(crate) fn resolve_direct_hot_work_dir_for_variant(
+    repo_real: &Path,
+    variant: &xcloom_direct::BuildVariant,
+) -> PathBuf {
+    xcloom_direct::direct_build_work_dir(&resolve_direct_derived_data_dir(repo_real), variant)
+}
+
+/// Pure `dd_dir`-parameterized hot work directory discovery using canonical variant priority order,
+/// optionally preferring an explicit session/caller `BuildVariant` and filtering by target
+/// platform so cross-platform variants (e.g. physical-device `ios` `preview --live` vs
+/// `ios-simulator` `dev`/`hot`) never shadow each other.
+pub(crate) fn resolve_active_direct_hot_work_dir_in_dd_for_platform(
+    dd_dir: &Path,
+    preferred_variant: Option<&xcloom_direct::BuildVariant>,
+    requested_platform: Option<&str>,
+) -> PathBuf {
+    xcloom_direct::discover_direct_hot_work_dir_for_platform(
+        dd_dir,
+        preferred_variant,
+        requested_platform,
+    )
+}
+
+/// Pure `dd_dir`-parameterized hot work directory discovery without variant/platform filters.
+#[cfg(test)]
+pub(crate) fn resolve_active_direct_hot_work_dir_in_dd(dd_dir: &Path) -> PathBuf {
+    resolve_active_direct_hot_work_dir_in_dd_for_platform(dd_dir, None, None)
+}
+
+/// Deterministic Direct Engine hot work directory lookup for `xcloom dev`, `xcloom hot`, and
+/// `xcloom hot --reload`, respecting any explicit caller/session `BuildVariant` and requested
+/// platform before falling back across canonical variant order.
+pub(crate) fn resolve_active_direct_hot_work_dir_for_platform(
+    repo_real: &Path,
+    preferred_variant: Option<&xcloom_direct::BuildVariant>,
+    requested_platform: Option<&str>,
+) -> PathBuf {
+    resolve_active_direct_hot_work_dir_in_dd_for_platform(
+        &resolve_direct_derived_data_dir(repo_real),
+        preferred_variant,
+        requested_platform,
+    )
 }
 
 /// What `xcloom hot` without `--reload` prints: the patch, with home paths as `~`, and how to get
@@ -93,6 +139,32 @@ pub(crate) fn format_hot_patch_text(
         res.link_ms,
         res.sign_ms
     )
+}
+
+pub(crate) fn format_non_hot_ready_message(res: &DirectHotPatchResult) -> String {
+    let targets: Vec<&str> = if res.non_hot_ready_targets.is_empty() {
+        vec![res.target_name.as_str()]
+    } else {
+        res.non_hot_ready_targets
+            .iter()
+            .map(String::as_str)
+            .collect()
+    };
+    if targets.len() == 1 {
+        format!(
+            "target '{}' was not built with hot-reload dynamic dispatch flags (`-enable-implicit-dynamic` / `-Wl,-interposable`); rebuild via `xcloom dev` or enable `fallback_rebuild`",
+            targets[0]
+        )
+    } else {
+        let listed = targets
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "targets {listed} were not built with hot-reload dynamic dispatch flags (`-enable-implicit-dynamic` / `-Wl,-interposable`); rebuild via `xcloom dev` or enable `fallback_rebuild`"
+        )
+    }
 }
 
 /// Last line of `xcloom hot` without `--reload`.
@@ -409,7 +481,7 @@ fn resolve_single_booted_sim_udid() -> Option<String> {
 
 /// `simulator`: the app runs on a simulator. Otherwise (a local macOS app) only its agent is
 /// asked, and no simulator is looked up or captured.
-fn capture_screenshot_and_visible_text(
+pub(crate) fn capture_screenshot_and_visible_text(
     repo_real: &Path,
     udid: Option<&str>,
     simulator: bool,
@@ -458,35 +530,172 @@ fn capture_screenshot_and_visible_text(
     (screenshot_path, visible_text)
 }
 
-/// Compile a changed Swift file via Direct Engine's `hot-index.json` when present.
-/// Returns `Ok(None)` when `hot-index.json` does not exist so callers can fall back to the
-/// legacy watcher compiler (e.g., for pure SwiftPM repos).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_compile_via_direct_hot_index(
-    repo_real: &Path,
-    swift_file: &Path,
-    scheme: &str,
-    platform: &str,
-    team_id: &str,
-    signing_material: SigningMaterial,
-) -> Option<Result<DirectHotPatchResult>> {
-    let source = hot_opaque_stage::PatchSource::for_repo(repo_real);
-    let work_dir = source.work_dir();
-    if !work_dir.join("hot-index.json").is_file() {
+/// Canonical `LC_UUID` of an `.app` bundle directory or standalone Mach-O executable.
+pub(crate) fn resolve_app_or_exec_uuid(
+    path: &Path,
+) -> Option<xcloom_core::edge_tunnel::patch_chain::BaselineUuid> {
+    let identity = if path.is_dir() {
+        xcloom_core::macho::resolve_app_code_uuid(path).ok()?
+    } else {
+        xcloom_core::macho::resolve_executable_code_uuid(path).ok()?
+    };
+    identity.baseline_uuid().ok()
+}
+
+/// Canonical `LC_UUID` of the primary app target in `index` for `platform` (if supplied).
+pub(crate) fn hot_index_baseline_uuid_for_platform(
+    index: &xcloom_direct::DirectHotIndex,
+    platform: Option<&str>,
+) -> Option<xcloom_core::edge_tunnel::patch_chain::BaselineUuid> {
+    let target = index
+        .targets
+        .iter()
+        .filter(|t| {
+            platform
+                .is_none_or(|p| t.platform.is_empty() || t.platform.eq_ignore_ascii_case(p.trim()))
+        })
+        .find(|t| {
+            !t.is_appex
+                && !t.is_local_spm
+                && (!t.app_bundle_path.as_os_str().is_empty()
+                    || !t.executable_path.as_os_str().is_empty())
+        })?;
+    let identity = if !target.app_bundle_path.as_os_str().is_empty() {
+        match xcloom_core::macho::resolve_app_code_uuid(&target.app_bundle_path) {
+            Ok(id) => id,
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<xcloom_core::macho::CodeIdentityError>(),
+                    Some(xcloom_core::macho::CodeIdentityError::MissingInfoPlist(_))
+                ) && !target.executable_path.as_os_str().is_empty() =>
+            {
+                xcloom_core::macho::resolve_executable_code_uuid(&target.executable_path).ok()?
+            }
+            Err(_) => return None,
+        }
+    } else if !target.executable_path.as_os_str().is_empty() {
+        xcloom_core::macho::resolve_executable_code_uuid(&target.executable_path).ok()?
+    } else {
         return None;
+    };
+    identity.baseline_uuid().ok()
+}
+
+/// Returns `true` when `swift_file` is either directly indexed in a platform-matching target of
+/// `index` or is a newly created `.swift` file under one of that target's source directories.
+pub(crate) fn hot_index_covers_swift_file(
+    index: &xcloom_direct::DirectHotIndex,
+    swift_file: &Path,
+    platform: Option<&str>,
+) -> bool {
+    let canon_src =
+        fs::canonicalize(&index.source_root).unwrap_or_else(|_| index.source_root.clone());
+    let canon_edited = fs::canonicalize(swift_file).unwrap_or_else(|_| swift_file.to_path_buf());
+    let edited_parent = canon_edited.parent();
+    index
+        .targets
+        .iter()
+        .filter(|entry| {
+            platform.is_none_or(|p| {
+                entry.platform.is_empty() || entry.platform.eq_ignore_ascii_case(p.trim())
+            })
+        })
+        .any(|entry| {
+            let direct_hit = entry.swift_files_rel.iter().any(|rel| {
+                let p = canon_src.join(rel);
+                fs::canonicalize(&p).unwrap_or(p) == canon_edited
+            });
+            if direct_hit {
+                return true;
+            }
+            if !canon_edited.starts_with(&canon_src) {
+                return false;
+            }
+            let Some(parent) = edited_parent else {
+                return false;
+            };
+            entry.target_source_dirs.iter().any(|dir| {
+                let abs_dir = if dir.is_absolute() {
+                    dir.clone()
+                } else {
+                    canon_src.join(dir)
+                };
+                let canon_dir = fs::canonicalize(&abs_dir).unwrap_or(abs_dir);
+                parent.starts_with(&canon_dir)
+            }) || entry.swift_files_rel.iter().any(|rel| {
+                let p = canon_src.join(rel);
+                let cp = fs::canonicalize(&p).unwrap_or(p);
+                cp.parent() == Some(parent)
+            })
+        })
+}
+
+/// Inputs for [`try_compile_via_direct_hot_index`].
+pub(crate) struct DirectHotIndexCompileRequest<'a> {
+    pub(crate) repo_real: &'a Path,
+    pub(crate) swift_file: &'a Path,
+    pub(crate) scheme: &'a str,
+    pub(crate) platform: &'a str,
+    pub(crate) team_id: &'a str,
+    pub(crate) signing_material: SigningMaterial,
+    pub(crate) preferred_variant: Option<&'a xcloom_direct::BuildVariant>,
+    /// Confirmed `LC_UUID` of the currently running host binary, when known. When supplied and
+    /// different from the `hot-index.json` baseline app UUID, Direct binary-first compilation is
+    /// skipped (`None`) so a patch compiled against a different build cannot be pushed into a
+    /// stale host process.
+    pub(crate) expected_host_uuid: Option<&'a xcloom_core::edge_tunnel::patch_chain::BaselineUuid>,
+}
+
+/// Compile a changed Swift file via Direct Engine's `hot-index.json` when present, covering
+/// `swift_file`, and matching `expected_host_uuid` (when supplied).
+/// Returns `None` when `hot-index.json` is absent, does not cover `swift_file`, or does not
+/// match the running host's baseline `LC_UUID`, so callers fall back cleanly to CST routing.
+pub(crate) fn try_compile_via_direct_hot_index(
+    req: DirectHotIndexCompileRequest<'_>,
+) -> Option<Result<DirectHotPatchResult>> {
+    let req_plat = (!req.platform.trim().is_empty()).then(|| req.platform.trim());
+    let work_dir = resolve_active_direct_hot_work_dir_for_platform(
+        req.repo_real,
+        req.preferred_variant,
+        req_plat,
+    );
+    try_compile_via_direct_hot_index_in_work_dir(&work_dir, req)
+}
+
+pub(crate) fn try_compile_via_direct_hot_index_in_work_dir(
+    work_dir: &Path,
+    req: DirectHotIndexCompileRequest<'_>,
+) -> Option<Result<DirectHotPatchResult>> {
+    let req_plat = (!req.platform.trim().is_empty()).then(|| req.platform.trim());
+    let index_path = work_dir.join("hot-index.json");
+    if !index_path.is_file() {
+        return None;
+    }
+    let index = match xcloom_direct::read_hot_index_json(&index_path) {
+        Ok(idx) => idx,
+        Err(_) => return None,
+    };
+    if !hot_index_covers_swift_file(&index, req.swift_file, req_plat) {
+        return None;
+    }
+    if let Some(expected_uuid) = req.expected_host_uuid {
+        let index_uuid = hot_index_baseline_uuid_for_platform(&index, req_plat);
+        if index_uuid.as_ref() != Some(expected_uuid) {
+            return None;
+        }
     }
     let res = build_direct_hot_dylib(&DirectHotPatchOptions {
         run: Default::default(),
-        work_dir,
-        file_path: source.file(swift_file),
-        scheme_or_target: (!scheme.trim().is_empty()).then(|| scheme.trim().to_string()),
-        platform: (!platform.trim().is_empty()).then(|| platform.trim().to_string()),
+        work_dir: work_dir.to_path_buf(),
+        file_path: req.swift_file.to_path_buf(),
+        scheme_or_target: (!req.scheme.trim().is_empty()).then(|| req.scheme.trim().to_string()),
+        platform: req_plat.map(str::to_string),
         out_dylib: None,
         developer_dir: None,
-        team_id: team_id.to_string(),
-        signing_material,
+        team_id: req.team_id.to_string(),
+        signing_material: req.signing_material,
     });
-    Some(source.to_repo_result(res))
+    Some(res)
 }
 
 /// Result of one `xcloom dev` single-file hot-patch via Direct Engine `hot-index.json`.
@@ -988,6 +1197,7 @@ pub(crate) fn build_fallback_local_build_options(
         extra_xcode_args,
         quiet: true,
         engine,
+        hot_ready: true,
         ..Default::default()
     })
 }
@@ -1045,7 +1255,8 @@ async fn run_fallback_incremental_rebuild(
     };
     let build_opts =
         build_fallback_local_build_options(req, repo_real, scheme, build_plat, team_id)?;
-    let (res, _built_from) = hot_opaque_stage::run_hot_ready_build(build_opts).await?;
+    let fallback_variant = build_opts.effective_build_variant();
+    let res = xcloom_worker::run_local_pipeline(build_opts).await?;
 
     let succeeded = res["status"].as_str() == Some("succeeded");
     if let Ok(build_diags) =
@@ -1098,7 +1309,32 @@ async fn run_fallback_incremental_rebuild(
     let effective_udid = fallback_simulator_udid(build_plat, udid, resolve_single_booted_sim_udid);
     let mut device_id: Option<String> = None;
 
+    let existing_session = load_hot_session_state(repo_real);
+    let had_resource_overlays = existing_session
+        .as_ref()
+        .is_some_and(|s| !s.session_modified_resources.is_empty() || s.needs_cumulative_repush);
+    let mut overlay_reset_ok = false;
+    let mut post_reset_warning: Option<String> = None;
+
     if let Some(ref app_p) = app_path {
+        let reset_target = crate::hot_resource_reload::HotFallbackResetTarget {
+            req,
+            repo_real,
+            platform: build_plat,
+            udid: effective_udid.as_deref(),
+            hot_port,
+            session: existing_session.as_ref(),
+        };
+        // Clear persisted A2 resource overlays before reinstall while the old process is live so
+        // resource-only fallback rebuilds with unchanged Mach-O LC_UUID never replay stale layers.
+        let pre_reset_ok = crate::hot_resource_reload::reset_hot_resources_for_fallback(
+            &reset_target,
+            Duration::from_secs(2),
+            1,
+        )
+        .await
+        .is_ok();
+        overlay_reset_ok = pre_reset_ok;
         let info_p = if app_p.join("Info.plist").is_file() {
             app_p.join("Info.plist")
         } else {
@@ -1144,17 +1380,38 @@ async fn run_fallback_incremental_rebuild(
                 Err(err) => install_error = Some(format!("{err:#}")),
             }
         }
+        if relaunched && !pre_reset_ok && had_resource_overlays {
+            match crate::hot_resource_reload::reset_hot_resources_for_fallback(
+                &reset_target,
+                Duration::from_secs(3),
+                3,
+            )
+            .await
+            {
+                Ok(()) => overlay_reset_ok = true,
+                Err(err) => {
+                    post_reset_warning = Some(format!(
+                        "rebuilt and relaunched, but clearing persisted resource overlay failed ({err:#})"
+                    ));
+                }
+            }
+        }
     }
 
-    let next_state = build_fallback_hot_session_state(
-        repo_real,
-        scheme,
-        build_plat,
-        bundle_id,
-        app_path,
-        effective_udid.clone().or(device_id),
-        hot_port,
+    let reset_confirmed = !had_resource_overlays || (relaunched && overlay_reset_ok);
+    let mut next_state = build_fallback_hot_session_state(
+        existing_session.as_ref(),
+        reset_confirmed,
+        FallbackHotSessionMeta {
+            scheme,
+            build_plat,
+            bundle_id,
+            app_path,
+            udid: effective_udid.clone().or(device_id),
+            hot_port,
+        },
     );
+    next_state.build_variant = Some(fallback_variant);
     save_hot_session_state(repo_real, &next_state);
 
     // A phone's screen is not reachable from here, and nothing relaunched has nothing to show.
@@ -1171,9 +1428,16 @@ async fn run_fallback_incremental_rebuild(
         (None, Vec::new())
     };
 
-    let (ok, mut reason) = fallback_rebuild_outcome(build_plat, relaunched);
+    let (mut ok, mut reason) = fallback_rebuild_outcome(build_plat, relaunched);
     if let (Some(r), Some(err)) = (reason.as_mut(), install_error) {
         r.push_str(&format!(" ({err})"));
+    }
+    if let Some(warn) = post_reset_warning {
+        ok = false;
+        match reason.as_mut() {
+            Some(r) => r.push_str(&format!("; {warn}")),
+            None => reason = Some(warn),
+        }
     }
     Ok(HotReloadResponse {
         requires_full_rebuild: false,
@@ -1520,6 +1784,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
             .or_else(|| hook_stdin.and_then(parse_claude_hook_file_path));
         if let Some(ref p) = candidate
             && !is_swift_file_path(p)
+            && !devux::is_watchable_resource_path(p)
         {
             return Ok(skipped_hot_response(started, "non-swift file"));
         }
@@ -1547,10 +1812,6 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
         renew_kept_run_simulator(s);
     }
 
-    // From the AnyView mirror when the running app was built from it (`hot_opaque_stage`).
-    let patch_source = hot_opaque_stage::PatchSource::for_repo(&repo_real);
-    let work_dir = patch_source.work_dir();
-    let hot_index_path = work_dir.join("hot-index.json");
     let allow_fallback = req.fallback_rebuild && !req.hook;
 
     let vcfg = XCLoomRepoConfig::load_optional(&repo_real)
@@ -1581,6 +1842,12 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
         })
         .or_else(|| (!vcfg.platform.trim().is_empty()).then(|| vcfg.platform.clone()))
         .unwrap_or_else(|| "ios-simulator".to_string());
+    let work_dir = resolve_active_direct_hot_work_dir_for_platform(
+        &repo_real,
+        session.as_ref().and_then(|s| s.build_variant.as_ref()),
+        Some(&effective_platform),
+    );
+    let hot_index_path = work_dir.join("hot-index.json");
     let effective_udid = req
         .udid
         .clone()
@@ -1648,6 +1915,40 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
         Some(f) => repo_given.join(f),
         None => PathBuf::new(),
     };
+    if !file_path.as_os_str().is_empty() && devux::is_watchable_resource_path(&file_path) {
+        match crate::hot_resource_reload::execute_hot_resource_reload(
+            crate::hot_resource_reload::HotResourceReloadCtx {
+                req,
+                repo_real: &repo_real,
+                work_dir: &work_dir,
+                file_path: &file_path,
+                effective_platform: &effective_platform,
+                effective_udid: effective_udid.as_deref(),
+                effective_hot_port,
+                session: session.as_ref(),
+                allow_fallback,
+                started,
+            },
+        )
+        .await?
+        {
+            crate::hot_resource_reload::HotResourceReloadStep::Respond(resp) => return Ok(*resp),
+            crate::hot_resource_reload::HotResourceReloadStep::FallbackRebuild(diags) => {
+                return run_fallback_incremental_rebuild(
+                    req,
+                    &repo_real,
+                    &effective_scheme,
+                    &effective_platform,
+                    effective_udid.as_deref(),
+                    effective_hot_port,
+                    &req.team_id,
+                    started,
+                    diags,
+                )
+                .await;
+            }
+        }
+    }
     let is_ios_device = effective_platform.eq_ignore_ascii_case("ios")
         || effective_platform.eq_ignore_ascii_case("iphoneos");
     let (signing_material, eff_team) = resolve_hot_signing_material(req, is_ios_device)?;
@@ -1655,7 +1956,7 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
     let hot_opts = DirectHotPatchOptions {
         run: Default::default(),
         work_dir,
-        file_path: patch_source.file(&file_path),
+        file_path: file_path.clone(),
         scheme_or_target: (!effective_scheme.is_empty()).then(|| effective_scheme.clone()),
         platform: Some(effective_platform.clone()),
         out_dylib: req.out_dylib.clone(),
@@ -1667,16 +1968,12 @@ pub(crate) async fn execute_hot_reload_once_with_hook_stdin(
     let patch_res = tokio::task::spawn_blocking(move || build_direct_hot_dylib(&hot_opts))
         .await
         .context("joining direct hot-patch compile task")?;
-    let patch_res = patch_source.to_repo_result(patch_res);
 
     match patch_res {
         Ok(res) if !res.requires_full_rebuild => {
             let mut diagnostics = Vec::new();
             if !res.hot_ready {
-                let msg = format!(
-                    "target '{}' was not built with hot-reload dynamic dispatch flags (`-enable-implicit-dynamic` / `-Wl,-interposable`); rebuild via `xcloom dev` or enable `fallback_rebuild`",
-                    res.target_name
-                );
+                let msg = format_non_hot_ready_message(&res);
                 diagnostics.push(CompilerDiagnostic {
                     severity: "error".into(),
                     file: Some(res.source_file.display().to_string()),

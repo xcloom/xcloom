@@ -4,8 +4,9 @@ use super::cas_push_overlap::{
     DeferredCasPush, PendingCasPush, CAS_PUSH_MODE_OVERLAPPED, CAS_PUSH_MODE_SYNC,
 };
 use super::report::{
-    assemble_direct_archive_report, assemble_direct_build_report, build_direct_cache_explain,
-    build_direct_cache_setup_and_report, DirectArchiveReportInput, DirectBuildReportInput,
+    assemble_direct_archive_report, assemble_direct_build_report, attach_direct_pipeline_timings,
+    build_direct_cache_explain, build_direct_cache_setup_and_report, DirectArchiveReportInput,
+    DirectBuildReportInput, DirectPipelineWallInput,
 };
 use super::stage_hooks::CasOutboxRequest;
 use super::*;
@@ -29,6 +30,31 @@ use xcloom_pack::{
     PackIpaOptions,
 };
 use xcloom_sign::SigningMaterial;
+
+/// Wire explicit `hot_ready` and `source_tags` onto [`MacosDirectBuildOptions`], keeping
+/// `direct_opts.hot_ready` bound strictly to `opts.hot_ready` rather than `build_variant.hot_ready`
+/// (which also reflects `OTHER_SWIFT_FLAGS=-enable-implicit-dynamic` solely for variant work-dir
+/// isolation).
+pub(super) fn apply_worker_hot_ready_direct_options(
+    opts: &LocalBuildOptions,
+    build_variant: &xcloom_direct::BuildVariant,
+    direct_opts: &mut MacosDirectBuildOptions,
+) {
+    direct_opts.hot_ready = opts.hot_ready;
+    direct_opts.source_tags = build_variant.source_tags;
+}
+
+/// Map [`LocalBuildOptions`] two-layer fields onto [`MacosDirectBuildOptions`], gating
+/// `no_runtime` on `DevLayout::TwoLayer` so default `SingleBinary` builds (e.g. `preview` vs
+/// `preview --persist`) keep identical direct-build receipt keys.
+pub fn apply_local_two_layer_direct_options(
+    opts: &LocalBuildOptions,
+    direct_opts: &mut MacosDirectBuildOptions,
+) {
+    let dev_layout = opts.effective_build_variant().dev_layout;
+    direct_opts.dev_layout = dev_layout;
+    direct_opts.no_runtime = opts.no_runtime && dev_layout == xcloom_direct::DevLayout::TwoLayer;
+}
 
 /// Measured pre-staged snapshot hydration stats passed into Direct Engine (see `stage_hooks`).
 #[derive(Debug, Clone, Default)]
@@ -101,6 +127,7 @@ pub struct LocalDirectBranchCtx<'a> {
     pub usable_dd_source_packages: Option<PathBuf>,
     pub spm_verified_for_publish: bool,
     pub spm_published_early: bool,
+    pub scheme_pre_actions_ran: bool,
     pub prewarmed_cas_prefetch: Option<remote_spm_cache::PrewarmedDirectCasPrefetch>,
     pub stage_hydration_summary: Option<DirectStageHydrationSummary>,
     /// When set, a `build` leaves its remote CAS push running in this slot instead of waiting
@@ -110,13 +137,71 @@ pub struct LocalDirectBranchCtx<'a> {
 }
 
 /// Wait for the post-build remote CAS push; a failed push becomes a build warning.
-async fn wait_for_cas_push(push: PendingCasPush, warnings: &mut Vec<String>) -> DirectCasSyncStats {
+/// Returns `(stats, wait_ms)` where `wait_ms` is the non-overlapped caller wait duration.
+async fn wait_for_cas_push(
+    push: PendingCasPush,
+    warnings: &mut Vec<String>,
+) -> (DirectCasSyncStats, u64) {
     let settled = push.settle().await;
     if let Some(warn_msg) = settled.warning {
         eprintln!("{warn_msg}");
         warnings.push(warn_msg);
     }
-    settled.stats
+    (settled.stats, settled.wait_ms)
+}
+
+/// Whether a build with `security` is allowed to read/write shared `<cache_base>/cache-explain/`
+/// ledgers.
+pub(crate) fn should_persist_cache_explain_ledger(
+    security: crate::JobSecurityCapabilities,
+) -> bool {
+    !security.untrusted_source()
+}
+
+struct DirectExplainBlockingInput<'a> {
+    cache_base: &'a Path,
+    worktree: &'a Path,
+    breakdowns: &'a [xcloom_direct::direct_macos::ActionKeyBreakdown],
+    total_misses: u64,
+    truncated_count: u64,
+    ledger_access: crate::cache_explain::DirectLedgerAccess,
+}
+
+/// Offload blocking Direct action ledger locking, reads, and synced writes onto Tokio's blocking
+/// pool so async runtime worker threads never block on filesystem I/O.
+async fn enrich_direct_cache_explain_blocking(
+    inp: DirectExplainBlockingInput<'_>,
+    mut cache_report: Value,
+    mut cache_explain: Option<Value>,
+) -> (Value, Option<Value>) {
+    if inp.breakdowns.is_empty() && inp.truncated_count == 0 {
+        return (cache_report, cache_explain);
+    }
+    let cache_base = inp.cache_base.to_path_buf();
+    let worktree = inp.worktree.to_path_buf();
+    let breakdowns = inp.breakdowns.to_vec();
+    let total_misses = inp.total_misses;
+    let truncated_count = inp.truncated_count;
+    let ledger_access = inp.ledger_access;
+    let fallback_report = cache_report.clone();
+    let fallback_explain = cache_explain.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::cache_explain::enrich_direct_cache_report_and_explain_with_input(
+            &crate::cache_explain::DirectCacheExplainInput {
+                cache_base: &cache_base,
+                worktree: &worktree,
+                breakdowns: &breakdowns,
+                total_misses,
+                truncated_count,
+                ledger_access,
+            },
+            &mut cache_report,
+            cache_explain.as_mut(),
+        );
+        (cache_report, cache_explain)
+    })
+    .await
+    .unwrap_or((fallback_report, fallback_explain))
 }
 
 /// Infer the default scheme for a local Direct Engine build when `--scheme` and `.xcloom.json`
@@ -387,6 +472,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
         usable_dd_source_packages,
         spm_verified_for_publish,
         spm_published_early,
+        scheme_pre_actions_ran,
         prewarmed_cas_prefetch,
         stage_hydration_summary,
         deferred_cas_push,
@@ -496,7 +582,8 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     } else {
         cache_base.join("direct-cas")
     };
-    let direct_work_dir = dd_dir.join("direct-build");
+    let build_variant = opts.effective_build_variant();
+    let direct_work_dir = xcloom_direct::direct_build_work_dir(dd_dir, &build_variant);
     let remote_cas_cfg = resolve_effective_direct_remote_cas_config(opts, repo_real);
     let requested_auto_remote_cas = !opts.remote_cas_disabled
         && opts.remote_cas_config_override.is_none()
@@ -529,6 +616,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
             "project": project_path,
             "cache_dir": direct_cas_dir,
             "work_dir": direct_work_dir,
+            "variant_id": build_variant.id().as_str(),
             "remote_cas": remote_cas_cfg.as_ref().map(|c| c.base_url.as_str()),
             "remote_cas_read_only": remote_cas_cfg.as_ref().map(|c| c.read_only).unwrap_or(false),
             "external_changes": [
@@ -552,7 +640,9 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
         && !has_explicit_signing_creds
         && !effective_adhoc_inspect
     {
-        let prov_cache = cache_base.join("provisioning");
+        let prov_cache =
+            xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")))
+                .unwrap_or_else(|| cache_base.join("provisioning"));
         let has_parseable_project = match xcloom_direct::detect_project_kind(
             &project_path,
             xcloom_direct::LinuxProjectKind::Auto,
@@ -664,15 +754,20 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     direct_opts.extension_profile_paths = opts.extension_profiles.clone();
     direct_opts.profile_search_dirs = opts.profile_search_dirs.clone();
     if !opts.security().untrusted_source() && !opts.hosted_ephemeral_vm {
-        direct_opts.provisioning_cache_dir = Some(cache_base.join("provisioning"));
+        direct_opts.provisioning_cache_dir =
+            xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")))
+                .or_else(|| Some(cache_base.join("provisioning")));
     }
     if platform_early == ApplePlatform::Ios
+        && !effective_adhoc_inspect
         && !cfg!(test)
         && opts.cache_dir_override.is_none()
         && direct_opts.profile_search_dirs.is_empty()
     {
-        let prov_cache = cache_base.join("provisioning");
-        if prov_cache.is_dir() {
+        if let Some(prov_cache) =
+            xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")))
+            && prov_cache.is_dir()
+        {
             direct_opts.profile_search_dirs.push(prov_cache);
         }
         let xcode_profs = home_dir().join("Library/MobileDevice/Provisioning Profiles");
@@ -695,6 +790,12 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     );
     direct_opts.adhoc_inspect = effective_adhoc_inspect;
     direct_opts.generate_dsyms = is_archive_mode && export_symbols;
+    direct_opts.scheme_use = Some(if is_archive_mode {
+        xcloom_direct::xcscheme::SchemeUse::Archive
+    } else {
+        xcloom_direct::xcscheme::SchemeUse::Build
+    });
+    direct_opts.scheme_pre_actions_already_ran = scheme_pre_actions_ran;
     direct_opts.extra_build_settings = extra_settings;
     if let Some(ref sp) = opts.cloned_source_packages_dir {
         direct_opts.cloned_source_packages_dirs.push(sp.clone());
@@ -706,6 +807,8 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
         direct_opts.cloned_source_packages_dirs.push(dd_sp);
     }
     direct_opts.code_sign = true;
+    apply_worker_hot_ready_direct_options(opts, &build_variant, &mut direct_opts);
+    apply_local_two_layer_direct_options(opts, &mut direct_opts);
 
     let remote_cas_flush_timeout = remote_cas_cfg
         .as_ref()
@@ -725,6 +828,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     // overlap phase, hydrate pre-staged SPM + Direct-CAS blobs locally via APFS `clonefile(2)`
     // BEFORE consulting network `cas_prefetch`.
     let mut stage_summary = stage_hydration_summary;
+    let mut hydrated_in_branch = false;
     if stage_summary.is_none()
         && let Some(ref hooks) = stage_hooks
     {
@@ -758,6 +862,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
                 match snapshot.hydrate_cas(&direct_opts.cache_dir) {
                     Ok(cas_res) => {
                         let hydrated_cas_keys = cas_res.hydrated_keys.into_iter().collect();
+                        hydrated_in_branch = true;
                         stage_summary = Some(DirectStageHydrationSummary {
                             stage_hydrate_ms: t_sh.elapsed().as_millis() as u64,
                             stage_cas_hits: cas_res.stage_cas_hits,
@@ -784,7 +889,9 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     }
 
     let mut pull_stats = DirectCasSyncStats::default();
+    let mut pulled_in_branch = false;
     let mut push_stats = DirectCasSyncStats::default();
+    let mut push_wait_ms = 0u64;
     let mut prior_remote_entries: BTreeMap<(String, String), DirectCasManifestEntry> =
         BTreeMap::new();
     let mut remote_scope_plan: Option<DirectCasScopePlan> = None;
@@ -833,6 +940,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
                     .await;
                 match fetched {
                     Ok((ps, entries)) => {
+                        pulled_in_branch = true;
                         pull_stats = ps;
                         prior_remote_entries = entries;
                     }
@@ -864,6 +972,7 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     let mut sp_dirs_for_push = direct_opts.cloned_source_packages_dirs.clone();
 
     let t_direct_call = Instant::now();
+    let pre_direct_wall_ms = t_direct_call.saturating_duration_since(t_start).as_millis() as u64;
     let mut res = tokio::task::spawn_blocking(move || build_macos_direct(&direct_opts))
         .await
         .context("joining direct macOS build task")??;
@@ -987,9 +1096,14 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
                     cas_push_mode = Some(CAS_PUSH_MODE_OVERLAPPED);
                     push_overlapped = true;
                 }
-                None => push_stats = wait_for_cas_push(push, &mut res.warnings).await,
+                None => {
+                    let (stats, wait_ms) = wait_for_cas_push(push, &mut res.warnings).await;
+                    push_stats = stats;
+                    push_wait_ms = wait_ms;
+                }
             }
         }
+        let post_direct_wall_ms = t_post_direct.elapsed().as_millis() as u64;
         let total_seconds = t_start.elapsed().as_secs_f64();
         let trace_report = super::trace_store::build_trace_report_from_direct_result_with_scheme(
             &res,
@@ -1011,6 +1125,24 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
         }
         let (cache_setup, cache_report) =
             build_direct_cache_setup_and_report(&res, &direct_cas_dir, &pull_stats, &push_stats);
+        let cache_explain = build_direct_cache_explain(&res);
+        let (cache_report, cache_explain) = enrich_direct_cache_explain_blocking(
+            DirectExplainBlockingInput {
+                cache_base,
+                worktree: repo_real,
+                breakdowns: &res.action_key_breakdowns,
+                total_misses: res.cas_misses as u64,
+                truncated_count: res.action_breakdowns_truncated as u64,
+                ledger_access: if should_persist_cache_explain_ledger(opts.security()) {
+                    crate::cache_explain::DirectLedgerAccess::ReadWrite
+                } else {
+                    crate::cache_explain::DirectLedgerAccess::Isolated
+                },
+            },
+            cache_report,
+            cache_explain,
+        )
+        .await;
         let cw_record = json!({
             "status": "ok",
             "engine": "direct",
@@ -1049,9 +1181,31 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
             out["remote_cas_pushed"] = Value::Null;
             out["remote_cas_push_ms"] = Value::Null;
         }
+        attach_direct_pipeline_timings(
+            &mut out,
+            &res,
+            total_seconds,
+            &DirectPipelineWallInput {
+                pre_direct_wall_ms,
+                post_direct_wall_ms,
+                stage_hydrate_in_branch_ms: if hydrated_in_branch {
+                    stage_summary.as_ref().map_or(0, |s| s.stage_hydrate_ms)
+                } else {
+                    0
+                },
+                pull_in_branch_ms: if pulled_in_branch {
+                    pull_stats.remote_cas_pull_ms
+                } else {
+                    0
+                },
+                push_wait_ms: if push_overlapped { 0 } else { push_wait_ms },
+                host_outbox_ms: host_outbox_ms.unwrap_or(0),
+                export_ms: 0,
+            },
+        );
         out["cache_setup"] = cache_setup;
         out["cache_report"] = cache_report;
-        if let Some(explain) = build_direct_cache_explain(&res) {
+        if let Some(explain) = cache_explain {
             out["cache_explain"] = explain;
         }
         attach_host_stage_and_outbox_fields(
@@ -1137,7 +1291,9 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
         && platform_early != ApplePlatform::IosSimulator
         && !opts.security().untrusted_source()
     {
-        let prov_cache = cache_base.join("provisioning");
+        let prov_cache =
+            xcloom_asc::resolve_provisioning_cache_dir(Some(&cache_base.join("provisioning")))
+                .unwrap_or_else(|| cache_base.join("provisioning"));
         if prov_cache.is_dir() {
             let mut bids = vec![res.bundle_id.clone()];
             for b in &res.embedded_profile_bundle_ids {
@@ -1302,7 +1458,10 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
                 force_xcodebuild_export: false,
                 allow_asc_auto_provision: false,
                 asc_creds_override: opts.asc_creds_override.clone(),
-                provisioning_cache_dir: Some(cache_base.join("provisioning")),
+                provisioning_cache_dir: opts.cache_dir_override.as_ref().and_then(|d| {
+                    let p = d.join("provisioning");
+                    xcloom_asc::resolve_provisioning_cache_dir(Some(&p)).or(Some(p))
+                }),
                 ..Default::default()
             };
             let packed = tokio::task::spawn_blocking(move || pack_ipa_from_archive(&pack_opts))
@@ -1341,9 +1500,12 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     }
 
     if let Some(push) = remote_push.take() {
-        push_stats = wait_for_cas_push(push, &mut res.warnings).await;
+        let (stats, wait_ms) = wait_for_cas_push(push, &mut res.warnings).await;
+        push_stats = stats;
+        push_wait_ms = wait_ms;
     }
 
+    let post_direct_wall_ms = t_post_direct.elapsed().as_millis() as u64;
     let total_seconds = t_start.elapsed().as_secs_f64();
     let trace_report = super::trace_store::build_trace_report_from_direct_result_with_scheme(
         &res,
@@ -1365,6 +1527,24 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
     }
     let (cache_setup, cache_report) =
         build_direct_cache_setup_and_report(&res, &direct_cas_dir, &pull_stats, &push_stats);
+    let cache_explain = build_direct_cache_explain(&res);
+    let (cache_report, cache_explain) = enrich_direct_cache_explain_blocking(
+        DirectExplainBlockingInput {
+            cache_base,
+            worktree: repo_real,
+            breakdowns: &res.action_key_breakdowns,
+            total_misses: res.cas_misses as u64,
+            truncated_count: res.action_breakdowns_truncated as u64,
+            ledger_access: if should_persist_cache_explain_ledger(opts.security()) {
+                crate::cache_explain::DirectLedgerAccess::ReadWrite
+            } else {
+                crate::cache_explain::DirectLedgerAccess::Isolated
+            },
+        },
+        cache_report,
+        cache_explain,
+    )
+    .await;
     let cw_record = json!({
         "status": "ok",
         "engine": "direct",
@@ -1399,9 +1579,34 @@ pub async fn run_local_direct_branch(ctx: LocalDirectBranchCtx<'_>) -> Result<Va
         push_stats: &push_stats,
     });
     out["direct_build_ms"] = json!(direct_call_ms as u64);
+    let export_ms = export_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, |s| (s * 1000.0).round() as u64);
+    attach_direct_pipeline_timings(
+        &mut out,
+        &res,
+        total_seconds,
+        &DirectPipelineWallInput {
+            pre_direct_wall_ms,
+            post_direct_wall_ms,
+            stage_hydrate_in_branch_ms: if hydrated_in_branch {
+                stage_summary.as_ref().map_or(0, |s| s.stage_hydrate_ms)
+            } else {
+                0
+            },
+            pull_in_branch_ms: if pulled_in_branch {
+                pull_stats.remote_cas_pull_ms
+            } else {
+                0
+            },
+            push_wait_ms,
+            host_outbox_ms: host_outbox_ms.unwrap_or(0),
+            export_ms,
+        },
+    );
     out["cache_setup"] = cache_setup;
     out["cache_report"] = cache_report;
-    if let Some(explain) = build_direct_cache_explain(&res) {
+    if let Some(explain) = cache_explain {
         out["cache_explain"] = explain;
     }
     attach_host_stage_and_outbox_fields(

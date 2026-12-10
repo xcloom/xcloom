@@ -3,6 +3,9 @@
 //! `PODS_XCFRAMEWORKS_BUILD_DIR`, `PODS_TARGET_SRCROOT`), cross-project target wiring,
 //! vendored `.xcframework` discovery, and cache-key file collection.
 
+use super::platform_family::{
+    declared_platform_families, infer_target_platform_family, PlatformFamily,
+};
 use super::{
     c99_ext_identifier, ensure_path_confined_to_source_root, split_shell_words,
     substitute_build_variables, PbxProject, ResolvedPbxTarget,
@@ -424,109 +427,14 @@ impl VendoredPodsXcFrameworkIndex {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PodPlatformFamily {
-    Ios,
-    MacOs,
-    WatchOs,
-    TvOs,
-    VisionOs,
-}
-
-impl PodPlatformFamily {
-    fn from_platform_token(tok: &str) -> Option<Self> {
-        let low = tok.trim().to_ascii_lowercase();
-        if low.contains("iphone") || low == "ios" {
-            Some(Self::Ios)
-        } else if low.contains("macos") || low == "osx" {
-            Some(Self::MacOs)
-        } else if low.contains("watch") {
-            Some(Self::WatchOs)
-        } else if low.contains("appletv") || low == "tvos" {
-            Some(Self::TvOs)
-        } else if low.contains("xros") || low.contains("xrsimulator") || low.contains("vision") {
-            Some(Self::VisionOs)
-        } else {
-            None
-        }
-    }
-
-    fn from_target_name_suffix(name: &str) -> Option<Self> {
-        let low = name.to_ascii_lowercase();
-        if low.ends_with("-ios") || low.ends_with("_ios") {
-            Some(Self::Ios)
-        } else if low.ends_with("-macos") || low.ends_with("_macos") || low.ends_with("-osx") {
-            Some(Self::MacOs)
-        } else if low.ends_with("-watchos") || low.ends_with("_watchos") {
-            Some(Self::WatchOs)
-        } else if low.ends_with("-tvos") || low.ends_with("_tvos") {
-            Some(Self::TvOs)
-        } else if low.ends_with("-visionos") || low.ends_with("_visionos") || low.ends_with("-xros")
-        {
-            Some(Self::VisionOs)
-        } else {
-            None
-        }
-    }
-
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Ios => "iOS",
-            Self::MacOs => "macOS",
-            Self::WatchOs => "watchOS",
-            Self::TvOs => "tvOS",
-            Self::VisionOs => "visionOS",
-        }
-    }
-}
-
-fn infer_target_platform_family(target: &ResolvedPbxTarget) -> Option<PodPlatformFamily> {
-    if let Some(sdk) = target
-        .build_settings
-        .get("SDKROOT")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        && let Some(fam) = PodPlatformFamily::from_platform_token(sdk)
-    {
-        return Some(fam);
-    }
-    if let Some(sp) = target
-        .build_settings
-        .get("SUPPORTED_PLATFORMS")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let mut fams = Vec::new();
-        for tok in split_shell_words(sp) {
-            if let Some(fam) = PodPlatformFamily::from_platform_token(&tok)
-                && !fams.contains(&fam)
-            {
-                fams.push(fam);
-            }
-        }
-        if fams.len() == 1 {
-            return Some(fams[0]);
-        }
-    }
-    if let Some(eff) = target
-        .build_settings
-        .get("EFFECTIVE_PLATFORM_NAME")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        && let Some(fam) = PodPlatformFamily::from_platform_token(eff)
-    {
-        return Some(fam);
-    }
-    PodPlatformFamily::from_target_name_suffix(&target.name)
-}
-
 struct PodTargetIndexEntry {
     namespaced_id: String,
     name: String,
     product_name: String,
     module_name: String,
     product_type: String,
-    platform_family: Option<PodPlatformFamily>,
+    /// The families the Pod target declares (empty: platform-agnostic).
+    platform_families: Vec<PlatformFamily>,
 }
 
 fn target_uses_cocoapods(target: &ResolvedPbxTarget) -> bool {
@@ -590,12 +498,12 @@ pub(super) fn resolve_cocoapods_workspace_wiring(
             product_name: t.product_name.clone(),
             module_name: t.module_name.clone(),
             product_type: t.product_type.clone(),
-            platform_family: infer_target_platform_family(t),
+            platform_families: declared_platform_families(&t.build_settings, &t.name),
         });
     }
 
     let find_pod_target = |raw_name: &str,
-                           requester_platform: Option<PodPlatformFamily>|
+                           requester_platform: Option<PlatformFamily>|
      -> Option<&PodTargetIndexEntry> {
         let stripped = raw_name.strip_prefix("lib").unwrap_or(raw_name);
         let c99 = c99_ext_identifier(raw_name);
@@ -636,11 +544,16 @@ pub(super) fn resolve_cocoapods_workspace_wiring(
             // 1: product/module match with matching platform family
             // 2: platform-agnostic pod target (no SDKROOT/SUPPORTED_PLATFORMS/suffix)
             // 3: fallback to another platform only if no matching/agnostic variant exists
-            let rank = match (requester_platform, pt.platform_family) {
-                (Some(req), Some(pf)) if req == pf && scoped_name_hit => 0u8,
-                (Some(req), Some(pf)) if req == pf => 1u8,
-                (_, None) => 2u8,
-                _ => 3u8,
+            let on_requester_platform =
+                requester_platform.is_some_and(|req| pt.platform_families.contains(&req));
+            let rank = if on_requester_platform && scoped_name_hit {
+                0u8
+            } else if on_requester_platform {
+                1u8
+            } else if pt.platform_families.is_empty() {
+                2u8
+            } else {
+                3u8
             };
             if best.is_none_or(|(br, _)| rank < br) {
                 best = Some((rank, pt));
@@ -654,7 +567,7 @@ pub(super) fn resolve_cocoapods_workspace_wiring(
     for (m_idx, (_, mproj)) in parsed_members.iter_mut().enumerate() {
         let is_pods_member = m_idx == pods_member_idx;
         for t in &mut mproj.targets {
-            let requester_platform = infer_target_platform_family(t);
+            let requester_platform = infer_target_platform_family(&t.build_settings, &t.name);
             // 1. Wire CocoaPods library/framework targets referenced via `OTHER_LDFLAGS` or umbrella
             //    `Pods-<Target>` in non-Pods members.
             if !is_pods_member && target_uses_cocoapods(t) {

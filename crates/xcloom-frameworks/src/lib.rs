@@ -15,8 +15,8 @@ pub use dep_snapshot::{
     SnapshotCaptureOutcome, SnapshotError, SnapshotKeyInputs, STAMP_FILE_NAME,
 };
 pub use detect::{
-    detect_project, DetectError, FrameworkKind, JsPackageManager, MissingPrerequisite,
-    ProjectDetection,
+    detect_project, detect_project_for_container, DetectError, FrameworkKind, JsPackageManager,
+    MissingPrerequisite, ProjectDetection,
 };
 pub use env_resolver::{
     derive_env_tag_from_resolved_env, derive_env_tag_from_resolved_env_for_arch, resolve_build_env,

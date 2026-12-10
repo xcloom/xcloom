@@ -163,11 +163,11 @@ pub(super) fn target_sources_use_appintents(
 ) -> bool {
     use rayon::prelude::*;
     swift_files.par_iter().any(|sf| {
-        fs::read(&sf.path)
+        SwiftSourceReader::read_bytes(&sf.path)
             .map(|b| swift_source_uses_appintents(&b))
             .unwrap_or(false)
     }) || extra_swift.par_iter().any(|p| {
-        fs::read(p)
+        SwiftSourceReader::read_bytes(p)
             .map(|b| swift_source_uses_appintents(&b))
             .unwrap_or(false)
     })
@@ -185,6 +185,16 @@ pub(super) fn target_sources_use_appintents_cached(
         || extra_swift
             .par_iter()
             .any(|p| stat_cache.file_uses_appintents(p, swift_source_uses_appintents))
+}
+
+pub(super) fn target_effective_paths_use_appintents_cached(
+    effective_paths: &[PathBuf],
+    stat_cache: &StatHashCache,
+) -> bool {
+    use rayon::prelude::*;
+    effective_paths
+        .par_iter()
+        .any(|p| stat_cache.file_uses_appintents(p, swift_source_uses_appintents))
 }
 
 pub(super) fn developer_dir_has_appintents_processor(developer_dir: Option<&Path>) -> bool {
@@ -394,11 +404,13 @@ pub(super) fn extract_appintents_metadata_cached(
     }
     let tc = ctx.tc;
     let processor = tc.appintents_processor_bin.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "XCLOOM-DIRECT-UNSUPPORTED: target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
-            spec.target_name,
-            tc.developer_dir.display()
-        )
+        anyhow::Error::new(crate::unsupported::DirectUnsupportedError::prefixed(
+            format!(
+                "target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
+                spec.target_name,
+                tc.developer_dir.display()
+            ),
+        ))
     })?;
 
     let compile_cwd = if spec.compile_cwd.is_dir() {

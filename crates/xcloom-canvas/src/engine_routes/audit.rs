@@ -124,7 +124,9 @@ fn decode_png_to_luma_bounded(
         )));
     }
 
-    let out_size = reader.output_buffer_size();
+    let out_size = reader.output_buffer_size().ok_or_else(|| {
+        EngineError::PayloadTooLarge("PNG decoded frame buffer size overflow".into())
+    })?;
     scratch_buf.resize(out_size, 0);
     let frame_info = reader
         .next_frame(scratch_buf)

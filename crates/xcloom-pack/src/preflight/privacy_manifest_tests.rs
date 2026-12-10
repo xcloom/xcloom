@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use xcloom_core::config::ExportMethod;
 use xcloom_core::macho::PLATFORM_IOS;
 use xcloom_sign::{sign_app_tree_pure, SigningMaterial};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 const fn pack_apple_ver(major: u16, minor: u8, patch: u8) -> u32 {
     ((major as u32) << 16) | ((minor as u32) << 8) | (patch as u32)
@@ -349,7 +350,7 @@ pub(super) fn make_unsigned_ios_app(parent: &Path, name: &str, binary_bytes: &[u
         plist::Value::String("18.5".into()),
     );
     plist::Value::Dictionary(pl)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     write_fixture_profile(&app);
 
@@ -365,7 +366,7 @@ fn make_signed_ios_app(parent: &Path, name: &str, binary_bytes: &[u8]) -> PathBu
 /// Write a root `PrivacyInfo.xcprivacy` that declares no API use (the app's own manifest).
 pub(super) fn write_empty_root_manifest(manifest_dir: &Path) {
     plist::Value::Dictionary(build_privacy_manifest_dict(&[]))
-        .to_file_xml(manifest_dir.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(manifest_dir.join("PrivacyInfo.xcprivacy"))
         .unwrap();
 }
 
@@ -479,7 +480,7 @@ fn privacy_valid_xml_and_binary_manifests_satisfy_all_five_categories() {
     // 1. Valid XML PrivacyInfo.xcprivacy -> 0 privacy issues (both .app and .ipa)
     let app_xml = make_unsigned_ios_app(td.path(), "ValidXml", &bin);
     plist::Value::Dictionary(manifest.clone())
-        .to_file_xml(app_xml.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app_xml.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     resign_appstore_app(&app_xml);
 
@@ -498,7 +499,7 @@ fn privacy_valid_xml_and_binary_manifests_satisfy_all_five_categories() {
     // 2. Valid binary plist (`bplist00`) PrivacyInfo.xcprivacy -> 0 privacy issues
     let app_bin = make_unsigned_ios_app(td.path(), "ValidBplist", &bin);
     plist::Value::Dictionary(manifest)
-        .to_file_binary(app_bin.join("PrivacyInfo.xcprivacy"))
+        .write_binary_nosync(app_bin.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     let raw_bplist = fs::read(app_bin.join("PrivacyInfo.xcprivacy")).unwrap();
     assert!(raw_bplist.starts_with(b"bplist00"));
@@ -621,7 +622,7 @@ fn privacy_missing_manifest_or_category_emits_itms_91053_with_method_severity_an
     let partial =
         build_privacy_manifest_dict(&[("NSPrivacyAccessedAPICategoryUserDefaults", &["CA92.1"])]);
     plist::Value::Dictionary(partial)
-        .to_file_xml(app.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app.join("PrivacyInfo.xcprivacy"))
         .unwrap();
 
     let rep_partial = preflight_artifact(&app, "app-store").unwrap();
@@ -665,7 +666,7 @@ fn privacy_invalid_reason_empty_reasons_and_malformed_plist_emit_itms_91056() {
     let bad_reason =
         build_privacy_manifest_dict(&[("NSPrivacyAccessedAPICategoryFileTimestamp", &["CA92.1"])]);
     plist::Value::Dictionary(bad_reason)
-        .to_file_xml(app_mismatch.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app_mismatch.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     resign_appstore_app(&app_mismatch);
 
@@ -702,7 +703,7 @@ fn privacy_invalid_reason_empty_reasons_and_malformed_plist_emit_itms_91056() {
     let empty_reasons =
         build_privacy_manifest_dict(&[("NSPrivacyAccessedAPICategoryDiskSpace", &[])]);
     plist::Value::Dictionary(empty_reasons)
-        .to_file_xml(app_mismatch.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app_mismatch.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     let rep_empty = preflight_artifact(&app_mismatch, "app-store").unwrap();
     assert!(
@@ -717,7 +718,7 @@ fn privacy_invalid_reason_empty_reasons_and_malformed_plist_emit_itms_91056() {
     let unknown_cat =
         build_privacy_manifest_dict(&[("NSPrivacyAccessedAPICategoryFakeStuff", &["CA92.1"])]);
     plist::Value::Dictionary(unknown_cat)
-        .to_file_xml(app_mismatch.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app_mismatch.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     let rep_unk = preflight_artifact(&app_mismatch, "app-store").unwrap();
     assert!(
@@ -745,7 +746,7 @@ fn privacy_invalid_reason_empty_reasons_and_malformed_plist_emit_itms_91056() {
     );
 
     plist::Value::Array(vec![plist::Value::String("wrong-root".into())])
-        .to_file_xml(app_malformed.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app_malformed.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     let rep_arr = preflight_artifact(&app_malformed, "app-store").unwrap();
     assert!(
@@ -801,7 +802,7 @@ fn privacy_invalid_reason_empty_reasons_and_malformed_plist_emit_itms_91056() {
         ]),
     );
     plist::Value::Dictionary(bad_schema)
-        .to_file_xml(app_malformed.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app_malformed.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     let schema_issues = audit_app_privacy_manifests(&app_malformed, ExportMethod::AppStore);
     assert!(
@@ -836,7 +837,7 @@ fn privacy_embedded_framework_and_appex_are_audited_independently_and_resource_b
         ("NSPrivacyAccessedAPICategoryActiveKeyboards", &["54BD.1"]),
     ]);
     plist::Value::Dictionary(root_manifest)
-        .to_file_xml(app.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(app.join("PrivacyInfo.xcprivacy"))
         .unwrap();
 
     // Embedded Frameworks/ThirdPartySDK.framework calls _mach_absolute_time WITHOUT its own PrivacyInfo.xcprivacy
@@ -858,7 +859,7 @@ fn privacy_embedded_framework_and_appex_are_audited_independently_and_resource_b
         plist::Value::String("ThirdPartySDK".into()),
     );
     plist::Value::Dictionary(fw_pl)
-        .to_file_xml(fw_dir.join("Info.plist"))
+        .write_xml_nosync(fw_dir.join("Info.plist"))
         .unwrap();
 
     // Embedded PlugIns/ShareExt.appex calls activeInputModes WITHOUT its own PrivacyInfo.xcprivacy
@@ -883,7 +884,7 @@ fn privacy_embedded_framework_and_appex_are_audited_independently_and_resource_b
         plist::Value::String("18.0".into()),
     );
     plist::Value::Dictionary(ext_pl)
-        .to_file_xml(ext_dir.join("Info.plist"))
+        .write_xml_nosync(ext_dir.join("Info.plist"))
         .unwrap();
 
     resign_appstore_app(&app);
@@ -936,14 +937,14 @@ fn privacy_embedded_framework_and_appex_are_audited_independently_and_resource_b
         "NSPrivacyAccessedAPICategorySystemBootTime",
         &["35F9.1"],
     )]))
-    .to_file_xml(sdk_res_bundle.join("PrivacyInfo.xcprivacy"))
+    .write_xml_nosync(sdk_res_bundle.join("PrivacyInfo.xcprivacy"))
     .unwrap();
 
     plist::Value::Dictionary(build_privacy_manifest_dict(&[(
         "NSPrivacyAccessedAPICategoryActiveKeyboards",
         &["54BD.1"],
     )]))
-    .to_file_xml(ext_dir.join("PrivacyInfo.xcprivacy"))
+    .write_xml_nosync(ext_dir.join("PrivacyInfo.xcprivacy"))
     .unwrap();
 
     // Also test macOS-style `Resources/PrivacyInfo.xcprivacy` inside a second framework
@@ -959,7 +960,7 @@ fn privacy_embedded_framework_and_appex_are_audited_independently_and_resource_b
         "NSPrivacyAccessedAPICategoryDiskSpace",
         &["85F4.1"],
     )]))
-    .to_file_xml(mac_fw.join("Resources/PrivacyInfo.xcprivacy"))
+    .write_xml_nosync(mac_fw.join("Resources/PrivacyInfo.xcprivacy"))
     .unwrap();
 
     let privacy_issues = audit_app_privacy_manifests(&app, ExportMethod::AppStore);
@@ -1083,13 +1084,13 @@ fn privacy_macos_versioned_framework_resolution_and_root_manifest_covers_app_bin
         "NSPrivacyAccessedAPICategoryUserDefaults",
         &["CA92.1"],
     )]))
-    .to_file_xml(res_bundle.join("PrivacyInfo.xcprivacy"))
+    .write_xml_nosync(res_bundle.join("PrivacyInfo.xcprivacy"))
     .unwrap();
     plist::Value::Dictionary(build_privacy_manifest_dict(&[(
         "NSPrivacyAccessedAPICategoryUserDefaults",
         &["CA92.1"],
     )]))
-    .to_file_xml(contents.join("Resources/PrivacyInfo.xcprivacy"))
+    .write_xml_nosync(contents.join("Resources/PrivacyInfo.xcprivacy"))
     .unwrap();
 
     // Versioned macOS framework with standard symlinks (`Versions/Current -> A`, `Resources -> ...`)
@@ -1125,7 +1126,7 @@ fn privacy_macos_versioned_framework_resolution_and_root_manifest_covers_app_bin
         "NSPrivacyAccessedAPICategorySystemBootTime",
         &["35F9.1"],
     )]))
-    .to_file_xml(fw.join("Versions/A/Resources/PrivacyInfo.xcprivacy"))
+    .write_xml_nosync(fw.join("Versions/A/Resources/PrivacyInfo.xcprivacy"))
     .unwrap();
     let after = audit_app_privacy_manifests(&app, ExportMethod::AppStore);
     assert!(
@@ -1359,7 +1360,7 @@ fn app_binary_required_reason_api_error_when_undeclared_warning_when_sdk_only() 
             "NSPrivacyAccessedAPICategoryUserDefaults",
             &["CA92.1"],
         )]))
-        .to_file_xml(dir.join("PrivacyInfo.xcprivacy"))
+        .write_xml_nosync(dir.join("PrivacyInfo.xcprivacy"))
         .unwrap();
     };
     let audit = || audit_app_privacy_manifests(&app, ExportMethod::AppStore);

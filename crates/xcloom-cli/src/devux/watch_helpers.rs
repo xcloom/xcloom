@@ -216,6 +216,58 @@ pub(super) fn all_search_safe(all_inside_repo: bool, flags: &[String]) -> bool {
     flags.is_empty() || all_inside_repo
 }
 
+/// Whether `path` is a watchable C-1 resource hot-routing file (inside `*.xcassets/`,
+/// `.xcstrings`, or `.lproj/*.strings[dict]`).
+pub(crate) fn is_watchable_resource_path(path: &Path) -> bool {
+    let in_xcassets = path.parent().is_some_and(|dir| {
+        dir.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|n| {
+                n.len() > ".xcassets".len() && n.to_ascii_lowercase().ends_with(".xcassets")
+            })
+        })
+    });
+    if in_xcassets {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("xcstrings") {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("strings") || ext.eq_ignore_ascii_case("stringsdict") {
+        return path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.len() > ".lproj".len() && n.to_ascii_lowercase().ends_with(".lproj")
+            });
+    }
+    false
+}
+
+pub(super) fn snapshot_xcstrings_bytes(
+    repo_root: &Path,
+    digests: &BTreeMap<PathBuf, [u8; 32]>,
+) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for p in digests.keys() {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xcstrings"))
+            && let Ok(bytes) = xcloom_core::fs_safe::read_bounded_regular_bytes(
+                p,
+                16 * 1024 * 1024,
+                Some(repo_root),
+            )
+        {
+            out.insert(p.clone(), bytes);
+        }
+    }
+    out
+}
+
 pub(super) fn snapshot_source_digests(root: &Path) -> BTreeMap<PathBuf, [u8; 32]> {
     let mut map = BTreeMap::new();
     walk_watchable_files(root, &mut map);
@@ -243,8 +295,7 @@ fn walk_watchable_files(dir: &Path, out: &mut BTreeMap<PathBuf, [u8; 32]>) {
             walk_watchable_files(&p, out);
         } else if meta.is_file() {
             let is_swift = p.extension().and_then(|x| x.to_str()) == Some("swift");
-            let in_xcassets = p.to_string_lossy().contains(".xcassets/");
-            if (is_swift || in_xcassets)
+            if (is_swift || is_watchable_resource_path(&p))
                 && meta.len() <= 16 * 1024 * 1024
                 && let Ok(bytes) = fs::read(&p)
             {

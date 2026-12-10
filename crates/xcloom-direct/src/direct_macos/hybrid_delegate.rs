@@ -1,9 +1,10 @@
-//! Layer 2 — Per-Target Hybrid Delegation (`xcodebuild -target <ExoticTarget>`).
+//! Layer 2 — Per-Target Hybrid Delegation (isolated `xcodebuild` via synthesized `Delegate.xcworkspace`).
 //!
 //! When a non-app dependency target still contains an exotic unsupported build rule after Layer 1
 //! native rules have been applied, Direct Engine does not reject the entire project. Instead, on
 //! trusted builds (`allow_run_scripts == true`), ONLY that single dependency target is delegated
-//! to an isolated `xcodebuild -target <Target> -derivedDataPath <isolated>` invocation, its
+//! to an isolated `xcodebuild -workspace <stage>/Delegate.xcworkspace -scheme <synthetic>
+//! -derivedDataPath <isolated>` invocation, its
 //! produced `.framework`/`.appex`/`.bundle`/`.a`/`.dylib` + `.swiftmodule` + headers are cached in
 //! Direct CAS by input digest, and the main app + all other targets still build 100% natively on
 //! Direct Engine. Every delegated target name is recorded honestly in
@@ -24,7 +25,7 @@ use std::time::Instant;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
-const HYBRID_DELEGATE_CACHE_SUBDIR: &str = "hybrid-delegate-v3";
+const HYBRID_DELEGATE_CACHE_SUBDIR: &str = "hybrid-delegate-v4";
 
 /// Deterministic, collision-free per-target work directory name keyed by `target.id`
 /// (with a sanitized `module_name` prefix for debuggability) so two targets sharing a
@@ -106,11 +107,14 @@ fn hash_local_spm_package_tree(
 }
 
 /// What Layer 2 delegation makes of a build graph's unsupported inputs: the dependency targets
-/// handed to `xcodebuild -target`, and the inputs nothing absorbs (the build falls back on the
-/// first of them). Build, archive and test planning all come through [`plan_hybrid_delegation`].
+/// handed to isolated `xcodebuild` (synthesized `Delegate.xcworkspace` + synthetic scheme), and
+/// the inputs nothing absorbs (the build falls back on the first of them). Build, archive and test
+/// planning all come through [`plan_hybrid_delegation`].
 #[derive(Debug, Default)]
 pub(super) struct DelegationPlan {
     pub(super) delegated_ids: BTreeSet<String>,
+    /// The issues that made each delegated target go to xcodebuild (empty when none was).
+    pub(super) delegated_issues: Vec<UnsupportedInput>,
     pub(super) remaining: Vec<UnsupportedInput>,
 }
 
@@ -125,10 +129,12 @@ pub(super) fn plan_hybrid_delegation(
     match find_delegatable_dep_targets(assembled, build_order, &issues, allow_delegation) {
         Some(delegated_ids) => DelegationPlan {
             delegated_ids,
+            delegated_issues: issues,
             remaining: Vec::new(),
         },
         None => DelegationPlan {
             delegated_ids: BTreeSet::new(),
+            delegated_issues: Vec::new(),
             remaining: issues,
         },
     }
@@ -156,11 +162,10 @@ pub(super) fn find_delegatable_dep_targets(
     let mut delegated_ids: BTreeSet<String> = BTreeSet::new();
 
     for issue in remaining_issues {
-        // Hard non-delegatable categories.
-        if matches!(
-            issue.category.as_str(),
-            "remote-swift-package" | "main-target"
-        ) {
+        // Hard non-delegatable categories: derive directly from `UNSUPPORTED_CATEGORIES`
+        // (`allowable == false`, such as `remote-swift-package`, `main-target`, `missing-xcconfig`,
+        // or any unknown category) so delegation never masks repo-level broken inputs.
+        if !crate::unsupported::category(&issue.category).is_some_and(|c| c.allowable) {
             return None;
         }
         // Project-level issues (`target: None`) cannot be isolated to a single dependency target.
@@ -221,7 +226,7 @@ pub(super) fn compute_hybrid_delegate_cache_key(
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<String> {
     let mut h = Sha256::new();
-    h.update(b"xcloom-hybrid-delegate-v3\0");
+    h.update(b"xcloom-hybrid-delegate-v4\0");
     h.update(ctx.tc.xcode_product_build.as_bytes());
     h.update(b"\0");
     h.update(ctx.tc.sdk_build_version.as_bytes());
@@ -237,6 +242,10 @@ pub(super) fn compute_hybrid_delegate_cache_key(
     h.update(target.name.as_bytes());
     h.update(b"\0");
     h.update(target.product_type.as_bytes());
+    h.update(b"\0");
+    let variant_id = ctx.variant().id();
+    h.update(b"VAR:");
+    h.update(variant_id.as_str().as_bytes());
     h.update(b"\0");
     if let Some(cp_dig) = ctx.cocoapods_state_digest {
         h.update(b"CP\0");
@@ -350,24 +359,33 @@ pub(super) fn compute_hybrid_delegate_cache_key(
     for pdir in &local_spm_dirs {
         hash_local_spm_package_tree(pdir, &proj.source_root, ctx.stat_cache, &mut h)?;
     }
-    if !target.swift_package_products.is_empty() {
-        for cand in [
-            proj.source_root.join("Package.resolved"),
-            proj.pbxproj_path
-                .parent()
-                .map(|p| p.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
-                .unwrap_or_default(),
-            workspace_path
-                .map(|w| w.join("xcshareddata/swiftpm/Package.resolved"))
-                .unwrap_or_default(),
-        ] {
-            if cand.is_file()
-                && let Ok((len, dig)) = ctx.stat_cache.hash_file(&cand)
-            {
-                h.update(b"PKG_RESOLVED\0");
-                h.update(len.to_le_bytes());
-                h.update(dig);
-            }
+    // Always hash SwiftPM resolution and configuration metadata when present (even if this target
+    // only depends on SwiftPM transitively via a static library), matching the exact single-source
+    // mode used by `synthesize_delegate_workspace`: workspace mode reads `ws/xcshareddata/swiftpm`;
+    // standalone `.xcodeproj` mode reads the root `.xcodeproj`'s
+    // `project.xcworkspace/xcshareddata/swiftpm` (never a nested subproject's).
+    let mut spm_meta_files = vec![proj.source_root.join("Package.resolved")];
+    let active_spm_dir = if let Some(ws) = workspace_path {
+        Some(ws.join("xcshareddata/swiftpm"))
+    } else {
+        resolve_root_xcodeproj(proj)
+            .or_else(|| resolve_target_owning_xcodeproj(target, proj).ok())
+            .map(|p| p.join("project.xcworkspace/xcshareddata/swiftpm"))
+    };
+    if let Some(spm_dir) = active_spm_dir {
+        spm_meta_files.push(spm_dir.join("Package.resolved"));
+        spm_meta_files.push(spm_dir.join("configuration/mirrors.json"));
+        spm_meta_files.push(spm_dir.join("configuration/registries.json"));
+    }
+    for cand in spm_meta_files {
+        if cand.is_file()
+            && let Ok((len, dig)) = ctx.stat_cache.hash_file(&cand)
+        {
+            h.update(b"PKG_META\0");
+            h.update(display_rel(&cand, &proj.source_root).as_bytes());
+            h.update(b"\0");
+            h.update(len.to_le_bytes());
+            h.update(dig);
         }
     }
 
@@ -476,37 +494,171 @@ fn resolve_delegate_workspace_path(opts: &MacosDirectBuildOptions) -> Option<Pat
     None
 }
 
+/// Deterministic, collision-free synthetic scheme name for `Delegate.xcworkspace`.
+///
+/// Using a dedicated scheme name that does not exist in any member `.xcodeproj` (or local SwiftPM
+/// `.swiftpm/xcode` container) prevents `xcodebuild -workspace Delegate.xcworkspace -scheme <name>`
+/// from resolving (and executing pre/post-actions of) a user's same-name shared or user scheme.
+fn delegate_scheme_name(target_name: &str, scheme_containers: &[PathBuf]) -> String {
+    let stem: String = target_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let stem = if stem.is_empty() {
+        "target".to_string()
+    } else {
+        stem
+    };
+    let hash = hex::encode(&Sha256::digest(target_name.as_bytes())[..4]);
+    let base = format!("__XCLoomDelegate_{stem}_{hash}");
+    let existing_lower: BTreeSet<String> = scheme_containers
+        .iter()
+        .flat_map(|c| super::preflight::collect_container_scheme_names(c, true))
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if !existing_lower.contains(&base.to_ascii_lowercase()) {
+        return base;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let cand = format!("{base}_{suffix}");
+        if !existing_lower.contains(&cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+/// Copy a confined, bounded SwiftPM metadata file (`Package.resolved`, `configuration/mirrors.json`,
+/// `configuration/registries.json`) into the synthesized staging workspace.
+///
+/// Returns `Ok(false)` when `src` does not exist (`ErrorKind::NotFound`), `Ok(true)` when copied,
+/// and fails closed (`Err`) if an entry exists at `src` but is a symlink, non-regular file,
+/// oversized, escapes `confine_root`, or cannot be read or written.
+fn copy_confined_swiftpm_file_if_present(
+    src: &Path,
+    confine_root: &Path,
+    dst: &Path,
+) -> Result<bool> {
+    match fs::symlink_metadata(src) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting SwiftPM file {}", src.display()));
+        }
+    }
+    let bytes = xcloom_core::fs_safe::read_bounded_regular_bytes(
+        src,
+        crate::xcscheme::MAX_SCHEME_FILE_BYTES,
+        Some(confine_root),
+    )
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "refusing unsafe or unreadable SwiftPM file {}: {err:?}",
+            src.display()
+        )
+    })?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, bytes).with_context(|| format!("staging SwiftPM file {}", dst.display()))?;
+    Ok(true)
+}
+
 fn synthesize_delegate_workspace(
     workspace_path: Option<&Path>,
+    root_xcodeproj: &Path,
     owning_xcodeproj: &Path,
     target_name: &str,
     stage_dir: &Path,
-) -> Result<PathBuf> {
+    confine_root: Option<&Path>,
+    local_spm_packages: &[PathBuf],
+) -> Result<(PathBuf, String)> {
     let stage_ws = stage_dir.join("Delegate.xcworkspace");
     let scheme_dir = stage_ws.join("xcshareddata/xcschemes");
     fs::create_dir_all(&scheme_dir)?;
     let mut refs_xml = String::new();
-    let mut seen_projs = BTreeSet::new();
-    if let Some(ws) = workspace_path
-        && let Ok(parsed_ws) = crate::xcworkspace::parse_xcworkspace(ws)
-    {
-        for proj_p in parsed_ws.projects {
-            let abs = fs::canonicalize(&proj_p).unwrap_or(proj_p);
-            if seen_projs.insert(abs.clone()) {
-                let abs_esc = escape(abs.display().to_string());
-                refs_xml.push_str(&format!(
-                    "   <FileRef location = \"absolute:{abs_esc}\"></FileRef>\n"
-                ));
+    let mut seen_refs = BTreeSet::new();
+    let mut scheme_containers = Vec::new();
+    if let Some(ws) = workspace_path {
+        let parsed_ws_opt = match confine_root {
+            Some(root) => crate::xcworkspace::parse_xcworkspace_confined(ws, root).ok(),
+            None => crate::xcworkspace::parse_xcworkspace(ws).ok(),
+        };
+        if let Some(parsed_ws) = parsed_ws_opt {
+            for proj_p in parsed_ws.projects {
+                let abs = fs::canonicalize(&proj_p).unwrap_or(proj_p);
+                if seen_refs.insert(abs.clone()) {
+                    scheme_containers.push(abs.clone());
+                    let abs_esc = escape(abs.display().to_string());
+                    refs_xml.push_str(&format!(
+                        "   <FileRef location = \"absolute:{abs_esc}\"></FileRef>\n"
+                    ));
+                }
+            }
+            for spm_p in parsed_ws.spm_packages {
+                let abs = fs::canonicalize(&spm_p).unwrap_or(spm_p);
+                if seen_refs.insert(abs.clone()) {
+                    let swiftpm_xcode = abs.join(".swiftpm/xcode");
+                    if swiftpm_xcode.is_dir() {
+                        scheme_containers.push(swiftpm_xcode);
+                    }
+                    let abs_esc = escape(abs.display().to_string());
+                    refs_xml.push_str(&format!(
+                        "   <FileRef location = \"absolute:{abs_esc}\"></FileRef>\n"
+                    ));
+                }
             }
         }
     }
     let own_abs =
         fs::canonicalize(owning_xcodeproj).unwrap_or_else(|_| owning_xcodeproj.to_path_buf());
-    if seen_projs.insert(own_abs.clone()) {
+    if seen_refs.insert(own_abs.clone()) {
+        scheme_containers.push(own_abs.clone());
         let own_esc = escape(own_abs.display().to_string());
         refs_xml.push_str(&format!(
             "   <FileRef location = \"absolute:{own_esc}\"></FileRef>\n"
         ));
+    }
+    // Also check standalone `.xcodeproj` `XCLocalSwiftPackageReference` local packages for
+    // `.swiftpm/xcode` schemes so synthetic names cannot collide with them either.
+    for pkg_dir in local_spm_packages {
+        let abs = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.clone());
+        let swiftpm_xcode = abs.join(".swiftpm/xcode");
+        if swiftpm_xcode.is_dir() && !scheme_containers.contains(&swiftpm_xcode) {
+            scheme_containers.push(swiftpm_xcode);
+        }
+    }
+
+    // Preserve pinned SwiftPM resolution (`Package.resolved`) and SwiftPM configuration
+    // (`configuration/mirrors.json`, `configuration/registries.json`) matching Xcode's single
+    // active container per mode: workspace mode reads ONLY `ws/xcshareddata/swiftpm` (never
+    // falling back to a member `.xcodeproj`'s `project.xcworkspace`); standalone `.xcodeproj`
+    // mode reads ONLY the root `.xcodeproj`'s `project.xcworkspace/xcshareddata/swiftpm` (never a
+    // nested subproject's).
+    let (spm_src_dir, spm_confine) = if let Some(ws) = workspace_path {
+        (ws.join("xcshareddata/swiftpm"), confine_root.unwrap_or(ws))
+    } else {
+        (
+            root_xcodeproj.join("project.xcworkspace/xcshareddata/swiftpm"),
+            confine_root.unwrap_or(root_xcodeproj),
+        )
+    };
+    let stage_spm_dir = stage_ws.join("xcshareddata/swiftpm");
+    for rel in [
+        "Package.resolved",
+        "configuration/mirrors.json",
+        "configuration/registries.json",
+    ] {
+        let dst = stage_spm_dir.join(rel);
+        let _ = copy_confined_swiftpm_file_if_present(&spm_src_dir.join(rel), spm_confine, &dst)?;
     }
     fs::write(
         stage_ws.join("contents.xcworkspacedata"),
@@ -514,10 +666,11 @@ fn synthesize_delegate_workspace(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Workspace version = \"1.0\">\n{refs_xml}</Workspace>\n"
         ),
     )?;
+    let scheme_name = delegate_scheme_name(target_name, &scheme_containers);
     let proj_ref = escape(format!("absolute:{}", own_abs.display()));
     let target_esc = escape(target_name);
     fs::write(
-        scheme_dir.join(format!("{target_name}.xcscheme")),
+        scheme_dir.join(format!("{scheme_name}.xcscheme")),
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <Scheme LastUpgradeVersion = "1600" version = "1.7">
@@ -532,12 +685,13 @@ fn synthesize_delegate_workspace(
 "#
         ),
     )?;
-    Ok(stage_ws)
+    Ok((stage_ws, scheme_name))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_xcodebuild_delegate_args(
     workspace_path: Option<&Path>,
+    root_xcodeproj: &Path,
     owning_xcodeproj: &Path,
     target_name: &str,
     configuration: &str,
@@ -547,45 +701,30 @@ fn build_xcodebuild_delegate_args(
     stage_dir: &Path,
     cloned_source_packages_dir: Option<&Path>,
     extra_build_settings: &BTreeMap<String, String>,
+    confine_root: Option<&Path>,
+    local_spm_packages: &[PathBuf],
 ) -> Result<Vec<String>> {
     // Modern `xcodebuild` rejects `-derivedDataPath` combined with `-target` (exit 64:
     // "The flag -scheme, -testProductsPath, or -xctestrun is required when specifying
-    // -derivedDataPath"). Always invoke via `-scheme` — using an existing shared `.xcscheme` when
-    // present, or a clean staging `Delegate.xcworkspace` + `.xcscheme` under `stage_dir` so the
-    // source repo is never mutated.
-    let mut args = Vec::new();
-    let existing_proj_scheme = owning_xcodeproj
-        .join("xcshareddata/xcschemes")
-        .join(format!("{target_name}.xcscheme"))
-        .is_file();
-    if let Some(ws) = workspace_path {
-        let existing_ws_scheme = ws
-            .join("xcshareddata/xcschemes")
-            .join(format!("{target_name}.xcscheme"))
-            .is_file()
-            || existing_proj_scheme;
-        let effective_ws = if existing_ws_scheme {
-            ws.to_path_buf()
-        } else {
-            synthesize_delegate_workspace(Some(ws), owning_xcodeproj, target_name, stage_dir)?
-        };
-        args.push("-workspace".to_string());
-        args.push(effective_ws.display().to_string());
-        args.push("-scheme".to_string());
-        args.push(target_name.to_string());
-    } else if existing_proj_scheme {
-        args.push("-project".to_string());
-        args.push(owning_xcodeproj.display().to_string());
-        args.push("-scheme".to_string());
-        args.push(target_name.to_string());
-    } else {
-        let stage_ws =
-            synthesize_delegate_workspace(None, owning_xcodeproj, target_name, stage_dir)?;
-        args.push("-workspace".to_string());
-        args.push(stage_ws.display().to_string());
-        args.push("-scheme".to_string());
-        args.push(target_name.to_string());
-    }
+    // -derivedDataPath"). Always synthesize a clean staging `Delegate.xcworkspace` and a
+    // dedicated collision-free `.xcscheme` under `stage_dir` rather than reusing any user
+    // shared scheme (whose pre/post-actions or custom build entries must never run silently),
+    // and never mutate the source repo.
+    let (stage_ws, scheme_name) = synthesize_delegate_workspace(
+        workspace_path,
+        root_xcodeproj,
+        owning_xcodeproj,
+        target_name,
+        stage_dir,
+        confine_root,
+        local_spm_packages,
+    )?;
+    let mut args = vec![
+        "-workspace".to_string(),
+        stage_ws.display().to_string(),
+        "-scheme".to_string(),
+        scheme_name,
+    ];
     args.extend([
         "-configuration".to_string(),
         configuration.to_string(),
@@ -620,6 +759,13 @@ fn build_xcodebuild_delegate_args(
     Ok(args)
 }
 
+fn resolve_root_xcodeproj(proj: &PbxProject) -> Option<PathBuf> {
+    proj.pbxproj_path
+        .parent()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xcodeproj"))
+        .map(Path::to_path_buf)
+}
+
 fn resolve_target_owning_xcodeproj(
     target: &ResolvedPbxTarget,
     proj: &PbxProject,
@@ -635,10 +781,8 @@ fn resolve_target_owning_xcodeproj(
             return Ok(p);
         }
     }
-    if let Some(parent) = proj.pbxproj_path.parent()
-        && parent.extension().and_then(|s| s.to_str()) == Some("xcodeproj")
-    {
-        return Ok(parent.to_path_buf());
+    if let Some(root) = resolve_root_xcodeproj(proj) {
+        return Ok(root);
     }
     bail!(
         "unable to resolve owning .xcodeproj for delegated target '{}'",
@@ -695,12 +839,14 @@ fn materialize_delegated_from_cas(
         has_cxx: false,
         pre_signed: false,
         embedded_profile_bundle_id: None,
+        embedded_dynamic_spm_frameworks: Vec::new(),
         hot_entry: None,
     })
 }
 
-/// Delegate a single exotic non-app dependency target to an isolated `xcodebuild -target` build,
-/// caching its produced artifacts in Direct CAS by content digest.
+/// Delegate a single exotic non-app dependency target to an isolated `xcodebuild` invocation
+/// (via a synthesized `Delegate.xcworkspace` and collision-free synthetic scheme), caching its
+/// produced artifacts in Direct CAS by content digest.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn delegate_target_via_xcodebuild_cached(
     target: &ResolvedPbxTarget,
@@ -748,6 +894,7 @@ pub(super) fn delegate_target_via_xcodebuild_cached(
     ctx.counters
         .miss_delegated(format!("delegated target '{}'", target.name));
     let owning_xcodeproj = resolve_target_owning_xcodeproj(target, proj)?;
+    let root_xcodeproj = resolve_root_xcodeproj(proj).unwrap_or_else(|| owning_xcodeproj.clone());
     let stage = tempfile::Builder::new()
         .prefix("xcloom-hybrid-delegate-")
         .tempdir_in(ctx.cache_dir)?;
@@ -756,8 +903,13 @@ pub(super) fn delegate_target_via_xcodebuild_cached(
 
     let sdk_name = sdk_name_for_xcodebuild(ctx.tc.platform);
     let existing_sp_dir = ctx.source_packages_dirs.iter().find(|p| p.is_dir());
-    let xb_args = build_xcodebuild_delegate_args(
+    let confine_root = opts
+        .workspace_confine_root
+        .as_deref()
+        .unwrap_or(&proj.source_root);
+    let mut xb_args = build_xcodebuild_delegate_args(
         workspace_path.as_deref(),
+        &root_xcodeproj,
         &owning_xcodeproj,
         &target.name,
         &opts.configuration,
@@ -767,7 +919,25 @@ pub(super) fn delegate_target_via_xcodebuild_cached(
         stage.path(),
         existing_sp_dir.map(PathBuf::as_path),
         &opts.extra_build_settings,
+        Some(confine_root),
+        &proj.local_spm_packages,
     )?;
+    if ctx.variant().source_tags {
+        let overlay = prepare_repo_source_tags_vfsoverlay_for_variant(
+            &proj.source_root,
+            &ctx.variant(),
+            ctx.cache_dir,
+        )
+        .with_context(|| {
+            format!(
+                "preparing --source-tags -vfsoverlay for delegated target '{}'",
+                target.name
+            )
+        })?;
+        if let Some(ref ov_path) = overlay.overlay_path {
+            merge_vfsoverlay_into_xcodebuild_args(&mut xb_args, ov_path);
+        }
+    }
     let mut cmd = Command::new("/usr/bin/xcodebuild");
     cmd.args(&xb_args)
         .env("DEVELOPER_DIR", &ctx.tc.developer_dir)
@@ -936,393 +1106,44 @@ pub(super) fn delegate_target_via_xcodebuild_cached(
     Ok((art, timings))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pbxproj_build::PbxProject;
-
-    fn sample_target(id: &str, name: &str, ptype: &str) -> ResolvedPbxTarget {
-        ResolvedPbxTarget {
-            id: id.into(),
-            name: name.into(),
-            product_name: name.into(),
-            module_name: name.into(),
-            product_type: ptype.into(),
-            bundle_id: format!("io.xcloom.{name}"),
-            marketing_version: "1.0".into(),
-            current_project_version: "1".into(),
-            deployment_target: "17.0".into(),
-            explicit_deployment_target: Some("17.0".into()),
-            infoplist_file: None,
-            info_plist_properties: plist::Dictionary::new(),
-            generate_infoplist: true,
-            code_sign_entitlements: None,
-            inline_entitlements: None,
-            bridging_header: None,
-            public_headers: Vec::new(),
-            private_headers: Vec::new(),
-            project_headers: Vec::new(),
-            prefix_header: None,
-            modulemap_file: None,
-            sources: Vec::new(),
-            header_search_dirs: Vec::new(),
-            resources: Vec::new(),
-            interface_builder_files: Vec::new(),
-            metal_sources: Vec::new(),
-            icon_bundles: Vec::new(),
-            core_data_models: Vec::new(),
-            core_data_mapping_models: Vec::new(),
-            intent_definitions: Vec::new(),
-            ml_models: Vec::new(),
-            scn_assets: Vec::new(),
-            sprite_atlases: Vec::new(),
-            build_rules: Vec::new(),
-            extra_build_rule_inputs: Vec::new(),
-            copy_files: Vec::new(),
-            legacy_target: None,
-            shell_script_phases: Vec::new(),
-            xcframeworks: Vec::new(),
-            system_frameworks: Vec::new(),
-            system_libraries: Vec::new(),
-            dependency_target_ids: Vec::new(),
-            dep_embed_subdirs: Default::default(),
-            dep_keep_headers: Default::default(),
-            swift_package_products: Vec::new(),
-            build_settings: BTreeMap::new(),
-            settings_diagnostics: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn hybrid_delegation_isolates_exotic_dep_and_rejects_main_or_untrusted() {
-        let app = sample_target("APP", "DemoApp", "com.apple.product-type.application");
-        let exotic = sample_target("EX", "ExoticKit", "com.apple.product-type.framework");
-        let order = vec![&exotic, &app];
-
-        let dep_issue = vec![UnsupportedInput::new(
-            "compiled-resource",
-            Some("ExoticKit"),
-            "Assets/Scene.rcproject",
-        )];
-
-        // Trusted run isolates ExoticKit cleanly.
-        let delegated = find_delegatable_dep_targets(&[&app], &order, &dep_issue, true)
-            .expect("exotic dependency must be delegatable on trusted build");
-        assert!(delegated.contains("EX"));
-        assert!(!delegated.contains("APP"));
-
-        // Untrusted PR MUST refuse delegation (never spawn xcodebuild).
-        assert!(
-            find_delegatable_dep_targets(&[&app], &order, &dep_issue, false).is_none(),
-            "untrusted build must never delegate to xcodebuild"
-        );
-
-        // Main app issue MUST NOT be delegated.
-        let app_issue = vec![UnsupportedInput::new(
-            "compiled-resource",
-            Some("DemoApp"),
-            "Scene.rcproject",
-        )];
-        assert!(find_delegatable_dep_targets(&[&app], &order, &app_issue, true).is_none());
-
-        // Project-level issue (`target: None`) MUST NOT be delegated.
-        let proj_issue = vec![UnsupportedInput::new(
-            "cocoapods",
-            None,
-            "Podfile / Pods/Pods.xcodeproj",
-        )];
-        assert!(find_delegatable_dep_targets(&[&app], &order, &proj_issue, true).is_none());
-
-        let _ = std::mem::size_of::<PbxProject>();
-    }
-
-    #[test]
-    fn hybrid_delegate_cas_key_tracks_static_dep_link_env_headers_xcconfig_and_workspace_args() {
-        let td = tempfile::tempdir().unwrap();
-        let tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
-        let src = td.path().join("repo");
-        let cas = td.path().join("cas");
-        let mc = td.path().join("mc");
-        let hdr_dir = src.join("Headers");
-        let xcf_dir = src.join("Vendor/Foo.xcframework");
-        let icon_dir = src.join("App.icon");
-        let ws_dir = src.join("App.xcworkspace");
-        let xp_dir = src.join("App.xcodeproj");
-        fs::create_dir_all(&hdr_dir).unwrap();
-        fs::create_dir_all(&xcf_dir).unwrap();
-        fs::create_dir_all(&icon_dir).unwrap();
-        fs::create_dir_all(&ws_dir).unwrap();
-        fs::create_dir_all(&xp_dir).unwrap();
-        fs::create_dir_all(&cas).unwrap();
-        fs::create_dir_all(&mc).unwrap();
-
-        fs::write(xp_dir.join("project.pbxproj"), "{}").unwrap();
-        fs::write(
-            ws_dir.join("contents.xcworkspacedata"),
-            "<Workspace version=\"1.0\"><FileRef location=\"group:App.xcodeproj\"/></Workspace>",
-        )
-        .unwrap();
-        fs::write(src.join("Config.xcconfig"), "FOO = 1\n").unwrap();
-        fs::write(hdr_dir.join("A.h"), "int a_v1(void);\n").unwrap();
-        fs::write(xcf_dir.join("Info.plist"), "v1").unwrap();
-        fs::write(icon_dir.join("icon.json"), "{}").unwrap();
-
-        let dep_lib = td.path().join("libStaticDep.a");
-        fs::write(&dep_lib, b"static-lib-v1").unwrap();
-
-        let mut target = sample_target("EX", "ExoticKit", "com.apple.product-type.framework");
-        target.dependency_target_ids.push("STATIC_DEP".into());
-        target.header_search_dirs.push(hdr_dir.clone());
-        target.xcframeworks.push(xcf_dir.clone());
-        target.icon_bundles.push(icon_dir.clone());
-        let local_pkg = src.join("Packages/LocalHelper");
-        fs::create_dir_all(local_pkg.join("Sources/LocalHelper")).unwrap();
-        fs::write(
-            local_pkg.join("Package.swift"),
-            "// swift-tools-version: 5.9\n",
-        )
-        .unwrap();
-        fs::write(
-            local_pkg.join("Sources/LocalHelper/Helper.swift"),
-            "public let v = 1\n",
-        )
-        .unwrap();
-        target
-            .swift_package_products
-            .push(crate::pbxproj_build::PbxSwiftPackageProductDep {
-                product_name: "LocalHelper".into(),
-                package_dir: Some(local_pkg.clone()),
-                remote_url: None,
-                package_identity: Some("localhelper".into()),
-            });
-
-        let proj = PbxProject {
-            source_root: src.clone(),
-            pbxproj_path: xp_dir.join("project.pbxproj"),
-            local_spm_packages: vec![local_pkg.clone()],
-            remote_spm_packages: Vec::new(),
-            targets: vec![target.clone()],
-            unsupported_inputs: Vec::new(),
-            sync_group_roots: Vec::new(),
-            recursive_header_roots: Vec::new(),
-            cocoapods_pods_root: None,
-            available_configurations: Vec::new(),
-        };
-
-        let make_dep = |abi: Option<[u8; 32]>| BuiltDirectTarget {
-            module_name: "StaticDep".into(),
-            product_name: "StaticDep".into(),
-            bundle_id: String::new(),
-            short_version: "1.0".into(),
-            product_type: "com.apple.product-type.library.static".into(),
-            link_path: Some(dep_lib.clone()),
-            unstripped_macho_path: None,
-            swiftmodule_dir: None,
-            swiftmodule_abi_digest: abi,
-            swiftmodule_abi_pruned: false,
-            swift_recompiled_this_build: true,
-            dynamic_export_digest: None,
-            is_mergeable: false,
-            public_header_dirs: Vec::new(),
-            compile_framework_dir: None,
-            modulemap_path: None,
-            framework_bundle: None,
-            appex_bundle: None,
-            resource_bundle: None,
-            bundle_digest: String::new(), // Static libs have empty bundle_digest!
-            explicit_entitlements: None,
-            resolved_xcframeworks: Vec::new(),
-            has_cxx: false,
-            pre_signed: false,
-            embedded_profile_bundle_id: None,
-            hot_entry: None,
-        };
-
-        let key_with = |extra_settings: &BTreeMap<String, String>,
-                        env: &BTreeMap<String, String>,
-                        abi: Option<[u8; 32]>| {
-            let mut built = BTreeMap::new();
-            built.insert("STATIC_DEP".to_string(), make_dep(abi));
-            let stat_cache = StatHashCache::load(&cas);
-            let hdr_cache = Mutex::new(BTreeMap::new());
-            let counters = CasCounters::default();
-            let ctx = DirectBuildCtx {
-                tc: &tc,
-                tc_domain: None,
-                cache_dir: &cas,
-                global_cache_dir: None,
-                shared_module_cache: &mc,
-                session_file: None,
-                sandbox: None,
-                flag_policy: None,
-                stat_cache: &stat_cache,
-                hdr_dir_cache: &hdr_cache,
-                budget: None,
-                pcm_gate: None,
-                counters: &counters,
-                cocoapods_state_digest: None,
-                source_packages_dirs: &[],
-                index_store_path: None,
-                mat_dir: None,
-            };
-            compute_hybrid_delegate_cache_key(
-                &target,
-                &proj,
-                "Debug",
-                "arm64",
-                "17.0",
-                extra_settings,
-                env,
-                Some(&ws_dir),
-                &built,
-                &ctx,
-            )
-            .unwrap()
-        };
-
-        let empty_extra = BTreeMap::new();
-        let env1 = BTreeMap::new();
-        let k1 = key_with(&empty_extra, &env1, Some([1u8; 32]));
-
-        // Changing upstream static library binary bytes (even with bundle_digest == "") MUST change key!
-        fs::write(&dep_lib, b"static-lib-v2-changed").unwrap();
-        let k2 = key_with(&empty_extra, &env1, Some([1u8; 32]));
-        assert_ne!(
-            k1, k2,
-            "static-lib dep binary change must invalidate delegated CAS key"
-        );
-
-        // Changing upstream swiftmodule ABI digest MUST change key!
-        let k3 = key_with(&empty_extra, &env1, Some([2u8; 32]));
-        assert_ne!(k2, k3);
-
-        // Changing script_env MUST change key!
-        let mut env2 = BTreeMap::new();
-        env2.insert("API_ENV".into(), "staging".into());
-        let k4 = key_with(&empty_extra, &env2, Some([2u8; 32]));
-        assert_ne!(k3, k4);
-
-        // Changing .xcconfig MUST change key!
-        fs::write(src.join("Config.xcconfig"), "FOO = 2\n").unwrap();
-        let k5 = key_with(&empty_extra, &env2, Some([2u8; 32]));
-        assert_ne!(k4, k5);
-
-        // Changing header search dir contents MUST change key!
-        fs::write(hdr_dir.join("A.h"), "int a_v2(void);\n").unwrap();
-        let k6 = key_with(&empty_extra, &env2, Some([2u8; 32]));
-        assert_ne!(k5, k6);
-
-        // Changing local SPM package Swift source file MUST invalidate delegated CAS key!
-        fs::write(
-            local_pkg.join("Sources/LocalHelper/Helper.swift"),
-            "public let v = 2\n",
-        )
-        .unwrap();
-        let k7 = key_with(&empty_extra, &env2, Some([2u8; 32]));
-        assert_ne!(
-            k6, k7,
-            "local SPM source mutation must invalidate delegated CAS key"
-        );
-
-        // Changing extra_build_settings MUST invalidate delegated CAS key!
-        let mut extra2 = BTreeMap::new();
-        extra2.insert(
-            "SWIFT_ACTIVE_COMPILATION_CONDITIONS".into(),
-            "FEATURE_X".into(),
-        );
-        let k8 = key_with(&extra2, &env2, Some([2u8; 32]));
-        assert_ne!(
-            k7, k8,
-            "extra_build_settings change must invalidate delegated CAS key"
-        );
-
-        // Two targets sharing the same module_name with distinct IDs MUST get distinct work dirs!
-        let t_a = sample_target("ID_ALPHA", "SharedMod", "com.apple.product-type.framework");
-        let t_b = sample_target("ID_BETA", "SharedMod", "com.apple.product-type.bundle");
-        assert_ne!(
-            delegated_target_work_dir_name(&t_a),
-            delegated_target_work_dir_name(&t_b),
-            "targets with identical module_name and distinct IDs must not collide"
-        );
-
-        // Workspace delegation MUST use `-workspace` + `-scheme` (never `-project` + `-target`)
-        // and forward `extra_build_settings`.
-        let stage = td.path().join("stage");
-        fs::create_dir_all(&stage).unwrap();
-        let sp_dir = td.path().join("SourcePackages");
-        fs::create_dir_all(&sp_dir).unwrap();
-        let ws_args = build_xcodebuild_delegate_args(
-            Some(&ws_dir),
-            &xp_dir,
-            "ExoticKit",
-            "Debug",
-            "iphonesimulator",
-            &stage.join("dd"),
-            "arm64",
-            &stage,
-            Some(&sp_dir),
-            &extra2,
-        )
-        .unwrap();
-        assert_eq!(ws_args[0], "-workspace");
-        assert_eq!(ws_args[2], "-scheme");
-        assert_eq!(ws_args[3], "ExoticKit");
-        assert!(!ws_args.iter().any(|a| a == "-project" || a == "-target"));
-        assert!(
-            ws_args
-                .iter()
-                .any(|a| a == "SWIFT_ACTIVE_COMPILATION_CONDITIONS=FEATURE_X"),
-            "delegation must forward extra_build_settings: {ws_args:?}"
-        );
-        assert!(
-            ws_args
-                .windows(2)
-                .any(|w| w[0] == "-clonedSourcePackagesDirPath"
-                    && w[1] == sp_dir.display().to_string()),
-            "delegation must forward pre-resolved SourcePackages dir: {ws_args:?}"
-        );
-
-        // Standalone `.xcodeproj` delegation MUST NOT combine `-target` with `-derivedDataPath`
-        // (modern Xcode exits 64). Without a shared `.xcscheme`, it synthesizes a clean staging
-        // `Delegate.xcworkspace` + `-scheme <target>`.
-        let stage_proj = td.path().join("stage_proj");
-        fs::create_dir_all(&stage_proj).unwrap();
-        let proj_args = build_xcodebuild_delegate_args(
-            None,
-            &xp_dir,
-            "utmctl",
-            "Debug",
-            "macosx",
-            &stage_proj.join("dd"),
-            "arm64",
-            &stage_proj,
-            None,
-            &empty_extra,
-        )
-        .unwrap();
-        assert_eq!(proj_args[0], "-workspace");
-        assert_eq!(proj_args[2], "-scheme");
-        assert_eq!(proj_args[3], "utmctl");
-        assert!(
-            !proj_args.iter().any(|a| a == "-target"),
-            "standalone .xcodeproj delegation must never pair -target with -derivedDataPath: {proj_args:?}"
-        );
-        assert!(stage_proj
-            .join("Delegate.xcworkspace/xcshareddata/xcschemes/utmctl.xcscheme")
-            .is_file());
-
-        // XML-unsafe characters (`&`, `<`, `"`) in target names must be properly XML-escaped
-        // inside synthesized `Delegate.xcworkspace` scheme files.
-        let stage_amp = td.path().join("stage_amp");
-        fs::create_dir_all(&stage_amp).unwrap();
-        let ws_amp =
-            synthesize_delegate_workspace(None, &xp_dir, "News & Alerts", &stage_amp).unwrap();
-        let scheme_xml =
-            fs::read_to_string(ws_amp.join("xcshareddata/xcschemes/News & Alerts.xcscheme"))
-                .unwrap();
-        assert!(
-            scheme_xml.contains("BlueprintName = \"News &amp; Alerts\""),
-            "expected XML-escaped target name in synthesized scheme:\n{scheme_xml}"
-        );
-    }
+/// Oracle-test-only wrapper over the production [`build_xcodebuild_delegate_args`] helper so T1
+/// real-`xcodebuild` tests can verify synthesized `Delegate.xcworkspace` SwiftPM pinning directly
+/// without bypassing `spm_build`'s fail-closed pre-seeded package gate.
+#[cfg(feature = "oracle-tests")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn oracle_build_xcodebuild_delegate_args(
+    workspace_path: Option<&Path>,
+    root_xcodeproj: &Path,
+    owning_xcodeproj: &Path,
+    target_name: &str,
+    configuration: &str,
+    sdk_name: &str,
+    iso_dd: &Path,
+    arch: &str,
+    stage_dir: &Path,
+    cloned_source_packages_dir: Option<&Path>,
+    extra_build_settings: &BTreeMap<String, String>,
+    confine_root: Option<&Path>,
+    local_spm_packages: &[PathBuf],
+) -> Result<Vec<String>> {
+    build_xcodebuild_delegate_args(
+        workspace_path,
+        root_xcodeproj,
+        owning_xcodeproj,
+        target_name,
+        configuration,
+        sdk_name,
+        iso_dd,
+        arch,
+        stage_dir,
+        cloned_source_packages_dir,
+        extra_build_settings,
+        confine_root,
+        local_spm_packages,
+    )
 }
+
+#[cfg(test)]
+#[path = "hybrid_delegate_tests.rs"]
+mod tests;

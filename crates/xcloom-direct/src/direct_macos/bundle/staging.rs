@@ -12,9 +12,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_car::merge_partial_info_plist;
-#[cfg(test)]
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::direct_macos) struct TwoLayerBuildState {
+    pub(in crate::direct_macos) rel_path: String,
+    pub(in crate::direct_macos) stub_key: String,
+    #[serde(default)]
+    pub(in crate::direct_macos) stub_uuid: String,
+    pub(in crate::direct_macos) code_key: String,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(in crate::direct_macos) struct BundleIncrementalState {
@@ -31,6 +39,8 @@ pub(in crate::direct_macos) struct BundleIncrementalState {
     pub(in crate::direct_macos) post_script_tree_stat: Option<DirTreeStatSig>,
     #[serde(default)]
     pub(in crate::direct_macos) post_script_tree_digest: String,
+    #[serde(default)]
+    pub(in crate::direct_macos) two_layer: Option<TwoLayerBuildState>,
 }
 
 pub(in crate::direct_macos) fn load_bundle_state(state_path: &Path) -> BundleIncrementalState {
@@ -103,8 +113,8 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
     stat_cache: Option<&StatHashCache>,
 ) -> Result<String> {
     let mut h = Sha256::new();
-    h.update(b"xcloom-direct-res-bundle-v4\0");
-    h.update(tc.platform.as_str().as_bytes());
+    h.update(b"xcloom-direct-res-bundle-v6\0");
+    h.update(tc.sdk_target().sdk_platform_name().as_bytes());
     h.update(b"\0");
     h.update(min_os.as_bytes());
     h.update(b"\0");
@@ -128,6 +138,23 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
             .as_bytes(),
     );
     h.update(b"\0");
+    h.update(
+        crate::direct_macos::actool_settings::standalone_icon_behavior_opt(target, tc.platform)
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    h.update(b"\0");
+    let extra_actool_flags =
+        crate::direct_macos::actool_settings::extra_actool_flags_opt_for_developer_dir(
+            target,
+            tc.platform,
+            Some(tc.developer_dir.as_path()),
+        );
+    h.update((extra_actool_flags.len() as u64).to_le_bytes());
+    for flag in &extra_actool_flags {
+        h.update(flag.as_bytes());
+        h.update(b"\0");
+    }
     for k in [
         "ASSETCATALOG_COMPILER_APPICON_NAME",
         "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS",
@@ -139,7 +166,7 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
             target
                 .build_settings
                 .get(k)
-                .map(String::as_str)
+                .map(|s| s.trim())
                 .unwrap_or("")
                 .as_bytes(),
         );
@@ -381,11 +408,6 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
         .collect();
 
     let app_icon = (!catalogs.is_empty()).then(|| resolve_target_app_icon_name(target, &catalogs));
-    let (include_all_app_icons, alternate_app_icon_names) = if !catalogs.is_empty() {
-        resolve_target_alternate_app_icons(target, &catalogs)
-    } else {
-        (false, Vec::new())
-    };
     let accent = target
         .build_settings
         .get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
@@ -398,6 +420,7 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
         .filter(|s| !s.is_empty());
     let asset_optimization = resolve_asset_catalog_optimization(&target.build_settings);
     let gen_swift_asset_syms = target_generates_swift_asset_symbols(target);
+    let gen_swift_asset_sym_exts = target_generates_swift_asset_symbol_extensions(target);
 
     let (
         xcstrings_res,
@@ -423,9 +446,9 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
         let actool_h = (!catalogs.is_empty()).then(|| {
             let catalogs_ref = &catalogs;
             let app_icon_ref = app_icon.as_ref().and_then(|o| o.as_deref());
-            let alt_icons_ref = &alternate_app_icon_names;
             s.spawn(move || {
-                compile_xcassets_actool_cached_with_alternate_icons(
+                compile_target_xcassets_actool_cached(
+                    target,
                     &ActoolRequest {
                         catalogs: catalogs_ref,
                         source_root,
@@ -437,10 +460,9 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
                         device_families,
                         dev_lang,
                         generate_swift_asset_symbols: gen_swift_asset_syms,
+                        generate_swift_asset_symbol_extensions: gen_swift_asset_sym_exts,
                         asset_optimization,
                     },
-                    include_all_app_icons,
-                    alt_icons_ref,
                     ctx,
                 )
             })
@@ -586,7 +608,9 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
                     fs::create_dir_all(&lproj)?;
                     ensure_tree_owner_writable(&lproj);
                     if let Some(fname) = path.file_name() {
-                        clone_or_copy_entry(path, &lproj.join(fname))?;
+                        let dst = lproj.join(fname);
+                        clone_or_copy_entry(path, &dst)?;
+                        normalize_copied_resource_mode(&dst, ctx.tc.platform);
                     }
                 }
             }
@@ -599,6 +623,7 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
                         ensure_tree_owner_writable(&dst);
                     }
                     clone_or_copy_entry(path, &dst)?;
+                    normalize_copied_resource_mode(&dst, ctx.tc.platform);
                 }
             }
         }
@@ -696,4 +721,31 @@ pub(in crate::direct_macos) fn ensure_tree_owner_writable(root: &Path) {
     }
     #[cfg(not(unix))]
     let _ = root;
+}
+
+/// Strip executable bits from copied PNG resources on iOS-family platforms so APFS-cloned git
+/// files with `+x` match Xcode's `CopyPNGFile` non-executable output permissions (`0o644`),
+/// while preserving macOS permissions where `CopyPNGFile` is not active by default.
+fn normalize_copied_resource_mode(path: &Path, platform: ApplePlatform) {
+    if platform == ApplePlatform::MacOs {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            && let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+        {
+            let mode = meta.permissions().mode();
+            if mode & 0o111 != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o111));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

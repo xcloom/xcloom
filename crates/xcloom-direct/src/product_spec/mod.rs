@@ -9,7 +9,10 @@
 //! specifications; a test regenerates the snapshot from the local Xcode and fails when it drifts.
 
 pub mod capability;
+pub mod condition;
 mod kind;
+pub mod live;
+pub mod rule_eval;
 #[rustfmt::skip]
 pub mod snapshot;
 #[rustfmt::skip]
@@ -33,6 +36,8 @@ pub const MODELED_SPEC_KEYS: &[&str] = &[
     "PRODUCT_BINARY_SOURCE_PATH",
     "MESSAGES_APPLICATION_PRODUCT_BINARY_SOURCE_PATH",
     "MESSAGES_APPLICATION_EXTENSION_PRODUCT_BINARY_SOURCE_PATH",
+    "ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR",
+    "ENABLE_ON_DEMAND_RESOURCES",
 ];
 
 /// One product-type record as written in one specification domain.
@@ -63,6 +68,20 @@ impl ResolvedSpec {
             .get(key)
             .map(String::as_str)
             .filter(|v| !v.is_empty())
+    }
+
+    /// Effective value of a modeled `DefaultBuildProperties` key on `platform`, resolving Xcode's
+    /// platform-conditional `$(__IS_NOT_MACOS)` macro (used by `DarwinProductTypes.xcspec` for
+    /// `ENABLE_ON_DEMAND_RESOURCES`).
+    pub fn effective_prop(&self, key: &str, platform: ApplePlatform) -> Option<&str> {
+        match self.get(key)? {
+            "$(__IS_NOT_MACOS)" => Some(if platform == ApplePlatform::MacOs {
+                "NO"
+            } else {
+                "YES"
+            }),
+            other => Some(other),
+        }
     }
 
     /// `InfoPlistAdditions` as Info.plist values (`YES`/`NO` become booleans).

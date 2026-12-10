@@ -4,6 +4,15 @@
 // `XCLOOM_DEVICE_APP_HOT_AGENT_SWIFT`). Every `.dev` surface takes its fonts, fills and
 // animations from here so Reduce Transparency and Reduce Motion are handled in one place.
 
+// MARK: - Stripped entitlements (no UIKit)
+
+/// Entitlements `xcloom preview --entitlements strip` removed from this `.dev` build, as
+/// `bundle: key` lines from the `XCLoomStrippedEntitlements` Info.plist key (empty when none).
+func xcloomStrippedEntitlements(in info: [String: Any]?) -> [String] {
+    let raw = (info?["XCLoomStrippedEntitlements"] as? [Any]) ?? []
+    return raw.compactMap { $0 as? String }.filter { !$0.isEmpty }
+}
+
 // MARK: - Pane geometry (no UIKit; run by the dev_pane_geometry_oracle test on macOS)
 
 /// Where the circle-pin composer rests, in the pin view's coordinates. `pane` is the composer's
@@ -150,8 +159,221 @@ struct XCLoomDevCompareCurtain: Equatable {
         }
     }
 
+    /// Draggable divider handle frame clamped strictly within `safeRegion` (avoiding Dynamic Island,
+    /// notch, home indicator, and landscape sensor housings) and clear of `topClearY`/`bottomClearY`
+    /// chips and control bar whenever room permits, with a minimum 44x44 pt hit target.
+    static func knobFrame(
+        dividerX: CGFloat,
+        safeRegion: CGRect,
+        topClearY: CGFloat,
+        bottomClearY: CGFloat,
+        hitSize: CGFloat = 48
+    ) -> CGRect {
+        let side = max(44, hitSize.isFinite ? hitSize : 48)
+        let half = side / 2
+        let minX = safeRegion.minX
+        let maxX = max(minX, safeRegion.maxX - side)
+        let clampedX = min(max(dividerX - half, minX), maxX)
+        let topBand = max(safeRegion.minY, topClearY.isFinite ? topClearY : safeRegion.minY)
+        let bottomBand = min(safeRegion.maxY, bottomClearY.isFinite ? bottomClearY : safeRegion.maxY)
+        let clampedY: CGFloat
+        if bottomBand - topBand >= side {
+            clampedY = (topBand + bottomBand) / 2 - half
+        } else {
+            let minY = safeRegion.minY
+            let maxY = max(minY, safeRegion.maxY - side)
+            clampedY = min(max(safeRegion.midY - half, minY), maxY)
+        }
+        return CGRect(x: clampedX, y: clampedY, width: side, height: side)
+    }
+
     private static func ramp(_ x: CGFloat) -> CGFloat {
         min(1, max(0, x))
+    }
+}
+
+// MARK: - WCAG contrast & backdrop policy (no UIKit; run by dev_pane_geometry_oracle on macOS)
+
+/// WCAG 2.1 relative-luminance contrast math and verified high-contrast button color pairs for
+/// `.dev` overlay actions (independent of host-app tint colors).
+enum XCLoomDevContrast {
+    struct RGB: Equatable, Sendable {
+        let r: Double
+        let g: Double
+        let b: Double
+    }
+
+    static let minimumAARatio: Double = 4.5
+
+    static func linearize(_ channel: Double) -> Double {
+        let c = min(1, max(0, channel))
+        return c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    static func relativeLuminance(_ rgb: RGB) -> Double {
+        0.2126 * linearize(rgb.r) + 0.7152 * linearize(rgb.g) + 0.0722 * linearize(rgb.b)
+    }
+
+    static func contrastRatio(_ a: RGB, _ b: RGB) -> Double {
+        let l1 = relativeLuminance(a)
+        let l2 = relativeLuminance(b)
+        let lighter = max(l1, l2)
+        let darker = min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Foreground/background sRGB triples for the "Send" action button across Light, Dark, and
+    /// Increased Contrast modes. Every pair exceeds WCAG 2.1 AA 4.5:1 (>= 5.8:1 normal, >= 8.2:1 high).
+    static func sendButtonColors(dark: Bool, highContrast: Bool) -> (fg: RGB, bg: RGB) {
+        let fg = RGB(r: 1.0, g: 1.0, b: 1.0)
+        switch (dark, highContrast) {
+        case (false, false):
+            return (fg, RGB(r: 0.0, g: 88.0 / 255.0, b: 204.0 / 255.0))
+        case (false, true):
+            return (fg, RGB(r: 0.0, g: 61.0 / 255.0, b: 153.0 / 255.0))
+        case (true, false):
+            return (fg, RGB(r: 10.0 / 255.0, g: 95.0 / 255.0, b: 214.0 / 255.0))
+        case (true, true):
+            return (fg, RGB(r: 0.0, g: 71.0 / 255.0, b: 179.0 / 255.0))
+        }
+    }
+
+    /// High-contrast accent ink for symbols/links on floating light or dark cards (>= 4.5:1).
+    static func accentInk(dark: Bool, highContrast: Bool) -> RGB {
+        switch (dark, highContrast) {
+        case (false, false):
+            return RGB(r: 0.0, g: 82.0 / 255.0, b: 196.0 / 255.0)
+        case (false, true):
+            return RGB(r: 0.0, g: 55.0 / 255.0, b: 145.0 / 255.0)
+        case (true, false):
+            return RGB(r: 108.0 / 255.0, g: 184.0 / 255.0, b: 1.0)
+        case (true, true):
+            return RGB(r: 150.0 / 255.0, g: 208.0 / 255.0, b: 1.0)
+        }
+    }
+}
+
+/// Pure sheet & floating-surface backdrop mode decision so AX3 (accessibility text sizes),
+/// Increase Contrast, and Reduce Transparency switch atomically to an opaque surface without
+/// leaving 50%-alpha glass tint ghosting behind full-height sheets.
+enum XCLoomDevBackdropPolicy {
+    enum Mode: String, Equatable, Sendable {
+        case liquidGlass
+        case opaqueGrouped
+    }
+
+    static func sheetMode(
+        usesGlass: Bool,
+        isAccessibilitySize: Bool,
+        isHighContrast: Bool,
+        isReduceTransparency: Bool
+    ) -> Mode {
+        if !usesGlass || isAccessibilitySize || isHighContrast || isReduceTransparency {
+            return .opaqueGrouped
+        }
+        return .liquidGlass
+    }
+
+    /// True when elevated floating surfaces must skip Liquid Glass and fall back to either an
+    /// opaque fill (AX3, High Contrast, Reduce Transparency) or pre-iOS 26 blur material.
+    static func elevatedSurfaceOpaque(
+        usesGlass: Bool,
+        isAccessibilitySize: Bool,
+        isHighContrast: Bool,
+        isReduceTransparency: Bool
+    ) -> Bool {
+        !usesGlass || isAccessibilitySize || isHighContrast || isReduceTransparency
+    }
+}
+
+/// Pure branch-switch error formatter (no UIKit; unit-tested on macOS too).
+/// Condenses multi-line Apple `dyld` / `dlopen` diagnostics and strips host/container filesystem
+/// paths from ANY error string so raw device or Mac paths never leak into overlay UI.
+enum XCLoomDevErrorFormatter {
+    private static let sensitivePathPrefixes = [
+        "/Users/",
+        "/var/",
+        "/private/",
+        "/Library/",
+        "/Applications/",
+        "/Volumes/",
+        "/System/",
+        "CoreSimulator",
+    ]
+
+    /// Extracts the balanced parenthesized reason from the FIRST `tried:` entry in an Apple dyld
+    /// `dlopen(...)` error (e.g. `tried: '/var/.../patch.dylib' (not a mach-o file), '/usr/...' (...)`).
+    static func extractFirstTriedReason(_ text: String) -> String? {
+        guard let triedRange = text.range(of: "tried:") else { return nil }
+        let afterTried = text[triedRange.upperBound...]
+        guard let openIdx = afterTried.firstIndex(of: "(") else { return nil }
+        var depth = 0
+        var idx = openIdx
+        while idx < afterTried.endIndex {
+            let ch = afterTried[idx]
+            if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth -= 1
+                if depth == 0 {
+                    let innerStart = afterTried.index(after: openIdx)
+                    let inner = afterTried[innerStart..<idx]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    return inner.isEmpty ? nil : inner
+                }
+            }
+            idx = afterTried.index(after: idx)
+        }
+        return nil
+    }
+
+    /// Removes host/container path tokens from any diagnostic line before displaying it in UI.
+    static func redactFilesystemPaths(_ text: String) -> String {
+        let tokens = text.split(whereSeparator: { $0.isWhitespace })
+        var kept: [String] = []
+        var redactedAny = false
+        for rawTok in tokens {
+            let tok = String(rawTok)
+            let stripped = tok.trimmingCharacters(in: CharacterSet(charactersIn: "'\"(),:;[]"))
+            let isSensitivePath = sensitivePathPrefixes.contains { prefix in
+                tok.contains(prefix) || stripped.contains(prefix)
+            } || tok.contains("dlopen(")
+            if isSensitivePath {
+                if !redactedAny || kept.last != "<path>" {
+                    kept.append("<path>")
+                }
+                redactedAny = true
+            } else {
+                kept.append(tok)
+            }
+        }
+        let joined = kept.joined(separator: " ")
+        return joined.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func summarizeSwitchFailure(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "Branch patch could not be loaded; push a fresh build from Mac"
+        }
+        if trimmed.contains("dlopen(") || trimmed.contains("tried:") {
+            if let cause = extractFirstTriedReason(trimmed) {
+                let cleanCause = redactFilesystemPaths(cause)
+                if !cleanCause.isEmpty && cleanCause.count <= 96 && cleanCause != "<path>" {
+                    return "Incompatible branch binary (\(cleanCause))"
+                }
+            }
+            return "Incompatible branch binary; push a fresh build from Mac"
+        }
+        let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
+        let clean = redactFilesystemPaths(firstLine)
+        if clean.isEmpty || clean == "<path>" {
+            return "Branch patch could not be loaded; push a fresh build from Mac"
+        }
+        if clean.count > 120 {
+            return String(clean.prefix(117)) + "…"
+        }
+        return clean
     }
 }
 
@@ -1156,9 +1378,10 @@ final class XCLoomDevElevatedSurfaceView: UIVisualEffectView {
         registerForTraitChanges([
             UITraitUserInterfaceStyle.self,
             UITraitAccessibilityContrast.self,
-            UITraitDisplayScale.self
+            UITraitDisplayScale.self,
+            UITraitPreferredContentSizeCategory.self
         ]) { (view: XCLoomDevElevatedSurfaceView, _: UITraitCollection) in
-            view.refreshHairline()
+            view.applyTransparencySetting()
         }
     }
 
@@ -1172,13 +1395,32 @@ final class XCLoomDevElevatedSurfaceView: UIVisualEffectView {
     }
 
     private func applyTransparencySetting() {
-        if let glass = XCLoomDevMaterial.glassEffect(interactive: interactiveGlass, dark: darkSurface) {
+        let reduceTransparency = XCLoomDevMaterial.isReduceTransparencyEffective
+        let highContrast = traitCollection.accessibilityContrast == .high
+        let largeAX = XCLoomDevType.isAccessibilitySize(traitCollection)
+        let forceOpaque = XCLoomDevBackdropPolicy.elevatedSurfaceOpaque(
+            usesGlass: XCLoomDevMaterial.usesGlass,
+            isAccessibilitySize: largeAX,
+            isHighContrast: highContrast,
+            isReduceTransparency: reduceTransparency
+        )
+        if !forceOpaque, let glass = XCLoomDevMaterial.glassEffect(interactive: interactiveGlass, dark: darkSurface) {
             effect = glass
             backing.backgroundColor = .clear
+            backing.isOpaque = false
+            backing.isHidden = true
+        } else if reduceTransparency || highContrast || largeAX {
+            effect = nil
+            backing.isHidden = false
+            backing.isOpaque = true
+            backing.alpha = 1
+            backing.backgroundColor = XCLoomDevMaterial.elevatedFill(dark: darkSurface, opaque: true)
         } else {
-            let opaque = UIAccessibility.isReduceTransparencyEnabled
-            effect = opaque ? nil : UIBlurEffect(style: darkSurface ? .systemThickMaterialDark : .systemThickMaterial)
-            backing.backgroundColor = XCLoomDevMaterial.elevatedFill(dark: darkSurface, opaque: opaque)
+            effect = UIBlurEffect(style: darkSurface ? .systemThickMaterialDark : .systemThickMaterial)
+            backing.isHidden = false
+            backing.isOpaque = false
+            backing.alpha = 1
+            backing.backgroundColor = XCLoomDevMaterial.elevatedFill(dark: darkSurface, opaque: false)
         }
         applyCorners()
         refreshHairline()
@@ -1191,7 +1433,7 @@ final class XCLoomDevElevatedSurfaceView: UIVisualEffectView {
     }
 
     private func applyCorners() {
-        let glass = XCLoomDevMaterial.usesGlass
+        let glass = effect != nil && XCLoomDevMaterial.usesGlass
         layer.cornerRadius = cornerRadius
         // Glass draws its own shape and shadow; clipping would cut the shadow off.
         clipsToBounds = !glass
@@ -1206,9 +1448,9 @@ final class XCLoomDevElevatedSurfaceView: UIVisualEffectView {
     /// only with Increase Contrast.
     private func refreshHairline() {
         let traits = traitCollection
-        let opaque = UIAccessibility.isReduceTransparencyEnabled
+        let opaque = effect == nil || XCLoomDevMaterial.isReduceTransparencyEffective
         let strong = opaque || traits.accessibilityContrast == .high
-        if XCLoomDevMaterial.usesGlass, !strong {
+        if effect != nil, XCLoomDevMaterial.usesGlass, !strong {
             layer.borderWidth = 0
             return
         }
@@ -1219,6 +1461,39 @@ final class XCLoomDevElevatedSurfaceView: UIVisualEffectView {
             layer.borderColor = color.resolvedColor(with: traits).cgColor
         }
         layer.borderWidth = 1 / max(traits.displayScale, 1)
+    }
+}
+
+@MainActor
+extension XCLoomDevContrast {
+    static var sendButtonBackground: UIColor {
+        UIColor { traits in
+            let bg = sendButtonColors(
+                dark: traits.userInterfaceStyle == .dark,
+                highContrast: traits.accessibilityContrast == .high
+            ).bg
+            return UIColor(red: bg.r, green: bg.g, blue: bg.b, alpha: 1)
+        }
+    }
+
+    static var sendButtonForeground: UIColor {
+        UIColor { traits in
+            let fg = sendButtonColors(
+                dark: traits.userInterfaceStyle == .dark,
+                highContrast: traits.accessibilityContrast == .high
+            ).fg
+            return UIColor(red: fg.r, green: fg.g, blue: fg.b, alpha: 1)
+        }
+    }
+
+    static var accentForeground: UIColor {
+        UIColor { traits in
+            let ink = accentInk(
+                dark: traits.userInterfaceStyle == .dark,
+                highContrast: traits.accessibilityContrast == .high
+            )
+            return UIColor(red: ink.r, green: ink.g, blue: ink.b, alpha: 1)
+        }
     }
 }
 
@@ -1236,14 +1511,23 @@ enum XCLoomDevButtonStyle {
         return .gray()
     }
 
-    /// The main action (Send), in the app's tint.
+    /// The main action (Send), configured with `.prominentGlass()` on iOS 26+ (or `.filled()`
+    /// earlier) and WCAG 2.1 AA (>= 4.5:1) base foreground/background colors across Light, Dark,
+    /// and Increased Contrast; UIKit renders opaque fills when Reduce Transparency is active.
     static func prominent() -> UIButton.Configuration {
+        var config: UIButton.Configuration
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            return .prominentGlass()
+            config = .prominentGlass()
+        } else {
+            config = .filled()
         }
+        #else
+        config = .filled()
         #endif
-        return .filled()
+        config.baseBackgroundColor = XCLoomDevContrast.sendButtonBackground
+        config.baseForegroundColor = XCLoomDevContrast.sendButtonForeground
+        return config
     }
 }
 
@@ -1294,9 +1578,28 @@ final class XCLoomDevHitButton: UIButton {
 /// overlay uses comes from here, so Reduce Transparency is decided in one place.
 @MainActor
 enum XCLoomDevMaterial {
+    #if DEBUG
+    /// Optional override used by simulator UI regression harnesses to genuinely exercise the
+    /// Reduce Transparency code path without mutating global simulator accessibility settings.
+    static var debugReduceTransparencyOverride: Bool?
+    #endif
+
+    /// Effective Reduce Transparency state for all `.dev` overlay glass/backdrop decisions.
+    static var isReduceTransparencyEffective: Bool {
+        #if DEBUG
+        if let override = debugReduceTransparencyOverride {
+            return override
+        }
+        if ProcessInfo.processInfo.environment["XCLOOM_DEV_FORCE_REDUCE_TRANSPARENCY"] == "1" {
+            return true
+        }
+        #endif
+        return UIAccessibility.isReduceTransparencyEnabled
+    }
+
     /// Liquid Glass is drawn: iOS 26+ and Reduce Transparency off.
     static var usesGlass: Bool {
-        guard !UIAccessibility.isReduceTransparencyEnabled else { return false }
+        guard !isReduceTransparencyEffective else { return false }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             return true
@@ -1334,7 +1637,7 @@ enum XCLoomDevMaterial {
     /// Material of the idle edge handle: interactive glass on iOS 26+, a chrome blur before, nil
     /// with Reduce Transparency on (the handle then shows its solid fill).
     static func handleEffect() -> UIVisualEffect? {
-        if UIAccessibility.isReduceTransparencyEnabled {
+        if isReduceTransparencyEffective {
             return nil
         }
         if let glass = glassEffect(interactive: true, dark: false) {
@@ -1347,7 +1650,7 @@ enum XCLoomDevMaterial {
     /// loses its refraction and turns gray); the blur and the solid fill fade back.
     static func handleSettledAlpha(dark: Bool) -> CGFloat {
         let m = XCLoomDevOverlayMetrics.self
-        if UIAccessibility.isReduceTransparencyEnabled {
+        if isReduceTransparencyEffective {
             return m.settledAlphaReducedTransparency
         }
         if usesGlass {
@@ -1378,45 +1681,71 @@ enum XCLoomDevMaterial {
         layer.shadowOpacity = usesGlass ? 0 : opacity
     }
 
-    /// Fills of grouped cards inside a sheet. On a glass sheet they are mostly opaque (white in
-    /// light, near black in dark) over the tinted glass, so text keeps its contrast and colours
-    /// behind the sheet cannot make a row look selected; otherwise the grouped system fills.
+    /// True when sheets and grouped cards must use fully opaque fills rather than 50%-alpha glass
+    /// tint (Reduce Transparency, Increase Contrast, accessibility text sizes such as AX3, or pre-iOS 26).
+    static func usesOpaqueSheetSurface(for traits: UITraitCollection) -> Bool {
+        XCLoomDevBackdropPolicy.sheetMode(
+            usesGlass: usesGlass,
+            isAccessibilitySize: XCLoomDevType.isAccessibilitySize(traits),
+            isHighContrast: traits.accessibilityContrast == .high,
+            isReduceTransparency: isReduceTransparencyEffective
+        ) == .opaqueGrouped
+    }
+
+    /// Fills of grouped cards inside a sheet. Fully opaque on AX3, High Contrast, Reduce
+    /// Transparency, and pre-iOS 26 sheets; high-opacity on standard glass sheets.
     static var cardFill: UIColor {
-        guard usesGlass else { return .secondarySystemGroupedBackground }
-        return UIColor { traits in
-            traits.userInterfaceStyle == .dark
+        UIColor { traits in
+            if usesOpaqueSheetSurface(for: traits) {
+                return UIColor.secondarySystemGroupedBackground.resolvedColor(with: traits)
+            }
+            return traits.userInterfaceStyle == .dark
                 ? UIColor(white: 0.14, alpha: 0.82)
                 : UIColor(white: 1, alpha: 0.82)
         }
     }
 
-    /// Tint of a glass sheet: the grouped background, half strength, so saturated app content
-    /// behind the sheet no longer washes through its header and buttons.
+    /// Tint of a standard (non-AX, non-high-contrast) glass sheet.
     static var sheetGlassTint: UIColor {
         UIColor.systemGroupedBackground.withAlphaComponent(0.5)
     }
 
     static var cardPressedFill: UIColor {
-        guard usesGlass else { return .tertiarySystemGroupedBackground }
-        return UIColor { traits in
-            traits.userInterfaceStyle == .dark
+        UIColor { traits in
+            if usesOpaqueSheetSurface(for: traits) {
+                return UIColor.tertiarySystemGroupedBackground.resolvedColor(with: traits)
+            }
+            return traits.userInterfaceStyle == .dark
                 ? UIColor(white: 0.22, alpha: 0.88)
                 : UIColor(white: 0.9, alpha: 0.88)
         }
     }
 
-    /// Sheets and popovers keep the system's Liquid Glass on iOS 26+. With Reduce Transparency on
-    /// (iOS 26.1+) they get an opaque grouped background instead.
-    static func applySheetBackground(to sheet: UISheetPresentationController) {
+    /// Sheets and popovers keep the system's Liquid Glass on standard iOS 26+ configurations; under
+    /// Reduce Transparency, Increase Contrast, or accessibility text sizes (AX3), they switch
+    /// atomically to an opaque grouped background to prevent 50% tint ghosting.
+    static func applySheetBackground(to sheet: UISheetPresentationController, traits: UITraitCollection? = nil) {
+        let effectiveTraits = traits ?? sheet.presentedViewController.traitCollection
+        let opaque = usesOpaqueSheetSurface(for: effectiveTraits)
         #if compiler(>=6.2.1)
-        if #available(iOS 26.1, *), UIAccessibility.isReduceTransparencyEnabled {
-            sheet.backgroundEffect = UIColorEffect(color: .systemGroupedBackground)
+        if #available(iOS 26.1, *) {
+            sheet.backgroundEffect = opaque ? UIColorEffect(color: .systemGroupedBackground) : nil
         }
         #endif
     }
 
-    static func applySheetBackground(to popover: UIPopoverPresentationController) {
-        guard !usesGlass else { return }
+    static func applySheetBackground(to popover: UIPopoverPresentationController, traits: UITraitCollection? = nil) {
+        let effectiveTraits = traits ?? popover.presentedViewController.traitCollection
+        let opaque = usesOpaqueSheetSurface(for: effectiveTraits)
+        guard opaque else {
+            popover.backgroundColor = nil
+            #if compiler(>=6.2.1)
+            if #available(iOS 26.1, *) {
+                popover.backgroundEffect = nil
+            }
+            #endif
+            return
+        }
         popover.backgroundColor = .systemGroupedBackground
         #if compiler(>=6.2.1)
         if #available(iOS 26.1, *) {

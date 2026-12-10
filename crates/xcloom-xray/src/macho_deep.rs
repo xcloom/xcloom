@@ -66,6 +66,13 @@ pub struct MachoBinaryAudit {
     /// What `LC_SYMTAB` still holds, summed over all slices.
     #[serde(default)]
     pub symtab: SymtabBreakdown,
+    /// Load-command and free header-padding layout (minimum-headroom slice for FAT binaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headerpad: Option<xcloom_core::macho::MachoHeaderpadInfo>,
+    /// Reason `headerpad` could not be measured (for example, a universal `!<arch>` static
+    /// archive or a malformed load-command table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headerpad_unavailable_reason: Option<String>,
 }
 
 pub const MH_EXECUTE: u32 = 2;
@@ -658,6 +665,11 @@ pub fn inspect_macho_deep(rel_path: &str, buf: &[u8]) -> Result<MachoBinaryAudit
         parse_slice_64(buf, &mut audit, true)?;
     }
 
+    match xcloom_core::macho::inspect_macho_headerpad(buf) {
+        Ok(hp) => audit.headerpad = Some(hp),
+        Err(err) => audit.headerpad_unavailable_reason = Some(format!("{err:#}")),
+    }
+
     Ok(audit)
 }
 
@@ -754,6 +766,15 @@ mod tests {
 
         let audit = inspect_macho_deep("ShopApp", &slice).unwrap();
         assert_eq!(audit.archs, vec!["arm64"]);
+        let hp = audit.headerpad.expect("headerpad must be populated");
+        assert_eq!(hp.macho_header_bytes, 32);
+        assert_eq!(hp.ncmds, 2);
+        assert_eq!(hp.load_commands_end_offset, 32 + hp.sizeofcmds as u64);
+        assert_eq!(
+            hp.free_headerpad_bytes,
+            hp.first_data_offset
+                .saturating_sub(hp.load_commands_end_offset)
+        );
         assert!(!audit.has_simulator_or_x86_slice);
         assert_eq!(audit.build_versions.len(), 1);
         assert_eq!(

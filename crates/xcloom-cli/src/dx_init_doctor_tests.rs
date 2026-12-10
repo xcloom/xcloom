@@ -611,6 +611,7 @@ fn wave6_dx_init_one_shot_sets_up_git_repo_editors_skills_mcp_and_supports_dry_r
         &base_opts,
         &InitHookArgs {
             dry_run: true,
+            skip_doctor: true,
             ..Default::default()
         },
     )
@@ -629,6 +630,7 @@ fn wave6_dx_init_one_shot_sets_up_git_repo_editors_skills_mcp_and_supports_dry_r
         &base_opts,
         &InitHookArgs {
             repo_skills: true,
+            skip_doctor: true,
             ..Default::default()
         },
     )
@@ -1086,7 +1088,7 @@ fn gate_a_doctor_strict_passes_when_native_sim_bridge_ready_and_orphan_remediati
 fn gate_a_antigravity_cli_flags_notes_telemetry_help_and_incremental_init() {
     use clap::CommandFactory;
 
-    // 1. Telemetry `--help` accurately describes opt-out default (off in CI), never "off by default".
+    // 1. Telemetry `--help` accurately describes opt-in (off by default), never stale "opt-out".
     let cmd = Cli::command();
     let telem_about = cmd
         .find_subcommand("telemetry")
@@ -1094,13 +1096,14 @@ fn gate_a_antigravity_cli_flags_notes_telemetry_help_and_incremental_init() {
         .map(|s| s.to_string())
         .unwrap_or_default();
     assert!(
-        telem_about.contains("opt-out") && telem_about.contains("DO_NOT_TRACK=1"),
-        "telemetry help must state opt-out + DO_NOT_TRACK=1: {telem_about}"
+        telem_about.contains("opt-in")
+            && telem_about.contains("off by default")
+            && telem_about.contains("DO_NOT_TRACK=1"),
+        "telemetry help must state opt-in + off by default + DO_NOT_TRACK=1: {telem_about}"
     );
     assert!(
-        !telem_about.to_ascii_lowercase().contains("off by default")
-            && !telem_about.to_ascii_lowercase().contains("opt-in"),
-        "stale opt-in phrasing in telemetry help: {telem_about}"
+        !telem_about.to_ascii_lowercase().contains("opt-out"),
+        "stale opt-out phrasing in telemetry help: {telem_about}"
     );
 
     // 2. `--antigravity`, `--agy`, `--opencode`, and `--all` parse on both `skill install` and `mcp install`,

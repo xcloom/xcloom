@@ -10,7 +10,7 @@ require "open3"
 class Xcloom < Formula
   desc "Build, preview, hot-reload, sign, verify, and ship Apple-platform apps"
   homepage "https://xcloom.dev"
-  version "0.11.2"
+  version "0.12.0"
   # Core local engine is FSL-1.1-ALv2 (converts to Apache-2.0 after two years);
   # skills/ is Apache-2.0. See docs/licensing.md.
   license :cannot_represent
@@ -41,6 +41,7 @@ class Xcloom < Formula
 
   def install
     bin.install "xcloom"
+    pkgshare.install "runtime" if Dir.exist?("runtime/ios")
     doc.install "NOTICE" if File.exist?("NOTICE")
     prefix.install "LICENSE" if File.exist?("LICENSE")
     prefix.install "LICENSE-FSL-1.1-ALv2" if File.exist?("LICENSE-FSL-1.1-ALv2")

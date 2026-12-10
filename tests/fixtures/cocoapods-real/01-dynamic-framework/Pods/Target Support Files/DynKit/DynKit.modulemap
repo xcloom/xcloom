@@ -1,0 +1,6 @@
+framework module DynKit {
+  umbrella header "DynKit-umbrella.h"
+
+  export *
+  module * { export * }
+}

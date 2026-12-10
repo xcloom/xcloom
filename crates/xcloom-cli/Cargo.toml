@@ -44,11 +44,10 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 shlex.workspace = true
-tar = "0.4"
+tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 # Parse-only: validates Codex `config.toml` and reports spans for textual edits.
-notify.workspace = true
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 xcloom-asc.workspace = true
 xcloom-branches.workspace = true
@@ -77,6 +76,8 @@ tempfile.workspace = true
 # `test-util` adds `tokio::time::pause` for tests that wait out real backoff delays.
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
+# Fixtures assume the host Xcode matches the xcspec table (`test_specs::assume_matched`).
+xcloom-direct = { workspace = true, features = ["test-support"] }
 xcloom-test-support.workspace = true
 
 # Whole-file oracle suites: T1 only (see [features] above).
@@ -131,6 +132,16 @@ path = "tests/direct_release_and_xctest_oracle.rs"
 required-features = ["oracle-tests"]
 
 [[test]]
+name = "direct_release_archive_oracle"
+path = "tests/direct_release_archive_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "direct_xctestplan_cli_oracle"
+path = "tests/direct_xctestplan_cli_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
 name = "clean_room_diagnostics_oracle"
 path = "tests/clean_room_diagnostics_oracle.rs"
 required-features = ["oracle-tests"]
@@ -158,6 +169,11 @@ required-features = ["oracle-tests"]
 [[test]]
 name = "first_edit_after_restore_oracle"
 path = "tests/first_edit_after_restore_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "tunnel_wait_binary"
+path = "tests/tunnel_wait_binary.rs"
 required-features = ["oracle-tests"]
 
 [lints.rust]

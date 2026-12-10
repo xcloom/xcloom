@@ -19,7 +19,7 @@ pub const RELAY_PAIR_GATE_LABEL_V1: &[u8] = b"xcloom-relay-pair-gate-v1";
 /// keys) and the one-way relay pair-gate derived from it cross the relay.
 pub fn generate_pair_secret() -> String {
     let mut buf = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut buf);
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut buf).expect("OS CSPRNG failed");
     B64_URL.encode(buf)
 }
 

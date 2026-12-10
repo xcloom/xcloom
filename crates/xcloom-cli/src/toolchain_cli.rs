@@ -1116,6 +1116,7 @@ pub fn run_mcp_toolchain(args_obj: &Value) -> Result<String> {
 pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
+    use xcloom_test_support::PlistWriteNoSyncExt;
 
     #[test]
     fn host_governance_reads_developer_dir_only_without_overrides() {
@@ -1190,7 +1191,7 @@ pub(crate) mod tests {
             plist::Value::String(build_ver.into()),
         );
         plist::Value::Dictionary(vpl)
-            .to_file_xml(contents.join("version.plist"))
+            .write_xml_nosync(contents.join("version.plist"))
             .unwrap();
 
         let mut ipl = plist::Dictionary::new();
@@ -1203,7 +1204,7 @@ pub(crate) mod tests {
             plist::Value::String(short_ver.into()),
         );
         plist::Value::Dictionary(ipl)
-            .to_file_xml(contents.join("Info.plist"))
+            .write_xml_nosync(contents.join("Info.plist"))
             .unwrap();
 
         let sdk_settings = json!({
@@ -1244,7 +1245,7 @@ pub(crate) mod tests {
             plist::Value::String(sdk_ver.into()),
         );
         plist::Value::Dictionary(sv)
-            .to_file_xml(sys_core.join("SystemVersion.plist"))
+            .write_xml_nosync(sys_core.join("SystemVersion.plist"))
             .unwrap();
 
         if let Some(sver) = swift_iface_ver {
@@ -1805,7 +1806,7 @@ pub(crate) mod tests {
             plist::Value::String("27B100".into()),
         );
         plist::Value::Dictionary(ver)
-            .to_file_xml(app.join("version.plist"))
+            .write_xml_nosync(app.join("version.plist"))
             .unwrap();
 
         let missing = collect_version_governance(None, Some(&apps), None, None, None);

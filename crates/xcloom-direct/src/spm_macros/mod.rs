@@ -66,6 +66,12 @@ pub struct SpmMacroTargetSpec {
     pub module_name: String,
     pub custom_path: Option<String>,
     pub dependencies: Vec<String>,
+    /// Identities (lowercase) of the checked-out packages in this macro's transitive dependency
+    /// closure, its own package included when it is one; local path packages are left out. The
+    /// host-macro cache key hashes only these pins of a `Package.resolved` that pins all of
+    /// them; `None` (closure unknown) or a file missing one of them hashes the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_closure: Option<BTreeSet<String>>,
 }
 
 /// Host-compiled Swift macro executable (or `.wasm` plugin) ready for downstream Apple targets.
@@ -138,24 +144,83 @@ pub fn discover_host_swift_plugin_dirs(
     found
 }
 
-/// Render `-plugin-path <dir>` flags for direct `swiftc` invocations.
+#[cfg(any(test, not(target_os = "macos")))]
+fn is_macho_or_fat_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok((mut f, _)) = xcloom_core::fs_safe::open_bounded_regular_file(&canon, None, None) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok()
+        && matches!(
+            u32::from_be_bytes(magic),
+            0xfeed_face
+                | 0xfeed_facf
+                | 0xcefa_edfe
+                | 0xcffa_edfe
+                | 0xcafe_babe
+                | 0xbeba_feca
+                | 0xcafe_babf
+                | 0xbfba_feca
+        )
+}
+
+/// Locate the sibling `<Platform>.platform/Developer/usr/bin/swift-plugin-server` binary for an
+/// Apple platform host-plugin directory (`<Platform>.platform/Developer/usr/[local/]lib/swift/host/plugins`).
+///
+/// Apple platform macro plugins such as `libAppIntentsMacros.dylib` link `@rpath/libAppIntentSchemas.dylib`
+/// relative to `<Platform>.platform/Developer/usr/bin/swift-plugin-server`
+/// (`@executable_path/../lib/swift/host`). Loading them via `-plugin-path` forces in-process
+/// `dlopen` inside the toolchain's `libSwiftInProcPluginServer.dylib`, which lacks the platform
+/// rpath and fails on `@AppEntity(schema:)` / `@AppEnum(schema:)` / `@AppIntent(schema:)`.
+fn platform_plugin_server_for(dir: &Path) -> Option<PathBuf> {
+    let plat_dir = dir
+        .ancestors()
+        .find(|a| a.extension().and_then(|e| e.to_str()) == Some("platform"))?;
+    let plat_usr = plat_dir.join("Developer/usr");
+    if !dir.starts_with(&plat_usr) {
+        return None;
+    }
+    let server = plat_usr.join("bin/swift-plugin-server");
+    if !server.is_file() {
+        return None;
+    }
+    if dir.to_string_lossy().contains('#') || server.to_string_lossy().contains('#') {
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if is_macho_or_fat_binary(&server) {
+        return None;
+    }
+    Some(server)
+}
+
+/// Render `-plugin-path <dir>` (or `-external-plugin-path <dir>#<server>` for Apple platform
+/// plugin directories with a sibling `swift-plugin-server`) flags for direct `swiftc` invocations.
 pub fn swiftc_host_plugin_args(plugin_dirs: &[PathBuf]) -> Vec<String> {
     let mut args = Vec::with_capacity(plugin_dirs.len() * 2);
     for dir in plugin_dirs {
-        args.push("-plugin-path".to_string());
-        args.push(dir.display().to_string());
+        if let Some(server) = platform_plugin_server_for(dir) {
+            args.push("-external-plugin-path".to_string());
+            args.push(format!("{}#{}", dir.display(), server.display()));
+        } else {
+            args.push("-plugin-path".to_string());
+            args.push(dir.display().to_string());
+        }
     }
     args
 }
 
-/// Render `-Xswiftc -plugin-path -Xswiftc <dir>` flags for `swift build` invocations.
+/// Render `-Xswiftc` host-plugin flags for `swift build` invocations.
 pub fn spm_cli_host_plugin_args(plugin_dirs: &[PathBuf]) -> Vec<String> {
-    let mut args = Vec::with_capacity(plugin_dirs.len() * 4);
-    for dir in plugin_dirs {
+    let raw = swiftc_host_plugin_args(plugin_dirs);
+    let mut args = Vec::with_capacity(raw.len() * 2);
+    for tok in raw {
         args.push("-Xswiftc".to_string());
-        args.push("-plugin-path".to_string());
-        args.push("-Xswiftc".to_string());
-        args.push(dir.display().to_string());
+        args.push(tok);
     }
     args
 }
@@ -326,23 +391,34 @@ pub fn list_confined_spm_manifests_in_dir(
     Ok(out)
 }
 
-/// Read `<pkg_dir>/Package.swift` (or highest `Package@swift-*.swift` if `Package.swift` is absent)
-/// while enforcing strict path, non-symlink, and `2 MiB` confinement across ALL manifests in `pkg_dir`.
-pub fn read_confined_package_swift(pkg_dir: &Path, confine_root: &Path) -> Result<String> {
+/// Read the active SwiftPM manifest selected by
+/// [`crate::spm_graph::select_active_package_swift_file_for_version`] while enforcing strict path,
+/// non-symlink, and `2 MiB` confinement across ALL manifests in `pkg_dir`.
+pub fn read_confined_package_swift(
+    pkg_dir: &Path,
+    confine_root: &Path,
+    swift_version: Option<&str>,
+) -> Result<String> {
     let manifests = list_confined_spm_manifests_in_dir(pkg_dir, confine_root)?;
     if manifests.is_empty() {
         bail!("Package.swift not found in {}", pkg_dir.display());
     }
-    // Prefer newest `Package@swift-*.swift` when present (matching SwiftPM's version-specific selection),
-    // falling back to `Package.swift`.
-    if let Some((_, versioned_raw)) = manifests.iter().rev().find(|(p, _)| {
-        p.file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| !n.eq_ignore_ascii_case("Package.swift"))
-    }) {
-        return Ok(versioned_raw.clone());
+    let selected =
+        crate::spm_graph::select_active_package_swift_file_for_version(pkg_dir, swift_version);
+    if let Some(sel_name) = selected.file_name().and_then(|s| s.to_str())
+        && let Some((_, raw)) = manifests.iter().find(|(p, _)| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(sel_name))
+        })
+    {
+        return Ok(raw.clone());
     }
-    Ok(manifests.into_iter().next().unwrap().1)
+    bail!(
+        "selected SwiftPM manifest '{}' not found in {}",
+        selected.display(),
+        pkg_dir.display()
+    )
 }
 
 fn is_safe_macho_rpath_token(tok: &str) -> bool {
@@ -799,6 +875,7 @@ pub fn detect_spm_macro_targets_from_dump_json(
             module_name: c99_identifier(name),
             custom_path,
             dependencies: deps,
+            pin_closure: None,
         });
     }
     out
@@ -835,6 +912,7 @@ pub fn detect_spm_macro_targets_from_manifest_str(
             module_name: c99_identifier(&name),
             custom_path,
             dependencies: deps,
+            pin_closure: None,
         });
     }
     out
@@ -1008,9 +1086,55 @@ fn is_host_macro_source_file(p: &Path) -> bool {
     )
 }
 
+/// Feed a `Package.resolved` file into a host-macro key. With a known `pin_closure` and a file
+/// that parses and pins every package of the closure, only those pins are hashed, so bumping an
+/// unrelated app dependency keeps the cached plugin. Otherwise the whole file is hashed: a pin
+/// the key leaves out could change the macro, and a closure package the file does not pin under
+/// that identity means the narrowed key could miss the pin that actually resolves it.
+fn hash_package_resolved_for_macro(
+    tag: &[u8],
+    bytes: &[u8],
+    pin_closure: Option<&BTreeSet<String>>,
+    hasher: &mut Sha256,
+) {
+    let narrowed = pin_closure.and_then(|closure| {
+        let raw = std::str::from_utf8(bytes).ok()?;
+        let mut pins = parse_package_resolved_str(raw).ok()?;
+        pins.retain(|p| closure.contains(&p.identity));
+        let pinned: BTreeSet<&str> = pins.iter().map(|p| p.identity.as_str()).collect();
+        if closure.iter().any(|id| !pinned.contains(id.as_str())) {
+            return None;
+        }
+        pins.sort_by(|a, b| a.identity.cmp(&b.identity));
+        Some(pins)
+    });
+    let Some(pins) = narrowed else {
+        hasher.update(tag);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+        return;
+    };
+    hasher.update(b"RPINS\0");
+    hasher.update(tag);
+    for p in pins {
+        for field in [
+            p.identity.as_str(),
+            p.location.as_str(),
+            p.revision.as_str(),
+            p.version.as_deref().unwrap_or(""),
+            p.branch.as_deref().unwrap_or(""),
+            p.kind.as_str(),
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+    }
+}
+
 fn hash_spm_package_manifests_and_sources(
     pkg_dir: &Path,
     extra_src_dir: Option<&Path>,
+    pin_closure: Option<&BTreeSet<String>>,
     hasher: &mut Sha256,
 ) -> Vec<PathBuf> {
     let mut local_deps = Vec::new();
@@ -1031,11 +1155,8 @@ fn hash_spm_package_manifests_and_sources(
             }
         }
     }
-    let resolved_p = pkg_dir.join("Package.resolved");
-    if let Ok(bytes) = fs::read(&resolved_p) {
-        hasher.update(b"R:Package.resolved\0");
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+    if let Ok(bytes) = fs::read(pkg_dir.join("Package.resolved")) {
+        hash_package_resolved_for_macro(b"R:Package.resolved\0", &bytes, pin_closure, hasher);
     }
     let sources_root = pkg_dir.join("Sources");
     if sources_root.is_dir() {
@@ -1062,10 +1183,12 @@ pub struct HostMacroHashContext<'a> {
 }
 
 /// Compute a deterministic full 32-byte (64-hex) content hash for
-/// `<cache_dir>/host-macros/<pkg_hash>` covering `Package*.swift`, `Package.resolved`, all helper
-/// target Swift/C sources under `Sources/`, transitive local `.package(path: ...)` dependencies,
-/// build configuration, host Swift version, optional root workspace `Package.resolved`, and host
-/// macOS SDK build version.
+/// `<cache_dir>/host-macros/<pkg_hash>` covering `Package*.swift`, the `Package.resolved` pins of
+/// the macro's dependency closure (`SpmMacroTargetSpec::pin_closure`; the whole file when the
+/// closure is unknown or the file does not pin all of it), all helper target Swift/C sources
+/// under `Sources/`, transitive local
+/// `.package(path: ...)` dependencies, build configuration, host Swift version, the same pins of
+/// an optional root workspace `Package.resolved`, and host macOS SDK build version.
 pub fn compute_host_macro_pkg_hash_with_context(
     spec: &SpmMacroTargetSpec,
     swift_version: Option<&str>,
@@ -1098,9 +1221,11 @@ pub fn compute_host_macro_pkg_hash_with_context(
     visited.insert(root_canon.clone());
     let mut queue: Vec<(PathBuf, usize)> = Vec::new();
 
+    let pin_closure = spec.pin_closure.as_ref();
     let initial_locals = hash_spm_package_manifests_and_sources(
         &spec.package_dir,
         custom_src.as_deref(),
+        pin_closure,
         &mut hasher,
     );
     if let Some(ws_resolved) = hash_ctx.workspace_package_resolved {
@@ -1111,9 +1236,7 @@ pub fn compute_host_macro_pkg_hash_with_context(
             .map(|(a, b)| a == b)
             .unwrap_or_else(|| ws_resolved == local_resolved);
         if !same_file && let Ok(bytes) = fs::read(ws_resolved) {
-            hasher.update(b"WS_RESOLVED\0");
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
+            hash_package_resolved_for_macro(b"WS_RESOLVED\0", &bytes, pin_closure, &mut hasher);
         }
     }
     for lp in initial_locals {
@@ -1135,7 +1258,8 @@ pub fn compute_host_macro_pkg_hash_with_context(
             hasher.update(leaf.as_bytes());
         }
         hasher.update(b"\0");
-        let next_locals = hash_spm_package_manifests_and_sources(&dep_dir, None, &mut hasher);
+        let next_locals =
+            hash_spm_package_manifests_and_sources(&dep_dir, None, pin_closure, &mut hasher);
         for lp in next_locals {
             let canon = fs::canonicalize(&lp).unwrap_or(lp);
             if visited.insert(canon.clone()) {
@@ -1294,21 +1418,12 @@ fn host_macro_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-#[cfg(unix)]
 pub(crate) struct HostMacroFlockGuard {
-    file: fs::File,
+    _lock: xcloom_core::fs_safe::LockedFile,
 }
 
-#[cfg(unix)]
 impl HostMacroFlockGuard {
     pub(crate) fn lock(lock_path: &Path) -> Result<Self> {
-        use std::ffi::c_int;
-        use std::os::unix::io::AsRawFd;
-        unsafe extern "C" {
-            fn flock(fd: c_int, operation: c_int) -> c_int;
-        }
-        const LOCK_EX: c_int = 2;
-
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1319,31 +1434,9 @@ impl HostMacroFlockGuard {
             .truncate(false)
             .open(lock_path)
             .with_context(|| format!("opening host macro lock {}", lock_path.display()))?;
-        loop {
-            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-            if rc == 0 {
-                return Ok(Self { file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err).with_context(|| {
-                    format!("acquiring flock(LOCK_EX) on {}", lock_path.display())
-                });
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for HostMacroFlockGuard {
-    fn drop(&mut self) {
-        use std::ffi::c_int;
-        use std::os::unix::io::AsRawFd;
-        unsafe extern "C" {
-            fn flock(fd: c_int, operation: c_int) -> c_int;
-        }
-        const LOCK_UN: c_int = 8;
-        let _ = unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
+        let lock = xcloom_core::fs_safe::LockedFile::lock_exclusive(file)
+            .with_context(|| format!("acquiring exclusive lock on {}", lock_path.display()))?;
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -1463,7 +1556,7 @@ pub fn build_host_macro_package_cli_args(
 /// Find a library product in `pkg_dir/Package.swift` whose targets depend on `macro_target`,
 /// allowing SwiftPM to link `<macro_target>-tool` without building unrelated test/executable targets.
 fn find_enclosing_macro_library_product(pkg_dir: &Path, macro_target: &str) -> Option<String> {
-    let raw = read_confined_package_swift(pkg_dir, pkg_dir).ok()?;
+    let raw = read_confined_package_swift(pkg_dir, pkg_dir, None).ok()?;
     let clean = strip_swift_comments(&raw);
     let quoted_macro = format!("\"{macro_target}\"");
 
@@ -1563,7 +1656,6 @@ pub fn compile_host_macro_target_with_context(
         return compiled_macro_from_path(spec, existing);
     }
 
-    #[cfg(unix)]
     let _flock_guard =
         HostMacroFlockGuard::lock(&host_macros_root.join(format!(".{pkg_hash}.lock")))?;
 

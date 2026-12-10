@@ -1,0 +1,8 @@
+date: 2026-12-09T21:55:53Z
+xcloom: xcloom 0.11.2 (d4a3f57e15b7)
+commit: d4a3f57e15b772b0b858579adf038c9bc084e7fb
+xcode: Xcode 27.2 (27B52)
+host_model: Mac15,14
+macos: 26.6.2
+platform: ios-simulator (arm64, Debug, --engine direct --hot-ready)
+simulators_booted: 0

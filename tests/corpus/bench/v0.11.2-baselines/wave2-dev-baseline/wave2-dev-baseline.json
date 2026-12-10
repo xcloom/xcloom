@@ -1,0 +1,1307 @@
+{
+  "schema": 1,
+  "audit_date": "2026-12-08",
+  "timestamp_utc": "2026-12-08T19:02:10Z",
+  "xcloom_version": "xcloom 0.11.2 (1a0c0155d73a)",
+  "xcode": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "scope": "12 distinct cleanly built Wave 2 open-source iOS apps (9 Direct Engine + 3 non-debug-dylib xcodebuild controls; 10 pinned in tests/corpus/corpus.json plus 2 auxiliary .dev-runtime probe fixtures flex and flappy-fly-bird) at xcloom 0.11.2 (1a0c0155d73a, iphonesimulator .dev checks prior to 80ab1ec7), plus paired Amperfy ENABLE_DEBUG_DYLIB=YES vs NO control (headerpad re-measured 2026-12-09 via otool -hv/Mach-O parse) and 3 iphoneos Direct .appex-embedding builds",
+  "c3_entry_point_matrix": {
+    "total_apps": 12,
+    "defines_main_count": 12,
+    "lc_main_present_count": 12,
+    "non_empty_rpath_count": 12,
+    "has_restrict_segment_hits": [],
+    "uses_lc_unixthread_hits": [],
+    "undefined_mh_execute_header_hits": [],
+    "undefined_nsgetmachexecuteheader_hits": [],
+    "undefined_dyld_get_image_header_hits": [
+      "flex",
+      "yattee"
+    ],
+    "entry_point_distribution": {
+      "uikit_swift_@main_appdelegate": 2,
+      "swiftui_@main": 8,
+      "uikit_appdelegate": 1,
+      "uikit_scenedelegate": 1
+    }
+  },
+  "c1_resource_routing_matrix": {
+    "total_apps": 12,
+    "has_assets_car": 11,
+    "has_lproj": 7,
+    "has_storyboardc_or_nib": 4,
+    "has_momd_coredata": 1,
+    "has_sks_spritekit": 1,
+    "has_spm_resource_bundles_apps": 5,
+    "total_spm_resource_bundles": 16,
+    "spm_bundle_apps": {
+      "amperfy": [
+        "MarqueeLabel_MarqueeLabel.bundle"
+      ],
+      "audiokit-cookbook": [
+        "AudioKitUI_AudioKitUI.bundle",
+        "AudioKit_AudioKit.bundle",
+        "CookbookCommon_CookbookCommon.bundle",
+        "STKAudioKit_Stk.bundle",
+        "Tonic_Tonic.bundle",
+        "Waveform_Waveform.bundle"
+      ],
+      "icysky": [
+        "Features_DesignSystem.bundle"
+      ],
+      "pocketdex": [
+        "PokeBattleKit_PokeBattleKit.bundle"
+      ],
+      "runestone": [
+        "Runestone_Runestone.bundle",
+        "Themes_RunestoneOneDarkTheme.bundle",
+        "Themes_RunestoneTomorrowNightTheme.bundle",
+        "Themes_RunestoneTomorrowTheme.bundle",
+        "TreeSitterLanguages_TreeSitterJavaScriptQueries.bundle",
+        "TreeSitterLanguages_TreeSitterMarkdownInlineQueries.bundle",
+        "TreeSitterLanguages_TreeSitterMarkdownQueries.bundle"
+      ]
+    },
+    "apps_with_nested_appex": {
+      "anishelf": [
+        "PlugIns/AniShelfWidgets.appex",
+        "PlugIns/AiringNotificationContent.appex"
+      ],
+      "pathtracker": [
+        "PlugIns/WaytraceLiveActivity.appex"
+      ],
+      "yattee": [
+        "PlugIns/YatteeShareExtension.appex"
+      ]
+    }
+  },
+  "dev_packaging_summary": {
+    "strip_mode_pass_count": 12,
+    "apple_codesign_pass_count": 12,
+    "xcloom_sign_verify_pass_count": 12,
+    "minos_bumped_to_17_apps": [
+      "audiokit-cookbook (16.6 -> 17.0)",
+      "flappy-fly-bird (15.0 -> 17.0)",
+      "flex (15.0 -> 17.0)",
+      "runestone (15.2 -> 17.0)"
+    ],
+    "cgbi_pngcrush_probe_apps_passed": 10,
+    "cgbi_pngcrush_probe_icons_badged": 20,
+    "iphoneos_direct_appex_embedding_pass_count": 3
+  },
+  "debug_dylib_stub_observation": {
+    "app": "amperfy",
+    "github_slug": "BLeeEZ/amperfy",
+    "commit": "dd74c681e812caa73802b6092f4b786b1bb38b3c",
+    "enable_debug_dylib_yes": {
+      "extra_settings": [
+        "ARCHS=arm64",
+        "ONLY_ACTIVE_ARCH=YES",
+        "ENABLE_DEBUG_DYLIB=YES"
+      ],
+      "macho_headerpad": {
+        "macho_header_bytes": 32,
+        "ncmds": 23,
+        "sizeofcmds": 2280,
+        "load_commands_end_offset": 2312,
+        "first_sect_offset": 2344,
+        "first_data_offset": 2344,
+        "free_headerpad_bytes": 32
+      },
+      "defines_main": false,
+      "lc_main_present": true,
+      "undefined_dyld_get_image_header": true,
+      "non_system_dylibs": [
+        "@rpath/Amperfy.debug.dylib"
+      ],
+      "dev_auto_mode_ok": false,
+      "dev_strip_mode_ok": false,
+      "failure_reason": "insufficient Mach-O header padding to inject LC_LOAD_DYLIB into thin Xcode preview stub executable"
+    },
+    "enable_debug_dylib_no": {
+      "extra_settings": [
+        "ARCHS=arm64",
+        "ONLY_ACTIVE_ARCH=YES",
+        "ENABLE_DEBUG_DYLIB=NO"
+      ],
+      "macho_headerpad": {
+        "macho_header_bytes": 32,
+        "ncmds": 75,
+        "sizeofcmds": 9176,
+        "load_commands_end_offset": 9208,
+        "first_sect_offset": 9464,
+        "first_data_offset": 9464,
+        "free_headerpad_bytes": 256
+      },
+      "defines_main": true,
+      "lc_main_present": true,
+      "undefined_dyld_get_image_header": false,
+      "dev_auto_mode_ok": true,
+      "dev_strip_mode_ok": true,
+      "dev_apple_codesign_ok": true
+    },
+    "post_audit_remediation": "Fixed in 80ab1ec7 (preview detects linked @rpath/<Exec>.debug.dylib and injects runtime dylibs into the companion debug dylib; check_device_installability fails closed on PLATFORM_IOSSIMULATOR slices).",
+    "headerpad_remeasured_date": "2026-12-09"
+  },
+  "iphoneos_direct_verifications": [
+    {
+      "id": "anishelf",
+      "github_slug": "samuelhe52/AniShelf",
+      "commit": "4de48e8bb5244b2863ce0fa8504ae5c831cbaca4",
+      "engine": "direct",
+      "macho_platform": "2",
+      "nested_appex": [
+        "PlugIns/AniShelfWidgets.appex",
+        "PlugIns/AiringNotificationContent.appex"
+      ],
+      "nested_watch": [],
+      "loose_cgbi_png_count": 2,
+      "auto_mode_fail_closed_entitlement_loss": true,
+      "strip_mode_ok": true,
+      "dev_apple_codesign_ok": true,
+      "dev_xcloom_sign_verify_ok": true,
+      "badged_png_count": 2,
+      "invalid_pngs_after_badge_count": 0,
+      "ipa_ok": true,
+      "ipa_bytes": 39218348
+    },
+    {
+      "id": "pathtracker",
+      "github_slug": "lxyeternal/PathTracker",
+      "commit": "2c6cffd3c0a3ba02477447ae4794fdd1fecaa39a",
+      "engine": "direct",
+      "macho_platform": "2",
+      "nested_appex": [
+        "PlugIns/WaytraceLiveActivity.appex"
+      ],
+      "nested_watch": [
+        "Watch/WaytraceWatch.app"
+      ],
+      "loose_cgbi_png_count": 0,
+      "auto_mode_fail_closed_entitlement_loss": true,
+      "strip_mode_ok": true,
+      "dev_apple_codesign_ok": true,
+      "dev_xcloom_sign_verify_ok": true,
+      "badged_png_count": 2,
+      "invalid_pngs_after_badge_count": 0,
+      "ipa_ok": true,
+      "ipa_bytes": 47590651
+    },
+    {
+      "id": "yattee",
+      "github_slug": "yattee/yattee",
+      "commit": "10ea2798eee437b70cb4670a0d1ec2763d52596b",
+      "engine": "direct",
+      "macho_platform": "2",
+      "nested_appex": [
+        "PlugIns/YatteeShareExtension.appex"
+      ],
+      "nested_watch": [],
+      "loose_cgbi_png_count": 2,
+      "auto_mode_fail_closed_entitlement_loss": true,
+      "strip_mode_ok": true,
+      "dev_apple_codesign_ok": true,
+      "dev_xcloom_sign_verify_ok": true,
+      "badged_png_count": 10,
+      "invalid_pngs_after_badge_count": 0,
+      "ipa_ok": true,
+      "ipa_bytes": 46809305
+    }
+  ],
+  "apps": [
+    {
+      "id": "amperfy",
+      "github_slug": "BLeeEZ/amperfy",
+      "commit": "dd74c681e812caa73802b6092f4b786b1bb38b3c",
+      "scheme": "Amperfy",
+      "arch_tags": [
+        "UIKit/SwiftUI",
+        "CoreData",
+        "CarPlay",
+        "Intents",
+        "Storyboard"
+      ],
+      "build_source": "xcodebuild",
+      "build_flags": [
+        "ARCHS=arm64",
+        "ONLY_ACTIVE_ARCH=YES",
+        "ENABLE_DEBUG_DYLIB=NO"
+      ],
+      "app_bundle_name": "Amperfy.app",
+      "app_file_count": 172,
+      "app_size_bytes": 145781177,
+      "bundle_id": "de.familie-zimba.amperfy-music",
+      "minimum_os_version": "26.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 8,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 6,
+        "macho_platform": "7",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 97860056,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "Base.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "LaunchScreen.storyboardc",
+          "Base.lproj/Main.storyboardc"
+        ],
+        "nib_count": 21,
+        "momd_count": 2,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "MarqueeLabel_MarqueeLabel.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "de.familie-zimba.amperfy-music.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 119546990,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "anishelf",
+      "github_slug": "samuelhe52/AniShelf",
+      "commit": "4de48e8bb5244b2863ce0fa8504ae5c831cbaca4",
+      "scheme": "MyAnimeList",
+      "arch_tags": [
+        "SwiftData",
+        "SwiftUI",
+        "xcstrings",
+        "SPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "AniShelf.app",
+      "app_file_count": 27,
+      "app_size_bytes": 103884560,
+      "bundle_id": "com.samuelhe.MyAnimeList",
+      "minimum_os_version": "26.0",
+      "nested_appex": [
+        "PlugIns/AniShelfWidgets.appex",
+        "PlugIns/AiringNotificationContent.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 16327128,
+        "lproj_count": 3,
+        "lproj_sample": [
+          "en.lproj",
+          "ja.lproj",
+          "zh-Hans.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 4,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.samuelhe.MyAnimeList.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 39190986,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "audiokit-cookbook",
+      "github_slug": "AudioKit/Cookbook",
+      "commit": "c37d41daedf161b47315b7ae24b07f41213b73be",
+      "scheme": "Cookbook",
+      "arch_tags": [
+        "AudioKit",
+        "DSP",
+        "SwiftUI",
+        "xcworkspace",
+        "SPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "Cookbook.app",
+      "app_file_count": 130,
+      "app_size_bytes": 43680446,
+      "bundle_id": "com.audiokitpro.Cookbook9W69ZP8S5F",
+      "minimum_os_version": "16.6",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "16.6",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 2659488,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "Base.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "AudioKitUI_AudioKitUI.bundle",
+          "AudioKit_AudioKit.bundle",
+          "CookbookCommon_CookbookCommon.bundle",
+          "STKAudioKit_Stk.bundle",
+          "Tonic_Tonic.bundle",
+          "Waveform_Waveform.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.audiokitpro.Cookbook9W69ZP8S5F.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "16.6",
+        "dev_minimum_os_version": "17.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 23252668,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "flappy-fly-bird",
+      "github_slug": "eleev/flappy-fly-bird",
+      "commit": "488f4ec23d9137c87a81e8d223e57454a70c1183",
+      "scheme": "FlappyFlyBird",
+      "arch_tags": [
+        "SpriteKit",
+        "GameplayKit",
+        "UIKit",
+        "Storyboard"
+      ],
+      "build_source": "xcodebuild",
+      "build_flags": [
+        "ARCHS=arm64",
+        "ONLY_ACTIVE_ARCH=YES",
+        "IPHONEOS_DEPLOYMENT_TARGET=15.0",
+        "ENABLE_DEBUG_DYLIB=NO"
+      ],
+      "app_bundle_name": "FlappyFlyBird.app",
+      "app_file_count": 56,
+      "app_size_bytes": 3670652,
+      "bundle_id": "eleev.astemir.io.flappy-fly-bird",
+      "minimum_os_version": "15.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_appdelegate",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "15.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 1089016,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "Base.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 2,
+        "storyboardc_names": [
+          "Base.lproj/Main.storyboardc",
+          "Base.lproj/LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 19,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "eleev.astemir.io.flappy-fly-bird.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.0",
+        "dev_minimum_os_version": "17.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 3856318,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "flex",
+      "github_slug": "Flipboard/FLEX",
+      "commit": "dac6130e0c7aca0bbf7ff8c0b57ba284776bfdff",
+      "scheme": "FLEXample",
+      "arch_tags": [
+        "ObjC-main.m",
+        "UIKit",
+        "Storyboard",
+        "SPM"
+      ],
+      "build_source": "xcodebuild",
+      "build_flags": [
+        "ARCHS=arm64",
+        "ONLY_ACTIVE_ARCH=YES",
+        "IPHONEOS_DEPLOYMENT_TARGET=15.0",
+        "ENABLE_DEBUG_DYLIB=NO"
+      ],
+      "app_bundle_name": "FLEXample.app",
+      "app_file_count": 12,
+      "app_size_bytes": 14343754,
+      "bundle_id": "com.flipboard.flex.FLEXample",
+      "minimum_os_version": "15.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": true,
+        "entry_point_kind": "uikit_scenedelegate",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@loader_path",
+          "<BUILD_PRODUCTS_DIR>/PackageFrameworks",
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "15.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": false,
+        "assets_car_bytes": 0,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "Base.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 1,
+        "storyboardc_names": [
+          "Base.lproj/LaunchScreen.storyboardc"
+        ],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 0,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.flipboard.flex.FLEXample.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.0",
+        "dev_minimum_os_version": "17.0",
+        "badged_png_count": 0,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 11658359,
+        "cgbi_badge_probe": null
+      }
+    },
+    {
+      "id": "icysky",
+      "github_slug": "Dimillian/IcySky",
+      "commit": "03560c6a30277175ea91a6bfc63b50380542017c",
+      "scheme": "IcySky",
+      "arch_tags": [
+        "SwiftUI",
+        "@main",
+        "SwiftConcurrency",
+        "SPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "IcySky.app",
+      "app_file_count": 13,
+      "app_size_bytes": 53769082,
+      "bundle_id": "com.thomasricouard.GlowSky",
+      "minimum_os_version": "26.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 1711288,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Features_DesignSystem.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.thomasricouard.GlowSky.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 16784504,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "pathtracker",
+      "github_slug": "lxyeternal/PathTracker",
+      "commit": "2c6cffd3c0a3ba02477447ae4794fdd1fecaa39a",
+      "scheme": "RecordPath",
+      "arch_tags": [
+        "SwiftData",
+        "SwiftUI",
+        "xcstrings",
+        "Widgets",
+        "Watch"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "RecordPath.app",
+      "app_file_count": 433,
+      "app_size_bytes": 93474388,
+      "bundle_id": "com.honywen.waytrace",
+      "minimum_os_version": "26.0",
+      "nested_appex": [
+        "PlugIns/WaytraceLiveActivity.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 2387712,
+        "lproj_count": 4,
+        "lproj_sample": [
+          "en.lproj",
+          "ja.lproj",
+          "zh-Hans.lproj",
+          "zh-Hant.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 8,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.honywen.waytrace.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 44813816,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "pocketdex",
+      "github_slug": "brillcp/PocketDex",
+      "commit": "c2e77c41ca9f27f19e2cefecdc967a829f6886e5",
+      "scheme": "PokedexUI",
+      "arch_tags": [
+        "SwiftData",
+        "SwiftUI",
+        "@main",
+        "SPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "PokedexUI.app",
+      "app_file_count": 16,
+      "app_size_bytes": 13173070,
+      "bundle_id": "com.viktorgidlof.Pokedex-UI",
+      "minimum_os_version": "26.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "26.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 4819688,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 2,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "PokeBattleKit_PokeBattleKit.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.viktorgidlof.Pokedex-UI.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "26.0",
+        "dev_minimum_os_version": "26.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 8167964,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "runestone",
+      "github_slug": "simonbs/Runestone",
+      "commit": "7a6d485f2a27711f8954b9060b0ca8054c18f8e9",
+      "scheme": "Example",
+      "arch_tags": [
+        "UIKit",
+        "C-TreeSitter",
+        "LocalSPM",
+        "lproj"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "Example.app",
+      "app_file_count": 76,
+      "app_size_bytes": 7071783,
+      "bundle_id": "dk.simonbs.Example",
+      "minimum_os_version": "15.2",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": false,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "uikit_swift_@main_appdelegate",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "15.2",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 80208,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [
+          "Runestone_Runestone.bundle",
+          "Themes_RunestoneOneDarkTheme.bundle",
+          "Themes_RunestoneTomorrowNightTheme.bundle",
+          "Themes_RunestoneTomorrowTheme.bundle",
+          "TreeSitterLanguages_TreeSitterJavaScriptQueries.bundle",
+          "TreeSitterLanguages_TreeSitterMarkdownInlineQueries.bundle",
+          "TreeSitterLanguages_TreeSitterMarkdownQueries.bundle"
+        ],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "dk.simonbs.Example.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "15.2",
+        "dev_minimum_os_version": "17.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 3077540,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "unwrap",
+      "github_slug": "twostraws/Unwrap",
+      "commit": "f5fdfcd31bd91bc62683c84f3b693b4e8a0151b9",
+      "scheme": "Unwrap",
+      "arch_tags": [
+        "UIKit",
+        "Coordinator",
+        "PureSwift",
+        "NoSPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "Unwrap.app",
+      "app_file_count": 229,
+      "app_size_bytes": 72755824,
+      "bundle_id": "com.hackingwithswift.unwrapswift",
+      "minimum_os_version": "27.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "27.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 14802696,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.hackingwithswift.unwrapswift.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "27.0",
+        "dev_minimum_os_version": "27.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 68343647,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "whisperkit",
+      "github_slug": "argmaxinc/WhisperKit",
+      "commit": "9f99b5cb6a907730543823ad271b82532782a899",
+      "scheme": "WhisperAX",
+      "arch_tags": [
+        "CoreML",
+        "SwiftUI",
+        "@main",
+        "AVFoundation",
+        "LocalSPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "WhisperAX.app",
+      "app_file_count": 7,
+      "app_size_bytes": 8774659,
+      "bundle_id": "com.argmax.whisperkit.WhisperAX",
+      "minimum_os_version": "17.0",
+      "nested_appex": [],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": false,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "17.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 72960,
+        "lproj_count": 0,
+        "lproj_sample": [],
+        "loctable_count": 0,
+        "strings_count": 0,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 2,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "com.argmax.whisperkit.WhisperAX.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "17.0",
+        "dev_minimum_os_version": "17.0",
+        "badged_png_count": 2,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 3570438,
+        "cgbi_badge_probe": {
+          "crushed_cgbi_icons": 2,
+          "preview_ok": true,
+          "badged_valid_standard_pngs": 2,
+          "decode_errors": [],
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "yattee",
+      "github_slug": "yattee/yattee",
+      "commit": "10ea2798eee437b70cb4670a0d1ec2763d52596b",
+      "scheme": "Yattee",
+      "arch_tags": [
+        "SwiftUI",
+        "ObjC-Hybrid",
+        "xcstrings",
+        "Multiplatform",
+        "SPM"
+      ],
+      "build_source": "direct",
+      "build_flags": [],
+      "app_bundle_name": "Yattee.app",
+      "app_file_count": 27,
+      "app_size_bytes": 142512860,
+      "bundle_id": "stream.yattee.app",
+      "minimum_os_version": "18.0",
+      "nested_appex": [
+        "PlugIns/YatteeShareExtension.appex"
+      ],
+      "nested_frameworks_count": 0,
+      "c3_entry_point": {
+        "defines_main": true,
+        "main_symbol_type": "T",
+        "lc_main_present": true,
+        "lc_unixthread_present": false,
+        "has_restrict_segment": false,
+        "undefined_mh_execute_header": false,
+        "undefined_nsgetmachexecuteheader": false,
+        "undefined_dyld_get_image_header": true,
+        "calls_swiftui_app_main": true,
+        "calls_uiapplicationmain": false,
+        "entry_point_kind": "swiftui_@main",
+        "rpaths": [
+          "@executable_path/Frameworks"
+        ],
+        "non_system_dylibs_count": 0,
+        "macho_platform": "7",
+        "macho_minos": "18.0",
+        "macho_sdk": "27.2"
+      },
+      "c1_resources": {
+        "assets_car_present": true,
+        "assets_car_bytes": 6901032,
+        "lproj_count": 1,
+        "lproj_sample": [
+          "en.lproj"
+        ],
+        "loctable_count": 0,
+        "strings_count": 2,
+        "storyboardc_count": 0,
+        "storyboardc_names": [],
+        "nib_count": 0,
+        "momd_count": 0,
+        "metallib_count": 0,
+        "mlmodelc_count": 0,
+        "sks_count": 0,
+        "spm_resource_bundles": [],
+        "loose_icon_png_count": 0,
+        "loose_cgbi_png_count": 0
+      },
+      "dev_packaging": {
+        "auto_mode_ok": true,
+        "strip_mode_ok": true,
+        "dev_bundle_id": "stream.yattee.app.dev",
+        "injected_runtime_dylibs": [
+          "libXCLoomHotKernel.dylib",
+          "libXCLoomDevOverlay.dylib"
+        ],
+        "dev_plutil_ok": true,
+        "dev_apple_codesign_ok": true,
+        "dev_xcloom_sign_verify_ok": true,
+        "orig_minimum_os_version": "18.0",
+        "dev_minimum_os_version": "18.0",
+        "badged_png_count": 10,
+        "invalid_pngs_after_badge_count": 0,
+        "ipa_ok": true,
+        "ipa_bytes": 46895927,
+        "cgbi_badge_probe": null
+      }
+    }
+  ],
+  "collector_script": "scripts/bench/collect-wave2-dev-baseline.py",
+  "auxiliary_fixtures": [
+    {
+      "id": "flex",
+      "repo": "https://github.com/Flipboard/FLEX",
+      "commit": "dac6130e0c7aca0bbf7ff8c0b57ba284776bfdff",
+      "role": "auxiliary ObjC main.m / UIKit SceneDelegate .dev-runtime probe outside tests/corpus/corpus.json"
+    },
+    {
+      "id": "flappy-fly-bird",
+      "repo": "https://github.com/eleev/flappy-fly-bird",
+      "commit": "488f4ec23d9137c87a81e8d223e57454a70c1183",
+      "role": "auxiliary SpriteKit / UIKit AppDelegate .dev-runtime probe outside tests/corpus/corpus.json"
+    }
+  ]
+}

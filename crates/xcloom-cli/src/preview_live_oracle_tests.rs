@@ -105,6 +105,7 @@ impl LiveReloadBackend for RealCompileBackend {
                 generation: meta.generation,
                 rebound_swift: 1,
                 rebound_objc: 0,
+                ..LinkAck::default()
             });
         }
         report.device = Some(DeviceState {

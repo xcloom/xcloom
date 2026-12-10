@@ -206,10 +206,17 @@ fn describe_event_outcome(outcome: HotWaitOutcome, event: &LiveEvent) -> String 
             rebound_swift,
             rebound_objc,
             roundtrip_ms,
+            segments,
             ..
-        } => format!(
-            "applied gen {generation} (rebound_swift={rebound_swift}, rebound_objc={rebound_objc}, {roundtrip_ms} ms)"
-        ),
+        } => {
+            let mut line = format!(
+                "applied gen {generation} (rebound_swift={rebound_swift}, rebound_objc={rebound_objc}, {roundtrip_ms} ms)"
+            );
+            if !segments.is_empty() {
+                line.push_str(&format!(" [{}]", segments.summary()));
+            }
+            line
+        }
         LiveEventKind::CompileFailed {
             generation,
             phase,
@@ -228,10 +235,7 @@ fn describe_event_outcome(outcome: HotWaitOutcome, event: &LiveEvent) -> String 
             generation,
             phase,
             error,
-        } => format!(
-            "gen {generation} failed during {}: {error}",
-            phase.as_str()
-        ),
+        } => format!("gen {generation} failed during {}: {error}", phase.as_str()),
         LiveEventKind::ApplyNoop { request_id } => {
             format!("no pending changes to apply (request_id={request_id})")
         }
@@ -803,6 +807,7 @@ mod tests {
                 rebound_objc: 1,
                 compile_ms: 210,
                 roundtrip_ms: 480,
+                segments: Default::default(),
             },
         ))
         .unwrap();
@@ -953,6 +958,7 @@ mod tests {
                 rebound_objc: 0,
                 compile_ms: 50,
                 roundtrip_ms: 100,
+                segments: Default::default(),
             },
         ))
         .unwrap();
@@ -983,6 +989,7 @@ mod tests {
                     rebound_objc: 0,
                     compile_ms: 80,
                     roundtrip_ms: 150,
+                    segments: Default::default(),
                 },
             ))
             .unwrap();

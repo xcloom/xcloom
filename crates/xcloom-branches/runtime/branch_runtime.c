@@ -30,6 +30,10 @@
 #define MH_DYLIB_IN_CACHE 0x80000000u
 #endif
 
+#ifndef LC_LAZY_LOAD_DYLIB
+#define LC_LAZY_LOAD_DYLIB 0x20u
+#endif
+
 #ifndef XCLOOM_MAX_LOADED_BRANCHES
 #define XCLOOM_MAX_LOADED_BRANCHES 24u
 #endif
@@ -224,7 +228,8 @@ static int xcloom_is_user_baseline_image_locked(
             return 0;
         }
         if (strstr(img_name, "libXCLoomBranchRuntime") != NULL ||
-            strstr(img_name, "libXCLoomRuntime") != NULL ||
+            strstr(img_name, "libXCLoomHotKernel") != NULL ||
+            strstr(img_name, "libXCLoomDevOverlay") != NULL ||
             strstr(img_name, "libXCLoomHotAgent") != NULL) {
             return 0;
         }
@@ -2206,50 +2211,197 @@ int xcloom_branch_apply_hot_patch(const char *dylib_path) {
     return 0;
 }
 
-static int xcloom_get_main_executable_uuid(char *out_buf, size_t out_cap) {
-    if (!out_buf || out_cap < 37) return 0;
+static int xcloom_extract_header_uuid(
+    const struct mach_header_64 *mh,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!mh ||
+        ((uintptr_t)mh % _Alignof(struct mach_header_64)) != 0 ||
+        mh->magic != MH_MAGIC_64 ||
+        !out_buf ||
+        out_cap < 37) {
+        return 0;
+    }
     out_buf[0] = '\0';
-    uint32_t img_count = _dyld_image_count();
-    for (uint32_t idx = 0; idx < img_count; idx++) {
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(idx);
-        if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) {
-            continue;
+    const uint8_t *cmd_ptr = (const uint8_t *)(mh + 1);
+    const uint8_t *cmd_end = cmd_ptr + mh->sizeofcmds;
+    for (uint32_t c = 0; c < mh->ncmds; c++) {
+        if ((size_t)(cmd_end - cmd_ptr) < sizeof(struct load_command)) break;
+        const struct load_command *lc = (const struct load_command *)cmd_ptr;
+        if (lc->cmdsize < sizeof(struct load_command) ||
+            lc->cmdsize > (size_t)(cmd_end - cmd_ptr)) {
+            break;
         }
-        const uint8_t *cmd_ptr = (const uint8_t *)(mh + 1);
-        for (uint32_t c = 0; c < mh->ncmds; c++) {
-            const struct load_command *lc = (const struct load_command *)cmd_ptr;
-            if (lc->cmdsize < sizeof(struct load_command)) break;
-            if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
-                const struct uuid_command *uc = (const struct uuid_command *)lc;
-                const uint8_t *u = uc->uuid;
-                snprintf(
-                    out_buf,
-                    out_cap,
-                    "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                    u[0], u[1], u[2], u[3],
-                    u[4], u[5],
-                    u[6], u[7],
-                    u[8], u[9],
-                    u[10], u[11], u[12], u[13], u[14], u[15]
-                );
-                return 1;
-            }
-            cmd_ptr += lc->cmdsize;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *uc = (const struct uuid_command *)lc;
+            const uint8_t *u = uc->uuid;
+            snprintf(
+                out_buf,
+                out_cap,
+                "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                u[0], u[1], u[2], u[3],
+                u[4], u[5],
+                u[6], u[7],
+                u[8], u[9],
+                u[10], u[11], u[12], u[13], u[14], u[15]
+            );
+            return 1;
         }
-        break;
+        cmd_ptr += lc->cmdsize;
     }
     return 0;
 }
 
+static const char *xcloom_strip_private_prefix(const char *path) {
+    if (!path) return NULL;
+    if (strncmp(path, "/private/var/", 13) == 0 ||
+        strncmp(path, "/private/tmp/", 13) == 0 ||
+        strncmp(path, "/private/etc/", 13) == 0) {
+        return path + 8; /* "/var/...", "/tmp/...", "/etc/..." */
+    }
+    return path;
+}
+
+static int xcloom_path_matches_normalized(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    if (strcmp(a, b) == 0) return 1;
+    return strcmp(xcloom_strip_private_prefix(a), xcloom_strip_private_prefix(b)) == 0;
+}
+
+static int xcloom_macho_links_debug_dylib(
+    const struct mach_header_64 *mh,
+    const char *expected_name
+) {
+    if (!mh ||
+        ((uintptr_t)mh % _Alignof(struct mach_header_64)) != 0 ||
+        mh->magic != MH_MAGIC_64 ||
+        !expected_name ||
+        expected_name[0] == '\0') {
+        return 0;
+    }
+    char rpath_ref[PATH_MAX];
+    char exec_ref[PATH_MAX];
+    char loader_ref[PATH_MAX];
+    int n1 = snprintf(rpath_ref, sizeof(rpath_ref), "@rpath/%s", expected_name);
+    int n2 = snprintf(exec_ref, sizeof(exec_ref), "@executable_path/%s", expected_name);
+    int n3 = snprintf(loader_ref, sizeof(loader_ref), "@loader_path/%s", expected_name);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(rpath_ref) ||
+        n2 <= 0 || (size_t)n2 >= sizeof(exec_ref) ||
+        n3 <= 0 || (size_t)n3 >= sizeof(loader_ref)) {
+        return 0;
+    }
+
+    const uint8_t *cmd_ptr = (const uint8_t *)(mh + 1);
+    const uint8_t *cmd_end = cmd_ptr + mh->sizeofcmds;
+    for (uint32_t c = 0; c < mh->ncmds; c++) {
+        if ((size_t)(cmd_end - cmd_ptr) < sizeof(struct load_command)) break;
+        const struct load_command *lc = (const struct load_command *)cmd_ptr;
+        if (lc->cmdsize < sizeof(struct load_command) ||
+            lc->cmdsize > (size_t)(cmd_end - cmd_ptr)) {
+            break;
+        }
+        if ((lc->cmd == LC_LOAD_DYLIB ||
+             lc->cmd == LC_LAZY_LOAD_DYLIB ||
+             lc->cmd == LC_LOAD_WEAK_DYLIB ||
+             lc->cmd == LC_REEXPORT_DYLIB ||
+             lc->cmd == LC_LOAD_UPWARD_DYLIB) &&
+            lc->cmdsize >= sizeof(struct dylib_command)) {
+            const struct dylib_command *dc = (const struct dylib_command *)lc;
+            uint32_t name_off = dc->dylib.name.offset;
+            if (name_off >= sizeof(struct dylib_command) && name_off < lc->cmdsize) {
+                const char *name_ptr = (const char *)(cmd_ptr + name_off);
+                size_t max_len = lc->cmdsize - name_off;
+                size_t actual_len = strnlen(name_ptr, max_len);
+                if (actual_len < PATH_MAX) {
+                    char load_path[PATH_MAX];
+                    memcpy(load_path, name_ptr, actual_len);
+                    load_path[actual_len] = '\0';
+                    if (strcmp(load_path, expected_name) == 0 ||
+                        strcmp(load_path, rpath_ref) == 0 ||
+                        strcmp(load_path, exec_ref) == 0 ||
+                        strcmp(load_path, loader_ref) == 0) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        cmd_ptr += lc->cmdsize;
+    }
+    return 0;
+}
+
+static const struct mach_header_64 *xcloom_find_loaded_debug_dylib_header(
+    const char *exec_path,
+    uint32_t img_count
+) {
+    if (!exec_path || exec_path[0] == '\0') return NULL;
+    char expected_full[PATH_MAX];
+    int n = snprintf(expected_full, sizeof(expected_full), "%s.debug.dylib", exec_path);
+    if (n <= 0 || (size_t)n >= sizeof(expected_full)) return NULL;
+    for (uint32_t idx = 0; idx < img_count; idx++) {
+        const struct mach_header_64 *mh =
+            (const struct mach_header_64 *)_dyld_get_image_header(idx);
+        if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_DYLIB) continue;
+        const char *img_name = _dyld_get_image_name(idx);
+        if (img_name && xcloom_path_matches_normalized(img_name, expected_full)) {
+            return mh;
+        }
+    }
+    return NULL;
+}
+
+static int xcloom_get_active_code_image_uuid(char *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < 37) return 0;
+    out_buf[0] = '\0';
+
+    uint32_t img_count = _dyld_image_count();
+    for (uint32_t idx = 0; idx < img_count; idx++) {
+        const struct mach_header_64 *mh =
+            (const struct mach_header_64 *)_dyld_get_image_header(idx);
+        if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) {
+            continue;
+        }
+        const char *exec_path = _dyld_get_image_name(idx);
+        if (exec_path && exec_path[0] != '\0') {
+            const char *slash = strrchr(exec_path, '/');
+            const char *exec_base = slash ? (slash + 1) : exec_path;
+            size_t base_len = strlen(exec_base);
+            if (base_len > 0 &&
+                !(base_len >= 12 && strcmp(exec_base + base_len - 12, ".debug.dylib") == 0)) {
+                char expected_name[PATH_MAX];
+                int n = snprintf(
+                    expected_name,
+                    sizeof(expected_name),
+                    "%s.debug.dylib",
+                    exec_base
+                );
+                if (n > 0 && (size_t)n < sizeof(expected_name) &&
+                    xcloom_macho_links_debug_dylib(mh, expected_name)) {
+                    const struct mach_header_64 *dbg_mh =
+                        xcloom_find_loaded_debug_dylib_header(exec_path, img_count);
+                    if (dbg_mh && xcloom_extract_header_uuid(dbg_mh, out_buf, out_cap)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        return xcloom_extract_header_uuid(mh, out_buf, out_cap);
+    }
+    return 0;
+}
+
+static pthread_once_t g_host_uuid_once = PTHREAD_ONCE_INIT;
 static char g_host_uuid_cache[64] = {0};
+
+/* First call occurs at boot before any dlclose; Mach-O images are never unloaded in this runtime. */
+static void xcloom_init_host_uuid_once(void) {
+    (void)xcloom_get_active_code_image_uuid(g_host_uuid_cache, sizeof(g_host_uuid_cache));
+}
 
 __attribute__((visibility("default"), used))
 const char *xcloom_branch_host_uuid(void) {
-    pthread_mutex_lock(&g_runtime_lock);
-    if (g_host_uuid_cache[0] == '\0') {
-        (void)xcloom_get_main_executable_uuid(g_host_uuid_cache, sizeof(g_host_uuid_cache));
-    }
-    pthread_mutex_unlock(&g_runtime_lock);
+    (void)pthread_once(&g_host_uuid_once, xcloom_init_host_uuid_once);
     return g_host_uuid_cache;
 }
 
@@ -2826,7 +2978,7 @@ static void xcloom_branch_runtime_sim_bootstrap(void) {
         );
         /* A state without host_uuid cannot prove it was written for this binary. */
         if (state_host_uuid[0] == '\0' ||
-            !xcloom_get_main_executable_uuid(cur_host_uuid, sizeof(cur_host_uuid)) ||
+            !xcloom_get_active_code_image_uuid(cur_host_uuid, sizeof(cur_host_uuid)) ||
             strcasecmp(state_host_uuid, cur_host_uuid) != 0) {
             state_discard_reason = state_host_uuid[0] == '\0'
                 ? "active_state.json has no host_uuid"

@@ -1,0 +1,11 @@
+metric	median_ms	min_ms	max_ms	bytes	mib	notes
+e2e_1line_body_edit_wall	5476.7	4336.73	7971.49	136261856	129.95	Direct Engine 1-line body edit (3 warm rounds)
+e2e_1line_compile	1817.0	1215.0	2190.0			Direct Engine compile_ms
+e2e_1line_link	993.0	559.0	1007.0			Direct Engine link_ms
+e2e_1line_bundle_sign	912.0	876.0	1916.0			Direct Engine bundle_sign_ms
+isolated_full_exe_link	761.28	491.82	1003.71	136216608	129.91	Interleaved MH_EXECUTE link (5 rounds, 836 .o + 74 force_load .a)
+isolated_code_dylib_link	672.16	516.45	834.67	136273696	129.96	Interleaved 2-layer libSwiftfinCode.dylib link (-alias _main _xcloom_app_main)
+isolated_link_savings_paired	90.5	-24.63	169.04			Paired per-round (full_exe - code_dylib); diff_of_medians=89.12 ms; threshold >= 800 ms: False
+isolated_full_exe_adhoc_sign	517.62	432.55	1226.96	136216608	129.91	xcloom sign --adhoc on MH_EXECUTE
+isolated_code_dylib_adhoc_sign	519.62	474.19	927.37	136273696	129.96	xcloom sign --adhoc on libSwiftfinCode.dylib
+isolated_link_plus_sign_savings_paired	78.55	-66.27	468.63			Paired per-round (full_exe - code_dylib) link + ad-hoc sign

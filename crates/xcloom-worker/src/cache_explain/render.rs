@@ -1,8 +1,25 @@
+use super::direct::{
+    LedgerUnavailable, REASON_ACTION_BREAKDOWNS_TRUNCATED, REASON_ENV_CHANGED,
+    REASON_LEDGER_UNAVAILABLE, REASON_NORMALIZED_ARGV_CHANGED, REASON_PCM_HASH_CHANGED,
+    REASON_SOURCE_INPUTS_CHANGED, REASON_TOOL_VER_CHANGED, REASON_UPSTREAM_ABI_CHANGED,
+};
 use super::types::{
     REASON_ABSOLUTE_PATH, REASON_EVICTED, REASON_FIRST_SEEN, REASON_INPUT_CHANGED,
     REASON_SAME_MODULE_CHANGED, REASON_SETTINGS_CHANGED, REASON_UPSTREAM_CHANGED,
 };
 use serde_json::Value;
+
+pub(super) fn advice_with_ledger_status(
+    reason: &str,
+    prior_unavailable: Option<&LedgerUnavailable>,
+) -> &'static str {
+    if reason == REASON_LEDGER_UNAVAILABLE
+        && matches!(prior_unavailable, Some(LedgerUnavailable::Isolated))
+    {
+        return "Isolated or untrusted builds do not read the shared Direct action ledger by design; misses could not be diffed against a prior build.";
+    }
+    advice(reason)
+}
 
 pub(super) fn advice(reason: &str) -> &'static str {
     match reason {
@@ -13,6 +30,16 @@ pub(super) fn advice(reason: &str) -> &'static str {
         REASON_UPSTREAM_CHANGED => "A dependency's interface changed; narrowing public API changes in low-level modules reduces this.",
         REASON_SETTINGS_CHANGED => "Build settings / flags differ from the last build (configuration, xcconfig, command-line overrides).",
         REASON_EVICTED => "Key unchanged but the result is gone: CAS collection (XCLOOM_CAS_MAX_GB) or an interrupted earlier build.",
+        REASON_TOOL_VER_CHANGED => "Toolchain, SDK version, or platform identity changed since the previous build.",
+        REASON_NORMALIZED_ARGV_CHANGED => "Compiler or linker flags differ from the previous build (build settings, xcconfig, or flag overrides).",
+        REASON_ENV_CHANGED => "Action environment variables differ from the previous build.",
+        REASON_SOURCE_INPUTS_CHANGED => "Source file or object input content digest changed since the previous build.",
+        REASON_UPSTREAM_ABI_CHANGED => "Upstream dependency interface, modulemap, header directory, XCFramework, or macro digest changed.",
+        REASON_PCM_HASH_CHANGED => "Explicit module PCM dependency graph hash changed since the previous build.",
+        REASON_ACTION_BREAKDOWNS_TRUNCATED => "Per-action breakdown buffer hit the 2048-action cap; some compile/link misses could not be attributed individually.",
+        REASON_LEDGER_UNAVAILABLE => "Prior Direct action ledger was unreadable (oversized, symlink/non-regular, or corrupt JSON); misses could not be diffed against the previous build.",
+        "direct_cas_miss" => "Direct CAS actions outside the Swift/Clang/Link ActionPlan missed local cache.",
+        "direct_non_compile_miss" => "No Swift/Clang/asset/delegated targets compiled; cache miss came from non-compile actions (such as link, bundle signing, or dSYM generation).",
         _ => "No prior ledger record or undecodable cache key; cause cannot be proven.",
     }
 }

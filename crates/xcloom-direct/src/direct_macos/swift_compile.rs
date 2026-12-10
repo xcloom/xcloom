@@ -162,6 +162,26 @@ where
     if let Some(hit_out) =
         cache_state::try_restore_whole_target_cas(&cctx, &inputs, &stage1_signal)?
     {
+        let hit_kind = if cctx.is_debug_onone
+            && !inputs.emit_interface
+            && ctx.tc.swift_frontend_bin.is_some()
+            && (inputs.use_incremental || spec.emit_module)
+        {
+            ActionKind::SwiftFrontendEmitModule
+        } else {
+            ActionKind::SwiftCompileDriver
+        };
+        let action_id = format!("swift:{}:{}", spec.target.name, spec.target.module_name);
+        ctx.counters
+            .record_action_breakdown_with(&action_id, ActionCacheOutcome::Hit, || {
+                prepare::build_swift_target_action_breakdown(
+                    &cctx,
+                    &inputs,
+                    hit_kind,
+                    None,
+                    ActionCacheOutcome::Hit,
+                )
+            });
         return Ok(hit_out);
     }
 
@@ -199,6 +219,25 @@ where
         }
     };
 
+    let exec_kind = match execution {
+        SwiftCompileExecution::TwoPass(_) => ActionKind::SwiftFrontendEmitModule,
+        SwiftCompileExecution::SwiftcFallback { .. } => ActionKind::SwiftCompileDriver,
+    };
+    let explicit_pcm_hash = workdir.prepared_explicit.as_ref().map(|prep| {
+        compute_explicit_args_pcm_hash(&prep.frontend_args, prep.bridging_pch_path.as_deref())
+    });
+    let action_id = format!("swift:{}:{}", spec.target.name, spec.target.module_name);
+    ctx.counters
+        .record_action_breakdown_with(&action_id, ActionCacheOutcome::Miss, || {
+            prepare::build_swift_target_action_breakdown(
+                &cctx,
+                &inputs,
+                exec_kind,
+                explicit_pcm_hash,
+                ActionCacheOutcome::Miss,
+            )
+        });
+
     let out = cache_state::finalize_and_commit_swift_compile(
         &cctx,
         inputs,
@@ -230,62 +269,15 @@ fn run_swiftc_fallback(
         .map(|b| b.acquire_tier_up_to(spec.budget_tier, workdir.min_j, workdir.max_j));
     let effective_j = permit.as_ref().map(|p| p.slots).unwrap_or(workdir.max_j);
 
-    let mut cmd_args = vec!["-c".to_string()];
-    cmd_args.extend(inputs.base_flags.iter().cloned());
-    // Run `swiftc` inside `inc_dir/.src` with `-file-compilation-dir <source_root>` (NOT
-    // `-file-prefix-map`/`-debug-prefix-map`, which Clang's importer hashes into the Clang PCM
-    // module-cache bucket and shatters PCM reuse across prewarm, SPM, build, and `xcloom hot`).
-    // Also align DWARF version (`-dwarf-version=5`) with `frontend_sdk_canon_args` so iOS < 18
-    // and macOS < 15 builds hit the exact same warm Clang PCM hash bucket as `swift-frontend`.
-    cmd_args.push("-file-compilation-dir".into());
-    cmd_args.push(spec.source_root.display().to_string());
-    if spec.emit_debug_info {
-        cmd_args.push("-Xfrontend".into());
-        cmd_args.push("-dwarf-version=5".into());
-    }
-    if inputs.uses_appintents {
+    let appintents_protocols_arg = if inputs.uses_appintents {
         let protocols_path = inc_dir.join("appintents-protocols.json");
         ensure_appintents_protocols_file(&tc.toolchain_usr_dir, &protocols_path)?;
-        cmd_args.push("-emit-const-values".into());
-        cmd_args.push("-Xfrontend".into());
-        cmd_args.push("-const-gather-protocols-file".into());
-        cmd_args.push("-Xfrontend".into());
-        cmd_args.push("../appintents-protocols.json".into());
-    }
-    cmd_args.push("-module-cache-path".into());
-    cmd_args.push(ctx.shared_module_cache.display().to_string());
-    if let Some(session_file) = ctx.session_file.filter(|p| p.is_file()) {
-        cmd_args.push("-Xfrontend".into());
-        cmd_args.push("-validate-clang-modules-once".into());
-        cmd_args.push("-Xfrontend".into());
-        cmd_args.push("-clang-build-session-file".into());
-        cmd_args.push("-Xfrontend".into());
-        cmd_args.push(session_file.display().to_string());
-    }
-    cmd_args.push("-j".into());
-    cmd_args.push(effective_j.to_string());
-    cmd_args.extend(workdir.header_and_bridge_args.iter().cloned());
-    cmd_args.extend(workdir.dep_search_args.iter().cloned());
+        Some("../appintents-protocols.json".to_string())
+    } else {
+        None
+    };
 
-    if let Some(ref sm_rel) = workdir.swiftmodule_rel {
-        cmd_args.push("-emit-module".into());
-        cmd_args.push("-emit-module-path".into());
-        cmd_args.push(format!("../{sm_rel}"));
-        if inputs.emit_interface {
-            let stem = sm_rel.trim_end_matches(".swiftmodule");
-            cmd_args.push("-emit-module-interface-path".into());
-            cmd_args.push(format!("../{stem}.swiftinterface"));
-            cmd_args.push("-emit-private-module-interface-path".into());
-            cmd_args.push(format!("../{stem}.private.swiftinterface"));
-        }
-    }
-    if let Some(ref hdr_rel) = workdir.objc_header_rel {
-        cmd_args.push("-emit-objc-header".into());
-        cmd_args.push("-emit-objc-header-path".into());
-        cmd_args.push(format!("../{hdr_rel}"));
-    }
-
-    if inputs.use_incremental {
+    let driver_mode = if inputs.use_incremental {
         let ofm_json =
             serde_json::to_string_pretty(&serde_json::Value::Object(workdir.ofm.clone()))?;
         let ofm_path = inc_dir.join("ofm.json");
@@ -293,13 +285,9 @@ fn run_swiftc_fallback(
         if existing_ofm.as_deref() != Some(ofm_json.as_str()) {
             fs::write(&ofm_path, ofm_json)?;
         }
-        cmd_args.push("-incremental".into());
-        cmd_args.push("-enable-batch-mode".into());
-        cmd_args.push("-driver-batch-size-limit".into());
-        cmd_args.push("2".into());
-        cmd_args.push("-output-file-map".into());
-        cmd_args.push("../ofm.json".into());
-        cmd_args.extend(workdir.rel_swift_inputs.iter().map(|(_, s, _)| s.clone()));
+        SwiftDriverMode::Incremental {
+            ofm_arg: "../ofm.json".to_string(),
+        }
     } else if inputs.uses_appintents || workdir.rel_swift_inputs.len() > 1 {
         // Multi-file WMO (and AppIntents WMO) must pass `-num-threads <N>` + per-file
         // `-output-file-map` so `swift-driver` forwards one `-o` per input file; single-`-o`
@@ -316,21 +304,60 @@ fn run_swiftc_fallback(
         let ofm_path = inc_dir.join("ofm.json");
         fs::write(&ofm_path, ofm_json)?;
         let threads = effective_j.min(workdir.rel_swift_inputs.len()).max(1);
-        cmd_args.push("-whole-module-optimization".into());
-        cmd_args.push("-num-threads".into());
-        cmd_args.push(threads.to_string());
-        cmd_args.push("-output-file-map".into());
-        cmd_args.push("../ofm.json".into());
-        cmd_args.extend(workdir.rel_swift_inputs.iter().map(|(_, s, _)| s.clone()));
+        SwiftDriverMode::MultiFileWmo {
+            threads,
+            ofm_arg: "../ofm.json".to_string(),
+        }
     } else {
         debug_assert!(workdir.rel_swift_inputs.len() <= 1);
         let obj_rel = format!("objs/{}.o", spec.target.module_name);
         workdir.object_rel_paths.push(obj_rel.clone());
-        cmd_args.push("-whole-module-optimization".into());
-        cmd_args.push("-o".into());
-        cmd_args.push(format!("../{obj_rel}"));
-        cmd_args.extend(workdir.rel_swift_inputs.iter().map(|(_, s, _)| s.clone()));
-    }
+        SwiftDriverMode::SingleFileWmo {
+            obj_arg: format!("../{obj_rel}"),
+        }
+    };
+
+    let emit_module_path_arg = workdir
+        .swiftmodule_rel
+        .as_ref()
+        .map(|sm_rel| format!("../{sm_rel}"));
+    let emit_interface_stem = workdir
+        .swiftmodule_rel
+        .as_ref()
+        .filter(|_| inputs.emit_interface)
+        .map(|sm_rel| format!("../{}", sm_rel.trim_end_matches(".swiftmodule")));
+    let emit_objc_header_path_arg = workdir
+        .objc_header_rel
+        .as_ref()
+        .map(|hdr_rel| format!("../{hdr_rel}"));
+
+    // Run `swiftc` inside `inc_dir/.src` with `-file-compilation-dir <source_root>` (NOT
+    // `-file-prefix-map`/`-debug-prefix-map`, which Clang's importer hashes into the Clang PCM
+    // module-cache bucket and shatters PCM reuse across prewarm, SPM, build, and `xcloom hot`).
+    // Also align DWARF version (`-dwarf-version=5`) with `frontend_sdk_canon_args` so iOS < 18
+    // and macOS < 15 builds hit the exact same warm Clang PCM hash bucket as `swift-frontend`.
+    let input_args: Vec<String> = workdir
+        .rel_swift_inputs
+        .iter()
+        .map(|(_, s, _)| s.clone())
+        .collect();
+    let cmd_args = build_swift_driver_invocation_pure(&SwiftDriverInvocationSpec {
+        base_flags: &inputs.base_flags,
+        file_compilation_dir: spec.source_root,
+        emit_debug_info: spec.emit_debug_info,
+        appintents_protocols_arg: appintents_protocols_arg.as_deref(),
+        shared_module_cache: ctx.shared_module_cache,
+        session_file: ctx.session_file.filter(|p| p.is_file()),
+        jobs: effective_j,
+        header_and_bridge_args: &workdir.header_and_bridge_args,
+        dep_search_args: &workdir.dep_search_args,
+        emit_module_path_arg: emit_module_path_arg.as_deref(),
+        emit_interface_stem: emit_interface_stem.as_deref(),
+        emit_objc_header_path_arg: emit_objc_header_path_arg.as_deref(),
+        mode: &driver_mode,
+        input_args: &input_args,
+        index_store_path: None,
+    });
 
     // Prune any stale `.o`, `.swiftdeps`, or `.swiftconstvalues` files left over from removed or
     // renamed Swift sources before invoking `swiftc`.
@@ -349,11 +376,7 @@ fn run_swiftc_fallback(
     let mut final_cmd_args = if !tried_frontend_2pass && !inputs.use_incremental {
         if let Some(ref prep) = workdir.prepared_explicit {
             applied_explicit = true;
-            apply_explicit_modules_to_driver_args(
-                &cmd_args,
-                &prep.driver_args(),
-                prep.bridging_pch_path.as_deref(),
-            )
+            plan_dynamic_swift_argv_for_prepared(ToolKind::Swiftc, cmd_args, prep)
         } else {
             cmd_args
         }
@@ -366,6 +389,9 @@ fn run_swiftc_fallback(
         final_cmd_args.push("-index-store-path".into());
         final_cmd_args.push(isp.display().to_string());
     }
+    // Rule 3: attach `-vfsoverlay <path>` ONLY to the executor invocation (`final_cmd_args`),
+    // never into `inputs.base_flags` (which feed BSP / `sourcekit-lsp`).
+    append_vfsoverlay_args(&mut final_cmd_args, workdir.vfs_overlay_path.as_deref());
     if !applied_explicit {
         wait_pcm_ready(ctx.pcm_gate);
     }

@@ -190,7 +190,7 @@ pub(crate) fn compute_affected_for_args(
     sel.ignored_changed_files = ignored;
     let hint = req.scheme.clone().unwrap_or_default();
     if let Ok((container_args, scheme)) = xcloom_worker::discover_xcode_target(repo_real, &hint) {
-        let testables = scheme_testable_names(repo_real, &container_args, &scheme);
+        let testables = scheme_testable_names(repo_real, &root, &container_args, &scheme);
         let dropped = affected_scope::restrict_to_scheme(&mut sel.report, &testables);
         if !testables.is_empty() || !dropped.is_empty() {
             sel.scheme = Some(scheme);
@@ -305,18 +305,21 @@ pub(crate) fn swift_testing_index_for_repo(
 }
 
 /// Test targets `scheme` runs, from its `.xcscheme` in the `-project` or `-workspace`
-/// container xcodebuild is given.
+/// container xcodebuild is given, confined to `confine_root`.
 pub(crate) fn scheme_testable_names(
     repo_real: &Path,
+    confine_root: &Path,
     container_args: &[String],
     scheme: &str,
 ) -> Vec<String> {
     match container_args {
-        [flag, path] if flag == "-project" => {
-            xcloom_direct::resolve_scheme_testable_names(&repo_real.join(path), scheme)
-        }
+        [flag, path] if flag == "-project" => xcloom_direct::resolve_scheme_testable_names(
+            &repo_real.join(path),
+            scheme,
+            Some(confine_root),
+        ),
         [flag, path] if flag == "-workspace" => {
-            xcloom_direct::parse_xcworkspace(&repo_real.join(path))
+            xcloom_direct::parse_xcworkspace_confined(&repo_real.join(path), confine_root)
                 .ok()
                 .and_then(|ws| xcloom_direct::resolve_workspace_scheme(&ws, scheme))
                 .map(|s| s.testable_names)
@@ -1404,6 +1407,7 @@ pub(crate) fn merge_retry_failures(
                 file: None,
                 line: None,
                 message: fallback_msg,
+                label: None,
             });
         }
     }
@@ -1647,6 +1651,7 @@ pub(crate) async fn execute_test_with_extras(args: &TestArgs) -> Result<Structur
                 runner: "affected-skip".to_string(),
                 engine: Some("affected".to_string()),
                 engine_fallback_reason: None,
+                host_launch: None,
                 passed: 0,
                 failed: 0,
                 skipped: 0,
@@ -1672,6 +1677,7 @@ pub(crate) async fn execute_test_with_extras(args: &TestArgs) -> Result<Structur
                 selected_filters: Vec::new(),
                 affected_tests: affected_report,
                 flake_report: None,
+                slim_suspect: None,
                 failures: Vec::new(),
                 diagnostics,
                 crashes: Vec::new(),
@@ -1755,6 +1761,7 @@ pub(crate) async fn execute_test_with_extras(args: &TestArgs) -> Result<Structur
         runner: "unknown".to_string(),
         engine: None,
         engine_fallback_reason: None,
+        host_launch: None,
         passed: flake_report.passed_count,
         failed: flake_report.failed_count,
         skipped: flake_report.skipped_count,
@@ -1783,6 +1790,7 @@ pub(crate) async fn execute_test_with_extras(args: &TestArgs) -> Result<Structur
         selected_filters: initial_filters.clone(),
         affected_tests: None,
         flake_report: None,
+        slim_suspect: None,
         failures: Vec::new(),
         diagnostics: Vec::new(),
         crashes: Vec::new(),
@@ -1866,6 +1874,45 @@ pub(crate) async fn execute_test_with_extras(args: &TestArgs) -> Result<Structur
     }
     final_rep.selected_filters = initial_filters;
     final_rep.affected_tests = affected_report;
+
+    let rerun_failed_stock =
+        args.rerun_failed_stock || xcloom_sim::rerun_failed_stock_env_enabled();
+    let ran_in_slim_mode = report_ran_in_slim_mode(&final_rep);
+    let pass1_sim = final_rep.simulator.clone();
+    let mut stock_sim_identity: Option<String> = None;
+    if let Some(mut suspect) = xcloom_sim::run_with_slim_suspect_stock_rerun(
+        rerun_failed_stock,
+        ran_in_slim_mode,
+        &flake_report.failed_tests,
+        |failed_ids| {
+            let stock_args = build_stock_rerun_args(
+                args,
+                pass1_sim.as_ref(),
+                failed_ids,
+                &known_swift_testing_ids,
+            );
+            let stock_rep = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(crate::devux::execute_test_suite_single_pass(&stock_args))
+            })?;
+            stock_sim_identity = stock_rep.simulator.as_ref().map(format_simulator_identity);
+            let (passed, failed) = if let Some(ref pr) = stock_rep.pass_result {
+                (pr.passed_tests.clone(), pr.failed_tests.clone())
+            } else {
+                let failed: Vec<String> = stock_rep
+                    .failures
+                    .iter()
+                    .map(|f| normalize_test_identifier(&f.test_case))
+                    .collect();
+                (Vec::new(), failed)
+            };
+            Ok((passed, failed, stock_rep.ok))
+        },
+    ) {
+        suspect.stock_simulator = stock_sim_identity;
+        apply_slim_suspect_report(&mut final_rep, suspect);
+    }
+
     final_rep.flake_report = Some(flake_report);
     if args.upload && !args.dry_run {
         let uploaded = crate::cloud_cli::upload_build_test_summary(
@@ -1877,6 +1924,122 @@ pub(crate) async fn execute_test_with_extras(args: &TestArgs) -> Result<Structur
         final_rep.cloud_upload = Some(uploaded);
     }
     Ok(final_rep)
+}
+
+/// Returns `true` only when the completed simulator test pass actually ran with daemons disabled
+/// (rather than `--stock`, `XCLOOM_SIM_NO_SLIM=1`, a truncated all-categories plan, or a host
+/// `sim-boot --stock` escalation).
+fn report_ran_in_slim_mode(rep: &StructuredTestReport) -> bool {
+    if rep.simulator.is_none() {
+        return false;
+    }
+    if let Some(ref plan) = rep.slim_plan {
+        return plan.disabled_daemon_count > 0;
+    }
+    rep.simulator.as_ref().is_some_and(|s| s.slim)
+}
+
+fn format_simulator_identity(sim: &crate::devux::TestSimulatorReport) -> String {
+    let name = sim
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let runtime = sim
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (name, runtime) {
+        (Some(n), Some(rt)) => format!("{n} ({rt}, {})", sim.udid),
+        (Some(n), None) => format!("{n} ({})", sim.udid),
+        (None, Some(rt)) => format!("{} ({rt})", sim.udid),
+        (None, None) => sim.udid.clone(),
+    }
+}
+
+fn family_query_for_device_name(name: &str) -> String {
+    let low = name.trim().to_ascii_lowercase();
+    if low.contains("duo") {
+        "iphone-duo".to_string()
+    } else if low.contains("ipad") {
+        "ipad".to_string()
+    } else if low.contains("iphone se") {
+        "iphone-se".to_string()
+    } else if low.contains("iphone") && low.contains("pro") {
+        "iphone-pro".to_string()
+    } else if low.contains("iphone") {
+        "iphone".to_string()
+    } else {
+        name.trim().to_string()
+    }
+}
+
+/// Build the pass-2 stock rerun `TestArgs`: clears any caller-supplied slim `--udid` /
+/// `--lease-token`, skips pre-existing warm caller leases, preserves the pass-1 simulator's
+/// device model/family and OS runtime, and forces `stock = true`, `keep_sim = false`, and
+/// `shutdown_after = true` so pass 2 leases a clean Shutdown simulator, runs stock, and shuts it
+/// down without colliding with or shutting down any simulator the caller already held.
+fn build_stock_rerun_args(
+    args: &TestArgs,
+    pass1_sim: Option<&crate::devux::TestSimulatorReport>,
+    failed_ids: &[String],
+    known_swift_testing_ids: &BTreeSet<String>,
+) -> TestArgs {
+    let mut stock_args = args.clone();
+    stock_args.stock = true;
+    stock_args.rerun_failed_stock = false;
+    stock_args.retry_flakes = 0;
+    stock_args.udid.clear();
+    stock_args.lease_token = None;
+    stock_args.keep_sim = false;
+    stock_args.shutdown_after = true;
+    stock_args.skip_warm_caller_lease = true;
+    if let Some(sim) = pass1_sim {
+        if stock_args
+            .device_type
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Some(name) = sim
+                .device_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            // When pass 1 shut down its simulator, match its exact model; when pass 1 left its
+            // simulator booted (--keep-sim or caller-owned --udid), match the same device family
+            // so pass 2 does not collide with the still-booted slim instance or drift to another
+            // device family (e.g. iPad/Duo -> iPhone).
+            stock_args.device_type = Some(if sim.shut_down {
+                name.to_string()
+            } else {
+                family_query_for_device_name(name)
+            });
+        }
+        if stock_args
+            .runtime
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Some(rt) = sim
+                .runtime
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            stock_args.runtime = Some(rt.to_string());
+        }
+    }
+    stock_args.extra_filters = failed_ids.to_vec();
+    stock_args.extra_filter_specs = failed_ids
+        .iter()
+        .map(|raw| xcloom_direct::DirectTestFilterSpec::filter(normalize_test_identifier(raw)))
+        .collect();
+    stock_args.swift_testing_filter_ids = known_swift_testing_ids.clone();
+    stock_args.filter = failed_ids.to_vec();
+    stock_args.only_testing.clear();
+    stock_args
 }
 
 /// Render human-readable output for `xcloom test` including affected impact, dry-run plans,
@@ -1918,6 +2081,9 @@ pub(crate) fn render_test_human_report(args: &TestArgs, rep: &StructuredTestRepo
         if let Some(ref sp) = rep.slim_plan {
             out.push_str(&format!("  slim_plan: {}\n", sp.format_inline()));
         }
+        if let Some(ref ss) = rep.slim_suspect {
+            out.push_str(&xcloom_sim::render_slim_suspect_summary_human(ss));
+        }
         push_run_error_diagnostics(&mut out, rep);
         return out;
     }
@@ -1937,15 +2103,39 @@ pub(crate) fn render_test_human_report(args: &TestArgs, rep: &StructuredTestRepo
     if let Some(ref sp) = rep.slim_plan {
         out.push_str(&format!("  slim_plan: {}\n", sp.format_inline()));
     }
+    if let Some(ref ss) = rep.slim_suspect {
+        out.push_str(&xcloom_sim::render_slim_suspect_summary_human(ss));
+    }
     for f in &rep.failures {
         let loc = match (&f.file, f.line) {
             (Some(fp), Some(ln)) => format!(" ({fp}:{ln})"),
             _ => String::new(),
         };
-        out.push_str(&format!("  [FAIL] {}{loc}: {}\n", f.test_case, f.message));
+        let label = match f.label.as_deref() {
+            Some(l) if !l.trim().is_empty() => format!(" [{l}]"),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "  [FAIL]{label} {}{loc}: {}\n",
+            f.test_case, f.message
+        ));
     }
     push_run_error_diagnostics(&mut out, rep);
     out
+}
+
+/// Apply a slim-vs-stock rerun report onto `rep`, tagging failures that passed on stock with
+/// `label = Some("slim_suspect")` without rewriting `rep.ok`.
+pub(crate) fn apply_slim_suspect_report(
+    rep: &mut StructuredTestReport,
+    suspect: xcloom_sim::SlimSuspectReport,
+) {
+    for failure in &mut rep.failures {
+        if suspect.is_slim_suspect(&failure.test_case) {
+            failure.label = Some(xcloom_sim::SLIM_SUSPECT_LABEL.to_string());
+        }
+    }
+    rep.slim_suspect = Some(suspect);
 }
 
 /// For a failed run without per-test failures (a build error, a runner that never started, a
@@ -2129,6 +2319,7 @@ pub(crate) fn test_args_from_mcp(args_obj: &Value) -> Result<TestArgs> {
         shutdown_after,
         keep_sim,
         stock,
+        rerun_failed_stock: parse_flag(args_obj, TOOL, "rerun_failed_stock")?,
         no_cache,
         affected,
         only_failed,
@@ -2621,6 +2812,7 @@ Test Suite 'DemoTests.xctest' passed at direct.
             runner: "xcodebuild".to_string(),
             engine: None,
             engine_fallback_reason: None,
+            host_launch: None,
             passed: 0,
             failed: 0,
             skipped: 0,
@@ -2646,6 +2838,7 @@ Test Suite 'DemoTests.xctest' passed at direct.
             selected_filters: Vec::new(),
             affected_tests: None,
             flake_report: None,
+            slim_suspect: None,
             failures: Vec::new(),
             diagnostics: Vec::new(),
             crashes: Vec::new(),
@@ -2715,6 +2908,7 @@ Test Suite 'DemoTests.xctest' passed at direct.
             file: Some("/repo/Tests/AuthTests.swift".to_string()),
             line: Some(42),
             message: "XCTAssertEqual failed: (200) != (401)".to_string(),
+            label: None,
         }];
         record_pass_failures(&mut accumulated, &pass1_failures);
 
@@ -2725,6 +2919,7 @@ Test Suite 'DemoTests.xctest' passed at direct.
             file: None,
             line: None,
             message: "Test Case failed (crash)".to_string(),
+            label: None,
         }];
         record_pass_failures(&mut accumulated, &pass2_crash_failures);
 
@@ -2764,6 +2959,179 @@ Test Suite 'DemoTests.xctest' passed at direct.
         );
         assert_eq!(merged[0].line, Some(42));
         assert!(merged[0].message.contains("XCTAssertEqual"));
+    }
+
+    #[test]
+    fn slim_suspect_report_tags_pass_on_stock_failures_and_parses_mcp_flag() {
+        let mut rep = bare_report();
+        rep.ok = false;
+        rep.failed = 2;
+        rep.executed = 2;
+        rep.failures = vec![
+            TestFailureEntry {
+                test_case: "AppTests/PushTests/testRegister".to_string(),
+                file: None,
+                line: None,
+                message: "timed out waiting for APNs".to_string(),
+                label: None,
+            },
+            TestFailureEntry {
+                test_case: "AppTests/MathTests/testAdd".to_string(),
+                file: None,
+                line: None,
+                message: "expected 4 got 5".to_string(),
+                label: None,
+            },
+        ];
+
+        let suspect = xcloom_sim::classify_slim_vs_stock_rerun(
+            &[
+                "AppTests/PushTests/testRegister".to_string(),
+                "AppTests/MathTests/testAdd".to_string(),
+            ],
+            &["AppTests/PushTests/testRegister".to_string()],
+            &["AppTests/MathTests/testAdd".to_string()],
+            false,
+        );
+        apply_slim_suspect_report(&mut rep, suspect);
+
+        assert!(!rep.ok, "slim_suspect labeling must keep ok=false honestly");
+        assert_eq!(rep.failures[0].label.as_deref(), Some("slim_suspect"));
+        assert_eq!(rep.failures[1].label, None);
+        assert!(rep.slim_suspect.is_some());
+
+        let human = render_test_human_report(&TestArgs::default(), &rep);
+        assert!(human.contains("stock_rerun: 1/2 slim_suspect"), "{human}");
+        assert!(
+            human.contains("[FAIL] [slim_suspect] AppTests/PushTests/testRegister"),
+            "{human}"
+        );
+        assert!(
+            human.contains("[FAIL] AppTests/MathTests/testAdd"),
+            "{human}"
+        );
+
+        let parsed = test_args_from_mcp(&serde_json::json!({
+            "rerun_failed_stock": true
+        }))
+        .unwrap();
+        assert!(parsed.rerun_failed_stock);
+    }
+
+    #[test]
+    fn stock_rerun_detects_actual_slim_state_and_isolates_caller_udid_and_lease() {
+        // 1. No simulator (e.g. macOS host tests) -> not slim.
+        let mut rep = bare_report();
+        assert!(!report_ran_in_slim_mode(&rep));
+
+        // 2. Simulator present, but XCLOOM_SIM_NO_SLIM=1 / stock boot (`slim: false`, `slim_plan: None`) -> not slim.
+        rep.simulator = Some(crate::devux::TestSimulatorReport {
+            udid: "SIM-STOCK-1".into(),
+            booted_by_xcloom: true,
+            boot_backend: "sim-boot".into(),
+            shut_down: true,
+            slim: false,
+            ..Default::default()
+        });
+        assert!(!report_ran_in_slim_mode(&rep));
+
+        // 3. Simulator present with observed/truncated `slim_plan` having `disabled_daemon_count == 0` -> not slim.
+        rep.slim_plan = Some(xcloom_sim::SlimPlanSummary {
+            mode: "observed".into(),
+            disabled_daemon_count: 0,
+            ..Default::default()
+        });
+        assert!(!report_ran_in_slim_mode(&rep));
+
+        // 4. Simulator present with `disabled_daemon_count > 0` -> slim.
+        rep.slim_plan = Some(xcloom_sim::SlimPlanSummary {
+            mode: "observed".into(),
+            disabled_daemon_count: 140,
+            ..Default::default()
+        });
+        assert!(report_ran_in_slim_mode(&rep));
+
+        // 5. `build_stock_rerun_args` clears caller's slim `--udid` and `--lease-token`, skips
+        //    pre-existing warm caller leases, preserves pass-1 simulator device/runtime parity,
+        //    and forces an isolated stock run that shuts down its temporary simulator afterwards.
+        let base = TestArgs {
+            udid: "CALLER-SLIM-UDID".into(),
+            lease_token: Some("tok-caller-secret".into()),
+            keep_sim: true,
+            shutdown_after: false,
+            stock: false,
+            rerun_failed_stock: true,
+            retry_flakes: 3,
+            only_testing: vec!["AppTests".into()],
+            ..TestArgs::default()
+        };
+        let failed = vec!["AppTests/PushTests/testRegister".to_string()];
+        let swift_ids = BTreeSet::from(["AppTests/PushTests/testRegister".to_string()]);
+        let pass1_kept = crate::devux::TestSimulatorReport {
+            udid: "CALLER-SLIM-UDID".into(),
+            device_name: Some("iPad Pro 13-inch (M4)".into()),
+            runtime: Some("iOS.27.3".into()),
+            booted_by_xcloom: false,
+            boot_backend: "already-booted".into(),
+            shut_down: false,
+            slim: true,
+            ..Default::default()
+        };
+        let stock = build_stock_rerun_args(&base, Some(&pass1_kept), &failed, &swift_ids);
+        assert!(stock.stock);
+        assert!(!stock.rerun_failed_stock);
+        assert_eq!(stock.retry_flakes, 0);
+        assert!(
+            stock.udid.is_empty(),
+            "stock rerun must clear caller's slim --udid"
+        );
+        assert!(
+            stock.lease_token.is_none(),
+            "stock rerun must clear caller's --lease-token"
+        );
+        assert!(
+            !stock.keep_sim,
+            "stock rerun must not keep temporary stock sim"
+        );
+        assert!(
+            stock.shutdown_after,
+            "stock rerun must shut down its temporary stock sim"
+        );
+        assert!(
+            stock.skip_warm_caller_lease,
+            "stock rerun must bypass pre-existing warm caller leases"
+        );
+        assert_eq!(stock.device_type.as_deref(), Some("ipad"));
+        assert_eq!(stock.runtime.as_deref(), Some("iOS.27.3"));
+        assert!(stock.only_testing.is_empty());
+        assert_eq!(stock.filter, failed);
+        assert_eq!(stock.extra_filters, failed);
+
+        // 6. When pass 1 shut down its simulator, exact device model and runtime are preserved;
+        //    explicit caller `--device-type` / `--runtime` overrides are never overwritten.
+        let pass1_shutdown = crate::devux::TestSimulatorReport {
+            udid: "SIM-DUO-1".into(),
+            device_name: Some("iPhone Duo".into()),
+            runtime: Some("iOS.27.3".into()),
+            shut_down: true,
+            slim: true,
+            ..Default::default()
+        };
+        let stock_exact = build_stock_rerun_args(&base, Some(&pass1_shutdown), &failed, &swift_ids);
+        assert_eq!(stock_exact.device_type.as_deref(), Some("iPhone Duo"));
+        assert_eq!(stock_exact.runtime.as_deref(), Some("iOS.27.3"));
+        assert_eq!(
+            format_simulator_identity(&pass1_shutdown),
+            "iPhone Duo (iOS.27.3, SIM-DUO-1)"
+        );
+
+        let mut explicit = base.clone();
+        explicit.device_type = Some("iphone-se".into());
+        explicit.runtime = Some("26.2".into());
+        let stock_explicit =
+            build_stock_rerun_args(&explicit, Some(&pass1_shutdown), &failed, &swift_ids);
+        assert_eq!(stock_explicit.device_type.as_deref(), Some("iphone-se"));
+        assert_eq!(stock_explicit.runtime.as_deref(), Some("26.2"));
     }
 }
 

@@ -1,0 +1,753 @@
+{
+  "xcloom_version": "xcloom 0.11.2 (eaf98a9bee43)",
+  "xcode": "27.2 (27B52)",
+  "host_model": "Mac15,14",
+  "total_corpus_apps": 41,
+  "category_counts": {
+    "direct_pass": 19,
+    "verify_failed": 9,
+    "env_missing": 3,
+    "xcloom_gap": 4,
+    "not_attempted": 4,
+    "fallback_xcodebuild_pass": 2
+  },
+  "apps": [
+    {
+      "id": "aidoku",
+      "commit": "40e3311a597e2debfb1b530da63b883248a68a04",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 44.661,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (126 entries)"
+    },
+    {
+      "id": "amperfy",
+      "commit": "dd74c681e812caa73802b6092f4b786b1bb38b3c",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm"
+      ],
+      "spm_resolve_ms": 6841,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 50.259,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=27 [Base.lproj/nlu.appintents/4e60e7ede68b2694720f63b1105aa5d9.version, Frameworks/Alamofire_-213FC01918BCE467_PackageProduct.framework, Frameworks/Alamofire_-213FC01918BCE467_PackageProduct.framework/Alamofire_-213FC01918BCE467_PackageProduct, Frameworks/Alamofire_-213FC01918BCE467_PackageProduct.framework/Info.plist]; extra=2 [Base.lproj/nlu.appintents/c7e7f9baabbb409137d51ba15bf55bfd.version, Metadata.appintents/nlu/7eee505adcc2c009e7cc8da03809c0a2.version])"
+    },
+    {
+      "id": "anishelf",
+      "commit": "4de48e8bb5244b2863ce0fa8504ae5c831cbaca4",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 13513,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 30.034,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (59 entries)"
+    },
+    {
+      "id": "apple-backyard-birds",
+      "commit": "1843d5655bf884b501e2889ad9862ec58978fdbe",
+      "shapes": [
+        "swiftui",
+        "watch",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 19.442,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (516 entries)"
+    },
+    {
+      "id": "apple-food-truck",
+      "commit": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 8.865,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (55 entries)"
+    },
+    {
+      "id": "artsy-eigen",
+      "commit": "2090597b0f2a0be0b2d4d8ad18a12fcf3d8f83fc",
+      "shapes": [
+        "react-native",
+        "cocoapods",
+        "widget-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "env_missing",
+      "detail": "not cloned in repos-dir; missing host tools: yarn"
+    },
+    {
+      "id": "audiokit-cookbook",
+      "commit": "c37d41daedf161b47315b7ae24b07f41213b73be",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "spm_resolve_ms": 42955,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 26.851,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (149 entries)"
+    },
+    {
+      "id": "bitchat",
+      "commit": "1c782c1221455e4009789aefac0ce2cc397d8f75",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 22.338,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=1 [Localizations.zlib])"
+    },
+    {
+      "id": "bookplayer",
+      "commit": "5841a39afddb6de14d06d46feb25a829f6d41eea",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "watch",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 3.55,
+      "ok": false,
+      "verified": false,
+      "category": "xcloom_gap",
+      "detail": "XCLOOM-LINUX-UNSUPPORTED: the Linux builder cannot reproduce 1 input(s) of this project:   - [unmodeled-setting] target 'BookPlayerWatch': ASSETCATALOG_COMPILER_COMPLICATION_NAME = Complication -- compiler or linker build setting set to a v"
+    },
+    {
+      "id": "damus",
+      "commit": "4a94f666d7e159e380e10b4dbbb2967d1688709e",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 197.339,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (864 entries)"
+    },
+    {
+      "id": "element-ios",
+      "commit": "7ba8beb088978786a6fc0aa3c9324a33ee77c38a",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "cocoapods",
+        "xcodegen",
+        "spm",
+        "app-extension"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "not_attempted",
+      "detail": "skipped third-party setup: requires SSH matrix-ios-sdk submodule + xcodegen generate + network pod install (CocoaPods/Specs.git)"
+    },
+    {
+      "id": "feather",
+      "commit": "c6711cff7760d4571bc4cad2d4ffaa7150363df2",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "xcodebuild",
+      "fallback_reason": "unsupported direct-engine build rule [unmodeled-setting]: COMPRESS_PNG_FILES = NO",
+      "build_wall_s": 119.583,
+      "ok": true,
+      "verified": true,
+      "category": "fallback_xcodebuild_pass",
+      "detail": "plutil=0 codesign=0; fallback=unsupported direct-engine build rule [unmodeled-setting]: COMPRESS_PNG_FILES = NO"
+    },
+    {
+      "id": "firefox-ios",
+      "commit": "d0d614aa78d554224f5e2ae30c1b44dda9d89372",
+      "shapes": [
+        "uikit",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "not_attempted",
+      "detail": "skipped third-party setup: requires ./bootstrap.sh (Node.js + npm user scripts + nimbus-fml download)"
+    },
+    {
+      "id": "fsnotes",
+      "commit": "e91d3190e6f34575205c2eb1b91fc2ef03dfa716",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "share-extension",
+        "app-extension",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 27.592,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (318 entries)"
+    },
+    {
+      "id": "home-assistant-ios",
+      "commit": "ac2896d2f14a0e80d18e612eef7633d06b5be501",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm-heavy",
+        "watch",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 198.756,
+      "ok": false,
+      "verified": false,
+      "category": "xcloom_gap",
+      "detail": "swiftc (WatchApp) failed (exit 1): Sources/App/Assist/Audio/AudioPlayer.swift:3:8: error: no such module 'Shared'   1 | import AVFoundation   2 | import Foundation   3 | import Shared     |        `- error: no such module 'Shared'   4 |    "
+    },
+    {
+      "id": "icecubes",
+      "commit": "98098b9c4b5928f89f338203193c2bf40ab7f38c",
+      "shapes": [
+        "swiftui",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 59.931,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=19 [be.lproj/nlu.appintents/59d1b0664cda8f2de530abcee97e1325.version, ca.lproj/nlu.appintents/43876db014713df5dee076754b1d393d.version, de.lproj/nlu.appintents/06fbeec7f3766f3a41c58ab872c28f7c.version, en-GB.lproj/nlu.appintents/8e1cdb63a829699a616538a9d09ec329.version]; extra=19 [be.lproj/nlu.appintents/904c66245dba0ff89f0963c3860b088f.version, ca.lproj/nlu.appintents/84976c088ddc6fa6f537ff3ddeafeca8.version, de.lproj/nlu.appintents/1b99d3a61f172b0191acb820be1f73d4.version, en-GB.lproj/nlu.appintents/846c3dc3218b898744fbdc24b6c6ef78.version])"
+    },
+    {
+      "id": "icysky",
+      "commit": "03560c6a30277175ea91a6bfc63b50380542017c",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "spm_resolve_ms": 19897,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 30.177,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (16 entries)"
+    },
+    {
+      "id": "immich-mobile",
+      "commit": "ac9362f1010b590825d6090804c7d784d54d610c",
+      "shapes": [
+        "flutter",
+        "cocoapods",
+        "widget-extension",
+        "share-extension"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "env_missing",
+      "detail": "not cloned in repos-dir; missing host tools: flutter"
+    },
+    {
+      "id": "keepassium",
+      "commit": "ffd930d6836fe449b0a9569e12f9eaccbd7db8bf",
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "xcodebuild",
+      "fallback_reason": "failed to parse .xcworkspace for direct preflight (HEADER_SEARCH_PATHS '<BENCH_ROOT>/keepassium/src/YubiKit' escapes source_root '<BENCH_ROOT>/keepassium/src/KeePassium'; if this is a shared package in a monorepo, pass --workspace-root <monorepo root> or set \"workspace_root\" in .xcloom.json)",
+      "build_wall_s": 49.777,
+      "ok": true,
+      "verified": true,
+      "category": "fallback_xcodebuild_pass",
+      "detail": "plutil=0 codesign=0; fallback=failed to parse .xcworkspace for direct preflight (HEADER_SEARCH_PATHS '<BENCH_ROOT>/keepassium/src/YubiKit' escapes source_root '<BENCH_ROOT>/keepassium/src/KeePassium'; if this is a shared package in a monorepo, pass --workspace-root <monorepo root> or set \"workspace_root\" in .xcloom.json)"
+    },
+    {
+      "id": "kickstarter-ios",
+      "commit": "2c710dec9ec2e96f3739a42078c77c7306d1f066",
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 71.07,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (extra=7 [Stripe_Stripe3DS2.bundle/amex.der, Stripe_Stripe3DS2.bundle/cartes-bancaires.der, Stripe_Stripe3DS2.bundle/discover.der, Stripe_Stripe3DS2.bundle/ec_test.der])"
+    },
+    {
+      "id": "kiwix-apple",
+      "commit": "f3ae90cbe80eb076a6a3d0f5b37ce6c1dcd922f6",
+      "shapes": [
+        "swiftui",
+        "xcodegen",
+        "spm",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "not_attempted",
+      "detail": "not cloned in repos-dir and third-party setup skipped (tools present on host: brew,python3,xcodegen)"
+    },
+    {
+      "id": "localsend",
+      "commit": "541689d1a4e8fd552772109b82ae75ecd7722afd",
+      "shapes": [
+        "flutter",
+        "cocoapods",
+        "share-extension"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "env_missing",
+      "detail": "not cloned in repos-dir; missing host tools: flutter"
+    },
+    {
+      "id": "mastodon-ios",
+      "commit": "93d2cddc3af75e43d6974546ea134c32c9ea4228",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "share-extension",
+        "widget-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 49.702,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (5549 entries)"
+    },
+    {
+      "id": "mattermost-mobile",
+      "commit": "342739ee2d02b8be4411b7bef4c29ac258759ba6",
+      "shapes": [
+        "react-native",
+        "cocoapods",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": null,
+      "engine_used": "none",
+      "fallback_reason": null,
+      "build_wall_s": 0.0,
+      "ok": false,
+      "verified": false,
+      "category": "not_attempted",
+      "detail": "not cloned in repos-dir and third-party setup skipped (tools present on host: npm)"
+    },
+    {
+      "id": "mlem",
+      "commit": "0d0301f88182541ea960f86483d6f03434d0bb7f",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 41.049,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=1671 [Actions, Actions/.swiftpm, Actions/.swiftpm/xcode, Actions/Package.swift])"
+    },
+    {
+      "id": "netnewswire",
+      "commit": "cf07204cce7f1c5371140eb314a01bec6b840965",
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "widget-extension",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 24.877,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (259 entries)"
+    },
+    {
+      "id": "owncloud-ios",
+      "commit": "81caf4b36026f3451de324ae5ebf7f0a93bd363c",
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 18.401,
+      "ok": false,
+      "verified": false,
+      "category": "xcloom_gap",
+      "detail": "clang -c (batch) failed (exit 1): In file included from <SP_ROOT>/owncloud-ios/SourcePackages/checkouts/plcrashreporter/Source/PLCrashAsyncDwarfCFAState.cpp:27: In file included from <SCRUBBED_PATH>"
+    },
+    {
+      "id": "owntracks-ios",
+      "commit": "5413984e8fe7960ea55c9a9634ed2db39a6e1b32",
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 16.561,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (201 entries)"
+    },
+    {
+      "id": "pathtracker",
+      "commit": "2c6cffd3c0a3ba02477447ae4794fdd1fecaa39a",
+      "shapes": [
+        "swiftui",
+        "watch",
+        "widget-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 63.427,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (479 entries)"
+    },
+    {
+      "id": "pocketdex",
+      "commit": "c2e77c41ca9f27f19e2cefecdc967a829f6886e5",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "spm_resolve_ms": 3381,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 12.685,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (19 entries)"
+    },
+    {
+      "id": "pulse-demo",
+      "commit": "37b4702fced8a829d5af29a13f9e48666885ea52",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 16.047,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (9 entries)"
+    },
+    {
+      "id": "runestone",
+      "commit": "7a6d485f2a27711f8954b9060b0ca8054c18f8e9",
+      "shapes": [
+        "uikit",
+        "spm"
+      ],
+      "spm_resolve_ms": 8364,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 9.806,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (108 entries)"
+    },
+    {
+      "id": "signal-ios",
+      "commit": "a690a26d2cfe1bc15f99d73d2ef2054d41ba5e45",
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 93.283,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=115 [Frameworks/BonMot_1760A186445495_PackageProduct.framework, Frameworks/BonMot_1760A186445495_PackageProduct.framework/BonMot_1760A186445495_PackageProduct, Frameworks/BonMot_1760A186445495_PackageProduct.framework/Info.plist, Frameworks/BonMot_1760A186445495_PackageProduct.framework/_CodeSignature]; extra=72 [Frameworks/SignalServiceKit.framework/SDWebImage_SDWebImage.bundle, Frameworks/SignalServiceKit.framework/SDWebImage_SDWebImage.bundle/Info.plist, Frameworks/SignalServiceKit.framework/SDWebImage_SDWebImage.bundle/PrivacyInfo.xcprivacy, Frameworks/SignalServiceKit.framework/SDWebImage_SDWebImage.bundle/_CodeSignature])"
+    },
+    {
+      "id": "swift-paperless",
+      "commit": "07745001f403c07d05a85fdcd4b9d28b104bf8b7",
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "xcodegen",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 25.346,
+      "ok": false,
+      "verified": false,
+      "category": "xcloom_gap",
+      "detail": "swiftc (host tool XCStringsToolPlugin) failed (exit 1): <SP_ROOT>/swift-paperless/SourcePackages/checkouts/xcstrings-tool-plugin/XCStringsTool/Plugins/XCStringsToolPlugin/XCStringsToolPlugin.swift:"
+    },
+    {
+      "id": "swiftfin",
+      "commit": "5d48ca973c9e4891a416096c72b06a01dc6f3078",
+      "shapes": [
+        "swiftui",
+        "spm-heavy",
+        "tvos"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 90.867,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (843 entries)"
+    },
+    {
+      "id": "thunderbird-ios",
+      "commit": "b41cfaa9662c2837114619e4ba42ce0b965a2268",
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 31.87,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (extra=4 [Database.md, Design.md, Localization.md, Thunderbird.md])"
+    },
+    {
+      "id": "unwrap",
+      "commit": "f5fdfcd31bd91bc62683c84f3b693b4e8a0151b9",
+      "shapes": [
+        "swiftui",
+        "uikit"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 13.684,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (230 entries)"
+    },
+    {
+      "id": "whisperkit",
+      "commit": "9f99b5cb6a907730543823ad271b82532782a899",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 8182,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 20.879,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (16 entries)"
+    },
+    {
+      "id": "wikipedia-ios",
+      "commit": "11a763dea0c88c140ff8888772aa87ce6fa00c40",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 63.145,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=1455 [PlugIns/ContinueReadingWidget.appex/CocoaLumberjack_CocoaLumberjack.bundle, PlugIns/ContinueReadingWidget.appex/CocoaLumberjack_CocoaLumberjack.bundle/Info.plist, PlugIns/ContinueReadingWidget.appex/CocoaLumberjack_CocoaLumberjack.bundle/PrivacyInfo.xcprivacy, PlugIns/ContinueReadingWidget.appex/CocoaLumberjack_CocoaLumberjack.bundle/_CodeSignature]; extra=471 [Frameworks/WMF.framework/CocoaLumberjack_CocoaLumberjack.bundle, Frameworks/WMF.framework/CocoaLumberjack_CocoaLumberjack.bundle/Info.plist, Frameworks/WMF.framework/CocoaLumberjack_CocoaLumberjack.bundle/PrivacyInfo.xcprivacy, Frameworks/WMF.framework/CocoaLumberjack_CocoaLumberjack.bundle/_CodeSignature])"
+    },
+    {
+      "id": "wordpress-ios",
+      "commit": "a78af4a5a301a7aa539584302a210938680b73d6",
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "spm_resolve_ms": 0,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 174.283,
+      "ok": true,
+      "verified": false,
+      "category": "verify_failed",
+      "detail": "verify_failed: plutil=0 codesign=0; file_list_parity=fail (missing=3 [Metadata.appintents, Metadata.appintents/extract.actionsdata, Metadata.appintents/version.json]; extra=15 [Frameworks/Gutenberg.framework/RCTI18nStrings.bundle/_CodeSignature, Frameworks/Gutenberg.framework/RCTI18nStrings.bundle/_CodeSignature/CodeDirectory, Frameworks/Gutenberg.framework/RCTI18nStrings.bundle/_CodeSignature/CodeRequirements, Frameworks/Gutenberg.framework/RCTI18nStrings.bundle/_CodeSignature/CodeResources])"
+    },
+    {
+      "id": "yattee",
+      "commit": "10ea2798eee437b70cb4670a0d1ec2763d52596b",
+      "shapes": [
+        "swiftui",
+        "spm",
+        "share-extension",
+        "app-extension",
+        "multiplatform"
+      ],
+      "spm_resolve_ms": 15794,
+      "engine_used": "direct",
+      "fallback_reason": null,
+      "build_wall_s": 83.531,
+      "ok": true,
+      "verified": true,
+      "category": "direct_pass",
+      "detail": "plutil=0 codesign=0 file_list_parity=ok (175 entries)"
+    }
+  ]
+}

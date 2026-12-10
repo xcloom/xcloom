@@ -29,6 +29,7 @@ hex.workspace = true
 http.workspace = true
 libc.workspace = true
 md-5.workspace = true
+memmap2.workspace = true
 notify.workspace = true
 plist.workspace = true
 rand.workspace = true
@@ -40,12 +41,13 @@ symbolic-demangle.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
 xcloom-asc.workspace = true
 xcloom-car.workspace = true
 xcloom-core.workspace = true
 xcloom-sign.workspace = true
 zip.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
@@ -55,3 +57,15 @@ reqwest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt"] }
 tower = { workspace = true, features = ["util"] }
 xcloom-test-support.workspace = true
+
+[[test]]
+name = "xcframework_signature_oracle"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "code_identity_xcode_oracle"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "zstd_patch_oracle"
+required-features = ["oracle-tests"]

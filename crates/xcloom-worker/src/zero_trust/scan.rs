@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use xcloom_core::fs_safe::{read_bounded_regular_bytes, BoundedReadError};
 
 pub(crate) const MAX_PACKAGE_SWIFT_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_PACKAGE_SCAN_DIRS: usize = 4_096;
@@ -291,37 +292,23 @@ pub(crate) fn tokenize_swift_manifest_for_plugin_check(
 
 pub(crate) fn inspect_single_package_swift(
     manifest_p: &Path,
+    confine_root: &Path,
     candidate_dirs: &[PathBuf],
     policy_context: &str,
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(manifest_p).with_context(|| {
-        format!(
-            "inspecting Package.swift metadata at '{}'",
-            manifest_p.display()
+    let bytes = read_bounded_regular_bytes(
+        manifest_p,
+        MAX_PACKAGE_SWIFT_MANIFEST_BYTES,
+        Some(confine_root),
+    )
+    .map_err(|err| {
+        err.into_anyhow(
+            "Package.swift",
+            manifest_p,
+            Some(confine_root),
+            Some(policy_context),
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!(
-            "refusing symlink or non-regular Package.swift '{}' {policy_context}",
-            manifest_p.display()
-        );
-    }
-    if meta.len() > MAX_PACKAGE_SWIFT_MANIFEST_BYTES {
-        bail!(
-            "refusing oversized Package.swift ({} bytes > 2 MiB) at '{}' {policy_context}",
-            meta.len(),
-            manifest_p.display()
-        );
-    }
-    let bytes = fs::read(manifest_p)
-        .with_context(|| format!("reading Package.swift at '{}'", manifest_p.display()))?;
-    if bytes.len() as u64 > MAX_PACKAGE_SWIFT_MANIFEST_BYTES {
-        bail!(
-            "refusing oversized Package.swift ({} bytes > 2 MiB) at '{}' {policy_context}",
-            bytes.len(),
-            manifest_p.display()
-        );
-    }
     let raw = std::str::from_utf8(&bytes).with_context(|| {
         format!(
             "refusing non-UTF8 Package.swift at '{}' {policy_context}",
@@ -356,8 +343,7 @@ pub(crate) fn inspect_single_package_swift(
     Ok(())
 }
 
-pub(crate) const MAX_PBXPROJ_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const MAX_XCCONFIG_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_PBXPROJ_SCAN_BYTES: u64 = xcloom_direct::MAX_PBXPROJ_BYTES as u64;
 pub(crate) const MAX_XCSCHEME_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `.pbxproj` object types that make Xcode run arbitrary repository commands:
@@ -390,24 +376,18 @@ pub(crate) fn bail_forbidden_pbx_isa(isa: &str, pbx_p: &Path) -> Result<()> {
 
 /// Reject `.xcscheme` files whose Pre/Post actions run shell scripts (`ExecutionAction`),
 /// and any DTD/entity tricks that could hide such an element from a textual scan.
-pub(crate) fn inspect_single_xcscheme_for_untrusted_actions(scheme_p: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(scheme_p)
-        .with_context(|| format!("inspecting .xcscheme '{}'", scheme_p.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing symlinked .xcscheme '{}'", scheme_p.display());
-    }
-    if meta.is_dir() {
-        return Ok(());
-    }
-    if meta.len() > MAX_XCSCHEME_SCAN_BYTES {
-        bail!(
-            "refusing oversized .xcscheme '{}' ({} bytes > {MAX_XCSCHEME_SCAN_BYTES})",
-            scheme_p.display(),
-            meta.len()
-        );
-    }
-    let raw_bytes = fs::read(scheme_p)
-        .with_context(|| format!("reading .xcscheme '{}'", scheme_p.display()))?;
+pub(crate) fn inspect_single_xcscheme_for_untrusted_actions(
+    scheme_p: &Path,
+    confine_root: &Path,
+) -> Result<()> {
+    let raw_bytes =
+        match read_bounded_regular_bytes(scheme_p, MAX_XCSCHEME_SCAN_BYTES, Some(confine_root)) {
+            Ok(bytes) => bytes,
+            Err(BoundedReadError::Directory) => return Ok(()),
+            Err(err) => {
+                return Err(err.into_anyhow(".xcscheme", scheme_p, Some(confine_root), None));
+            }
+        };
     if raw_bytes.contains(&0) {
         bail!("refusing non-text .xcscheme '{}'", scheme_p.display());
     }
@@ -829,7 +809,7 @@ pub(crate) fn extract_openstep_pbxproj_srcroots_and_base_configs(
                     src_dir,
                     ".pbxproj baseConfigurationReference",
                 )?;
-                if cand.is_file() {
+                if fs::symlink_metadata(&cand).is_ok_and(|m| !m.is_dir()) {
                     resolved = Some(cand);
                     break;
                 }
@@ -841,7 +821,7 @@ pub(crate) fn extract_openstep_pbxproj_srcroots_and_base_configs(
                     src_dir,
                     ".pbxproj baseConfigurationReference",
                 )?;
-                if cand.is_file() {
+                if fs::symlink_metadata(&cand).is_ok_and(|m| !m.is_dir()) {
                     resolved = Some(cand);
                 }
             }
@@ -991,7 +971,7 @@ pub(crate) fn extract_plist_pbxproj_srcroots_and_base_configs(
                     src_dir,
                     ".pbxproj baseConfigurationReference",
                 )?;
-                if cand.is_file() {
+                if fs::symlink_metadata(&cand).is_ok_and(|m| !m.is_dir()) {
                     resolved = Some(cand);
                     break;
                 }
@@ -1003,7 +983,7 @@ pub(crate) fn extract_plist_pbxproj_srcroots_and_base_configs(
                     src_dir,
                     ".pbxproj baseConfigurationReference",
                 )?;
-                if cand.is_file() {
+                if fs::symlink_metadata(&cand).is_ok_and(|m| !m.is_dir()) {
                     resolved = Some(cand);
                 }
             }
@@ -1020,21 +1000,6 @@ pub(crate) fn inspect_single_xcworkspacedata(
     src_dir: &Path,
     policy_context: &str,
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(ws_data_p)
-        .with_context(|| format!("inspecting xcworkspacedata '{}'", ws_data_p.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "refusing symlinked contents.xcworkspacedata '{}' {policy_context}",
-            ws_data_p.display()
-        );
-    }
-    if meta.len() > MAX_XCCONFIG_SCAN_BYTES {
-        bail!(
-            "refusing oversized contents.xcworkspacedata '{}' ({} bytes > {MAX_XCCONFIG_SCAN_BYTES}) {policy_context}",
-            ws_data_p.display(),
-            meta.len()
-        );
-    }
     xcloom_direct::parse_xcworkspace_confined(ws_data_p, src_dir).with_context(|| {
         format!(
             "refusing unconfined or unsafe .xcworkspace FileRef in '{}' {policy_context}",
@@ -1050,20 +1015,8 @@ pub(crate) fn inspect_single_pbxproj_for_untrusted_phases(
     candidate_dirs: &mut Vec<PathBuf>,
     extra_base_configs: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(pbx_p)
-        .with_context(|| format!("inspecting .pbxproj '{}'", pbx_p.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing symlinked .pbxproj '{}'", pbx_p.display());
-    }
-    if meta.len() > MAX_PBXPROJ_SCAN_BYTES {
-        bail!(
-            "refusing oversized .pbxproj '{}' ({} bytes > {MAX_PBXPROJ_SCAN_BYTES})",
-            pbx_p.display(),
-            meta.len()
-        );
-    }
-    let raw_bytes =
-        fs::read(pbx_p).with_context(|| format!("reading .pbxproj '{}'", pbx_p.display()))?;
+    let raw_bytes = read_bounded_regular_bytes(pbx_p, MAX_PBXPROJ_SCAN_BYTES, Some(src_dir))
+        .map_err(|err| err.into_anyhow(".pbxproj", pbx_p, Some(src_dir), None))?;
     let trimmed = raw_bytes.trim_ascii_start();
     let proj_dir = pbx_p.parent().and_then(|p| p.parent()).unwrap_or(src_dir);
     if raw_bytes.starts_with(b"bplist")
@@ -1119,18 +1072,6 @@ pub(crate) fn inspect_single_xcconfig_for_untrusted_settings(
     src_dir: &Path,
     candidate_dirs: &[PathBuf],
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(xcc_p)
-        .with_context(|| format!("inspecting .xcconfig '{}'", xcc_p.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing symlinked .xcconfig '{}'", xcc_p.display());
-    }
-    if meta.len() > MAX_XCCONFIG_SCAN_BYTES {
-        bail!(
-            "refusing oversized .xcconfig '{}' ({} bytes > {MAX_XCCONFIG_SCAN_BYTES})",
-            xcc_p.display(),
-            meta.len()
-        );
-    }
     let mut stack = xcloom_direct::SettingsStack::new();
     stack.push_xcconfig_file(xcc_p, src_dir).with_context(|| {
         format!(
@@ -1270,7 +1211,10 @@ pub enum RepoScanMode {
     /// Authenticated tenant own-repo builds inside a Hosted Beta disposable `--once` VM
     /// (`mode = "build"`, no signing credentials): permits normal `PBXShellScriptBuildPhase`
     /// and Swift Macros/Plugins inside the disposable VM while strictly enforcing workspace
-    /// path confinement (no `..` escapes, broken/escaping symlinks, or absolute `/etc` refs).
+    /// path confinement (no `..` escapes, broken/escaping symlinks, or absolute `/etc` refs)
+    /// and rejecting leaf symlinks and non-regular files on scanned project/config files
+    /// (`.pbxproj`, `.xcconfig`, `contents.xcworkspacedata`, `project.yml`) via
+    /// `read_bounded_regular_bytes`.
     HostedEphemeralVm,
     /// Trusted self-hosted build: no static scan restriction.
     Trusted,
@@ -1573,17 +1517,8 @@ pub(crate) fn inspect_single_pbxproj_confinement_only(
     extra_base_configs: &mut Vec<PathBuf>,
     policy_context: &str,
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(pbx_p)
-        .with_context(|| format!("inspecting .pbxproj '{}'", pbx_p.display()))?;
-    if meta.len() > MAX_PBXPROJ_SCAN_BYTES {
-        bail!(
-            "refusing oversized .pbxproj '{}' ({} bytes > {MAX_PBXPROJ_SCAN_BYTES})",
-            pbx_p.display(),
-            meta.len()
-        );
-    }
-    let raw_bytes =
-        fs::read(pbx_p).with_context(|| format!("reading .pbxproj '{}'", pbx_p.display()))?;
+    let raw_bytes = read_bounded_regular_bytes(pbx_p, MAX_PBXPROJ_SCAN_BYTES, Some(src_dir))
+        .map_err(|err| err.into_anyhow(".pbxproj", pbx_p, Some(src_dir), Some(policy_context)))?;
     let trimmed = raw_bytes.trim_ascii_start();
     let proj_dir = pbx_p.parent().and_then(|p| p.parent()).unwrap_or(src_dir);
     if raw_bytes.starts_with(b"bplist")
@@ -1627,15 +1562,6 @@ pub(crate) fn inspect_single_pbxproj_confinement_only(
 }
 
 pub(crate) fn inspect_single_xcconfig_confinement_only(xcc_p: &Path, src_dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(xcc_p)
-        .with_context(|| format!("inspecting .xcconfig '{}'", xcc_p.display()))?;
-    if meta.len() > MAX_XCCONFIG_SCAN_BYTES {
-        bail!(
-            "refusing oversized .xcconfig '{}' ({} bytes > {MAX_XCCONFIG_SCAN_BYTES})",
-            xcc_p.display(),
-            meta.len()
-        );
-    }
     let mut stack = xcloom_direct::SettingsStack::new();
     stack.push_xcconfig_file(xcc_p, src_dir).with_context(|| {
         format!(
@@ -1821,7 +1747,7 @@ pub fn enforce_repo_policy_with_mode(
             if let Some(parent) = p.parent() {
                 push_unique_dir(&mut dirs, parent.to_path_buf());
             }
-            inspect_single_package_swift(p, &dirs, policy_context)?;
+            inspect_single_package_swift(p, src_dir, &dirs, policy_context)?;
         }
         for p in &xcconfig_files {
             let mut dirs = candidate_dirs.clone();
@@ -1834,7 +1760,7 @@ pub fn enforce_repo_policy_with_mode(
             inspect_single_xcworkspacedata(p, src_dir, policy_context)?;
         }
         for p in &xcscheme_files {
-            inspect_single_xcscheme_for_untrusted_actions(p)?;
+            inspect_single_xcscheme_for_untrusted_actions(p, src_dir)?;
         }
         for p in &xcodegen_files {
             let mut dirs = candidate_dirs.clone();

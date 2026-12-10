@@ -7,6 +7,7 @@ mod device_list;
 mod slim;
 mod slim_profiles;
 mod slim_source;
+mod slim_suspect;
 #[cfg(test)]
 mod tests;
 
@@ -45,11 +46,21 @@ pub use slim_profiles::{
     build_slim_profiles_catalog, find_slim_category, is_always_protected_daemon,
     resolve_default_slim_plan, split_csv_items, valid_slim_category_ids_display, AppSlimPlan,
     KeptCategory, SlimCategory, SlimCategoryCatalogEntry, SlimPlanSummary, SlimPolicy,
-    SlimProfileFile, SlimProfilesCatalog, ALWAYS_PROTECTED_DAEMONS, SLIM_CATEGORIES,
-    SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
+    SlimProfileFile, SlimProfilesCatalog, ALWAYS_PROTECTED_DAEMONS, DEFAULT_POLICY_KEEP_REASON,
+    SLIM_CATEGORIES, SLIM_DISABLED_DAEMONS, SLIM_SIGNAL_DAEMONS,
+};
+pub(crate) use slim_profiles::{
+    find_disabled_required_daemons, format_disabled_required_daemons_error,
+    plan_requires_non_store_for_host_queue,
 };
 pub use slim_source::{
     resolve_slim_plan, slim_plan_source, ResolvedSlimPlan, SlimPlanInputs, SlimPlanSource,
+};
+pub use slim_suspect::{
+    classify_slim_vs_stock_rerun, render_slim_suspect_summary_human,
+    rerun_failed_stock_env_enabled, run_with_slim_suspect_stock_rerun,
+    should_attempt_slim_stock_rerun, SlimSuspectCase, SlimSuspectReport, SlimSuspectVerdict,
+    SLIM_SUSPECT_LABEL, TEST_RERUN_FAILED_STOCK_ENV,
 };
 
 use anyhow::{bail, Context, Result};
@@ -222,6 +233,12 @@ pub struct BootOptions {
     pub slim_plan: Option<AppSlimPlan>,
 }
 
+/// Returns `true` when `XCLOOM_SIM_NO_SLIM` is truthy (`1`, `true`, `yes`, `on`), forcing stock
+/// simulator boots regardless of `--slim` or other boot backend env vars.
+pub fn sim_no_slim_env_enabled() -> bool {
+    env_truthy(SIM_NO_SLIM_ENV)
+}
+
 impl BootOptions {
     /// Pure, testable constructor resolving options from explicit environment inputs.
     pub fn from_env_inputs(
@@ -264,7 +281,7 @@ impl BootOptions {
             boot_bin.as_deref(),
             boot_cmd.as_deref(),
             path_var.as_deref(),
-            env_truthy(SIM_NO_SLIM_ENV),
+            sim_no_slim_env_enabled(),
         )?;
         opts.prefer_builtin_slim = env_truthy(SIM_PREFER_BUILTIN_SLIM_ENV);
         Ok(opts)
@@ -272,16 +289,18 @@ impl BootOptions {
 
     /// `true` when a host `sim-boot` queue on `PATH` owns this boot: it was found, the caller did
     /// not set `XCLOOM_SIM_PREFER_BUILTIN_SLIM`, and no slim plan needs XCLoom's native pre-boot
-    /// slimming. A plan needs it when the user requested it, or when an app analysis kept
-    /// `widgets` (the queue's default profile turns the widget daemons off, so the app's Live
-    /// Activities and widgets would not render). Other plans XCLoom derives yield to the queue.
+    /// slimming. A plan needs native slimming when the user requested it, or when an un-truncated
+    /// app analysis kept `widgets`. Other plans XCLoom derives (including truncated >64-framework
+    /// bundles and apps needing other non-`store` categories) stay in the host `sim-boot` queue
+    /// and pass `--stock` when required daemons would otherwise be turned off.
     fn uses_host_queue(&self) -> bool {
         self.legacy_queue_bin.is_some()
             && !self.prefer_builtin_slim
             && !(self.slim
                 && self.slim_plan.as_ref().is_some_and(|p| {
                     p.requested
-                        || (p.mode != "default_policy"
+                        || (!p.truncated
+                            && p.mode != "default_policy"
                             && p.kept_categories.iter().any(|k| k.id == "widgets"))
                 }))
     }
@@ -327,6 +346,10 @@ pub struct BootReport {
     /// stock fails instead).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stock_verified: bool,
+    /// Non-fatal post-boot verification diagnostics (for example, an external boot command whose
+    /// disabled daemon list could not be read or differed from a non-requested inferred plan).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// `mode` of a [`SlimPlanSummary`] built from the daemons `launchd_sim` reported disabled after
@@ -382,18 +405,69 @@ fn verify_stock_boot_with(
     Ok(())
 }
 
-/// After an external boot command: record the daemons `launchd_sim` actually runs without.
-fn observe_external_boot(runner: &mut dyn CommandRunner, report: &mut BootReport) {
+/// After an external boot command (`sim-boot` or `XCLOOM_SIM_BOOT_CMD`): record the daemons
+/// `launchd_sim` actually runs without, and verify them against protected/required daemons.
+///
+/// Hard-fails (shutting down the simulator when `owned` is true) if any always-protected daemon
+/// is disabled, or if an explicitly requested plan (`plan.requested == true`) has a required
+/// daemon disabled. Unexpected discrepancies on non-requested inferred plans, or an unreadable
+/// `launchctl print-disabled` output, are recorded as warnings in `report.warnings` and
+/// `report.slim_skipped_reason` rather than looping on boot-then-kill.
+fn observe_and_verify_external_boot(
+    runner: &mut dyn CommandRunner,
+    report: &mut BootReport,
+    opts: &BootOptions,
+    owned: bool,
+) -> Result<()> {
+    let push_warning = |report: &mut BootReport, note: String| {
+        report.warnings.push(note.clone());
+        report.slim_skipped_reason = Some(match report.slim_skipped_reason.take() {
+            Some(r) => format!("{r}; {note}"),
+            None => note,
+        });
+    };
     match crate::device_state::disabled::runtime_disabled_with(runner, &report.udid) {
-        Ok(disabled) => report.slim_plan = Some(observed_slim_summary(&disabled)),
+        Ok(disabled) => {
+            report.slim_plan = Some(observed_slim_summary(&disabled));
+            let violations = find_disabled_required_daemons(opts.slim_plan.as_ref(), &disabled);
+            if !violations.is_empty() {
+                let explicit_plan = opts.slim_plan.as_ref().is_some_and(|p| p.requested);
+                let hard_violations: Vec<_> = violations
+                    .iter()
+                    .filter(|v| explicit_plan || v.is_always_protected())
+                    .cloned()
+                    .collect();
+                if !hard_violations.is_empty() {
+                    if owned {
+                        let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &report.udid]));
+                    }
+                    bail!(
+                        "{}",
+                        format_disabled_required_daemons_error(
+                            &report.udid,
+                            &report.boot_backend,
+                            &hard_violations
+                        )
+                    );
+                }
+                push_warning(
+                    report,
+                    format_disabled_required_daemons_error(
+                        &report.udid,
+                        &report.boot_backend,
+                        &violations,
+                    ),
+                );
+            }
+        }
         Err(err) => {
-            let note = format!("could not read the disabled daemons after the boot: {err:#}");
-            report.slim_skipped_reason = Some(match report.slim_skipped_reason.take() {
-                Some(r) => format!("{r}; {note}"),
-                None => note,
-            });
+            push_warning(
+                report,
+                format!("could not read the disabled daemons after the boot: {err:#}"),
+            );
         }
     }
+    Ok(())
 }
 
 impl BootReport {
@@ -471,16 +545,28 @@ pub fn boot_device_with(
         ..BootReport::default()
     };
 
-    if dev.state.eq_ignore_ascii_case("Booted") {
+    let finish_already_booted = |runner: &mut dyn CommandRunner,
+                                 mut report: BootReport,
+                                 race_source: Option<&str>|
+     -> Result<BootReport> {
         if opts.reject_already_booted {
-            bail!(
-                "simulator '{}' ({udid}) is already booted (expected Shutdown); refusing to touch a simulator we did not boot",
-                dev.name
-            );
+            match race_source {
+                Some(src) => bail!(
+                    "simulator '{}' ({udid}) was already booted by another process ({src}); refusing to adopt or shut it down",
+                    dev.name
+                ),
+                None => bail!(
+                    "simulator '{}' ({udid}) is already booted (expected Shutdown); refusing to touch a simulator we did not boot",
+                    dev.name
+                ),
+            }
         }
         report.method = "already-booted".to_string();
         report.boot_backend = "already-booted".to_string();
         report.already_booted = true;
+        report.preboot_slim_applied = false;
+        report.slim = None;
+        report.slim_plan = None;
         report.slim_skipped_reason =
             Some("device was already booted; XCLoom does not modify a running simulator".into());
         if !opts.slim {
@@ -489,8 +575,20 @@ pub fn boot_device_with(
             report.stock_verified = true;
         }
         report.elapsed_ms = t0.elapsed().as_millis();
-        return Ok(report);
+        Ok(report)
+    };
+
+    if dev.state.eq_ignore_ascii_case("Booted") {
+        return finish_already_booted(runner, report, None);
     }
+
+    // Snapshot live `launchd_sim` before mutating `disabled.plist` or running any boot command:
+    // if another process already booted this UDID after `list_simulators` ran, never adopt or shut
+    // down its simulator.
+    if runner.sim_boot_instance_info(&udid).is_some() {
+        return finish_already_booted(runner, report, Some("launchd_sim already running"));
+    }
+
     // A stock boot that turns out not to be stock is shut down again (unless another process
     // owned the boot) and reported as an error.
     let check_stock = |runner: &mut dyn CommandRunner, report: &mut BootReport, owned: bool| {
@@ -525,12 +623,8 @@ pub fn boot_device_with(
         let out = runner
             .run(&argv[0], &argv[1..])
             .with_context(|| format!("running custom boot program {}", argv[0]))?;
-        let already_booted_race = output_reports_already_booted(&out);
-        if opts.reject_already_booted && already_booted_race {
-            bail!(
-                "simulator '{}' ({udid}) was already booted by another process before boot ran; refusing to adopt or shut it down",
-                dev.name
-            );
+        if output_reports_already_booted(&out) {
+            return finish_already_booted(runner, report, Some("before boot command ran"));
         }
         if !out.success {
             bail!(
@@ -541,9 +635,7 @@ pub fn boot_device_with(
             );
         }
         if let Err(err) = wait_until_booted_with(runner, &udid) {
-            if !already_booted_race {
-                let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &udid]));
-            }
+            let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &udid]));
             return Err(err);
         }
         report.method = "external-hook".to_string();
@@ -552,19 +644,28 @@ pub fn boot_device_with(
             "booted by {SIM_BOOT_CMD_ENV}/{SIM_BOOT_BIN_ENV}; daemon slimming is left to that command"
         ));
         if opts.slim {
-            observe_external_boot(runner, &mut report);
+            observe_and_verify_external_boot(runner, &mut report, opts, true)?;
         }
-        check_stock(runner, &mut report, !already_booted_race)?;
+        check_stock(runner, &mut report, true)?;
     } else if let Some(queue_bin) = opts
         .legacy_queue_bin
         .as_ref()
         .filter(|_| opts.uses_host_queue())
     {
-        // When `sim-boot` owns a slim boot, leave `disabled.plist` to it. For an explicit
-        // `--stock` boot on a Shutdown simulator, clear any persistent `com.apple.* => true`
-        // daemon disablement overrides left behind by a prior slim boot so `linkd`,
-        // CoreSpotlight, MapKit, and other system daemons actually start under `--stock`.
-        if !opts.slim
+        // Escalate host `sim-boot` to `--stock` BEFORE booting whenever an inferred plan needs
+        // evidenced non-`store` daemons or hit the 64-framework scan cap, so the boot stays in
+        // the shared Mac queue and keeps every required daemon enabled on the first attempt.
+        let needs_stock_for_plan = opts.slim
+            && opts
+                .slim_plan
+                .as_ref()
+                .is_some_and(plan_requires_non_store_for_host_queue);
+        let invoke_stock = !opts.slim || needs_stock_for_plan;
+
+        // When `sim-boot` owns a slim boot, leave `disabled.plist` to it. For a `--stock` boot on
+        // a Shutdown simulator, clear persistent `com.apple.* => true` overrides left by prior
+        // slim boots so all system daemons actually start under `--stock`.
+        if invoke_stock
             && dev.state.eq_ignore_ascii_case("Shutdown")
             && let Some((devices_root, tmp_root)) = opts
                 .devices_root
@@ -575,35 +676,34 @@ pub fn boot_device_with(
                 clear_persistent_slim_overrides_for_stock_at(devices_root, tmp_root, &udid)?;
         }
         let mut args = Vec::new();
-        if !opts.slim {
+        if invoke_stock {
             args.push("--stock".to_string());
         }
         args.push(udid.clone());
         let program = queue_bin.to_string_lossy().to_string();
         let out = runner.run(&program, &args)?;
-        if opts.reject_already_booted && output_reports_already_booted(&out) {
-            bail!(
-                "simulator '{}' ({udid}) was already booted by another process before sim-boot ran; refusing to adopt or shut it down",
-                dev.name
-            );
+        if output_reports_already_booted(&out) {
+            return finish_already_booted(runner, report, Some("before sim-boot ran"));
         }
         if !out.success {
             bail!("sim-boot failed on {udid}: {}", out.stderr_text());
         }
         report.boot_backend = "sim-boot".to_string();
         report.preboot_slim_applied = false;
-        report.method = if opts.slim {
-            "sim-boot-queue".to_string()
-        } else {
+        report.method = if invoke_stock {
             "sim-boot-queue-stock".to_string()
-        };
-        report.slim_skipped_reason = Some(if opts.slim {
-            "booted by the host `sim-boot` queue, which owns daemon slimming".into()
         } else {
+            "sim-boot-queue".to_string()
+        };
+        report.slim_skipped_reason = Some(if !opts.slim {
             "stock boot requested via host `sim-boot` queue".into()
+        } else if needs_stock_for_plan {
+            "escalated host `sim-boot` queue to `--stock` so app-required non-store daemons stay enabled".into()
+        } else {
+            "booted by the host `sim-boot` queue, which owns daemon slimming".into()
         });
         if opts.slim {
-            observe_external_boot(runner, &mut report);
+            observe_and_verify_external_boot(runner, &mut report, opts, true)?;
         }
         check_stock(runner, &mut report, true)?;
     } else {
@@ -619,6 +719,16 @@ pub fn boot_device_with(
             {
                 runner.pause(Duration::from_millis(500));
             }
+        }
+
+        // Re-check after acquiring the boot lock in case another process booted this simulator
+        // while we waited.
+        if runner.sim_boot_instance_info(&udid).is_some() {
+            return finish_already_booted(
+                runner,
+                report,
+                Some("launchd_sim started while waiting"),
+            );
         }
 
         let is_shutdown = dev.state.eq_ignore_ascii_case("Shutdown");
@@ -658,32 +768,23 @@ pub fn boot_device_with(
                 return Err(err);
             }
         };
-        if opts.reject_already_booted && output_reports_already_booted(&boot) {
+        if output_reports_already_booted(&boot) {
             rollback_preboot_plist();
-            bail!(
-                "simulator '{}' ({udid}) was already booted by another process before xcrun simctl boot ran; refusing to adopt or shut it down",
-                dev.name
-            );
+            return finish_already_booted(runner, report, Some("before xcrun simctl boot ran"));
         }
-        let already_booted_race =
-            !boot.success && boot.stderr_text().contains("current state: Booted");
-        if !boot.success && !already_booted_race {
+        if !boot.success {
             rollback_preboot_plist();
             bail!("simctl boot failed on {udid}: {}", boot.stderr_text());
         }
         match runner.run(XCRUN, &simctl_args(&["bootstatus", &udid, "-b"])) {
             Ok(bs) if bs.success => {}
             Ok(bs) => {
-                if !already_booted_race {
-                    let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &udid]));
-                }
+                let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &udid]));
                 rollback_preboot_plist();
                 bail!("simctl bootstatus failed on {udid}: {}", bs.stderr_text());
             }
             Err(err) => {
-                if !already_booted_race {
-                    let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &udid]));
-                }
+                let _ = runner.run(XCRUN, &simctl_args(&["shutdown", &udid]));
                 rollback_preboot_plist();
                 return Err(err);
             }
@@ -706,7 +807,7 @@ pub fn boot_device_with(
         } else {
             report.method = "xcloom-flock-stock".to_string();
             report.slim_skipped_reason = Some("stock boot requested".into());
-            check_stock(runner, &mut report, !already_booted_race)?;
+            check_stock(runner, &mut report, true)?;
         }
     }
 
@@ -885,6 +986,7 @@ pub(crate) mod fake {
     pub struct FakeRunner {
         pub calls: Vec<Vec<String>>,
         pub pauses: usize,
+        pre_boot_instance: Option<SimBootInstanceInfo>,
         respond: Responder,
     }
 
@@ -893,8 +995,14 @@ pub(crate) mod fake {
             Self {
                 calls: Vec::new(),
                 pauses: 0,
+                pre_boot_instance: None,
                 respond: Box::new(respond),
             }
+        }
+
+        pub fn with_pre_boot_instance(mut self, info: SimBootInstanceInfo) -> Self {
+            self.pre_boot_instance = Some(info);
+            self
         }
 
         pub fn ran(&self, needle: &[&str]) -> bool {
@@ -915,6 +1023,10 @@ pub(crate) mod fake {
 
         fn pause(&mut self, _d: Duration) {
             self.pauses += 1;
+        }
+
+        fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<SimBootInstanceInfo> {
+            self.pre_boot_instance.clone()
         }
     }
 

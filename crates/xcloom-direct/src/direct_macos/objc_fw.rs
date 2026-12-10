@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub(super) fn target_defines_module(target: &ResolvedPbxTarget) -> bool {
-    target
-        .build_settings
-        .get("DEFINES_MODULE")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("YES"))
+    match crate::pbxproj_build::setting_values::boolean(&target.build_settings, "DEFINES_MODULE") {
+        Ok(Some(v)) => v,
+        Ok(None) | Err(_) => false,
+    }
 }
 
 pub(super) fn target_needs_framework_module_staging(target: &ResolvedPbxTarget) -> bool {
@@ -33,11 +33,26 @@ pub(super) fn target_needs_static_module_staging(target: &ResolvedPbxTarget) -> 
 }
 
 pub(super) fn target_clang_enable_modules(target: &ResolvedPbxTarget) -> bool {
-    target
-        .build_settings
-        .get("CLANG_ENABLE_MODULES")
-        .map(|v| !v.trim().eq_ignore_ascii_case("NO"))
-        .unwrap_or(true)
+    match crate::pbxproj_build::setting_values::boolean(
+        &target.build_settings,
+        "CLANG_ENABLE_MODULES",
+    ) {
+        Ok(Some(v)) => v,
+        Ok(None) | Err(_) => true,
+    }
+}
+
+/// Fail closed in preflight when `CLANG_ENABLE_MODULES` or `DEFINES_MODULE` is set to a
+/// non-boolean or unresolved expression (e.g. `$(CUSTOM_FLAG)` or `MAYBE`).
+pub(super) fn module_boolean_setting_issues(target: &ResolvedPbxTarget) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for key in ["CLANG_ENABLE_MODULES", "DEFINES_MODULE"] {
+        if let Err(bad) = crate::pbxproj_build::setting_values::boolean(&target.build_settings, key)
+        {
+            out.push((key.to_string(), bad));
+        }
+    }
+    out
 }
 
 pub(super) fn resolve_swift_objc_header_name(
@@ -419,7 +434,7 @@ pub(super) fn stage_framework_export(
         } else if target_defines_module(target) {
             if let Some((ref sw_name, _)) = swift_hdr_src {
                 let mm_text = format!(
-                    "framework module {} {{\n  header \"{}\"\n  requires objc\n}}\n",
+                    "framework module {} {{\n  header \"{}\"\n  export *\n  requires objc\n}}\n",
                     target.module_name, sw_name
                 );
                 write_file_if_changed(&mm_path, mm_text.as_bytes())?;
@@ -533,7 +548,7 @@ pub(super) fn stage_static_library_module(
                 mm_text.push('\n');
             }
             mm_text.push_str(&format!(
-                "\nmodule {}.Swift {{\n  header \"{}\"\n  requires objc\n}}\n",
+                "\nmodule {}.Swift {{\n  header \"{}\"\n  export *\n  requires objc\n}}\n",
                 target.module_name, sw_name
             ));
         }
@@ -701,6 +716,7 @@ pub(super) struct CSourceCompileArgsSpec<'a> {
     pub(super) src: &'a PbxSourceFile,
     pub(super) triple: &'a str,
     pub(super) sdk_path: &'a Path,
+    pub(super) developer_dir: Option<&'a Path>,
     pub(super) is_debug: bool,
     pub(super) is_appex: bool,
     pub(super) emit_debug_info: bool,
@@ -719,33 +735,6 @@ pub(super) struct CSourceCompileArgsSpec<'a> {
     pub(super) hdr_fps: &'a CTargetHeaderFingerprints,
 }
 
-fn flag_state_disabled(flag_lists: &[&[String]], enable_flag: &str, disable_flag: &str) -> bool {
-    let mut disabled = false;
-    for list in flag_lists {
-        for tok in *list {
-            if tok == disable_flag {
-                disabled = true;
-            } else if tok == enable_flag {
-                disabled = false;
-            }
-        }
-    }
-    disabled
-}
-
-fn target_bool_setting(target: &ResolvedPbxTarget, key: &str) -> Option<bool> {
-    target.build_settings.get(key).and_then(|v| {
-        let t = v.trim();
-        if t.eq_ignore_ascii_case("YES") || t == "1" || t.eq_ignore_ascii_case("true") {
-            Some(true)
-        } else if t.eq_ignore_ascii_case("NO") || t == "0" || t.eq_ignore_ascii_case("false") {
-            Some(false)
-        } else {
-            None
-        }
-    })
-}
-
 /// Build hashed Clang flags, unhashed worktree/cache-path flags, and the exact header fingerprint
 /// for one C/ObjC/C++/ObjC++/Assembly source file across app, framework, appex, test, and SPM-DAG
 /// target paths.
@@ -754,189 +743,180 @@ pub(super) fn build_c_source_compile_args(
 ) -> (Vec<String>, Vec<String>, [u8; 32]) {
     let target = spec.target;
     let src = spec.src;
-    let is_cpp_family = matches!(src.language, SourceLanguage::Cpp | SourceLanguage::ObjCpp);
-    let is_c_or_objc = matches!(src.language, SourceLanguage::C | SourceLanguage::ObjC);
-    let is_objc_family = matches!(src.language, SourceLanguage::ObjC | SourceLanguage::ObjCpp);
-
-    // Xcode's `OTHER_CPLUSPLUSFLAGS` defaults to `$(OTHER_CFLAGS)` when unset, but when a target
-    // explicitly sets `OTHER_CPLUSPLUSFLAGS` it must NOT also inherit C-only `OTHER_CFLAGS`
-    // (such as `-std=gnu99` or `-x objective-c`) onto `.cpp`/`.mm` files unless `$(OTHER_CFLAGS)`
-    // was expanded into `OTHER_CPLUSPLUSFLAGS` during settings evaluation.
-    let active_lang_flags: &[String] = if is_cpp_family {
-        if !spec.extra_cxxflags.is_empty()
-            || target.build_settings.contains_key("OTHER_CPLUSPLUSFLAGS")
-        {
-            spec.extra_cxxflags
-        } else {
-            spec.extra_cflags
-        }
-    } else {
-        spec.extra_cflags
-    };
-
-    let flag_lists: [&[String]; 2] = [active_lang_flags, &src.compiler_flags];
-    let objc_arc = target_bool_setting(target, "CLANG_ENABLE_OBJC_ARC").unwrap_or(true)
-        && !flag_state_disabled(&flag_lists, "-fobjc-arc", "-fno-objc-arc");
-    let objc_weak = target_bool_setting(target, "CLANG_ENABLE_OBJC_WEAK").unwrap_or(false);
-    let cxx_modules_setting = target_bool_setting(target, "CLANG_ENABLE_CXX_MODULES")
-        .unwrap_or(false)
-        || target
-            .build_settings
-            .get("SWIFT_OBJC_INTEROP_MODE")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("objcxx"));
-    let modules_disabled_by_flag = flag_state_disabled(&flag_lists, "-fmodules", "-fno-modules");
-    let enable_modules = target_clang_enable_modules(target)
-        && !modules_disabled_by_flag
-        && (is_objc_family || (src.language == SourceLanguage::Cpp && cxx_modules_setting));
-
     let opt_flag = resolve_clang_opt_flag(&target.build_settings, spec.is_debug);
-    let mut flags = vec![
-        "-target".to_string(),
-        spec.triple.to_string(),
-        "-isysroot".to_string(),
-        spec.sdk_path.display().to_string(),
-        opt_flag.clone(),
-    ];
-    if src.language != SourceLanguage::Assembly
-        && let Some(lto_flag) = resolve_llvm_lto_mode(&target.build_settings).clang_flag()
-    {
-        flags.push(lto_flag.to_string());
-    }
-    flags.extend(spec.extra_pre_flags.iter().cloned());
-    if spec.emit_debug_info && src.language != SourceLanguage::Assembly {
-        flags.push("-g".into());
-    }
-    if target_application_extension_api_only(target, spec.is_appex) {
-        flags.push("-fapplication-extension".into());
-    }
-    if is_objc_family && objc_arc {
-        flags.push("-fobjc-arc".into());
-    } else if is_objc_family && objc_weak {
-        flags.push("-fobjc-weak".into());
-    }
-    // Clang.xcspec: ENABLE_STRICT_OBJC_MSGSEND applies to Objective-C(++) sources only and
-    // defaults to NO; GCC_NO_COMMON_BLOCKS = YES adds `-fno-common`.
-    if is_objc_family {
-        let strict = target_bool_setting(target, "ENABLE_STRICT_OBJC_MSGSEND").unwrap_or(false);
-        flags.push(format!(
-            "-DOBJC_OLD_DISPATCH_PROTOTYPES={}",
-            if strict { 0 } else { 1 }
-        ));
-    }
-    if src.language != SourceLanguage::Assembly
-        && target_bool_setting(target, "GCC_NO_COMMON_BLOCKS").unwrap_or(false)
-    {
-        flags.push("-fno-common".into());
-    }
-    if src.language != SourceLanguage::Assembly {
-        flags.extend(super::clang_settings::clang_codegen_setting_flags(
+    let clang_modules_setting = target_clang_enable_modules(target);
+    let layer_a_flags = if src.language != SourceLanguage::Assembly {
+        super::clang_settings::clang_codegen_setting_flags_for_developer_dir(
             &target.build_settings,
             &src.language,
             &opt_flag,
-        ));
-    }
-    if enable_modules {
-        flags.push("-fmodules".into());
-        if is_cpp_family && cxx_modules_setting {
-            flags.push("-fcxx-modules".into());
-        }
-        if let Some(mod_name) = spec.own_framework_module_name {
-            flags.push(format!("-fmodule-name={mod_name}"));
-        }
-    }
-    if is_c_or_objc {
-        if let Some(std_c) = target
-            .build_settings
-            .get("GCC_C_LANGUAGE_STANDARD")
-            .and_then(|raw| normalize_clang_std_setting(raw))
-        {
-            flags.push(format!("-std={std_c}"));
-        }
-    } else if is_cpp_family {
-        match target.build_settings.get("CLANG_CXX_LANGUAGE_STANDARD") {
-            Some(raw) => {
-                if let Some(std_cxx) = normalize_clang_std_setting(raw) {
-                    flags.push(format!("-std={std_cxx}"));
-                }
-            }
-            None => {
-                flags.push("-std=gnu++17".into());
-            }
-        }
-        if let Some(cxx_lib) = target
-            .build_settings
-            .get("CLANG_CXX_LIBRARY")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("compiler-default"))
-        {
-            flags.push(format!("-stdlib={cxx_lib}"));
-        }
-        if target_bool_setting(target, "GCC_ENABLE_CPP_EXCEPTIONS") == Some(false) {
-            flags.push("-fno-exceptions".into());
-        }
-        if target_bool_setting(target, "GCC_ENABLE_CPP_RTTI") == Some(false) {
-            flags.push("-fno-rtti".into());
-        }
-    }
-    if src.language != SourceLanguage::Assembly
-        && target_bool_setting(target, "ENABLE_NS_ASSERTIONS") == Some(false)
-        && !spec
-            .extra_c_defs
-            .iter()
-            .any(|d| d.starts_with("-DNS_BLOCK_ASSERTIONS"))
-    {
-        flags.push("-DNS_BLOCK_ASSERTIONS=1".into());
-    }
-    flags.extend(spec.extra_c_defs.iter().cloned());
-    flags.extend(active_lang_flags.iter().cloned());
-    for hd in spec.effective_header_dirs {
-        flags.push("-I".into());
-        flags.push(hd.display().to_string());
-    }
-    flags.extend(spec.xcf_clang_flags.iter().cloned());
-
-    for cf in &src.compiler_flags {
-        flags.push(cf.clone());
-    }
-
-    let mut unhashed = clang_unhashed_debug_prefix_flags(spec.source_root, spec.generated_hdr_dir);
-    if enable_modules {
-        unhashed.push(format!(
-            "-fmodules-cache-path={}",
-            spec.shared_module_cache.display()
-        ));
-        let mut seen_mms: BTreeSet<&Path> = BTreeSet::new();
-        for mm in spec.dep_modulemaps {
-            if mm.is_file() && seen_mms.insert(mm.as_path()) {
-                unhashed.push(format!("-fmodule-map-file={}", mm.display()));
-                if let Some(parent) = mm.parent() {
-                    unhashed.push("-I".into());
-                    unhashed.push(parent.display().to_string());
-                }
-            }
-        }
-    }
-    let mut seen_fws: BTreeSet<&Path> = BTreeSet::new();
-    for fw_dir in spec.framework_dirs {
-        if seen_fws.insert(fw_dir.as_path()) {
-            unhashed.push("-F".into());
-            unhashed.push(fw_dir.display().to_string());
-        }
-    }
-
-    let use_pch = src.language != SourceLanguage::Assembly
-        && target.prefix_header.as_deref().is_some_and(Path::is_file);
-    let hdr_fp = if use_pch {
-        if let Some(pch) = target.prefix_header.as_deref() {
-            unhashed.push("-include".into());
-            unhashed.push(pch.display().to_string());
-        }
-        spec.hdr_fps.with_pch
+            clang_modules_setting,
+            spec.developer_dir,
+        )
     } else {
-        spec.hdr_fps.without_pch
+        Vec::new()
     };
+    let dep_modulemaps: Vec<FileExistenceFact> = spec
+        .dep_modulemaps
+        .iter()
+        .map(|p| FileExistenceFact::probe(p.clone()))
+        .collect();
+    let prefix_header = target
+        .prefix_header
+        .as_ref()
+        .map(|p| FileExistenceFact::probe(p.clone()));
+    let (angle_header_dirs, quote_header_dirs) = crate::pbxproj_build::partition_header_search_dirs(
+        target,
+        spec.source_root,
+        spec.effective_header_dirs,
+    );
+    let mut extra_pre_flags_with_quote: Vec<String> = Vec::new();
+    let effective_extra_pre_flags: &[String] = if quote_header_dirs.is_empty() {
+        spec.extra_pre_flags
+    } else {
+        extra_pre_flags_with_quote.extend(spec.extra_pre_flags.iter().cloned());
+        for qd in &quote_header_dirs {
+            extra_pre_flags_with_quote.push("-iquote".into());
+            extra_pre_flags_with_quote.push(qd.display().to_string());
+        }
+        &extra_pre_flags_with_quote
+    };
+    let flags_spec = ClangFlagsSpec {
+        build_settings: &target.build_settings,
+        language: &src.language,
+        per_file_flags: &src.compiler_flags,
+        triple: spec.triple,
+        is_debug: spec.is_debug,
+        is_appex: spec.is_appex,
+        emit_debug_info: spec.emit_debug_info,
+        source_root: spec.source_root,
+        shared_module_cache: spec.shared_module_cache,
+        generated_hdr_dir: spec.generated_hdr_dir,
+        effective_header_dirs: &angle_header_dirs,
+        framework_dirs: spec.framework_dirs,
+        dep_modulemaps: &dep_modulemaps,
+        own_framework_module_name: spec.own_framework_module_name,
+        extra_c_defs: spec.extra_c_defs,
+        extra_cflags: spec.extra_cflags,
+        extra_cxxflags: spec.extra_cxxflags,
+        xcf_clang_flags: spec.xcf_clang_flags,
+        extra_pre_flags: effective_extra_pre_flags,
+        layer_a_flags: &layer_a_flags,
+        prefix_header: prefix_header.as_ref(),
+        hdr_fp_with_pch: spec.hdr_fps.with_pch,
+        hdr_fp_without_pch: spec.hdr_fps.without_pch,
+    };
+    build_clang_flags_pure(&flags_spec, spec.sdk_path)
+}
 
-    (flags, unhashed, hdr_fp)
+#[cfg(feature = "oracle-tests")]
+pub(super) fn oracle_minimal_target(
+    settings: &BTreeMap<String, String>,
+    resources: Vec<crate::pbxproj_build::PbxResourceItem>,
+) -> ResolvedPbxTarget {
+    ResolvedPbxTarget {
+        id: "T_ORACLE".into(),
+        name: "Probe".into(),
+        product_name: "Probe".into(),
+        module_name: "Probe".into(),
+        bundle_id: "com.example.probe".into(),
+        product_type: "com.apple.product-type.application".into(),
+        deployment_target: "17.0".into(),
+        explicit_deployment_target: None,
+        marketing_version: "1.0".into(),
+        current_project_version: "1".into(),
+        infoplist_file: None,
+        info_plist_properties: plist::Dictionary::new(),
+        generate_infoplist: true,
+        code_sign_entitlements: None,
+        inline_entitlements: None,
+        bridging_header: None,
+        prefix_header: None,
+        modulemap_file: None,
+        public_headers: Vec::new(),
+        private_headers: Vec::new(),
+        project_headers: Vec::new(),
+        build_settings: settings.clone(),
+        sources: Vec::new(),
+        resources,
+        interface_builder_files: Vec::new(),
+        metal_sources: Vec::new(),
+        icon_bundles: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        intent_definitions: Vec::new(),
+        ml_models: Vec::new(),
+        scn_assets: Vec::new(),
+        sprite_atlases: Vec::new(),
+        build_rules: Vec::new(),
+        extra_build_rule_inputs: Vec::new(),
+        copy_files: Vec::new(),
+        legacy_target: None,
+        header_search_dirs: Vec::new(),
+        system_frameworks: Vec::new(),
+        system_libraries: Vec::new(),
+        xcframeworks: Vec::new(),
+        dependency_target_ids: Vec::new(),
+        dep_embed_subdirs: Default::default(),
+        dep_keep_headers: Default::default(),
+        swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
+        shell_script_phases: Vec::new(),
+        settings_diagnostics: Vec::new(),
+    }
+}
+
+/// Oracle-only helper calling [`build_c_source_compile_args`] directly for real-`xcodebuild` T1
+/// differential tests.
+#[cfg(feature = "oracle-tests")]
+pub fn oracle_build_c_source_compile_args(
+    settings: &BTreeMap<String, String>,
+    language: SourceLanguage,
+    is_debug: bool,
+) -> Vec<String> {
+    let ext = match language {
+        SourceLanguage::C => "c",
+        SourceLanguage::Cpp => "cpp",
+        SourceLanguage::ObjC => "m",
+        SourceLanguage::ObjCpp => "mm",
+        SourceLanguage::Assembly => "s",
+        SourceLanguage::Swift => "swift",
+    };
+    let target = oracle_minimal_target(settings, Vec::new());
+    let src = PbxSourceFile {
+        path: PathBuf::from(format!("/tmp/probe.{ext}")),
+        language,
+        compiler_flags: Vec::new(),
+    };
+    let hdr_fps = CTargetHeaderFingerprints {
+        with_pch: [0u8; 32],
+        without_pch: [0u8; 32],
+    };
+    let (flags, _, _) = build_c_source_compile_args(&CSourceCompileArgsSpec {
+        target: &target,
+        src: &src,
+        triple: "arm64-apple-ios17.0-simulator",
+        sdk_path: Path::new("/SDK"),
+        developer_dir: None,
+        is_debug,
+        is_appex: false,
+        emit_debug_info: false,
+        source_root: Path::new("/tmp"),
+        shared_module_cache: Path::new("/tmp/mod"),
+        generated_hdr_dir: None,
+        effective_header_dirs: &[],
+        framework_dirs: &[],
+        dep_modulemaps: &[],
+        own_framework_module_name: None,
+        extra_c_defs: &[],
+        extra_cflags: &[],
+        extra_cxxflags: &[],
+        xcf_clang_flags: &[],
+        extra_pre_flags: &[],
+        hdr_fps: &hdr_fps,
+    });
+    flags
 }
 
 /// Collect compile-time search paths (`.swiftmodule` dirs, public header dirs, and compile
@@ -1091,6 +1071,8 @@ mod c_flags_tests {
             dep_embed_subdirs: Default::default(),
             dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),
         }
@@ -1130,6 +1112,7 @@ mod c_flags_tests {
             src: &mm_src,
             triple: "arm64-apple-ios17.0-simulator",
             sdk_path: Path::new("/SDK"),
+            developer_dir: None,
             is_debug: false,
             is_appex: false,
             emit_debug_info: true,
@@ -1182,6 +1165,7 @@ mod c_flags_tests {
             src: &mm_plain,
             triple: "arm64-apple-ios17.0-simulator",
             sdk_path: Path::new("/SDK"),
+            developer_dir: None,
             is_debug: true,
             is_appex: false,
             emit_debug_info: true,
@@ -1216,6 +1200,7 @@ mod c_flags_tests {
             src: &c_src,
             triple: "arm64-apple-ios17.0-simulator",
             sdk_path: Path::new("/SDK"),
+            developer_dir: None,
             is_debug: true,
             is_appex: false,
             emit_debug_info: true,
@@ -1235,5 +1220,333 @@ mod c_flags_tests {
         });
         assert!(c_flags.contains(&"-std=gnu11".to_string()));
         assert!(!c_flags.contains(&"-fmodules".to_string()));
+    }
+
+    #[test]
+    fn clang_modules_autolink_no_emits_fno_autolink_and_isolates_cache_keys() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let mc = root.join("mc");
+        let hdr_fps = CTargetHeaderFingerprints {
+            with_pch: [3u8; 32],
+            without_pch: [4u8; 32],
+        };
+
+        let make_args = |tgt: &ResolvedPbxTarget, src: &PbxSourceFile| {
+            build_c_source_compile_args(&CSourceCompileArgsSpec {
+                target: tgt,
+                src,
+                triple: "arm64-apple-ios17.0-simulator",
+                sdk_path: Path::new("/SDK"),
+                developer_dir: None,
+                is_debug: true,
+                is_appex: false,
+                emit_debug_info: true,
+                source_root: root,
+                shared_module_cache: &mc,
+                generated_hdr_dir: None,
+                effective_header_dirs: &[],
+                framework_dirs: &[],
+                dep_modulemaps: &[],
+                own_framework_module_name: None,
+                extra_c_defs: &[],
+                extra_cflags: &[],
+                extra_cxxflags: &[],
+                xcf_clang_flags: &[],
+                extra_pre_flags: &[],
+                hdr_fps: &hdr_fps,
+            })
+        };
+
+        let tgt_no_autolink = minimal_target(&[
+            ("CLANG_ENABLE_MODULES", "YES"),
+            ("CLANG_MODULES_AUTOLINK", "NO"),
+        ]);
+        let tgt_yes_autolink = minimal_target(&[
+            ("CLANG_ENABLE_MODULES", "YES"),
+            ("CLANG_MODULES_AUTOLINK", "YES"),
+        ]);
+        let tgt_no_modules = minimal_target(&[
+            ("CLANG_ENABLE_MODULES", "NO"),
+            ("CLANG_MODULES_AUTOLINK", "NO"),
+        ]);
+
+        // Emitted on C, ObjC, C++, ObjC++ when CLANG_ENABLE_MODULES=YES and AUTOLINK=NO.
+        for (file, lang) in [
+            ("a.c", SourceLanguage::C),
+            ("b.m", SourceLanguage::ObjC),
+            ("c.cpp", SourceLanguage::Cpp),
+            ("d.mm", SourceLanguage::ObjCpp),
+        ] {
+            let src = PbxSourceFile {
+                path: root.join(file),
+                language: lang,
+                compiler_flags: Vec::new(),
+            };
+            let (flags_no, _, _) = make_args(&tgt_no_autolink, &src);
+            let (flags_yes, _, _) = make_args(&tgt_yes_autolink, &src);
+            let (flags_mod_off, _, _) = make_args(&tgt_no_modules, &src);
+            assert!(
+                flags_no.contains(&"-fno-autolink".to_string()),
+                "expected -fno-autolink for {file}: {flags_no:?}"
+            );
+            assert!(
+                !flags_yes.contains(&"-fno-autolink".to_string()),
+                "unexpected -fno-autolink when YES for {file}: {flags_yes:?}"
+            );
+            assert!(
+                !flags_mod_off.contains(&"-fno-autolink".to_string()),
+                "unexpected -fno-autolink when CLANG_ENABLE_MODULES=NO for {file}: {flags_mod_off:?}"
+            );
+        }
+
+        // Per-file `-fno-modules` suppresses `-fmodules` on that translation unit, while
+        // `CLANG_MODULES_AUTOLINK = NO` still follows the build-setting `Condition =
+        // "$(CLANG_ENABLE_MODULES)"` from `Clang.xcspec` (matching Xcode's shared `-common-args`).
+        let src_no_mod_flag = PbxSourceFile {
+            path: root.join("e.m"),
+            language: SourceLanguage::ObjC,
+            compiler_flags: vec!["-fno-modules".into()],
+        };
+        let (flags_per_file_off, _, _) = make_args(&tgt_no_autolink, &src_no_mod_flag);
+        assert!(
+            !flags_per_file_off.contains(&"-fmodules".to_string()),
+            "per-file -fno-modules must suppress -fmodules: {flags_per_file_off:?}"
+        );
+        assert!(
+            flags_per_file_off.contains(&"-fno-autolink".to_string()),
+            "CLANG_ENABLE_MODULES=YES + CLANG_MODULES_AUTOLINK=NO still emits -fno-autolink per Clang.xcspec Condition: {flags_per_file_off:?}"
+        );
+
+        // Assembly files never receive -fno-autolink.
+        let asm_src = PbxSourceFile {
+            path: root.join("f.S"),
+            language: SourceLanguage::Assembly,
+            compiler_flags: Vec::new(),
+        };
+        let (asm_flags, _, _) = make_args(&tgt_no_autolink, &asm_src);
+        assert!(!asm_flags.contains(&"-fno-autolink".to_string()));
+
+        // Both direct and perfile-base CAS keys differ between AUTOLINK=YES and AUTOLINK=NO.
+        let b_path = root.join("b.m");
+        std::fs::write(&b_path, "@import Foundation;\n").unwrap();
+        let m_src = PbxSourceFile {
+            path: b_path.clone(),
+            language: SourceLanguage::ObjC,
+            compiler_flags: Vec::new(),
+        };
+        let (flags_no, unhashed_no, _) = make_args(&tgt_no_autolink, &m_src);
+        let (flags_yes, unhashed_yes, _) = make_args(&tgt_yes_autolink, &m_src);
+        let k_no = compute_c_file_cache_key(
+            &b_path,
+            root,
+            &flags_no,
+            &[9u8; 32],
+            &hdr_fps.without_pch,
+            None,
+        )
+        .unwrap();
+        let k_yes = compute_c_file_cache_key(
+            &b_path,
+            root,
+            &flags_yes,
+            &[9u8; 32],
+            &hdr_fps.without_pch,
+            None,
+        )
+        .unwrap();
+        assert_ne!(k_no, k_yes, "C file CAS key must distinguish -fno-autolink");
+
+        let sc = StatHashCache::in_memory();
+        let bk_no = compute_c_perfile_base_key(
+            &b_path,
+            root,
+            None,
+            None,
+            &flags_no,
+            &unhashed_no,
+            &[9u8; 32],
+            &sc,
+            None,
+        )
+        .unwrap();
+        let bk_yes = compute_c_perfile_base_key(
+            &b_path,
+            root,
+            None,
+            None,
+            &flags_yes,
+            &unhashed_yes,
+            &[9u8; 32],
+            &sc,
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            bk_no, bk_yes,
+            "perfile base CAS key must distinguish -fno-autolink"
+        );
+    }
+
+    #[test]
+    fn target_clang_enable_modules_honors_xcode_boolean_values() {
+        for disabled in [
+            "NO",
+            "no",
+            "0",
+            "false",
+            "FALSE",
+            " false ",
+            "$(inherited) 0",
+        ] {
+            let t = minimal_target(&[("CLANG_ENABLE_MODULES", disabled)]);
+            assert!(
+                !target_clang_enable_modules(&t),
+                "CLANG_ENABLE_MODULES={disabled:?} must disable Clang modules"
+            );
+        }
+        for enabled in ["YES", "yes", "1", "true", "TRUE", " 1 ", "$(inherited) YES"] {
+            let t = minimal_target(&[("CLANG_ENABLE_MODULES", enabled)]);
+            assert!(
+                target_clang_enable_modules(&t),
+                "CLANG_ENABLE_MODULES={enabled:?} must enable Clang modules"
+            );
+        }
+        assert!(
+            target_clang_enable_modules(&minimal_target(&[])),
+            "unset CLANG_ENABLE_MODULES must default to enabled"
+        );
+        for invalid in ["MAYBE", "2", "$(FOO)", "$(inherited) MAYBE"] {
+            let t = minimal_target(&[("CLANG_ENABLE_MODULES", invalid)]);
+            let issues = module_boolean_setting_issues(&t);
+            assert!(
+                issues
+                    .iter()
+                    .any(|(k, _)| k == "CLANG_ENABLE_MODULES"),
+                "module_boolean_setting_issues must fail closed on CLANG_ENABLE_MODULES={invalid:?}: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn always_search_user_paths_no_emits_iquote_for_implicit_project_headers_and_user_paths() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let explicit_dir = root.join("explicit_inc");
+        let vendor_shim_dir = root.join("vendor/std");
+        let user_hdr_dir = root.join("user_inc");
+        let external_spm_dir = root.join("spm_dep_inc");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        fs::create_dir_all(&vendor_shim_dir).unwrap();
+        fs::create_dir_all(&user_hdr_dir).unwrap();
+        fs::create_dir_all(&external_spm_dir).unwrap();
+        let c_file = root.join("a.c");
+        fs::write(&c_file, "int f(void) { return 0; }\n").unwrap();
+
+        let mut t = minimal_target(&[
+            ("ALWAYS_SEARCH_USER_PATHS", "NO"),
+            ("HEADER_SEARCH_PATHS", "$(PROJECT_DIR)/explicit_inc"),
+            ("USER_HEADER_SEARCH_PATHS", "$(PROJECT_DIR)/user_inc"),
+            ("PROJECT_DIR", &root.display().to_string()),
+        ]);
+        t.header_search_dirs = vec![
+            vendor_shim_dir.clone(),
+            explicit_dir.clone(),
+            user_hdr_dir.clone(),
+        ];
+        let effective = vec![
+            vendor_shim_dir.clone(),
+            explicit_dir.clone(),
+            user_hdr_dir.clone(),
+            external_spm_dir.clone(),
+        ];
+        let src = PbxSourceFile {
+            path: c_file,
+            language: SourceLanguage::C,
+            compiler_flags: Vec::new(),
+        };
+        let hdr_fps = CTargetHeaderFingerprints {
+            with_pch: [0u8; 32],
+            without_pch: [0u8; 32],
+        };
+        let mc = root.join("mc");
+        let (flags, _, _) = build_c_source_compile_args(&CSourceCompileArgsSpec {
+            target: &t,
+            src: &src,
+            triple: "arm64-apple-ios17.0-simulator",
+            sdk_path: Path::new("/SDK"),
+            developer_dir: None,
+            is_debug: true,
+            is_appex: false,
+            emit_debug_info: false,
+            source_root: root,
+            shared_module_cache: &mc,
+            generated_hdr_dir: None,
+            effective_header_dirs: &effective,
+            framework_dirs: &[],
+            dep_modulemaps: &[],
+            own_framework_module_name: None,
+            extra_c_defs: &[],
+            extra_cflags: &[],
+            extra_cxxflags: &[],
+            xcf_clang_flags: &[],
+            extra_pre_flags: &[],
+            hdr_fps: &hdr_fps,
+        });
+        let has_pair = |flag: &str, dir: &Path| {
+            flags
+                .windows(2)
+                .any(|w| w[0] == flag && w[1] == dir.display().to_string())
+        };
+        assert!(
+            has_pair("-I", &explicit_dir),
+            "HEADER_SEARCH_PATHS must use -I: {flags:?}"
+        );
+        assert!(
+            has_pair("-I", &external_spm_dir),
+            "external/SPM dep dirs must use -I: {flags:?}"
+        );
+        assert!(
+            has_pair("-iquote", &vendor_shim_dir) && !has_pair("-I", &vendor_shim_dir),
+            "implicit project_header_dirs must use -iquote (never -I) when ALWAYS_SEARCH_USER_PATHS=NO: {flags:?}"
+        );
+        assert!(
+            has_pair("-iquote", &user_hdr_dir) && !has_pair("-I", &user_hdr_dir),
+            "USER_HEADER_SEARCH_PATHS must use -iquote when ALWAYS_SEARCH_USER_PATHS=NO: {flags:?}"
+        );
+
+        // When ALWAYS_SEARCH_USER_PATHS=YES, legacy mode keeps all dirs on -I.
+        t.build_settings
+            .insert("ALWAYS_SEARCH_USER_PATHS".into(), "YES".into());
+        let (flags_yes, _, _) = build_c_source_compile_args(&CSourceCompileArgsSpec {
+            target: &t,
+            src: &src,
+            triple: "arm64-apple-ios17.0-simulator",
+            sdk_path: Path::new("/SDK"),
+            developer_dir: None,
+            is_debug: true,
+            is_appex: false,
+            emit_debug_info: false,
+            source_root: root,
+            shared_module_cache: &mc,
+            generated_hdr_dir: None,
+            effective_header_dirs: &effective,
+            framework_dirs: &[],
+            dep_modulemaps: &[],
+            own_framework_module_name: None,
+            extra_c_defs: &[],
+            extra_cflags: &[],
+            extra_cxxflags: &[],
+            xcf_clang_flags: &[],
+            extra_pre_flags: &[],
+            hdr_fps: &hdr_fps,
+        });
+        assert!(
+            !flags_yes.iter().any(|f| f == "-iquote"),
+            "ALWAYS_SEARCH_USER_PATHS=YES must keep all dirs on -I: {flags_yes:?}"
+        );
+        assert!(flags_yes
+            .windows(2)
+            .any(|w| w[0] == "-I" && w[1] == user_hdr_dir.display().to_string()));
     }
 }

@@ -128,36 +128,38 @@ fn simulator_leaving_booted_mid_capture_ends_it_before_the_deadline() {
         ..Default::default()
     };
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let mut probes = 0u32;
-    let started = std::time::Instant::now();
-    let err = run_bounded_polling(
-        &req,
-        "11111111-2222-4333-8444-555555555555",
-        Duration::from_secs(600),
-        Duration::from_millis(5),
-        move |_staged| {
-            let _ = release_rx.recv();
-            anyhow::bail!("released after the test")
+    let probes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = Arc::clone(&probes);
+    // The deadline path probes once more and also reports "not booted", so the error alone
+    // cannot tell polling from waiting: the third probe must be the one that ended the capture,
+    // and the guard fails the test long before the 600 s deadline.
+    let err = xcloom_test_support::hang_guard(
+        Duration::from_secs(60),
+        "capture of a simulator that left Booted",
+        move || {
+            run_bounded_polling(
+                &req,
+                "11111111-2222-4333-8444-555555555555",
+                Duration::from_secs(600),
+                Duration::from_millis(5),
+                move |_staged| {
+                    let _ = release_rx.recv();
+                    anyhow::bail!("released after the test")
+                },
+                || {
+                    let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    Some(device(if n < 3 { "Booted" } else { "Shutting Down" }))
+                },
+            )
+            .unwrap_err()
         },
-        || {
-            probes += 1;
-            Some(device(if probes < 3 {
-                "Booted"
-            } else {
-                "Shutting Down"
-            }))
-        },
-    )
-    .unwrap_err();
+    );
     assert_eq!(
         SimScreenshotError::from_error(&err).map(|e| e.code),
         Some(SIMULATOR_NOT_BOOTED),
         "{err:#}"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "must not wait for the 600 s deadline"
-    );
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 3);
     drop(release_tx);
 }
 

@@ -43,6 +43,7 @@ pub(super) type FileConditionalImports = Vec<(String, Vec<(Vec<String>, String)>
 pub(super) fn extract_target_swift_import_signature(
     swift_inputs: &[String],
     compile_cwd: &Path,
+    virtual_source_map: Option<&BTreeMap<PathBuf, PathBuf>>,
 ) -> Option<FileConditionalImports> {
     let mut per_file = Vec::with_capacity(swift_inputs.len());
     for raw in swift_inputs {
@@ -52,7 +53,14 @@ pub(super) fn extract_target_swift_import_signature(
         } else {
             compile_cwd.join(p)
         };
-        let text = fs::read_to_string(&resolved).ok()?;
+        let effective = virtual_source_map
+            .and_then(|m| {
+                m.get(&resolved)
+                    .or_else(|| fs::canonicalize(&resolved).ok().and_then(|c| m.get(&c)))
+            })
+            .map(PathBuf::as_path)
+            .unwrap_or(resolved.as_path());
+        let text = SwiftSourceReader::read_utf8(effective).ok()?;
         let entries = extract_swift_conditional_imports_strict(&text)?;
         per_file.push((raw.clone(), entries));
     }
@@ -255,8 +263,11 @@ pub(super) fn compute_explicit_scan_cache_key(
     normalizer: &ExplicitModulePathNormalizer,
     ctx: &DirectBuildCtx<'_>,
 ) -> Option<String> {
-    let per_file_imports =
-        extract_target_swift_import_signature(req.swift_inputs, req.compile_cwd)?;
+    let per_file_imports = extract_target_swift_import_signature(
+        req.swift_inputs,
+        req.compile_cwd,
+        req.virtual_source_map,
+    )?;
 
     let mut hasher = Sha256::new();
     hasher.update(b"xcloom-explicit-scan-graph-v2\0");
@@ -273,14 +284,15 @@ pub(super) fn compute_explicit_scan_cache_key(
     hasher.update(ctx.tc.clang_version.as_bytes());
     hasher.update(b"\0");
 
-    // Normalized scan flags (skipping `-module-cache-path <ephemeral>`).
+    // Normalized scan flags (skipping `-module-cache-path <ephemeral>` and XCLoom-managed `-vfsoverlay`).
+    let stripped_scan_flags = strip_xcloom_vfsoverlay_argv(scan_flag_args);
     let mut i = 0usize;
-    while i < scan_flag_args.len() {
-        if scan_flag_args[i] == "-module-cache-path" {
+    while i < stripped_scan_flags.len() {
+        if stripped_scan_flags[i] == "-module-cache-path" {
             i += 2;
             continue;
         }
-        hasher.update(normalizer.normalize_str(&scan_flag_args[i]).as_bytes());
+        hasher.update(normalizer.normalize_str(&stripped_scan_flags[i]).as_bytes());
         hasher.update(b"\0");
         i += 1;
     }
@@ -570,15 +582,15 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let f = td.path().join("A.swift");
         fs::write(&f, "import Foundation\nfunc hi() -> Int { return 1 }\n").unwrap();
-        let sig1 =
-            extract_target_swift_import_signature(&["A.swift".to_string()], td.path()).unwrap();
+        let sig1 = extract_target_swift_import_signature(&["A.swift".to_string()], td.path(), None)
+            .unwrap();
         assert_eq!(sig1.len(), 1);
         assert_eq!(sig1[0].1.len(), 1);
 
         // Body-only edit MUST yield identical import signature!
         fs::write(&f, "import Foundation\nfunc hi() -> Int { return 999 }\n").unwrap();
-        let sig2 =
-            extract_target_swift_import_signature(&["A.swift".to_string()], td.path()).unwrap();
+        let sig2 = extract_target_swift_import_signature(&["A.swift".to_string()], td.path(), None)
+            .unwrap();
         assert_eq!(sig1, sig2);
 
         // Adding a new import MUST change the import signature!
@@ -587,8 +599,8 @@ mod tests {
             "import Foundation\nimport Dispatch\nfunc hi() -> Int { return 999 }\n",
         )
         .unwrap();
-        let sig3 =
-            extract_target_swift_import_signature(&["A.swift".to_string()], td.path()).unwrap();
+        let sig3 = extract_target_swift_import_signature(&["A.swift".to_string()], td.path(), None)
+            .unwrap();
         assert_ne!(sig1, sig3);
 
         // Swapping imports between `#if` and `#else` MUST change the signature even though the
@@ -599,10 +611,12 @@ mod tests {
         )
         .unwrap();
         let sig_if_else_1 =
-            extract_target_swift_import_signature(&["A.swift".to_string()], td.path()).unwrap();
+            extract_target_swift_import_signature(&["A.swift".to_string()], td.path(), None)
+                .unwrap();
         fs::write(&f, "#if DEBUG\nimport Bar\n#else\nimport Foo\n#endif\n").unwrap();
         let sig_if_else_2 =
-            extract_target_swift_import_signature(&["A.swift".to_string()], td.path()).unwrap();
+            extract_target_swift_import_signature(&["A.swift".to_string()], td.path(), None)
+                .unwrap();
         assert_ne!(
             sig_if_else_1, sig_if_else_2,
             "swapping imports across #if/#else MUST invalidate explicit scan cache"
@@ -615,7 +629,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            extract_target_swift_import_signature(&["A.swift".to_string()], td.path()).is_none()
+            extract_target_swift_import_signature(&["A.swift".to_string()], td.path(), None)
+                .is_none()
         );
     }
 
@@ -661,6 +676,7 @@ mod tests {
             repo_root: None,
             work_root: None,
             target_explicit_dir: &exp_dir,
+            virtual_source_map: None,
         };
         let norm = ExplicitModulePathNormalizer::new(
             &tc.sdk_path,

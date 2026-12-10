@@ -259,8 +259,7 @@ fn read_matching_hot_index(work_dir: &Path, worktree_dir: &Path) -> Option<Direc
     if !idx_path.is_file() {
         return None;
     }
-    let text = fs::read_to_string(&idx_path).ok()?;
-    let idx: DirectHotIndex = serde_json::from_str(&text).ok()?;
+    let idx = xcloom_direct::read_hot_index_json(&idx_path).ok()?;
     let canon_wt = fs::canonicalize(worktree_dir).unwrap_or_else(|_| worktree_dir.to_path_buf());
     let canon_src = fs::canonicalize(&idx.source_root).unwrap_or_else(|_| idx.source_root.clone());
     if canon_src == canon_wt {
@@ -270,6 +269,42 @@ fn read_matching_hot_index(work_dir: &Path, worktree_dir: &Path) -> Option<Direc
     }
 }
 
+/// Locate an existing prior `direct-build` work directory (with `hot-index.json`) for a Canvas node,
+/// filtering by `requested_platform` first so a physical-device `ios` `preview --live` index never
+/// shadows an `ios-simulator` build for the same repo.
+#[cfg(target_os = "macos")]
+fn find_existing_hot_index_work_dir_in_dd_roots(
+    worktree_dir: &Path,
+    node_direct_work_dir: &Path,
+    dd_roots: &[PathBuf],
+    requested_platform: ApplePlatform,
+) -> Option<(PathBuf, DirectHotIndex)> {
+    let want_plat = requested_platform.as_str();
+    let mut fallback: Option<(PathBuf, DirectHotIndex)> = None;
+
+    if let Some(idx) = read_matching_hot_index(node_direct_work_dir, worktree_dir) {
+        if xcloom_direct::hot_index_matches_platform(&idx, want_plat) {
+            return Some((node_direct_work_dir.to_path_buf(), idx));
+        }
+        fallback = Some((node_direct_work_dir.to_path_buf(), idx));
+    }
+
+    let canon_wt = fs::canonicalize(worktree_dir).unwrap_or_else(|_| worktree_dir.to_path_buf());
+    for dd in dd_roots {
+        for dir in xcloom_direct::candidate_direct_work_dirs(dd, true) {
+            if let Some(idx) = read_matching_hot_index(&dir, &canon_wt) {
+                if xcloom_direct::hot_index_matches_platform(&idx, want_plat) {
+                    return Some((dir, idx));
+                }
+                if fallback.is_none() {
+                    fallback = Some((dir, idx));
+                }
+            }
+        }
+    }
+    fallback
+}
+
 /// Locate an existing prior `direct-build` work directory (with `hot-index.json`) for a Canvas node.
 /// Checks `<node_dir>/direct-build` first, then explicit `XCLOOM_LOCAL_DERIVED_DATA_DIR` /
 /// `XCLOOM_LOCAL_CACHE_DIR` (never touching real `$HOME` under `#[cfg(test)]`).
@@ -277,45 +312,36 @@ fn read_matching_hot_index(work_dir: &Path, worktree_dir: &Path) -> Option<Direc
 fn find_existing_hot_index_work_dir(
     worktree_dir: &Path,
     node_direct_work_dir: &Path,
+    requested_platform: ApplePlatform,
 ) -> Option<(PathBuf, DirectHotIndex)> {
-    if let Some(idx) = read_matching_hot_index(node_direct_work_dir, worktree_dir) {
-        return Some((node_direct_work_dir.to_path_buf(), idx));
-    }
-
     let canon_wt = fs::canonicalize(worktree_dir).unwrap_or_else(|_| worktree_dir.to_path_buf());
     let repo_id = xcloom_core::config::repo_id_for_dir(&canon_wt);
 
-    let mut candidate_dirs = Vec::new();
+    let mut dd_roots = Vec::new();
     if let Ok(dd) = std::env::var("XCLOOM_LOCAL_DERIVED_DATA_DIR") {
         let trimmed = dd.trim();
         if !trimmed.is_empty() {
-            candidate_dirs.push(PathBuf::from(trimmed).join("direct-build"));
+            dd_roots.push(PathBuf::from(trimmed));
         }
     }
     if let Some(cache) = xcloom_core::cache_root::cache_root_override() {
-        candidate_dirs.push(
-            cache
-                .join("derived-data")
-                .join(&repo_id)
-                .join("direct-build"),
-        );
+        dd_roots.push(cache.join("derived-data").join(&repo_id));
     } else if !cfg!(test) {
-        candidate_dirs.push(
+        dd_roots.push(
             xcloom_core::config::home_dir()
                 .join(".cache")
                 .join("xcloom")
                 .join("derived-data")
-                .join(&repo_id)
-                .join("direct-build"),
+                .join(&repo_id),
         );
     }
 
-    for dir in candidate_dirs {
-        if let Some(idx) = read_matching_hot_index(&dir, &canon_wt) {
-            return Some((dir, idx));
-        }
-    }
-    None
+    find_existing_hot_index_work_dir_in_dd_roots(
+        worktree_dir,
+        node_direct_work_dir,
+        &dd_roots,
+        requested_platform,
+    )
 }
 
 /// Fast, subprocess-free check deciding whether a Canvas node worktree should build and hot-patch
@@ -365,7 +391,8 @@ pub fn detect_direct_macos_eligibility(
             })
             .unwrap_or(ApplePlatform::IosSimulator);
 
-        let existing_index = find_existing_hot_index_work_dir(worktree_dir, node_direct_work_dir);
+        let existing_index =
+            find_existing_hot_index_work_dir(worktree_dir, node_direct_work_dir, platform);
         let preflight = preflight_direct_macos_eligibility(
             worktree_dir,
             repo_cfg.as_ref(),
@@ -512,22 +539,15 @@ pub fn try_compile_canvas_hot_patch_via_direct(
     let t0 = Instant::now();
 
     let mut active_work_dir = existing_hot_dir;
-    // A layout change cannot reach the running host as a patch: its instances and tables have
-    // the old layout. Rebuild hot-ready and ask for a relaunch instead of pushing a dylib.
-    let structural = layout_check.requires_full_rebuild;
-    let mut needs_full_build = structural || active_work_dir.is_none();
-
-    if let Some(ref dir) = active_work_dir {
-        if let Some(idx) = read_matching_hot_index(dir, worktree_dir) {
-            if !hot_index_contains_file(&idx, &req.swift_file) {
-                needs_full_build = true;
-            }
-        } else {
-            needs_full_build = true;
-        }
+    let mut has_covering_index = false;
+    if let Some(ref dir) = active_work_dir
+        && let Some(idx) = read_matching_hot_index(dir, worktree_dir)
+        && hot_index_contains_file(&idx, &req.swift_file)
+    {
+        has_covering_index = true;
     }
 
-    let rebuild = |reason: &str| -> HotPatchCompileResult {
+    let rebuild = |reason: &str, effective_layout: &StoredLayoutCheck| -> HotPatchCompileResult {
         let built = run_direct_macos_build(
             worktree_dir,
             node_direct_work_dir,
@@ -545,19 +565,22 @@ pub fn try_compile_canvas_hot_patch_via_direct(
             worktree_dir,
             &out_dylib,
             t0,
-            layout_check,
+            effective_layout,
         )
     };
 
-    if structural {
-        let reason = layout_check
-            .reason
-            .as_deref()
-            .unwrap_or("stored property layout changed");
-        return Ok(Some(rebuild(reason)));
-    }
-    if needs_full_build {
-        let first = rebuild("no hot index for this file yet");
+    // Only consult the pre-compile CST fallback when no Direct hot index covers this file yet.
+    // When a Direct hot index covers the file, run `build_direct_hot_dylib` first so the real
+    // compiler + Mach-O reflection metadata verifier decides `requires_full_rebuild`.
+    if !has_covering_index {
+        if layout_check.requires_full_rebuild {
+            let reason = layout_check
+                .reason
+                .as_deref()
+                .unwrap_or("stored property layout changed");
+            return Ok(Some(rebuild(reason, layout_check)));
+        }
+        let first = rebuild("no hot index for this file yet", layout_check);
         if !first.succeeded {
             return Ok(Some(first));
         }
@@ -586,12 +609,18 @@ pub fn try_compile_canvas_hot_patch_via_direct(
     };
 
     match build_direct_hot_dylib(&hot_opts) {
-        // The index's layout guard (or an untestable target) says the edit cannot be patched.
+        // The direct engine's binary ABI verifier (or untestable target guard) says the edit
+        // cannot be patched: surface its authoritative verdict in `layout_check` and rebuild.
         Ok(hot_res) if hot_res.requires_full_rebuild => {
             let reason = hot_res
                 .rebuild_reason
                 .unwrap_or_else(|| "structural Swift change requires full rebuild".to_string());
-            Ok(Some(rebuild(&reason)))
+            let binary_layout_check = StoredLayoutCheck {
+                requires_full_rebuild: true,
+                reason: Some(reason.clone()),
+                ..StoredLayoutCheck::default()
+            };
+            Ok(Some(rebuild(&reason, &binary_layout_check)))
         }
         Ok(hot_res) => {
             let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -614,7 +643,9 @@ pub fn try_compile_canvas_hot_patch_via_direct(
                 rebound_symbols: delivery.rebound_symbols,
                 rebound_swift: delivery.rebound_swift,
                 rebound_objc: delivery.rebound_objc,
-                layout_check: Some(layout_check.clone()),
+                // Authoritative compiler + Mach-O binary ABI check passed: never let a
+                // conservative pre-compile CST warning mark an accepted Direct patch as rebuild.
+                layout_check: Some(StoredLayoutCheck::default()),
                 compile_engine: Some("direct_hot".to_string()),
             }))
         }
@@ -752,5 +783,66 @@ mod rebuilt_result_tests {
         assert!(!res.relaunch_required());
         res.remote_status = None;
         assert!(!res.relaunch_required());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn canvas_hot_index_discovery_prefers_matching_platform_over_tagged_ios_variant() {
+        let td = tempfile::tempdir().unwrap();
+        let wt = td.path().join("repo");
+        let node_dir = td.path().join("node/direct-build");
+        let dd = td.path().join("dd");
+        fs::create_dir_all(&wt).unwrap();
+        let canon_wt = fs::canonicalize(&wt).unwrap();
+
+        let hot_v = xcloom_direct::BuildVariant::hot_ready_only();
+        let tagged_v = xcloom_direct::BuildVariant::preview(true, true);
+        let hot_dir = xcloom_direct::direct_build_work_dir(&dd, &hot_v);
+        let tagged_dir = xcloom_direct::direct_build_work_dir(&dd, &tagged_v);
+        fs::create_dir_all(&hot_dir).unwrap();
+        fs::create_dir_all(&tagged_dir).unwrap();
+
+        let write_idx = |dir: &Path, platform: &str, variant: xcloom_direct::BuildVariant| {
+            let idx = DirectHotIndex {
+                version: 1,
+                source_root: canon_wt.clone(),
+                default_platform: platform.to_string(),
+                variant,
+                targets: vec![xcloom_direct::DirectHotTargetEntry {
+                    target_name: "Demo".into(),
+                    module_name: "Demo".into(),
+                    platform: platform.to_string(),
+                    hot_ready: variant.hot_ready,
+                    ..xcloom_direct::DirectHotTargetEntry::default()
+                }],
+                ..DirectHotIndex::default()
+            };
+            fs::write(
+                dir.join("hot-index.json"),
+                serde_json::to_vec(&idx).unwrap(),
+            )
+            .unwrap();
+        };
+
+        write_idx(&tagged_dir, "ios", tagged_v);
+        write_idx(&hot_dir, "ios-simulator", hot_v);
+
+        let (picked_sim, _) = find_existing_hot_index_work_dir_in_dd_roots(
+            &wt,
+            &node_dir,
+            std::slice::from_ref(&dd),
+            ApplePlatform::IosSimulator,
+        )
+        .expect("matching ios-simulator index");
+        assert_eq!(picked_sim, hot_dir);
+
+        let (picked_ios, _) = find_existing_hot_index_work_dir_in_dd_roots(
+            &wt,
+            &node_dir,
+            std::slice::from_ref(&dd),
+            ApplePlatform::Ios,
+        )
+        .expect("matching ios index");
+        assert_eq!(picked_ios, tagged_dir);
     }
 }

@@ -112,6 +112,14 @@ pub(super) fn copy_compiled_outputs_into_bundle(
             continue;
         };
         let dst = dest_bundle_dir.join(fname);
+        let is_lproj_dir = src.is_dir()
+            && fname
+                .to_str()
+                .is_some_and(|n| n.ends_with(".lproj") && n.len() > ".lproj".len());
+        if is_lproj_dir && dst.is_dir() {
+            copy_compiled_outputs_into_bundle(&src, &dst)?;
+            continue;
+        }
         if dst.exists() {
             if dst.is_dir() {
                 let _ = fs::remove_dir_all(&dst);
@@ -122,6 +130,25 @@ pub(super) fn copy_compiled_outputs_into_bundle(
         clone_or_copy_entry(&src, &dst)?;
     }
     Ok(())
+}
+
+fn build_intentbuilderc_compile_args(
+    def: &Path,
+    output_dir: &Path,
+    class_prefix: Option<&str>,
+) -> Vec<String> {
+    let mut comp_args = vec![
+        "compile".to_string(),
+        "-input".to_string(),
+        def.display().to_string(),
+        "-output".to_string(),
+        output_dir.display().to_string(),
+    ];
+    if let Some(pfx) = class_prefix {
+        comp_args.push("-classPrefix".to_string());
+        comp_args.push(pfx.to_string());
+    }
+    comp_args
 }
 
 fn load_generated_sources_dir(dir: &Path) -> Result<GeneratedModelSources> {
@@ -160,6 +187,7 @@ pub(super) fn compile_intentdefinitions_to_cas(
     let class_prefix = target
         .build_settings
         .get("INTENTS_CODEGEN_CLASS_PREFIX")
+        .or_else(|| target.build_settings.get("PROJECT_CLASS_PREFIX"))
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
     let visibility = target
@@ -169,7 +197,7 @@ pub(super) fn compile_intentdefinitions_to_cas(
         .filter(|s| !s.is_empty());
 
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-intentbuilderc-v2\0");
+    hasher.update(b"xcloom-intentbuilderc-v3\0");
     hasher.update(ctx.tc.xcode_product_build.as_bytes());
     hasher.update(b"\0");
     hasher.update(ctx.tc.platform.as_str().as_bytes());
@@ -220,21 +248,30 @@ pub(super) fn compile_intentdefinitions_to_cas(
         let Some(leaf) = def.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let compiled_out = stage_compiled.join(leaf);
-        let mut comp_args = vec![
-            "compile".to_string(),
-            "-input".to_string(),
-            def.display().to_string(),
-            "-output".to_string(),
-            compiled_out.display().to_string(),
-        ];
-        if let Some(pfx) = class_prefix {
-            comp_args.push("-classPrefix".to_string());
-            comp_args.push(pfx.to_string());
-        }
+        let compiled_out_dir = if let Some(lproj) = def
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|n| n.ends_with(".lproj") && n.len() > ".lproj".len())
+        {
+            let lproj_dir = stage_compiled.join(lproj);
+            fs::create_dir_all(&lproj_dir)?;
+            lproj_dir
+        } else {
+            stage_compiled.clone()
+        };
+        let compiled_out = compiled_out_dir.join(leaf);
+        let comp_args = build_intentbuilderc_compile_args(def, &compiled_out_dir, class_prefix);
         {
             let _permit = ctx.budget.map(|b| b.acquire_c_slot());
             run_direct_tool_ctx(bin, &comp_args, None, ctx, "intentbuilderc compile")?;
+        }
+        if !compiled_out.is_file() {
+            bail!(
+                "intentbuilderc compile succeeded for {} but did not produce {}",
+                def.display(),
+                compiled_out.display()
+            );
         }
 
         if mode == CodegenMode::None {
@@ -588,7 +625,7 @@ fn build_base_rule_vars(env: &ScriptPhaseEnv<'_>) -> BTreeMap<String, String> {
     let mut vars = env.target.build_settings.clone();
     let derived_file_dir = env.target_work_dir.join("derived");
     let target_temp_dir = env.target_work_dir.join("tmp");
-    let plat_name = actool_platform_name(env.tc.platform);
+    let plat_name = env.tc.sdk_target().sdk_platform_name();
     let effective_plat = if env.tc.platform == ApplePlatform::MacOs {
         String::new()
     } else {
@@ -922,6 +959,7 @@ pub(super) fn is_supported_pbx_build_rule(rule: &PbxBuildRule) -> bool {
 pub(super) fn build_legacy_target_direct(
     target: &ResolvedPbxTarget,
     proj: &PbxProject,
+    resolved_project_path: &Path,
     opts: &MacosDirectBuildOptions,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<(BuiltDirectTarget, MacosDirectPhaseTimingsMs)> {
@@ -943,6 +981,7 @@ pub(super) fn build_legacy_target_direct(
         let env = ScriptPhaseEnv {
             target,
             source_root: &proj.source_root,
+            project_path: Some(resolved_project_path),
             target_work_dir: &target_work_dir,
             products_dir: &products_dir,
             bundle_dir: &target_work_dir,
@@ -1022,6 +1061,7 @@ pub(super) fn build_legacy_target_direct(
             has_cxx: false,
             pre_signed: false,
             embedded_profile_bundle_id: None,
+            embedded_dynamic_spm_frameworks: Vec::new(),
             hot_entry: None,
         },
         timings,
@@ -1110,6 +1150,8 @@ mod extra_compilers_tmp_tests {
             dep_embed_subdirs: Default::default(),
             dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),
         }
@@ -1245,6 +1287,8 @@ esac
                 build_version_platform_id: 7,
                 swift_interface_compiler_version: None,
                 swift_concurrency_min_target: None,
+                swift_os_runtime_min_target: None,
+                swift_compat_not_needed_starting_in: BTreeMap::new(),
             },
             swiftc_bin: PathBuf::from("/usr/bin/true"),
             swift_frontend_bin: None,
@@ -1425,6 +1469,116 @@ esac
             cas_entries.len(),
             2,
             "expected 2 coremlc CAS entries: {cas_entries:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intentbuilderc_compile_passes_existing_output_directory_and_materializes_compiled_def() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        let cache = td.path().join("cache");
+        let bundle = td.path().join("bundle");
+        let def_path = repo.join("Intents/Intents.intentdefinition");
+        fs::create_dir_all(def_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&def_path, b"<plist/>").unwrap();
+
+        let args = build_intentbuilderc_compile_args(&def_path, &cache, Some("AM"));
+        assert_eq!(
+            args,
+            vec![
+                "compile",
+                "-input",
+                &def_path.display().to_string(),
+                "-output",
+                &cache.display().to_string(),
+                "-classPrefix",
+                "AM",
+            ]
+        );
+
+        // Stub mirrors real Xcode 27.2 (27B52) `xcrun intentbuilderc`: `-output` MUST already
+        // exist as a directory and `compile` writes `<output>/<basename>.intentdefinition` inside
+        // it (failing with `The file “<name>” doesn’t exist.` when given a nonexistent file path).
+        let stub = td.path().join("fake-intentbuilderc.sh");
+        let log = td.path().join("intentbuilderc.log");
+        xcloom_test_support::write_cached_stub_script(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{log}"
+cmd="$1"; shift
+in_path=""
+out_dir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -input) in_path="$2"; shift 2 ;;
+    -output) out_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ ! -d "$out_dir" ]; then
+  printf 'The file \342\200\234%s\342\200\235 doesn\342\200\231t exist.\n' "$(basename "$out_dir")" >&2
+  exit 1
+fi
+if [ "$cmd" = "compile" ]; then
+  cp "$in_path" "$out_dir/$(basename "$in_path")"
+elif [ "$cmd" = "generate" ]; then
+  printf 'import Intents\n' > "$out_dir/PlayIntent.swift"
+fi
+"#,
+                log = log.display()
+            ),
+        );
+
+        let mut tc = super::super::tests::synthetic_test_toolchain(td.path(), None);
+        tc.intentbuilderc_bin = Some(stub);
+        let stat_cache = StatHashCache::in_memory();
+        let hdr_cache = std::sync::Mutex::new(BTreeMap::new());
+        let counters = CasCounters::default();
+        let ctx = DirectBuildCtx {
+            tc: &tc,
+            tc_domain: None,
+            cache_dir: &cache,
+            global_cache_dir: None,
+            shared_module_cache: td.path(),
+            session_file: None,
+            sandbox: None,
+            flag_policy: None,
+            stat_cache: &stat_cache,
+            hdr_dir_cache: &hdr_cache,
+            budget: None,
+            pcm_gate: None,
+            counters: &counters,
+            cocoapods_state_digest: None,
+            source_packages_dirs: &[],
+            index_store_path: None,
+            mat_dir: None,
+        };
+        let mut target = stub_coreml_target(PathBuf::new(), Vec::new(), None);
+        target.id = "T_INTENTS".into();
+        target.name = "Amperfy".into();
+        target.product_name = "Amperfy".into();
+        target.module_name = "Amperfy".into();
+        target.bundle_id = "com.example.amperfy".into();
+        target.deployment_target = "16.0".into();
+        target.ml_models.clear();
+        target.intent_definitions.push(def_path.clone());
+        target
+            .build_settings
+            .insert("INTENTS_CODEGEN_LANGUAGE".into(), "Swift".into());
+
+        let generated =
+            compile_intentdefinitions_cached(&target, &repo, "16.0", Some(&bundle), &ctx).unwrap();
+        assert_eq!(generated.swift_files.len(), 1);
+        assert!(bundle.join("Intents.intentdefinition").is_file());
+        let logged = fs::read_to_string(&log).unwrap();
+        let first_line = logged.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("compile ") && !first_line.ends_with("Intents.intentdefinition"),
+            "compile -output must be the stage directory, not a file path: {first_line}"
         );
     }
 }

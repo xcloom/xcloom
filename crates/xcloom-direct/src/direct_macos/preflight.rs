@@ -5,12 +5,16 @@ use crate::pbxproj_build::{
     unique_cache_tmp_path, LinuxProjectKind, PbxProject, ResolvedPbxTarget, ResolvedWorkspaceGraph,
     PRODUCT_TYPE_RESOURCE_BUNDLE,
 };
+use crate::product_spec::live::{check_active_xcode, ActiveXcodeSpecs};
 use crate::spm_graph::{
-    verify_pbx_spm_products, verify_pbx_spm_products_with_options, SpmProductCheckOutcome,
+    verify_pbx_spm_products_for_platform, PbxSpmVerifyOptions, SpmProductCheckOutcome,
     StatHashCache,
 };
 use crate::unsupported::UnsupportedInput;
-use crate::xcodegen::parse_xcodegen_file;
+use crate::xcodegen::{
+    parse_xcodegen_file, xcodegen_declared_scheme_names, xcodegen_resolve_scheme_target_hint,
+    xcodegen_resolve_scheme_testable_names, xcodegen_scheme_unsupported_inputs,
+};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,11 +22,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_core::config::{ApplePlatform, XCLoomRepoConfig};
 
-use crate::xcscheme::{resolve_scheme_blueprint_name, resolve_scheme_testable_names};
+use crate::xcscheme::{
+    resolve_scheme_blueprint_name, resolve_scheme_testable_names,
+    scheme_file_has_build_pre_shell_actions, scheme_file_unsupported_inputs_for_build,
+    scheme_file_unsupported_inputs_for_platform, xcodeproj_scheme_file, SchemeUse,
+};
 
 /// Machine-readable classification for user-input errors proven during Direct Engine preflight
 /// or project loading (such as a nonexistent `--scheme` or misspelled `--configuration`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DirectInvalidInputKind {
     UnknownScheme,
     UnknownConfiguration,
@@ -175,13 +183,18 @@ impl DirectAutoPreflight {
     }
 }
 
-fn collect_container_scheme_names(container: &Path, include_userdata: bool) -> BTreeSet<String> {
+pub(super) fn collect_container_scheme_names(
+    container: &Path,
+    include_userdata: bool,
+) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let collect_dir = |dir: &Path, out: &mut BTreeSet<String>| {
         if let Ok(rd) = fs::read_dir(dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("xcscheme")
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xcscheme"))
                     && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
                 {
                     let s = stem.trim();
@@ -209,12 +222,22 @@ fn local_spm_manifest_mentions_scheme(pkg_dir: &Path, scheme: &str) -> bool {
         return true;
     }
     let quoted_dbl = format!("\"{scheme}\"");
-    if let Ok(raw) = fs::read_to_string(pkg_dir.join("Package.swift"))
-        && raw.contains(&quoted_dbl)
-    {
-        return true;
+    let manifest_path = pkg_dir.join("Package.swift");
+    match xcloom_core::fs_safe::read_bounded_regular_bytes(
+        &manifest_path,
+        2 * 1024 * 1024,
+        Some(pkg_dir),
+    ) {
+        Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(|raw| raw.contains(&quoted_dbl)),
+        Err(xcloom_core::fs_safe::BoundedReadError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            false
+        }
+        // Symlinked, oversized, FIFO, or unreadable manifest: cannot prove the scheme does not
+        // exist, so fail safe and let `xcodebuild` decide instead of throwing `UnknownScheme`.
+        Err(_) => true,
     }
-    false
 }
 
 fn container_display_label(resolved_kind: LinuxProjectKind, resolved_path: &Path) -> String {
@@ -464,6 +487,10 @@ pub(super) fn detect_unknown_scheme_error(
                 .and_then(|s| s.to_str())
                 .unwrap_or("project.yml")
                 .to_string();
+            for sname in xcodegen_declared_scheme_names(resolved_path, &proj.source_root) {
+                shared_schemes.insert(sname.clone());
+                all_schemes.insert(sname);
+            }
         }
         LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => return None,
     }
@@ -497,6 +524,49 @@ pub(super) fn detect_unknown_scheme_error(
     Some(format!(
         "scheme '{req}' not found in {container_label} ({available_desc})"
     ))
+}
+
+/// Verify every directly linked `.xcframework` on non-delegated targets has a compatible slice
+/// for `(platform, target_arch)` before entering the Direct Engine. Missing paths are tolerated
+/// only when trusted shell scripts / aggregate / legacy targets / custom build rules may generate
+/// them during the build; existing `.xcframework` bundles are always checked via `Info.plist`.
+fn check_target_xcframeworks_for_preflight(
+    targets: &[&ResolvedPbxTarget],
+    delegated_ids: &BTreeSet<String>,
+    platform: ApplePlatform,
+    target_arch: &str,
+    allow_run_scripts: bool,
+    has_trusted_build_pre_actions: bool,
+) -> Option<String> {
+    let may_generate_xcf = allow_run_scripts
+        && (has_trusted_build_pre_actions
+            || targets.iter().any(|t| {
+                !t.shell_script_phases.is_empty()
+                    || t.is_aggregate()
+                    || t.is_legacy()
+                    || !t.build_rules.is_empty()
+            }));
+    for t in targets {
+        if delegated_ids.contains(&t.id) {
+            continue;
+        }
+        for xcf_path in &t.xcframeworks {
+            if !xcf_path.is_dir() && may_generate_xcf {
+                continue;
+            }
+            if let Err(e) = crate::xcframework::preflight_check_xcframework_slice(
+                xcf_path,
+                platform,
+                target_arch,
+            ) {
+                return Some(format!(
+                    "target '{}' links .xcframework incompatible with direct engine: {e:#}",
+                    t.name
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The first Xcode tool a target in `build_order` needs that `developer_dir` lacks, as a fallback
@@ -594,6 +664,59 @@ pub(super) fn archive_or_build_mode_reason(
     }
 }
 
+/// Format every remaining blocking [`UnsupportedInput`] into a single deterministic,
+/// non-truncating preflight fallback reason.
+///
+/// Distinct `(category, item)` entries are sorted deterministically so multi-target graphs always
+/// report the same order and never drop secondary blocking settings behind the first one. A single
+/// unique entry preserves the exact historical `"{prefix} [cat]: item{extra}"` format.
+pub(crate) fn format_unsupported_preflight_reason(
+    prefix: &str,
+    issues: &[UnsupportedInput],
+    untrusted_pr: bool,
+) -> String {
+    let mut grouped: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for u in issues {
+        let targets = grouped
+            .entry((u.category.as_str(), u.item.as_str()))
+            .or_default();
+        if let Some(t) = u.target.as_deref() {
+            targets.insert(t);
+        }
+    }
+    let untrusted_suffix = |cat: &str| -> &'static str {
+        if untrusted_pr
+            && matches!(
+                cat,
+                "run-script" | "aggregate-target" | "legacy-target" | "build-rule"
+            )
+        {
+            " (disallowed under --untrusted-pr)"
+        } else {
+            ""
+        }
+    };
+    if grouped.len() <= 1 {
+        if let Some(((cat, item), _)) = grouped.into_iter().next() {
+            return format!("{prefix} [{cat}]: {item}{}", untrusted_suffix(cat));
+        }
+        return prefix.to_string();
+    }
+    let parts: Vec<String> = grouped
+        .into_iter()
+        .map(|((cat, item), targets)| {
+            let tgt_suffix = if targets.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<&str> = targets.into_iter().collect();
+                format!(" ({})", list.join(", "))
+            };
+            format!("[{cat}]: {item}{tgt_suffix}{}", untrusted_suffix(cat))
+        })
+        .collect();
+    format!("{prefix} {}", parts.join("; "))
+}
+
 /// Unified direct-engine unsupported-input filter shared by both `preflight_direct_macos_eligibility`
 /// and `build_macos_direct` so preflight and execution never drift on which build rules are eligible.
 pub(super) fn filter_direct_plan_unsupported_inputs(
@@ -602,6 +725,8 @@ pub(super) fn filter_direct_plan_unsupported_inputs(
     build_order: &[&ResolvedPbxTarget],
     allow_run_scripts: bool,
     platform: ApplePlatform,
+    specs: &ActiveXcodeSpecs,
+    ctx: super::eligibility::EligibilityContext<'_>,
 ) -> Vec<UnsupportedInput> {
     let mut targets: Vec<&ResolvedPbxTarget> = vec![app_target];
     for t in build_order {
@@ -609,15 +734,31 @@ pub(super) fn filter_direct_plan_unsupported_inputs(
             targets.push(t);
         }
     }
+    let mut spec_drift = super::eligibility::spec_drift_inputs(targets.iter().copied(), specs);
+    if !matches!(
+        specs,
+        ActiveXcodeSpecs::NoXcode | ActiveXcodeSpecs::Unreadable { .. }
+    ) && crate::product_spec::live::certified_rules_for_developer_dir(ctx.developer_dir)
+        .is_none()
+    {
+        spec_drift.push(UnsupportedInput::new(
+            "xcode-spec-drift",
+            None,
+            "certified Xcode .xcspec rules are unavailable for the active developer directory",
+        ));
+    }
     collect_plan_unsupported_inputs(proj, app_target, build_order)
         .into_iter()
         .chain(super::eligibility::unmodeled_setting_inputs(
             targets.iter().copied(),
-        ))
-        .chain(super::eligibility::platform_inputs(
-            targets.iter().copied(),
             platform,
         ))
+        .chain(super::eligibility::platform_inputs_with_context(
+            targets.iter().copied(),
+            platform,
+            ctx,
+        ))
+        .chain(spec_drift)
         .chain(super::eligibility::merge_inputs(app_target, &targets))
         .chain(super::eligibility::copy_files_inputs(
             &assembled_targets(app_target, &targets),
@@ -694,6 +835,26 @@ pub(super) fn filter_direct_plan_unsupported_inputs(
             {
                 return false;
             }
+            if u.category == "on-demand-resources"
+                && let Some(tname) = u.target.as_deref()
+                && let Some(t) = targets.iter().find(|t| t.name == tname)
+            {
+                let odr_off = match crate::pbxproj_build::setting_values::boolean(
+                    &t.build_settings,
+                    "ENABLE_ON_DEMAND_RESOURCES",
+                ) {
+                    Ok(Some(false)) => true,
+                    Ok(None) => {
+                        super::actool_settings::enable_on_demand_resources_product_default(
+                            t, platform,
+                        ) == Ok(false)
+                    }
+                    Ok(Some(true)) | Err(_) => false,
+                };
+                if odr_off {
+                    return false;
+                }
+            }
             if allow_run_scripts
                 && u.category == "build-rule"
                 && let Some(tname) = u.target.as_deref()
@@ -708,7 +869,7 @@ pub(super) fn filter_direct_plan_unsupported_inputs(
         .collect()
 }
 
-fn resolve_preflight_project_candidate(
+pub(super) fn resolve_preflight_project_candidate(
     repo_real: &Path,
     vcfg: Option<&XCLoomRepoConfig>,
     explicit_project_path: Option<&Path>,
@@ -963,7 +1124,7 @@ pub fn preflight_direct_macos_eligibility_with_cache(
     let t_pf_total = std::time::Instant::now();
     let t_pf_pbx = std::time::Instant::now();
     // Preflight parses canonical paths (`ws_real`), so compare against the canonical root.
-    let (proj, target_hint) = match resolved_kind {
+    let (proj, target_hint, scheme_file, scheme_root) = match resolved_kind {
         LinuxProjectKind::XcWorkspace => {
             let scheme_opt = (!scheme.trim().is_empty()).then(|| scheme.trim());
             let ws_real =
@@ -995,7 +1156,12 @@ pub fn preflight_direct_macos_eligibility_with_cache(
                 )
             };
             match parsed {
-                Ok(ws) => (ws.merged_project, ws.effective_target_hint),
+                Ok(ws) => (
+                    ws.merged_project,
+                    ws.effective_target_hint,
+                    ws.scheme_file,
+                    Some(confine_canon),
+                ),
                 Err(e) => {
                     return DirectAutoPreflight::Fallback {
                         reason: format!(
@@ -1073,23 +1239,41 @@ pub fn preflight_direct_macos_eligibility_with_cache(
                 {
                     s.to_string()
                 } else {
-                    resolve_scheme_blueprint_name(&xcodeproj_dir, s)
+                    resolve_scheme_blueprint_name(&xcodeproj_dir, s, Some(&confine_canon))
                         .unwrap_or_else(|| s.to_string())
                 }
             });
-            (proj, hint)
+            (
+                proj,
+                hint,
+                xcodeproj_scheme_file(&xcodeproj_dir, scheme),
+                Some(confine_canon),
+            )
         }
         LinuxProjectKind::XcodeGen => {
             let proj = match parse_xcodegen_file(&resolved_path, configuration, Some("26.0")) {
                 Ok(p) => p,
                 Err(e) => {
-                    return DirectAutoPreflight::Fallback {
-                        reason: format!("failed to parse project.yml for direct preflight ({e})"),
-                    };
+                    let reason =
+                        if let Some(u) = crate::unsupported::DirectUnsupportedError::find(&e) {
+                            let msg = u.to_string();
+                            msg.strip_prefix("XCLOOM-DIRECT-UNSUPPORTED: ")
+                                .unwrap_or(&msg)
+                                .to_string()
+                        } else {
+                            format!("failed to parse project.yml for direct preflight ({e})")
+                        };
+                    return DirectAutoPreflight::Fallback { reason };
                 }
             };
-            let hint = (!scheme.trim().is_empty()).then(|| scheme.trim().to_string());
-            (proj, hint)
+            let hint = xcodegen_resolve_scheme_target_hint(
+                &resolved_path,
+                &proj.source_root,
+                scheme,
+                &proj,
+            )
+            .or_else(|| (!scheme.trim().is_empty()).then(|| scheme.trim().to_string()));
+            (proj, hint, None, None)
         }
         LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => unreachable!(),
     };
@@ -1128,13 +1312,16 @@ pub fn preflight_direct_macos_eligibility_with_cache(
             };
         }
     };
+    let (_, watchos_owned_ids) = collect_watchos_companion_targets(&proj, app_target, platform);
     let build_order: Vec<&ResolvedPbxTarget> = full_order
         .into_iter()
         .filter(|t| t.id == app_target.id || target_supports_platform(t, platform))
         .collect();
+    let plan_targets_with_watch =
+        extend_plan_targets_with_watch(&proj, &build_order, &watchos_owned_ids);
 
-    // Check `--untrusted-pr` script/rule/legacy gates.
-    for t in &build_order {
+    // Check `--untrusted-pr` script/rule/legacy gates across both iOS and watchOS companion targets.
+    for t in &plan_targets_with_watch {
         if untrusted_pr && !t.shell_script_phases.is_empty() {
             return DirectAutoPreflight::Fallback {
                 reason: format!(
@@ -1145,13 +1332,43 @@ pub fn preflight_direct_macos_eligibility_with_cache(
         }
     }
 
-    let plan_issues = filter_direct_plan_unsupported_inputs(
+    let specs = check_active_xcode(resolved_dev_dir_hint.as_deref(), cache_dir);
+    let eligibility_ctx = super::eligibility::EligibilityContext {
+        untrusted_source_build: untrusted_pr || xcloom_core::config::is_untrusted_pr_env(),
+        developer_dir: resolved_dev_dir_hint.as_deref(),
+    };
+    let mut plan_issues = filter_direct_plan_unsupported_inputs(
         &proj,
         app_target,
-        &build_order,
+        &plan_targets_with_watch,
         !untrusted_pr,
         platform,
+        &specs,
+        eligibility_ctx,
     );
+    let scheme_use = if mode == "archive" {
+        SchemeUse::Archive
+    } else {
+        SchemeUse::Build
+    };
+    let trusted_build_scheme_actions = !untrusted_pr && !xcloom_core::config::is_untrusted_pr_env();
+    plan_issues.extend(scheme_file_unsupported_inputs_for_build(
+        scheme_file.as_deref(),
+        scheme_root.as_deref(),
+        scheme_use,
+        trusted_build_scheme_actions,
+    ));
+    let has_trusted_build_pre_actions = trusted_build_scheme_actions
+        && scheme_file_has_build_pre_shell_actions(scheme_file.as_deref(), scheme_root.as_deref());
+    if resolved_kind == LinuxProjectKind::XcodeGen {
+        plan_issues.extend(xcodegen_scheme_unsupported_inputs(
+            &resolved_path,
+            &proj.source_root,
+            scheme,
+            &build_order,
+            scheme_use,
+        ));
+    }
 
     // Layer 2 — Per-Target Hybrid Delegation: if every remaining unsupported input belongs
     // strictly to delegatable non-app dependency targets on a trusted build, stay Eligible!
@@ -1161,20 +1378,12 @@ pub fn preflight_direct_macos_eligibility_with_cache(
         plan_issues,
         !untrusted_pr && resolved_kind != LinuxProjectKind::XcodeGen,
     );
-    if let Some(first) = delegation.remaining.first() {
-        let extra = if untrusted_pr
-            && matches!(
-                first.category.as_str(),
-                "run-script" | "aggregate-target" | "legacy-target" | "build-rule"
-            ) {
-            " (disallowed under --untrusted-pr)"
-        } else {
-            ""
-        };
+    if !delegation.remaining.is_empty() {
         return DirectAutoPreflight::Fallback {
-            reason: format!(
-                "unsupported direct-engine build rule [{}]: {}{}",
-                first.category, first.item, extra
+            reason: format_unsupported_preflight_reason(
+                "unsupported direct-engine build rule",
+                &delegation.remaining,
+                untrusted_pr,
             ),
         };
     }
@@ -1190,6 +1399,18 @@ pub fn preflight_direct_macos_eligibility_with_cache(
 
     // Check Xcode tool availability for Layer 1 native compilers.
     if let Some(reason) = missing_resource_tool(&build_order, developer_dir) {
+        return DirectAutoPreflight::Fallback { reason };
+    }
+
+    let target_arch = macos_direct_target_arch(platform, extra_build_settings);
+    if let Some(reason) = check_target_xcframeworks_for_preflight(
+        &build_order,
+        &delegation.delegated_ids,
+        platform,
+        &target_arch,
+        !untrusted_pr,
+        has_trusted_build_pre_actions,
+    ) {
         return DirectAutoPreflight::Fallback { reason };
     }
 
@@ -1222,14 +1443,19 @@ pub fn preflight_direct_macos_eligibility_with_cache(
     // Verify every SwiftPM product referenced by build targets resolves to an in-scope local
     // package or pre-seeded SourcePackages checkout (including package-less product deps).
     let t_pf_spm = std::time::Instant::now();
-    let spm_outcome = verify_pbx_spm_products_with_options(
+    let spm_outcome = verify_pbx_spm_products_for_platform(
         &proj,
         &build_order,
         cloned_source_packages_dirs,
         !untrusted_pr,
-        swift_version_hint.as_deref(),
-        cache_dir,
-        resolved_dev_dir_hint.as_deref(),
+        PbxSpmVerifyOptions {
+            platform: Some(platform),
+            target_arch: Some(&target_arch),
+            swift_version_hint: swift_version_hint.as_deref(),
+            cache_dir,
+            developer_dir: resolved_dev_dir_hint.as_deref(),
+            allow_deferred_local_packages: has_trusted_build_pre_actions,
+        },
     );
     if let Some(sc) = loaded_stat_cache.as_ref() {
         sc.save_if_dirty();
@@ -1296,7 +1522,18 @@ struct CachedPbxPlanEntry {
 /// 10: plans filter EXCLUDED_SOURCE_FILE_NAMES and carry Copy Files phase files.
 /// 11: files are classified once (`target_files`); unsupported inputs carry their file.
 /// 12: targets record the frameworks they embed without RemoveHeadersOnCopy.
-const CACHED_PBX_PLAN_SCHEMA_VERSION: u32 = 12;
+/// 13: project records `TargetAttributes.TestTargetID` for multiplatform host-app disambiguation.
+/// 14: build phases record non-empty `ASSET_TAGS` on target resources as `on-demand-resources`.
+/// 15: synchronized root group exception sets record `assetTagsByRelativePath` as `on-demand-resources`.
+/// 16: synchronized root group exception sets resolve `/Localized/` & `/Localized: ` membership/asset-tag keys, fail closed on unmatched `assetTagsByRelativePath`, and guard `platformFiltersByRelativePath`, `attributesByRelativePath`, and unrecognized reference-ID `membershipExceptions`.
+/// 17: source file filters expand genuinely unset custom macros and match trailing path-component suffixes purely from project settings (env-free cached plans).
+/// 18: source-filter settings preserve undefined `$(VAR:default=...)` references and cycles through `SettingsStack::evaluate` so cached plans never collapse Xcode built-in or ambient-env defaults early.
+/// 19: missing `baseConfigurationReference` `.xcconfig` fails closed (project-level parse error, target-level `UnsupportedInput`), sibling `Podfile` exclusion checks active CocoaPods references, and `Podfile` content + `Pods/Pods.xcodeproj` presence are hashed into the plan cache key.
+/// 20: `PBXSourcesBuildPhase` resolves localized `PBXVariantGroup` compilables + `PROJECT_CLASS_PREFIX` and fails closed on build-output source refs unless declared by a `PreCompile` shell script output, `PBXFileSystemSynchronizedRootGroup` prunes nested `Package.swift` directories, and `HEADER_SEARCH_PATHS` supports confined `$(BUILD_DIR)/../../SourcePackages/...` tokens, confines repo-local fallbacks, and resolves relative entries against target `SRCROOT`.
+/// 21: target-level missing `baseConfigurationReference` `.xcconfig` emits non-allowable `missing-xcconfig` (`app_repo_docs`) instead of `unmodeled-setting`.
+/// 22: `ResolvedPbxTarget::embedded_spm_products` records SwiftPM product names explicitly listed in `Embed Frameworks` (`PBXCopyFilesBuildPhase`, `dstSubfolderSpec = 10`) phases.
+/// 23: `ResolvedPbxTarget::embedded_xcframeworks` records `.xcframework` paths explicitly listed in `Embed Frameworks` (`PBXCopyFilesBuildPhase`, `dstSubfolderSpec = 10`) phases.
+const CACHED_PBX_PLAN_SCHEMA_VERSION: u32 = 23;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_or_parse_xcodeproj_cached_confined(
@@ -1330,7 +1567,8 @@ pub(super) fn load_or_parse_xcodeproj_cached_confined(
             .any(|v| v.contains(confine_str));
 
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-pbx-plan-v12\0");
+    hasher.update(b"xcloom-pbx-plan-v21\0");
+    hasher.update(CACHED_PBX_PLAN_SCHEMA_VERSION.to_le_bytes());
     if relocatable {
         hasher.update(b"reloc:");
         hasher.update(display_rel(&pbxproj_path, effective_confine).as_bytes());
@@ -1378,6 +1616,32 @@ pub(super) fn load_or_parse_xcodeproj_cached_confined(
             hasher.update(len.to_le_bytes());
             hasher.update(d);
         }
+    }
+
+    // Hash `Podfile` content and `Pods/Pods.xcodeproj` presence so sibling-Podfile detection and
+    // CocoaPods plan checks invalidate immediately whenever `Podfile` or `Pods/` changes.
+    hasher.update(b"--podfile-state--\0");
+    let mut podfile_roots = vec![source_root.clone()];
+    if effective_confine != source_root {
+        podfile_roots.push(effective_confine.to_path_buf());
+    }
+    podfile_roots.sort();
+    podfile_roots.dedup();
+    for root in &podfile_roots {
+        let pf = root.join("Podfile");
+        hasher.update(display_rel(&pf, effective_confine).as_bytes());
+        hasher.update(b"\0");
+        if pf.is_file()
+            && let Ok((len, d)) = stat_cache.hash_file(&pf)
+        {
+            hasher.update(b"P");
+            hasher.update(len.to_le_bytes());
+            hasher.update(d);
+        } else {
+            hasher.update(b"A");
+        }
+        let has_pods = root.join("Pods").join("Pods.xcodeproj").is_dir();
+        hasher.update([u8::from(has_pods)]);
     }
 
     let plan_key = hex::encode(hasher.finalize());
@@ -1573,7 +1837,13 @@ fn infer_non_git_monorepo_root_from_pbxproj(
     };
     let source_root = pbx_path.parent()?.parent()?;
     let source_canon = fs::canonicalize(source_root).ok()?;
-    let raw = fs::read_to_string(&pbx_path).ok()?;
+    let bytes = xcloom_core::fs_safe::read_bounded_regular_bytes(
+        &pbx_path,
+        crate::pbxproj_build::MAX_PBXPROJ_BYTES as u64,
+        Some(&source_canon),
+    )
+    .ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
     if !raw.contains("XCLocalSwiftPackageReference") {
         return None;
     }
@@ -2285,11 +2555,15 @@ pub fn preflight_direct_macos_test_eligibility_with_filters(
         project_path,
         &specs,
         &BTreeSet::new(),
+        None,
+        None,
     )
 }
 
 /// Spec-aware preflight distinguishing strict `--only-testing` from permissive `--filter` and
 /// honoring known Swift Testing IDs consistently across Pass 1 and `--retry-flakes` passes.
+/// `developer_dir` and `cache_dir` are the ones the test build gets
+/// (`MacosDirectTestBuildOptions`), so both compare the same Xcode's compiler specifications.
 #[allow(clippy::too_many_arguments)]
 pub fn preflight_direct_macos_test_eligibility_with_specs(
     repo_real: &Path,
@@ -2301,6 +2575,8 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
     project_path: Option<&Path>,
     filter_specs: &[DirectTestFilterSpec],
     known_swift_testing_ids: &BTreeSet<String>,
+    developer_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
 ) -> DirectAutoPreflight {
     if !matches!(platform, ApplePlatform::IosSimulator | ApplePlatform::MacOs) {
         return DirectAutoPreflight::Fallback {
@@ -2402,7 +2678,7 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
     }
 
     // Preflight parses canonical paths (`ws_real`), so compare against the canonical root.
-    let (proj, target_hint, testable_names) = match resolved_kind {
+    let (proj, target_hint, testable_names, scheme_file, scheme_root) = match resolved_kind {
         LinuxProjectKind::XcWorkspace => {
             let scheme_opt = (!scheme.trim().is_empty()).then(|| scheme.trim());
             let ws_real =
@@ -2421,6 +2697,8 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
                     ws.merged_project,
                     ws.effective_target_hint,
                     ws.testable_names,
+                    ws.scheme_file,
+                    Some(confine_canon),
                 ),
                 Err(e) => {
                     return DirectAutoPreflight::Fallback {
@@ -2472,7 +2750,7 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
                 }
             };
             let testables = if !scheme.trim().is_empty() {
-                resolve_scheme_testable_names(&xcodeproj_dir, scheme.trim())
+                resolve_scheme_testable_names(&xcodeproj_dir, scheme.trim(), Some(&confine_canon))
             } else {
                 Vec::new()
             };
@@ -2485,25 +2763,39 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
                 {
                     s.to_string()
                 } else {
-                    resolve_scheme_blueprint_name(&xcodeproj_dir, s)
+                    resolve_scheme_blueprint_name(&xcodeproj_dir, s, Some(&confine_canon))
                         .unwrap_or_else(|| s.to_string())
                 }
             });
-            (proj, hint, testables)
+            let scheme_file = xcodeproj_scheme_file(&xcodeproj_dir, scheme);
+            (proj, hint, testables, scheme_file, Some(confine_canon))
         }
         LinuxProjectKind::XcodeGen => {
             let proj = match parse_xcodegen_file(&resolved_path, "Debug", Some("26.0")) {
                 Ok(p) => p,
                 Err(e) => {
-                    return DirectAutoPreflight::Fallback {
-                        reason: format!(
-                            "failed to parse project.yml for direct test preflight ({e})"
-                        ),
-                    };
+                    let reason =
+                        if let Some(u) = crate::unsupported::DirectUnsupportedError::find(&e) {
+                            let msg = u.to_string();
+                            msg.strip_prefix("XCLOOM-DIRECT-UNSUPPORTED: ")
+                                .unwrap_or(&msg)
+                                .to_string()
+                        } else {
+                            format!("failed to parse project.yml for direct test preflight ({e})")
+                        };
+                    return DirectAutoPreflight::Fallback { reason };
                 }
             };
-            let hint = (!scheme.trim().is_empty()).then(|| scheme.trim().to_string());
-            (proj, hint, Vec::new())
+            let testables =
+                xcodegen_resolve_scheme_testable_names(&resolved_path, &proj.source_root, scheme);
+            let hint = xcodegen_resolve_scheme_target_hint(
+                &resolved_path,
+                &proj.source_root,
+                scheme,
+                &proj,
+            )
+            .or_else(|| (!scheme.trim().is_empty()).then(|| scheme.trim().to_string()));
+            (proj, hint, testables, None, None)
         }
         LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => unreachable!(),
     };
@@ -2513,6 +2805,31 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
         return DirectAutoPreflight::InvalidInput {
             kind: DirectInvalidInputKind::UnknownScheme,
             reason,
+        };
+    }
+    let mut scheme_issues = scheme_file_unsupported_inputs_for_platform(
+        scheme_file.as_deref(),
+        scheme_root.as_deref(),
+        SchemeUse::Test,
+        Some(platform),
+    );
+    if scheme_issues.is_empty() {
+        let exec_meta = crate::xctestplan::resolve_scheme_test_execution_for_project(
+            scheme_file.as_deref(),
+            scheme_root.as_deref(),
+            &proj,
+            "",
+            None,
+        );
+        scheme_issues.extend(exec_meta.unsupported_issues);
+    }
+    if !scheme_issues.is_empty() {
+        return DirectAutoPreflight::Fallback {
+            reason: format_unsupported_preflight_reason(
+                "unsupported direct-engine test input",
+                &scheme_issues,
+                false,
+            ),
         };
     }
 
@@ -2565,17 +2882,31 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
     for tt in &selected {
         if let Ok(order) = proj.topological_build_order(&tt.id) {
             for t in order {
-                if seen_ids.insert(t.id.as_str()) {
+                if (t.id == tt.id || target_supports_platform(t, platform))
+                    && seen_ids.insert(t.id.as_str())
+                {
                     all_targets.push(t);
                 }
             }
         }
-        if let Some(host_app) = proj.resolve_host_app_target_for_test(tt)
-            && let Ok(order) = proj.topological_build_order(&host_app.id)
-        {
-            for t in order {
-                if seen_ids.insert(t.id.as_str()) {
-                    all_targets.push(t);
+        if let Some(host_app) = proj.resolve_host_app_target_for_test(tt) {
+            if !target_supports_platform(host_app, platform) {
+                return DirectAutoPreflight::Fallback {
+                    reason: format!(
+                        "test target '{}' references host app '{}' which does not support platform '{}'",
+                        tt.name,
+                        host_app.name,
+                        platform.as_str()
+                    ),
+                };
+            }
+            if let Ok(order) = proj.topological_build_order(&host_app.id) {
+                for t in order {
+                    if (t.id == host_app.id || target_supports_platform(t, platform))
+                        && seen_ids.insert(t.id.as_str())
+                    {
+                        all_targets.push(t);
+                    }
                 }
             }
         }
@@ -2602,6 +2933,22 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
         }
     }
 
+    let specs = check_active_xcode(developer_dir, cache_dir);
+    let mut test_remaining: Vec<UnsupportedInput> = Vec::new();
+    if resolved_kind == LinuxProjectKind::XcodeGen {
+        test_remaining.extend(xcodegen_scheme_unsupported_inputs(
+            &resolved_path,
+            &proj.source_root,
+            scheme,
+            &all_targets,
+            SchemeUse::Test,
+        ));
+    }
+    let mut delegated_ids: BTreeSet<String> = BTreeSet::new();
+    let eligibility_ctx = super::eligibility::EligibilityContext {
+        untrusted_source_build: !allow_run_scripts || xcloom_core::config::is_untrusted_pr_env(),
+        developer_dir,
+    };
     for tt in &selected {
         let plan = plan_test_bundle_graph(
             &proj,
@@ -2609,15 +2956,20 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
             platform,
             allow_run_scripts,
             allow_run_scripts && resolved_kind != LinuxProjectKind::XcodeGen,
+            &specs,
+            eligibility_ctx,
         );
-        if let Some(first) = plan.remaining.first() {
-            return DirectAutoPreflight::Fallback {
-                reason: format!(
-                    "unsupported direct-engine test build rule [{}]: {}",
-                    first.category, first.item
-                ),
-            };
-        }
+        test_remaining.extend(plan.remaining);
+        delegated_ids.extend(plan.delegated_ids);
+    }
+    if !test_remaining.is_empty() {
+        return DirectAutoPreflight::Fallback {
+            reason: format_unsupported_preflight_reason(
+                "unsupported direct-engine test build rule",
+                &test_remaining,
+                false,
+            ),
+        };
     }
 
     if let Some(reason) =
@@ -2626,17 +2978,46 @@ pub fn preflight_direct_macos_test_eligibility_with_specs(
         return DirectAutoPreflight::Fallback { reason };
     }
 
-    if let Some(reason) = missing_resource_tool(&all_targets, None) {
+    if let Some(reason) = missing_resource_tool(&all_targets, developer_dir) {
         return DirectAutoPreflight::Fallback {
             reason: reason.replacen("project contains", "test target graph contains", 1),
         };
     }
 
-    match verify_pbx_spm_products(
+    let mut test_extra_settings = BTreeMap::new();
+    if allow_run_scripts && let Some(cfg) = vcfg {
+        for (k, v) in &cfg.build_settings {
+            test_extra_settings.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &cfg.build_only_settings {
+            test_extra_settings.insert(k.clone(), v.clone());
+        }
+    }
+    let target_arch = macos_direct_target_arch(platform, &test_extra_settings);
+    if let Some(reason) = check_target_xcframeworks_for_preflight(
+        &all_targets,
+        &delegated_ids,
+        platform,
+        &target_arch,
+        allow_run_scripts,
+        false,
+    ) {
+        return DirectAutoPreflight::Fallback { reason };
+    }
+
+    match verify_pbx_spm_products_for_platform(
         &proj,
         &all_targets,
         cloned_source_packages_dirs,
         allow_run_scripts,
+        PbxSpmVerifyOptions {
+            platform: Some(platform),
+            target_arch: Some(&target_arch),
+            swift_version_hint: None,
+            cache_dir,
+            developer_dir,
+            allow_deferred_local_packages: false,
+        },
     ) {
         SpmProductCheckOutcome::Ok => DirectAutoPreflight::Eligible {
             project_kind: resolved_kind,
@@ -2681,6 +3062,8 @@ pub(super) fn plan_test_bundle_graph(
     platform: ApplePlatform,
     allow_run_scripts: bool,
     allow_delegation: bool,
+    specs: &ActiveXcodeSpecs,
+    ctx: super::eligibility::EligibilityContext<'_>,
 ) -> DelegationPlan {
     let host_app = proj.resolve_host_app_target_for_test(test_target);
     let mut order: Vec<&ResolvedPbxTarget> = Vec::new();
@@ -2702,6 +3085,8 @@ pub(super) fn plan_test_bundle_graph(
         &order,
         allow_run_scripts,
         platform,
+        specs,
+        ctx,
     )
     .into_iter()
     .filter(|u| u.category != "main-target")
@@ -2841,3 +3226,7 @@ mod trusted_confine_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "preflight_guard_tests.rs"]
+mod guard_tests;

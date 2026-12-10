@@ -132,6 +132,15 @@ fn init_temp_git_repo_with_two_commits(dir: &Path, with_checklist: bool) {
     copy_dir_recursive(tmpl.path(), dir);
 }
 
+/// Takes the environment lock with the developer's XCLoom Cloud setup hidden
+/// (`EnvGuard::isolate_cloud` into `<dir>/cloud`) and `clear` unset, so `--remote` and
+/// `--upload` stop at "log in first" instead of sending the temporary repo to a real cloud.
+fn offline_cloud_env(dir: &Path, clear: &[&str]) -> xcloom_test_support::EnvGuard {
+    let mut env = xcloom_test_support::EnvGuard::cleared(clear);
+    env.isolate_cloud(&dir.join("cloud"));
+    env
+}
+
 #[test]
 fn build_verify_pr_plan_covers_local_cloud_no_test_optional_steps_and_fail_fast() {
     let local_opts = VerifyPrOptions {
@@ -393,6 +402,7 @@ async fn uncommitted_ui_edit_with_diff_ui_returns_unavailable_and_ok_false() {
     )
     .unwrap();
     init_temp_git_repo_with_two_commits(&repo, true);
+    let _env = offline_cloud_env(td.path(), &[]);
 
     // Uncommitted SwiftUI edit relative to HEAD.
     fs::write(
@@ -441,17 +451,7 @@ async fn remote_without_no_test_marks_test_unavailable_and_ok_false() {
     let repo = td.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     init_temp_git_repo_with_two_commits(&repo, true);
-
-    let iso_home = td.path().join("home");
-    fs::create_dir_all(&iso_home).unwrap();
-    let mut env = xcloom_test_support::EnvGuard::cleared(&[
-        "XCLOOM_TOKEN",
-        "XCLOOM_CLOUD_URL",
-        "XCLOOM_URL",
-        "XCLOOM_ALLOW_RULE_EDIT",
-    ]);
-    env.set("HOME", iso_home.to_str().unwrap());
-    env.set("XDG_CONFIG_HOME", iso_home.to_str().unwrap());
+    let _env = offline_cloud_env(td.path(), &["XCLOOM_ALLOW_RULE_EDIT"]);
 
     let opts = VerifyPrOptions {
         repo: repo.clone(),
@@ -504,18 +504,7 @@ async fn execute_verify_pr_runs_real_checklist_and_fails_explicitly_on_missing_p
     let repo = td.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     init_temp_git_repo_with_two_commits(&repo, true);
-
-    let iso_home = td.path().join("home");
-    fs::create_dir_all(&iso_home).unwrap();
-    let mut env = xcloom_test_support::EnvGuard::cleared(&[
-        "XCLOOM_TOKEN",
-        "XCLOOM_CLOUD_URL",
-        "XCLOOM_URL",
-        "XCLOOM_BUILD_ID",
-        "XCLOOM_ALLOW_RULE_EDIT",
-    ]);
-    env.set("HOME", iso_home.to_str().unwrap());
-    env.set("XDG_CONFIG_HOME", iso_home.to_str().unwrap());
+    let _env = offline_cloud_env(td.path(), &["XCLOOM_BUILD_ID", "XCLOOM_ALLOW_RULE_EDIT"]);
 
     let opts = VerifyPrOptions {
         repo: repo.clone(),
@@ -699,8 +688,8 @@ async fn mcp_xcloom_verify_pr_schema_shared_options_and_allow_local_rules_bypass
     fs::create_dir_all(&repo).unwrap();
     init_temp_git_repo_with_two_commits(&repo, true);
 
-    // Ensure host XCLOOM_ALLOW_RULE_EDIT is cleared.
-    let _env = xcloom_test_support::EnvGuard::cleared(&["XCLOOM_ALLOW_RULE_EDIT"]);
+    // Host XCLOOM_ALLOW_RULE_EDIT and cloud credentials are hidden.
+    let _env = offline_cloud_env(td.path(), &["XCLOOM_ALLOW_RULE_EDIT"]);
 
     // Verify shared VerifyPrOptions deserializes directly from MCP JSON.
     let (parsed_opts, extra_warnings) = parse_mcp_verify_pr_options(&json!({
@@ -824,6 +813,7 @@ async fn tracked_xcodeproj_and_xcworkspace_edits_block_diff_ui_as_dirty_working_
     )
     .unwrap();
     init_temp_git_repo_with_two_commits(&repo, true);
+    let _env = offline_cloud_env(td.path(), &[]);
 
     // Untracked Xcode xcuserdata noise inside .xcodeproj must NOT mark the working tree dirty.
     fs::create_dir_all(repo.join("App.xcodeproj/xcuserdata/dev.xcuserdatad")).unwrap();

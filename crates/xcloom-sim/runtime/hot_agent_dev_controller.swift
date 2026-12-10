@@ -44,6 +44,8 @@ public final class XCLoomDevEdgeHandleController: NSObject {
     /// Screenshot trace pill and the trace it offers (hot_agent_bento_ui.swift).
     var tracePill: XCLoomDevTracePillView?
     var tracePillTask: Task<Void, Never>?
+    var tracePillVerticalConstraint: NSLayoutConstraint?
+    var tracePillMaxWidthConstraint: NSLayoutConstraint?
     var recentTrace: XCLoomDevRecentTrace?
     var recentTraceExpiry: Task<Void, Never>?
     private var isDraggingHandle = false
@@ -172,6 +174,18 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         sceneObservers.removeAll()
     }
 
+    #if DEBUG
+    /// Debug-only hook used by simulator UI regression tests to toggle Reduce Transparency
+    /// deterministically inside the overlay without mutating host simulator settings.
+    public func setDebugReduceTransparencyOverride(_ enabled: Bool?) {
+        XCLoomDevMaterial.debugReduceTransparencyOverride = enabled
+        NotificationCenter.default.post(
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
+    }
+    #endif
+
     @discardableResult
     public func attachToWindow(_ win: XCLoomDevEdgeHandleWindow, bounds: CGRect) -> XCLoomDevEdgeHandleWindow {
         if let old = overlayWindow, old !== win {
@@ -269,6 +283,7 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         capsuleGuide.update(anchor: handleView.center)
         compareView.foldAnchor = handleView.center
         layoutPendingPinsPill()
+        layoutTracePill()
     }
 
     // MARK: - Status
@@ -287,7 +302,7 @@ public final class XCLoomDevEdgeHandleController: NSObject {
         return XCLoomHotAgent.shared.storedBranches().first(where: { $0.id == id })?.displayName ?? id
     }
 
-    private func refreshStatus() {
+    func refreshStatus() {
         let summary = connectionSummary
         let branch = displayName(forBranchId: XCLoomHotAgent.shared.currentBranchId)
         handleView.setStatus(color: summary.dotColor, accessibilityValue: "\(branch), \(summary.subtitle)")
@@ -296,6 +311,16 @@ public final class XCLoomDevEdgeHandleController: NSObject {
 
     public func didSwitchBranch(branchId: String, agentSessionId: String?) {
         refreshStatus()
+    }
+
+    /// Surfaces an explicit failure toast and restores the displayed branch indicator to the
+    /// actually running branch without pretending a switch succeeded.
+    public func notifyBranchSwitchFailure(branchName: String, reason: String, needsReinstall: Bool) {
+        let title = needsReinstall
+            ? "\(branchName) needs a reinstall"
+            : "Could not switch to \(branchName)"
+        refreshStatus()
+        showToast(title, detail: reason, tone: .failure, durationNanoseconds: 4_000_000_000)
     }
 
     // MARK: - Handle placement
@@ -780,7 +805,7 @@ public final class XCLoomDevEdgeHandleController: NSObject {
                 pop.sourceRect = handleView.bounds
                 pop.permittedArrowDirections = handleEdge == .left ? [.left] : [.right]
                 pop.popoverLayoutMargins = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-                XCLoomDevMaterial.applySheetBackground(to: pop)
+                XCLoomDevMaterial.applySheetBackground(to: pop, traits: rootViewController.traitCollection)
                 if let popDelegate = viewController as? UIPopoverPresentationControllerDelegate {
                     pop.delegate = popDelegate
                 }
@@ -791,7 +816,7 @@ public final class XCLoomDevEdgeHandleController: NSObject {
                 sheet.prefersGrabberVisible = false
                 sheet.preferredCornerRadius = 28
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = false
-                XCLoomDevMaterial.applySheetBackground(to: sheet)
+                XCLoomDevMaterial.applySheetBackground(to: sheet, traits: rootViewController.traitCollection)
             }
         }
         viewController.presentationController?.delegate = viewController
@@ -814,7 +839,7 @@ public final class XCLoomDevEdgeHandleController: NSObject {
             if startLarge, detents.count > 1 {
                 sheet.selectedDetentIdentifier = .large
             }
-            XCLoomDevMaterial.applySheetBackground(to: sheet)
+            XCLoomDevMaterial.applySheetBackground(to: sheet, traits: rootViewController.traitCollection)
         }
         viewController.presentationController?.delegate = viewController
         rootViewController.present(viewController, animated: true)

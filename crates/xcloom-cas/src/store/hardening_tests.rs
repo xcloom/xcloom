@@ -91,8 +91,8 @@ async fn l1_lock_shared_async_does_not_starve_tokio_worker_while_gc_holds_exclus
     let store = HybridCasStore::new(l1.clone(), tmp.path().join("tmp"), None).unwrap();
 
     // Hold an exclusive flock on `.gc.lock` (simulating `gc_l1` running in another process/fd).
-    let gc_lock = open_gc_lock(&l1).unwrap();
-    gc_lock.lock().unwrap();
+    let gc_lock =
+        xcloom_core::fs_safe::LockedFile::lock_exclusive(open_gc_lock(&l1).unwrap()).unwrap();
 
     let store_put = store.clone();
     let put_task = tokio::spawn(async move {
@@ -110,7 +110,7 @@ async fn l1_lock_shared_async_does_not_starve_tokio_worker_while_gc_holds_exclus
     assert_eq!(rx.await.unwrap(), 42);
 
     // Release exclusive GC lock -> `put_cas` completes immediately.
-    gc_lock.unlock().unwrap();
+    drop(gc_lock);
     let id = put_task.await.unwrap().unwrap();
     assert!(store.get_cas(&id, false).await.unwrap().is_some());
 }

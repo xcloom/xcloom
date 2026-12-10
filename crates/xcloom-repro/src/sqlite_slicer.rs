@@ -37,7 +37,7 @@ const SQLITE_WAL_MAGIC_BE: u32 = 0x377f_0683;
 /// to passively record touched `(table_name, rowid)` entries and expanded SQL
 /// queries executed during the 15-second capture window without blocking or
 /// mutating application queries.
-pub const XCLOOM_SQLITE_TRACE_C: &str = include_str!("../runtime/sqlite_vfs_trace.c");
+pub static XCLOOM_SQLITE_TRACE_C: &str = include_str!("../runtime/sqlite_vfs_trace.c");
 
 /// Recorded SQLite read set observed during the 15-second capture window.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

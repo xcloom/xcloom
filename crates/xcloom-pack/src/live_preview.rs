@@ -27,6 +27,7 @@ pub const DEFAULT_LIVE_WATCH_EXTENSIONS: &[&str] = &[
     ".metal",
     ".xcstrings",
     ".strings",
+    ".stringsdict",
     ".storyboard",
     ".xib",
     ".plist",
@@ -97,6 +98,37 @@ impl ChangedFileEntry {
             .is_some_and(|e| e.eq_ignore_ascii_case("swift"));
         is_swift && !is_swiftpm_manifest(path)
     }
+
+    /// Whether this entry is a C-1 resource hot-routing candidate (`.xcassets` catalog files,
+    /// `.lproj/*.strings`, `.lproj/*.stringsdict`, or `.xcstrings`). The backend's allowlist
+    /// classifier (`classify_resource_changes`) makes the authoritative allow/block decision.
+    pub fn is_hot_resource_candidate(&self) -> bool {
+        let path = if self.abs_path.as_os_str().is_empty() {
+            Path::new(&self.rel_path)
+        } else {
+            self.abs_path.as_path()
+        };
+        if is_inside_asset_catalog(path) {
+            return true;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        if ext.eq_ignore_ascii_case("xcstrings") {
+            return true;
+        }
+        if ext.eq_ignore_ascii_case("strings") || ext.eq_ignore_ascii_case("stringsdict") {
+            return is_inside_lproj_dir(path);
+        }
+        false
+    }
+}
+
+fn is_inside_lproj_dir(path: &Path) -> bool {
+    path.parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.len() > ".lproj".len() && n.to_ascii_lowercase().ends_with(".lproj"))
 }
 
 fn is_swiftpm_manifest(path: &Path) -> bool {
@@ -791,6 +823,7 @@ impl LiveWaker {
 /// avoids hot-looping full directory scans during `xcloom preview --live`.
 pub struct FsNotifyLiveWatcher {
     _watcher: Box<dyn Watcher + Send>,
+    backend: &'static str,
     rx: Receiver<FsNotifySignal>,
     wake_tx: mpsc::Sender<FsNotifySignal>,
     tree: SourceTreeWatcher,
@@ -863,8 +896,17 @@ impl FsNotifyLiveWatcher {
                 )
             })?;
 
+        let backend = if cfg!(target_os = "macos") {
+            "fsevents"
+        } else if cfg!(target_os = "linux") {
+            "inotify"
+        } else {
+            "notify"
+        };
+
         Ok(Self {
             _watcher: Box::new(watcher),
+            backend,
             rx,
             wake_tx,
             tree,
@@ -872,22 +914,42 @@ impl FsNotifyLiveWatcher {
         })
     }
 
-    #[cfg(test)]
-    fn with_poll_watcher_for_test(repo_root: impl AsRef<Path>, interval_ms: u64) -> Result<Self> {
+    /// Start a polling-backed [`FsNotifyLiveWatcher`] (`notify::PollWatcher`) with
+    /// [`DEFAULT_LIVE_WATCH_EXTENSIONS`].
+    pub fn with_poll_watcher(repo_root: impl AsRef<Path>, interval: Duration) -> Result<Self> {
         let exts = default_watch_extensions_vec();
-        let tree = SourceTreeWatcher::with_extensions(repo_root, &exts)?;
+        Self::with_poll_watcher_with_extensions(repo_root, &exts, interval)
+    }
+
+    /// Start a polling-backed [`FsNotifyLiveWatcher`] (`notify::PollWatcher`) with custom watched
+    /// extensions. Avoids native `fseventsd` IPC while exercising the full `FsNotify` pipeline.
+    pub fn with_poll_watcher_with_extensions(
+        repo_root: impl AsRef<Path>,
+        extensions: &[String],
+        interval: Duration,
+    ) -> Result<Self> {
+        let tree = SourceTreeWatcher::with_extensions(repo_root, extensions)?;
         let (tx, rx) = mpsc::channel::<FsNotifySignal>();
         let wake_tx = tx.clone();
         let handler =
             make_notify_event_handler(tree.repo_root.clone(), tree.extensions.clone(), tx);
         let cfg = notify::Config::default()
-            .with_poll_interval(Duration::from_millis(interval_ms))
-            .with_compare_contents(true);
-        let mut watcher =
-            notify::PollWatcher::new(handler, cfg).context("initializing PollWatcher for test")?;
-        watcher.watch(tree.repo_root(), RecursiveMode::Recursive)?;
+            .with_poll_interval(interval)
+            .with_compare_contents(true)
+            .with_follow_symlinks(false);
+        let mut watcher = notify::PollWatcher::new(handler, cfg)
+            .context("initializing PollWatcher for live preview")?;
+        watcher
+            .watch(tree.repo_root(), RecursiveMode::Recursive)
+            .with_context(|| {
+                format!(
+                    "watching source tree with poll watcher: {}",
+                    tree.repo_root().display()
+                )
+            })?;
         Ok(Self {
             _watcher: Box::new(watcher),
+            backend: "poll",
             rx,
             wake_tx,
             tree,
@@ -896,13 +958,7 @@ impl FsNotifyLiveWatcher {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        if cfg!(target_os = "macos") {
-            "fsevents"
-        } else if cfg!(target_os = "linux") {
-            "inotify"
-        } else {
-            "notify"
-        }
+        self.backend
     }
 
     pub fn repo_root(&self) -> &Path {
@@ -1154,15 +1210,17 @@ impl LivePreviewConfig {
 pub mod chain_store;
 pub mod crash_classify;
 pub mod events;
+pub mod report;
 mod session;
 pub mod session_ipc;
 pub use events::{
     first_outcome_after, render_event_line, terminal_outcome, ErrorPhase, HotWaitOutcome,
-    LiveEvent, LiveEventKind, LiveSummary, LIVE_EVENT_SCHEMA_VERSION,
+    LiveEvent, LiveEventKind, LiveSummary, PatchSegments, LIVE_EVENT_SCHEMA_VERSION,
 };
 pub use session::{
-    ChainPatch, DeliveryReport, FullRebuildOutcome, LinkAck, LinkRejection, LiveCompileOutcome,
-    LivePreviewSession, LivePreviewStats, LivePump, LiveReloadBackend,
+    is_transient_resource_delivery_error, ChainPatch, DeliveryReport, FullRebuildOutcome, LinkAck,
+    LinkRejection, LiveCompileOutcome, LivePreviewSession, LivePreviewStats, LivePump,
+    LiveReloadBackend, MAX_RESOURCE_DELIVERY_RETRIES,
 };
 
 // ---------------------------------------------------------------------------
@@ -1445,9 +1503,10 @@ mod tests {
         // Drive the identical notify event-handler/channel/coalesce pipeline with a 5ms
         // PollWatcher so unit tests stay deterministic and never stall on host `fseventsd` IPC
         // (FSEventStream start/stop can block for seconds under shared-machine I/O load).
-        let mut watcher = FsNotifyLiveWatcher::with_poll_watcher_for_test(&repo, 5).unwrap();
+        let mut watcher =
+            FsNotifyLiveWatcher::with_poll_watcher(&repo, Duration::from_millis(5)).unwrap();
         assert_eq!(watcher.watched_file_count(), 1);
-        assert!(!watcher.backend_name().is_empty());
+        assert_eq!(watcher.backend_name(), "poll");
 
         // Ignored directories and non-watched extensions must NOT produce a batch.
         fs::write(repo.join(".git/Ignored.swift"), "let a = 1\n").unwrap();

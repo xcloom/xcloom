@@ -222,6 +222,8 @@ fn build_spm_executable_pbx_target(
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
     }
@@ -236,15 +238,17 @@ pub(super) fn build_standalone_spm_direct(
     stat_cache: &StatHashCache,
     hdr_dir_cache: &Mutex<BTreeMap<PathBuf, [u8; 32]>>,
     t_total: Instant,
+    receipt_check_ms: u64,
 ) -> Result<MacosDirectBuildResult> {
     if !matches!(
         opts.platform,
         ApplePlatform::MacOs | ApplePlatform::IosSimulator
     ) {
-        bail!(
-            "XCLOOM-DIRECT-UNSUPPORTED: standalone Package.swift direct build supports macos and ios-simulator (requested '{}')",
+        return Err(crate::unsupported::DirectUnsupportedError::prefixed(format!(
+            "standalone Package.swift direct build supports macos and ios-simulator (requested '{}')",
             opts.platform.as_str()
-        );
+        ))
+        .into());
     }
     let cfg_trimmed = opts.configuration.trim();
     if !cfg_trimmed.is_empty()
@@ -277,7 +281,6 @@ pub(super) fn build_standalone_spm_direct(
 
     let quarantined_before = xcloom_core::cas_entry::quarantined_total();
     let recompute_before = xcloom_core::cas_entry::recompute_totals();
-    let t_plan = Instant::now();
     fs::create_dir_all(&opts.work_dir)?;
     fs::create_dir_all(&opts.cache_dir)?;
     let shared_module_cache = resolve_build_module_cache_dir(
@@ -373,10 +376,12 @@ pub(super) fn build_standalone_spm_direct(
         is_debug,
         &target_arch,
         opts.hot_ready,
-    );
+    )
+    .with_generate_dsyms(opts.generate_dsyms);
 
-    let plan_ms = t_plan.elapsed().as_millis() as u64;
-    let counters = CasCounters::default();
+    let plan_ms = (t_total.elapsed().as_millis() as u64).saturating_sub(receipt_check_ms);
+    let mut counters = CasCounters::default();
+    counters.variant = opts.effective_variant();
     let mat_dir = opts.work_dir.join("cas-mat");
     let build_ctx = DirectBuildCtx {
         tc,
@@ -407,6 +412,7 @@ pub(super) fn build_standalone_spm_direct(
             delegated_target_ids: &empty_delegated,
             extra_spm_roots: &selected_keys,
             app_target_id: "",
+            project_path: None,
             source_root: &confine_root,
             work_root: &opts.work_dir,
             min_os: &min_os,
@@ -419,6 +425,7 @@ pub(super) fn build_standalone_spm_direct(
             generate_dsyms: opts.generate_dsyms,
             script_env: &opts.script_env,
             host_plugin_flags: &host_plugin_flags,
+            phase2_origin: None,
         },
         &build_ctx,
     )
@@ -562,15 +569,17 @@ pub(super) fn build_standalone_spm_direct(
         }
     }
 
-    let link_ms = t_link.elapsed().as_millis() as u64;
+    let link_ms = (t_link.elapsed().as_millis() as u64).saturating_sub(sign_ms);
     let app_path = if linked_executables.len() == 1 {
         linked_executables.remove(0)
     } else {
         products_dir.clone()
     };
 
+    let t_finalize = Instant::now();
     counters.join_bg_cas();
     stat_cache.save_if_dirty();
+    let finalize_ms = t_finalize.elapsed().as_millis() as u64;
 
     let mut trace_spans = spm_compiled.trace_spans;
     trace_spans.sort_by(|a, b| {
@@ -608,11 +617,14 @@ pub(super) fn build_standalone_spm_direct(
         phase_timings_ms: MacosDirectPhaseTimingsMs {
             plan_ms,
             spm_ms,
+            scripts_ms: 0,
             compile_ms: 0,
             assets_ms: 0,
             link_ms,
             bundle_sign_ms: sign_ms,
             dsym_ms: 0,
+            finalize_ms,
+            receipt_ms: receipt_check_ms,
         },
         cas_hits: counters.hits.load(Ordering::Relaxed),
         cas_misses: counters.misses.load(Ordering::Relaxed),
@@ -645,6 +657,14 @@ pub(super) fn build_standalone_spm_direct(
         used_global_cas_entries: counters.take_used_global_entries(),
         trace_spans,
         perf_audit: counters.perf_audit(),
+        always_run_scripts: Vec::new(),
+        receipt_skip_reason: None,
+        receipt_skip_path: None,
+        action_key_breakdowns: counters.take_action_breakdowns(),
+        action_breakdowns_truncated: counters.take_action_breakdowns_truncated(),
+        variant_id: Some(opts.effective_variant().id().to_string()),
+        transformed_swift_files: counters.transformed_swift_files.load(Ordering::Relaxed),
+        source_tagged_sites: counters.source_tagged_sites.load(Ordering::Relaxed),
     })
 }
 
@@ -657,6 +677,7 @@ pub(crate) fn resolve_standalone_spm_tuning(
     let mut spm_tuning =
         SpmBuildTuning::from_build_settings(extra_build_settings, is_debug, target_arch);
     spm_tuning.hot_ready = (spm_tuning.hot_ready || opts_hot_ready) && is_debug;
+    spm_tuning.explicit_hot_ready = opts_hot_ready && is_debug;
     spm_tuning
 }
 

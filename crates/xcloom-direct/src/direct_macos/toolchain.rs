@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use xcloom_core::config::ApplePlatform;
+use xcloom_core::config::{ApplePlatform, SdkTarget};
 use xcloom_core::plist_ext::read_plist_preserving_format;
 use xcloom_core::toolchain::SdkManifest;
 
@@ -36,7 +36,7 @@ pub(super) fn wait_pcm_ready(gate: Option<&(Mutex<bool>, Condvar)>) {
 /// same Clang `.pcm` module-cache bucket as `swiftc` (preventing 35s+ cold `.swiftinterface`
 /// rebuilds and multi-bucket SDK duplication).
 pub(super) fn frontend_sdk_canon_args(
-    platform: ApplePlatform,
+    sdk_target: xcloom_core::config::SdkTarget,
     sdk_version: &str,
     is_debug: bool,
     session_file: Option<&Path>,
@@ -63,7 +63,7 @@ pub(super) fn frontend_sdk_canon_args(
     }
     let ver = sdk_version.trim();
     if !ver.is_empty() {
-        let sdk_name = format!("{}{}", actool_platform_name(platform), ver);
+        let sdk_name = format!("{}{}", sdk_target.sdk_platform_name(), ver);
         args.push("-target-sdk-version".to_string());
         args.push(ver.to_string());
         args.push("-target-sdk-name".to_string());
@@ -139,6 +139,14 @@ pub struct MacosDirectToolchain {
     pub frontend_plugin_args: Vec<String>,
 }
 
+impl MacosDirectToolchain {
+    /// Discriminated `(ApplePlatform, SdkEnv)` target derived from `self.platform` and the
+    /// probed SDK manifest's `DTPlatformName` (`watchsimulator` vs `watchos`, etc.).
+    pub fn sdk_target(&self) -> SdkTarget {
+        SdkTarget::from_platform_and_sdk_name(self.platform, &self.sdk_manifest.platform)
+    }
+}
+
 /// Discover the exact Xcode platform + toolchain plugin flags that `swiftc` passes to
 /// `swift-frontend` (`SwiftUIMacros`, `ObservationMacros`, `libSwiftInProcPluginServer.dylib`)
 /// via pure filesystem checks (0 subprocesses).
@@ -206,45 +214,12 @@ pub fn macos_direct_target_triple_for_arch(
     arch: &str,
     min_os: &str,
 ) -> String {
-    match platform {
-        ApplePlatform::IosSimulator => format!("{arch}-apple-ios{min_os}-simulator"),
-        ApplePlatform::Ios => format!("{arch}-apple-ios{min_os}"),
-        ApplePlatform::MacOs => format!("{arch}-apple-macos{min_os}"),
-        ApplePlatform::WatchOs => format!("{arch}-apple-watchos{min_os}"),
-        ApplePlatform::TvOs => format!("{arch}-apple-tvos{min_os}"),
-        ApplePlatform::VisionOs => format!("{arch}-apple-xros{min_os}"),
-    }
+    SdkTarget::from_platform(platform).target_triple(arch, min_os)
 }
 
 /// Target triple for a given Apple platform and minimum deployment target on arm64.
 pub fn macos_direct_target_triple(platform: ApplePlatform, min_os: &str) -> String {
     macos_direct_target_triple_for_arch(platform, "arm64", min_os)
-}
-
-pub(super) fn platform_sdk_relpath(platform: ApplePlatform) -> (&'static str, &'static str) {
-    match platform {
-        ApplePlatform::IosSimulator => (
-            "Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk",
-            "iphonesimulator",
-        ),
-        ApplePlatform::Ios => (
-            "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk",
-            "iphoneos",
-        ),
-        ApplePlatform::MacOs => (
-            "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-            "macosx",
-        ),
-        ApplePlatform::WatchOs => (
-            "Platforms/WatchOS.platform/Developer/SDKs/WatchOS.sdk",
-            "watchos",
-        ),
-        ApplePlatform::TvOs => (
-            "Platforms/AppleTVOS.platform/Developer/SDKs/AppleTVOS.sdk",
-            "appletvos",
-        ),
-        ApplePlatform::VisionOs => ("Platforms/XROS.platform/Developer/SDKs/XROS.sdk", "xros"),
-    }
 }
 
 pub(super) fn file_mtime_and_len(path: &Path) -> (u64, u64) {
@@ -347,6 +322,19 @@ pub fn probe_macos_direct_toolchain_with_cache(
     developer_dir: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<MacosDirectToolchain> {
+    probe_macos_direct_toolchain_for_target(
+        SdkTarget::from_platform(platform),
+        developer_dir,
+        cache_dir,
+    )
+}
+
+pub(super) fn probe_macos_direct_toolchain_for_target(
+    sdk_target: SdkTarget,
+    developer_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<MacosDirectToolchain> {
+    let platform = sdk_target.platform;
     let dev_dir = resolve_effective_developer_dir(developer_dir);
 
     if !dev_dir.is_dir() {
@@ -446,9 +434,16 @@ pub fn probe_macos_direct_toolchain_with_cache(
     .into_iter()
     .find(|p| p.is_file());
 
-    let (sdk_rel, _plat_subdir) = platform_sdk_relpath(platform);
-    let sdk_path = dev_dir.join(sdk_rel);
+    let sdk_path = dev_dir.join(sdk_target.sdk_relpath());
     if !sdk_path.is_dir() {
+        if sdk_target.is_watch_simulator() {
+            return Err(anyhow::Error::new(
+                crate::unsupported::DirectUnsupportedError::plain(format!(
+                    "watchOS companion target requires WatchSimulator.sdk, not found at {}",
+                    sdk_path.display()
+                )),
+            ));
+        }
         bail!(
             "macOS direct engine SDK for {} not found at {}",
             platform.as_str(),
@@ -721,7 +716,7 @@ pub(crate) fn resolve_linker_opt_flag(
 
 /// LLVM Link-Time Optimization mode resolved from Xcode's `LLVM_LTO` build setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum LlvmLtoMode {
+pub enum LlvmLtoMode {
     #[default]
     Off,
     Thin,
@@ -809,6 +804,11 @@ pub(super) struct SpmBuildTuning {
     pub(super) llvm_lto: LlvmLtoMode,
     pub(super) swift_lto: LlvmLtoMode,
     pub(super) hot_ready: bool,
+    /// Explicit hot-ready build opt-in (`opts.hot_ready && is_debug`), strictly separated from
+    /// project `OTHER_SWIFT_FLAGS` `-enable-implicit-dynamic` so normal Debug/parity builds never
+    /// inject C-1 resource hot-routing shims.
+    pub(super) explicit_hot_ready: bool,
+    pub(super) generate_dsyms: bool,
 }
 
 pub(super) fn extra_settings_enable_hot_ready(extra: &BTreeMap<String, String>) -> bool {
@@ -912,13 +912,21 @@ impl SpmBuildTuning {
             llvm_lto,
             swift_lto,
             hot_ready,
+            explicit_hot_ready: false,
+            generate_dsyms: false,
         }
     }
 
     pub(super) fn with_hot_ready(mut self, enabled: bool) -> Self {
         if enabled {
             self.hot_ready = true;
+            self.explicit_hot_ready = true;
         }
+        self
+    }
+
+    pub(super) fn with_generate_dsyms(mut self, generate_dsyms: bool) -> Self {
+        self.generate_dsyms = generate_dsyms;
         self
     }
 }
@@ -1114,6 +1122,17 @@ pub(super) fn testing_swift_flags(tc: &MacosDirectToolchain) -> Vec<String> {
     flags
 }
 
+/// Default target architecture for `platform` when no `ARCHS` / `CURRENT_ARCH` override is set.
+pub(crate) fn default_arch_for_platform(platform: ApplePlatform) -> &'static str {
+    if matches!(platform, ApplePlatform::IosSimulator | ApplePlatform::MacOs)
+        && std::env::consts::ARCH == "x86_64"
+    {
+        "x86_64"
+    } else {
+        "arm64"
+    }
+}
+
 /// Return the effective target architecture for macOS direct builds (`ARCHS` override when
 /// explicitly set to a supported single arch, otherwise host/default `arm64`).
 pub(super) fn macos_direct_target_arch(
@@ -1131,13 +1150,7 @@ pub(super) fn macos_direct_target_arch(
             }
         }
     }
-    if matches!(platform, ApplePlatform::IosSimulator | ApplePlatform::MacOs)
-        && std::env::consts::ARCH == "x86_64"
-    {
-        "x86_64".to_string()
-    } else {
-        "arm64".to_string()
-    }
+    default_arch_for_platform(platform).to_string()
 }
 
 /// Return true when a target must be compiled with `-application-extension` (`swiftc`) and
@@ -1548,51 +1561,18 @@ pub(super) fn set_path_mtime(path: &Path, time: SystemTime, _follow_symlinks: bo
     }
 }
 
-/// Convert driver-style `swiftc` flags into direct `swift-frontend` flags by unwrapping
-/// `-Xfrontend <arg>` pairs and dropping driver-only options.
-pub(super) fn swiftc_args_to_frontend_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "-Xfrontend"
-            && let Some(next) = args.get(i + 1)
-        {
-            out.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if matches!(
-            a,
-            "-whole-module-optimization" | "-wmo" | "-incremental" | "-enable-batch-mode"
-        ) {
-            i += 1;
-            continue;
-        }
-        if a == "-j" || a == "-num-threads" {
-            i += 2;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    out
-}
-
-pub(super) fn actool_platform_name(platform: ApplePlatform) -> &'static str {
-    platform.sdk_platform_name()
-}
-
-/// Shared unhashed Clang compilation flags (`-fdebug-prefix-map` plus optional generated Swift
-/// Objective-C header search directory) used across app, SPM, non-app, and test builds.
+/// Shared unhashed Clang compilation flags (`-fdebug-prefix-map`, `-fdebug-compilation-dir` so
+/// symlinked roots like `/var` -> `/private/var` never leak into `DW_AT_comp_dir`, plus optional
+/// generated Swift Objective-C header search directory) used across app, SPM, non-app, and test
+/// builds.
 pub(super) fn clang_unhashed_debug_prefix_flags(
     source_root: &Path,
     generated_header_dir: Option<&Path>,
 ) -> Vec<String> {
-    let mut unhashed = vec![format!(
-        "-fdebug-prefix-map={}=/^src",
-        source_root.display()
-    )];
+    let mut unhashed = vec![
+        format!("-fdebug-prefix-map={}=/^src", source_root.display()),
+        "-fdebug-compilation-dir=/^src".to_string(),
+    ];
     if let Some(gh) = generated_header_dir {
         unhashed.push("-I".into());
         unhashed.push(gh.display().to_string());
@@ -1669,7 +1649,7 @@ pub(super) fn target_supports_platform(
     {
         return true;
     }
-    let want = actool_platform_name(platform);
+    let want = platform.sdk_platform_name();
     if let Some(sp) = target
         .build_settings
         .get("SUPPORTED_PLATFORMS")
@@ -1686,18 +1666,15 @@ pub(super) fn target_supports_platform(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        let s = sdk.to_ascii_lowercase();
-        match platform {
-            ApplePlatform::Ios | ApplePlatform::IosSimulator => {
-                return s.contains("iphone") || s == "auto";
-            }
-            ApplePlatform::MacOs => return s.contains("macos") || s == "auto",
-            ApplePlatform::WatchOs => return s.contains("watch") || s == "auto",
-            ApplePlatform::TvOs => return s.contains("appletv") || s == "auto",
-            ApplePlatform::VisionOs => {
-                return s.contains("xros") || s.contains("vision") || s == "auto"
-            }
+        if sdk.eq_ignore_ascii_case("auto") {
+            return true;
         }
+        return crate::pbxproj_build::platform_family::PlatformFamily::from_platform_token(sdk)
+            == Some(
+                crate::pbxproj_build::platform_family::PlatformFamily::from_apple_platform(
+                    platform,
+                ),
+            );
     }
     true
 }
@@ -1740,7 +1717,7 @@ fn is_xcode_bool_yes(raw: &str) -> bool {
     t.eq_ignore_ascii_case("YES") || t == "1" || t.eq_ignore_ascii_case("true")
 }
 
-fn is_xcode_bool_no(raw: &str) -> bool {
+pub(super) fn is_xcode_bool_no(raw: &str) -> bool {
     let t = raw.trim();
     t.eq_ignore_ascii_case("NO") || t == "0" || t.eq_ignore_ascii_case("false")
 }
@@ -1899,38 +1876,6 @@ pub(super) fn resolve_target_devices(
             out
         }
     }
-}
-
-pub(super) fn catalog_contains_named_set(catalogs: &[PathBuf], name: &str, suffix: &str) -> bool {
-    let target = format!("{name}.{suffix}");
-    let icon_bundle = format!("{name}.icon");
-    fn walk(dir: &Path, target: &str) -> bool {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return false;
-        };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str())
-                && fname == target
-            {
-                return true;
-            }
-            if p.is_dir() && walk(&p, target) {
-                return true;
-            }
-        }
-        false
-    }
-    catalogs.iter().any(|c| {
-        if suffix == "appiconset"
-            && c.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(&icon_bundle))
-        {
-            return true;
-        }
-        walk(c, &target)
-    })
 }
 
 pub(super) type PcmPrewarmGate = Arc<(Mutex<bool>, Condvar)>;

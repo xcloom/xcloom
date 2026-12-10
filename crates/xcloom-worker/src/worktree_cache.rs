@@ -949,11 +949,17 @@ fn dir_size(p: &Path) -> u64 {
 /// Advisory `flock(2)` on a lock file. Builds hold it shared while `xcodebuild` runs; automatic
 /// CAS collection only proceeds when it can take it exclusively without waiting.
 pub struct ActivityLock {
-    _file: fs::File,
+    _file: xcloom_core::fs_safe::LockedFile,
+}
+
+enum ActivityLockMode {
+    Shared,
+    ExclusiveBlocking,
+    TryExclusive,
 }
 
 impl ActivityLock {
-    fn lock(path: &Path, op: i32) -> Option<Self> {
+    fn lock(path: &Path, mode: ActivityLockMode) -> Option<Self> {
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
         }
@@ -965,50 +971,31 @@ impl ActivityLock {
             opts.custom_flags(libc::O_CLOEXEC);
         }
         let file = opts.open(path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            loop {
-                if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
+        let locked = match mode {
+            ActivityLockMode::Shared => xcloom_core::fs_safe::LockedFile::lock_shared(file).ok()?,
+            ActivityLockMode::ExclusiveBlocking => {
+                xcloom_core::fs_safe::LockedFile::lock_exclusive(file).ok()?
             }
-        }
-        #[cfg(not(unix))]
-        let _ = op;
-        Some(Self { _file: file })
+            ActivityLockMode::TryExclusive => {
+                xcloom_core::fs_safe::LockedFile::try_lock_exclusive(file).ok()??
+            }
+        };
+        Some(Self { _file: locked })
     }
 
     /// Shared lock held for the duration of a build (blocks only while a collection runs).
     pub fn shared(path: &Path) -> Option<Self> {
-        Self::lock(path, libc::LOCK_SH)
+        Self::lock(path, ActivityLockMode::Shared)
     }
 
     /// Exclusive lock, waiting for other holders (short critical sections only).
     pub fn exclusive_blocking(path: &Path) -> Option<Self> {
-        Self::lock(path, libc::LOCK_EX)
+        Self::lock(path, ActivityLockMode::ExclusiveBlocking)
     }
 
     /// Exclusive lock if nobody holds the lock, otherwise `None` immediately.
     pub fn try_exclusive(path: &Path) -> Option<Self> {
-        Self::lock(path, libc::LOCK_EX | libc::LOCK_NB)
-    }
-}
-
-impl Drop for ActivityLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        Self::lock(path, ActivityLockMode::TryExclusive)
     }
 }
 
@@ -1953,24 +1940,38 @@ impl LocalCacheSession {
         let t_fam = std::time::Instant::now();
         let family = crate::cache_explain::repo_family_id(&self.caller_worktree);
         let repo_family_ms = ms(t_fam);
-        let shared_ledger = crate::cache_explain::ledger_path(&self.cache_base, &family);
+        let explain_ledger = if self.untrusted_pr {
+            // Isolate untrusted builds from the shared trusted ledger: neither read trusted flags
+            // nor snapshot/write `<cache_base>/cache-explain/`.
+            crate::cache_explain::ledger_path(&self.cache_base.join("untrusted"), &family)
+        } else {
+            crate::cache_explain::ledger_path(&self.cache_base, &family)
+        };
         let t_snap = std::time::Instant::now();
-        let prior_ledger_path =
-            crate::cache_explain::snapshot_prior_ledger(&shared_ledger, work_dir).ok();
+        let prior_ledger_path = if self.untrusted_pr {
+            None
+        } else {
+            crate::cache_explain::snapshot_prior_ledger(&explain_ledger, work_dir).ok()
+        };
         let prior_ledger_snapshot_ms = ms(t_snap);
         let t_eval = std::time::Instant::now();
         let decoder =
             crate::cache_explain::KeyDecoder::for_xcode(&self.developer_dir, &self.cas_path);
-        self.report = crate::cache_explain::explain(&crate::cache_explain::ExplainInputs {
+        let explain_inputs = crate::cache_explain::ExplainInputs {
             log,
             worktree: &self.caller_worktree,
             derived_data: &self.derived_data,
             cache_base: &self.cache_base,
             decoder: &decoder,
-            ledger_path: &shared_ledger,
+            ledger_path: &explain_ledger,
             build_env,
             dropped_env: &self.dropped_env,
-        });
+        };
+        self.report = if self.untrusted_pr {
+            crate::cache_explain::explain_read_only(&explain_inputs)
+        } else {
+            crate::cache_explain::explain(&explain_inputs)
+        };
         let explain_eval_ms = ms(t_eval);
         let cache_explain_ms = ms(t_explain);
         if let Some(o) = self.report.as_object_mut() {
@@ -1982,13 +1983,17 @@ impl LocalCacheSession {
         }
         self.activity = None;
         let t_gc = std::time::Instant::now();
-        self.gc = maybe_auto_gc(
-            &self.cache_base,
-            &self.l1_dir,
-            global_direct_cas_dir().as_deref(),
-            &self.policy,
-            SystemTime::now(),
-        );
+        self.gc = if self.untrusted_pr {
+            json!({"skipped": "untrusted_pr"})
+        } else {
+            maybe_auto_gc(
+                &self.cache_base,
+                &self.l1_dir,
+                global_direct_cas_dir().as_deref(),
+                &self.policy,
+                SystemTime::now(),
+            )
+        };
         let auto_gc_ms = ms(t_gc);
         let t_cw = std::time::Instant::now();
         let roots = crate::cache_explain::Roots::new(
@@ -2525,7 +2530,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
-                let fd = lock_a.as_ref().unwrap()._file.as_raw_fd();
+                let fd = lock_a.as_ref().unwrap()._file.file().as_raw_fd();
                 let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
                 assert!(
                     flags >= 0 && (flags & libc::FD_CLOEXEC) != 0,
@@ -2751,6 +2756,94 @@ mod tests {
         assert_eq!(setup_pf["skipped_reason"], "untrusted_pr");
         assert_eq!(setup_pf["files_patched"], 0);
         assert_eq!(session.report_json()["priors_fix"], *setup_pf);
+        assert!(
+            !td.path().join("cache/cache-explain").exists(),
+            "untrusted_pr session.after_build must not create <cache_base>/cache-explain/"
+        );
+        assert!(
+            !td.path().join("cache/.xcloom-auto-gc.stamp").exists(),
+            "untrusted_pr session.after_build must skip maybe_auto_gc on shared cache_base"
+        );
+        assert_eq!(session.setup_json()["auto_gc"]["skipped"], "untrusted_pr");
+
+        // Seed a trusted ledger and verify a subsequent untrusted_pr after_build neither reads nor
+        // snapshots nor mutates `<cache_base>/cache-explain/` and skips shared auto-GC.
+        let cache = td.path().join("cache");
+        let wt = td.path().join("wt");
+        let dd = td.path().join("dd");
+        let family = crate::cache_explain::repo_family_id(&wt);
+        let shared_ledger = crate::cache_explain::ledger_path(&cache, &family);
+        let log_trusted = format!(
+            "CompileC {dd}/o {wt}/A.m normal arm64 (in target 'App' from project 'App')\n\
+             note: Cache miss for key: 0~TRUSTED1\n",
+            dd = dd.display(),
+            wt = wt.display(),
+        );
+        let mut trusted = LocalCacheSession::new(&wt, &dd, &cache, &cache.join("cas-l1"));
+        trusted.policy = policy(&[("XCLOOM_FIX_PRIORS", "0"), ("XCLOOM_CAS_MAX_GB", "0")]);
+        trusted.after_build(&work_dir, &log_trusted, &HashMap::new(), true);
+        let before_bytes = fs::read(&shared_ledger).unwrap();
+        let before_files: std::collections::BTreeSet<String> =
+            fs::read_dir(cache.join("cache-explain"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+
+        let untrusted_work = td.path().join("work-untrusted");
+        fs::create_dir_all(&untrusted_work).unwrap();
+        let log_untrusted = format!(
+            "CompileC {dd}/o {wt}/A.m normal arm64 (in target 'App' from project 'App')\n\
+             note: Cache miss for key: 0~UNTRUSTED2\n",
+            dd = dd.display(),
+            wt = wt.display(),
+        );
+        let mut untrusted = LocalCacheSession::new(&wt, &dd, &cache, &cache.join("cas-l1"));
+        untrusted.policy = policy(&[("XCLOOM_FIX_PRIORS", "0")]);
+        untrusted.set_untrusted_pr(true);
+        untrusted.after_build(&untrusted_work, &log_untrusted, &HashMap::new(), true);
+        assert_eq!(untrusted.report_json()["misses"], 1);
+        assert_eq!(
+            untrusted.report_json()["keys_compared"],
+            0,
+            "untrusted_pr must not compare against the shared trusted ledger: {}",
+            untrusted.report_json()
+        );
+        assert!(
+            untrusted.report_json()["reasons"][0]["examples"][0]
+                .as_str()
+                .is_some_and(|s| s.contains("no prior ledger record")),
+            "untrusted_pr must see an empty ledger, not the trusted ledger: {}",
+            untrusted.report_json()
+        );
+        assert!(
+            !untrusted.report_json().to_string().contains("TRUSTED1"),
+            "untrusted_pr report must not leak keys from the shared trusted ledger"
+        );
+        assert!(
+            !untrusted_work
+                .join(crate::cache_explain::CACHE_WHY_PRIOR_LEDGER_FILENAME)
+                .exists(),
+            "untrusted_pr must not snapshot the shared trusted ledger into work_dir"
+        );
+        assert!(
+            !cache.join(".xcloom-auto-gc.stamp").exists(),
+            "untrusted_pr must skip maybe_auto_gc even when cas_max_bytes > 0"
+        );
+        assert!(
+            !cache.join("untrusted/cache-explain").exists(),
+            "untrusted_pr must not write untrusted/cache-explain either"
+        );
+        assert_eq!(
+            fs::read(&shared_ledger).unwrap(),
+            before_bytes,
+            "untrusted_pr session.after_build must never mutate existing shared xcodebuild ledger"
+        );
+        let after_files: std::collections::BTreeSet<String> =
+            fs::read_dir(cache.join("cache-explain"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(after_files, before_files);
     }
 
     #[test]

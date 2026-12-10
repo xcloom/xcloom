@@ -517,6 +517,8 @@ mod tests {
             build_version_platform_id: 2,
             swift_interface_compiler_version: Some("6.4".into()),
             swift_concurrency_min_target: Some("15.0".into()),
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: std::collections::BTreeMap::new(),
         };
         manifest.save(&sdk_dir).unwrap();
 

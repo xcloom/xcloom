@@ -1,9 +1,91 @@
 {
   "schema": 1,
   "description": "Nightly (T2) corpus of open-source iOS apps pinned to exact commits. Never built without explicit owner consent: building runs third-party scripts.",
-  "verified_on": "2026-11-19",
-  "verification_method": "git ls-remote (default branch + HEAD SHA) and read-only GitHub REST metadata (license, archived flag, directory listings at the pinned SHA); no clone, no build",
+  "verified_on": "2026-12-09",
+  "verification_method": "Wave 1 (16 apps): git ls-remote and read-only GitHub metadata; Wave 2 (10 apps): cloned and verified cleanly buildable on Xcode 27.2 (27B52) and xcloom 0.11.2; Wave 3 (15 native iOS apps + kickstarter-ios unlocked): cloned and verified cleanly buildable on Xcode 27.2 (27B52) and xcloom 0.11.2 (eaf98a9bee43)",
   "apps": [
+    {
+      "id": "aidoku",
+      "repo": "https://github.com/Aidoku/Aidoku",
+      "commit": "40e3311a597e2debfb1b530da63b883248a68a04",
+      "default_branch": "main",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Aidoku.xcodeproj"
+      },
+      "scheme": "Aidoku",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "UIKit/SwiftUI manga reader with Wasm source runtime, Core Data, and remote SPM dependencies"
+    },
+    {
+      "id": "amperfy",
+      "repo": "https://github.com/BLeeEZ/amperfy",
+      "commit": "dd74c681e812caa73802b6092f4b786b1bb38b3c",
+      "default_branch": "master",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Amperfy.xcodeproj"
+      },
+      "scheme": "Amperfy",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "UIKit/SwiftUI Subsonic/Ampache music client with Core Data, CarPlay, Siri Intents, storyboards, and SPM dependencies"
+    },
+    {
+      "id": "anishelf",
+      "repo": "https://github.com/samuelhe52/AniShelf",
+      "commit": "4de48e8bb5244b2863ce0fa8504ae5c831cbaca4",
+      "default_branch": "main",
+      "license": "Apache-2.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm",
+        "widget-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "MyAnimeList.xcodeproj"
+      },
+      "scheme": "MyAnimeList",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI/SwiftData MyAnimeList client with .xcstrings, local and remote SPM packages, WidgetKit extension, and AiringNotificationContent extension"
+    },
     {
       "id": "apple-backyard-birds",
       "repo": "https://github.com/apple/sample-backyard-birds",
@@ -112,6 +194,140 @@
       "notes": "Large React Native app (Yarn Berry, ios/Podfile); setup inferred from package.json scripts setup:oss and pod-install (bundle exec npx pod-install); postinstall runs repo scripts"
     },
     {
+      "id": "audiokit-cookbook",
+      "repo": "https://github.com/AudioKit/Cookbook",
+      "commit": "c37d41daedf161b47315b7ae24b07f41213b73be",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "Cookbook.xcworkspace"
+      },
+      "scheme": "Cookbook",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI AudioKit DSP showcase workspace with 6 SPM Bundle.module resource bundles"
+    },
+    {
+      "id": "bitchat",
+      "repo": "https://github.com/permissionlesstech/bitchat",
+      "commit": "1c782c1221455e4009789aefac0ce2cc397d8f75",
+      "default_branch": "main",
+      "license": "Unlicense",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "bitchat.xcodeproj"
+      },
+      "scheme": "bitchat (iOS)",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "cp",
+            "Configs/Local.xcconfig.example",
+            "Configs/Local.xcconfig"
+          ]
+        }
+      ],
+      "bench_prep": "cp Configs/Local.xcconfig.example Configs/Local.xcconfig",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Multiplatform SwiftUI/UIKit BLE mesh messaging app with C crypto sources and SPM dependencies"
+    },
+    {
+      "id": "bookplayer",
+      "repo": "https://github.com/TortugaPower/BookPlayer",
+      "commit": "5841a39afddb6de14d06d46feb25a829f6d41eea",
+      "default_branch": "develop",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "watch",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "BookPlayer.xcodeproj"
+      },
+      "scheme": "BookPlayer",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "cp",
+            "BuildConfiguration/Debug.template.xcconfig",
+            "BuildConfiguration/Debug.xcconfig"
+          ]
+        }
+      ],
+      "bench_prep": "cp BuildConfiguration/Debug.template.xcconfig BuildConfiguration/Debug.xcconfig",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "UIKit/SwiftUI audiobook player with Sentry, Core Data, CarPlay, Watch companion, widgets, and share extension"
+    },
+    {
+      "id": "damus",
+      "repo": "https://github.com/damus-io/damus",
+      "commit": "4a94f666d7e159e380e10b4dbbb2967d1688709e",
+      "default_branch": "master",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "damus.xcodeproj"
+      },
+      "scheme": "damus",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI/UIKit Nostr client with embedded C nostrdb/secp256k1 sources, Sentry, notification service, share, and action extensions"
+    },
+    {
       "id": "element-ios",
       "repo": "https://github.com/element-hq/element-ios",
       "commit": "7ba8beb088978786a6fc0aa3c9324a33ee77c38a",
@@ -157,6 +373,46 @@
       "notes": "Native CocoaPods + XcodeGen app (Podfile + project.yml, NSE and broadcast extensions); setup from setup_project.sh minus its fastlane branch-dependency step; share/Siri extensions are commented out in project.yml; matrix-ios-sdk submodule"
     },
     {
+      "id": "feather",
+      "repo": "https://github.com/khcrysalis/Feather",
+      "commit": "c6711cff7760d4571bc4cad2d4ffaa7150363df2",
+      "default_branch": "main",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Feather.xcodeproj"
+      },
+      "scheme": "Feather",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--depth",
+            "1"
+          ]
+        }
+      ],
+      "bench_prep": "git submodule update --init --depth 1",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI/UIKit iOS app signing utility using C++ Zsign and IDeviceKitten local SPM submodules"
+    },
+    {
       "id": "firefox-ios",
       "repo": "https://github.com/mozilla-mobile/firefox-ios",
       "commit": "d0d614aa78d554224f5e2ae30c1b44dda9d89372",
@@ -192,6 +448,36 @@
         "L1"
       ],
       "notes": "Monorepo (firefox-ios + focus-ios + BrowserKit); README requires Node.js and bootstrap.sh (npm user-script build) and the Fennec scheme for local builds"
+    },
+    {
+      "id": "fsnotes",
+      "repo": "https://github.com/glushchenko/fsnotes",
+      "commit": "e91d3190e6f34575205c2eb1b91fc2ef03dfa716",
+      "default_branch": "master",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "share-extension",
+        "app-extension",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "FSNotes.xcworkspace"
+      },
+      "scheme": "FSNotes iOS",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Multiplatform UIKit/SwiftUI notes workspace with share extension, controls extension, and SPM dependencies"
     },
     {
       "id": "home-assistant-ios",
@@ -263,12 +549,39 @@
           ]
         }
       ],
+      "bench_prep": "cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig",
       "setup_verified": true,
       "levels": [
         "L0",
         "L1"
       ],
       "notes": "Pure SwiftUI Mastodon client split into many local Swift packages; README requires copying the xcconfig template before building"
+    },
+    {
+      "id": "icysky",
+      "repo": "https://github.com/Dimillian/IcySky",
+      "commit": "03560c6a30277175ea91a6bfc63b50380542017c",
+      "default_branch": "main",
+      "license": "AGPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "IcySky.xcodeproj"
+      },
+      "scheme": "IcySky",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI Bluesky client split into local Swift packages (Features, Model) and remote SPM dependencies"
     },
     {
       "id": "immich-mobile",
@@ -323,6 +636,33 @@
       "notes": "Second Flutter app (monorepo, app under mobile/); Flutter version pinned by mobile/mise.toml; may also need build_runner/pigeon codegen"
     },
     {
+      "id": "keepassium",
+      "repo": "https://github.com/keepassium/KeePassium",
+      "commit": "ffd930d6836fe449b0a9569e12f9eaccbd7db8bf",
+      "default_branch": "master",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "KeePassium.xcworkspace"
+      },
+      "scheme": "KeePassium",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Commercial open-source UIKit KeePass password manager workspace with C crypto sources, KeePassiumLib framework, and AutoFill credential provider extension"
+    },
+    {
       "id": "kickstarter-ios",
       "repo": "https://github.com/kickstarter/ios-oss",
       "commit": "2c710dec9ec2e96f3739a42078c77c7306d1f066",
@@ -355,7 +695,8 @@
         "L0",
         "L1"
       ],
-      "notes": "Large UIKit/MVVM app; Makefile 'dependencies' copies example configs and tries to clone a private secrets repo, falling back to Secrets.swift.example"
+      "notes": "Large UIKit/MVVM app with FirebaseCrashlytics, GoogleService-Info.plist, 10 frameworks, and RichPushNotifications extension; bench_prep copies repo-local Configs/Secrets.swift.example without network access",
+      "bench_prep": "mkdir -p Frameworks/native-secrets/ios && cp Configs/Secrets.swift.example Frameworks/native-secrets/ios/Secrets.swift && cp Configs/Secrets.swift.example KsApi/Sources/KsApi/Secrets.swift"
     },
     {
       "id": "kiwix-apple",
@@ -460,6 +801,36 @@
       "notes": "Popular Flutter app (app under app/); Flutter SDK pinned via .fvmrc and support/submodules/flutter submodule"
     },
     {
+      "id": "mastodon-ios",
+      "repo": "https://github.com/mastodon/mastodon-ios",
+      "commit": "93d2cddc3af75e43d6974546ea134c32c9ea4228",
+      "default_branch": "develop",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm",
+        "share-extension",
+        "widget-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Mastodon.xcodeproj"
+      },
+      "scheme": "Mastodon",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Official UIKit/SwiftUI Mastodon iOS client with local MastodonSDK package, widgets, share, and notification extensions"
+    },
+    {
       "id": "mattermost-mobile",
       "repo": "https://github.com/mattermost/mattermost-mobile",
       "commit": "342739ee2d02b8be4411b7bef4c29ac258759ba6",
@@ -504,6 +875,46 @@
       "notes": "React Native app (npm package-lock, ios/Podfile); preinstall/postinstall run repo scripts and patch-package; pod-install sets RCT_NEW_ARCH_ENABLED=1"
     },
     {
+      "id": "mlem",
+      "repo": "https://github.com/mlemgroup/mlem",
+      "commit": "0d0301f88182541ea960f86483d6f03434d0bb7f",
+      "default_branch": "main",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Mlem.xcodeproj"
+      },
+      "scheme": "Mlem",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--depth",
+            "1"
+          ]
+        }
+      ],
+      "bench_prep": "git submodule update --init --depth 1",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Large SwiftUI/UIKit Lemmy client (2,100+ Swift files) with git submodules and remote SPM dependencies"
+    },
+    {
       "id": "netnewswire",
       "repo": "https://github.com/Ranchero-Software/NetNewsWire",
       "commit": "cf07204cce7f1c5371140eb314a01bec6b840965",
@@ -525,12 +936,200 @@
       "scheme_verified": true,
       "platform": "ios",
       "setup": [],
+      "bench_prep": "PROJECT_DIR=\"$PWD\" ./buildscripts/updateSecrets.sh",
       "setup_verified": false,
       "levels": [
         "L0",
         "L1"
       ],
       "notes": "Mac+iOS project with local Modules packages; setup.sh is interactive (signing team for device builds), not needed for simulator builds"
+    },
+    {
+      "id": "owncloud-ios",
+      "repo": "https://github.com/owncloud/ios-app",
+      "commit": "81caf4b36026f3451de324ae5ebf7f0a93bd363c",
+      "default_branch": "master",
+      "license": "GPL-3.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "ownCloud.xcodeproj"
+      },
+      "scheme": "ownCloud",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--depth",
+            "1"
+          ]
+        }
+      ],
+      "bench_prep": "git submodule update --init --depth 1",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Mixed ObjC/Swift UIKit ownCloud client with ownCloudApp framework, File Provider, File Provider UI, Intents, and Share extensions"
+    },
+    {
+      "id": "owntracks-ios",
+      "repo": "https://github.com/owntracks/ios",
+      "commit": "5413984e8fe7960ea55c9a9634ed2db39a6e1b32",
+      "default_branch": "master",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "OwnTracks/OwnTracks.xcodeproj"
+      },
+      "scheme": "OwnTracks",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "ObjC/Swift UIKit MQTT location tracker with Core Data, storyboards, Intents extension, and SPM dependencies"
+    },
+    {
+      "id": "pathtracker",
+      "repo": "https://github.com/lxyeternal/PathTracker",
+      "commit": "2c6cffd3c0a3ba02477447ae4794fdd1fecaa39a",
+      "default_branch": "main",
+      "license": "PolyForm-Noncommercial-1.0.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "watch",
+        "widget-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "RecordPath.xcodeproj"
+      },
+      "scheme": "RecordPath",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI/SwiftData GPS route tracker with Live Activity extension, watchOS companion app, and watch widgets (auto-generated RecordPath scheme)"
+    },
+    {
+      "id": "pocketdex",
+      "repo": "https://github.com/brillcp/PocketDex",
+      "commit": "c2e77c41ca9f27f19e2cefecdc967a829f6886e5",
+      "default_branch": "master",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "PokedexUI.xcodeproj"
+      },
+      "scheme": "PokedexUI",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI/SwiftData Pokedex client with remote SPM dependencies and PokeBattleKit resource bundle"
+    },
+    {
+      "id": "pulse-demo",
+      "repo": "https://github.com/kean/Pulse",
+      "commit": "37b4702fced8a829d5af29a13f9e48666885ea52",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Demo/Pulse.xcodeproj"
+      },
+      "scheme": "Pulse Demo iOS",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "SwiftUI/UIKit Pulse network logger demo referencing the root Pulse local Swift package"
+    },
+    {
+      "id": "runestone",
+      "repo": "https://github.com/simonbs/Runestone",
+      "commit": "7a6d485f2a27711f8954b9060b0ca8054c18f8e9",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "spm"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Example/Example.xcodeproj"
+      },
+      "scheme": "Example",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive"
+          ]
+        }
+      ],
+      "bench_prep": "git submodule update --init --depth 1",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "UIKit plain-text and code editor example app using local Runestone SPM package, C Tree-sitter submodule, and 7 SPM resource bundles"
     },
     {
       "id": "signal-ios",
@@ -561,6 +1160,45 @@
       "notes": "Large UIKit app; no longer uses CocoaPods (workspace = Signal.xcodeproj + BinaryDependencies package + blurhash); BUILDING.md says open workspace and build"
     },
     {
+      "id": "swift-paperless",
+      "repo": "https://github.com/paulgessinger/swift-paperless",
+      "commit": "07745001f403c07d05a85fdcd4b9d28b104bf8b7",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit",
+        "xcodegen",
+        "spm",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "swift-paperless.xcodeproj"
+      },
+      "scheme": "swift-paperless",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [
+        {
+          "cwd": ".",
+          "run": [
+            "xcodegen",
+            "generate"
+          ]
+        }
+      ],
+      "bench_prep": "xcodegen generate",
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "XcodeGen-generated SwiftUI Paperless-ngx client with local SPM packages, Swift macros, and share extension"
+    },
+    {
       "id": "swiftfin",
       "repo": "https://github.com/jellyfin/Swiftfin",
       "commit": "5d48ca973c9e4891a416096c72b06a01dc6f3078",
@@ -586,6 +1224,85 @@
         "L1"
       ],
       "notes": "SwiftUI Jellyfin client with many SPM deps and a 'Swiftfin tvOS' scheme in the same project"
+    },
+    {
+      "id": "thunderbird-ios",
+      "repo": "https://github.com/thunderbird/thunderbird-ios",
+      "commit": "b41cfaa9662c2837114619e4ba42ce0b965a2268",
+      "default_branch": "main",
+      "license": "MPL-2.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "Thunderbird.xcworkspace"
+      },
+      "scheme": "Thunderbird",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Official Mozilla Thunderbird SwiftUI iOS email client workspace with local and remote SPM packages"
+    },
+    {
+      "id": "unwrap",
+      "repo": "https://github.com/twostraws/Unwrap",
+      "commit": "f5fdfcd31bd91bc62683c84f3b693b4e8a0151b9",
+      "default_branch": "main",
+      "license": "MIT (Swift source; non-code assets reference only)",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "uikit"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Unwrap.xcodeproj"
+      },
+      "scheme": "Unwrap",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Pure Swift SwiftUI/UIKit learning app with zero SPM or CocoaPods dependencies (Swift source MIT; non-code media/JSON assets reference only per LICENSE.md)"
+    },
+    {
+      "id": "whisperkit",
+      "repo": "https://github.com/argmaxinc/WhisperKit",
+      "commit": "9f99b5cb6a907730543823ad271b82532782a899",
+      "default_branch": "main",
+      "license": "MIT",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Examples/WhisperAX/WhisperAX.xcodeproj"
+      },
+      "scheme": "WhisperAX",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "CoreML/AVFoundation SwiftUI speech recognition sample app referencing the root WhisperKit local Swift package"
     },
     {
       "id": "wikipedia-ios",
@@ -616,12 +1333,72 @@
           ]
         }
       ],
+      "bench_prep": "bash scripts/setup_bundle_id ci",
       "setup_verified": true,
       "levels": [
         "L0",
         "L1"
       ],
       "notes": "Large mixed ObjC/Swift UIKit app with widgets, NSE and stickers; scripts/setup installs Homebrew lint tools and a git hook (host-mutating, likely optional for simulator builds)"
+    },
+    {
+      "id": "wordpress-ios",
+      "repo": "https://github.com/wordpress-mobile/WordPress-iOS",
+      "commit": "a78af4a5a301a7aa539584302a210938680b73d6",
+      "default_branch": "trunk",
+      "license": "GPL-2.0",
+      "archived": false,
+      "shapes": [
+        "uikit",
+        "swiftui",
+        "spm-heavy",
+        "widget-extension",
+        "share-extension",
+        "app-extension"
+      ],
+      "container": {
+        "kind": "workspace",
+        "path": "WordPress.xcworkspace"
+      },
+      "scheme": "WordPress",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Large commercial Automattic ObjC/Swift UIKit/SwiftUI workspace (2,600+ Swift, 150+ ObjC files) with Sentry, Core Data, widgets, share, and notification extensions"
+    },
+    {
+      "id": "yattee",
+      "repo": "https://github.com/yattee/yattee",
+      "commit": "10ea2798eee437b70cb4670a0d1ec2763d52596b",
+      "default_branch": "main",
+      "license": "AGPL-3.0",
+      "archived": false,
+      "shapes": [
+        "swiftui",
+        "spm",
+        "share-extension",
+        "app-extension",
+        "multiplatform"
+      ],
+      "container": {
+        "kind": "project",
+        "path": "Yattee.xcodeproj"
+      },
+      "scheme": "Yattee",
+      "scheme_verified": true,
+      "platform": "ios",
+      "setup": [],
+      "setup_verified": true,
+      "levels": [
+        "L0",
+        "L1"
+      ],
+      "notes": "Multiplatform SwiftUI/ObjC hybrid video player with .xcstrings, SPM dependencies, and YatteeShareExtension"
     }
   ]
 }

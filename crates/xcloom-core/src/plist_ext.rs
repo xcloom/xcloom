@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
-use rand::RngCore;
+use rand::TryRng;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,9 @@ pub fn write_plist_with_format(path: &Path, dict: &Dictionary, fmt: PlistFormat)
     let mut tmp_file = None;
     for _ in 0..16 {
         let mut nonce = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut nonce)
+            .expect("OS CSPRNG failed");
         let cand = parent.join(format!(".{base_name}.tmp.{}", hex::encode(nonce)));
         match OpenOptions::new().write(true).create_new(true).open(&cand) {
             Ok(f) => {

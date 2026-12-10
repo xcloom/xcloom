@@ -10,9 +10,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xcloom_core::config::ApplePlatform;
+use xcloom_core::fs_safe::read_bounded_regular_bytes;
 use xcloom_direct::discover_spm_executable_product;
-use xcloom_direct::xcscheme::{parse_xcscheme_xml, select_primary_buildable, strip_xml_comments};
-use xcloom_direct::xcworkspace::{parse_xcworkspace, parse_xcworkspace_confined};
+use xcloom_direct::xcscheme::{
+    parse_xcscheme_xml, read_scheme_file, select_primary_buildable, strip_xml_comments,
+};
+use xcloom_direct::xcworkspace::parse_xcworkspace_confined;
 
 /// Build configurations declared in an `.xcscheme` action or `project.pbxproj`
 /// (`XCConfigurationList.defaultConfigurationName`).
@@ -53,10 +56,34 @@ impl DiscoveredSchemeConfig {
                 .or_else(|| pick(&self.archive)),
         }
     }
+    /// Select the discovered configuration for `mode` when no explicit `--configuration` or
+    /// `.xcloom.json` configuration was supplied. Avoids overriding `mode`'s standard `Debug` /
+    /// `Release` default when the configuration comes only from
+    /// `XCConfigurationList.defaultConfigurationName` or a cross-action fallback (such as
+    /// `ArchiveAction` on a library scheme during `build`), while preserving custom
+    /// configurations such as `Debug-QA` and explicit same-action `.xcscheme` configurations.
+    pub fn select_for_local_mode(&self, mode: &str) -> Option<&str> {
+        fn pick(opt: &Option<String>) -> Option<&str> {
+            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        let from_action = match mode.trim().to_ascii_lowercase().as_str() {
+            "archive" | "testflight" => pick(&self.archive).or_else(|| pick(&self.profile)),
+            "test" => pick(&self.test).or_else(|| pick(&self.launch)),
+            "profile" => pick(&self.profile)
+                .or_else(|| pick(&self.archive))
+                .or_else(|| pick(&self.launch)),
+            "analyze" => pick(&self.analyze).or_else(|| pick(&self.launch)),
+            _ => pick(&self.launch),
+        };
+        if let Some(cfg) = from_action {
+            return Some(cfg);
+        }
+        self.for_mode(mode)
+            .filter(|c| !c.eq_ignore_ascii_case("Debug") && !c.eq_ignore_ascii_case("Release"))
+    }
 }
 
-/// Enriched result of [`discover_xcode_target_detailed`], exposing container args, selected scheme,
-/// and extracted custom build configurations.
+/// Discovered Xcode container, scheme, and extracted custom build configurations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscoveredXcodeTarget {
     pub container_args: Vec<String>,
@@ -109,16 +136,39 @@ pub fn bundle_info_plist_path(app_p: &Path) -> PathBuf {
     ios_plist
 }
 
-pub fn infer_headless_project_bundle_ids_and_team(
+/// Bundle IDs, `DEVELOPMENT_TEAM`, and per-bundle-ID target entitlements inferred from an
+/// Xcode workspace, `.xcodeproj`, or `project.yml` without invoking `xcodebuild`.
+#[derive(Debug, Default, Clone)]
+pub struct HeadlessProjectSigningInfo {
+    pub bundle_ids: Vec<String>,
+    pub dev_team: Option<String>,
+    pub entitlements_by_bundle_id: std::collections::BTreeMap<String, plist::Dictionary>,
+}
+
+fn load_target_entitlements(
+    target: &xcloom_direct::ResolvedPbxTarget,
+) -> Option<plist::Dictionary> {
+    if let Some(ref inline) = target.inline_entitlements
+        && !inline.is_empty()
+    {
+        return Some(inline.clone());
+    }
+    let path = target.code_sign_entitlements.as_deref()?;
+    xcloom_sign::load_entitlements_plist_file(path)
+        .ok()
+        .filter(|d| !d.is_empty())
+}
+
+pub fn infer_headless_project_signing_info(
     src_dir: &Path,
     scheme: &str,
     cfg_name: &str,
     platform: ApplePlatform,
-) -> (Vec<String>, Option<String>) {
+) -> HeadlessProjectSigningInfo {
     let Ok((kind, proj_path)) =
         xcloom_direct::detect_project_kind(src_dir, xcloom_direct::LinuxProjectKind::Auto)
     else {
-        return (Vec::new(), None);
+        return HeadlessProjectSigningInfo::default();
     };
     let parsed = match kind {
         xcloom_direct::LinuxProjectKind::XcWorkspace => {
@@ -146,33 +196,53 @@ pub fn infer_headless_project_bundle_ids_and_team(
         _ => None,
     };
     let Some(proj) = parsed else {
-        return (Vec::new(), None);
+        return HeadlessProjectSigningInfo::default();
     };
     let hint = (!scheme.trim().is_empty()).then_some(scheme.trim());
     let Ok(app_target) = proj.select_application_target(hint) else {
-        return (Vec::new(), None);
+        return HeadlessProjectSigningInfo::default();
     };
-    let mut bundle_ids = Vec::new();
-    if !app_target.bundle_id.trim().is_empty() {
-        bundle_ids.push(app_target.bundle_id.trim().to_string());
+    let mut info = HeadlessProjectSigningInfo::default();
+    let root_bid = app_target.bundle_id.trim();
+    if !root_bid.is_empty() {
+        info.bundle_ids.push(root_bid.to_string());
+        if let Some(ent) = load_target_entitlements(app_target) {
+            info.entitlements_by_bundle_id
+                .insert(root_bid.to_string(), ent);
+        }
     }
     if let Ok(order) = proj.topological_build_order(&app_target.id) {
         for t in order {
             if t.id != app_target.id
-                && t.is_app_extension()
+                && (t.is_app_extension() || t.is_watch_app() || t.is_app_clip())
                 && !t.bundle_id.trim().is_empty()
-                && !bundle_ids.contains(&t.bundle_id.trim().to_string())
             {
-                bundle_ids.push(t.bundle_id.trim().to_string());
+                let bid = t.bundle_id.trim().to_string();
+                if !info.bundle_ids.contains(&bid) {
+                    info.bundle_ids.push(bid.clone());
+                }
+                if let Some(ent) = load_target_entitlements(t) {
+                    info.entitlements_by_bundle_id.insert(bid, ent);
+                }
             }
         }
     }
-    let dev_team = app_target
+    info.dev_team = app_target
         .build_settings
         .get("DEVELOPMENT_TEAM")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    (bundle_ids, dev_team)
+    info
+}
+
+pub fn infer_headless_project_bundle_ids_and_team(
+    src_dir: &Path,
+    scheme: &str,
+    cfg_name: &str,
+    platform: ApplePlatform,
+) -> (Vec<String>, Option<String>) {
+    let info = infer_headless_project_signing_info(src_dir, scheme, cfg_name, platform);
+    (info.bundle_ids, info.dev_team)
 }
 
 fn is_pods_xcodeproj_path(p: &Path) -> bool {
@@ -451,9 +521,7 @@ fn classify_xcscheme_xml(name: String, raw: &str) -> SchemeCandidate {
 
 fn workspace_member_projects(src_dir: &Path, ws_path: &Path) -> Vec<PathBuf> {
     let mut members: Vec<PathBuf> = Vec::new();
-    let parsed_opt = parse_xcworkspace_confined(ws_path, src_dir)
-        .or_else(|_| parse_xcworkspace(ws_path))
-        .ok();
+    let parsed_opt = parse_xcworkspace_confined(ws_path, src_dir).ok();
     if let Some(ws) = parsed_opt {
         for p in ws.projects {
             if !is_pods_xcodeproj_path(&p) && !members.contains(&p) {
@@ -462,6 +530,9 @@ fn workspace_member_projects(src_dir: &Path, ws_path: &Path) -> Vec<PathBuf> {
         }
     }
     if let Some(parent) = ws_path.parent()
+        && let Ok(canon_src) = fs::canonicalize(src_dir)
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent.starts_with(&canon_src)
         && let Ok(entries) = fs::read_dir(parent)
     {
         let mut sibs: Vec<PathBuf> = entries
@@ -470,6 +541,7 @@ fn workspace_member_projects(src_dir: &Path, ws_path: &Path) -> Vec<PathBuf> {
             .filter(|p| {
                 p.extension().and_then(|s| s.to_str()) == Some("xcodeproj")
                     && !is_pods_xcodeproj_path(p)
+                    && fs::canonicalize(p).is_ok_and(|c| c.starts_with(&canon_src))
             })
             .collect();
         sibs.sort();
@@ -496,6 +568,27 @@ fn container_member_projects(src_dir: &Path, container_args: &[String]) -> Vec<P
     }
 }
 
+fn read_confined_pbxproj_utf8(proj: &Path, src_dir: &Path) -> Option<String> {
+    let pbx_path = proj.join("project.pbxproj");
+    let bytes = read_bounded_regular_bytes(
+        &pbx_path,
+        xcloom_direct::MAX_PBXPROJ_BYTES as u64,
+        Some(src_dir),
+    )
+    .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn find_member_pbxproj_default_configuration(
+    member_projects: &[PathBuf],
+    src_dir: &Path,
+) -> Option<String> {
+    member_projects.iter().find_map(|proj| {
+        read_confined_pbxproj_utf8(proj, src_dir)
+            .and_then(|txt| parse_pbxproj_default_configuration_name(&txt))
+    })
+}
+
 fn collect_on_disk_scheme_candidates(
     src_dir: &Path,
     container_args: &[String],
@@ -505,7 +598,13 @@ fn collect_on_disk_scheme_candidates(
     if container_args.len() >= 2 {
         let container_path = src_dir.join(&container_args[1]);
         if !is_pods_xcodeproj_path(&container_path) {
-            scheme_dirs.push(container_path.join("xcshareddata").join("xcschemes"));
+            let container_confined = fs::canonicalize(src_dir)
+                .ok()
+                .zip(fs::canonicalize(&container_path).ok())
+                .is_some_and(|(canon_src, canon_c)| canon_c.starts_with(&canon_src));
+            if container_confined {
+                scheme_dirs.push(container_path.join("xcshareddata").join("xcschemes"));
+            }
         }
         if container_args[0] == "-workspace" {
             for proj in &member_projects {
@@ -517,11 +616,7 @@ fn collect_on_disk_scheme_candidates(
         }
     }
 
-    let pbx_default: Option<String> = member_projects.iter().find_map(|proj| {
-        fs::read_to_string(proj.join("project.pbxproj"))
-            .ok()
-            .and_then(|txt| parse_pbxproj_default_configuration_name(&txt))
-    });
+    let pbx_default = find_member_pbxproj_default_configuration(&member_projects, src_dir);
 
     let mut out: Vec<SchemeCandidate> = Vec::new();
     for sdir in scheme_dirs {
@@ -540,7 +635,7 @@ fn collect_on_disk_scheme_candidates(
             if out.iter().any(|c| c.name == stem) {
                 continue;
             }
-            let mut cand = match fs::read_to_string(&p) {
+            let mut cand = match read_scheme_file(&p, Some(src_dir)) {
                 Ok(raw) => classify_xcscheme_xml(stem.to_string(), &raw),
                 Err(_) => SchemeCandidate::from_name(stem),
             };
@@ -558,7 +653,7 @@ fn collect_on_disk_scheme_candidates(
     // Fallback: read application PBXNativeTarget names directly from project.pbxproj.
     let mut app_targets: Vec<String> = Vec::new();
     for proj in &member_projects {
-        if let Ok(txt) = fs::read_to_string(proj.join("project.pbxproj")) {
+        if let Some(txt) = read_confined_pbxproj_utf8(proj, src_dir) {
             for t in parse_pbxproj_app_targets_from_str(&txt) {
                 if !app_targets.contains(&t) {
                     app_targets.push(t);
@@ -929,19 +1024,18 @@ pub fn discover_scheme_build_configuration(
 ) -> DiscoveredSchemeConfig {
     let candidates = collect_on_disk_scheme_candidates(src_dir, container_args);
     let target = scheme.trim();
-    if let Some(found) = candidates
-        .iter()
-        .find(|c| c.name == target || c.name.eq_ignore_ascii_case(target))
-    {
-        return found.build_configuration.clone();
+    if !target.is_empty() {
+        if let Some(found) = candidates
+            .iter()
+            .find(|c| c.name == target || c.name.eq_ignore_ascii_case(target))
+        {
+            return found.build_configuration.clone();
+        }
+    } else if candidates.len() == 1 {
+        return candidates[0].build_configuration.clone();
     }
-    let pbx_default = container_member_projects(src_dir, container_args)
-        .iter()
-        .find_map(|proj| {
-            fs::read_to_string(proj.join("project.pbxproj"))
-                .ok()
-                .and_then(|txt| parse_pbxproj_default_configuration_name(&txt))
-        });
+    let member_projects = container_member_projects(src_dir, container_args);
+    let pbx_default = find_member_pbxproj_default_configuration(&member_projects, src_dir);
     DiscoveredSchemeConfig {
         pbxproj_default: pbx_default,
         ..DiscoveredSchemeConfig::default()
@@ -1131,13 +1225,8 @@ fn discover_xcode_target_detailed_inner(
                     .collect()
             })
             .unwrap_or_default();
-        let pbx_default = container_member_projects(src_dir, &container_args)
-            .iter()
-            .find_map(|proj| {
-                fs::read_to_string(proj.join("project.pbxproj"))
-                    .ok()
-                    .and_then(|txt| parse_pbxproj_default_configuration_name(&txt))
-            });
+        let member_projects = container_member_projects(src_dir, &container_args);
+        let pbx_default = find_member_pbxproj_default_configuration(&member_projects, src_dir);
         candidates = raw_schemes
             .into_iter()
             .map(|name| {
@@ -1406,6 +1495,429 @@ mod tests {
         assert_eq!(
             detailed.build_configuration.for_mode("archive"),
             Some("Staging")
+        );
+    }
+
+    #[test]
+    fn select_for_local_mode_does_not_override_debug_build_from_library_scheme_archive_or_pbxproj_release(
+    ) {
+        let library_scheme = DiscoveredSchemeConfig {
+            launch: None,
+            test: Some("Debug".into()),
+            archive: Some("Release".into()),
+            profile: Some("Release".into()),
+            analyze: Some("Debug".into()),
+            pbxproj_default: Some("Release".into()),
+        };
+        assert_eq!(
+            library_scheme.select_for_local_mode("build"),
+            None,
+            "library scheme without LaunchAction must not override Debug build default with pbxproj Release"
+        );
+        assert_eq!(
+            library_scheme.select_for_local_mode("archive"),
+            Some("Release")
+        );
+        assert_eq!(library_scheme.select_for_local_mode("test"), Some("Debug"));
+
+        let custom_pbx_default = DiscoveredSchemeConfig {
+            launch: None,
+            archive: Some("Release".into()),
+            pbxproj_default: Some("Debug-QA".into()),
+            ..DiscoveredSchemeConfig::default()
+        };
+        assert_eq!(
+            custom_pbx_default.select_for_local_mode("build"),
+            Some("Debug-QA")
+        );
+
+        let explicit_launch_release = DiscoveredSchemeConfig {
+            launch: Some("Release".into()),
+            pbxproj_default: Some("Release".into()),
+            ..DiscoveredSchemeConfig::default()
+        };
+        assert_eq!(
+            explicit_launch_release.select_for_local_mode("build"),
+            Some("Release")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheme_discovery_uses_bounded_confined_reader_for_symlinks_oversized_non_utf8_and_out_of_root(
+    ) {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+        use xcloom_direct::xcscheme::MAX_SCHEME_FILE_BYTES;
+        use xcloom_test_support::{hang_guard, mkfifo};
+
+        let td = tempfile::tempdir().unwrap();
+        let src_dir = td.path().join("repo");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(outside.join("xcshareddata/xcschemes")).unwrap();
+
+        // Valid workspace + member project inside src_dir.
+        let ws = src_dir.join("App.xcworkspace");
+        let member = src_dir.join("Member.xcodeproj");
+        let escaped_proj = src_dir.join("Escaped.xcodeproj");
+        fs::create_dir_all(ws.join("xcshareddata/xcschemes")).unwrap();
+        fs::create_dir_all(member.join("xcshareddata/xcschemes")).unwrap();
+        fs::create_dir_all(&escaped_proj).unwrap();
+        fs::write(
+            ws.join("contents.xcworkspacedata"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version = "1.0">
+   <FileRef location = "group:Member.xcodeproj"></FileRef>
+   <FileRef location = "group:Escaped.xcodeproj"></FileRef>
+</Workspace>
+"#,
+        )
+        .unwrap();
+        fs::write(member.join("project.pbxproj"), "// !$*UTF8*$!\n{}\n").unwrap();
+        fs::write(escaped_proj.join("project.pbxproj"), "// !$*UTF8*$!\n{}\n").unwrap();
+
+        // 1. Valid in-root scheme in workspace member parses normally.
+        write_scheme(
+            &member,
+            "ValidApp",
+            &app_scheme_xml(
+                "ValidApp",
+                "ValidApp.app",
+                "CustomStage",
+                "CustomTest",
+                "CustomArchive",
+            ),
+        );
+
+        let sdir = ws.join("xcshareddata/xcschemes");
+
+        // 2. Symlinked `.xcscheme` pointing to an IN-ROOT regular file must NOT be parsed
+        //    (proving leaf-symlink rejection independently of out-of-root confinement).
+        let target_xml = src_dir.join("in_root_target.xcscheme");
+        fs::write(
+            &target_xml,
+            app_scheme_xml(
+                "LeakedApp",
+                "LeakedApp.app",
+                "LeakedCfg",
+                "LeakedTest",
+                "LeakedArchive",
+            ),
+        )
+        .unwrap();
+        symlink(&target_xml, sdir.join("Symlinked.xcscheme")).unwrap();
+
+        // 3. Oversized (> MAX_SCHEME_FILE_BYTES) `.xcscheme` must NOT be read/parsed.
+        let oversized = format!(
+            "{}{}",
+            app_scheme_xml("HugeApp", "HugeApp.app", "HugeCfg", "HugeTest", "HugeArch"),
+            " ".repeat((MAX_SCHEME_FILE_BYTES as usize) + 1)
+        );
+        fs::write(sdir.join("Oversized.xcscheme"), oversized).unwrap();
+
+        // 4. Non-UTF-8 `.xcscheme` must be handled cleanly without panicking.
+        fs::write(sdir.join("NonUtf8.xcscheme"), [0xff, 0xfe, 0x00]).unwrap();
+
+        // 5. FIFO `.xcscheme` must NOT block discovery.
+        let fifo = sdir.join("Fifo.xcscheme");
+        mkfifo(&fifo);
+
+        // 6. Regular file outside src_dir reached through a symlinked `xcshareddata/` dir.
+        fs::write(
+            outside.join("xcshareddata/xcschemes/Escaped.xcscheme"),
+            app_scheme_xml(
+                "EscapedApp",
+                "EscapedApp.app",
+                "EscapedCfg",
+                "EscapedTest",
+                "EscapedArch",
+            ),
+        )
+        .unwrap();
+        symlink(
+            outside.join("xcshareddata"),
+            escaped_proj.join("xcshareddata"),
+        )
+        .unwrap();
+
+        let args = vec!["-workspace".to_string(), "App.xcworkspace".to_string()];
+        let (sd, ca) = (src_dir.clone(), args.clone());
+        let cands = hang_guard(
+            Duration::from_secs(30),
+            "collect_on_disk_scheme_candidates on FIFO .xcscheme",
+            move || collect_on_disk_scheme_candidates(&sd, &ca),
+        );
+
+        let by_name = |name: &str| {
+            cands
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("missing candidate {name} in {cands:?}"))
+        };
+
+        let valid = by_name("ValidApp");
+        assert!(valid.has_xml);
+        assert!(valid.is_primary_app);
+        assert_eq!(valid.primary_blueprint.as_deref(), Some("ValidApp"));
+        assert_eq!(
+            valid.build_configuration.launch.as_deref(),
+            Some("CustomStage")
+        );
+
+        for refused in ["Symlinked", "Oversized", "NonUtf8", "Fifo", "Escaped"] {
+            let cand = by_name(refused);
+            assert!(
+                !cand.has_xml && !cand.is_primary_app && cand.primary_blueprint.is_none(),
+                "{refused} must fall back to name-only SchemeCandidate: {cand:?}"
+            );
+            assert_eq!(
+                cand.build_configuration.launch, None,
+                "{refused} must not expose target XML buildConfiguration: {cand:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheme_discovery_pbxproj_and_workspace_readers_refuse_fifo_symlink_oversized_and_out_of_root(
+    ) {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+        use xcloom_direct::MAX_PBXPROJ_BYTES;
+        use xcloom_test_support::{hang_guard, mkfifo};
+
+        let sample_pbx = |cfg: &str, app_name: &str| {
+            format!(
+                r#"// !$*UTF8*$!
+{{
+  objects = {{
+    1000 = {{
+      isa = PBXProject;
+      buildConfigurationList = 2000;
+    }};
+    2000 = {{
+      isa = XCConfigurationList;
+      defaultConfigurationName = "{cfg}";
+    }};
+    3000 = {{
+      isa = PBXNativeTarget;
+      name = "{app_name}";
+      productType = "com.apple.product-type.application";
+    }};
+  }};
+}}
+"#
+            )
+        };
+
+        let td = tempfile::tempdir().unwrap();
+        let src_dir = td.path().join("repo");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Valid normal `project.pbxproj` extracts defaultConfigurationName and app target.
+        let valid_proj = src_dir.join("Valid.xcodeproj");
+        fs::create_dir_all(&valid_proj).unwrap();
+        fs::write(
+            valid_proj.join("project.pbxproj"),
+            sample_pbx("ValidStage", "ValidTarget"),
+        )
+        .unwrap();
+        let valid_args = vec!["-project".to_string(), "Valid.xcodeproj".to_string()];
+        let valid_cands = collect_on_disk_scheme_candidates(&src_dir, &valid_args);
+        assert_eq!(valid_cands.len(), 1);
+        assert_eq!(valid_cands[0].name, "ValidTarget");
+        assert_eq!(
+            valid_cands[0]
+                .build_configuration
+                .pbxproj_default
+                .as_deref(),
+            Some("ValidStage")
+        );
+        let valid_cfg = discover_scheme_build_configuration(&src_dir, &valid_args, "Missing");
+        assert_eq!(valid_cfg.pbxproj_default.as_deref(), Some("ValidStage"));
+
+        // 2. FIFO `project.pbxproj` must never block in either scheme discovery or config lookup.
+        let fifo_proj = src_dir.join("Fifo.xcodeproj");
+        fs::create_dir_all(&fifo_proj).unwrap();
+        mkfifo(&fifo_proj.join("project.pbxproj"));
+        let fifo_args = vec!["-project".to_string(), "Fifo.xcodeproj".to_string()];
+
+        let (sd, fa) = (src_dir.clone(), fifo_args.clone());
+        let fifo_cands = hang_guard(
+            Duration::from_secs(30),
+            "collect_on_disk_scheme_candidates on FIFO project.pbxproj",
+            move || collect_on_disk_scheme_candidates(&sd, &fa),
+        );
+        assert!(fifo_cands.is_empty(), "{fifo_cands:?}");
+
+        let (sd2, fa2) = (src_dir.clone(), fifo_args.clone());
+        let fifo_cfg = hang_guard(
+            Duration::from_secs(30),
+            "discover_scheme_build_configuration on FIFO project.pbxproj",
+            move || discover_scheme_build_configuration(&sd2, &fa2, "Missing"),
+        );
+        assert_eq!(fifo_cfg.pbxproj_default, None);
+
+        // 3. In-root leaf symlink at `project.pbxproj` must not be read or expose target metadata.
+        let sym_proj = src_dir.join("Sym.xcodeproj");
+        fs::create_dir_all(&sym_proj).unwrap();
+        symlink(
+            valid_proj.join("project.pbxproj"),
+            sym_proj.join("project.pbxproj"),
+        )
+        .unwrap();
+        let sym_args = vec!["-project".to_string(), "Sym.xcodeproj".to_string()];
+        assert!(collect_on_disk_scheme_candidates(&src_dir, &sym_args).is_empty());
+        assert_eq!(
+            discover_scheme_build_configuration(&src_dir, &sym_args, "Missing").pbxproj_default,
+            None
+        );
+
+        // 4. Oversized (> MAX_PBXPROJ_BYTES) sparse `project.pbxproj` must be skipped cleanly.
+        let big_proj = src_dir.join("Big.xcodeproj");
+        fs::create_dir_all(&big_proj).unwrap();
+        fs::File::create(big_proj.join("project.pbxproj"))
+            .unwrap()
+            .set_len((MAX_PBXPROJ_BYTES as u64) + 1)
+            .unwrap();
+        let big_args = vec!["-project".to_string(), "Big.xcodeproj".to_string()];
+        assert!(collect_on_disk_scheme_candidates(&src_dir, &big_args).is_empty());
+        assert_eq!(
+            discover_scheme_build_configuration(&src_dir, &big_args, "Missing").pbxproj_default,
+            None
+        );
+
+        // 5. Out-of-root `project.pbxproj` reached via symlinked `.xcodeproj` must not be read.
+        let ext_proj = outside.join("Ext.xcodeproj");
+        fs::create_dir_all(&ext_proj).unwrap();
+        fs::write(
+            ext_proj.join("project.pbxproj"),
+            sample_pbx("LeakedStage", "LeakedApp"),
+        )
+        .unwrap();
+        symlink(&ext_proj, src_dir.join("Escaped.xcodeproj")).unwrap();
+        let esc_args = vec!["-project".to_string(), "Escaped.xcodeproj".to_string()];
+        assert!(collect_on_disk_scheme_candidates(&src_dir, &esc_args).is_empty());
+        assert_eq!(
+            discover_scheme_build_configuration(&src_dir, &esc_args, "Missing").pbxproj_default,
+            None
+        );
+
+        // 6. Non-UTF-8 `project.pbxproj` must be skipped cleanly without panicking.
+        let utf8_proj = src_dir.join("BadUtf8.xcodeproj");
+        fs::create_dir_all(&utf8_proj).unwrap();
+        fs::write(utf8_proj.join("project.pbxproj"), [0xff, 0xfe, 0x00]).unwrap();
+        let utf8_args = vec!["-project".to_string(), "BadUtf8.xcodeproj".to_string()];
+        assert!(collect_on_disk_scheme_candidates(&src_dir, &utf8_args).is_empty());
+
+        // 7. FIFO `contents.xcworkspacedata` must never block workspace scheme discovery.
+        let fifo_ws = src_dir.join("FifoWs.xcworkspace");
+        fs::create_dir_all(&fifo_ws).unwrap();
+        mkfifo(&fifo_ws.join("contents.xcworkspacedata"));
+        let ws_args = vec!["-workspace".to_string(), "FifoWs.xcworkspace".to_string()];
+        let (sd3, wa3) = (src_dir.clone(), ws_args.clone());
+        let ws_cands = hang_guard(
+            Duration::from_secs(30),
+            "collect_on_disk_scheme_candidates on FIFO contents.xcworkspacedata",
+            move || collect_on_disk_scheme_candidates(&sd3, &wa3),
+        );
+        // Sibling `Valid.xcodeproj` is still discovered cleanly after the FIFO workspace fails.
+        assert!(
+            ws_cands.iter().any(|c| c.name == "ValidTarget"),
+            "expected sibling ValidTarget to remain discoverable: {ws_cands:?}"
+        );
+
+        // 8. Symlinked subdir `src_dir/ios -> outside` containing `App.xcworkspace` must NOT
+        //    escape `src_dir` to read `/outside/App.xcworkspace/contents.xcworkspacedata`,
+        //    member projects, or workspace/member schemes.
+        let ext_ws = outside.join("App.xcworkspace");
+        fs::create_dir_all(ext_ws.join("xcshareddata/xcschemes")).unwrap();
+        fs::write(
+            ext_ws.join("contents.xcworkspacedata"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="1.0">
+   <FileRef location="group:Ext.xcodeproj"></FileRef>
+</Workspace>
+"#,
+        )
+        .unwrap();
+        write_scheme(
+            &ext_ws,
+            "LeakedWsScheme",
+            &app_scheme_xml(
+                "LeakedApp",
+                "LeakedApp.app",
+                "LeakedStage",
+                "LeakedTest",
+                "LeakedArchive",
+            ),
+        );
+        write_scheme(
+            &ext_proj,
+            "LeakedProjScheme",
+            &app_scheme_xml(
+                "LeakedApp",
+                "LeakedApp.app",
+                "LeakedStage",
+                "LeakedTest",
+                "LeakedArchive",
+            ),
+        );
+        symlink(&outside, src_dir.join("ios")).unwrap();
+        let esc_ws_args = vec!["-workspace".to_string(), "ios/App.xcworkspace".to_string()];
+        let esc_ws_cands = collect_on_disk_scheme_candidates(&src_dir, &esc_ws_args);
+        assert!(
+            esc_ws_cands.is_empty(),
+            "symlinked ios/ subdir escaping src_dir must not discover external workspace or schemes: {esc_ws_cands:?}"
+        );
+        assert_eq!(
+            discover_scheme_build_configuration(&src_dir, &esc_ws_args, "Missing").pbxproj_default,
+            None
+        );
+
+        // 9. Symlinked sibling `EvilSibling.xcodeproj -> outside/EvilSibling.xcodeproj` next to
+        //    a real in-root `Empty.xcworkspace` must NOT leak external schemes or `project.pbxproj`.
+        let sibling_src = td.path().join("sibling_repo");
+        let sibling_ws = sibling_src.join("Empty.xcworkspace");
+        let ext_sibling = outside.join("EvilSibling.xcodeproj");
+        fs::create_dir_all(&sibling_ws).unwrap();
+        fs::create_dir_all(ext_sibling.join("xcshareddata/xcschemes")).unwrap();
+        fs::write(
+            sibling_ws.join("contents.xcworkspacedata"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="1.0">
+</Workspace>
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ext_sibling.join("project.pbxproj"),
+            sample_pbx("EvilStage", "EvilApp"),
+        )
+        .unwrap();
+        write_scheme(
+            &ext_sibling,
+            "EvilSiblingScheme",
+            &app_scheme_xml(
+                "EvilApp",
+                "EvilApp.app",
+                "EvilStage",
+                "EvilTest",
+                "EvilArchive",
+            ),
+        );
+        symlink(&ext_sibling, sibling_src.join("EvilSibling.xcodeproj")).unwrap();
+        let sib_args = vec!["-workspace".to_string(), "Empty.xcworkspace".to_string()];
+        let sib_cands = collect_on_disk_scheme_candidates(&sibling_src, &sib_args);
+        assert!(
+            sib_cands.is_empty(),
+            "symlinked sibling .xcodeproj escaping src_dir must not leak schemes or targets: {sib_cands:?}"
+        );
+        assert_eq!(
+            discover_scheme_build_configuration(&sibling_src, &sib_args, "Missing").pbxproj_default,
+            None
         );
     }
 }

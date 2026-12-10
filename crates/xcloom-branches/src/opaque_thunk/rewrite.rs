@@ -143,17 +143,36 @@ fn imports_swiftui_at_top_level(tokens: &[Token]) -> bool {
     false
 }
 
-/// Opt-in `.dev` SwiftUI body rewriter that wraps `var body: some View` in fixed-size `AnyView`
-/// AND attaches `XCLoomSourceTag` (`#fileID:#line` + enclosing view type) via passive UIKit
-/// frame anchor + `.accessibilityIdentifier` so Circle & Voice Pin maps screen rects to `(file, line, view_type)`.
+/// Line-number-preserving `.dev` SwiftUI source-tag rewriter for `-vfsoverlay` builds and
+/// `xcloom branch erase-opaque --source-tags`.
 ///
-/// Left as they are: a file that does not `import SwiftUI` at the top level, and a body with a
-/// `return` anywhere inside it (wrapping it in a result-builder `Group` would change what it
-/// returns or stop it compiling).
-pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
+/// Wraps each `var body: some View { ... }` body inline in
+/// `SwiftUI.Group { ... }.background(_xcloomSourceTagOverlay("xcloom.src:<file>:<line>:<view>"))`
+/// without changing the declared `some View` return type and without inserting or removing any
+/// newlines inside the user's source lines, then appends a `fileprivate func _xcloomSourceTagOverlay`
+/// helper (holding local `_XCLoomSourceTagAnchorView` / `_XCLoomSourceTagRepresentable` UIKit
+/// anchors) after the final newline so every user line `1..=N` keeps its exact line number,
+/// Circle & Pin retains its passive UIKit frame anchor (preserving child `.accessibilityIdentifier`
+/// values), and the module-wide ABI-erased CST source supplement stays byte-identical across plain
+/// and `--source-tags` variants so unmodified sibling files share per-file `.o` CAS entries.
+///
+/// Leaves unchanged: files without `SwiftUI` or a top-level `import SwiftUI`, empty bodies, bodies
+/// containing a `return` statement, protocol requirements, and bodies already tagged with
+/// `xcloom.src:` or `_xcloomSourceTagOverlay` (idempotent).
+pub fn rewrite_swiftui_source_tags_line_preserving(
     source: &str,
     file_id_hint: Option<&str>,
 ) -> Result<SourceTaggedBodyRewrite> {
+    // Fast-skip files that never mention SwiftUI before invoking the Swift lexer so non-SwiftUI
+    // files using Swift 5.7+ bare-slash regexes or `#if`-split braces incur zero lexer overhead.
+    if !source.contains("SwiftUI") {
+        return Ok(SourceTaggedBodyRewrite {
+            rewritten_source: source.to_string(),
+            rewritten_count: 0,
+            rewritten_ranges: Vec::new(),
+            tagged_sites: Vec::new(),
+        });
+    }
     let tokens = lex_swift(source)?;
     validate_balanced_braces(&tokens)?;
     if !imports_swiftui_at_top_level(&tokens) {
@@ -171,7 +190,9 @@ pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
     let mut rewritten_ranges: Vec<Range<usize>> = Vec::new();
     let mut tagged_sites: Vec<SourceTagSite> = Vec::new();
 
-    let clean_hint = file_id_hint.map(str::trim).filter(|s| !s.is_empty());
+    let clean_hint = file_id_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'));
 
     let n = tokens.len();
     let mut i = 0usize;
@@ -180,8 +201,18 @@ pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
             i += 1;
             continue;
         };
-        if has_return_statement(&tokens[matched.brace_idx + 1..matched.close_idx]) {
+        let body_tokens = &tokens[matched.brace_idx + 1..matched.close_idx];
+        if body_tokens.is_empty() || has_return_statement(body_tokens) {
             i = matched.close_idx + 1;
+            continue;
+        }
+        let body_slice = &source[matched.wrap_open_byte..matched.wrap_close_byte];
+        if body_slice.trim().is_empty()
+            || body_slice.contains(XCLOOM_SOURCE_TAG_PREFIX)
+            || body_slice.contains("_xcloomSourceTagOverlay")
+            || body_slice.contains("XCLoomSourceTag.attach")
+        {
+            i = matched.brace_idx + 1;
             continue;
         }
 
@@ -189,33 +220,31 @@ pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
         let line = byte_offset_to_line(&line_starts, var_byte);
         let view_type = resolve_enclosing_view_name(&scopes, var_byte);
         let escaped_view = escape_swift_string_literal(&view_type);
-        let (file_expr, recorded_file_id) = match clean_hint {
-            Some(hint) => (
-                format!("\"{}\"", escape_swift_string_literal(hint)),
-                hint.to_string(),
+        let (tag_literal, recorded_file_id) = match clean_hint {
+            Some(hint) => {
+                let escaped_hint = escape_swift_string_literal(hint);
+                (
+                    format!("\"{XCLOOM_SOURCE_TAG_PREFIX}{escaped_hint}:{line}:{escaped_view}\""),
+                    hint.to_string(),
+                )
+            }
+            None => (
+                format!("\"{XCLOOM_SOURCE_TAG_PREFIX}\\(#fileID):{line}:{escaped_view}\""),
+                "#fileID".to_string(),
             ),
-            None => ("#fileID".to_string(), "#fileID".to_string()),
         };
 
-        edits.push(TextEdit {
-            start: matched.type_start,
-            end: matched.type_end,
-            order: 0,
-            replacement: "AnyView".to_string(),
-        });
         edits.push(TextEdit {
             start: matched.wrap_open_byte,
             end: matched.wrap_open_byte,
             order: 1,
-            replacement: " AnyView(XCLoomSourceTag.attach(Group {".to_string(),
+            replacement: " SwiftUI.Group {".to_string(),
         });
         edits.push(TextEdit {
             start: matched.wrap_close_byte,
             end: matched.wrap_close_byte,
             order: 2,
-            replacement: format!(
-                "}}, file: {file_expr}, line: {line}, view: \"{escaped_view}\")) "
-            ),
+            replacement: format!("}}.background(_xcloomSourceTagOverlay({tag_literal})) "),
         });
 
         let span = matched.type_start..tokens[matched.close_idx].end;
@@ -240,7 +269,7 @@ pub fn rewrite_swiftui_opaque_bodies_with_source_tags(
     }
 
     let mut out = apply_edits(source, edits);
-    if !out.contains("fileprivate enum XCLoomSourceTag") {
+    if !out.contains("fileprivate func _xcloomSourceTagOverlay") {
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -275,8 +304,8 @@ pub fn stage_swift_with_opaque_body_erasure(
     Ok(rewritten)
 }
 
-/// Stage a `.swift` file into a `.dev` build staging path with both `AnyView` opaque-body erasure
-/// and `#fileID:#line` `XCLoomSourceTag` metadata. Refuses to overwrite `src_path` in place.
+/// Stage a `.swift` file into a `.dev` build staging path with line-preserving
+/// `#fileID:#line` `XCLoomSourceTag` metadata. Refuses to overwrite `src_path` in place.
 pub fn stage_swift_with_dev_source_tags(
     src_path: &Path,
     staging_path: &Path,
@@ -286,10 +315,10 @@ pub fn stage_swift_with_dev_source_tags(
     let src = fs::read_to_string(src_path)
         .with_context(|| format!("reading Swift source {}", src_path.display()))?;
     let effective_hint = file_id_hint.or_else(|| src_path.file_name().and_then(|n| n.to_str()));
-    let rewritten = rewrite_swiftui_opaque_bodies_with_source_tags(&src, effective_hint)
+    let rewritten = rewrite_swiftui_source_tags_line_preserving(&src, effective_hint)
         .with_context(|| {
             format!(
-                "rewriting SwiftUI opaque bodies with source tags in {}",
+                "rewriting SwiftUI bodies with source tags in {}",
                 src_path.display()
             )
         })?;
@@ -316,58 +345,37 @@ fn has_return_statement(body: &[Token]) -> bool {
     })
 }
 
-const XCLOOM_SOURCE_TAG_SWIFT_FOOTER: &str = r#"
-#if canImport(SwiftUI)
-// A file whose views come from another module can lack this import; the helper needs `View`.
-import SwiftUI
-#if canImport(UIKit) && !os(watchOS)
-import UIKit
-fileprivate final class _XCLoomSourceTagAnchorView: UIView {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isUserInteractionEnabled = false
-        isAccessibilityElement = false
-        backgroundColor = .clear
+const XCLOOM_SOURCE_TAG_SWIFT_FOOTER: &str = r#"#if canImport(SwiftUI)
+// Transformed files already import SwiftUI (which transitively exports UIKit/Foundation/CoreFoundation);
+// omitting bare `import SwiftUI` / `import UIKit` keeps Swift 6 `internal`/`private import` files valid.
+fileprivate func _xcloomSourceTagOverlay(_ tag: Swift.String) -> some SwiftUI.View {
+    #if canImport(UIKit) && !os(watchOS)
+    final class _XCLoomSourceTagAnchorView: UIKit.UIView {
+        override init(frame: CoreFoundation.CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            backgroundColor = .clear
+        }
+        @available(*, unavailable)
+        required init?(coder: Foundation.NSCoder) { nil }
+        override func hitTest(_ point: CoreFoundation.CGPoint, with event: UIKit.UIEvent?) -> UIKit.UIView? { nil }
     }
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
-}
-
-fileprivate struct _XCLoomSourceTagRepresentable: UIViewRepresentable {
-    let tag: String
-    func makeUIView(context: Context) -> _XCLoomSourceTagAnchorView {
-        let view = _XCLoomSourceTagAnchorView(frame: .zero)
-        view.accessibilityIdentifier = tag
-        return view
+    struct _XCLoomSourceTagRepresentable: SwiftUI.UIViewRepresentable {
+        let tag: Swift.String
+        func makeUIView(context: Context) -> _XCLoomSourceTagAnchorView {
+            let view = _XCLoomSourceTagAnchorView(frame: .zero)
+            view.accessibilityIdentifier = tag
+            return view
+        }
+        func updateUIView(_ uiView: _XCLoomSourceTagAnchorView, context: Context) {
+            uiView.accessibilityIdentifier = tag
+        }
     }
-    func updateUIView(_ uiView: _XCLoomSourceTagAnchorView, context: Context) {
-        uiView.accessibilityIdentifier = tag
-    }
-}
-#endif
-
-fileprivate enum XCLoomSourceTag {
-    @inline(__always)
-    static func id(file: String, line: UInt, view: String) -> String {
-        "xcloom.src:\(file):\(line):\(view)"
-    }
-
-    @ViewBuilder
-    static func attach<Content: View>(
-        _ content: Content,
-        file: String = #fileID,
-        line: UInt = #line,
-        view: String
-    ) -> some View {
-        let tag = id(file: file, line: line, view: view)
-        #if canImport(UIKit) && !os(watchOS)
-        content
-            .background(_XCLoomSourceTagRepresentable(tag: tag))
-            .accessibilityIdentifier(tag)
-        #else
-        content.accessibilityIdentifier(tag)
-        #endif
-    }
+    return _XCLoomSourceTagRepresentable(tag: tag)
+    #else
+    return SwiftUI.Color.clear.accessibilityIdentifier(tag)
+    #endif
 }
 #endif
 "#;

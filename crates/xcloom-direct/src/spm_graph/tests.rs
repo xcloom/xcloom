@@ -297,20 +297,62 @@ let package = Package(
         try_parse_declarative_package_swift(manifest, &ver_dir).is_none(),
         "packages with versioned Package@swift-*.swift must fall back to swift package dump-package"
     );
-    // Active manifest selector follows SwiftPM's exact version-specificity rules:
-    // Package@swift-<M>.<m>.<p>.swift > Package@swift-<M>.<m>.swift > Package@swift-<M>.swift > Package.swift.
-    // Older minor-version manifests (e.g. Package@swift-6.2.swift on Swift 6.4.2) must NOT be picked.
-    fs::write(ver_dir.join("Package.swift"), manifest).unwrap();
+    // Active manifest selector follows SwiftPM 6.4.2's empirically verified precedence
+    // (probed against real `swift package dump-package` on Xcode 27.2 / Swift 6.4.2):
+    // 1. Exact toolchain match: `Package@swift-<M>.<m>.<p>.swift` > `<M>.<m>` > `<M>`.
+    // 2. Highest `Package@swift-<v>.swift` with filename tag `v <= current`, used iff its
+    //    declared `// swift-tools-version:` is strictly greater than `Package.swift`'s.
+    // 3. Otherwise `Package.swift`.
+    fs::write(ver_dir.join("Package.swift"), manifest).unwrap(); // tools-version: 6.0
     fs::write(ver_dir.join("Package@swift-5.9.swift"), manifest).unwrap();
     fs::write(ver_dir.join("Package@swift-6.0.swift"), manifest).unwrap();
     fs::write(ver_dir.join("Package@swift-7.0.swift"), manifest).unwrap();
+    // With Package@swift-6.2.swift still declaring tools-version 6.0 (not > base 6.0),
+    // real SwiftPM 6.4.2 falls back to Package.swift.
+    assert_eq!(
+        select_active_package_swift_file(&ver_dir, "Apple Swift version 6.4.2 (swiftlang)")
+            .file_name()
+            .and_then(|s| s.to_str()),
+        Some("Package.swift"),
+        "Package@swift-6.2.swift with tools-version == base (6.0) must fall back to Package.swift"
+    );
+    // Once Package@swift-6.2.swift declares tools-version 6.2 (> base 6.0), Swift 6.4.2 selects it
+    // while ignoring 7.0 (> 6.4.2).
+    let manifest_62 = manifest.replacen("6.0", "6.2", 1);
+    fs::write(ver_dir.join("Package@swift-6.2.swift"), &manifest_62).unwrap();
     let active_642 =
         select_active_package_swift_file(&ver_dir, "Apple Swift version 6.4.2 (swiftlang)");
     assert_eq!(
         active_642.file_name().and_then(|s| s.to_str()),
-        Some("Package.swift"),
-        "Swift 6.4.2 must fall back to Package.swift rather than Package@swift-6.2.swift or 6.0.swift"
+        Some("Package@swift-6.2.swift"),
+        "Swift 6.4.2 must select Package@swift-6.2.swift (tools-version 6.2) over tools-version 6.0 base"
     );
+    // Without 6.2, neither 5.9 nor 6.0 has a tools-version strictly newer than base 6.0.
+    fs::remove_file(ver_dir.join("Package@swift-6.2.swift")).unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&ver_dir, "Apple Swift version 6.4.2 (swiftlang)")
+            .file_name()
+            .and_then(|s| s.to_str()),
+        Some("Package.swift"),
+        "versioned manifests <= base tools-version (6.0) must fall back to Package.swift"
+    );
+    // Real-world Kingfisher / ZIPFoundation shape: tools-version 5.1 base + Package@swift-5.9.swift.
+    let kf_dir = td.path().join("KingfisherLike");
+    fs::create_dir_all(&kf_dir).unwrap();
+    fs::write(
+        kf_dir.join("Package.swift"),
+        "// swift-tools-version: 5.1\nimport PackageDescription\nlet package = Package(name: \"KF\")\n",
+    )
+    .unwrap();
+    fs::write(kf_dir.join("Package@swift-5.9.swift"), manifest).unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&kf_dir, "Apple Swift version 6.4.2 (swiftlang)")
+            .file_name()
+            .and_then(|s| s.to_str()),
+        Some("Package@swift-5.9.swift"),
+        "Swift 6.4.2 must pick Package@swift-5.9.swift over tools-version 5.1 Package.swift"
+    );
+    // Exact minor match still wins for matching toolchain.
     let active_60 = select_active_package_swift_file(&ver_dir, "Apple Swift version 6.0.3");
     assert_eq!(
         active_60.file_name().and_then(|s| s.to_str()),
@@ -326,7 +368,7 @@ let package = Package(
         active_510.file_name().and_then(|s| s.to_str()),
         Some("Package.swift")
     );
-    // Precedence check: major < major.minor < major.minor.patch
+    // Exact precedence check: major < major.minor < major.minor.patch
     fs::write(ver_dir.join("Package@swift-6.swift"), manifest).unwrap();
     assert_eq!(
         select_active_package_swift_file(&ver_dir, "Apple Swift version 6.4.2")
@@ -426,7 +468,9 @@ fn dump_package_cached_fails_closed_when_untrusted_and_skips_global_cache_on_env
 #[test]
 fn verify_pbx_spm_products_catches_missing_transitive_checkouts_and_binary_artifacts() {
     use crate::pbxproj_build::{PbxProject, PbxSwiftPackageProductDep, ResolvedPbxTarget};
-    use crate::spm_graph::{verify_pbx_spm_products, SpmProductCheckOutcome};
+    use crate::spm_graph::{
+        verify_pbx_spm_products_for_platform, PbxSpmVerifyOptions, SpmProductCheckOutcome,
+    };
 
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("repo");
@@ -503,6 +547,8 @@ let package = Package(
                     remote_url: None,
                     package_identity: None,
                 }],
+                embedded_spm_products: Vec::new(),
+                embedded_xcframeworks: Vec::new(),
                 build_settings: Default::default(),
                 settings_diagnostics: Vec::new(),
             }],
@@ -511,13 +557,20 @@ let package = Package(
             recursive_header_roots: Vec::new(),
             cocoapods_pods_root: None,
             available_configurations: Vec::new(),
+            test_target_ids: Default::default(),
         }
     };
 
     // 1. Missing transitive remote checkout must report MissingRemoteCheckouts.
     let proj_trans = make_proj(pkg_local.clone(), "LocalKit");
     let targets_ref: Vec<&ResolvedPbxTarget> = proj_trans.targets.iter().collect();
-    let out = verify_pbx_spm_products(&proj_trans, &targets_ref, &[], true);
+    let out = verify_pbx_spm_products_for_platform(
+        &proj_trans,
+        &targets_ref,
+        &[],
+        true,
+        PbxSpmVerifyOptions::default(),
+    );
     match out {
         SpmProductCheckOutcome::MissingRemoteCheckouts(missing) => {
             assert!(
@@ -554,7 +607,13 @@ let package = Package(
     let proj_bin = make_proj(pkg_bin, "BinKit");
     let targets_bin: Vec<&ResolvedPbxTarget> = proj_bin.targets.iter().collect();
 
-    let out_unresolved = verify_pbx_spm_products(&proj_bin, &targets_bin, &[], true);
+    let out_unresolved = verify_pbx_spm_products_for_platform(
+        &proj_bin,
+        &targets_bin,
+        &[],
+        true,
+        PbxSpmVerifyOptions::default(),
+    );
     match out_unresolved {
         SpmProductCheckOutcome::MissingRemoteCheckouts(missing) => {
             assert!(
@@ -569,11 +628,12 @@ let package = Package(
 
     let sp_resolved = td.path().join("SourcePackages");
     fs::create_dir_all(sp_resolved.join("artifacts")).unwrap();
-    let out_still_missing = verify_pbx_spm_products(
+    let out_still_missing = verify_pbx_spm_products_for_platform(
         &proj_bin,
         &targets_bin,
         std::slice::from_ref(&sp_resolved),
         true,
+        PbxSpmVerifyOptions::default(),
     );
     match out_still_missing {
         SpmProductCheckOutcome::Fallback(reason) => {
@@ -589,11 +649,12 @@ let package = Package(
 
     let extracted_xcf = sp_resolved.join("artifacts/binkit/MissingSDK/MissingSDK.xcframework");
     fs::create_dir_all(&extracted_xcf).unwrap();
-    let out_present = verify_pbx_spm_products(
+    let out_present = verify_pbx_spm_products_for_platform(
         &proj_bin,
         &targets_bin,
         std::slice::from_ref(&sp_resolved),
         true,
+        PbxSpmVerifyOptions::default(),
     );
     assert_eq!(out_present, SpmProductCheckOutcome::Ok);
 }
@@ -601,7 +662,9 @@ let package = Package(
 #[test]
 fn verify_pbx_spm_products_skips_unreferenced_plugins_and_binary_tools() {
     use crate::pbxproj_build::{PbxProject, PbxSwiftPackageProductDep, ResolvedPbxTarget};
-    use crate::spm_graph::{verify_pbx_spm_products, SpmProductCheckOutcome};
+    use crate::spm_graph::{
+        verify_pbx_spm_products_for_platform, PbxSpmVerifyOptions, SpmProductCheckOutcome,
+    };
 
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("repo");
@@ -702,6 +765,8 @@ let package = Package(
                 remote_url: None,
                 package_identity: None,
             }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: Default::default(),
             settings_diagnostics: Vec::new(),
         }],
@@ -710,11 +775,18 @@ let package = Package(
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
     };
 
     let targets_ref: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
     assert_eq!(
-        verify_pbx_spm_products(&proj, &targets_ref, &[], true),
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[],
+            true,
+            PbxSpmVerifyOptions::default(),
+        ),
         SpmProductCheckOutcome::Ok,
         "unreferenced binaryTarget/plugin/testTarget/docc deps must not block Eligible"
     );
@@ -723,7 +795,9 @@ let package = Package(
 #[test]
 fn verify_pbx_spm_products_local_remote_binary_target_auto_resolve_and_unreferenced_skip() {
     use crate::pbxproj_build::{PbxProject, PbxSwiftPackageProductDep, ResolvedPbxTarget};
-    use crate::spm_graph::{verify_pbx_spm_products, SpmProductCheckOutcome};
+    use crate::spm_graph::{
+        verify_pbx_spm_products_for_platform, PbxSpmVerifyOptions, SpmProductCheckOutcome,
+    };
 
     let td = tempfile::tempdir().unwrap();
     let repo = td.path().join("repo");
@@ -812,6 +886,8 @@ let package = Package(
                 remote_url: None,
                 package_identity: None,
             }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: Default::default(),
             settings_diagnostics: Vec::new(),
         }],
@@ -820,12 +896,19 @@ let package = Package(
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
     };
 
     let targets_ref: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
 
     // 1. Before resolution: requests remote SPM resolve ONLY for reachable `LibSignalFFI`.
-    match verify_pbx_spm_products(&proj, &targets_ref, &[], true) {
+    match verify_pbx_spm_products_for_platform(
+        &proj,
+        &targets_ref,
+        &[],
+        true,
+        PbxSpmVerifyOptions::default(),
+    ) {
         SpmProductCheckOutcome::MissingRemoteCheckouts(missing) => {
             assert_eq!(missing, vec!["LibSignalFFI".to_string()]);
         }
@@ -840,7 +923,13 @@ let package = Package(
     )
     .unwrap();
     assert_eq!(
-        verify_pbx_spm_products(&proj, &targets_ref, &[sp], true),
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[sp],
+            true,
+            PbxSpmVerifyOptions::default(),
+        ),
         SpmProductCheckOutcome::Ok
     );
 }
@@ -974,18 +1063,45 @@ let package = Package(
     assert!(!g_62.targets.contains_key("Target610"));
     assert!(!g_62.targets.contains_key("FutureTarget99"));
 
-    // On Swift 6.4: neither 6.2 (older minor) nor 6.10/99.0 matches, so SwiftPM falls back to
-    // `Package.swift` (matching real SwiftPM behavior for e.g. swift-huggingface on Swift 6.4.2).
+    // On Swift 6.4: no exact 6.4/6 manifest exists, so real SwiftPM 6.4.2 (`swift package
+    // dump-package`) picks the highest `Package@swift-<v>.swift` with `v <= 6.4` (`6.2`) because
+    // its declared `// swift-tools-version: 6.2` exceeds `Package.swift`'s `5.9` (matching real
+    // packages like Kingfisher whose `Package.swift` is 5.1 and `Package@swift-5.9.swift` is 5.9).
     let g_64 = super::resolve::load_manifest_graph_for_swift_version(
         &pkg_dir,
         "Apple Swift version 6.4 (swiftlang-64)",
         false,
     )
     .expect("manifest must load");
-    assert_eq!(g_64.package_name_ident.as_deref(), Some("basepkg"));
-    assert!(!g_64.targets.contains_key("Target62"));
+    assert_eq!(g_64.package_name_ident.as_deref(), Some("pkg62"));
+    assert!(g_64.targets.contains_key("Target62"));
     assert!(!g_64.targets.contains_key("Target610"));
     assert!(!g_64.targets.contains_key("FutureTarget99"));
+
+    // Negative check (verified against real Swift 6.4.2): when the highest `v <= current` manifest
+    // does NOT declare a strictly newer `// swift-tools-version:` than `Package.swift`, SwiftPM
+    // falls back to `Package.swift` instead of selecting an older manifest.
+    let same_tv_dir = td.path().join("SameToolsVerPkg");
+    fs::create_dir_all(&same_tv_dir).unwrap();
+    fs::write(
+        same_tv_dir.join("Package.swift"),
+        "// swift-tools-version: 6.2\nimport PackageDescription\nlet package = Package(name: \"BasePkg\", targets: [.target(name: \"BaseTarget\")])\n",
+    )
+    .unwrap();
+    fs::write(
+        same_tv_dir.join("Package@swift-6.2.swift"),
+        "// swift-tools-version: 6.2\nimport PackageDescription\nlet package = Package(name: \"Pkg62\", targets: [.target(name: \"Target62\")])\n",
+    )
+    .unwrap();
+    let g_same = super::resolve::load_manifest_graph_for_swift_version(
+        &same_tv_dir,
+        "Apple Swift version 6.4 (swiftlang-64)",
+        false,
+    )
+    .expect("manifest must load");
+    assert_eq!(g_same.package_name_ident.as_deref(), Some("basepkg"));
+    assert!(g_same.targets.contains_key("BaseTarget"));
+    assert!(!g_same.targets.contains_key("Target62"));
 }
 
 #[test]
@@ -1101,6 +1217,8 @@ let package = Package(
                 remote_url: None,
                 package_identity: Some("ringrtc".into()),
             }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: BTreeMap::new(),
             settings_diagnostics: Vec::new(),
         }],
@@ -1111,12 +1229,19 @@ let package = Package(
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
     };
     let targets_ref: Vec<&crate::pbxproj_build::ResolvedPbxTarget> = proj.targets.iter().collect();
 
     // `Nimble` is NOT checked out anywhere, yet `SignalRingRTC` resolves cleanly -> Ok!
     assert_eq!(
-        verify_pbx_spm_products(&proj, &targets_ref, &[sp], true),
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[sp],
+            true,
+            PbxSpmVerifyOptions::default(),
+        ),
         SpmProductCheckOutcome::Ok,
         "SignalRingRTC must NOT require test-only dependency Nimble"
     );
@@ -1441,6 +1566,8 @@ func packageTargets() -> [Target] {
                 remote_url: Some("https://github.com/firebase/firebase-ios-sdk.git".into()),
                 package_identity: Some("firebase-ios-sdk".into()),
             }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings: BTreeMap::new(),
             settings_diagnostics: Vec::new(),
         }],
@@ -1455,13 +1582,20 @@ func packageTargets() -> [Target] {
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
     };
     let targets_ref: Vec<&crate::pbxproj_build::ResolvedPbxTarget> = proj.targets.iter().collect();
 
     // `ocmock` is NOT checked out anywhere, yet `FirebaseAnalytics` -> `FirebaseCore` ->
     // `GoogleUtilities` resolves cleanly without pulling in `.testTarget`-only `ocmock`!
     assert_eq!(
-        verify_pbx_spm_products(&proj, &targets_ref, &[sp], true),
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[sp],
+            true,
+            PbxSpmVerifyOptions::default(),
+        ),
         SpmProductCheckOutcome::Ok,
         "firebase-ios-sdk v12 helper-function manifest must NOT require test-only ocmock"
     );
@@ -1859,6 +1993,7 @@ fn spm_plugin_out_key_tracks_target_sources_target_dir_git_ref_and_sdk() {
                 core_data_models: Vec::new(),
                 core_data_mapping_models: Vec::new(),
                 dependency_keys: Vec::new(),
+                has_unrepresented_host_deps: false,
                 plugin_usages: Vec::new(),
                 swift_language_mode: "6".into(),
                 deployment_target: None,
@@ -2147,4 +2282,2741 @@ fn stat_hash_cache_16_thread_sharded_contention_correctness() {
         "all 192 Swift files + 16 headers must be recorded in sharded touched maps"
     );
     assert!(!sc.saw_mid_build_toctou());
+}
+
+/// A-2: a dependency whose condition holds for the graph's own platform and configuration but not
+/// for a host macOS debug build, or the other way round, or one the graph cannot resolve, marks
+/// the target so host macro builds do not take this graph's closure for the host's. A condition
+/// that holds or fails on both sides leaves it unmarked.
+#[test]
+fn graph_marks_targets_missing_a_dependency_the_host_macos_debug_build_keeps() {
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("HostDeps");
+    let names = [
+        "Core",
+        "MacOnly",
+        "DebugOnly",
+        "IOSOnly",
+        "ReleaseOnly",
+        "OnMac",
+        "OnDebug",
+        "OnIOS",
+        "OnRelease",
+        "OnMissingProduct",
+        "OnMissingName",
+        "Plain",
+    ];
+    for n in names {
+        let dir = pkg.join("Sources").join(n);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{n}.swift")), "public let v = 1\n").unwrap();
+    }
+    fs::write(
+        pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "HostDeps",
+    targets: [
+        .target(name: "Core"),
+        .target(name: "MacOnly"),
+        .target(name: "DebugOnly"),
+        .target(name: "IOSOnly"),
+        .target(name: "ReleaseOnly"),
+        .target(name: "OnMac", dependencies: [.target(name: "MacOnly", condition: .when(platforms: [.macOS]))]),
+        .target(name: "OnDebug", dependencies: [.target(name: "DebugOnly", condition: .when(configuration: .debug))]),
+        .target(name: "OnIOS", dependencies: [.target(name: "IOSOnly", condition: .when(platforms: [.iOS]))]),
+        .target(name: "OnRelease", dependencies: [.target(name: "ReleaseOnly", condition: .when(configuration: .release))]),
+        .target(name: "OnMissingProduct", dependencies: [.product(name: "Gone", package: "nowhere")]),
+        .target(name: "OnMissingName", dependencies: ["NoSuchTargetOrProduct"]),
+        .target(name: "Plain", dependencies: ["Core"]),
+    ]
+)
+"#,
+    )
+    .unwrap();
+    let load = |platform, is_debug| {
+        load_full_spm_graph(
+            Path::new("/usr/bin/swift"),
+            Path::new("/Applications/Xcode.app/Contents/Developer"),
+            "6.4",
+            &td.path().join("cas"),
+            None,
+            td.path(),
+            std::slice::from_ref(&pkg),
+            &[],
+            &[],
+            &[],
+            platform,
+            is_debug,
+            false,
+        )
+        .unwrap()
+    };
+    let marked = |g: &FullSpmGraph| -> Vec<&str> {
+        names
+            .into_iter()
+            .filter(|n| g.targets[&format!("hostdeps::{n}")].has_unrepresented_host_deps)
+            .collect()
+    };
+
+    // Host-only edges are missing here; iOS-only and Release-only edges are here but not on the
+    // host, whose `swift build` would not link them.
+    let ios_release = load(ApplePlatform::Ios, false);
+    assert_eq!(
+        marked(&ios_release),
+        [
+            "OnMac",
+            "OnDebug",
+            "OnIOS",
+            "OnRelease",
+            "OnMissingProduct",
+            "OnMissingName"
+        ]
+    );
+    assert!(ios_release.targets["hostdeps::OnMac"]
+        .dependency_keys
+        .is_empty());
+    assert_eq!(
+        ios_release.targets["hostdeps::OnIOS"].dependency_keys,
+        ["hostdeps::IOSOnly"]
+    );
+    assert_eq!(
+        ios_release.targets["hostdeps::OnRelease"].dependency_keys,
+        ["hostdeps::ReleaseOnly"]
+    );
+
+    // The host's own platform and configuration resolve every edge as the host does; the
+    // iOS-only and Release-only edges are inactive on both sides.
+    let macos_debug = load(ApplePlatform::MacOs, true);
+    assert_eq!(marked(&macos_debug), ["OnMissingProduct", "OnMissingName"]);
+    assert_eq!(
+        macos_debug.targets["hostdeps::OnMac"].dependency_keys,
+        ["hostdeps::MacOnly"]
+    );
+    assert!(macos_debug.targets["hostdeps::OnIOS"]
+        .dependency_keys
+        .is_empty());
+    assert!(macos_debug.targets["hostdeps::OnRelease"]
+        .dependency_keys
+        .is_empty());
+    // An iOS Debug graph keeps the Debug-only edge the host keeps too.
+    let ios_debug = load(ApplePlatform::Ios, true);
+    assert_eq!(
+        marked(&ios_debug),
+        ["OnMac", "OnIOS", "OnMissingProduct", "OnMissingName"]
+    );
+}
+
+#[test]
+fn verify_pbx_spm_products_for_platform_skips_macos_when_condition_and_checks_binary_slices() {
+    use crate::pbxproj_build::{PbxProject, PbxSwiftPackageProductDep, ResolvedPbxTarget};
+    use crate::spm_graph::{
+        verify_pbx_spm_products_for_platform, PbxSpmVerifyOptions, SpmProductCheckOutcome,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let pkg_dir = repo.join("Packages/UpdaterKit");
+    fs::create_dir_all(pkg_dir.join("Sources/UpdaterKit")).unwrap();
+    fs::write(
+        pkg_dir.join("Sources/UpdaterKit/Lib.swift"),
+        "public enum U {}\n",
+    )
+    .unwrap();
+
+    // Real macOS-only Sparkle.xcframework (matches Sparkle's Info.plist).
+    let sparkle_xcf = pkg_dir.join("Artifacts/Sparkle.xcframework");
+    let sparkle_fw = sparkle_xcf.join("macos-arm64_x86_64/Sparkle.framework/Versions/B");
+    fs::create_dir_all(&sparkle_fw).unwrap();
+    fs::write(sparkle_fw.join("Sparkle"), b"stub").unwrap();
+    fs::write(
+        sparkle_xcf.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundlePackageType</key><string>XFWK</string>
+<key>AvailableLibraries</key><array><dict>
+  <key>BinaryPath</key><string>Sparkle.framework/Versions/B/Sparkle</string>
+  <key>LibraryIdentifier</key><string>macos-arm64_x86_64</string>
+  <key>LibraryPath</key><string>Sparkle.framework</string>
+  <key>SupportedArchitectures</key><array><string>arm64</string><string>x86_64</string></array>
+  <key>SupportedPlatform</key><string>macos</string>
+</dict></array>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    // 1. Declarative manifest with `.when(platforms: [.macOS])`: skipped cleanly on iOS Simulator,
+    //    validated cleanly on macOS.
+    fs::write(
+        pkg_dir.join("Package.swift"),
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "UpdaterKit",
+    products: [.library(name: "UpdaterKit", targets: ["UpdaterKit"])],
+    targets: [
+        .binaryTarget(name: "Sparkle", path: "Artifacts/Sparkle.xcframework"),
+        .target(
+            name: "UpdaterKit",
+            dependencies: [
+                .target(name: "Sparkle", condition: .when(platforms: [.macOS]))
+            ]
+        ),
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    let proj = PbxProject {
+        source_root: repo.clone(),
+        pbxproj_path: repo.join("Demo.xcodeproj/project.pbxproj"),
+        local_spm_packages: vec![pkg_dir.clone()],
+        remote_spm_packages: Vec::new(),
+        targets: vec![ResolvedPbxTarget {
+            id: "T1".into(),
+            name: "Demo".into(),
+            product_name: "Demo".into(),
+            module_name: "Demo".into(),
+            product_type: "com.apple.product-type.application".into(),
+            bundle_id: "io.xcloom.demo".into(),
+            marketing_version: "1.0".into(),
+            current_project_version: "1".into(),
+            deployment_target: "17.0".into(),
+            explicit_deployment_target: None,
+            infoplist_file: None,
+            info_plist_properties: Default::default(),
+            generate_infoplist: true,
+            code_sign_entitlements: None,
+            inline_entitlements: None,
+            bridging_header: None,
+            public_headers: Vec::new(),
+            private_headers: Vec::new(),
+            project_headers: Vec::new(),
+            prefix_header: None,
+            modulemap_file: None,
+            sources: Vec::new(),
+            header_search_dirs: Vec::new(),
+            resources: Vec::new(),
+            interface_builder_files: Vec::new(),
+            metal_sources: Vec::new(),
+            icon_bundles: Vec::new(),
+            core_data_models: Vec::new(),
+            core_data_mapping_models: Vec::new(),
+            intent_definitions: Vec::new(),
+            ml_models: Vec::new(),
+            scn_assets: Vec::new(),
+            sprite_atlases: Vec::new(),
+            build_rules: Vec::new(),
+            extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
+            legacy_target: None,
+            shell_script_phases: Vec::new(),
+            xcframeworks: Vec::new(),
+            system_frameworks: Vec::new(),
+            system_libraries: Vec::new(),
+            dependency_target_ids: Vec::new(),
+            dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
+            swift_package_products: vec![PbxSwiftPackageProductDep {
+                product_name: "UpdaterKit".into(),
+                package_dir: Some(pkg_dir.clone()),
+                remote_url: None,
+                package_identity: None,
+            }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
+            build_settings: Default::default(),
+            settings_diagnostics: Vec::new(),
+        }],
+        unsupported_inputs: Vec::new(),
+        sync_group_roots: Vec::new(),
+        recursive_header_roots: Vec::new(),
+        cocoapods_pods_root: None,
+        available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
+    };
+    let targets_ref: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
+
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[],
+            false,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::IosSimulator),
+                target_arch: Some("arm64"),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok,
+        "macOS-only binary target gated by .when(platforms: [.macOS]) must be skipped on ios-simulator"
+    );
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[],
+            false,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::MacOs),
+                target_arch: Some("arm64"),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok,
+        "macOS-only Sparkle.xcframework must validate cleanly on macOS arm64"
+    );
+
+    // 2. Unconditional dependency on macOS-only Sparkle.xcframework -> Fallback on iOS Simulator
+    //    with explicit `no compatible slice` reason, still Ok on macOS.
+    fs::write(
+        pkg_dir.join("Package.swift"),
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "UpdaterKit",
+    products: [.library(name: "UpdaterKit", targets: ["UpdaterKit"])],
+    targets: [
+        .binaryTarget(name: "Sparkle", path: "Artifacts/Sparkle.xcframework"),
+        .target(name: "UpdaterKit", dependencies: ["Sparkle"]),
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    match verify_pbx_spm_products_for_platform(
+        &proj,
+        &targets_ref,
+        &[],
+        false,
+        PbxSpmVerifyOptions {
+            platform: Some(ApplePlatform::IosSimulator),
+            target_arch: Some("arm64"),
+            ..Default::default()
+        },
+    ) {
+        SpmProductCheckOutcome::Fallback(reason) => {
+            assert!(
+                reason.contains("no compatible slice") && reason.contains("Sparkle"),
+                "expected no-compatible-slice fallback mentioning Sparkle, got: {reason}"
+            );
+        }
+        other => panic!("expected Fallback for unconditional macOS-only xcframework on ios-simulator, got {other:?}"),
+    }
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[],
+            false,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::MacOs),
+                target_arch: Some("arm64"),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok
+    );
+
+    // 3. Structural (non-declarative) manifest fallback with `.when(platforms: [.macOS])`
+    //    still skips Sparkle on iOS Simulator under untrusted mode (no dump-package).
+    fs::write(
+        pkg_dir.join("Package.swift"),
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+let extraDeps: [Target.Dependency] = [
+    .target(name: "Sparkle", condition: .when(platforms: [.macOS]))
+]
+let package = Package(
+    name: "UpdaterKit",
+    products: [.library(name: "UpdaterKit", targets: ["UpdaterKit"])],
+    targets: [
+        .binaryTarget(name: "Sparkle", path: "Artifacts/Sparkle.xcframework"),
+        .target(name: "UpdaterKit", dependencies: extraDeps),
+    ]
+)
+package.targets.append(.testTarget(name: "UnusedTests", dependencies: []))
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[],
+            false,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::IosSimulator),
+                target_arch: Some("arm64"),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok,
+        "structural fallback parser must honor .when(platforms: [.macOS]) on ios-simulator"
+    );
+
+    // 4. Structural fallback parser does not extract Package.traits defaults, so a
+    //    `.when(traits: ["Updater"])` dependency MUST fail closed (stay active -> catch
+    //    incompatible macOS-only Sparkle.xcframework on iOS Simulator!).
+    fs::write(
+        pkg_dir.join("Package.swift"),
+        r#"// swift-tools-version: 6.1
+import PackageDescription
+let extraDeps: [Target.Dependency] = [
+    .target(name: "Sparkle", condition: .when(traits: ["Updater"]))
+]
+let package = Package(
+    name: "UpdaterKit",
+    products: [.library(name: "UpdaterKit", targets: ["UpdaterKit"])],
+    targets: [
+        .binaryTarget(name: "Sparkle", path: "Artifacts/Sparkle.xcframework"),
+        .target(name: "UpdaterKit", dependencies: extraDeps),
+    ]
+)
+package.targets.append(.testTarget(name: "UnusedTests", dependencies: []))
+"#,
+    )
+    .unwrap();
+    match verify_pbx_spm_products_for_platform(
+        &proj,
+        &targets_ref,
+        &[],
+        false,
+        PbxSpmVerifyOptions {
+            platform: Some(ApplePlatform::IosSimulator),
+            target_arch: Some("arm64"),
+            ..Default::default()
+        },
+    ) {
+        SpmProductCheckOutcome::Fallback(reason) => {
+            assert!(
+                reason.contains("no compatible slice") && reason.contains("Sparkle"),
+                "structural .when(traits:) must fail closed and catch missing slice: {reason}"
+            );
+        }
+        other => panic!(
+            "expected Fallback when structural parser encounters trait-gated incompatible xcframework, got {other:?}"
+        ),
+    }
+
+    // 5. Structural `.when(platforms: [.macOS], traits: ["Updater"])` is still excluded on iOS
+    //    Simulator because `platformNames` excludes iOS regardless of unknown trait defaults.
+    fs::write(
+        pkg_dir.join("Package.swift"),
+        r#"// swift-tools-version: 6.1
+import PackageDescription
+let extraDeps: [Target.Dependency] = [
+    .target(name: "Sparkle", condition: .when(platforms: [.macOS], traits: ["Updater"]))
+]
+let package = Package(
+    name: "UpdaterKit",
+    products: [.library(name: "UpdaterKit", targets: ["UpdaterKit"])],
+    targets: [
+        .binaryTarget(name: "Sparkle", path: "Artifacts/Sparkle.xcframework"),
+        .target(name: "UpdaterKit", dependencies: extraDeps),
+    ]
+)
+package.targets.append(.testTarget(name: "UnusedTests", dependencies: []))
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &targets_ref,
+            &[],
+            false,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::IosSimulator),
+                target_arch: Some("arm64"),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok,
+        "structural .when(platforms: [.macOS], traits:) must still be excluded on ios-simulator by platform"
+    );
+}
+
+#[test]
+fn spm_target_path_dot_excludes_root_manifests_keeps_nested_and_honors_explicit_sources() {
+    use super::sources::{
+        collect_spm_target_files, is_package_root_manifest_file, SpmTargetFilesOut,
+        SpmTargetFilesRequest,
+    };
+    use crate::pbxproj_build::parse_local_spm_package_manifest;
+
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("BackyardData");
+    fs::create_dir_all(pkg.join("Sub")).unwrap();
+    fs::create_dir_all(pkg.join("Ignored")).unwrap();
+    fs::create_dir_all(pkg.join("Assets.xcassets")).unwrap();
+
+    // Root manifests use `import PackageDescription` — compiling them as iOS app sources fails.
+    let manifest = r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "BackyardData",
+    products: [.library(name: "BackyardData", targets: ["BackyardData"])],
+    targets: [
+        .target(
+            name: "BackyardData",
+            path: ".",
+            exclude: ["Ignored"]
+        ),
+    ]
+)
+"#;
+    fs::write(pkg.join("Package.swift"), manifest).unwrap();
+    fs::write(pkg.join("Package@swift-5.9.swift"), manifest).unwrap();
+    fs::write(pkg.join("Model.swift"), "public struct Bird {}\n").unwrap();
+    fs::write(pkg.join("Sub/Package.swift"), "public struct Box {}\n").unwrap();
+    fs::write(
+        pkg.join("Sub/Package@swift-5.9.swift"),
+        "public let nestedVersioned = 1\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("Ignored/Skip.swift"), "let skip = 1\n").unwrap();
+    fs::write(
+        pkg.join("Assets.xcassets/Contents.json"),
+        r#"{"info":{"author":"xcode","version":1}}"#,
+    )
+    .unwrap();
+
+    // 1. Direct root-manifest predicate checks (root, `.` segment, `Package@*.swift`, case-sensitive, nested).
+    assert!(is_package_root_manifest_file(
+        &pkg.join("Package.swift"),
+        &pkg
+    ));
+    assert!(is_package_root_manifest_file(
+        &pkg.join("./Package@swift-5.9.swift"),
+        &pkg
+    ));
+    assert!(is_package_root_manifest_file(
+        &pkg.join("Package@6.0.swift"),
+        &pkg
+    ));
+    assert!(!is_package_root_manifest_file(
+        &pkg.join("PACKAGE.SWIFT"),
+        &pkg
+    ));
+    assert!(!is_package_root_manifest_file(
+        &pkg.join("Sub/Package.swift"),
+        &pkg
+    ));
+    assert!(!is_package_root_manifest_file(
+        &pkg.join("Sub/Package@swift-5.9.swift"),
+        &pkg
+    ));
+    assert!(!is_package_root_manifest_file(
+        &pkg.join("Model.swift"),
+        &pkg
+    ));
+
+    // 2. Canonical local-manifest parser (`pbxproj_build/spm_manifest.rs` -> `sources::collect_spm_target_files`).
+    let parsed = parse_local_spm_package_manifest(&pkg, td.path(), None).unwrap();
+    let t = parsed
+        .targets
+        .iter()
+        .find(|t| t.name == "BackyardData")
+        .expect("BackyardData target");
+    let rel_sources: Vec<String> = t
+        .sources
+        .iter()
+        .map(|s| {
+            s.path
+                .strip_prefix(&pkg)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        rel_sources,
+        vec![
+            "Model.swift",
+            "Sub/Package.swift",
+            "Sub/Package@swift-5.9.swift",
+        ],
+        "path: \".\" must exclude root Package.swift / Package@swift-*.swift and exclude:, while keeping nested files"
+    );
+    assert!(
+        t.resources
+            .iter()
+            .any(|r| matches!(r, crate::pbxproj_build::PbxResourceItem::XcAssets(p) if p.ends_with("Assets.xcassets"))),
+        "path: \".\" must still discover implicit Assets.xcassets"
+    );
+
+    // 3. `load_full_spm_graph` untrusted/confined path reuses the exact same canonical collector.
+    let graph = load_full_spm_graph(
+        Path::new("/usr/bin/false"),
+        Path::new("/tmp"),
+        "6.0",
+        &td.path().join("cache"),
+        None,
+        td.path(),
+        std::slice::from_ref(&pkg),
+        &[],
+        &[(None, "BackyardData".to_string())],
+        &[],
+        ApplePlatform::IosSimulator,
+        true,
+        false,
+    )
+    .unwrap();
+    let gt = graph
+        .targets
+        .values()
+        .find(|gt| gt.name == "BackyardData")
+        .expect("BackyardData target in FullSpmGraph");
+    let canon_pkg = fs::canonicalize(&pkg).unwrap();
+    let graph_rels: Vec<String> = gt
+        .sources
+        .iter()
+        .map(|s| {
+            let cp = fs::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone());
+            cp.strip_prefix(&canon_pkg)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(graph_rels, rel_sources);
+
+    // 4. Explicit `sources:` naming root `Package.swift` or `"."` still excludes root manifests
+    //    (matching SwiftPM's `TargetSourcesBuilder`) while keeping valid explicit files and dirs.
+    let mut exp_sources = Vec::new();
+    let mut exp_resources = Vec::new();
+    let mut exp_cd = Vec::new();
+    let mut exp_cdm = Vec::new();
+    let mut exp_hdrs = BTreeSet::new();
+    collect_spm_target_files(
+        &SpmTargetFilesRequest {
+            package_root: &pkg,
+            confine_root: td.path(),
+            target_dir: &pkg,
+            target_name: "BackyardData",
+            exclude_paths: &[pkg.join("Ignored")],
+            explicit_sources: &[
+                "Package.swift".to_string(),
+                "Package@swift-5.9.swift".to_string(),
+                "Model.swift".to_string(),
+                "Sub".to_string(),
+            ],
+            explicit_resources: &[],
+            collect_implicit_resources: false,
+        },
+        &mut SpmTargetFilesOut {
+            sources: &mut exp_sources,
+            resources: &mut exp_resources,
+            core_data_models: &mut exp_cd,
+            core_data_mapping_models: &mut exp_cdm,
+            header_dirs: &mut exp_hdrs,
+            linux_issues: None,
+        },
+    )
+    .unwrap();
+    let exp_rels: Vec<String> = exp_sources
+        .iter()
+        .map(|s| {
+            s.path
+                .strip_prefix(&pkg)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        exp_rels,
+        vec![
+            "Model.swift",
+            "Sub/Package.swift",
+            "Sub/Package@swift-5.9.swift",
+        ],
+        "explicit sources: must never include root manifests while keeping nested files"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn spm_sources_breaks_symlink_cycles_and_blocks_two_hop_escapes_and_pkg_root_escapes() {
+    use super::sources::{
+        collect_processed_spm_resources, collect_spm_target_files, SpmTargetFilesOut,
+        SpmTargetFilesRequest,
+    };
+    use crate::pbxproj_build::parse_local_spm_package_manifest;
+    use std::os::unix::fs::symlink;
+
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let outside = td.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_secret = outside.join("Secret.swift");
+    fs::write(&outside_secret, "public let leaked = 1\n").unwrap();
+
+    // 1. Confined symlink cycle (`Sub/loop -> ..`) in both sources and `.process(...)` resources
+    //    must terminate cleanly without stack overflow.
+    let cyc_pkg = repo.join("CyclePkg");
+    fs::create_dir_all(cyc_pkg.join("Sources/CyclePkg/Sub")).unwrap();
+    fs::create_dir_all(cyc_pkg.join("Sources/CyclePkg/Res/Nested")).unwrap();
+    fs::write(
+        cyc_pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "CyclePkg",
+    products: [.library(name: "CyclePkg", targets: ["CyclePkg"])],
+    targets: [
+        .target(
+            name: "CyclePkg",
+            resources: [.process("Res")]
+        )
+    ]
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        cyc_pkg.join("Sources/CyclePkg/Sub/A.swift"),
+        "public let a = 1\n",
+    )
+    .unwrap();
+    fs::write(cyc_pkg.join("Sources/CyclePkg/Res/Nested/data.json"), "{}").unwrap();
+    symlink("..", cyc_pkg.join("Sources/CyclePkg/Sub/loop")).unwrap();
+    symlink("..", cyc_pkg.join("Sources/CyclePkg/Res/Nested/loop")).unwrap();
+
+    let parsed_cyc = parse_local_spm_package_manifest(&cyc_pkg, &repo, None)
+        .expect("confined symlink cycle must terminate cleanly");
+    let cyc_t = parsed_cyc
+        .targets
+        .iter()
+        .find(|t| t.name == "CyclePkg")
+        .unwrap();
+    assert_eq!(cyc_t.sources.len(), 1);
+    assert!(cyc_t.sources[0].path.ends_with("Sub/A.swift"));
+
+    // 2. Two-hop escaping symlink (`pkg/Sources/Foo/link -> ../../Other` where
+    //    `Other/secret.swift -> /outside/Secret.swift`) MUST fail closed!
+    let esc_pkg = repo.join("TwoHopPkg");
+    fs::create_dir_all(esc_pkg.join("Sources/Foo")).unwrap();
+    fs::create_dir_all(esc_pkg.join("Other")).unwrap();
+    symlink(&outside_secret, esc_pkg.join("Other/secret.swift")).unwrap();
+    symlink("../../Other", esc_pkg.join("Sources/Foo/link")).unwrap();
+
+    let mut srcs = Vec::new();
+    let mut res = Vec::new();
+    let mut cd = Vec::new();
+    let mut cdm = Vec::new();
+    let mut hdrs = BTreeSet::new();
+    let err = collect_spm_target_files(
+        &SpmTargetFilesRequest {
+            package_root: &esc_pkg,
+            confine_root: &esc_pkg,
+            target_dir: &esc_pkg.join("Sources/Foo"),
+            target_name: "Foo",
+            exclude_paths: &[],
+            explicit_sources: &[],
+            explicit_resources: &[],
+            collect_implicit_resources: true,
+        },
+        &mut SpmTargetFilesOut {
+            sources: &mut srcs,
+            resources: &mut res,
+            core_data_models: &mut cd,
+            core_data_mapping_models: &mut cdm,
+            header_dirs: &mut hdrs,
+            linux_issues: None,
+        },
+    )
+    .expect_err("two-hop symlink escaping package root must fail closed");
+    assert!(
+        err.to_string().contains("resolves outside package root"),
+        "unexpected error: {err}"
+    );
+
+    // Same two-hop escape via `.process(...)` resource directory must fail closed too.
+    let res_err = collect_processed_spm_resources(
+        &esc_pkg.join("Sources/Foo/link"),
+        &esc_pkg,
+        &mut res,
+        &mut cd,
+        &mut cdm,
+        None,
+    )
+    .expect_err("two-hop resource symlink escape must fail closed");
+    assert!(
+        res_err
+            .to_string()
+            .contains("resolves outside package root"),
+        "unexpected resource error: {res_err}"
+    );
+
+    // 3. Confinement root parity: `parse_local_spm_package_manifest` confines `sources:` and
+    //    `resources:` to `pkg_dir` (matching `load_full_spm_graph`), not `source_root`.
+    let sibling = repo.join("SiblingOutsidePkg");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("Leak.swift"), "public let x = 1\n").unwrap();
+    let confined_pkg = repo.join("ConfinedPkg");
+    fs::create_dir_all(confined_pkg.join("Sources/ConfinedPkg")).unwrap();
+    fs::write(
+        confined_pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "ConfinedPkg",
+    products: [.library(name: "ConfinedPkg", targets: ["ConfinedPkg"])],
+    targets: [
+        .target(
+            name: "ConfinedPkg",
+            sources: ["../../../SiblingOutsidePkg/Leak.swift"]
+        )
+    ]
+)
+"#,
+    )
+    .unwrap();
+    assert!(
+        parse_local_spm_package_manifest(&confined_pkg, &repo, None).is_err(),
+        "sources escaping package root into sibling repo dir must fail closed"
+    );
+}
+
+#[test]
+fn spm_manifest_process_resources_reports_linux_unsupported_inputs_and_respects_excludes() {
+    use crate::pbxproj_build::parse_local_spm_package_manifest;
+
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("ResPkg");
+    fs::create_dir_all(pkg.join("Sources/ResPkg/Resources/Scene.scnassets")).unwrap();
+    fs::create_dir_all(pkg.join("Sources/ResPkg/Excluded")).unwrap();
+    fs::create_dir_all(pkg.join("Sources/ResPkg/Copied")).unwrap();
+
+    fs::write(
+        pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "ResPkg",
+    products: [.library(name: "ResPkg", targets: ["ResPkg"])],
+    targets: [
+        .target(
+            name: "ResPkg",
+            exclude: ["Excluded"],
+            resources: [
+                .process("Resources"),
+                .copy("Copied"),
+            ]
+        )
+    ]
+)
+"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("Sources/ResPkg/Code.swift"), "public let v = 1\n").unwrap();
+    fs::write(
+        pkg.join("Sources/ResPkg/Resources/Main.storyboard"),
+        "<document/>",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Sources/ResPkg/Resources/Shader.metal"),
+        "kernel void f() {}",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Sources/ResPkg/Resources/Scene.scnassets/scene.scn"),
+        "scn",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Sources/ResPkg/Excluded/Ignored.storyboard"),
+        "<document/>",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Sources/ResPkg/Copied/Raw.storyboard"),
+        "<document/>",
+    )
+    .unwrap();
+
+    let parsed = parse_local_spm_package_manifest(&pkg, td.path(), None).unwrap();
+    let t = parsed
+        .targets
+        .iter()
+        .find(|t| t.name == "ResPkg")
+        .expect("ResPkg target");
+    let issue_pairs: Vec<(&str, &str)> = t
+        .unsupported_inputs
+        .iter()
+        .map(|u| (u.category.as_str(), u.item.as_str()))
+        .collect();
+    assert!(
+        issue_pairs
+            .iter()
+            .any(|(cat, item)| *cat == "interface-builder" && item.ends_with("Main.storyboard")),
+        "expected interface-builder issue for .process(Resources)/Main.storyboard; got {issue_pairs:?}"
+    );
+    assert!(
+        issue_pairs
+            .iter()
+            .any(|(cat, item)| *cat == "metal" && item.ends_with("Shader.metal")),
+        "expected metal issue for .process(Resources)/Shader.metal; got {issue_pairs:?}"
+    );
+    assert!(
+        issue_pairs
+            .iter()
+            .any(|(cat, item)| *cat == "compiled-resource" && item.ends_with("Scene.scnassets")),
+        "expected compiled-resource issue for .process(Resources)/Scene.scnassets; got {issue_pairs:?}"
+    );
+    assert!(
+        !issue_pairs
+            .iter()
+            .any(|(_, item)| item.contains("Ignored.storyboard")),
+        "excluded directory must suppress unsupported_inputs; got {issue_pairs:?}"
+    );
+    assert!(
+        !issue_pairs
+            .iter()
+            .any(|(_, item)| item.contains("Raw.storyboard")),
+        ".copy(...) must not report compiler unsupported_inputs; got {issue_pairs:?}"
+    );
+    assert!(
+        t.resources.iter().any(|r| matches!(
+            r,
+            crate::pbxproj_build::PbxResourceItem::BundleFile(p) if p.ends_with("Copied")
+        )),
+        "expected .copy(\"Copied\") resource entry; got {:?}",
+        t.resources
+    );
+}
+
+#[test]
+fn explicit_sources_still_discovers_sibling_implicit_resources_and_honors_excludes_and_linux_issues(
+) {
+    use crate::pbxproj_build::parse_local_spm_package_manifest;
+
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("ExplicitSourcesResPkg");
+    fs::create_dir_all(pkg.join("Lib/Src")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/OtherSrc")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/UI")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/en.lproj")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/Colors.xcassets")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/Model.xcdatamodeld")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/Excluded")).unwrap();
+    fs::create_dir_all(pkg.join("Lib/Copied")).unwrap();
+
+    fs::write(pkg.join("Lib/Src/A.swift"), "public struct A {}\n").unwrap();
+    fs::write(
+        pkg.join("Lib/OtherSrc/Unselected.swift"),
+        "public struct Unselected {}\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("Lib/UI/Card.xib"), "<document/>").unwrap();
+    fs::write(pkg.join("Lib/en.lproj/Main.storyboard"), "<document/>").unwrap();
+    fs::write(pkg.join("Lib/Localizable.xcstrings"), "{}").unwrap();
+    fs::write(pkg.join("Lib/Colors.xcassets/Contents.json"), "{}").unwrap();
+    fs::write(pkg.join("Lib/Excluded/Ignored.xib"), "<document/>").unwrap();
+    fs::write(pkg.join("Lib/Copied/Raw.xib"), "<document/>").unwrap();
+    fs::write(
+        pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "ExplicitSourcesResPkg",
+    defaultLocalization: "en",
+    platforms: [.iOS(.v17)],
+    products: [.library(name: "ExplicitSourcesResPkg", targets: ["ExplicitSourcesResPkg"])],
+    targets: [
+        .target(
+            name: "ExplicitSourcesResPkg",
+            path: "Lib",
+            exclude: ["Excluded"],
+            sources: ["Src/A.swift"],
+            resources: [.copy("Copied")]
+        )
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    let parsed = parse_local_spm_package_manifest(&pkg, td.path(), None).unwrap();
+    let t = parsed
+        .targets
+        .iter()
+        .find(|t| t.name == "ExplicitSourcesResPkg")
+        .expect("target");
+
+    // 1. Only explicit `Src/A.swift` is collected as a compiled source; sibling `OtherSrc/Unselected.swift`
+    //    and root `Package.swift` are NOT collected as sources.
+    let src_names: Vec<String> = t
+        .sources
+        .iter()
+        .map(|s| s.path.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(src_names, vec!["A.swift".to_string()]);
+
+    // 2. Sibling implicit resources outside `sources:` ARE discovered: `.xib`, `.lproj/.storyboard`,
+    //    `.xcstrings`, `.xcassets`, `.xcdatamodeld`, while `exclude:` is ignored and `.copy(...)` stays raw.
+    assert!(
+        t.resources.iter().any(|r| matches!(
+            r,
+            crate::pbxproj_build::PbxResourceItem::BundleFile(p) if p.ends_with("Card.xib")
+        )),
+        "expected sibling implicit Card.xib under explicit sources:; got {:?}",
+        t.resources
+    );
+    assert!(
+        t.resources.iter().any(|r| matches!(
+            r,
+            crate::pbxproj_build::PbxResourceItem::LocalizedFile { lang, path }
+                if lang == "en" && path.ends_with("Main.storyboard")
+        )),
+        "expected sibling implicit en.lproj/Main.storyboard under explicit sources:; got {:?}",
+        t.resources
+    );
+    assert!(
+        t.resources.iter().any(|r| matches!(
+            r,
+            crate::pbxproj_build::PbxResourceItem::XcStrings(p) if p.ends_with("Localizable.xcstrings")
+        )),
+        "expected sibling implicit Localizable.xcstrings under explicit sources:; got {:?}",
+        t.resources
+    );
+    assert!(
+        t.resources.iter().any(|r| matches!(
+            r,
+            crate::pbxproj_build::PbxResourceItem::XcAssets(p) if p.ends_with("Colors.xcassets")
+        )),
+        "expected sibling implicit Colors.xcassets under explicit sources:; got {:?}",
+        t.resources
+    );
+    let mut direct_srcs = Vec::new();
+    let mut direct_res = Vec::new();
+    let mut direct_cd = Vec::new();
+    let mut direct_cdm = Vec::new();
+    let mut direct_hdrs = BTreeSet::new();
+    super::sources::collect_spm_target_files(
+        &super::sources::SpmTargetFilesRequest {
+            package_root: &pkg,
+            confine_root: &pkg,
+            target_dir: &pkg.join("Lib"),
+            target_name: "ExplicitSourcesResPkg",
+            exclude_paths: &[pkg.join("Lib/Excluded")],
+            explicit_sources: &["Src/A.swift".to_string()],
+            explicit_resources: &[pkg.join("Lib/Copied")],
+            collect_implicit_resources: true,
+        },
+        &mut super::sources::SpmTargetFilesOut {
+            sources: &mut direct_srcs,
+            resources: &mut direct_res,
+            core_data_models: &mut direct_cd,
+            core_data_mapping_models: &mut direct_cdm,
+            header_dirs: &mut direct_hdrs,
+            linux_issues: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        direct_cd.iter().any(|p| p.ends_with("Model.xcdatamodeld")),
+        "expected sibling implicit Model.xcdatamodeld under explicit sources:; got {direct_cd:?}"
+    );
+    assert!(
+        !t.resources.iter().any(|r| match r {
+            crate::pbxproj_build::PbxResourceItem::BundleFile(p)
+            | crate::pbxproj_build::PbxResourceItem::LocalizedFile { path: p, .. }
+            | crate::pbxproj_build::PbxResourceItem::XcAssets(p)
+            | crate::pbxproj_build::PbxResourceItem::XcStrings(p) => p.ends_with("Ignored.xib"),
+        }),
+        "excluded Ignored.xib must never be collected"
+    );
+
+    // 3. Linux cross-compile still fails closed on implicit `.xib`/`.storyboard` under explicit `sources:`.
+    let issue_pairs: Vec<(&str, &str)> = t
+        .unsupported_inputs
+        .iter()
+        .map(|u| (u.category.as_str(), u.item.as_str()))
+        .collect();
+    assert!(
+        issue_pairs
+            .iter()
+            .any(|(cat, item)| *cat == "interface-builder" && item.ends_with("Card.xib")),
+        "expected Linux interface-builder issue for sibling Card.xib; got {issue_pairs:?}"
+    );
+    assert!(
+        issue_pairs
+            .iter()
+            .any(|(cat, item)| *cat == "interface-builder" && item.ends_with("Main.storyboard")),
+        "expected Linux interface-builder issue for sibling Main.storyboard; got {issue_pairs:?}"
+    );
+    assert!(
+        !issue_pairs
+            .iter()
+            .any(|(_, item)| item.contains("Ignored.xib") || item.contains("Raw.xib")),
+        "excluded and .copy() .xib files must not report Linux compiler issues; got {issue_pairs:?}"
+    );
+}
+
+#[test]
+fn spm_pre_5_3_tools_version_skips_implicit_resource_discovery_matching_swiftpm() {
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("LegacyCoder");
+    fs::create_dir_all(pkg.join("Lib")).unwrap();
+    fs::create_dir_all(pkg.join("Example/AppA/Base.lproj")).unwrap();
+    fs::create_dir_all(pkg.join("Example/AppB/Base.lproj")).unwrap();
+    fs::write(pkg.join("Lib/coder.c"), "int coder(void) { return 1; }\n").unwrap();
+    fs::write(
+        pkg.join("Example/AppA/Base.lproj/Main.storyboard"),
+        "<document/>",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Example/AppB/Base.lproj/Main.storyboard"),
+        "<document/>",
+    )
+    .unwrap();
+
+    // SwiftPM SE-0271 introduced package resources in tools-version 5.3.
+    // A tools-version 5.0 package with `path: ".", sources: ["Lib"]` (like SDWebImageWebPCoder)
+    // must NOT discover implicit Example/ storyboards.
+    let manifest_50 = r#"// swift-tools-version:5.0
+import PackageDescription
+let package = Package(
+    name: "LegacyCoder",
+    products: [.library(name: "LegacyCoder", targets: ["LegacyCoder"])],
+    targets: [
+        .target(name: "LegacyCoder", path: ".", sources: ["Lib"])
+    ]
+)
+"#;
+    fs::write(pkg.join("Package.swift"), manifest_50).unwrap();
+    let dump_50 =
+        super::declarative::try_parse_declarative_package_swift(manifest_50, &pkg).unwrap();
+    assert!(!super::sources::spm_dump_supports_resources(&dump_50));
+    let parsed_50 =
+        crate::pbxproj_build::parse_local_spm_package_manifest(&pkg, td.path(), None).unwrap();
+    let t50 = parsed_50
+        .targets
+        .iter()
+        .find(|t| t.name == "LegacyCoder")
+        .unwrap();
+    assert!(
+        t50.resources.is_empty(),
+        "swift-tools-version:5.0 must not collect implicit resources: {:?}",
+        t50.resources
+    );
+
+    // Control: bumping to tools-version 5.3 enables SE-0271 implicit resource discovery.
+    let manifest_53 = manifest_50.replace("5.0", "5.3");
+    fs::write(pkg.join("Package.swift"), &manifest_53).unwrap();
+    let dump_53 =
+        super::declarative::try_parse_declarative_package_swift(&manifest_53, &pkg).unwrap();
+    assert!(super::sources::spm_dump_supports_resources(&dump_53));
+    let parsed_53 =
+        crate::pbxproj_build::parse_local_spm_package_manifest(&pkg, td.path(), None).unwrap();
+    let t53 = parsed_53
+        .targets
+        .iter()
+        .find(|t| t.name == "LegacyCoder")
+        .unwrap();
+    assert_eq!(
+        t53.resources.len(),
+        2,
+        "swift-tools-version:5.3 control must discover the two Example storyboards: {:?}",
+        t53.resources
+    );
+
+    // Unified tools-version parsing matrix: patch versions, multi-digit minors, prereleases,
+    // official SwiftPM `;` trailer comments, UTF-8 BOM, missing headers, and malformed minors.
+    for (ver, expected) in [
+        ("5.3.0", true),
+        ("5.10", true),
+        ("6.0", true),
+        ("5.3-beta", true),
+        ("5.2", false),
+        ("5.2-alpha", false),
+        ("4.2", false),
+        ("5.abc", true),
+        ("bogus", true),
+        ("", true),
+    ] {
+        assert_eq!(
+            super::sources::spm_tools_version_supports_resources(ver),
+            expected,
+            "spm_tools_version_supports_resources({ver:?})"
+        );
+    }
+
+    for (header, expected_ver, expected_supports) in [
+        (
+            "// swift-tools-version: 5.9; The swift-tools-version declares the minimum version of Swift required.\nimport PackageDescription\n",
+            Some("5.9"),
+            true,
+        ),
+        (
+            "\u{FEFF}// swift-tools-version:5.0\nimport PackageDescription\n",
+            Some("5.0"),
+            false,
+        ),
+        (
+            "// swift-tools-version: 5.3-beta; prerelease trailer\nimport PackageDescription\n",
+            Some("5.3-beta"),
+            true,
+        ),
+        (
+            "// swift-tools-version: 5.2; legacy trailer\nimport PackageDescription\n",
+            Some("5.2"),
+            false,
+        ),
+        (
+            "// swift-tools-version: 5.abc\nimport PackageDescription\n",
+            Some("5.abc"),
+            true,
+        ),
+        ("import PackageDescription\n", None, true),
+    ] {
+        assert_eq!(
+            super::sources::extract_swift_tools_version(header).as_deref(),
+            expected_ver,
+            "extract_swift_tools_version({header:?})"
+        );
+        assert_eq!(
+            super::sources::spm_manifest_raw_supports_resources(header),
+            expected_supports,
+            "spm_manifest_raw_supports_resources({header:?})"
+        );
+    }
+
+    // Missing or malformed `toolsVersion` in dump JSON fails safe (`true`).
+    assert!(super::sources::spm_dump_supports_resources(
+        &serde_json::json!({})
+    ));
+    assert!(super::sources::spm_dump_supports_resources(
+        &serde_json::json!({"toolsVersion": {"_version": "5.abc"}})
+    ));
+    assert!(!super::sources::spm_dump_supports_resources(
+        &serde_json::json!({"toolsVersion": {"_version": "5.2.0"}})
+    ));
+    assert!(super::sources::spm_dump_supports_resources(
+        &serde_json::json!({"toolsVersion": {"_version": "5.3-beta"}})
+    ));
+}
+
+#[test]
+fn plugin_artifactbundle_binary_target_passes_while_linked_missing_xcframework_fails_closed() {
+    use crate::pbxproj_build::{
+        PbxProject, PbxRemoteSwiftPackageRef, PbxSwiftPackageProductDep, ResolvedPbxTarget,
+    };
+    use crate::spm_graph::{
+        verify_pbx_spm_products_for_platform, PbxSpmVerifyOptions, SpmProductCheckOutcome,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let sp_dir = td.path().join("SourcePackages");
+    let chk_runner = sp_dir.join("checkouts/MyRunner");
+    let chk_lint = sp_dir.join("checkouts/SwiftLintPlugins");
+    let ab_dir =
+        sp_dir.join("artifacts/swiftlintplugins/SwiftLintBinary/SwiftLintBinary.artifactbundle");
+    fs::create_dir_all(chk_runner.join("Sources/MyRunner")).unwrap();
+    fs::create_dir_all(chk_lint.join("Plugins/SwiftLintBuildToolPlugin")).unwrap();
+    fs::create_dir_all(ab_dir.join("macos")).unwrap();
+    fs::write(ab_dir.join("macos/swiftlint"), b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        ab_dir.join("info.json"),
+        r#"{
+            "schemaVersion": "1.0",
+            "artifacts": {
+                "swiftlint": {
+                    "version": "0.63.3",
+                    "type": "executable",
+                    "variants": [
+                        { "path": "macos/swiftlint", "supportedTriples": ["arm64-apple-macosx", "x86_64-apple-macosx"] }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        chk_lint.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "SwiftLintPlugins",
+    products: [
+        .plugin(name: "SwiftLintBuildToolPlugin", targets: ["SwiftLintBuildToolPlugin"]),
+    ],
+    targets: [
+        .plugin(
+            name: "SwiftLintBuildToolPlugin",
+            capability: .buildTool(),
+            dependencies: [.target(name: "SwiftLintBinary")]
+        ),
+        .binaryTarget(
+            name: "SwiftLintBinary",
+            url: "https://example.com/SwiftLintBinary.artifactbundle.zip",
+            checksum: "deadbeef"
+        ),
+    ]
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        chk_runner.join("Package.swift"),
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "MyRunner",
+    products: [.library(name: "MyRunner", targets: ["MyRunner"])],
+    dependencies: [
+        .package(url: "https://github.com/SimplyDanny/SwiftLintPlugins", from: "0.59.1"),
+    ],
+    targets: [
+        .target(
+            name: "MyRunner",
+            dependencies: [],
+            plugins: [.plugin(name: "SwiftLintBuildToolPlugin", package: "SwiftLintPlugins")]
+        ),
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    let make_proj = |prod_name: &str, pkg_id: &str| PbxProject {
+        source_root: repo.clone(),
+        pbxproj_path: repo.join("Demo.xcodeproj/project.pbxproj"),
+        local_spm_packages: Vec::new(),
+        remote_spm_packages: vec![PbxRemoteSwiftPackageRef {
+            id: "R1".into(),
+            repository_url: format!("https://github.com/example/{pkg_id}"),
+            identity: pkg_id.to_string(),
+        }],
+        targets: vec![ResolvedPbxTarget {
+            id: "T1".into(),
+            name: "Demo".into(),
+            product_name: "Demo".into(),
+            module_name: "Demo".into(),
+            product_type: "com.apple.product-type.application".into(),
+            bundle_id: "com.example.demo".into(),
+            marketing_version: "1.0".into(),
+            current_project_version: "1".into(),
+            deployment_target: "17.0".into(),
+            explicit_deployment_target: None,
+            infoplist_file: None,
+            info_plist_properties: Default::default(),
+            generate_infoplist: true,
+            code_sign_entitlements: None,
+            inline_entitlements: None,
+            bridging_header: None,
+            public_headers: Vec::new(),
+            private_headers: Vec::new(),
+            project_headers: Vec::new(),
+            prefix_header: None,
+            modulemap_file: None,
+            sources: Vec::new(),
+            header_search_dirs: Vec::new(),
+            resources: Vec::new(),
+            interface_builder_files: Vec::new(),
+            metal_sources: Vec::new(),
+            icon_bundles: Vec::new(),
+            core_data_models: Vec::new(),
+            core_data_mapping_models: Vec::new(),
+            intent_definitions: Vec::new(),
+            ml_models: Vec::new(),
+            scn_assets: Vec::new(),
+            sprite_atlases: Vec::new(),
+            build_rules: Vec::new(),
+            extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
+            legacy_target: None,
+            shell_script_phases: Vec::new(),
+            xcframeworks: Vec::new(),
+            system_frameworks: Vec::new(),
+            system_libraries: Vec::new(),
+            dependency_target_ids: Vec::new(),
+            dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
+            swift_package_products: vec![PbxSwiftPackageProductDep {
+                product_name: prod_name.into(),
+                package_dir: None,
+                remote_url: Some(format!("https://github.com/example/{pkg_id}")),
+                package_identity: Some(pkg_id.into()),
+            }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
+            build_settings: Default::default(),
+            settings_diagnostics: Vec::new(),
+        }],
+        unsupported_inputs: Vec::new(),
+        sync_group_roots: Vec::new(),
+        recursive_header_roots: Vec::new(),
+        cocoapods_pods_root: None,
+        available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
+    };
+
+    // 1. Plugin-only `.artifactbundle` binary target with valid host macOS executable passes!
+    let proj_ok = make_proj("MyRunner", "myrunner");
+    let trefs_ok: Vec<&ResolvedPbxTarget> = proj_ok.targets.iter().collect();
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj_ok,
+            &trefs_ok,
+            std::slice::from_ref(&sp_dir),
+            true,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::IosSimulator),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok,
+        "SE-0305 plugin .artifactbundle binary target must not be rejected as a missing .xcframework"
+    );
+
+    // 2. A linked binary target (non-plugin) that lacks an `.xcframework` STILL fails closed!
+    let chk_linked = sp_dir.join("checkouts/LinkedBinPkg");
+    fs::create_dir_all(chk_linked.join("Sources/Wrapper")).unwrap();
+    fs::write(
+        chk_linked.join("Package.swift"),
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "LinkedBinPkg",
+    products: [.library(name: "Wrapper", targets: ["Wrapper"])],
+    targets: [
+        .target(name: "Wrapper", dependencies: ["MissingXcf"]),
+        .binaryTarget(
+            name: "MissingXcf",
+            url: "https://example.com/MissingXcf.xcframework.zip",
+            checksum: "123456"
+        ),
+    ]
+)
+"#,
+    )
+    .unwrap();
+    let proj_linked = make_proj("Wrapper", "linkedbinpkg");
+    let trefs_linked: Vec<&ResolvedPbxTarget> = proj_linked.targets.iter().collect();
+    match verify_pbx_spm_products_for_platform(
+        &proj_linked,
+        &trefs_linked,
+        std::slice::from_ref(&sp_dir),
+        true,
+        PbxSpmVerifyOptions {
+            platform: Some(ApplePlatform::IosSimulator),
+            ..Default::default()
+        },
+    ) {
+        SpmProductCheckOutcome::Fallback(msg) => {
+            assert!(
+                msg.contains("MissingXcf") && msg.contains(".xcframework"),
+                "expected linked missing .xcframework fallback, got: {msg}"
+            );
+        }
+        other => {
+            panic!("linked binary target without .xcframework must fail closed, got {other:?}")
+        }
+    }
+
+    // 3. SE-0305 `parse_artifactbundle_host_tools` rejects path traversal outside the bundle.
+    let bad_ab = td.path().join("Bad.artifactbundle");
+    fs::create_dir_all(&bad_ab).unwrap();
+    fs::write(td.path().join("outside_exe"), b"#!/bin/sh\n").unwrap();
+    fs::write(
+        bad_ab.join("info.json"),
+        r#"{"schemaVersion":"1.0","artifacts":{"evil":{"type":"executable","variants":[{"path":"../outside_exe","supportedTriples":["arm64-apple-macosx","x86_64-apple-macosx"]}]}}}"#,
+    )
+    .unwrap();
+    assert!(
+        super::plugins::parse_artifactbundle_host_tools(&bad_ab).is_err(),
+        "artifactbundle path traversal outside bundle root must fail closed"
+    );
+}
+
+#[test]
+fn resolve_default_spm_target_dir_supports_all_predefined_source_directories() {
+    use crate::pbxproj_build::parse_local_spm_package_manifest;
+
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Single-target flat `Source/` layout (e.g., SwiftyJSON).
+    let flat_source = td.path().join("FlatSourcePkg");
+    fs::create_dir_all(flat_source.join("Source")).unwrap();
+    fs::write(
+        flat_source.join("Source/Swifty.swift"),
+        "public struct Swifty {}\n",
+    )
+    .unwrap();
+    fs::write(
+        flat_source.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "FlatSourcePkg",
+    products: [.library(name: "FlatSourcePkg", targets: ["FlatSourcePkg"])],
+    targets: [.target(name: "FlatSourcePkg")]
+)
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        super::sources::resolve_default_spm_target_dir(
+            &flat_source,
+            "FlatSourcePkg",
+            false,
+            false,
+            true
+        ),
+        flat_source.join("Source")
+    );
+    let parsed = parse_local_spm_package_manifest(&flat_source, td.path(), None).unwrap();
+    let target = parsed
+        .targets
+        .iter()
+        .find(|t| t.name == "FlatSourcePkg")
+        .expect("FlatSourcePkg target");
+    assert_eq!(
+        target.sources.len(),
+        1,
+        "flat Source/ Swift file must be discovered by parse_local_spm_package_manifest"
+    );
+    assert!(target.sources[0].path.ends_with("Source/Swifty.swift"));
+
+    // 2. Named target under `Source/<Target>`, `src/<Target>`, and `srcs/<Target>`.
+    for dir_name in ["Source", "src", "srcs"] {
+        let pkg = td.path().join(format!("Pkg_{dir_name}"));
+        fs::create_dir_all(pkg.join(dir_name).join("MyLib")).unwrap();
+        assert_eq!(
+            super::sources::resolve_default_spm_target_dir(&pkg, "MyLib", false, false, false),
+            pkg.join(dir_name).join("MyLib"),
+            "predefined directory {dir_name}/<Target> must resolve"
+        );
+    }
+
+    // 3. Flat `src/` only applies when the package has a single non-test target.
+    let multi_src = td.path().join("MultiSrcPkg");
+    fs::create_dir_all(multi_src.join("src")).unwrap();
+    assert_eq!(
+        super::sources::resolve_default_spm_target_dir(&multi_src, "Alpha", false, false, true),
+        multi_src.join("src")
+    );
+    assert_eq!(
+        super::sources::resolve_default_spm_target_dir(&multi_src, "Alpha", false, false, false),
+        multi_src.join("Sources/Alpha"),
+        "multi-target package must not collapse into flat src/"
+    );
+}
+
+#[test]
+fn legacy_name_for_target_dependency_resolution_only_maps_to_url_checkout_identity() {
+    use crate::pbxproj_build::{PbxProject, PbxSwiftPackageProductDep, ResolvedPbxTarget};
+
+    let td = tempfile::tempdir().unwrap();
+    let sp_dir = td.path().join("SourcePackages");
+    let chk = sp_dir.join("checkouts");
+
+    // Host package uses SwiftPM 5.2-style `.package(name: "LegacyAliasSDK", url: ".../actual_repo_sdk.git", ...)`
+    // which emits `nameForTargetDependencyResolutionOnly` in `swift package dump-package`.
+    let host_pkg = td.path().join("HostPkg");
+    fs::create_dir_all(host_pkg.join("Sources/HostLib")).unwrap();
+    fs::write(
+        host_pkg.join("Sources/HostLib/Host.swift"),
+        "import ActualSDK\npublic let v = actualVal\n",
+    )
+    .unwrap();
+    fs::write(
+        host_pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.5
+import PackageDescription
+let package = Package(
+    name: "HostPkg",
+    products: [.library(name: "HostLib", targets: ["HostLib"])],
+    dependencies: [
+        .package(name: "LegacyAliasSDK", url: "https://github.com/example/actual_repo_sdk.git", from: "1.0.0"),
+    ],
+    targets: [
+        .target(
+            name: "HostLib",
+            dependencies: [.product(name: "ActualSDK", package: "LegacyAliasSDK")]
+        )
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    // Checkout directory on disk is named after the URL repo slug (`actual_repo_sdk`), NOT `LegacyAliasSDK`.
+    let dep_pkg = chk.join("actual_repo_sdk");
+    fs::create_dir_all(dep_pkg.join("Sources/ActualSDK")).unwrap();
+    fs::write(
+        dep_pkg.join("Sources/ActualSDK/Actual.swift"),
+        "public let actualVal = 42\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.5
+import PackageDescription
+let package = Package(
+    name: "ActualRepoSDK",
+    products: [.library(name: "ActualSDK", targets: ["ActualSDK"])],
+    targets: [.target(name: "ActualSDK")]
+)
+"#,
+    )
+    .unwrap();
+
+    let proj = PbxProject {
+        source_root: td.path().to_path_buf(),
+        pbxproj_path: td.path().join("App.xcodeproj/project.pbxproj"),
+        local_spm_packages: vec![host_pkg.clone()],
+        remote_spm_packages: Vec::new(),
+        targets: vec![ResolvedPbxTarget {
+            id: "APP".into(),
+            name: "App".into(),
+            product_name: "App".into(),
+            module_name: "App".into(),
+            bundle_id: "io.xcloom.app".into(),
+            product_type: "com.apple.product-type.application".into(),
+            deployment_target: "17.0".into(),
+            explicit_deployment_target: None,
+            marketing_version: "1.0".into(),
+            current_project_version: "1".into(),
+            infoplist_file: None,
+            info_plist_properties: Default::default(),
+            generate_infoplist: true,
+            code_sign_entitlements: None,
+            inline_entitlements: None,
+            bridging_header: None,
+            prefix_header: None,
+            modulemap_file: None,
+            public_headers: Vec::new(),
+            private_headers: Vec::new(),
+            project_headers: Vec::new(),
+            header_search_dirs: Vec::new(),
+            sources: Vec::new(),
+            resources: Vec::new(),
+            interface_builder_files: Vec::new(),
+            metal_sources: Vec::new(),
+            icon_bundles: Vec::new(),
+            core_data_models: Vec::new(),
+            core_data_mapping_models: Vec::new(),
+            intent_definitions: Vec::new(),
+            ml_models: Vec::new(),
+            scn_assets: Vec::new(),
+            sprite_atlases: Vec::new(),
+            build_rules: Vec::new(),
+            extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
+            legacy_target: None,
+            shell_script_phases: Vec::new(),
+            xcframeworks: Vec::new(),
+            system_frameworks: Vec::new(),
+            system_libraries: Vec::new(),
+            dependency_target_ids: Vec::new(),
+            dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
+            swift_package_products: vec![PbxSwiftPackageProductDep {
+                product_name: "HostLib".into(),
+                package_dir: Some(host_pkg.clone()),
+                remote_url: None,
+                package_identity: Some("hostpkg".into()),
+            }],
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
+            build_settings: Default::default(),
+            settings_diagnostics: Vec::new(),
+        }],
+        unsupported_inputs: Vec::new(),
+        sync_group_roots: Vec::new(),
+        recursive_header_roots: Vec::new(),
+        cocoapods_pods_root: None,
+        available_configurations: Vec::new(),
+        test_target_ids: Default::default(),
+    };
+
+    let trefs: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
+    assert_eq!(
+        verify_pbx_spm_products_for_platform(
+            &proj,
+            &trefs,
+            std::slice::from_ref(&sp_dir),
+            true,
+            PbxSpmVerifyOptions {
+                platform: Some(ApplePlatform::IosSimulator),
+                ..Default::default()
+            },
+        ),
+        SpmProductCheckOutcome::Ok,
+        "legacy nameForTargetDependencyResolutionOnly alias must resolve to URL checkout identity"
+    );
+
+    if Path::new("/usr/bin/swift").is_file()
+        && Path::new("/Applications/Xcode.app/Contents/Developer").is_dir()
+    {
+        let cache = td.path().join("cache");
+        let graph = load_full_spm_graph(
+            Path::new("/usr/bin/swift"),
+            Path::new("/Applications/Xcode.app/Contents/Developer"),
+            "6.4",
+            &cache,
+            None,
+            td.path(),
+            &[host_pkg],
+            &[],
+            &[],
+            std::slice::from_ref(&sp_dir),
+            ApplePlatform::IosSimulator,
+            true,
+            false,
+        )
+        .expect("load_full_spm_graph must resolve legacy nameForTargetDependencyResolutionOnly");
+        let host_target = graph
+            .targets
+            .get("hostpkg::HostLib")
+            .expect("HostLib target in graph");
+        assert!(
+            host_target
+                .dependency_keys
+                .iter()
+                .any(|k| k == "actual_repo_sdk::ActualSDK"),
+            "HostLib must depend on actual_repo_sdk::ActualSDK, got {:?}",
+            host_target.dependency_keys
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn artifactbundle_walker_and_parser_reject_symlinks_loops_and_unconfined_roots() {
+    let td = tempfile::tempdir().unwrap();
+    let outside = td.path().join("outside");
+    let outside_sp = outside.join("SourcePackages");
+    let outside_ab = outside_sp.join("artifacts/evil/Evil.artifactbundle");
+    fs::create_dir_all(&outside_ab).unwrap();
+    fs::write(outside_ab.join("tool"), b"#!/bin/sh\n").unwrap();
+    fs::write(
+        outside_ab.join("info.json"),
+        r#"{"schemaVersion":"1.0","artifacts":{"evil":{"type":"executable","variants":[{"path":"tool","supportedTriples":["arm64-apple-macosx","x86_64-apple-macosx"]}]}}}"#,
+    )
+    .unwrap();
+
+    // 1. Top-level repo-local symlink `source_root/SourcePackages -> outside` must be ignored!
+    let repo_link_root = td.path().join("repo_link");
+    fs::create_dir_all(&repo_link_root).unwrap();
+    std::os::unix::fs::symlink(&outside_sp, repo_link_root.join("SourcePackages")).unwrap();
+    let discovered_from_link =
+        super::plugins::discover_preseeded_artifact_bundles(&[], &repo_link_root);
+    assert!(
+        discovered_from_link.is_empty(),
+        "top-level symlinked source_root/SourcePackages must not be traversed: {discovered_from_link:?}"
+    );
+
+    // 2. Symlink loop and symlinked .artifactbundle inside real artifacts/ must be skipped cleanly.
+    let repo = td.path().join("repo_real");
+    let art_pkg = repo.join("SourcePackages/artifacts/mypkg");
+    fs::create_dir_all(&art_pkg).unwrap();
+    std::os::unix::fs::symlink(&art_pkg, art_pkg.join("loop_dir")).unwrap();
+    std::os::unix::fs::symlink(&outside_ab, art_pkg.join("Escaping.artifactbundle")).unwrap();
+    // Nested .artifactbundle inside an .xcframework must also be skipped (opaque bundle boundary).
+    let nested_in_xcf = art_pkg.join("Real.xcframework/Hidden.artifactbundle");
+    fs::create_dir_all(&nested_in_xcf).unwrap();
+    let discovered = super::plugins::discover_preseeded_artifact_bundles(&[], &repo);
+    assert!(
+        discovered.is_empty(),
+        "symlink loop, symlinked artifactbundle, and artifactbundle inside .xcframework must be skipped: {discovered:?}"
+    );
+
+    // 3. Symlinked info.json inside an .artifactbundle must fail closed!
+    let bad_info_ab = td.path().join("BadInfo.artifactbundle");
+    fs::create_dir_all(&bad_info_ab).unwrap();
+    let ext_info = outside.join("ext_info.json");
+    fs::write(
+        &ext_info,
+        r#"{"schemaVersion":"1.0","artifacts":{"tool":{"type":"executable","variants":[{"path":"tool","supportedTriples":["arm64-apple-macosx","x86_64-apple-macosx"]}]}}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&ext_info, bad_info_ab.join("info.json")).unwrap();
+    assert!(
+        super::plugins::parse_artifactbundle_host_tools(&bad_info_ab).is_err(),
+        "symlinked info.json inside artifactbundle must fail closed"
+    );
+
+    // 4. Symlinked .artifactbundle dir itself passed directly to parser must fail closed!
+    let sym_ab = td.path().join("SymBundle.artifactbundle");
+    std::os::unix::fs::symlink(&outside_ab, &sym_ab).unwrap();
+    assert!(
+        super::plugins::parse_artifactbundle_host_tools(&sym_ab).is_err(),
+        "symlinked artifactbundle directory must fail closed"
+    );
+}
+
+#[test]
+fn spm_public_headers_path_empty_string_resolves_to_target_dir() {
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("CLibPkg");
+    let target_dir = pkg.join("Sources/VYPlayIndicator");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(
+        target_dir.join("VYPlayIndicator.h"),
+        "int vy_play_indicator(void);\n",
+    )
+    .unwrap();
+    fs::write(
+        target_dir.join("VYPlayIndicator.c"),
+        "#include \"VYPlayIndicator.h\"\nint vy_play_indicator(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "CLibPkg",
+    products: [.library(name: "VYPlayIndicator", targets: ["VYPlayIndicator"])],
+    targets: [
+        .target(
+            name: "VYPlayIndicator",
+            publicHeadersPath: ""
+        )
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    let graph = load_full_spm_graph(
+        Path::new("/usr/bin/false"),
+        Path::new("/tmp"),
+        "6.0",
+        &td.path().join("cache"),
+        None,
+        td.path(),
+        std::slice::from_ref(&pkg),
+        &[],
+        &[],
+        &[],
+        ApplePlatform::IosSimulator,
+        true,
+        false,
+    )
+    .expect("load_full_spm_graph must handle publicHeadersPath: \"\"");
+    let target = graph
+        .targets
+        .get("clibpkg::VYPlayIndicator")
+        .expect("VYPlayIndicator target");
+    assert_eq!(
+        target
+            .public_headers_dir
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())),
+        Some(fs::canonicalize(&target_dir).unwrap()),
+        "publicHeadersPath: \"\" must resolve to target_dir itself, not target_dir/include"
+    );
+}
+
+#[test]
+fn spm_implicit_metal_discovery_docc_skip_and_dynamic_product_metadata() {
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("AudioDynPkg");
+    let shader_dir = pkg.join("Sources/ShaderUI/Shaders");
+    let excl_dir = pkg.join("Sources/ShaderUI/Ignored");
+    let docc_dir = pkg.join("Sources/DocOnly/DocOnly.docc");
+    fs::create_dir_all(&shader_dir).unwrap();
+    fs::create_dir_all(&excl_dir).unwrap();
+    fs::create_dir_all(&docc_dir).unwrap();
+
+    fs::write(
+        pkg.join("Sources/ShaderUI/ShaderUI.swift"),
+        "public struct S {}\n",
+    )
+    .unwrap();
+    fs::write(shader_dir.join("wave.metal"), "kernel void k() {}\n").unwrap();
+    fs::write(excl_dir.join("excluded.metal"), "kernel void dead() {}\n").unwrap();
+    fs::write(
+        pkg.join("Sources/DocOnly/DocOnly.swift"),
+        "public struct D {}\n",
+    )
+    .unwrap();
+    fs::write(docc_dir.join("DocOnly.md"), "# Doc\n").unwrap();
+    fs::write(docc_dir.join("demo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+    fs::write(
+        pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "AudioDynPkg",
+    products: [
+        .library(name: "ShaderUI", type: .dynamic, targets: ["ShaderUI"]),
+        .library(name: "DocOnly", targets: ["DocOnly"]),
+    ],
+    targets: [
+        .target(
+            name: "ShaderUI",
+            dependencies: ["DocOnly"],
+            exclude: ["Ignored"]
+        ),
+        .target(
+            name: "DocOnly",
+            resources: [.process("DocOnly.docc")]
+        ),
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    let graph = load_full_spm_graph(
+        Path::new("/usr/bin/false"),
+        Path::new("/tmp"),
+        "6.4.2",
+        &td.path().join("cache"),
+        None,
+        td.path(),
+        std::slice::from_ref(&pkg),
+        &[],
+        &[],
+        &[],
+        ApplePlatform::IosSimulator,
+        true,
+        false,
+    )
+    .expect("load_full_spm_graph must parse metal, docc, and dynamic products");
+
+    // 1. Implicit .metal discovery includes wave.metal and excludes Ignored/excluded.metal.
+    let shader_t = graph.targets.get("audiodynpkg::ShaderUI").unwrap();
+    let res_names: Vec<String> = shader_t
+        .resources
+        .iter()
+        .filter_map(|r| match r {
+            PbxResourceItem::BundleFile(p) => {
+                p.file_name().and_then(|s| s.to_str()).map(String::from)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(res_names, vec!["wave.metal"]);
+
+    // 2. .process("DocOnly.docc") skips DocOnly.md and demo.png while keeping DocOnly in
+    //    targets_with_declared_resources so an empty DocOnly_DocOnly.bundle is still emitted.
+    let doc_t = graph.targets.get("audiodynpkg::DocOnly").unwrap();
+    assert!(
+        doc_t.resources.is_empty(),
+        ".docc catalog contents must never be copied into runtime resources: {:?}",
+        doc_t.resources
+    );
+    assert!(
+        graph
+            .targets_with_declared_resources
+            .contains("audiodynpkg::DocOnly"),
+        "declared .docc resource rule must still record target in targets_with_declared_resources"
+    );
+    assert!(
+        !graph
+            .targets_with_declared_resources
+            .contains("audiodynpkg::ShaderUI"),
+        "target without declared resources: [...] must not be in targets_with_declared_resources"
+    );
+
+    // 3. Explicit type: .dynamic library recorded; default/automatic DocOnly is not.
+    let dyn_prod = graph
+        .resolve_product("ShaderUI", Some("audiodynpkg"))
+        .expect("ShaderUI product must resolve");
+    assert_eq!(dyn_prod.package_identity, "audiodynpkg");
+    assert_eq!(dyn_prod.name, "ShaderUI");
+    assert_eq!(dyn_prod.kind, SpmProductKind::Dynamic);
+    assert_eq!(dyn_prod.target_keys, vec!["audiodynpkg::ShaderUI"]);
+    let auto_prod = graph
+        .resolve_product("DocOnly", Some("audiodynpkg"))
+        .expect("DocOnly product must resolve");
+    assert_eq!(
+        auto_prod.kind,
+        SpmProductKind::Automatic,
+        "automatic library product must not be classified as dynamic"
+    );
+}
+
+#[test]
+fn select_active_package_swift_file_handles_large_manifests_shadowing_malformed_and_symlinks() {
+    use super::dump_package::{parse_swift_version_tuple, select_active_package_swift_file};
+
+    // 1. Strict swift version tuple parsing rejects malformed strings.
+    assert_eq!(parse_swift_version_tuple("5.9"), Some((5, 9, 0)));
+    assert_eq!(parse_swift_version_tuple("6.4.2"), Some((6, 4, 2)));
+    assert_eq!(parse_swift_version_tuple("5.abc"), None);
+    assert_eq!(parse_swift_version_tuple("5..9"), None);
+    assert_eq!(parse_swift_version_tuple("5.1.2.3"), None);
+    assert_eq!(parse_swift_version_tuple(""), None);
+
+    let td = tempfile::tempdir().unwrap();
+
+    // 2. Manifests larger than 16 KiB (e.g., firebase-ios-sdk / swift-nio) must still select the
+    //    active versioned manifest via prefix read instead of failing TooLarge.
+    let large_pkg = td.path().join("LargePkg");
+    fs::create_dir_all(&large_pkg).unwrap();
+    let pad = "// ".to_string() + &"x".repeat(20 * 1024) + "\n";
+    fs::write(
+        large_pkg.join("Package.swift"),
+        format!("// swift-tools-version: 5.1\n{pad}let package = Package(name: \"L\")\n"),
+    )
+    .unwrap();
+    let large_59 = large_pkg.join("Package@swift-5.9.swift");
+    fs::write(
+        &large_59,
+        format!("// swift-tools-version: 5.9\n{pad}let package = Package(name: \"L\")\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&large_pkg, "Apple Swift version 6.4.2"),
+        large_59,
+        ">16 KiB Package@swift-5.9.swift must be selected over >16 KiB Package.swift"
+    );
+
+    // 3. Exact SwiftPM 6.4.2 semantics: select the SINGLE highest filename tag <= current first,
+    //    then pick it whenever its `// swift-tools-version:` > base_ver (even if > current, so
+    //    SwiftPM's manifest error is preserved instead of silently falling back to another file).
+    let future_tv_pkg = td.path().join("FutureTvPkg");
+    fs::create_dir_all(&future_tv_pkg).unwrap();
+    fs::write(
+        future_tv_pkg.join("Package.swift"),
+        "// swift-tools-version: 5.9\nlet package = Package(name: \"F\")\n",
+    )
+    .unwrap();
+    let cand_62 = future_tv_pkg.join("Package@swift-6.2.swift");
+    fs::write(
+        &cand_62,
+        "// swift-tools-version: 6.2\nlet package = Package(name: \"F62\")\n",
+    )
+    .unwrap();
+    let cand_63_future = future_tv_pkg.join("Package@swift-6.3.swift");
+    fs::write(
+        &cand_63_future,
+        "// swift-tools-version: 6.5\nlet package = Package(name: \"F63\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&future_tv_pkg, "Apple Swift version 6.4.2"),
+        cand_63_future,
+        "highest tag <= current (6.3) with tools-version 6.5 > base 5.9 must be selected matching SwiftPM"
+    );
+
+    // When the single highest tag <= current has tools-version == base, SwiftPM falls back to
+    // Package.swift even if a lower-tagged file has a higher tools-version.
+    let same_tv_highest = td.path().join("SameTvHighest");
+    fs::create_dir_all(&same_tv_highest).unwrap();
+    let base_same = same_tv_highest.join("Package.swift");
+    fs::write(
+        &base_same,
+        "// swift-tools-version: 5.9\nlet package = Package(name: \"Base\")\n",
+    )
+    .unwrap();
+    fs::write(
+        same_tv_highest.join("Package@swift-6.2.swift"),
+        "// swift-tools-version: 6.2\nlet package = Package(name: \"P62\")\n",
+    )
+    .unwrap();
+    fs::write(
+        same_tv_highest.join("Package@swift-6.3.swift"),
+        "// swift-tools-version: 5.9\nlet package = Package(name: \"P63\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&same_tv_highest, "Apple Swift version 6.4.2"),
+        base_same,
+        "highest tag 6.3 with tools-version == base (5.9) must fall back to Package.swift matching SwiftPM"
+    );
+
+    // Specificity tie-break: Package@swift-6.2.0.swift beats Package@swift-6.2.swift.
+    let spec_pkg = td.path().join("SpecPkg");
+    fs::create_dir_all(&spec_pkg).unwrap();
+    fs::write(
+        spec_pkg.join("Package.swift"),
+        "// swift-tools-version: 5.9\nlet package = Package(name: \"Base\")\n",
+    )
+    .unwrap();
+    fs::write(
+        spec_pkg.join("Package@swift-6.2.swift"),
+        "// swift-tools-version: 6.2\nlet package = Package(name: \"P62\")\n",
+    )
+    .unwrap();
+    let cand_620 = spec_pkg.join("Package@swift-6.2.0.swift");
+    fs::write(
+        &cand_620,
+        "// swift-tools-version: 6.2\nlet package = Package(name: \"P620\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&spec_pkg, "Apple Swift version 6.4.2"),
+        cand_620,
+        "higher specificity Package@swift-6.2.0.swift must beat Package@swift-6.2.swift"
+    );
+
+    // 3b. Leading blank lines inside the 4 KiB prefix are skipped for both base and winner.
+    let blank_pkg = td.path().join("BlankLines");
+    fs::create_dir_all(&blank_pkg).unwrap();
+    fs::write(
+        blank_pkg.join("Package.swift"),
+        "\n   \n// swift-tools-version: 5.5\nlet package = Package(name: \"Base\")\n",
+    )
+    .unwrap();
+    let blank_59 = blank_pkg.join("Package@swift-5.9.swift");
+    fs::write(
+        &blank_59,
+        "\n\t\n// swift-tools-version: 5.9\nlet package = Package(name: \"Win\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&blank_pkg, "Apple Swift version 6.4.2"),
+        blank_59,
+        "leading blank lines before tools-version must be skipped"
+    );
+
+    // 3c. Omitted base `// swift-tools-version:` defaults to 3.1 (SwiftPM default).
+    let no_base_tv = td.path().join("NoBaseTv");
+    fs::create_dir_all(&no_base_tv).unwrap();
+    fs::write(
+        no_base_tv.join("Package.swift"),
+        "import PackageDescription\nlet package = Package(name: \"Base\")\n",
+    )
+    .unwrap();
+    let no_base_59 = no_base_tv.join("Package@swift-5.9.swift");
+    fs::write(
+        &no_base_59,
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Win\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&no_base_tv, "Apple Swift version 6.4.2"),
+        no_base_59,
+        "missing base tools-version defaults to 3.1 so 5.9 winner must be selected"
+    );
+
+    // 3d. Malformed or missing tools-version on winning candidate returns the winning file path
+    //     so downstream fails closed (matching SwiftPM, never silently hashing Package.swift).
+    let bad_win = td.path().join("MalformedWin");
+    fs::create_dir_all(&bad_win).unwrap();
+    fs::write(
+        bad_win.join("Package.swift"),
+        "// swift-tools-version: 5.9\nlet package = Package(name: \"Base\")\n",
+    )
+    .unwrap();
+    let bad_win_60 = bad_win.join("Package@swift-6.0.swift");
+    fs::write(
+        &bad_win_60,
+        "// swift-tools-version: nope\nlet package = Package(name: \"Bad\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&bad_win, "Apple Swift version 6.4.2"),
+        bad_win_60,
+        "malformed tools-version on winning candidate must return winner to fail closed"
+    );
+
+    // 3e. Swift 6.0+ leading license comments before `// swift-tools-version: >= 6.0` (H & I) vs
+    //     backward-incompatible comment-preceded `< 6.0` (G):
+    // H: `// Copyright` header + `// swift-tools-version: 6.0` (.dynamic) alongside `Package@swift-5.9.swift`.
+    let pkg_h = td.path().join("LicenseLine60");
+    fs::create_dir_all(pkg_h.join("Sources/Kit")).unwrap();
+    fs::write(
+        pkg_h.join("Sources/Kit/Kit.swift"),
+        "public struct Kit {}\n",
+    )
+    .unwrap();
+    let h_base = pkg_h.join("Package.swift");
+    fs::write(
+        &h_base,
+        "// Copyright © 2026 Example\n// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"H\", products: [.library(name: \"Kit\", type: .dynamic, targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_h.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"H59\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&pkg_h, "Apple Swift version 6.4.2"),
+        h_base,
+        "H: leading // Copyright before tools-version 6.0 must beat Package@swift-5.9.swift"
+    );
+    let h_conf = crate::pbxproj_build::parse_spm_package_manifest_confined(
+        &pkg_h,
+        td.path(),
+        None,
+        Some("Apple Swift version 6.4.2"),
+    )
+    .expect("H: confined parser must succeed on Swift 6.0 license-header manifest");
+    assert_eq!(h_conf.products[0].kind, SpmProductKind::Dynamic);
+
+    // I: nested `/* ... /* ... */ ... */` block comment + `// swift-tools-version: 6.0` alongside `Package@swift-5.9.swift`.
+    let pkg_i = td.path().join("LicenseBlock60");
+    fs::create_dir_all(pkg_i.join("Sources/Kit")).unwrap();
+    fs::write(
+        pkg_i.join("Sources/Kit/Kit.swift"),
+        "public struct Kit {}\n",
+    )
+    .unwrap();
+    let i_base = pkg_i.join("Package.swift");
+    fs::write(
+        &i_base,
+        "/* Copyright © 2026 /* nested */ block */\n// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"I\", products: [.library(name: \"Kit\", type: .dynamic, targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_i.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"I59\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&pkg_i, "Apple Swift version 6.4.2"),
+        i_base,
+        "I: leading nested block comment before tools-version 6.0 must beat Package@swift-5.9.swift"
+    );
+    let i_conf = crate::pbxproj_build::parse_spm_package_manifest_confined(
+        &pkg_i,
+        td.path(),
+        None,
+        Some("Apple Swift version 6.4.2"),
+    )
+    .expect("I: confined parser must succeed on Swift 6.0 nested-block-comment manifest");
+    assert_eq!(i_conf.products[0].kind, SpmProductKind::Dynamic);
+
+    // G: `// Copyright` header before `// swift-tools-version: 5.5` (< 6.0) is Malformed in SwiftPM
+    //    and fails closed in select_active_package_swift_file, declarative parser, and confined parser.
+    let g_src = "// Copyright 2026\n// swift-tools-version: 5.5\nimport PackageDescription\nlet package = Package(name: \"G\")\n";
+    assert_eq!(
+        super::sources::parse_manifest_tools_version(g_src),
+        super::sources::ManifestToolsVersion::Malformed
+    );
+    let pkg_g = td.path().join("LicenseLine55");
+    fs::create_dir_all(&pkg_g).unwrap();
+    let g_base = pkg_g.join("Package.swift");
+    fs::write(&g_base, g_src).unwrap();
+    fs::write(
+        pkg_g.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"G59\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        select_active_package_swift_file(&pkg_g, "Apple Swift version 6.4.2"),
+        g_base,
+        "G: comment-preceded tools-version 5.5 on base Package.swift must return Package.swift to fail closed"
+    );
+    assert!(
+        super::try_parse_declarative_package_swift(g_src, &pkg_g).is_none(),
+        "G: declarative parser must decline comment-preceded < 6.0 tools-version"
+    );
+    assert!(
+        crate::pbxproj_build::parse_spm_package_manifest_confined(
+            &pkg_g,
+            td.path(),
+            None,
+            Some("Apple Swift version 6.4.2"),
+        )
+        .is_err(),
+        "G: confined parser must fail closed on comment-preceded < 6.0 tools-version"
+    );
+
+    // 4. Symlinked manifest candidates are returned as-is (NEVER silently skipped to Package.swift)
+    //    so `read_package_manifest_bounded` fails closed instead of poisoning CAS keys while
+    //    `swift package dump-package` follows the symlink.
+    #[cfg(unix)]
+    {
+        let sym_pkg = td.path().join("SymPkg");
+        fs::create_dir_all(&sym_pkg).unwrap();
+        fs::write(
+            sym_pkg.join("Package.swift"),
+            "// swift-tools-version: 5.9\nlet package = Package(name: \"Sym\")\n",
+        )
+        .unwrap();
+        let outside = td.path().join("outside.swift");
+        fs::write(
+            &outside,
+            "// swift-tools-version: 6.4.2\nlet package = Package(name: \"Evil\")\n",
+        )
+        .unwrap();
+        let exact_sym = sym_pkg.join("Package@swift-6.4.2.swift");
+        std::os::unix::fs::symlink(&outside, &exact_sym).unwrap();
+        let picked = select_active_package_swift_file(&sym_pkg, "Apple Swift version 6.4.2");
+        assert_eq!(
+            picked, exact_sym,
+            "symlinked exact-match manifest must be returned so bounded reader fails closed"
+        );
+        assert!(
+            super::dump_package::read_package_manifest_bounded(&picked).is_err(),
+            "read_package_manifest_bounded must fail closed on symlinked manifest"
+        );
+
+        let sym_pkg2 = td.path().join("SymPkgStep2");
+        fs::create_dir_all(&sym_pkg2).unwrap();
+        fs::write(
+            sym_pkg2.join("Package.swift"),
+            "// swift-tools-version: 5.9\nlet package = Package(name: \"Sym2\")\n",
+        )
+        .unwrap();
+        let ver_sym = sym_pkg2.join("Package@swift-6.2.swift");
+        std::os::unix::fs::symlink(&outside, &ver_sym).unwrap();
+        let picked2 = select_active_package_swift_file(&sym_pkg2, "Apple Swift version 6.4.2");
+        assert_eq!(
+            picked2, ver_sym,
+            "symlinked step-2 manifest must be returned so bounded reader fails closed"
+        );
+        assert!(
+            super::dump_package::read_package_manifest_bounded(&picked2).is_err(),
+            "read_package_manifest_bounded must fail closed on step-2 symlinked manifest"
+        );
+    }
+}
+
+/// Real host `swift package dump-package` oracle verifying `select_active_package_swift_file`
+/// matches SwiftPM's exact versioned manifest selection across large (>16 KiB) manifests,
+/// highest-tag-with-base-tools-version fallback, specificity tie-breaks, and >current errors.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[test]
+fn select_active_package_swift_file_matches_real_swift_dump_package_oracle() {
+    use super::dump_package::{parse_swift_version_tuple, select_active_package_swift_file};
+
+    let tc = crate::direct_macos::probe_macos_direct_toolchain(ApplePlatform::IosSimulator, None)
+        .expect("oracle run needs a real Xcode toolchain");
+    let (maj, min, patch) =
+        parse_swift_version_tuple(&tc.swift_version).expect("host swift --version must parse");
+    let td = tempfile::tempdir().unwrap();
+
+    let run_dump = |pkg_dir: &Path| {
+        let mut cmd = std::process::Command::new(&tc.swift_bin);
+        cmd.args([
+            "package",
+            "--package-path",
+            &pkg_dir.display().to_string(),
+            "dump-package",
+        ])
+        .env("DEVELOPER_DIR", &tc.developer_dir);
+        xcloom_core::process_guard::output_within(
+            cmd,
+            std::time::Duration::from_secs(30),
+            true,
+            "swift package dump-package",
+        )
+        .unwrap()
+    };
+
+    let pad = "// ".to_string() + &"a".repeat(20 * 1024) + "\n";
+
+    // 1. >16 KiB Package@swift-5.9.swift (tv 5.9) vs >16 KiB Package.swift (tv 5.5).
+    let p_large = td.path().join("Large");
+    fs::create_dir_all(&p_large).unwrap();
+    fs::write(
+        p_large.join("Package.swift"),
+        format!("// swift-tools-version: 5.5\n{pad}import PackageDescription\nlet package = Package(name: \"BaseLarge\")\n"),
+    )
+    .unwrap();
+    let large_59 = p_large.join("Package@swift-5.9.swift");
+    fs::write(
+        &large_59,
+        format!("// swift-tools-version: 5.9\n{pad}import PackageDescription\nlet package = Package(name: \"Ver59Large\")\n"),
+    )
+    .unwrap();
+    let out1 = run_dump(&p_large);
+    assert!(out1.status.success());
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["name"].as_str(), Some("Ver59Large"));
+    assert_eq!(
+        select_active_package_swift_file(&p_large, &tc.swift_version),
+        large_59
+    );
+
+    // 2. Highest tag <= current with tv == base falls back to Package.swift even when lower tag > base.
+    let p_fallback = td.path().join("Fallback");
+    fs::create_dir_all(&p_fallback).unwrap();
+    let base_fb = p_fallback.join("Package.swift");
+    fs::write(
+        &base_fb,
+        "// swift-tools-version: 5.7\nimport PackageDescription\nlet package = Package(name: \"BaseFb\")\n",
+    )
+    .unwrap();
+    fs::write(
+        p_fallback.join("Package@swift-5.8.swift"),
+        "// swift-tools-version: 5.8\nimport PackageDescription\nlet package = Package(name: \"P58\")\n",
+    )
+    .unwrap();
+    fs::write(
+        p_fallback.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.7\nimport PackageDescription\nlet package = Package(name: \"P59\")\n",
+    )
+    .unwrap();
+    let out2 = run_dump(&p_fallback);
+    assert!(out2.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["name"].as_str(), Some("BaseFb"));
+    assert_eq!(
+        select_active_package_swift_file(&p_fallback, &tc.swift_version),
+        base_fb
+    );
+
+    // 3. Distinct higher patch tag (5.9.1 beats 5.9).
+    let p_spec = td.path().join("Spec");
+    fs::create_dir_all(&p_spec).unwrap();
+    fs::write(
+        p_spec.join("Package.swift"),
+        "// swift-tools-version: 5.7\nimport PackageDescription\nlet package = Package(name: \"BaseSpec\")\n",
+    )
+    .unwrap();
+    fs::write(
+        p_spec.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"P59\")\n",
+    )
+    .unwrap();
+    let p591 = p_spec.join("Package@swift-5.9.1.swift");
+    fs::write(
+        &p591,
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"P591\")\n",
+    )
+    .unwrap();
+    let out3 = run_dump(&p_spec);
+    assert!(out3.status.success());
+    let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(j3["name"].as_str(), Some("P591"));
+    assert_eq!(
+        select_active_package_swift_file(&p_spec, &tc.swift_version),
+        p591
+    );
+
+    // 4. Highest tag <= current declaring tools-version > current errors in SwiftPM AND is selected
+    //    by `select_active_package_swift_file` (not silently skipped).
+    let p_future = td.path().join("FutureTv");
+    fs::create_dir_all(&p_future).unwrap();
+    fs::write(
+        p_future.join("Package.swift"),
+        "// swift-tools-version: 5.7\nimport PackageDescription\nlet package = Package(name: \"BaseFut\")\n",
+    )
+    .unwrap();
+    let fut_cand = p_future.join("Package@swift-5.9.swift");
+    fs::write(
+        &fut_cand,
+        format!(
+            "// swift-tools-version: {}.0\nimport PackageDescription\nlet package = Package(name: \"FutureErr\")\n",
+            maj + 2
+        ),
+    )
+    .unwrap();
+    let out4 = run_dump(&p_future);
+    assert!(
+        !out4.status.success(),
+        "real swift package dump-package must reject candidate whose tools-version exceeds host Swift"
+    );
+    assert_eq!(
+        select_active_package_swift_file(&p_future, &tc.swift_version),
+        fut_cand
+    );
+
+    // 5. Exact major.minor.patch match wins unconditionally.
+    let p_exact = td.path().join("Exact");
+    fs::create_dir_all(&p_exact).unwrap();
+    fs::write(
+        p_exact.join("Package.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"BaseExact\")\n",
+    )
+    .unwrap();
+    let exact_cand = p_exact.join(format!("Package@swift-{maj}.{min}.{patch}.swift"));
+    fs::write(
+        &exact_cand,
+        "// swift-tools-version: 5.7\nimport PackageDescription\nlet package = Package(name: \"ExactHit\")\n",
+    )
+    .unwrap();
+    let out5 = run_dump(&p_exact);
+    assert!(out5.status.success());
+    let j5: serde_json::Value = serde_json::from_slice(&out5.stdout).unwrap();
+    assert_eq!(j5["name"].as_str(), Some("ExactHit"));
+    assert_eq!(
+        select_active_package_swift_file(&p_exact, &tc.swift_version),
+        exact_cand
+    );
+
+    // 6. Leading blank lines before `// swift-tools-version:` are skipped for both base & winner.
+    let p_blank = td.path().join("LeadingBlank");
+    fs::create_dir_all(&p_blank).unwrap();
+    fs::write(
+        p_blank.join("Package.swift"),
+        "\n   \n// swift-tools-version: 5.5\nimport PackageDescription\nlet package = Package(name: \"BaseBlank\")\n",
+    )
+    .unwrap();
+    let blank_win = p_blank.join("Package@swift-5.9.swift");
+    fs::write(
+        &blank_win,
+        "\n  \n// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"WinBlank\")\n",
+    )
+    .unwrap();
+    let out6 = run_dump(&p_blank);
+    assert!(out6.status.success());
+    let j6: serde_json::Value = serde_json::from_slice(&out6.stdout).unwrap();
+    assert_eq!(j6["name"].as_str(), Some("WinBlank"));
+    assert_eq!(
+        select_active_package_swift_file(&p_blank, &tc.swift_version),
+        blank_win
+    );
+
+    // 7. Missing tools-version in base Package.swift defaults to 3.1 -> selects 5.9 winner.
+    let p_nobase = td.path().join("NoBaseTv");
+    fs::create_dir_all(&p_nobase).unwrap();
+    fs::write(
+        p_nobase.join("Package.swift"),
+        "import PackageDescription\nlet package = Package(name: \"BaseNoTv\")\n",
+    )
+    .unwrap();
+    let nobase_win = p_nobase.join("Package@swift-5.9.swift");
+    fs::write(
+        &nobase_win,
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"WinNoBaseTv\")\n",
+    )
+    .unwrap();
+    let out7 = run_dump(&p_nobase);
+    assert!(out7.status.success());
+    let j7: serde_json::Value = serde_json::from_slice(&out7.stdout).unwrap();
+    assert_eq!(j7["name"].as_str(), Some("WinNoBaseTv"));
+    assert_eq!(
+        select_active_package_swift_file(&p_nobase, &tc.swift_version),
+        nobase_win
+    );
+
+    // 8. Malformed tools-version on winning candidate fails in SwiftPM AND is returned by
+    //    `select_active_package_swift_file` (never silently falling back to Package.swift).
+    let p_badwin = td.path().join("MalformedWin");
+    fs::create_dir_all(&p_badwin).unwrap();
+    fs::write(
+        p_badwin.join("Package.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"BaseOk\")\n",
+    )
+    .unwrap();
+    let bad_win = p_badwin.join("Package@swift-6.0.swift");
+    fs::write(
+        &bad_win,
+        "\n// swift-tools-version: nope\nimport PackageDescription\nlet package = Package(name: \"BadWin\")\n",
+    )
+    .unwrap();
+    let out8 = run_dump(&p_badwin);
+    assert!(
+        !out8.status.success(),
+        "real swift package dump-package must fail on malformed winning Package@swift-6.0.swift"
+    );
+    assert_eq!(
+        select_active_package_swift_file(&p_badwin, &tc.swift_version),
+        bad_win
+    );
+
+    // 9. Backward-compat Package@swift-5.7.swift (automatic) beside Package.swift (tools 5.9,
+    //    type: .dynamic): BOTH real `dump-package` AND `parse_spm_package_manifest_confined`
+    //    must select Package.swift and classify `Kit` as SpmProductKind::Dynamic.
+    let p_compat = td.path().join("CompatDyn");
+    fs::create_dir_all(p_compat.join("Sources/Kit")).unwrap();
+    fs::write(
+        p_compat.join("Sources/Kit/Kit.swift"),
+        "public struct Kit {}\n",
+    )
+    .unwrap();
+    let compat_base = p_compat.join("Package.swift");
+    fs::write(
+        &compat_base,
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"CompatDyn\", products: [.library(name: \"Kit\", type: .dynamic, targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    fs::write(
+        p_compat.join("Package@swift-5.7.swift"),
+        "// swift-tools-version: 5.7\nimport PackageDescription\nlet package = Package(name: \"CompatDyn57\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    let out9 = run_dump(&p_compat);
+    assert!(out9.status.success());
+    let j9: serde_json::Value = serde_json::from_slice(&out9.stdout).unwrap();
+    assert_eq!(j9["name"].as_str(), Some("CompatDyn"));
+    assert_eq!(
+        j9["products"][0]["type"]["library"][0].as_str(),
+        Some("dynamic")
+    );
+    assert_eq!(
+        select_active_package_swift_file(&p_compat, &tc.swift_version),
+        compat_base
+    );
+    let confined = crate::pbxproj_build::parse_spm_package_manifest_confined(
+        &p_compat,
+        td.path(),
+        None,
+        Some(&tc.swift_version),
+    )
+    .expect("confined parser must parse CompatDyn");
+    assert_eq!(confined.package_name, "CompatDyn");
+    assert_eq!(confined.products[0].kind, SpmProductKind::Dynamic);
+
+    // 10. Fixture H: leading `// Copyright` comment before `// swift-tools-version: 6.0` (.dynamic)
+    //     alongside `Package@swift-5.9.swift` (automatic).
+    let p_h = td.path().join("OracleH");
+    fs::create_dir_all(p_h.join("Sources/Kit")).unwrap();
+    fs::write(p_h.join("Sources/Kit/Kit.swift"), "public struct Kit {}\n").unwrap();
+    let h_base = p_h.join("Package.swift");
+    fs::write(
+        &h_base,
+        "// Copyright © 2026 Example\n// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"OracleH60\", products: [.library(name: \"Kit\", type: .dynamic, targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    fs::write(
+        p_h.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"OracleH59\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    let out10 = run_dump(&p_h);
+    assert!(out10.status.success());
+    let j10: serde_json::Value = serde_json::from_slice(&out10.stdout).unwrap();
+    assert_eq!(j10["name"].as_str(), Some("OracleH60"));
+    assert_eq!(
+        select_active_package_swift_file(&p_h, &tc.swift_version),
+        h_base
+    );
+    let h_conf = crate::pbxproj_build::parse_spm_package_manifest_confined(
+        &p_h,
+        td.path(),
+        None,
+        Some(&tc.swift_version),
+    )
+    .unwrap();
+    assert_eq!(h_conf.products[0].kind, SpmProductKind::Dynamic);
+
+    // 11. Fixture I: leading nested `/* ... /* ... */ ... */` block comment before
+    //     `// swift-tools-version: 6.0` alongside `Package@swift-5.9.swift`.
+    let p_i = td.path().join("OracleI");
+    fs::create_dir_all(p_i.join("Sources/Kit")).unwrap();
+    fs::write(p_i.join("Sources/Kit/Kit.swift"), "public struct Kit {}\n").unwrap();
+    let i_base = p_i.join("Package.swift");
+    fs::write(
+        &i_base,
+        "/* Copyright © 2026 /* nested */ comment */\n// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"OracleI60\", products: [.library(name: \"Kit\", type: .dynamic, targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    fs::write(
+        p_i.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"OracleI59\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n",
+    )
+    .unwrap();
+    let out11 = run_dump(&p_i);
+    assert!(out11.status.success());
+    let j11: serde_json::Value = serde_json::from_slice(&out11.stdout).unwrap();
+    assert_eq!(j11["name"].as_str(), Some("OracleI60"));
+    assert_eq!(
+        select_active_package_swift_file(&p_i, &tc.swift_version),
+        i_base
+    );
+
+    // 12. Fixture G: leading `// Copyright` before `// swift-tools-version: 5.5` (< 6.0) fails
+    //     in real SwiftPM AND fails closed in our selector + confined parser.
+    let p_g = td.path().join("OracleG");
+    fs::create_dir_all(&p_g).unwrap();
+    let g_base = p_g.join("Package.swift");
+    fs::write(
+        &g_base,
+        "// Copyright 2026\n// swift-tools-version: 5.5\nimport PackageDescription\nlet package = Package(name: \"OracleG55\")\n",
+    )
+    .unwrap();
+    fs::write(
+        p_g.join("Package@swift-5.9.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"OracleG59\")\n",
+    )
+    .unwrap();
+    let out12 = run_dump(&p_g);
+    assert!(
+        !out12.status.success(),
+        "real swift package dump-package must reject comment-preceded tools-version 5.5"
+    );
+    assert_eq!(
+        select_active_package_swift_file(&p_g, &tc.swift_version),
+        g_base
+    );
+    assert!(crate::pbxproj_build::parse_spm_package_manifest_confined(
+        &p_g,
+        td.path(),
+        None,
+        Some(&tc.swift_version),
+    )
+    .is_err());
+
+    // 13. Winning `Package@swift-6.0.swift` omitting `// swift-tools-version:` fails in real
+    //     SwiftPM (defaults to unsupported 3.1.0) AND is returned by our selector (not skipped).
+    let p_misswin = td.path().join("OracleMissingWin");
+    fs::create_dir_all(&p_misswin).unwrap();
+    fs::write(
+        p_misswin.join("Package.swift"),
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Base59\")\n",
+    )
+    .unwrap();
+    let miss_win = p_misswin.join("Package@swift-6.0.swift");
+    fs::write(
+        &miss_win,
+        "import PackageDescription\nlet package = Package(name: \"WinNoTv\")\n",
+    )
+    .unwrap();
+    let out13 = run_dump(&p_misswin);
+    assert!(
+        !out13.status.success(),
+        "real swift package dump-package must fail on winning Package@swift-6.0.swift omitting tools-version"
+    );
+    assert_eq!(
+        select_active_package_swift_file(&p_misswin, &tc.swift_version),
+        miss_win
+    );
+}
+
+#[test]
+fn spm_graph_rejects_path_traversal_product_name() {
+    assert!(validate_single_path_component("../evil", "product").is_err());
+    assert!(validate_single_path_component("a/b", "product").is_err());
+    assert!(validate_single_path_component("..", "product").is_err());
+    assert!(validate_single_path_component(".", "product").is_err());
+    assert!(validate_single_path_component("", "product").is_err());
+    assert!(validate_single_path_component("GoodKit", "product").is_ok());
+
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("EvilPkg");
+    fs::create_dir_all(pkg.join("Sources/Evil")).unwrap();
+    fs::write(pkg.join("Sources/Evil/E.swift"), "public struct E {}\n").unwrap();
+    fs::write(
+        pkg.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "EvilPkg",
+    products: [
+        .library(name: "../evil", type: .dynamic, targets: ["Evil"]),
+    ],
+    targets: [
+        .target(name: "Evil"),
+    ]
+)
+"#,
+    )
+    .unwrap();
+
+    let err = load_full_spm_graph(
+        Path::new("/usr/bin/false"),
+        Path::new("/tmp"),
+        "6.4.2",
+        &td.path().join("cache"),
+        None,
+        td.path(),
+        std::slice::from_ref(&pkg),
+        &[],
+        &[],
+        &[],
+        ApplePlatform::IosSimulator,
+        true,
+        false,
+    )
+    .expect_err("path-traversal SwiftPM product name must be rejected fail-closed");
+    assert!(
+        err.to_string().contains("../evil") || err.to_string().contains("single path component"),
+        "unexpected error: {err}"
+    );
 }

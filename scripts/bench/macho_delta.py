@@ -100,7 +100,9 @@ def main():
     old = open(a.old, "rb").read()
     new = open(a.new, "rb").read()
     lvl = ["--ultra", f"-{a.level}"] if a.level > 19 else [f"-{a.level}"]
-    # --long must cover OLD + NEW; zstd caps the window log at 31.
+    # In zstd CLI --patch-from mode, zstd sizes the compression frame window from the input,
+    # while --long=N sets the CLI memory/decode window limit (and mmap-vs-malloc threshold);
+    # sizing --long to cover OLD + NEW (capped at 31) avoids Decoding error (36).
     window_log = max(27, min(31, (len(old) + len(new)).bit_length()))
 
     fc_old = list(fastcdc_chunks(old))

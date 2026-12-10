@@ -1,0 +1,17 @@
+{
+  "name": "VendorPod",
+  "version": "1.0.0",
+  "summary": "Vendored XCFramework pod fixture.",
+  "homepage": "https://example.invalid/VendorPod",
+  "license": {
+    "type": "MIT"
+  },
+  "authors": "XCLoom Fixture",
+  "source": {
+    "path": "."
+  },
+  "platforms": {
+    "ios": "17.0"
+  },
+  "vendored_frameworks": "VendorSDK.xcframework"
+}

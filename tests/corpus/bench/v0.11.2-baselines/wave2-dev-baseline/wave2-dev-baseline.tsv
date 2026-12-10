@@ -1,0 +1,13 @@
+id	github_slug	commit	build_source	entry_point_kind	defines_main	lc_main	restrict	mh_exec_hdr	nsget_mach_hdr	dyld_img_hdr	assets_car	assets_car_bytes	lproj_count	storyboardc_count	nib_count	momd_count	sks_count	spm_bundle_count	nested_appex_count	minos_orig	minos_dev	dev_strip_ok	dev_codesign_ok	cgbi_probe_badged
+amperfy	BLeeEZ/amperfy	dd74c681e812	xcodebuild	uikit_swift_@main_appdelegate	true	true	false	false	false	false	true	97860056	1	2	21	2	0	1	0	26.0	26.0	true	true	2
+anishelf	samuelhe52/AniShelf	4de48e8bb524	direct	swiftui_@main	true	true	false	false	false	false	true	16327128	3	0	0	0	0	0	2	26.0	26.0	true	true	2
+audiokit-cookbook	AudioKit/Cookbook	c37d41daedf1	direct	swiftui_@main	true	true	false	false	false	false	true	2659488	1	1	0	0	0	6	0	16.6	17.0	true	true	2
+flappy-fly-bird	eleev/flappy-fly-bird	488f4ec23d91	xcodebuild	uikit_appdelegate	true	true	false	false	false	false	true	1089016	1	2	0	0	19	0	0	15.0	17.0	true	true	2
+flex	Flipboard/FLEX	dac6130e0c7a	xcodebuild	uikit_scenedelegate	true	true	false	false	false	true	false	0	1	1	0	0	0	0	0	15.0	17.0	true	true	
+icysky	Dimillian/IcySky	03560c6a3027	direct	swiftui_@main	true	true	false	false	false	false	true	1711288	0	0	0	0	0	1	0	26.0	26.0	true	true	2
+pathtracker	lxyeternal/PathTracker	2c6cffd3c0a3	direct	swiftui_@main	true	true	false	false	false	false	true	2387712	4	0	0	0	0	0	1	26.0	26.0	true	true	2
+pocketdex	brillcp/PocketDex	c2e77c41ca9f	direct	swiftui_@main	true	true	false	false	false	false	true	4819688	0	0	0	0	0	1	0	26.0	26.0	true	true	2
+runestone	simonbs/Runestone	7a6d485f2a27	direct	uikit_swift_@main_appdelegate	true	true	false	false	false	false	true	80208	0	0	0	0	0	7	0	15.2	17.0	true	true	2
+unwrap	twostraws/Unwrap	f5fdfcd31bd9	direct	swiftui_@main	true	true	false	false	false	false	true	14802696	0	0	0	0	0	0	0	27.0	27.0	true	true	2
+whisperkit	argmaxinc/WhisperKit	9f99b5cb6a90	direct	swiftui_@main	true	true	false	false	false	false	true	72960	0	0	0	0	0	0	0	17.0	17.0	true	true	2
+yattee	yattee/yattee	10ea2798eee4	direct	swiftui_@main	true	true	false	false	false	true	true	6901032	1	0	0	0	0	0	1	18.0	18.0	true	true	

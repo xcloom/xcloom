@@ -100,6 +100,44 @@ pub struct PerfAuditAppUpload {
     pub ms: u64,
 }
 
+/// One target the Direct engine built a slower way than its fast path, and why.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DirectFallback {
+    pub target: String,
+    pub category: DirectFallbackCategory,
+    pub reason: String,
+}
+
+/// The fast path a [`DirectFallback`] left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectFallbackCategory {
+    /// A Swift target compiled with the implicit module cache after explicit-module planning
+    /// failed (`XCLOOM_DIRECT_EXPLICIT_MODULES=1`, experimental).
+    ExplicitModules,
+    /// A SwiftPM macro built with `swift build` instead of the direct host compiler.
+    HostMacro,
+    /// A dependency target built by `xcodebuild` (Layer 2 hybrid delegation).
+    DelegatedTarget,
+}
+
+impl DirectFallbackCategory {
+    pub const ALL: [Self; 3] = [
+        Self::ExplicitModules,
+        Self::HostMacro,
+        Self::DelegatedTarget,
+    ];
+
+    /// The name-free code [`PerfAudit::finalize`] records for this category.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ExplicitModules => "explicit_modules_fallback",
+            Self::HostMacro => "host_macro_fallback",
+            Self::DelegatedTarget => "delegated_target_fallback",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerfAudit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +159,12 @@ pub struct PerfAudit {
     /// read. The cluster adds the old key back for the control plane (`finish_perf_audit`).
     #[serde(default, alias = "silly_fallbacks")]
     pub fallbacks: Vec<String>,
+    /// This build run's Direct engine fallbacks with target and reason, which the local build
+    /// report prints as its `fallbacks` array. Not serialized: `perf_audit` leaves the machine
+    /// (control plane, observability) and these name tenant targets and carry raw tool errors;
+    /// [`Self::finalize`] records one name-free code per category in `fallbacks` instead.
+    #[serde(skip)]
+    pub direct_fallbacks: Vec<DirectFallback>,
 }
 
 impl PerfAuditPcm {
@@ -169,9 +213,17 @@ impl PerfAuditPcm {
 }
 
 impl PerfAudit {
-    /// Recompute `fallbacks` from the measured sections (sorted, de-duplicated).
+    /// Recompute `fallbacks` from the measured sections (sorted, de-duplicated). Direct
+    /// fallback codes already in `fallbacks` are kept: `direct_fallbacks` is not serialized, so
+    /// a record read back from JSON (the cluster's `finish_perf_audit` merges the worker's
+    /// record) has only the codes an earlier `finalize` wrote.
     pub fn finalize(&mut self) {
-        let mut codes: BTreeSet<String> = BTreeSet::new();
+        let mut codes: BTreeSet<String> = self
+            .fallbacks
+            .iter()
+            .filter(|c| DirectFallbackCategory::ALL.iter().any(|d| d.code() == *c))
+            .cloned()
+            .collect();
         if let Some(ref pcm) = self.pcm {
             if pcm.outcome == "miss" || pcm.outcome == "disabled" {
                 let reason = pcm.reason.as_deref().unwrap_or("unknown");
@@ -206,6 +258,9 @@ impl PerfAudit {
             let reason = up.reason.as_deref().unwrap_or("unknown");
             codes.insert(format!("app_tree_upload_failed:{reason}"));
         }
+        for f in &self.direct_fallbacks {
+            codes.insert(f.category.code().to_string());
+        }
         self.fallbacks = codes.into_iter().collect();
     }
 
@@ -217,6 +272,7 @@ impl PerfAudit {
             && self.spm.is_none()
             && self.cas.is_none()
             && self.app_upload.is_none()
+            && self.direct_fallbacks.is_empty()
     }
 }
 
@@ -325,6 +381,66 @@ mod tests {
         quiet.finalize();
         assert!(quiet.fallbacks.is_empty());
         assert!(PerfAudit::default().is_empty());
+    }
+
+    /// A-2: Direct fallbacks add one name-free code per category, and the serialized record
+    /// (which leaves the machine) carries neither the target names nor the reasons.
+    #[test]
+    fn direct_fallbacks_add_codes_but_never_serialize_names_or_reasons() {
+        let fb = |target: &str, category, reason: &str| DirectFallback {
+            target: target.into(),
+            category,
+            reason: reason.into(),
+        };
+        let mut a = PerfAudit {
+            direct_fallbacks: vec![
+                fb(
+                    "SecretMacros",
+                    DirectFallbackCategory::HostMacro,
+                    "/Users/x/repo: boom",
+                ),
+                fb("OtherMacros", DirectFallbackCategory::HostMacro, "probe"),
+                fb(
+                    "LegacyKit",
+                    DirectFallbackCategory::DelegatedTarget,
+                    "[build-rule] x",
+                ),
+                fb(
+                    "App",
+                    DirectFallbackCategory::ExplicitModules,
+                    "scan failed",
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(!a.is_empty());
+        a.finalize();
+        assert_eq!(
+            a.fallbacks,
+            [
+                "delegated_target_fallback",
+                "explicit_modules_fallback",
+                "host_macro_fallback"
+            ]
+        );
+        let json = serde_json::to_string(&a).unwrap();
+        for leaked in [
+            "SecretMacros",
+            "LegacyKit",
+            "/Users/x",
+            "direct_fallbacks",
+            "scan failed",
+        ] {
+            assert!(!json.contains(leaked), "{leaked} in {json}");
+        }
+        let mut back: PerfAudit = serde_json::from_str(&json).unwrap();
+        assert!(back.direct_fallbacks.is_empty());
+        assert_eq!(back.fallbacks, a.fallbacks);
+        // Finalizing the read-back record again (the cluster does) keeps the Direct codes, but
+        // not codes the measured sections no longer produce.
+        back.fallbacks.push("dispatch_poll_mode".into());
+        back.finalize();
+        assert_eq!(back.fallbacks, a.fallbacks);
     }
 
     #[test]

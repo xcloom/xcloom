@@ -17,6 +17,21 @@ public struct XCLoomStoredBranch: Equatable, Sendable {
     public let displayName: String
     public let commit: String?
     public let savedAt: Date?
+    public let dylibSha256: String
+
+    public init(
+        id: String,
+        displayName: String,
+        commit: String?,
+        savedAt: Date?,
+        dylibSha256: String = ""
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.commit = commit
+        self.savedAt = savedAt
+        self.dylibSha256 = dylibSha256
+    }
 }
 
 public enum XCLoomBranchSwitchOutcome: Equatable, Sendable {
@@ -467,7 +482,8 @@ enum XCLoomBranchStore {
                 id: meta.branchId,
                 displayName: meta.displayName,
                 commit: meta.commit,
-                savedAt: parseIso8601(meta.savedAt)
+                savedAt: parseIso8601(meta.savedAt),
+                dylibSha256: meta.dylibSha256
             ))
         }
         return out.sorted {
@@ -872,6 +888,12 @@ extension XCLoomHotAgent {
     /// Branches stored under `Library/XCLoomBranches/` (baseline excluded), newest first.
     public func storedBranches() -> [XCLoomStoredBranch] {
         XCLoomBranchStore.list()
+    }
+
+    /// True when the linked binary includes the reversible C branch runtime (`xcloom_branch_switch`),
+    /// allowing in-process unloading back to `"baseline"`.
+    public var supportsReversibleBranchSwitch: Bool {
+        XCLoomBranchRuntimeCall.isAvailable
     }
 
     /// Switch to a stored branch, or to `"baseline"`.

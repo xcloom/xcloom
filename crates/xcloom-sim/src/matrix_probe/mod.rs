@@ -20,8 +20,10 @@ pub use compact_device::{
     CompactSimulatorInfo, SimRuntimeInfo, COMPACT_DEVICE_TYPES, COMPACT_SIMULATOR_NAME,
 };
 pub use sweep::{
-    plan_cell_captures, run_matrix_sweep, MatrixCapturePolicy, MatrixSweep, MatrixSweepOptions,
-    MatrixWindowGeometry, DEFAULT_MATRIX_SETTLE_MS, MATRIX_SETTLE_QUIET_MS,
+    group_matrix_cells_by_content_size, matrix_dynamic_type_to_simctl_content_size,
+    matrix_dynamic_type_to_uikit_category, plan_cell_captures, run_matrix_sweep,
+    simctl_content_size_to_uikit_category, MatrixCapturePolicy, MatrixSweep, MatrixSweepOptions,
+    MatrixWindowGeometry, SimContentSizeGuard, DEFAULT_MATRIX_SETTLE_MS, MATRIX_SETTLE_QUIET_MS,
 };
 
 use crate::runtime_launch::CompiledSimDylib;
@@ -579,12 +581,24 @@ impl MatrixProbeClient {
         })
     }
 
+    fn cell_payload_json(cell: &MatrixCellSpec) -> Value {
+        let mut v = serde_json::to_value(cell).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "content_size_category".into(),
+                json!(matrix_dynamic_type_to_uikit_category(&cell.dynamic_type)),
+            );
+        }
+        v
+    }
+
     /// Offscreen sweep: every cell rendered in-process inside one run-loop turn.
     pub async fn capture_matrix(
         &self,
         cells: &[MatrixCellSpec],
     ) -> Result<Vec<MatrixRawCellCapture>> {
-        let payload = json!({ "cells": cells });
+        let wire_cells: Vec<Value> = cells.iter().map(Self::cell_payload_json).collect();
+        let payload = json!({ "cells": wire_cells });
         let val = self
             .post_ok("/matrix_capture", &payload, "matrix_capture")
             .await?;
@@ -615,7 +629,11 @@ impl MatrixProbeClient {
     /// Apply one cell to the live window and let Core Animation commit it (screen sweep step 1).
     pub async fn apply_cell(&self, cell: &MatrixCellSpec) -> Result<MatrixApplyReceipt> {
         let val = self
-            .post_ok("/matrix_apply", &json!({ "cell": cell }), "matrix_apply")
+            .post_ok(
+                "/matrix_apply",
+                &json!({ "cell": Self::cell_payload_json(cell) }),
+                "matrix_apply",
+            )
             .await?;
         serde_json::from_value(val).context("decoding /matrix_apply receipt")
     }
@@ -642,7 +660,11 @@ impl MatrixProbeClient {
         settled: bool,
     ) -> Result<(MatrixRawCellCapture, Vec<crate::text_ocr::ScreenText>)> {
         let val = self
-            .post_ok("/matrix_audit", &json!({ "cell": cell }), "matrix_audit")
+            .post_ok(
+                "/matrix_audit",
+                &json!({ "cell": Self::cell_payload_json(cell) }),
+                "matrix_audit",
+            )
             .await?;
         let ocr_texts: Vec<crate::text_ocr::ScreenText> = val
             .get("ocr_texts")

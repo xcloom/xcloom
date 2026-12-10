@@ -18,10 +18,11 @@ use xcloom_sign::{
     discover_local_keychain_signing_plan_for_channel, format_keychain_fallback_notice,
     is_keychain_fallback_disabled_by_env, is_macos_default_keychain_locked,
     load_profiles_with_paths, probe_macos_keychain_codesigning_identities,
-    probe_macos_keychain_dev_identities, sign_app_tree_pure,
+    probe_macos_keychain_dev_identities, read_bundle_embedded_entitlements, sign_app_tree_pure,
     sign_app_tree_with_macos_codesign_with_extensions, sign_macho_file_with_macos_codesign,
-    verify_signature_pure, LocalKeychainIdentity, LocalKeychainMatch, ProfileChannel,
-    ProvisioningProfileMeta, SigningMaterial,
+    signed_entitlements_for, verify_signature_pure, BundleEntitlementsInput, EntitlementsPolicy,
+    LocalKeychainIdentity, LocalKeychainMatch, ProfileChannel, ProvisioningProfileMeta,
+    SigningMaterial,
 };
 
 /// Resolved physical-device hot-patch signing backend for `xcloom dev --device physical|tunnel`.
@@ -149,8 +150,7 @@ pub(crate) fn resolve_dev_device_signing_with_prov_dir(
         )?);
     }
 
-    let prov_dir = prov_dir_override
-        .map(Path::to_path_buf)
+    let prov_dir = xcloom_asc::resolve_provisioning_cache_dir(prov_dir_override)
         .unwrap_or_else(default_provisioning_cache_dir);
     let team_hint = resolve_team_hint(args, vcfg);
     if let Some(mat) = try_load_partitioned_dev_signing(&prov_dir, team_hint.as_deref()) {
@@ -355,7 +355,8 @@ pub(crate) fn is_local_keychain_ios_fallback_candidate(team_hint: &str) -> bool 
     {
         return false;
     }
-    let prov_dir = default_provisioning_cache_dir();
+    let prov_dir = xcloom_asc::resolve_provisioning_cache_dir(None)
+        .unwrap_or_else(default_provisioning_cache_dir);
     let team_opt = (!team_hint.trim().is_empty()).then_some(team_hint.trim());
     if try_load_partitioned_dev_signing(&prov_dir, team_opt).is_some() {
         return false;
@@ -402,15 +403,19 @@ pub(crate) fn sign_physical_app_if_needed(
         return Ok(None);
     }
 
-    let prov_cache = default_provisioning_cache_dir();
+    let prov_cache = xcloom_asc::resolve_provisioning_cache_dir(None)
+        .unwrap_or_else(default_provisioning_cache_dir);
     let team_opt = (!team_hint.trim().is_empty()).then_some(team_hint.trim());
     let udid_opt = device_udid.map(str::trim).filter(|s| !s.is_empty());
     if prov_cache.is_dir() && !bundle_id.trim().is_empty() {
+        let mut bundles = vec![(app_path.to_path_buf(), bundle_id.trim().to_string())];
+        bundles.extend(xcloom_pack::ota::nested_bundles::collect_nested_bundles_strict(app_path)?);
+        let bundle_ids: Vec<String> = bundles.iter().map(|(_, bid)| bid.clone()).collect();
         let req = xcloom_asc::LocalSigningResolveRequest {
             cache_root: prov_cache.clone(),
             team_id: team_opt.map(String::from),
             channel: ProfileChannel::Development,
-            bundle_ids: vec![bundle_id.to_string()],
+            bundle_ids,
             required_device_udid: udid_opt.map(String::from),
             entitlements_by_bundle_id: BTreeMap::new(),
             require_refresh_margin: false,
@@ -420,14 +425,30 @@ pub(crate) fn sign_physical_app_if_needed(
         if let Ok(res) = xcloom_asc::resolve_local_signing_bundle(&req)
             && let Ok(mat) = res.load_signing_material(None)
         {
-            let pm = ProvisioningProfileMeta::from_file(&res.primary_profile_path)?;
-            fs::write(&embedded, &pm.raw_bytes)
-                .with_context(|| format!("embedding cached profile into {}", embedded.display()))?;
             let mut ent_map = BTreeMap::new();
-            ent_map.insert(
-                app_path.to_path_buf(),
-                pm.synthesized_entitlements(&res.team_id, bundle_id),
-            );
+            for (bpath, bid) in &bundles {
+                let pm = res
+                    .profiles_by_bundle_id
+                    .get(bid)
+                    .map(|m| &m.meta)
+                    .with_context(|| format!("missing cached profile for bundle '{bid}'"))?;
+                let b_embedded = bpath.join("embedded.mobileprovision");
+                fs::write(&b_embedded, &pm.raw_bytes).with_context(|| {
+                    format!("embedding cached profile into {}", b_embedded.display())
+                })?;
+                let compiled = read_bundle_embedded_entitlements(bpath);
+                let decided = signed_entitlements_for(&BundleEntitlementsInput {
+                    compiled: &compiled,
+                    profile: Some(pm),
+                    policy: EntitlementsPolicy::Auto,
+                    bundle_id_suffix: "",
+                    team_id: &res.team_id,
+                    bundle_id: bid,
+                    root_rename: None,
+                    is_macos: false,
+                });
+                ent_map.insert(bpath.clone(), decided.signed);
+            }
             sign_app_tree_pure(app_path, &res.team_id, &ent_map, &mat)?;
             return Ok(None);
         }

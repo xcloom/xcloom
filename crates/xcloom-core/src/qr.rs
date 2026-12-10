@@ -143,6 +143,8 @@ pub fn encode_grayscale_png(width: usize, height: usize, pixels: &[u8]) -> Resul
         let mut encoder = png::Encoder::new(&mut out, w, h);
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder.write_header().context("writing PNG header")?;
         writer
             .write_image_data(pixels)
@@ -218,7 +220,7 @@ mod tests {
         assert_eq!(reader.info().width, expected_dim);
         assert_eq!(reader.info().height, expected_dim);
         assert_eq!(reader.info().color_type, png::ColorType::Grayscale);
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("PNG buffer size")];
         let frame = reader.next_frame(&mut buf).unwrap();
         let bytes = &buf[..frame.buffer_size()];
         let stride = expected_dim as usize;

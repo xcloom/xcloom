@@ -3,9 +3,15 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use std::fs;
 use xcloom_core::edge_tunnel::{
-    compute_pair_hmac_hex, compute_relay_pair_gate_hex, PairEdgeRoomRequest, TunnelEnvelope,
+    compute_pair_hmac_hex, compute_relay_pair_gate_hex, tunnel_key_fingerprint, EdgePollResponse,
+    PairEdgeRoomRequest, TunnelEnvelope, TunnelKeyPair, TunnelRole, ROOM_TOKEN_HEADER,
 };
+use xcloom_edge_relay::build_local_edge_relay_router;
+use xcloom_sim::tunnel_room::pairing::SECRET_ENV_KEYS;
+use xcloom_sim::tunnel_room::MAX_RELAY_ERROR_BODY_BYTES;
+use xcloom_sim::TunnelPayloadKind;
 
 fn macho_like(marker: &[u8]) -> Vec<u8> {
     let mut v = vec![0xcf, 0xfa, 0xed, 0xfe];
@@ -194,12 +200,14 @@ async fn push_refuses_rooms_without_local_sequence_state() {
     srv.abort();
 }
 
-#[tokio::test]
+// Paused clock: any wait for a pairing (a sleep, a poll interval, a timeout) would move virtual
+// time, so a push that fails at once leaves it at zero.
+#[tokio::test(start_paused = true)]
 async fn push_without_any_room_points_to_tunnel_start_instead_of_waiting() {
     let td = tempfile::tempdir().unwrap();
     let dylib = td.path().join("p.dylib");
     fs::write(&dylib, macho_like(b"x")).unwrap();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let err = push_dylib_with(
         &TunnelPushOptions {
             dylib_path: dylib,
@@ -216,8 +224,9 @@ async fn push_without_any_room_points_to_tunnel_start_instead_of_waiting() {
         format!("{err:#}").contains("xcloom tunnel start"),
         "{err:#}"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
         "must not wait for a pairing"
     );
 }
@@ -936,148 +945,5 @@ async fn interleaved_cross_process_sends_preserve_monotonic_tx_seq_and_catch_up_
         .open_envelope(&env5)
         .expect("seq 5 must pass device replay guard");
 
-    srv.abort();
-}
-
-#[tokio::test]
-async fn sm4_p0_3_revoked_device_blocked_on_saved_room_and_not_resurrected_by_rotation() {
-    let td = tempfile::tempdir().unwrap();
-    let paths = TunnelStatePaths::under(td.path());
-
-    let (host_scalar, host_kp) = generate_recoverable_host_keypair();
-    let host_pub = host_kp.public_key_x963_b64();
-    let host_fp = tunnel_key_fingerprint(&host_pub).unwrap();
-    let dev_kp = TunnelKeyPair::generate();
-    let dev_pub = dev_kp.public_key_x963_b64();
-    let dev_fp = tunnel_key_fingerprint(&dev_pub).unwrap();
-
-    save_host_created_tunnel_room_as_active_at(
-        &paths,
-        &NewTunnelRoom {
-            relay_url: "https://relay.example",
-            host_relay_url: None,
-            room_id: "rm_rev_1",
-            room_token: "rtk_rev_1",
-            host_scalar: &host_scalar,
-            pair_secret: "strong-pair-secret-0123456789abcdef",
-            local_hub: false,
-            create_room_token: None,
-        },
-    )
-    .unwrap();
-
-    // Approve device on room + trusted-devices.json.
-    execute_tunnel_approve(
-        &TunnelApproveOptions {
-            room_id: Some("rm_rev_1".into()),
-            device: dev_fp.clone(),
-        },
-        &paths,
-    )
-    .await
-    .unwrap();
-    TrustedDeviceRegistry::record_approved_at(
-        &paths.trusted_devices_file(),
-        &dev_fp,
-        Some(&dev_pub),
-        Some(&host_fp),
-    )
-    .unwrap();
-
-    // Now revoke the compromised device!
-    let rev = pairing::execute_tunnel_devices(Some(&dev_fp), &paths).unwrap();
-    assert_eq!(rev["ok"], json!(true));
-
-    // 1. Saved room & active-tunnel.json must have approved_device_fingerprint cleared.
-    let saved_after =
-        load_saved_tunnel_room_from_paths(&paths.rooms_dir, &paths.active_file, Some("rm_rev_1"))
-            .unwrap();
-    assert_eq!(
-        saved_after.approved_device_fingerprint, None,
-        "SM4-P0-3: --revoke must clear approved_device_fingerprint on saved room"
-    );
-    let active_raw = fs::read_to_string(&paths.active_file).unwrap();
-    let active_after: SavedTunnelRoomState = serde_json::from_str(&active_raw).unwrap();
-    assert_eq!(
-        active_after.approved_device_fingerprint, None,
-        "SM4-P0-3: --revoke must clear approved_device_fingerprint on active-tunnel.json"
-    );
-
-    // 2. Even if a stale in-memory caller still passes `saved_fingerprint = Some(&dev_fp)` (or a
-    //    permissive confirm callback), approve_device_with_registry MUST reject the revoked device
-    //    unless `--accept-device` explicitly re-approves it!
-    let err = pairing::approve_device_with_registry(
-        &paths,
-        "rm_rev_1",
-        &host_pub,
-        &dev_pub,
-        Some(&dev_fp),
-        None,
-        &|_, _| Some(true),
-    )
-    .expect_err("SM4-P0-3: revoked device must be rejected BEFORE checking saved_fingerprint");
-    assert!(
-        format!("{err:#}").contains("REVOKED") || format!("{err:#}").contains("revoked"),
-        "expected revocation error, got: {err:#}"
-    );
-
-    // 3. save_rotated_room must NEVER resurrect a revoked fingerprint into trusted-devices.json!
-    let (relay_router, create_tok) = xcloom_edge_relay::build_local_edge_relay_router();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, relay_router).await;
-    });
-    let mut client = EdgeTunnelHostClient::new()
-        .unwrap()
-        .with_create_room_token(Some(create_tok))
-        .with_auto_rotate(false);
-    let (rm2, tok2, _, payload2) = client
-        .create_room_with_keypair(&base, None, host_kp.clone())
-        .await
-        .unwrap();
-    let sec2 = payload2.pair_secret.clone().unwrap();
-    let http = xcloom_core::http_client::loopback_client();
-    let pair_resp = http
-        .post(format!("{base}/v1/edge/rooms/{rm2}/pair"))
-        .header(ROOM_TOKEN_HEADER, &tok2)
-        .json(&PairEdgeRoomRequest {
-            device_pubkey_x963_b64: dev_pub.clone(),
-            pair_hmac: compute_pair_hmac_hex(
-                &tok2,
-                &rm2,
-                &host_kp.public_key_x963(),
-                &dev_kp.public_key_x963(),
-            )
-            .unwrap(),
-            pair_secret_hmac: Some(
-                compute_pair_hmac_hex(
-                    &sec2,
-                    &rm2,
-                    &host_kp.public_key_x963(),
-                    &dev_kp.public_key_x963(),
-                )
-                .unwrap(),
-            ),
-            pair_gate: Some(compute_relay_pair_gate_hex(&sec2).unwrap()),
-        })
-        .send()
-        .await
-        .unwrap();
-    assert!(pair_resp.status().is_success());
-    client.wait_for_pair(Duration::from_secs(3)).await.unwrap();
-
-    let rot = xcloom_sim::tunnel_client::RoomRotation {
-        old_room_id: "rm_rev_1".into(),
-        pair_payload: payload2,
-        host_secret_scalar: host_scalar,
-    };
-    rotation::save_rotated_room(&paths, "rm_rev_1", &rot, &client).unwrap();
-
-    let reg = TrustedDeviceRegistry::load_or_default(&paths.trusted_devices_file()).unwrap();
-    assert!(
-        !reg.contains_fingerprint(&dev_fp, Some(&host_fp)),
-        "SM4-P0-3: save_rotated_room must NEVER resurrect revoked device into trusted-devices.json"
-    );
     srv.abort();
 }

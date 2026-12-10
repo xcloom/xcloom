@@ -51,7 +51,7 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("TMPDIR", self.root.join("tmp"))
-            // No telemetry from tests, and no first-run notice ahead of the output under test.
+            // Keep telemetry explicitly disabled in CLI DX tests.
             .env("DO_NOT_TRACK", "1")
             .output()
             .unwrap()
@@ -1884,13 +1884,10 @@ fn global_json_matches_local_json_across_all_eight_families_and_device_runner_at
     }
 }
 
-/// install.sh, and scripts after it, check the install with `xcloom --version` or
-/// `xcloom version`. On a fresh install both print the version alone: the one-time telemetry
-/// notice waits for the next real command, which still shows it. Telemetry is left on here (no
-/// `DO_NOT_TRACK`) and pointed at a closed loopback port; the run that shows the notice sends
-/// nothing.
+/// Telemetry is opt-in (off by default): neither `xcloom version`/`--version` nor a regular
+/// command on a fresh HOME emits any telemetry notice on stderr or writes `telemetry.json`.
 #[test]
-fn version_checks_never_show_the_first_run_telemetry_notice() {
+fn fresh_install_commands_never_emit_telemetry_notice_or_create_config() {
     let sb = Sandbox::new();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xcloom"))
@@ -1916,5 +1913,9 @@ fn version_checks_never_show_the_first_run_telemetry_notice() {
         );
     }
     let next = run(&["explain", "invalid_config"]);
-    assert!(stderr(&next).contains(NOTICE), "{}", stderr(&next));
+    assert!(!stderr(&next).contains(NOTICE), "{}", stderr(&next));
+    assert!(
+        !sb.home.join(".config/xcloom/telemetry.json").exists(),
+        "opt-in telemetry must not create telemetry.json on fresh commands"
+    );
 }

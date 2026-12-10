@@ -1,4 +1,5 @@
 use super::*;
+use crate::hot_reload::StoredLayoutCheck;
 use tempfile::TempDir;
 
 #[test]
@@ -342,4 +343,133 @@ fn inspect_and_apply_node_modifier_rewrite_in_confined_worktree() {
     assert!(updated.contains(".padding(24).cornerRadius(8)"));
     assert_eq!(changed.numeric_value, Some(24.0));
     assert_eq!(after_mods.len(), 2);
+}
+
+#[test]
+fn finish_hot_patch_preserves_direct_binary_layout_check_over_precompile_cst() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("Sources")).unwrap();
+    fs::write(
+        tmp.path().join("Sources/CardView.swift"),
+        "struct CardView {\n    var count: Int = 0\n    func label() -> String { \"v1\" }\n}\n",
+    )
+    .unwrap();
+
+    let mut ws = CanvasWorkspace::init_or_load(tmp.path(), Some("BinaryVerdict")).unwrap();
+
+    // 1. Pre-compile CST saw no stored-property change, while Direct binary ABI verification
+    //    rejected the patch (e.g. opaque type / conformance / vtable mismatch).
+    let prepared_body = ws
+        .prepare_hot_patch(
+            "root",
+            "Sources/CardView.swift",
+            "struct CardView {\n    var count: Int = 0\n    func label() -> String { \"v2\" }\n}\n",
+            Some("App"),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    assert!(!prepared_body.layout_check.requires_full_rebuild);
+
+    let binary_reject = StoredLayoutCheck {
+        requires_full_rebuild: true,
+        reason: Some("XCLOOM-HOT-ABI-CHANGED: opaque underlying type changed".into()),
+        ..StoredLayoutCheck::default()
+    };
+    let compile_res = HotPatchCompileResult {
+        dylib_path: prepared_body.compile_req.output_dir.join("patch.dylib"),
+        compile_ms: 12.0,
+        reload_ms: None,
+        reloaded: false,
+        remote_status: Some(serde_json::json!({
+            "relaunch_required": true,
+            "reason": "XCLOOM-HOT-ABI-CHANGED: opaque underlying type changed",
+        })),
+        succeeded: true,
+        diagnostics: Vec::new(),
+        rebound_symbols: 0,
+        rebound_swift: 0,
+        rebound_objc: 0,
+        layout_check: Some(binary_reject.clone()),
+        compile_engine: Some("direct_hot".into()),
+    };
+    let out = ws
+        .finish_hot_patch_locked(prepared_body, compile_res, DiffStat::default())
+        .unwrap();
+    let out_chk = out.layout_check.as_ref().expect("merged layout_check");
+    assert!(out_chk.requires_full_rebuild);
+    assert_eq!(out_chk.reason, binary_reject.reason);
+    assert_eq!(ws.get_node("root").unwrap().status, "full_rebuild_required");
+
+    // 2. Reverse case: pre-compile CST flagged a conservative edit, while Direct binary ABI
+    //    verification proved the patch ABI-compatible (`Some(StoredLayoutCheck::default())`).
+    let prepared_cst_flag = ws
+        .prepare_hot_patch(
+            "root",
+            "Sources/CardView.swift",
+            "struct CardView {\n    var count: Int = 0\n    var extra: Int = 1\n    func label() -> String { \"v3\" }\n}\n",
+            Some("App"),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    assert!(prepared_cst_flag.layout_check.requires_full_rebuild);
+
+    let direct_ok = HotPatchCompileResult {
+        dylib_path: prepared_cst_flag
+            .compile_req
+            .output_dir
+            .join("patch2.dylib"),
+        compile_ms: 10.0,
+        reload_ms: Some(4.0),
+        reloaded: true,
+        remote_status: None,
+        succeeded: true,
+        diagnostics: Vec::new(),
+        rebound_symbols: 1,
+        rebound_swift: 1,
+        rebound_objc: 0,
+        layout_check: Some(StoredLayoutCheck::default()),
+        compile_engine: Some("direct_hot".into()),
+    };
+    let out_ok = ws
+        .finish_hot_patch_locked(prepared_cst_flag, direct_ok, DiffStat::default())
+        .unwrap();
+    assert!(!out_ok.layout_check.as_ref().unwrap().requires_full_rebuild);
+    assert_eq!(ws.get_node("root").unwrap().status, "patched");
+
+    // 3. Standalone fallback (`layout_check: None`) falls back to `prepared.layout_check`.
+    let prepared_fallback = ws
+        .prepare_hot_patch(
+            "root",
+            "Sources/CardView.swift",
+            "struct CardView {\n    var count: Int = 0\n    var extra: Int = 1\n    var another: Int = 2\n    func label() -> String { \"v4\" }\n}\n",
+            Some("App"),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    assert!(prepared_fallback.layout_check.requires_full_rebuild);
+    let standalone_res = HotPatchCompileResult {
+        dylib_path: prepared_fallback
+            .compile_req
+            .output_dir
+            .join("patch3.dylib"),
+        compile_ms: 8.0,
+        reload_ms: None,
+        reloaded: false,
+        remote_status: None,
+        succeeded: true,
+        diagnostics: Vec::new(),
+        rebound_symbols: 0,
+        rebound_swift: 0,
+        rebound_objc: 0,
+        layout_check: None,
+        compile_engine: None,
+    };
+    let out_fb = ws
+        .finish_hot_patch_locked(prepared_fallback, standalone_res, DiffStat::default())
+        .unwrap();
+    assert!(out_fb.layout_check.as_ref().unwrap().requires_full_rebuild);
+    assert_eq!(ws.get_node("root").unwrap().status, "full_rebuild_required");
 }

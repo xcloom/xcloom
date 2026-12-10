@@ -1,8 +1,9 @@
 use super::repackage::repackage_preview_for_needs_full_ota;
-use super::repackage::{cached_ios_dev_overlay_source_hash, cached_ios_hot_kernel_source_hash};
+use super::repackage::{
+    cached_ios_dev_overlay_source_hash, compute_ios_hot_kernel_cache_key, HotKernelCacheKeyInputs,
+};
 use super::session::apply_live_summary_to_report;
 use super::session::execute_preview_internal;
-use super::session::relay_credentials_missing_error_for;
 use super::session::resolve_effective_no_runtime;
 use super::session::LocalPreviewRoomCleanupGuard;
 use super::signing::resolve_preview_signing_from_store;
@@ -10,10 +11,11 @@ use super::signing::try_match_cached_cert_for_explicit_profile;
 use super::signing::ExplicitProfileStoreLookup;
 use super::source_app::build_preview_local_build_options;
 use super::source_app::{
-    build_preview_local_build_options_with_context,
+    build_preview_local_build_options_with_context, extract_preview_built_app_path,
     preview_build_should_use_local_keychain_adhoc_inspect, preview_signs_with_explicit_material,
     PreviewLocalBuildFallbackContext,
 };
+use super::tunnel_plan::relay_credentials_missing_error_for;
 use super::*;
 use crate::ota_cli::{no_redirect_http_client, unpack_ipa_for_ota};
 use axum::extract::Path as AxumPath;
@@ -30,6 +32,7 @@ use xcloom_sign::der_cms::{build_self_signed_x509_cert_der, CodeSignPrivateKey};
 use xcloom_sign::{
     format_dev_suffix_profile_mismatch_error, LocalKeychainIdentity, ProvisioningProfileMeta,
 };
+use xcloom_test_support::PlistWriteNoSyncExt;
 use xcloom_worker::LocalBuildEngine;
 
 pub(super) fn make_dev_profile(
@@ -161,6 +164,11 @@ pub(super) fn synth_test_macho_arm64() -> Vec<u8> {
 async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid_and_single_claim()
 {
     let td = tempfile::tempdir().unwrap();
+    let cache_dir = td.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let mut _env = xcloom_test_support::EnvGuard::new();
+    _env.set("XCLOOM_LOCAL_CACHE_DIR", &cache_dir)
+        .set("XCLOOM_CACHE_DIR", &cache_dir);
     let src_dir = td.path().join("src");
     fs::create_dir_all(&src_dir).unwrap();
     let app_dir = td.path().join("PreviewDemo.app");
@@ -168,7 +176,7 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
 
     let macho_bytes = synth_test_macho_arm64();
     fs::write(app_dir.join("PreviewDemo"), &macho_bytes).unwrap();
-    let rt_dylib = src_dir.join("libXCLoomRuntime.dylib");
+    let rt_dylib = src_dir.join("libXCLoomHotKernel.dylib");
     fs::write(&rt_dylib, &macho_bytes).unwrap();
 
     let mut pl = Dictionary::new();
@@ -318,16 +326,23 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
         xcloom_core::macho::parse_macho_dylib_loads(&dev_app.join("PreviewDemo")).unwrap();
     assert!(dylib_loads
         .iter()
-        .any(|d| d.path == "@executable_path/Frameworks/libXCLoomRuntime.dylib"));
+        .any(|d| d.path == "@executable_path/Frameworks/libXCLoomHotKernel.dylib"));
 
     let (dev_pl, _) = read_plist_preserving_format(&dev_app.join("Info.plist")).unwrap();
-    for key_name in ["XCLoomHostPubkey", "NSMicrophoneUsageDescription"] {
+    assert!(dev_pl
+        .get("XCLoomHostPubkey")
+        .and_then(PlistValue::as_string)
+        .is_some_and(|s| !s.is_empty()));
+    // `--runtime-dylib` embeds the kernel alone: nothing in the app asks for the microphone or
+    // camera, so the overlay's usage descriptions are not added.
+    assert!(!dev_app
+        .join("Frameworks")
+        .join(xcloom_sim::XCLOOM_DEV_OVERLAY_DYLIB_NAME)
+        .exists());
+    for key_name in ["NSMicrophoneUsageDescription", "NSCameraUsageDescription"] {
         assert!(
-            dev_pl
-                .get(key_name)
-                .and_then(PlistValue::as_string)
-                .is_some_and(|s| !s.is_empty()),
-            "missing Info.plist key {key_name}"
+            dev_pl.get(key_name).is_none(),
+            "{key_name} without the overlay"
         );
     }
     // R-2: the IPA goes to the relay and to anyone with the install link, so it never carries
@@ -414,6 +429,12 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
                 .as_str()
         )
     );
+    // Without the overlay there is no approval sheet to promise.
+    let note = rep["pairing"]["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("Zero-overlay mode") && !note.contains("approval sheet"),
+        "{note}"
+    );
     assert!(
         !rep.to_string().contains(&secret),
         "pair secret leaked into the report"
@@ -473,7 +494,7 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
 
     assert!(xcloom_sign::verify_signature_pure(&dev_app).unwrap().valid);
     assert!(
-        xcloom_sign::verify_signature_pure(&dev_app.join("Frameworks/libXCLoomRuntime.dylib"))
+        xcloom_sign::verify_signature_pure(&dev_app.join("Frameworks/libXCLoomHotKernel.dylib"))
             .unwrap()
             .valid
     );
@@ -486,6 +507,7 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
         stage_dir: out_stage.clone(),
         team_id: "TEAM112233".into(),
         bundle_id_suffix: ".dev".into(),
+        packaging: Default::default(),
         entitlements_policy: EntitlementsPolicy::Verify,
         profile_path: prof_path,
         extra_profile_paths: Vec::new(),
@@ -493,7 +515,7 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
             source: rt_dylib,
             bundle_filename: xcloom_sim::XCLOOM_HOT_KERNEL_DYLIB_NAME.to_string(),
         }],
-        include_overlay: true,
+        verified_runtime_dylibs: Vec::new(),
         tunnel_pairing_plist: BTreeMap::from([(
             "XCLoomTunnelURL".into(),
             "https://preview.xcloom.example.com".into(),
@@ -833,7 +855,7 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
         plist::Value::String("4.2.0".into()),
     );
     plist::Value::Dictionary(info)
-        .to_file_xml(app_dir.join("Info.plist"))
+        .write_xml_nosync(app_dir.join("Info.plist"))
         .unwrap();
     let repack_dirs = |stage: &Path| {
         fs::read_dir(stage)
@@ -853,11 +875,12 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
             stage_dir: ctx.stage_dir.clone(),
             team_id: ctx.team_id.clone(),
             bundle_id_suffix: ctx.bundle_id_suffix.clone(),
+            packaging: Default::default(),
             entitlements_policy: ctx.entitlements_policy,
             profile_path: ctx.profile_path.clone(),
             extra_profile_paths: Vec::new(),
             runtime_dylibs: ctx.runtime_dylibs.clone(),
-            include_overlay: ctx.include_overlay,
+            verified_runtime_dylibs: ctx.verified_runtime_dylibs.clone(),
             tunnel_pairing_plist: ctx.tunnel_pairing_plist.clone(),
             signing_material: ctx.signing_material.clone(),
             keychain_plan: None,
@@ -935,6 +958,11 @@ async fn preview_end_to_end_prepare_only_verifies_macho_lc_load_dylib_plist_udid
 #[tokio::test]
 async fn preview_relay_url_publishes_real_bundle_and_every_emitted_url_returns_http_200() {
     let td = tempfile::tempdir().unwrap();
+    let cache_dir = td.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let mut _env = xcloom_test_support::EnvGuard::new();
+    _env.set("XCLOOM_LOCAL_CACHE_DIR", &cache_dir)
+        .set("XCLOOM_CACHE_DIR", &cache_dir);
     let src_dir = td.path().join("src");
     fs::create_dir_all(&src_dir).unwrap();
     let app_dir = td.path().join("RelayDemo.app");
@@ -942,7 +970,7 @@ async fn preview_relay_url_publishes_real_bundle_and_every_emitted_url_returns_h
 
     let macho_bytes = synth_test_macho_arm64();
     fs::write(app_dir.join("RelayDemo"), &macho_bytes).unwrap();
-    let rt_dylib = src_dir.join("libXCLoomRuntime.dylib");
+    let rt_dylib = src_dir.join("libXCLoomHotKernel.dylib");
     fs::write(&rt_dylib, &macho_bytes).unwrap();
 
     let mut pl = Dictionary::new();
@@ -1495,6 +1523,7 @@ fn preview_live_report_marks_failure_and_exits_nonzero_when_once_fails_or_degrad
         rebound_objc: 0,
         compile_ms: 12,
         roundtrip_ms: 8,
+        segments: Default::default(),
     });
     let ok_stats = LivePreviewStats {
         applied: 1,
@@ -1511,52 +1540,51 @@ fn preview_live_report_marks_failure_and_exits_nonzero_when_once_fails_or_degrad
 
 #[test]
 fn resolve_relay_upload_token_precedence_falls_back_to_xcloom_token_and_cloud_creds() {
+    use relay_auth::{resolve_relay_token_from, RelayTokenSources};
     // 1. Explicit `--relay-token`, `XCLOOM_OTA_UPLOAD_TOKEN`, and `OTA_UPLOAD_TOKEN` work for
     //    any relay URL (including third-party self-hosted relays).
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://other-relay.example",
-            Some(" explicit_tok "),
-            Some("ota_xcl"),
-            Some("ota_legacy"),
-            Some("xcloom_tok"),
-            Some("cloud_tok"),
-            Some("https://cloud.xcloom.dev"),
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                explicit: Some(" explicit_tok "),
+                env_primary: Some("ota_xcl"),
+                env_legacy: Some("ota_legacy"),
+                env_xcloom_token: Some("xcloom_tok"),
+                cloud_token: Some("cloud_tok"),
+                cloud_url: Some("https://cloud.xcloom.dev"),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("explicit_tok")
     );
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://other-relay.example",
-            Some("  "),
-            Some("ota_xcl"),
-            Some("ota_legacy"),
-            Some("xcloom_tok"),
-            Some("cloud_tok"),
-            Some("https://cloud.xcloom.dev"),
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                explicit: Some("  "),
+                env_primary: Some("ota_xcl"),
+                env_legacy: Some("ota_legacy"),
+                env_xcloom_token: Some("xcloom_tok"),
+                cloud_token: Some("cloud_tok"),
+                cloud_url: Some("https://cloud.xcloom.dev"),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("ota_xcl")
     );
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://other-relay.example",
-            None,
-            None,
-            Some("ota_legacy"),
-            Some("xcloom_tok"),
-            Some("cloud_tok"),
-            Some("https://cloud.xcloom.dev"),
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                env_legacy: Some("ota_legacy"),
+                env_xcloom_token: Some("xcloom_tok"),
+                cloud_token: Some("cloud_tok"),
+                cloud_url: Some("https://cloud.xcloom.dev"),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("ota_legacy")
@@ -1565,33 +1593,25 @@ fn resolve_relay_upload_token_precedence_falls_back_to_xcloom_token_and_cloud_cr
     // 2. Official XCLoom Cloud relay hosts (`relay.xcloom.dev` / `*.xcloom.dev` over https)
     //    allow fallback to `XCLOOM_TOKEN` and `cloud.json`.
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://relay.xcloom.dev",
-            None,
-            None,
-            Some(""),
-            Some("xcloom_tok"),
-            Some("cloud_tok"),
-            None,
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                env_legacy: Some(""),
+                env_xcloom_token: Some("xcloom_tok"),
+                cloud_token: Some("cloud_tok"),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("xcloom_tok")
     );
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://preview.xcloom.dev/path",
-            None,
-            None,
-            None,
-            None,
-            Some(" cloud_tok "),
-            None,
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                cloud_token: Some(" cloud_tok "),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("cloud_tok")
@@ -1600,49 +1620,40 @@ fn resolve_relay_upload_token_precedence_falls_back_to_xcloom_token_and_cloud_cr
     // 3. Matching `cloud.json` URL, `XCLOOM_CLOUD_URL`/`XCLOOM_URL`, or explicit
     //    `XCLOOM_TRUSTED_RELAY_URL` origin allows fallback.
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://cloud.acme.internal/ota",
-            None,
-            None,
-            None,
-            None,
-            Some("cloud_tok"),
-            Some("https://cloud.acme.internal/"),
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                cloud_token: Some("cloud_tok"),
+                cloud_url: Some("https://cloud.acme.internal/"),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("cloud_tok")
     );
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://env-cloud.acme.internal",
-            None,
-            None,
-            None,
-            Some("xcloom_tok"),
-            None,
-            None,
-            Some("https://env-cloud.acme.internal:443"),
-            None,
-            None,
+            &RelayTokenSources {
+                env_xcloom_token: Some("xcloom_tok"),
+                env_cloud_url: Some("https://env-cloud.acme.internal:443"),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("xcloom_tok")
     );
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://trusted-relay.acme.internal",
-            None,
-            None,
-            None,
-            None,
-            Some("cloud_tok"),
-            Some("https://cloud.acme.internal"),
-            None,
-            None,
-            Some("https://other.acme.internal, https://trusted-relay.acme.internal/"),
+            &RelayTokenSources {
+                cloud_token: Some("cloud_tok"),
+                cloud_url: Some("https://cloud.acme.internal"),
+                env_trusted_relay_url: Some(
+                    "https://other.acme.internal, https://trusted-relay.acme.internal/",
+                ),
+                ..Default::default()
+            },
         )
         .as_deref(),
         Some("cloud_tok")
@@ -1662,17 +1673,17 @@ fn resolve_relay_upload_token_precedence_falls_back_to_xcloom_token_and_cloud_cr
         "",
     ] {
         assert_eq!(
-            resolve_relay_upload_token_with(
+            resolve_relay_token_from(
                 untrusted_relay,
-                None,
-                None,
-                None,
-                Some("xcloom_tok"),
-                Some("cloud_tok"),
-                Some("https://cloud.acme.internal"),
-                Some("https://api.acme.internal"),
-                Some("https://legacy.acme.internal"),
-                Some("https://allowed-relay.acme.internal"),
+                &RelayTokenSources {
+                    env_xcloom_token: Some("xcloom_tok"),
+                    cloud_token: Some("cloud_tok"),
+                    cloud_url: Some("https://cloud.acme.internal"),
+                    env_cloud_url: Some("https://api.acme.internal"),
+                    env_xcloom_url: Some("https://legacy.acme.internal"),
+                    env_trusted_relay_url: Some("https://allowed-relay.acme.internal"),
+                    ..Default::default()
+                },
             ),
             None,
             "untrusted relay '{untrusted_relay}' must not receive cloud credentials"
@@ -1681,17 +1692,15 @@ fn resolve_relay_upload_token_precedence_falls_back_to_xcloom_token_and_cloud_cr
 
     // 5. Empty/whitespace tokens return None even on trusted origin.
     assert_eq!(
-        resolve_relay_upload_token_with(
+        resolve_relay_token_from(
             "https://relay.xcloom.dev",
-            None,
-            Some(" "),
-            None,
-            Some(""),
-            Some(" "),
-            Some("https://relay.xcloom.dev"),
-            None,
-            None,
-            None,
+            &RelayTokenSources {
+                env_primary: Some(" "),
+                env_xcloom_token: Some(""),
+                cloud_token: Some(" "),
+                cloud_url: Some("https://relay.xcloom.dev"),
+                ..Default::default()
+            },
         ),
         None
     );
@@ -1919,16 +1928,16 @@ async fn preview_static_ci_ota_no_runtime_no_live_signs_in_rust_uploads_only_ipa
     let unpacked_app = unpack_ipa_for_ota(&uploaded_ipa_file, &check_dir.join("out")).unwrap();
     assert!(
         !unpacked_app
-            .join("Frameworks/libXCLoomRuntime.dylib")
+            .join("Frameworks/libXCLoomHotKernel.dylib")
             .exists(),
-        "--no-runtime must not embed libXCLoomRuntime.dylib"
+        "--no-runtime must not embed libXCLoomHotKernel.dylib"
     );
     let dylib_loads =
         xcloom_core::macho::parse_macho_dylib_loads(&unpacked_app.join("CiStaticDemo")).unwrap();
     assert!(
         !dylib_loads
             .iter()
-            .any(|d| d.path.contains("libXCLoomRuntime.dylib")),
+            .any(|d| d.path.contains("libXCLoomHotKernel.dylib")),
         "--no-runtime must not inject LC_LOAD_DYLIB"
     );
     let (signed_pl, _) = read_plist_preserving_format(&unpacked_app.join("Info.plist")).unwrap();
@@ -1994,9 +2003,10 @@ fn preview_live_build_options_inject_implicit_dynamic_and_interposable_and_help_
         LocalBuildEngine::Auto,
         "preview should default to LocalBuildEngine::Auto"
     );
-    assert!(
-        static_build.extra_xcode_args.is_empty(),
-        "non-live preview should not force dynamic replacement flags: {:?}",
+    assert_eq!(
+        static_build.extra_xcode_args,
+        vec!["ENABLE_DEBUG_DYLIB=NO".to_string()],
+        "non-live preview should disable ENABLE_DEBUG_DYLIB without forcing dynamic replacement flags: {:?}",
         static_build.extra_xcode_args
     );
 
@@ -2014,9 +2024,23 @@ fn preview_live_build_options_inject_implicit_dynamic_and_interposable_and_help_
         "preview --help missing updated --no-runtime description:\n{help}"
     );
 
-    // Runtime cache keys incorporate split XCLoomHotKernel + XCLoomDevOverlay Swift + bootstrap C.
+    // Runtime cache keys incorporate split XCLoomHotKernel + XCLoomDevOverlay Swift + bootstrap C
+    // + crash recorder C + toolchain versions without spawning xcrun in this T0 unit test.
     let stub_only_hash = sha256_hex(XCLOOM_BRANCH_RUNTIME_C.as_bytes());
-    let kernel_hash = cached_ios_hot_kernel_source_hash();
+    let fixture_toolchain = xcloom_sim::device_agent_sources::IosRuntimeToolchainVersions {
+        swift_version: "Apple Swift version 6.4.2".to_string(),
+        clang_version: "Apple clang version 21.0.0".to_string(),
+        sdk_version: "27.2".to_string(),
+        sdk_build_version: "24B8118".to_string(),
+    };
+    let kernel_hash = compute_ios_hot_kernel_cache_key(&HotKernelCacheKeyInputs {
+        hot_kernel_swift: xcloom_sim::XCLOOM_HOT_KERNEL_SWIFT,
+        bootstrap_c: xcloom_sim::XCLOOM_DEVICE_HOT_AGENT_BOOTSTRAP_C,
+        crash_recorder_c: xcloom_sim::device_agent_sources::XCLOOM_CRASH_RECORDER_C,
+        branch_runtime_c: XCLOOM_BRANCH_RUNTIME_C,
+        toolchain: &fixture_toolchain,
+        repro_staticlib_sha256: None,
+    });
     let overlay_hash = cached_ios_dev_overlay_source_hash(&kernel_hash);
     assert_ne!(kernel_hash, stub_only_hash);
     assert_ne!(overlay_hash, kernel_hash);
@@ -2066,7 +2090,7 @@ fn preview_ios_runtime_dylib_embeds_real_e2ee_hot_agent_and_swiftui_redraw_bridg
         "oracle-tests needs the iphoneos SDK (`xcrun --sdk iphoneos --show-sdk-path`)"
     );
     let td = tempfile::tempdir().unwrap();
-    let out = td.path().join("libXCLoomRuntime.dylib");
+    let out = td.path().join("libXCLoomHotKernel.dylib");
     let rep = crate::branches_cli::execute_build_runtime(&out, "ios")
         .expect("compile real iphoneos XCLoomHotAgent dylib");
     assert_eq!(rep["ok"], json!(true));
@@ -2078,7 +2102,7 @@ fn preview_ios_runtime_dylib_embeds_real_e2ee_hot_agent_and_swiftui_redraw_bridg
         .args(["-gU"])
         .arg(&out)
         .output()
-        .expect("nm libXCLoomRuntime.dylib");
+        .expect("nm libXCLoomHotKernel.dylib");
     assert!(nm.status.success());
     let syms = String::from_utf8_lossy(&nm.stdout);
     for required in [
@@ -2094,7 +2118,7 @@ fn preview_ios_runtime_dylib_embeds_real_e2ee_hot_agent_and_swiftui_redraw_bridg
     ] {
         assert!(
             syms.contains(required),
-            "libXCLoomRuntime.dylib must export real E2EE hot agent symbol `{required}`"
+            "libXCLoomHotKernel.dylib must export real E2EE hot agent symbol `{required}`"
         );
     }
 }
@@ -2726,22 +2750,23 @@ fn preview_local_keychain_adhoc_inspect_decision_enforces_host_and_security_guar
         );
     }
 
-    // Explicit signing material (`--p12`, or `--cert` + `--key`) builds unsigned with the `--live`
-    // flags, on any host and without a Keychain identity: preview signs the `.dev` bundle with it
-    // afterwards, so the build never fails with XCLOOM-SIGN-KEYCHAIN-UNIMPORTED.
-    let no_keychain = PreviewLocalBuildFallbackContext {
+    // Explicit signing material (`--p12`, or `--cert` + `--key`), cached provisioning material,
+    // explicit `--profile`, or `--entitlements strip|rewrite` all build unsigned (`adhoc_inspect`)
+    // with `--live` flags so `preview` applies entitlements/bundle-ID rewrites and signs once.
+    let no_keychain_no_cache = PreviewLocalBuildFallbackContext {
         is_macos: false,
         has_local_keychain_dev_identity: false,
-        has_matching_cached_signing: true,
+        has_matching_cached_signing: false,
         ..eligible
     };
-    for (label, opts, unsigned) in [
+    for (label, opts, unsigned, explicit_mat) in [
         (
             "p12",
             PreviewOptions {
                 p12: Some(PathBuf::from("dev.p12")),
                 ..base_opts.clone()
             },
+            true,
             true,
         ),
         (
@@ -2753,6 +2778,44 @@ fn preview_local_keychain_adhoc_inspect_decision_enforces_host_and_security_guar
                 ..base_opts.clone()
             },
             true,
+            true,
+        ),
+        (
+            "profile-with-strip-entitlements",
+            PreviewOptions {
+                profile: Some(PathBuf::from("com.example.app.dev.mobileprovision")),
+                entitlements: "strip".into(),
+                ..base_opts.clone()
+            },
+            true,
+            false,
+        ),
+        (
+            "entitlements-strip-only",
+            PreviewOptions {
+                entitlements: "strip".into(),
+                ..base_opts.clone()
+            },
+            true,
+            false,
+        ),
+        (
+            "entitlements-remove-alias-uppercase",
+            PreviewOptions {
+                entitlements: "REMOVE".into(),
+                ..base_opts.clone()
+            },
+            true,
+            false,
+        ),
+        (
+            "entitlements-suffix-alias",
+            PreviewOptions {
+                entitlements: "suffix".into(),
+                ..base_opts.clone()
+            },
+            true,
+            false,
         ),
         (
             "cert-without-key",
@@ -2761,15 +2824,29 @@ fn preview_local_keychain_adhoc_inspect_decision_enforces_host_and_security_guar
                 ..base_opts.clone()
             },
             false,
+            false,
         ),
-        ("no-material", base_opts.clone(), false),
+        (
+            "key-without-cert",
+            PreviewOptions {
+                key: Some(PathBuf::from("dev.pem")),
+                ..base_opts.clone()
+            },
+            false,
+            false,
+        ),
+        ("no-material-no-cache", base_opts.clone(), false, false),
     ] {
-        let lopts =
-            build_preview_local_build_options_with_context(&opts, "ABCDE12345".into(), no_keychain);
+        let lopts = build_preview_local_build_options_with_context(
+            &opts,
+            "ABCDE12345".into(),
+            no_keychain_no_cache,
+        );
         assert_eq!(lopts.adhoc_inspect, unsigned, "{label}");
+        assert_eq!(lopts.suppress_adhoc_inspect_warning, unsigned, "{label}");
         assert_eq!(
             preview_signs_with_explicit_material(&opts),
-            unsigned,
+            explicit_mat,
             "{label}"
         );
         for flag in [
@@ -2782,6 +2859,75 @@ fn preview_local_keychain_adhoc_inspect_decision_enforces_host_and_security_guar
                 "{label}: {flag}"
             );
         }
+    }
+
+    // Matching cached provisioning signing on a trusted repo also skips premature inner device
+    // signing (preview signs once with the user's `--entitlements` policy); partial PEM or
+    // untrusted PR must stay `false` even when cached signing / `--profile` / `--entitlements`
+    // are set.
+    let cached_trusted = PreviewLocalBuildFallbackContext {
+        has_matching_cached_signing: true,
+        ..no_keychain_no_cache
+    };
+    let lopts_cached = build_preview_local_build_options_with_context(
+        &base_opts,
+        "ABCDE12345".into(),
+        cached_trusted,
+    );
+    assert!(lopts_cached.adhoc_inspect);
+    assert!(lopts_cached.suppress_adhoc_inspect_warning);
+
+    for (label, opts) in [
+        (
+            "partial-cert-with-cache-profile-strip",
+            PreviewOptions {
+                cert: Some(PathBuf::from("dev.cer")),
+                profile: Some(PathBuf::from("dev.mobileprovision")),
+                entitlements: "strip".into(),
+                ..base_opts.clone()
+            },
+        ),
+        (
+            "partial-key-with-cache-profile-rewrite",
+            PreviewOptions {
+                key: Some(PathBuf::from("dev.pem")),
+                profile: Some(PathBuf::from("dev.mobileprovision")),
+                entitlements: "rewrite".into(),
+                ..base_opts.clone()
+            },
+        ),
+    ] {
+        let lopts_partial = build_preview_local_build_options_with_context(
+            &opts,
+            "ABCDE12345".into(),
+            cached_trusted,
+        );
+        assert!(!lopts_partial.adhoc_inspect, "{label}");
+        assert!(!lopts_partial.suppress_adhoc_inspect_warning, "{label}");
+    }
+
+    let cached_untrusted = PreviewLocalBuildFallbackContext {
+        untrusted_pr: true,
+        ..cached_trusted
+    };
+    for (label, opts) in [
+        ("untrusted-cached-only", base_opts.clone()),
+        (
+            "untrusted-with-profile-and-rewrite",
+            PreviewOptions {
+                profile: Some(PathBuf::from("dev.mobileprovision")),
+                entitlements: "rewrite".into(),
+                ..base_opts.clone()
+            },
+        ),
+    ] {
+        let lopts_untrusted = build_preview_local_build_options_with_context(
+            &opts,
+            "ABCDE12345".into(),
+            cached_untrusted,
+        );
+        assert!(!lopts_untrusted.adhoc_inspect, "{label}");
+        assert!(!lopts_untrusted.suppress_adhoc_inspect_warning, "{label}");
     }
 
     // Verify `try_match_cached_cert_for_explicit_profile` distinguishes stale cert mismatch vs match.
@@ -3387,6 +3533,10 @@ fn json_error(err: &anyhow::Error) -> Value {
 /// and it never suggests `xcloom ota`.
 #[tokio::test]
 async fn relay_tunnel_without_relay_url_uses_the_xcloom_relay_and_needs_login() {
+    // Logged out whatever the host has: no cloud token from the environment or config files.
+    let td = tempfile::tempdir().unwrap();
+    let mut env = xcloom_test_support::EnvGuard::new();
+    env.isolate_cloud(&td.path().join("cloud"));
     let err = execute_preview(
         &PreviewOptions {
             tunnel: "relay".into(),
@@ -3673,6 +3823,7 @@ fn a_corrupt_team_manifest_stops_every_signing_retry() {
     fs::write(cache.join("TEAMAMB001/manifest.json"), b"{not json").unwrap();
     let (mut team, mut prof, mut warns) = ("TEAMAMB001".to_string(), None, Vec::new());
     let err = super::signing::resolve_preview_signing_preferring_devices(
+        xcloom_pack::ota::install_mode::InstallMode::SideBySide,
         Some(&cache),
         "com.acme.one.dev",
         "com.acme.one",
@@ -3701,6 +3852,7 @@ fn device_preference_reports_only_what_it_chose() {
     let run = |profile: Option<PathBuf>| {
         let (mut team, mut prof, mut warns) = ("TEAMAMB002".to_string(), profile, Vec::new());
         let res = super::signing::resolve_preview_signing_preferring_devices(
+            xcloom_pack::ota::install_mode::InstallMode::SideBySide,
             Some(&cache),
             "com.acme.two.dev",
             "com.acme.two",
@@ -3794,7 +3946,7 @@ fn a_specific_ad_hoc_keychain_diagnostic_replaces_a_generic_development_miss() {
 }
 
 #[test]
-fn nested_entitlement_changes_name_the_bundle_and_skip_the_app() {
+fn plan_entitlement_changes_name_each_bundle_and_the_app() {
     let app = Path::new("/p/Payload/Sky.app");
     let plan = |path: PathBuf, changes: &[&str]| xcloom_sign::CodesignBundlePlan {
         profile_dest: path.join("embedded.mobileprovision"),
@@ -3807,14 +3959,15 @@ fn nested_entitlement_changes_name_the_bundle_and_skip_the_app() {
     let plans = [
         plan(app.join("PlugIns/W.appex"), &["removed `a`"]),
         plan(app.join("Watch/S.app"), &["narrowed `b`", "removed `c`"]),
-        plan(app.to_path_buf(), &["removed `noted elsewhere`"]),
+        plan(app.to_path_buf(), &["removed `d`"]),
     ];
     assert_eq!(
-        super::signing::nested_entitlement_changes(app, &plans),
+        super::signing::plan_entitlement_changes(app, &plans),
         [
             "PlugIns/W.appex: removed `a`",
             "Watch/S.app: narrowed `b`",
             "Watch/S.app: removed `c`",
+            "main app: removed `d`",
         ]
     );
 }
@@ -4010,28 +4163,93 @@ fn cached_certificates_use_profiles_from_the_local_profile_folders() {
     assert!(run(&[], Some("UDID-1")).0.is_err());
 }
 
-/// A failed tagged step stops a `--source-tags` run and lets a default run go on untagged, at
-/// staging and at build alike.
+/// A failed tagged build stops a `--source-tags` run and lets a default run retry untagged.
 #[test]
 fn source_tags_failures_stop_forced_runs_and_fall_back_by_default() {
-    use super::source_app::{untagged_or_stop, SourceTagsMode, SourceTagsStep};
+    use super::source_app::{untagged_or_stop, SourceTagsMode};
     let err = || anyhow::anyhow!("swift-frontend crashed\nsecond line");
-    for step in [SourceTagsStep::Staging, SourceTagsStep::Build] {
-        let stop = untagged_or_stop(SourceTagsMode::Forced, step, err()).unwrap_err();
-        assert_eq!(format!("{stop:#}"), "swift-frontend crashed\nsecond line");
-        let note = untagged_or_stop(SourceTagsMode::Default, step, err()).unwrap();
-        assert!(
-            note.contains("swift-frontend crashed") && !note.contains("second line"),
-            "the first line only: {note}"
-        );
-        assert!(
-            note.contains(match step {
-                SourceTagsStep::Staging => "staging failed",
-                SourceTagsStep::Build => "built again without them",
-            }),
-            "{note}"
-        );
-    }
+    let stop = untagged_or_stop(SourceTagsMode::Forced, err()).unwrap_err();
+    assert_eq!(format!("{stop:#}"), "swift-frontend crashed\nsecond line");
+    let note = untagged_or_stop(SourceTagsMode::Default, err()).unwrap();
+    assert!(
+        note.contains("swift-frontend crashed") && !note.contains("second line"),
+        "the first line only: {note}"
+    );
+    assert!(note.contains("built again without them"), "{note}");
+
+    // Generic `"xcodebuild failed:"` wrapper header pulls the first real diagnostic line into the
+    // one-line warning instead of cutting off before the cause.
+    let wrapped = anyhow::anyhow!(
+        "xcodebuild failed:\n/repo/App.swift:12:5: error: cannot find 'foo' in scope\nthird line"
+    )
+    .context("building the iOS app for preview");
+    let note = untagged_or_stop(SourceTagsMode::Default, wrapped).unwrap();
+    assert!(
+        note.contains("cannot find 'foo' in scope") && !note.contains("third line"),
+        "{note}"
+    );
+}
+
+#[test]
+fn extract_preview_built_app_path_surfaces_failed_builds_with_build_failed_code() {
+    let err_failed = extract_preview_built_app_path(&serde_json::json!({
+        "ok": false,
+        "status": "failed",
+        "error": "entitlement aps-environment = development is not in the provisioning profile"
+    }))
+    .unwrap_err();
+    assert_eq!(crate::output::error_code(&err_failed), "build_failed");
+    let msg = err_failed.to_string();
+    assert!(msg.contains("aps-environment = development"), "{msg}");
+    assert!(!msg.contains("succeeded without producing"), "{msg}");
+
+    // `ok: false` without `status` still surfaces as `build_failed`.
+    let err_ok_false = extract_preview_built_app_path(&serde_json::json!({
+        "ok": false,
+        "error": "signing identity expired"
+    }))
+    .unwrap_err();
+    assert_eq!(crate::output::error_code(&err_ok_false), "build_failed");
+    assert!(err_ok_false
+        .to_string()
+        .contains("signing identity expired"));
+
+    // Object-form diagnostics fallback.
+    let err_diag_obj = extract_preview_built_app_path(&serde_json::json!({
+        "status": "failed",
+        "diagnostics": [{"message": "Swift compile error in App.swift"}]
+    }))
+    .unwrap_err();
+    assert_eq!(crate::output::error_code(&err_diag_obj), "build_failed");
+    assert!(err_diag_obj.to_string().contains("Swift compile error"));
+
+    // String-array diagnostics fallback.
+    let err_diag_str = extract_preview_built_app_path(&serde_json::json!({
+        "status": "failed",
+        "diagnostics": ["clang: linker command failed with exit code 1"]
+    }))
+    .unwrap_err();
+    assert_eq!(crate::output::error_code(&err_diag_str), "build_failed");
+    assert!(err_diag_str
+        .to_string()
+        .contains("linker command failed with exit code 1"));
+
+    let ok_path = extract_preview_built_app_path(&serde_json::json!({
+        "status": "succeeded",
+        "app_path": "/tmp/Demo.app"
+    }))
+    .unwrap();
+    assert_eq!(ok_path, PathBuf::from("/tmp/Demo.app"));
+
+    let missing_path_err = extract_preview_built_app_path(&serde_json::json!({
+        "status": "succeeded"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        missing_path_err.contains("succeeded without producing an .app bundle path"),
+        "{missing_path_err}"
+    );
 }
 
 #[test]
@@ -4101,24 +4319,35 @@ fn local_profiles_put_development_and_specific_app_ids_first() {
             500,
         ),
     ];
-    let order: Vec<String> = super::signing::local_profiles_for_preview(
-        &profiles,
-        "com.acme.sky.dev",
-        Some("UDID-1"),
-        Some("TEAMORD001"),
-        now,
-    )
-    .iter()
-    .map(|d| d.path.display().to_string())
-    .collect();
+    let order = |mode| -> Vec<String> {
+        super::signing::local_profiles_for_preview(
+            &profiles,
+            &super::signing::LocalProfileQuery {
+                dev_bid: "com.acme.sky.dev",
+                device_udid: Some("UDID-1"),
+                team: Some("TEAMORD001"),
+                channels: super::signing::preview_signing_channels(mode),
+                now_unix: now,
+            },
+        )
+        .iter()
+        .map(|d| d.path.display().to_string())
+        .collect()
+    };
+    use xcloom_pack::ota::install_mode::InstallMode;
     assert_eq!(
-        order,
+        order(InstallMode::SideBySide),
         [
             "dev-exact-early",
             "dev-acme-wild",
             "dev-star",
             "adhoc-exact-late"
         ]
+    );
+    // In place only Development profiles are candidates: a cached Ad Hoc profile never wins.
+    assert_eq!(
+        order(InstallMode::InPlace),
+        ["dev-exact-early", "dev-acme-wild", "dev-star"]
     );
 }
 
@@ -4173,4 +4402,406 @@ fn preview_no_overlay_is_explicit_and_disables_default_source_tags() {
         ..PreviewOptions::default()
     };
     assert_eq!(source_tags_mode(&opts_forced), SourceTagsMode::Forced);
+}
+
+/// The overlay's extras (usage descriptions, approval-sheet note, Pair with Mac code) follow the
+/// dylibs the `.dev` app embeds, never the `--no-overlay` flag alone: an explicit
+/// `--runtime-dylib` is embedded as the kernel and nothing else, even when the overlay is wanted.
+#[test]
+fn overlay_extras_follow_the_embedded_dylibs() {
+    use super::repackage::{ensure_cached_ios_hot_runtime_dylibs, runtime_includes_overlay};
+    use xcloom_pack::ota::RuntimeDylibInjection;
+    use xcloom_sim::{
+        XCLOOM_DEV_OVERLAY_DYLIB_NAME as OVERLAY, XCLOOM_HOT_KERNEL_DYLIB_NAME as KERNEL,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let kernel = td.path().join("prebuilt-kernel.dylib");
+    fs::write(&kernel, synth_test_macho_arm64()).unwrap();
+    for want_overlay in [true, false] {
+        let explicit = ensure_cached_ios_hot_runtime_dylibs(Some(&kernel), want_overlay).unwrap();
+        let names: Vec<&str> = explicit
+            .iter()
+            .map(|d| d.bundle_filename.as_str())
+            .collect();
+        assert_eq!(names, [KERNEL]);
+        assert!(!runtime_includes_overlay(&explicit));
+    }
+
+    let inj = |name: &str| RuntimeDylibInjection {
+        source: kernel.clone(),
+        bundle_filename: name.to_string(),
+    };
+    for (list, has_overlay) in [
+        (vec![], false),
+        (vec![inj(KERNEL)], false),
+        (vec![inj(KERNEL), inj(OVERLAY)], true),
+        (vec![inj(&format!("{OVERLAY}.bak")), inj(KERNEL)], false),
+    ] {
+        assert_eq!(runtime_includes_overlay(&list), has_overlay, "{list:?}");
+    }
+}
+
+/// A rebuild the entitlement gate refuses reaches the `--live` client with the gate's message
+/// (`code: reason` and the impact table, without host paths), not only its code. Other refusals
+/// carry their code alone, so nothing else the hub knows (host paths) goes out.
+#[test]
+fn a_refused_full_ota_rebuild_reaches_the_client_with_the_gate_message() {
+    use super::repackage::RepackageError;
+    use crate::preview_live::upgrade::needs_full_ota_failure;
+    let block = "XCLOOM-PREVIEW-ENTITLEMENT-LOSS: main app loses `com.apple.security.application-groups`\npreview_compat_audit (...), install mode side-by-side, --entitlements auto:\n  BLOCK  main app                      com.acme.sky -> com.acme.sky.dev  `com.apple.security.application-groups` dropped";
+    let (status, body) = RepackageError::EntitlementGate(block.into()).http_response();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        needs_full_ota_failure(status.as_u16(), &body),
+        format!(
+            "/v1/preview/needs-full-ota failed (HTTP 422): repackaged_bundle_entitlement_gate: {block}"
+        )
+    );
+    for (err, code) in [
+        (
+            RepackageError::NotInstallable("/Users/someone/App.app: no profile".into()),
+            "HTTP 422): repackaged_bundle_not_installable",
+        ),
+        (
+            RepackageError::Internal(anyhow::anyhow!(
+                "reading /Users/someone/dev.mobileprovision"
+            )),
+            "HTTP 500): preview_repackage_failed",
+        ),
+    ] {
+        let (status, body) = err.http_response();
+        assert_eq!(
+            needs_full_ota_failure(status.as_u16(), &body),
+            format!("/v1/preview/needs-full-ota failed ({code}")
+        );
+    }
+}
+
+fn synth_macho64_uuid(filetype: u32, uuid: [u8; 16], dylib_load: Option<&str>) -> Vec<u8> {
+    let mut cmds = Vec::new();
+    let mut ncmds: u32 = 1;
+    cmds.extend_from_slice(&0x1bu32.to_le_bytes()); // LC_UUID
+    cmds.extend_from_slice(&24u32.to_le_bytes());
+    cmds.extend_from_slice(&uuid);
+    if let Some(path) = dylib_load {
+        let raw_len = 24 + path.len() + 1;
+        let cmdsize = (raw_len + 7) & !7;
+        cmds.extend_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+        cmds.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+        cmds.extend_from_slice(&24u32.to_le_bytes());
+        cmds.extend_from_slice(&2u32.to_le_bytes());
+        cmds.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        cmds.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        cmds.extend_from_slice(path.as_bytes());
+        cmds.push(0);
+        while cmds.len() % 8 != 0 {
+            cmds.push(0);
+        }
+        ncmds += 1;
+    }
+    let mut out = Vec::with_capacity(32 + cmds.len());
+    out.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+    out.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&filetype.to_le_bytes());
+    out.extend_from_slice(&ncmds.to_le_bytes());
+    out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&cmds);
+    out
+}
+
+#[test]
+fn app_baseline_uuid_and_extract_lc_uuid_follow_debug_dylib_and_two_layer_when_stub_unchanged() {
+    use xcloom_sim::tunnel_room::reuse::{
+        app_baseline_uuid, decide_room_reuse, FreshRoomReason, RoomBuild, RoomReuseDecision,
+        RoomReuseInput, RoomReuseWant, SavedDevice, SavedRoomFacts,
+    };
+    const UUID_A: &str = "1A2B3C4D-0000-1111-2222-333344445555";
+    const UUID_B: &str = "9F8E7D6C-0000-1111-2222-333344445555";
+    const HOST: &str = "BHostKeyOne";
+    const BUNDLE: &str = "com.example.app.dev";
+    const UDID: &str = "00008110-001A2B3C4D5E801E";
+    const DEVICE_FP: &str = "AB12 CD34 EF56 7890";
+    const TTL: u64 = 3_600;
+    const NOW: u64 = 1_800_000_000;
+
+    let td = tempfile::tempdir().unwrap();
+    let app = td.path().join("DebugApp.app");
+    fs::create_dir_all(&app).unwrap();
+    let plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>CFBundleExecutable</key><string>DebugApp</string>\n\
+         <key>CFBundleIdentifier</key><string>com.example.DebugApp</string>\n\
+         </dict></plist>\n";
+    fs::write(app.join("Info.plist"), plist_xml).unwrap();
+
+    let stub = synth_macho64_uuid(2, [0xAA; 16], Some("@rpath/DebugApp.debug.dylib"));
+    let code_v1 = synth_macho64_uuid(
+        6,
+        [
+            0x1A, 0x2B, 0x3C, 0x4D, 0, 0, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55,
+            0x55,
+        ],
+        None,
+    );
+    let code_v2 = synth_macho64_uuid(
+        6,
+        [
+            0x9F, 0x8E, 0x7D, 0x6C, 0, 0, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55,
+            0x55,
+        ],
+        None,
+    );
+    fs::write(app.join("DebugApp"), &stub).unwrap();
+    fs::write(app.join("DebugApp.debug.dylib"), &code_v1).unwrap();
+
+    let base_v1 = app_baseline_uuid(&app).expect("v1 baseline");
+    assert_eq!(base_v1.as_str(), UUID_A);
+    assert_eq!(
+        crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&app).as_deref(),
+        Some(UUID_A)
+    );
+
+    fs::write(app.join("DebugApp.debug.dylib"), &code_v2).unwrap();
+    let base_v2 = app_baseline_uuid(&app).expect("v2 baseline");
+    assert_eq!(base_v2.as_str(), UUID_B);
+    assert_eq!(
+        crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&app).as_deref(),
+        Some(UUID_B)
+    );
+
+    let saved_v1 = SavedRoomFacts {
+        host_pubkey_b64: HOST,
+        host_secret_pubkey_b64: Some(HOST),
+        pair_secret: Some("pair-secret"),
+        pending_successor_room_id: None,
+        baseline_uuid: Some(UUID_A),
+        bundle_id: Some(BUNDLE),
+        device_udid: Some(UDID),
+        device: SavedDevice::Approved(DEVICE_FP),
+        last_active_unix_secs: NOW - 10,
+    };
+    let want_v1 = RoomBuild::new(base_v1, BUNDLE, Some(UDID));
+    let want_v2 = RoomBuild::new(base_v2, BUNDLE, Some(UDID));
+    assert_eq!(
+        decide_room_reuse(&RoomReuseInput {
+            saved: Some(saved_v1),
+            want: RoomReuseWant {
+                host_pubkey_b64: HOST,
+                build: &want_v1,
+                now_unix_secs: NOW,
+                idle_ttl_secs: TTL,
+            },
+            relay: None,
+        }),
+        RoomReuseDecision::Reuse
+    );
+    assert_eq!(
+        decide_room_reuse(&RoomReuseInput {
+            saved: Some(saved_v1),
+            want: RoomReuseWant {
+                host_pubkey_b64: HOST,
+                build: &want_v2,
+                now_unix_secs: NOW,
+                idle_ttl_secs: TTL,
+            },
+            relay: None,
+        }),
+        RoomReuseDecision::Fresh(FreshRoomReason::BaselineChanged)
+    );
+
+    let two_app = td.path().join("TwoLayerApp.app");
+    fs::create_dir_all(two_app.join("Frameworks")).unwrap();
+    let two_plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>CFBundleExecutable</key><string>TwoLayerApp</string>\n\
+         <key>CFBundleIdentifier</key><string>com.example.TwoLayerApp</string>\n\
+         <key>XCLoomCodeDylibRelPath</key><string>Frameworks/libXCLoomAppCode.dylib</string>\n\
+         </dict></plist>\n";
+    fs::write(two_app.join("Info.plist"), two_plist).unwrap();
+    fs::write(
+        two_app.join("TwoLayerApp"),
+        synth_macho64_uuid(2, [0xCC; 16], None),
+    )
+    .unwrap();
+    fs::write(two_app.join("Frameworks/libXCLoomAppCode.dylib"), &code_v2).unwrap();
+    assert_eq!(app_baseline_uuid(&two_app).unwrap().as_str(), UUID_B);
+    assert_eq!(
+        crate::preview_live::upgrade::extract_app_bundle_lc_uuid(&two_app).as_deref(),
+        Some(UUID_B)
+    );
+}
+
+#[test]
+fn preview_options_two_layer_dev_layout_and_no_runtime_wiring_characterization() {
+    use super::source_app::build_preview_local_build_options_with_context_and_two_layer_env;
+    use xcloom_core::config::ApplePlatform;
+    use xcloom_direct::direct_macos::two_layer::{
+        plan_two_layer_link_pure, two_layer_policy_for_dev_layout, TwoLayerEligibilityInput,
+        TwoLayerFallbackReason, TwoLayerPlan,
+    };
+    use xcloom_direct::direct_macos::{DevLayout, MacosDirectBuildOptions};
+
+    let ctx = PreviewLocalBuildFallbackContext {
+        is_macos: true,
+        fallback_disabled_by_env: false,
+        untrusted_pr: false,
+        keychain_locked: false,
+        has_local_keychain_dev_identity: false,
+        has_matching_cached_signing: false,
+    };
+    let map_to_plan = |lopts: &xcloom_worker::LocalBuildOptions,
+                       project_enable_debug_dylib: Option<&str>| {
+        let mut direct_opts = MacosDirectBuildOptions::new(&lopts.repo_dir, "/tmp/w", "/tmp/c");
+        direct_opts.platform = ApplePlatform::Ios;
+        xcloom_worker::local_pipeline::direct::apply_local_two_layer_direct_options(
+            lopts,
+            &mut direct_opts,
+        );
+        // Effective ENABLE_DEBUG_DYLIB combines extra_xcode_args override over project setting.
+        let extra_override = lopts
+            .extra_xcode_args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("ENABLE_DEBUG_DYLIB="));
+        let effective_debug_dylib = extra_override
+            .or(project_enable_debug_dylib)
+            .map(str::to_string);
+        (
+            direct_opts.no_runtime,
+            plan_two_layer_link_pure(&TwoLayerEligibilityInput {
+                policy: two_layer_policy_for_dev_layout(direct_opts.dev_layout),
+                platform: direct_opts.platform,
+                is_debug: true,
+                is_archive: false,
+                is_order_profile: false,
+                no_runtime: direct_opts.no_runtime,
+                enable_debug_dylib_setting: effective_debug_dylib,
+                product_name: "DemoApp".to_string(),
+                source_root: None,
+                other_ldflags: Vec::new(),
+                ld_setting_flags: Vec::new(),
+                explicit_entry_point: None,
+            }),
+        )
+    };
+
+    // 1. Default (no env var): SingleBinary, injects ENABLE_DEBUG_DYLIB=NO, planner stays Disabled,
+    //    and `no_runtime` stays false on `MacosDirectBuildOptions` even for `--persist` so
+    //    SingleBinary receipts never diverge.
+    let base_opts = PreviewOptions {
+        repo: PathBuf::from("/tmp/demo"),
+        scheme: Some("DemoApp".into()),
+        ..PreviewOptions::default()
+    };
+    let lopts_default = build_preview_local_build_options_with_context_and_two_layer_env(
+        &base_opts,
+        String::new(),
+        ctx,
+        None,
+    );
+    assert_eq!(lopts_default.dev_layout, DevLayout::SingleBinary);
+    assert!(!lopts_default.no_runtime);
+    assert!(lopts_default
+        .extra_xcode_args
+        .iter()
+        .any(|a| a == "ENABLE_DEBUG_DYLIB=NO"));
+    assert_eq!(
+        map_to_plan(&lopts_default, None),
+        (
+            false,
+            TwoLayerPlan::SingleExecutable {
+                reason: TwoLayerFallbackReason::PolicyDisabled,
+            }
+        )
+    );
+    let lopts_default_persist = build_preview_local_build_options_with_context_and_two_layer_env(
+        &PreviewOptions {
+            persist: true,
+            ..base_opts.clone()
+        },
+        String::new(),
+        ctx,
+        None,
+    );
+    assert!(lopts_default_persist.no_runtime);
+    assert!(
+        !map_to_plan(&lopts_default_persist, None).0,
+        "SingleBinary direct_opts.no_runtime must stay false so preview vs preview --persist share receipts"
+    );
+
+    // 2. Explicit opt-in (`XCLOOM_TWO_LAYER_DEV=1`): TwoLayer, does NOT inject ENABLE_DEBUG_DYLIB=NO,
+    //    plans bundle-root `DemoApp.xcloom.dylib` unless project explicitly authored ENABLE_DEBUG_DYLIB=NO.
+    let lopts_opt_in = build_preview_local_build_options_with_context_and_two_layer_env(
+        &base_opts,
+        String::new(),
+        ctx,
+        Some("1"),
+    );
+    assert_eq!(lopts_opt_in.dev_layout, DevLayout::TwoLayer);
+    assert!(!lopts_opt_in.no_runtime);
+    assert!(!lopts_opt_in
+        .extra_xcode_args
+        .iter()
+        .any(|a| a.starts_with("ENABLE_DEBUG_DYLIB=")));
+    match map_to_plan(&lopts_opt_in, None) {
+        (false, TwoLayerPlan::TwoLayer(plan)) => {
+            assert_eq!(plan.code_dylib_rel_path, "DemoApp.xcloom.dylib");
+            assert_eq!(
+                plan.code_dylib_install_name,
+                "@executable_path/DemoApp.xcloom.dylib"
+            );
+        }
+        other => panic!("expected TwoLayer plan under XCLOOM_TWO_LAYER_DEV=1, got {other:?}"),
+    }
+    assert_eq!(
+        map_to_plan(&lopts_opt_in, Some("NO")),
+        (
+            false,
+            TwoLayerPlan::SingleExecutable {
+                reason: TwoLayerFallbackReason::DebugDylibDisabled,
+            }
+        )
+    );
+
+    // 3. `--no-runtime` (and `--persist` without `--live`) forces fallback even under XCLOOM_TWO_LAYER_DEV=1.
+    for (label, opts) in [
+        (
+            "--no-runtime",
+            PreviewOptions {
+                no_runtime: true,
+                ..base_opts.clone()
+            },
+        ),
+        (
+            "--persist without --live",
+            PreviewOptions {
+                persist: true,
+                live: false,
+                ..base_opts
+            },
+        ),
+    ] {
+        let lopts_nr = build_preview_local_build_options_with_context_and_two_layer_env(
+            &opts,
+            String::new(),
+            ctx,
+            Some("1"),
+        );
+        assert!(lopts_nr.no_runtime, "{label} must set no_runtime=true");
+        assert_eq!(
+            map_to_plan(&lopts_nr, None),
+            (
+                true,
+                TwoLayerPlan::SingleExecutable {
+                    reason: TwoLayerFallbackReason::NoRuntimeRequested,
+                }
+            ),
+            "{label} must fall back to SingleExecutable"
+        );
+    }
 }

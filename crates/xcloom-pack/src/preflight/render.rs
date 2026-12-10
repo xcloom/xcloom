@@ -232,6 +232,9 @@ pub fn format_preflight_human_with(rep: &PreflightReport, verbose: bool) -> Stri
     if let Some(note) = mode_note(rep) {
         let _ = writeln!(out, "  note: {note}");
     }
+    for boundary in &rep.unchecked_boundaries {
+        let _ = writeln!(out, "  unchecked: {boundary}");
+    }
     if !rep.scope.is_empty() {
         let _ = writeln!(out, "  scope: {}", rep.scope);
     }

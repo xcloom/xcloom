@@ -392,6 +392,22 @@ impl DepPathNormalizer {
     /// `source_root`, `repo_root`, `work_root`, `cache_dir`, `global_cache_dir`,
     /// `source_packages_dirs`, and stable toolchain/SDK roots.
     pub(super) fn normalize_flag_arg(&self, arg: &str) -> String {
+        if let Some(val) = arg.strip_prefix("-vfsoverlay=")
+            && is_xcloom_managed_vfsoverlay_path(val)
+        {
+            return format!("-vfsoverlay={VFSOVERLAY_CACHE_KEY_SENTINEL}");
+        }
+        if let Some(val) = arg.strip_prefix("-ivfsoverlay=")
+            && is_xcloom_managed_vfsoverlay_path(val)
+        {
+            return format!("-ivfsoverlay={VFSOVERLAY_CACHE_KEY_SENTINEL}");
+        }
+        if let Some(rest) = arg.strip_prefix("-ivfsoverlay")
+            && !rest.is_empty()
+            && is_xcloom_managed_vfsoverlay_path(rest)
+        {
+            return format!("-ivfsoverlay{VFSOVERLAY_CACHE_KEY_SENTINEL}");
+        }
         let norm_path_str = |raw: &str| -> String {
             if raw.starts_with('/')
                 || raw.contains("/direct-build/")
@@ -438,6 +454,16 @@ impl DepPathNormalizer {
             return self.normalize_search_dir(Path::new(arg));
         }
         normalize_cache_key_arg_with_roots(arg, &self.source_root, self.repo_root.as_deref())
+    }
+
+    /// Normalize a full compiler flag argv slice, replacing XCLoom-managed 2-token
+    /// `-vfsoverlay <path>` and `-ivfsoverlay <path>` pairs with
+    /// [`VFSOVERLAY_CACHE_KEY_SENTINEL`] while preserving user-supplied overlays verbatim.
+    pub(super) fn normalize_flag_argv(&self, args: &[String]) -> Vec<String> {
+        normalize_xcloom_vfsoverlay_argv(args)
+            .iter()
+            .map(|a| self.normalize_flag_arg(a))
+            .collect()
     }
 
     /// Map a normalized dependency token back to a concrete path in the active worktree/cache.
@@ -1066,7 +1092,7 @@ pub(super) fn compute_c_perfile_base_key(
         display_rel(src, source_root)
     };
     let mut h = Sha256::new();
-    h.update(b"xcloom-perfile-c-base-v3\0");
+    h.update(b"xcloom-perfile-c-base-v4\0");
     h.update(tc_domain);
     h.update(rel.as_bytes());
     h.update(b"\0");

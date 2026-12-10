@@ -3,6 +3,7 @@
 //! repository policy shared with remote runners.
 
 pub mod cache_explain;
+pub mod dev_provision;
 pub mod gen_cache;
 pub mod job_capabilities;
 pub mod job_io;
@@ -20,6 +21,10 @@ pub mod workspace_reconcile;
 pub mod worktree_cache;
 pub mod zero_trust;
 
+pub use dev_provision::{
+    discover_dev_provision_targets, validate_dev_bundle_id_suffix, DevProvisionDiscovery,
+    DiscoveredDevTarget, DEFAULT_DEV_BUNDLE_ID_SUFFIX,
+};
 pub use gen_cache::*;
 pub use job_capabilities::JobSecurityCapabilities;
 pub use job_io::{
@@ -58,9 +63,9 @@ pub use local_pipeline::{
     resolve_early_xcode_build_and_dev_dir, resolve_local_build_engine,
     resolve_local_build_platform, resolve_local_cli_spm_cache_config,
     resolve_local_cli_spm_cache_config_with, resolve_local_configuration,
-    resolve_local_configuration_for, resolve_local_xcodebuild_l2_s3_cas,
-    resolve_local_xcodebuild_l2_s3_cas_with_env, resolve_repo_swift_compiler_settings,
-    resolve_standalone_spm_to_shared_snapshot,
+    resolve_local_configuration_for, resolve_local_configuration_for_project,
+    resolve_local_xcodebuild_l2_s3_cas, resolve_local_xcodebuild_l2_s3_cas_with_env,
+    resolve_repo_swift_compiler_settings, resolve_standalone_spm_to_shared_snapshot,
     resolve_standalone_spm_to_shared_snapshot_with_locked, run_local_pipeline,
     runner_failure_diagnostics, sanitize_artifact_stem, short_unix_socket_tempdir,
     sync_build_warnings, traces_dir, validate_local_untrusted_pr_inputs, validate_scheme_name,

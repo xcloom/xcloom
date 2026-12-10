@@ -349,10 +349,9 @@ pub(crate) async fn put_file_manifest_locked(
                 .write(true)
                 .open(&lock_path)
                 .with_context(|| format!("opening manifest lock {}", lock_path.display()))?;
-            lock_file
-                .lock()
-                .with_context(|| format!("acquiring exclusive flock on {}", lock_path.display()))?;
-            Some(lock_file)
+            let locked = xcloom_core::fs_safe::LockedFile::lock_exclusive(lock_file)
+                .with_context(|| format!("acquiring exclusive lock on {}", lock_path.display()))?;
+            Some(locked)
         } else {
             None
         };

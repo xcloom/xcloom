@@ -1,0 +1,29 @@
+{
+  "name": "ResKit",
+  "version": "1.0.0",
+  "summary": "Resource bundle + [CP-User] script pod fixture.",
+  "homepage": "https://example.invalid/ResKit",
+  "license": {
+    "type": "MIT"
+  },
+  "authors": "XCLoom Fixture",
+  "source": {
+    "path": "."
+  },
+  "platforms": {
+    "ios": "17.0"
+  },
+  "swift_versions": "5.0",
+  "source_files": "Sources/**/*.swift",
+  "resource_bundles": {
+    "ResKitAssets": [
+      "Resources/*.txt"
+    ]
+  },
+  "script_phases": {
+    "name": "GenerateResStamp",
+    "script": "echo \"cp-user-ran\" > \"${DERIVED_FILE_DIR}/cp_user_stamp.txt\"",
+    "execution_position": "before_compile"
+  },
+  "swift_version": "5.0"
+}

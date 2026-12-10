@@ -136,10 +136,10 @@ where
     let abi_dst = abi_stage_dir.join(format!("{}.abi.json", spec.target.module_name));
 
     let mut fe_common = if let Some(ref prep) = workdir.prepared_explicit {
-        apply_explicit_modules_to_frontend_args(
-            &workdir.base_fe_common,
-            &prep.frontend_args,
-            prep.bridging_pch_path.as_deref(),
+        plan_dynamic_swift_argv_for_prepared(
+            ToolKind::SwiftFrontend,
+            workdir.base_fe_common.clone(),
+            prep,
         )
     } else {
         workdir.base_fe_common.clone()
@@ -165,6 +165,10 @@ where
             rewrite_import_objc_header_arg(&mut fe_common, &pch);
         }
     }
+
+    // Rule 3: attach `-vfsoverlay <path>` ONLY to the executor invocation (`fe_common`), never
+    // into `inputs.base_flags` (which feed BSP / `sourcekit-lsp`) or `target_env_key`.
+    append_vfsoverlay_args(&mut fe_common, workdir.vfs_overlay_path.as_deref());
 
     let abi_includes_internals = cctx.enable_testing || !spec.emit_module;
     let s1_args = build_stage1_args(cctx, workdir, &mod_dst, &abi_dst, &fe_common);
@@ -221,30 +225,27 @@ fn build_stage1_args(
     abi_dst: &Path,
     fe_common: &[String],
 ) -> Vec<String> {
-    let mut s1_args = vec![
-        "-frontend".to_string(),
-        "-emit-module".to_string(),
-        "-o".to_string(),
-        mod_dst.display().to_string(),
-        "-emit-abi-descriptor-path".to_string(),
-        abi_dst.display().to_string(),
-        "-experimental-skip-non-inlinable-function-bodies-without-types".to_string(),
-    ];
-    if !cctx.spec.emit_module && !cctx.enable_testing {
+    let objc_header_arg = workdir
+        .objc_header_rel
+        .as_ref()
+        .map(|hdr_rel| format!("../{hdr_rel}"));
+    let input_args: Vec<String> = workdir
+        .rel_swift_inputs
+        .iter()
+        .map(|(_, clean_in, _)| clean_in.clone())
+        .collect();
+    build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
+        mod_dst,
+        abi_dst: Some(abi_dst),
+        objc_header_arg: objc_header_arg.as_deref(),
         // Throwaway `abi-stage` probe only (never imported by downstream targets and never alters
         // Stage-2 `.o` codegen): include `internal` declarations in `ABIRoot` so leaf app targets
         // with `ENABLE_TESTABILITY=NO` still get Tier-1 & Tier-2 `.o` CAS.
-        s1_args.push("-enable-testing".to_string());
-    }
-    if let Some(ref hdr_rel) = workdir.objc_header_rel {
-        s1_args.push("-emit-objc-header-path".into());
-        s1_args.push(format!("../{hdr_rel}"));
-    }
-    s1_args.extend(fe_common.iter().cloned());
-    for (_, clean_in, _) in &workdir.rel_swift_inputs {
-        s1_args.push(clean_in.clone());
-    }
-    s1_args
+        force_enable_testing: !cctx.spec.emit_module && !cctx.enable_testing,
+        objc_header_before_skip_bodies: false,
+        fe_common,
+        input_args: &input_args,
+    })
 }
 
 fn prune_two_pass_outputs(
@@ -269,6 +270,11 @@ fn prune_two_pass_outputs(
 impl<'a> TwoPassSetup<'a> {
     fn collect_own_and_tracked_paths(&self) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
         let mut own_paths: Vec<PathBuf> = self.inputs.swift_abs_paths.clone();
+        for eff in &self.inputs.swift_effective_paths {
+            if !own_paths.contains(eff) {
+                own_paths.push(eff.clone());
+            }
+        }
         for (_, clean_in, _) in &self.workdir.rel_swift_inputs {
             own_paths.push(self.workdir.shadow_src_abs.join(clean_in));
         }
@@ -365,7 +371,8 @@ impl<'a> TwoPassSetup<'a> {
                 bail_reason = "old-cst-unavailable";
                 break;
             };
-            let Ok(src_str) = fs::read_to_string(&self.inputs.swift_abs_paths[ci]) else {
+            let Ok(src_str) = SwiftSourceReader::read_utf8(&self.inputs.swift_effective_paths[ci])
+            else {
                 fast_ok = false;
                 bail_reason = "read-src-failed";
                 break;
@@ -737,7 +744,7 @@ impl<'a> TwoPassSetup<'a> {
             global_cache_dir: ctx.global_cache_dir.map(Path::to_path_buf),
             shadow_src_abs: self.workdir.shadow_src_abs.clone(),
             inc_dir: inc_dir.clone(),
-            swift_abs_paths: self.inputs.swift_abs_paths.clone(),
+            swift_abs_paths: self.inputs.swift_effective_paths.clone(),
             objc_header_rel: None,
             objc_hdr_abs: None,
             pf,
@@ -856,7 +863,7 @@ impl<'a> TwoPassSetup<'a> {
             let mut s2_out = false;
             let mod_name_ref = &spec.target.module_name;
             let abi_stage_ref = &self.abi_stage_dir;
-            let swift_abs_ref = &self.inputs.swift_abs_paths;
+            let swift_abs_ref = &self.inputs.swift_effective_paths;
             let objc_hdr_ref = self.objc_hdr_abs.as_deref();
             let mod_dst_ref = &self.mod_dst;
             let shadow_src_ref = self.workdir.shadow_src_abs.as_path();
@@ -996,7 +1003,7 @@ impl<'a> TwoPassSetup<'a> {
             let (a, p, s) = compute_swift_module_abi_digest(
                 &spec.target.module_name,
                 &self.abi_stage_dir,
-                &self.inputs.swift_abs_paths,
+                &self.inputs.swift_effective_paths,
                 self.cctx.is_debug_onone,
                 self.abi_includes_internals,
                 self.objc_hdr_abs.as_deref(),
@@ -1065,7 +1072,7 @@ impl<'a> TwoPassSetup<'a> {
                     global_cache_dir: ctx.global_cache_dir.map(Path::to_path_buf),
                     shadow_src_abs: self.workdir.shadow_src_abs.clone(),
                     inc_dir: inc_dir.clone(),
-                    swift_abs_paths: self.inputs.swift_abs_paths.clone(),
+                    swift_abs_paths: self.inputs.swift_effective_paths.clone(),
                     objc_header_rel: self.workdir.objc_header_rel.clone(),
                     objc_hdr_abs: self.objc_hdr_abs.clone(),
                     pf,
@@ -1117,7 +1124,7 @@ impl<'a> TwoPassSetup<'a> {
                         &intra_iface,
                         &pf.rels,
                         &pf.hashes,
-                        &self.inputs.swift_abs_paths,
+                        &self.inputs.swift_effective_paths,
                         &recorded_metas,
                     );
                     (recorded_2pass_obj_keys, final_2pass_env_hex) = collect_local_obj_keys(
@@ -1189,7 +1196,7 @@ impl<'a> TwoPassSetup<'a> {
                         &intra_iface,
                         &pf.rels,
                         &pf.hashes,
-                        &self.inputs.swift_abs_paths,
+                        &self.inputs.swift_effective_paths,
                         &recorded_metas,
                     );
                     (recorded_2pass_obj_keys, final_2pass_env_hex) = collect_local_obj_keys(

@@ -172,6 +172,8 @@ fn direct_eligibility_keeps_bare_swift_and_uxdemo_empty_xcodeproj_on_standalone_
 #[cfg(target_os = "macos")]
 #[test]
 fn direct_eligibility_detects_real_xcodegen_project_yml_on_macos() {
+    // The fixture must build on the Direct engine whichever Xcode the host has.
+    xcloom_direct::product_spec::live::test_specs::assume_matched();
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("DirectApp");
     fs::create_dir_all(repo.join("Sources")).unwrap();

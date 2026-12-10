@@ -533,23 +533,33 @@ final class XCLoomDevCompareView: UIView, UIGestureRecognizerDelegate {
         let scale = max(traitCollection.displayScale, 1)
         let lineX = (x * scale).rounded() / scale
         divider.frame = CGRect(x: lineX - 1, y: 0, width: 2, height: bounds.height)
-        let region = capsuleGuide.region.isEmpty ? bounds : capsuleGuide.region
-        let half = Self.knobHitSize / 2
-        knob.frame = CGRect(
-            x: min(max(lineX - half, bounds.minX), bounds.maxX - Self.knobHitSize),
-            y: region.midY - half,
-            width: Self.knobHitSize,
-            height: Self.knobHitSize
+        let safeFallback = bounds.inset(by: safeAreaInsets)
+        let region = !capsuleGuide.region.isEmpty
+            ? capsuleGuide.region
+            : (safeFallback.width > 0 && safeFallback.height > 0 ? safeFallback : bounds)
+        var topClearY = region.minY
+        for chip in [beforeChip, afterChip] where !chip.isHidden && chip.frame.height > 0 {
+            topClearY = max(topClearY, chip.frame.maxY + 8)
+        }
+        let bottomClearY = (!controlBar.isHidden && controlBar.frame.height > 0 && controlBar.frame.minY > region.minY)
+            ? min(region.maxY, controlBar.frame.minY - 8)
+            : region.maxY
+        knob.frame = XCLoomDevCompareCurtain.knobFrame(
+            dividerX: lineX,
+            safeRegion: region,
+            topClearY: topClearY,
+            bottomClearY: bottomClearY,
+            hitSize: Self.knobHitSize
         )
     }
 
-    /// Where the divider travels: on an unfolded iPhone Duo (vertical fold) the screen half that
-    /// holds the controls, else the whole width.
+    /// Where the divider travels while dragging: inside the safe area (avoiding landscape
+    /// Dynamic Island/notch insets) and on an unfolded iPhone Duo on the controls' half of the
+    /// vertical fold. `.before` and `.after` endpoints still sweep to full `bounds`.
     private var curtainSpan: CGRect {
-        let verticalFold = XCLoomDevFold.divisions(in: self).contains { division in
-            division.height >= division.width && XCLoomDevFold.sides(of: bounds, division: division) != nil
-        }
-        return XCLoomDevCompareCurtain.span(bounds: bounds, pane: verticalFold ? capsuleGuide.region : nil)
+        let safeFallback = bounds.inset(by: safeAreaInsets)
+        let candidate = !capsuleGuide.region.isEmpty ? capsuleGuide.region : safeFallback
+        return XCLoomDevCompareCurtain.span(bounds: bounds, pane: candidate)
     }
 
     /// Chip fades, button highlight and the spoken value for `curtain`.

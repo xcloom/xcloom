@@ -1,3 +1,4 @@
+use super::hot_layout_binary::AcceptedPatchAbiOverlay;
 use super::*;
 use crate::pbxproj_build::{display_rel, finish_checked_output_limited, unique_cache_tmp_path};
 use anyhow::{bail, Context, Result};
@@ -13,13 +14,137 @@ use xcloom_core::config::ApplePlatform;
 use xcloom_core::process_guard::{CancelToken, WaitLimits};
 use xcloom_sign::{sign_macho_file_pure, PureSignOptions, SigningMaterial};
 
-#[path = "hot_layout.rs"]
-mod hot_layout;
-pub(crate) use hot_layout::extract_nominal_stored_properties;
-use hot_layout::{check_layouts, target_layouts};
+const MIN_HOT_INDEX_SCHEMA_VERSION: u32 = 1;
+const HOT_INDEX_SCHEMA_VERSION: u32 = 4;
+
+/// RAII cleanup guard for intermediate `.o` files and temporary `-emit-module` directory during
+/// hot-patch compilation so every early return, error, or ABI rejection leaves zero stray files.
+struct HotBuildCleanupGuard {
+    objs: Vec<PathBuf>,
+    temp_dir: Option<PathBuf>,
+}
+
+impl HotBuildCleanupGuard {
+    fn new(temp_dir: Option<PathBuf>) -> Self {
+        Self {
+            objs: Vec::new(),
+            temp_dir,
+        }
+    }
+
+    fn finish_temp_dir(&mut self) {
+        if let Some(dir) = self.temp_dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn into_objects(mut self) -> Vec<PathBuf> {
+        self.finish_temp_dir();
+        std::mem::take(&mut self.objs)
+    }
+}
+
+impl Drop for HotBuildCleanupGuard {
+    fn drop(&mut self) {
+        for p in &self.objs {
+            let _ = fs::remove_file(p);
+        }
+        self.finish_temp_dir();
+    }
+}
+
+/// RAII cleanup guard for a staged temporary file (e.g. `.patch-*.dylib.tmp`) so every early
+/// return or error in linking, permissions, signing, index persistence, or atomic rename cleans
+/// up the staged file automatically.
+struct StagedFileGuard(Option<PathBuf>);
+
+impl StagedFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("staged file path accessed before disarm")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 fn default_true_hot() -> bool {
     true
+}
+
+/// Explicit build-product classification for a [`DirectHotTargetEntry`], used to determine
+/// multi-target compile order and baseline host Mach-O attribution without path-extension
+/// heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotTargetKind {
+    LocalSpm,
+    StaticLibrary,
+    DynamicFramework,
+    AppExtension,
+    Application,
+}
+
+impl HotTargetKind {
+    pub(super) fn compile_rank(self) -> usize {
+        match self {
+            Self::LocalSpm => 0,
+            Self::StaticLibrary => 1,
+            Self::DynamicFramework => 2,
+            Self::AppExtension => 3,
+            Self::Application => 4,
+        }
+    }
+}
+
+/// A linked Mach-O host image (app bundle, dynamic framework, or app extension) that statically
+/// links a static library, static framework, or local SwiftPM target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineHostImage {
+    pub app_bundle_path: PathBuf,
+    pub executable_path: PathBuf,
+}
+
+/// Optional C-1 resource-hot metadata persisted per target in `hot-index.json` so host watch
+/// loops (`dev`, `hot`, `preview --live`) classify resource changes against real bundle locales,
+/// catalogs, and build settings without guessing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectHotResourceTargetMeta {
+    pub source_bundle_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_catalogs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xcstrings_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub string_catalog_generate_symbols: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_accent_color_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_background_color_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_icon_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_storyboard_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_strings_tables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_locales: Vec<String>,
+    #[serde(default)]
+    pub development_region: String,
 }
 
 /// Persisted metadata for a Swift target compiled by `build_macos_direct`, enabling sub-second
@@ -40,6 +165,8 @@ pub struct DirectHotTargetEntry {
     pub application_extension_api_only: bool,
     #[serde(default)]
     pub is_local_spm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<HotTargetKind>,
     #[serde(default = "default_true_hot")]
     pub enable_testability: bool,
     /// `true` only when the target was compiled with `-enable-implicit-dynamic` (and linked with
@@ -55,6 +182,14 @@ pub struct DirectHotTargetEntry {
     pub dep_modulemaps: Vec<PathBuf>,
     pub app_bundle_path: PathBuf,
     pub executable_path: PathBuf,
+    /// Linked Mach-O host image(s) that link this target when it is a static library, static
+    /// framework, or local SwiftPM library (without overwriting `app_bundle_path`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_host_images: Vec<BaselineHostImage>,
+    /// Newly introduced nominal/protocol/opaque ABI entries accepted by earlier hot patches since
+    /// the last full build, merged onto the baseline binary before verifying later patches.
+    #[serde(default, skip_serializing_if = "AcceptedPatchAbiOverlay::is_empty")]
+    pub accepted_abi_overlay: AcceptedPatchAbiOverlay,
     #[serde(default)]
     pub inc_dir: Option<PathBuf>,
     #[serde(default)]
@@ -67,31 +202,35 @@ pub struct DirectHotTargetEntry {
     pub dir_swift_snapshot_rel: Vec<String>,
     #[serde(default)]
     pub file_hashes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub stored_props_by_file: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    /// Version of the layout extractor that wrote `stored_props_by_file`; an index from an older
-    /// one (no field) makes the next patch a rebuild that rewrites it.
-    #[serde(default = "LayoutVersion::legacy")]
-    pub layout_version: LayoutVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_meta: Option<DirectHotResourceTargetMeta>,
 }
 
-/// [`DirectHotTargetEntry::layout_version`]. A new entry has the current version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct LayoutVersion(pub u32);
-
-impl LayoutVersion {
-    /// Bumped with every change to the layout signatures (`hot_layout`).
-    pub const CURRENT: u32 = 4;
-
-    fn legacy() -> Self {
-        Self(3)
-    }
-}
-
-impl Default for LayoutVersion {
-    fn default() -> Self {
-        Self(Self::CURRENT)
+impl DirectHotTargetEntry {
+    /// Explicit target kind, falling back deterministically for legacy v1/v2 indexes written
+    /// before `target_kind` existed.
+    pub fn effective_target_kind(&self) -> HotTargetKind {
+        if let Some(kind) = self.target_kind {
+            return kind;
+        }
+        if self.is_local_spm {
+            HotTargetKind::LocalSpm
+        } else if self.is_appex {
+            HotTargetKind::AppExtension
+        } else if self.app_bundle_path.as_os_str().is_empty()
+            || !self.baseline_host_images.is_empty()
+        {
+            HotTargetKind::StaticLibrary
+        } else if self
+            .app_bundle_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("framework"))
+        {
+            HotTargetKind::DynamicFramework
+        } else {
+            HotTargetKind::Application
+        }
     }
 }
 
@@ -128,6 +267,10 @@ pub struct DirectHotIndex {
     #[serde(default)]
     pub default_platform: String,
     pub shared_module_cache: PathBuf,
+    #[serde(default)]
+    pub variant: BuildVariant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
     pub targets: Vec<DirectHotTargetEntry>,
 }
 
@@ -177,32 +320,29 @@ pub struct HotRunControl {
     pub(crate) on_stage: Option<fn(&str, &CancelToken)>,
 }
 
-/// A Swift file a hot patch compiled before `hot-index.json` listed it.
+/// A Swift file and/or newly introduced binary ABI overlay a hot patch compiled before
+/// `hot-index.json` recorded it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotIndexAddition {
     pub target_name: String,
     pub platform: String,
+    #[serde(default)]
     pub rel: String,
+    #[serde(default)]
     pub hash: String,
-    pub stored_props: BTreeMap<String, Vec<String>>,
-    /// The file was already indexed and only gained types: `stored_props` holds just those, they
-    /// join its baseline, and its hash stays (so it is still compiled into later patches).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub types_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_overlay: Option<AcceptedPatchAbiOverlay>,
 }
 
 /// Record `additions` (from [`DirectHotPatchResult::pending_index_additions`]) in
-/// `<work_dir>/hot-index.json`, so later patches treat those files as part of the baseline.
+/// `<work_dir>/hot-index.json`, so later patches treat those files and newly introduced types as
+/// part of the baseline.
 pub fn commit_hot_index_additions(work_dir: &Path, additions: &[HotIndexAddition]) -> Result<()> {
     if additions.is_empty() {
         return Ok(());
     }
     let index_path = work_dir.join("hot-index.json");
-    let mut index: DirectHotIndex = serde_json::from_str(
-        &fs::read_to_string(&index_path)
-            .with_context(|| format!("reading {}", index_path.display()))?,
-    )
-    .with_context(|| format!("parsing {}", index_path.display()))?;
+    let mut index = hot_index::read_hot_index_json(&index_path)?;
     if apply_index_additions(&mut index, additions) {
         save_hot_index_if_changed(&index_path, &index)?;
     }
@@ -217,33 +357,27 @@ fn apply_index_additions(index: &mut DirectHotIndex, additions: &[HotIndexAdditi
         }) else {
             continue;
         };
-        if add.types_only {
-            let baseline = target
-                .stored_props_by_file
-                .entry(add.rel.clone())
-                .or_default();
-            for (ty, sig) in &add.stored_props {
-                if !baseline.contains_key(ty) {
-                    baseline.insert(ty.clone(), sig.clone());
+        if !add.rel.is_empty() {
+            for list in [
+                &mut target.swift_files_rel,
+                &mut target.dir_swift_snapshot_rel,
+            ] {
+                if !list.iter().any(|r| r == &add.rel) {
+                    list.push(add.rel.clone());
+                    list.sort();
                     changed = true;
                 }
             }
-            continue;
-        }
-        for list in [
-            &mut target.swift_files_rel,
-            &mut target.dir_swift_snapshot_rel,
-        ] {
-            if !list.iter().any(|r| r == &add.rel) {
-                list.push(add.rel.clone());
-                list.sort();
+            if target.file_hashes.get(&add.rel) != Some(&add.hash) {
+                target.file_hashes.insert(add.rel.clone(), add.hash.clone());
+                changed = true;
             }
         }
-        target.file_hashes.insert(add.rel.clone(), add.hash.clone());
-        target
-            .stored_props_by_file
-            .insert(add.rel.clone(), add.stored_props.clone());
-        changed = true;
+        if let Some(ref ov) = add.abi_overlay
+            && target.accepted_abi_overlay.merge_from(ov)
+        {
+            changed = true;
+        }
     }
     changed
 }
@@ -312,6 +446,9 @@ pub struct DirectHotPatchResult {
     /// dispatch flags (`-enable-implicit-dynamic` / `-Wl,-interposable`).
     #[serde(default)]
     pub hot_ready: bool,
+    /// Dirty targets in this patch compiled without `-enable-implicit-dynamic`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_hot_ready_targets: Vec<String>,
     #[serde(default)]
     pub patch_sha12: String,
     /// Swift files first compiled by this patch, not yet in `hot-index.json` (only with
@@ -344,6 +481,7 @@ pub(super) struct DirectHotTargetBuildSpec<'a> {
     pub(super) is_appex: bool,
     pub(super) application_extension_api_only: bool,
     pub(super) is_local_spm: bool,
+    pub(super) target_kind: HotTargetKind,
     pub(super) enable_testability: bool,
     pub(super) source_root: &'a Path,
     pub(super) target_source_dirs: Vec<PathBuf>,
@@ -360,7 +498,6 @@ pub(super) struct DirectHotTargetBuildSpec<'a> {
     pub(super) dep_search_args: Vec<String>,
     pub(super) header_and_bridge_args: Vec<String>,
     pub(super) stat_cache: Option<&'a StatHashCache>,
-    pub(super) cache_dir: Option<&'a Path>,
 }
 
 fn collect_swift_files_in_dirs(dirs: &[PathBuf], source_root: &Path) -> Vec<String> {
@@ -446,172 +583,24 @@ pub(crate) fn hot_object_file_name(
     format!("{module_name}_{h8}_{stem}_{run_id}_{d_idx}.o")
 }
 
-type HotPropsMap = BTreeMap<String, Vec<String>>;
-
-struct HotPropsMemCache {
-    seeded_dirs: BTreeSet<PathBuf>,
-    by_sha256: std::collections::HashMap<String, HotPropsMap>,
-}
-
-fn global_hot_props_cache() -> &'static std::sync::Mutex<HotPropsMemCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HotPropsMemCache>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        std::sync::Mutex::new(HotPropsMemCache {
-            seeded_dirs: BTreeSet::new(),
-            by_sha256: std::collections::HashMap::new(),
-        })
-    })
-}
-
-const HOT_PROPS_EXTRACTOR_VERSION: u32 = LayoutVersion::CURRENT;
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct HotPropsDiskCache {
-    extractor_version: u32,
-    entries: std::collections::HashMap<String, HotPropsMap>,
-}
-
-fn seed_hot_props_cache_from_disk(cache_dir: &Path) {
-    let Ok(mut guard) = global_hot_props_cache().lock() else {
-        return;
-    };
-    if !guard.seeded_dirs.insert(cache_dir.to_path_buf()) {
-        return;
-    }
-    drop(guard);
-    let path = cache_dir.join("hot-props-v3.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(disk) = serde_json::from_str::<HotPropsDiskCache>(&raw) else {
-        return;
-    };
-    if disk.extractor_version != HOT_PROPS_EXTRACTOR_VERSION {
-        return;
-    }
-    if let Ok(mut guard) = global_hot_props_cache().lock() {
-        for (k, v) in disk.entries {
-            guard.by_sha256.entry(k).or_insert(v);
-        }
-    }
-}
-
-fn persist_hot_props_cache_entries(cache_dir: &Path, new_entries: &[(String, HotPropsMap)]) {
-    if new_entries.is_empty() {
-        return;
-    }
-    let _ = fs::create_dir_all(cache_dir);
-    #[cfg(unix)]
-    let _flock =
-        crate::spm_macros::HostMacroFlockGuard::lock(&cache_dir.join("hot-props-v3.lock")).ok();
-    let path = cache_dir.join("hot-props-v3.json");
-    let mut disk_map: std::collections::HashMap<String, HotPropsMap> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<HotPropsDiskCache>(&raw).ok())
-        .filter(|d| d.extractor_version == HOT_PROPS_EXTRACTOR_VERSION)
-        .map(|d| d.entries)
-        .unwrap_or_default();
-    if disk_map.len() > 40_000 {
-        disk_map.clear();
-    }
-    for (k, v) in new_entries {
-        disk_map.insert(k.clone(), v.clone());
-    }
-    let wrapped = HotPropsDiskCache {
-        extractor_version: HOT_PROPS_EXTRACTOR_VERSION,
-        entries: disk_map,
-    };
-    if let Ok(json) = serde_json::to_string(&wrapped) {
-        let tmp = unique_cache_tmp_path(cache_dir, "hot-props", "json");
-        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
-}
-
 /// Canonical constructor for [`DirectHotTargetEntry`] shared across app, non-app, and local SPM
 /// build paths so hot-patch metadata stays consistent with the main build.
 pub(super) fn build_hot_target_entry(spec: DirectHotTargetBuildSpec<'_>) -> DirectHotTargetEntry {
     use rayon::prelude::*;
-    if let Some(cdir) = spec.cache_dir {
-        seed_hot_props_cache_from_disk(cdir);
-    }
-    let hashed: Vec<(String, PathBuf, String, Option<Vec<u8>>)> = spec
+    let file_hashes: BTreeMap<String, String> = spec
         .swift_files_rel
         .par_iter()
         .filter_map(|rel| {
             let abs = spec.source_root.join(rel);
             if let Some(sc) = spec.stat_cache {
                 let (_, d) = sc.hash_file(&abs).ok()?;
-                Some((rel.clone(), abs, hex::encode(d), None))
+                Some((rel.clone(), hex::encode(d)))
             } else {
-                let bytes = fs::read(&abs).ok()?;
-                let h = hex::encode(Sha256::digest(&bytes));
-                Some((rel.clone(), abs, h, Some(bytes)))
+                let h = SwiftSourceReader::sha256_hex(&abs).ok()?;
+                Some((rel.clone(), h))
             }
         })
         .collect();
-
-    let mut file_hashes = BTreeMap::new();
-    let mut stored_props_by_file = BTreeMap::new();
-    let mut misses: Vec<(String, PathBuf, String, Option<Vec<u8>>)> = Vec::new();
-    if let Ok(guard) = global_hot_props_cache().lock() {
-        for (rel, abs, h, bytes_opt) in hashed {
-            file_hashes.insert(rel.clone(), h.clone());
-            if let Some(props) = guard.by_sha256.get(&h) {
-                stored_props_by_file.insert(rel, props.clone());
-            } else {
-                misses.push((rel, abs, h, bytes_opt));
-            }
-        }
-    } else {
-        for (rel, abs, h, bytes_opt) in hashed {
-            file_hashes.insert(rel.clone(), h.clone());
-            misses.push((rel, abs, h, bytes_opt));
-        }
-    }
-
-    if !misses.is_empty() {
-        // Compute hash + extracted properties from the EXACT same read bytes on miss so a
-        // concurrent edit between `stat_cache.hash_file` and `fs::read` can never poison the cache.
-        let computed: Vec<(String, String, HotPropsMap)> = misses
-            .into_par_iter()
-            .filter_map(|(rel, abs, h, bytes_opt)| {
-                let (bytes, fresh_h) = match bytes_opt {
-                    Some(b) => (b, h),
-                    None => {
-                        let b = fs::read(&abs).ok()?;
-                        let fh = hex::encode(Sha256::digest(&b));
-                        (b, fh)
-                    }
-                };
-                let props = extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
-                Some((rel, fresh_h, props))
-            })
-            .collect();
-        let mut to_persist: Vec<(String, HotPropsMap)> = Vec::with_capacity(computed.len());
-        if let Ok(mut guard) = global_hot_props_cache().lock() {
-            if guard.by_sha256.len() > 60_000 {
-                guard.by_sha256.clear();
-            }
-            for (rel, h, props) in computed {
-                file_hashes.insert(rel.clone(), h.clone());
-                stored_props_by_file.insert(rel, props.clone());
-                guard.by_sha256.insert(h.clone(), props.clone());
-                to_persist.push((h, props));
-            }
-        } else {
-            for (rel, h, props) in computed {
-                file_hashes.insert(rel.clone(), h.clone());
-                stored_props_by_file.insert(rel, props.clone());
-                to_persist.push((h, props));
-            }
-        }
-        if let Some(cdir) = spec.cache_dir {
-            persist_hot_props_cache_entries(cdir, &to_persist);
-        }
-    }
 
     let dir_swift_snapshot_rel =
         collect_swift_files_in_dirs(&spec.target_source_dirs, spec.source_root);
@@ -630,6 +619,7 @@ pub(super) fn build_hot_target_entry(spec: DirectHotTargetBuildSpec<'_>) -> Dire
         is_appex: spec.is_appex,
         application_extension_api_only: spec.application_extension_api_only,
         is_local_spm: spec.is_local_spm,
+        target_kind: Some(spec.target_kind),
         enable_testability: spec.enable_testability,
         hot_ready,
         swift_files_rel: spec.swift_files_rel,
@@ -641,14 +631,15 @@ pub(super) fn build_hot_target_entry(spec: DirectHotTargetBuildSpec<'_>) -> Dire
         dep_modulemaps: spec.dep_modulemaps,
         app_bundle_path: spec.app_bundle_path,
         executable_path: spec.executable_path,
+        baseline_host_images: Vec::new(),
+        accepted_abi_overlay: AcceptedPatchAbiOverlay::default(),
         inc_dir: spec.inc_dir,
         dep_search_args: spec.dep_search_args,
         header_and_bridge_args: spec.header_and_bridge_args,
         target_source_dirs: spec.target_source_dirs,
         dir_swift_snapshot_rel,
         file_hashes,
-        stored_props_by_file,
-        layout_version: LayoutVersion::default(),
+        resource_meta: None,
     }
 }
 
@@ -681,17 +672,17 @@ fn write_hot_index(path: &Path, serialized: String) -> Result<()> {
     }
     let tmp = unique_cache_tmp_path(path.parent().unwrap_or(Path::new(".")), "hot-index", "json");
     fs::write(&tmp, serialized)?;
-    if fs::rename(&tmp, path).is_err() {
+    if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "renaming temporary hot index {} -> {}",
+                tmp.display(),
+                path.display()
+            )
+        });
     }
     Ok(())
-}
-
-fn layout_changed_reason(rel: &str, target: &str, types: &[String]) -> String {
-    format!(
-        "stored property layout changed in '{rel}' (target '{target}'): {}",
-        types.join(", ")
-    )
 }
 
 fn make_requires_full_rebuild_result(
@@ -710,6 +701,7 @@ fn make_requires_full_rebuild_result(
         requires_full_rebuild: true,
         rebuild_reason: Some(reason),
         hot_ready: entry.hot_ready,
+        non_hot_ready_targets: collect_non_hot_ready_targets(std::iter::once(entry)),
         patch_sha12: String::new(),
         pending_index_additions: Vec::new(),
         object_paths: Vec::new(),
@@ -735,27 +727,9 @@ pub(super) fn build_hot_frontend_common_args(
     effective_sdk_version: &str,
     refreshed_smod_dir: Option<&Path>,
 ) -> Result<(Vec<String>, PathBuf)> {
-    let mut fe_args = swiftc_args_to_frontend_args(&entry.base_flags);
-    let has_debug_info = entry.base_flags.iter().any(|f| f == "-g");
     let hot_session_file = index.shared_module_cache.join("Session.modulevalidation");
-    fe_args.extend(frontend_sdk_canon_args(
-        hot_plat,
-        effective_sdk_version,
-        has_debug_info,
-        hot_session_file
-            .is_file()
-            .then_some(hot_session_file.as_path()),
-    ));
     let hot_tc_usr = dev_dir.join("Toolchains/XcodeDefault.xctoolchain/usr");
     let extra_plugins = discover_macos_direct_frontend_plugin_args(dev_dir, &hot_tc_usr, hot_plat);
-    append_dedup_plugin_args(&mut fe_args, &extra_plugins);
-    fe_args.push("-module-cache-path".into());
-    fe_args.push(index.shared_module_cache.display().to_string());
-
-    if let Some(refreshed) = refreshed_smod_dir {
-        fe_args.push("-I".into());
-        fe_args.push(refreshed.display().to_string());
-    }
 
     let mut comp_cwd = index.source_root.clone();
     let can_reuse_inc_args = (!entry.dep_search_args.is_empty()
@@ -772,8 +746,6 @@ pub(super) fn build_hot_frontend_common_args(
             let older = pm.checked_sub(Duration::from_secs(2)).unwrap_or(UNIX_EPOCH);
             set_path_mtime(&wt_link, older, false);
         }
-        fe_args.extend(entry.header_and_bridge_args.iter().cloned());
-        fe_args.extend(entry.dep_search_args.iter().cloned());
         let uses_src_cwd = entry.header_and_bridge_args.iter().any(|a| {
             a == "../.wt"
                 || a.starts_with("../.wt/")
@@ -787,44 +759,56 @@ pub(super) fn build_hot_frontend_common_args(
         } else {
             comp_cwd = inc_d.clone();
         }
-    } else {
-        if let Some(ref bh) = entry.bridging_header
-            && bh.is_file()
-        {
-            fe_args.push("-import-objc-header".into());
-            fe_args.push(bh.display().to_string());
-        }
-        let mut seen_inc: BTreeSet<PathBuf> = BTreeSet::new();
-        for hd in &entry.header_dirs {
-            if seen_inc.insert(hd.clone()) {
-                fe_args.push("-I".into());
-                fe_args.push(hd.display().to_string());
-                fe_args.push("-Xcc".into());
-                fe_args.push(format!("-I{}", hd.display()));
-            }
-        }
-        for sm in &entry.dep_swiftmodule_dirs {
-            if seen_inc.insert(sm.clone()) {
-                fe_args.push("-I".into());
-                fe_args.push(sm.display().to_string());
-            }
-        }
-        for mm in &entry.dep_modulemaps {
-            if mm.is_file() {
-                fe_args.push("-Xcc".into());
-                fe_args.push(format!("-fmodule-map-file={}", mm.display()));
-                if let Some(parent) = mm.parent()
-                    && seen_inc.insert(parent.to_path_buf())
-                {
-                    fe_args.push("-I".into());
-                    fe_args.push(parent.display().to_string());
-                    fe_args.push("-Xcc".into());
-                    fe_args.push(format!("-I{}", parent.display()));
-                }
-            }
-        }
     }
+
+    let bridging_header_fact = entry
+        .bridging_header
+        .as_ref()
+        .map(|p| FileExistenceFact::probe(p.clone()));
+    let dep_modulemap_facts: Vec<FileExistenceFact> = entry
+        .dep_modulemaps
+        .iter()
+        .map(|p| FileExistenceFact::probe(p.clone()))
+        .collect();
+    let fe_args = build_hot_frontend_common_args_pure(&HotFrontendCommonArgsSpec {
+        base_flags: &entry.base_flags,
+        platform: hot_plat,
+        sdk_version: effective_sdk_version,
+        session_file: hot_session_file
+            .is_file()
+            .then_some(hot_session_file.as_path()),
+        frontend_plugin_args: &extra_plugins,
+        shared_module_cache: &index.shared_module_cache,
+        refreshed_smod_dir,
+        reuse_inc_args: can_reuse_inc_args,
+        header_and_bridge_args: &entry.header_and_bridge_args,
+        dep_search_args: &entry.dep_search_args,
+        bridging_header: bridging_header_fact.as_ref(),
+        header_dirs: &entry.header_dirs,
+        dep_swiftmodule_dirs: &entry.dep_swiftmodule_dirs,
+        dep_modulemaps: &dep_modulemap_facts,
+    });
     Ok((fe_args, comp_cwd))
+}
+
+/// Append `-enable-private-imports` without altering `-enable-implicit-dynamic`: the baseline's
+/// `base_flags` are the single source of truth so `@objc` `Tq` vtable slots match the baseline.
+pub(super) fn append_hot_patch_mode_flags(fe_args: &mut Vec<String>) {
+    if !fe_args.iter().any(|f| f == "-enable-private-imports") {
+        fe_args.push("-enable-private-imports".into());
+    }
+}
+
+pub(super) fn collect_non_hot_ready_targets<'a>(
+    entries: impl IntoIterator<Item = &'a DirectHotTargetEntry>,
+) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter(|e| !e.hot_ready)
+        .map(|e| e.target_name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Locate the best matching indexed target for a newly created `.swift` file that is not yet
@@ -993,11 +977,25 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             index_path.display()
         );
     }
-    let mut index: DirectHotIndex = serde_json::from_str(
-        &fs::read_to_string(&index_path)
-            .with_context(|| format!("reading {}", index_path.display()))?,
-    )
-    .with_context(|| format!("parsing {}", index_path.display()))?;
+    let mut index = hot_index::read_hot_index_json(&index_path)?;
+    if !(MIN_HOT_INDEX_SCHEMA_VERSION..=HOT_INDEX_SCHEMA_VERSION).contains(&index.version) {
+        let msg = format!(
+            "XCLOOM-HOT-SCHEMA: unsupported hot-index.json schema version {} at {} (supported: {}..={}); a full rebuild is required",
+            index.version,
+            index_path.display(),
+            MIN_HOT_INDEX_SCHEMA_VERSION,
+            HOT_INDEX_SCHEMA_VERSION
+        );
+        if let Some(first_entry) = index.targets.first() {
+            return Ok(make_requires_full_rebuild_result(
+                first_entry,
+                opts.file_path.clone(),
+                msg,
+                t_total.elapsed(),
+            ));
+        }
+        bail!(msg);
+    }
 
     let canon_source_root =
         fs::canonicalize(&index.source_root).unwrap_or_else(|_| index.source_root.clone());
@@ -1146,21 +1144,22 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
     //   1. Deleted Swift files (`swift_files_rel` entry missing on disk)
     //   2. Newly added Swift files (borrowing sibling target compiler flags cleanly!)
     //   3. Modified Swift files (`file_hashes` mismatch or explicit `file_path`)
-    //   4. Stored-property layout changes in modified Swift files
+    // Compiler-backed Mach-O reflection metadata verification (`hot_layout_binary`) runs on
+    // every compiled `.o` against each dirty target's resolved baseline code image.
     struct DirtyTargetWork<'a> {
         entry: &'a DirectHotTargetEntry,
         dirty_abs_files: Vec<(String, PathBuf, String)>,
+        baseline_bins: Vec<PathBuf>,
+        has_existing_indexed_file: bool,
     }
-    type NewlyDiscoveredTarget = (String, String, Vec<(String, String, HotPropsMap)>);
-    type NewTypesTarget = (String, String, Vec<(String, HotPropsMap)>);
+    type NewlyDiscoveredTarget = (String, String, Vec<(String, String)>);
     let mut dirty_targets: Vec<DirtyTargetWork<'_>> = Vec::new();
     let mut newly_discovered_by_target: Vec<NewlyDiscoveredTarget> = Vec::new();
-    let mut new_types_by_target: Vec<NewTypesTarget> = Vec::new();
 
     for entry in &plat_targets {
         // If `scheme_or_target` names a specific non-app SPM module and `entry` is neither that
-        // target nor an upstream local SPM dependency, we still check layout/added/deleted on
-        // matching targets.
+        // target nor an upstream local SPM dependency, we still check added/deleted on matching
+        // targets.
         let scheme_matches = opts.scheme_or_target.as_deref().is_none_or(|s| {
             entry.target_name.eq_ignore_ascii_case(s)
                 || entry.module_name.eq_ignore_ascii_case(s)
@@ -1168,21 +1167,6 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         });
         if !scheme_matches {
             continue;
-        }
-
-        // 0. Baselines from an older extractor cannot be compared with today's signatures.
-        if entry.layout_version.0 != LayoutVersion::CURRENT {
-            return Ok(make_requires_full_rebuild_result(
-                entry,
-                explicit_file_opt.clone().unwrap_or_default(),
-                format!(
-                    "hot-index.json for target '{}' holds layouts from layout extractor v{} (now v{}); one rebuild refreshes it",
-                    entry.target_name,
-                    entry.layout_version.0,
-                    LayoutVersion::CURRENT
-                ),
-                t_total.elapsed(),
-            ));
         }
 
         // 1. Deleted files
@@ -1203,33 +1187,19 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
 
         let mut target_dirty: Vec<(String, PathBuf, String)> = Vec::new();
         let mut seen_dirty_canon: BTreeSet<PathBuf> = BTreeSet::new();
-        let baseline_by_type = target_layouts(entry);
-        let mut target_new_types: Vec<(String, HotPropsMap)> = Vec::new();
 
         // 2. Newly added Swift files: borrow this target's module & compiler flags instead of
         //    forcing a full rebuild. ALWAYS scan `entry.target_source_dirs` even when `--file`
         //    is passed so newly created sibling `.swift` files are compiled and persisted into
         //    `hot-index.json`.
-        let mut target_newly_discovered: Vec<(String, String, HotPropsMap)> = Vec::new();
+        let mut target_newly_discovered: Vec<(String, String)> = Vec::new();
         if let Some((matched_entry, ref new_rel)) = explicit_new_file_target
             && std::ptr::eq(matched_entry, *entry)
             && let Some(ref edited_abs) = explicit_file_opt
         {
-            let bytes = fs::read(edited_abs)
-                .with_context(|| format!("reading new Swift source {}", edited_abs.display()))?;
-            let cur_hash = hex::encode(Sha256::digest(&bytes));
+            let cur_hash = SwiftSourceReader::sha256_hex(edited_abs)?;
             if seen_dirty_canon.insert(edited_abs.clone()) {
-                let props = extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
-                let check = check_layouts(None, &baseline_by_type, &props);
-                if !check.changed.is_empty() {
-                    return Ok(make_requires_full_rebuild_result(
-                        entry,
-                        edited_abs.clone(),
-                        layout_changed_reason(new_rel, &entry.target_name, &check.changed),
-                        t_total.elapsed(),
-                    ));
-                }
-                target_newly_discovered.push((new_rel.clone(), cur_hash.clone(), props));
+                target_newly_discovered.push((new_rel.clone(), cur_hash.clone()));
                 target_dirty.push((new_rel.clone(), edited_abs.clone(), cur_hash));
             }
         }
@@ -1247,73 +1217,31 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                     let added_abs = index.source_root.join(&nf);
                     let canon = fs::canonicalize(&added_abs).unwrap_or(added_abs);
                     if canon.is_file() && seen_dirty_canon.insert(canon.clone()) {
-                        let bytes = fs::read(&canon).with_context(|| {
-                            format!("reading new Swift source {}", canon.display())
-                        })?;
-                        let cur_hash = hex::encode(Sha256::digest(&bytes));
-                        let props =
-                            extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
-                        let check = check_layouts(None, &baseline_by_type, &props);
-                        if !check.changed.is_empty() {
-                            return Ok(make_requires_full_rebuild_result(
-                                entry,
-                                canon,
-                                layout_changed_reason(&nf, &entry.target_name, &check.changed),
-                                t_total.elapsed(),
-                            ));
-                        }
-                        target_newly_discovered.push((nf.clone(), cur_hash.clone(), props));
+                        let cur_hash = SwiftSourceReader::sha256_hex(&canon)?;
+                        target_newly_discovered.push((nf.clone(), cur_hash.clone()));
                         target_dirty.push((nf, canon, cur_hash));
                     }
                 }
             }
         }
 
-        // 3. Modified files + stored-property check
+        // 3. Modified files
+        let mut has_existing_indexed_file = false;
         for rel in &entry.swift_files_rel {
             let abs = index.source_root.join(rel);
             let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-            let bytes = fs::read(&canon)
-                .with_context(|| format!("reading Swift source {}", canon.display()))?;
-            let cur_hash = hex::encode(Sha256::digest(&bytes));
+            let cur_hash = SwiftSourceReader::sha256_hex(&canon)?;
             let is_explicit = explicit_file_opt.as_deref() == Some(canon.as_path());
             let is_changed = match entry.file_hashes.get(rel) {
                 Some(prev_h) => prev_h != &cur_hash,
                 None => is_explicit,
             };
-            if is_changed || is_explicit {
-                // Only types the running app already has are compared; types new to this
-                // file join its baseline once the patch is applied.
-                let cur_props = extract_nominal_stored_properties(&String::from_utf8_lossy(&bytes));
-                let check = check_layouts(
-                    entry.stored_props_by_file.get(rel),
-                    &baseline_by_type,
-                    &cur_props,
-                );
-                if !check.changed.is_empty() {
-                    return Ok(make_requires_full_rebuild_result(
-                        entry,
-                        canon,
-                        layout_changed_reason(rel, &entry.target_name, &check.changed),
-                        t_total.elapsed(),
-                    ));
-                }
-                if !check.new_types.is_empty() {
-                    target_new_types.push((rel.clone(), check.new_types));
-                }
-                if seen_dirty_canon.insert(canon.clone()) {
-                    target_dirty.push((rel.clone(), canon, cur_hash));
-                }
+            if (is_changed || is_explicit) && seen_dirty_canon.insert(canon.clone()) {
+                has_existing_indexed_file = true;
+                target_dirty.push((rel.clone(), canon, cur_hash));
             }
         }
 
-        if !target_new_types.is_empty() {
-            new_types_by_target.push((
-                entry.target_name.clone(),
-                entry.platform.clone(),
-                target_new_types,
-            ));
-        }
         if !target_newly_discovered.is_empty() {
             newly_discovered_by_target.push((
                 entry.target_name.clone(),
@@ -1337,9 +1265,25 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                     t_total.elapsed(),
                 ));
             }
+            // Fail closed before invoking swift-frontend if no baseline Mach-O code image is
+            // resolvable for compiler-backed binary ABI verification.
+            let baseline_bins = match resolve_entry_baseline_code_images(entry) {
+                Ok(paths) => paths,
+                Err(reason) => {
+                    let first = target_dirty[0].1.clone();
+                    return Ok(make_requires_full_rebuild_result(
+                        entry,
+                        first,
+                        reason,
+                        t_total.elapsed(),
+                    ));
+                }
+            };
             dirty_targets.push(DirtyTargetWork {
                 entry,
                 dirty_abs_files: target_dirty,
+                baseline_bins,
+                has_existing_indexed_file,
             });
         }
     }
@@ -1351,22 +1295,21 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         );
     }
 
-    // Order dirty targets so local SwiftPM libraries compile and refresh `.swiftmodule` BEFORE
-    // Xcode frameworks/extensions and BEFORE the main application target.
-    dirty_targets.sort_by_key(|w| {
-        if w.entry.is_local_spm {
-            0usize
-        } else if w.entry.is_appex {
-            2usize
-        } else if w.entry.app_bundle_path.as_os_str().is_empty() {
-            1usize
-        } else {
-            3usize
-        }
+    // Order dirty targets by explicit target kind so local SwiftPM libraries and static
+    // libraries ALWAYS compile and refresh `.swiftmodule` BEFORE dynamic frameworks, app
+    // extensions, and the main application target (never promoting a static library to primary).
+    dirty_targets.sort_by(|a, b| {
+        a.entry
+            .effective_target_kind()
+            .compile_rank()
+            .cmp(&b.entry.effective_target_kind().compile_rank())
+            .then_with(|| a.entry.target_name.cmp(&b.entry.target_name))
     });
 
     let primary_entry = dirty_targets.last().map(|w| w.entry).unwrap();
-    let all_targets_hot_ready = dirty_targets.iter().all(|w| w.entry.hot_ready);
+    let non_hot_ready_targets =
+        collect_non_hot_ready_targets(dirty_targets.iter().map(|w| w.entry));
+    let all_targets_hot_ready = non_hot_ready_targets.is_empty();
     let primary_module_name = primary_entry.module_name.clone();
     let primary_target_name = primary_entry.target_name.clone();
     let primary_platform = primary_entry.platform.clone();
@@ -1420,14 +1363,17 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         .unwrap_or(&index.sdk_version);
 
     let t_compile = Instant::now();
-    let mut compiled_obj_paths: Vec<PathBuf> = Vec::new();
     let mut compiled_files: Vec<PathBuf> = Vec::new();
     let mut refreshed_modules: Vec<String> = Vec::new();
+    let mut new_overlays_by_target: BTreeMap<(String, String), AcceptedPatchAbiOverlay> =
+        BTreeMap::new();
     let need_spm_module_refresh =
         dirty_targets.len() > 1 && dirty_targets.iter().any(|w| w.entry.is_local_spm);
     if need_spm_module_refresh {
         fs::create_dir_all(&refreshed_smod_dir)?;
     }
+    let mut cleanup_guard =
+        HotBuildCleanupGuard::new(need_spm_module_refresh.then(|| refreshed_smod_dir.clone()));
 
     for work in &dirty_targets {
         let entry = work.entry;
@@ -1440,36 +1386,65 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             need_spm_module_refresh.then_some(refreshed_smod_dir.as_path()),
         )?;
 
+        // Build canonical hot-patch `-vfsoverlay` BEFORE local SPM `-emit-module` refresh so both
+        // `-emit-module` and `-c` compile identical transformed virtual Swift sources.
+        let hot_ov = if index.variant.source_tags {
+            let vfs_cache = index
+                .cache_dir
+                .as_deref()
+                .unwrap_or(opts.work_dir.as_path());
+            let mut ov_seen: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut ov_abs: Vec<PathBuf> = Vec::new();
+            for rel in &entry.swift_files_rel {
+                let abs = index.source_root.join(rel);
+                let canon = fs::canonicalize(&abs).unwrap_or(abs);
+                if ov_seen.insert(canon.clone()) {
+                    ov_abs.push(canon);
+                }
+            }
+            for (_, canon, _) in &work.dirty_abs_files {
+                if ov_seen.insert(canon.clone()) {
+                    ov_abs.push(canon.clone());
+                }
+            }
+            prepare_hot_target_vfsoverlay(&index.source_root, &ov_abs, &index.variant, vfs_cache)?
+        } else {
+            None
+        };
+
         // Refresh upstream local SwiftPM `.swiftmodule` when downstream targets are also dirty
         // so new public/package functions in the SPM module resolve cleanly!
         if need_spm_module_refresh && entry.is_local_spm {
             let smod_out = refreshed_smod_dir.join(format!("{}.swiftmodule", entry.module_name));
-            let mut em_args = vec![
-                "-frontend".to_string(),
-                "-emit-module".to_string(),
-                "-o".to_string(),
-                smod_out.display().to_string(),
-                "-experimental-skip-non-inlinable-function-bodies-without-types".to_string(),
-            ];
-            em_args.extend(common_fe_args.iter().cloned());
             let mut em_seen: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut em_inputs: Vec<String> = Vec::new();
             for rel in &entry.swift_files_rel {
                 let abs = index.source_root.join(rel);
                 let canon = fs::canonicalize(&abs).unwrap_or(abs);
                 if em_seen.insert(canon.clone()) {
-                    em_args.push(canon.display().to_string());
+                    em_inputs.push(canon.display().to_string());
                 }
             }
             for (_, canon, _) in &work.dirty_abs_files {
                 if em_seen.insert(canon.clone()) {
-                    em_args.push(canon.display().to_string());
+                    em_inputs.push(canon.display().to_string());
                 }
             }
             for generated in &entry.extra_generated_swift {
                 if generated.is_file() {
-                    em_args.push(generated.display().to_string());
+                    em_inputs.push(generated.display().to_string());
                 }
             }
+            let mut em_args = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
+                mod_dst: &smod_out,
+                abi_dst: None,
+                objc_header_arg: None,
+                force_enable_testing: false,
+                objc_header_before_skip_bodies: false,
+                fe_common: &common_fe_args,
+                input_args: &em_inputs,
+            });
+            append_vfsoverlay_args(&mut em_args, hot_ov.as_deref());
             opts.run.reach("emit-module");
             let mut em_cmd = Command::new(comp_bin);
             em_cmd
@@ -1482,8 +1457,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                 &format!("swift-frontend hot -emit-module ({})", entry.module_name),
                 &child_limits,
             ) {
-                let _ = fs::remove_dir_all(&refreshed_smod_dir);
-                return Err(err);
+                return Err(err.context(HotPatchStage::Compile));
             }
             refreshed_modules.push(entry.module_name.clone());
         }
@@ -1571,8 +1545,8 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             compiled_files.push(canon.clone());
         }
         fe_args.extend(common_fe_args);
-        fe_args.push("-enable-private-imports".into());
-        fe_args.push("-enable-implicit-dynamic".into());
+        append_hot_patch_mode_flags(&mut fe_args);
+        append_vfsoverlay_args(&mut fe_args, hot_ov.as_deref());
         for obj_p in &target_objs {
             fe_args.push("-o".into());
             fe_args.push(obj_p.display().to_string());
@@ -1584,98 +1558,57 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             .args(&fe_args)
             .current_dir(&comp_cwd)
             .env("DEVELOPER_DIR", &dev_dir);
+        let obj_start = cleanup_guard.objs.len();
+        cleanup_guard.objs.extend(target_objs);
         if let Err(err) = finish_checked_output_limited(
             comp_cmd,
             comp_bin,
             &format!("swift-frontend hot-patch ({})", entry.module_name),
             &child_limits,
         ) {
-            for p in &compiled_obj_paths {
-                let _ = fs::remove_file(p);
-            }
-            for p in &target_objs {
-                let _ = fs::remove_file(p);
-            }
-            if need_spm_module_refresh {
-                let _ = fs::remove_dir_all(&refreshed_smod_dir);
-            }
             return Err(err.context(HotPatchStage::Compile));
         }
 
-        // Compiler-backed ABI verification (P1-2): inspect the freshly compiled `.o` files
-        // (`__swift5_fieldmd`, address-ordered `Tq` vtable/witness descriptors, generic signature
-        // headers/constraints) against the target's baseline Mach-O executable BEFORE linking or
-        // signing. Catches cross-file type inference, `@State`/`@Observable` macro-expanded
-        // storage changes, vtable slot swaps, enum changes, and disabled reflection metadata.
-        let baseline_candidate = if !entry.app_bundle_path.as_os_str().is_empty() {
-            super::hot_layout_binary::resolve_app_bundle_executable(&entry.app_bundle_path).or_else(
-                || {
-                    (!entry.executable_path.as_os_str().is_empty())
-                        .then(|| entry.executable_path.clone())
-                },
-            )
-        } else if !entry.executable_path.as_os_str().is_empty() {
-            Some(entry.executable_path.clone())
-        } else {
-            None
-        };
-        let expects_baseline = !entry.app_bundle_path.as_os_str().is_empty()
-            || !entry.executable_path.as_os_str().is_empty();
-        if expects_baseline {
-            let abi_changes = match baseline_candidate {
-                Some(ref baseline_bin) if baseline_bin.is_file() => {
-                    super::hot_layout_binary::verify_patch_objects_against_baseline_binary(
-                        baseline_bin,
-                        &target_objs,
-                    )
-                }
-                _ => vec![super::hot_layout_binary::BinaryLayoutChange::UnverifiableReflectionMetadata {
-                    mangled_base: "<baseline>".into(),
-                    detail: format!(
-                        "baseline executable for target '{}' is missing or unreadable (app_bundle='{}', executable='{}')",
-                        entry.target_name,
-                        entry.app_bundle_path.display(),
-                        entry.executable_path.display()
-                    ),
-                }],
-            };
-            if !abi_changes.is_empty() {
-                for p in &compiled_obj_paths {
-                    let _ = fs::remove_file(p);
-                }
-                for p in &target_objs {
-                    let _ = fs::remove_file(p);
-                }
-                if need_spm_module_refresh {
-                    let _ = fs::remove_dir_all(&refreshed_smod_dir);
-                }
-                let first_src = work
-                    .dirty_abs_files
-                    .first()
-                    .map(|(_, p, _)| p.clone())
-                    .unwrap_or_default();
-                let summary = abi_changes
-                    .iter()
-                    .take(4)
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Ok(make_requires_full_rebuild_result(
-                    entry,
-                    first_src,
-                    format!(
-                        "XCLOOM-HOT-ABI-CHANGED: compiler ABI check detected incompatible layout/vtable/generic change in target '{}': {summary}; a full rebuild/OTA is required",
-                        entry.target_name
-                    ),
-                    t_total.elapsed(),
-                ));
-            }
+        // Unconditional compiler-backed ABI verification against every resolved baseline Mach-O
+        // host image, merged with this target's already-accepted patch ABI overlay.
+        let (abi_changes, new_overlay) =
+            super::hot_layout_binary::verify_patch_objects_against_baselines_with_overlay(
+                &work.baseline_bins,
+                &entry.module_name,
+                work.has_existing_indexed_file,
+                &entry.accepted_abi_overlay,
+                &cleanup_guard.objs[obj_start..],
+            );
+        if !abi_changes.is_empty() {
+            let first_src = work
+                .dirty_abs_files
+                .first()
+                .map(|(_, p, _)| p.clone())
+                .unwrap_or_default();
+            let summary = abi_changes
+                .iter()
+                .take(4)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Ok(make_requires_full_rebuild_result(
+                entry,
+                first_src,
+                format!(
+                    "XCLOOM-HOT-ABI-CHANGED: compiler ABI check detected incompatible layout/vtable/generic/opaque-result change in target '{}': {summary}; a full rebuild/OTA is required",
+                    entry.target_name
+                ),
+                t_total.elapsed(),
+            ));
         }
-        compiled_obj_paths.extend(target_objs);
+        if !new_overlay.is_empty() {
+            new_overlays_by_target
+                .entry((entry.target_name.clone(), entry.platform.clone()))
+                .or_default()
+                .merge_from(&new_overlay);
+        }
     }
-    if need_spm_module_refresh {
-        let _ = fs::remove_dir_all(&refreshed_smod_dir);
-    }
+    cleanup_guard.finish_temp_dir();
     let compile_ms = t_compile.elapsed().as_millis() as u64;
 
     // Compute content-addressed `<sha12>` over compiled `.o` bytes + module + triple so two
@@ -1686,8 +1619,8 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
     patch_hasher.update(b"\0");
     patch_hasher.update(primary_entry.triple.as_bytes());
     patch_hasher.update(b"\0");
-    for obj_p in &compiled_obj_paths {
-        let bytes = fs::read(obj_p).with_context(|| format!("reading {}", obj_p.display()))?;
+    for obj_p in &cleanup_guard.objs {
+        let bytes = super::hot_layout_binary::read_bounded_macho_bytes(obj_p)?;
         patch_hasher.update((bytes.len() as u64).to_le_bytes());
         patch_hasher.update(&bytes);
     }
@@ -1699,13 +1632,14 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         .unwrap_or_else(|| hot_dir.join(format!("patch-{patch_sha12}.dylib")));
     let out_parent = out_dylib.parent().unwrap_or(hot_dir.as_path());
     fs::create_dir_all(out_parent)?;
-    let staged_dylib = out_parent.join(format!(".patch-{patch_sha12}-{run_id}.dylib.tmp"));
+    let mut staged_dylib =
+        StagedFileGuard::new(out_parent.join(format!(".patch-{patch_sha12}-{run_id}.dylib.tmp")));
 
     // Step 2: Compile/reuse `hot_rebind.c` constructor object and fast dynamic library link
     // with `-undefined dynamic_lookup -Wl,-no_deduplicate` so `_TX` slots rebind on `dlopen`.
     let t_link = Instant::now();
     let appex_api_only = primary_entry.is_appex || primary_entry.application_extension_api_only;
-    let rebind_obj = match compile_cached_hot_rebind_object(
+    let rebind_obj = compile_cached_hot_rebind_object(
         &clang_bin,
         &dev_dir,
         effective_sdk_path,
@@ -1714,15 +1648,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         &hot_dir,
         &run_id,
         &child_limits,
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            for obj_p in &compiled_obj_paths {
-                let _ = fs::remove_file(obj_p);
-            }
-            return Err(err);
-        }
-    };
+    )?;
     let plat_subdir = hot_plat.sdk_platform_name();
     let mut link_args = vec![
         "-target".to_string(),
@@ -1764,12 +1690,12 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         link_args.push("-fapplication-extension".into());
     }
     link_args.push(rebind_obj.display().to_string());
-    for obj_p in &compiled_obj_paths {
+    for obj_p in &cleanup_guard.objs {
         link_args.push(obj_p.display().to_string());
     }
     link_args.push("-lobjc".into());
     link_args.push("-o".into());
-    link_args.push(staged_dylib.display().to_string());
+    link_args.push(staged_dylib.path().display().to_string());
 
     opts.run.reach("link");
     let mut link_cmd = Command::new(&clang_bin);
@@ -1784,7 +1710,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         &child_limits,
     )
     .map(|_| ());
-    let objects = PatchObjects(compiled_obj_paths);
+    let objects = PatchObjects(cleanup_guard.into_objects());
     // Kept objects are deleted by the guard on every error return below.
     let objects = if opts.run.keep_objects && link_res.is_ok() {
         Some(objects)
@@ -1793,10 +1719,9 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         None
     };
     if let Err(err) = link_res {
-        let _ = fs::remove_file(&staged_dylib);
         return Err(err.context(HotPatchStage::Link));
     }
-    set_exec_permissions(&staged_dylib)?;
+    set_exec_permissions(staged_dylib.path())?;
     let link_ms = t_link.elapsed().as_millis() as u64;
 
     // Step 3: Mach-O code signing via `xcloom-sign` before atomic publish
@@ -1815,18 +1740,70 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         .cancel
         .as_ref()
         .map_or(Ok(()), |c| c.check("hot-patch code signing"))
-        .and_then(|()| sign_macho_file_pure(&staged_dylib, &sign_opts))
+        .and_then(|()| sign_macho_file_pure(staged_dylib.path(), &sign_opts))
     {
-        let _ = fs::remove_file(&staged_dylib);
         return Err(err.context(HotPatchStage::Sign));
     }
-    fs::rename(&staged_dylib, &out_dylib).with_context(|| {
+    // Drop immutable borrows of `index` before persisting newly accepted ABI overlays and
+    // newly discovered `.swift` files.
+    //
+    // `abi_overlay` is a monotonic safety constraint (persisting it immediately can only make
+    // subsequent patches stricter, never unsafe), so we ALWAYS persist newly introduced ABI
+    // overlays before publishing `out_dylib` even when `defer_index_additions == true`. That
+    // closes the window where Patch N+1 builds before Patch N's deferred `on_applied` ack and
+    // could otherwise mutate a type introduced in Patch N. Newly discovered `.swift` file paths
+    // and hashes remain deferred in `pending_index_additions` until `commit_hot_index_additions`.
+    drop(dirty_targets);
+    drop(explicit_new_file_target);
+    drop(plat_targets);
+    let mut overlay_additions: Vec<HotIndexAddition> = Vec::new();
+    for ((target_name, platform), overlay) in new_overlays_by_target {
+        if !overlay.is_empty() {
+            overlay_additions.push(HotIndexAddition {
+                target_name,
+                platform,
+                rel: String::new(),
+                hash: String::new(),
+                abi_overlay: Some(overlay),
+            });
+        }
+    }
+    let mut file_additions: Vec<HotIndexAddition> = Vec::new();
+    for (target_name, platform, files) in newly_discovered_by_target {
+        for (rel, hash) in files {
+            file_additions.push(HotIndexAddition {
+                target_name: target_name.clone(),
+                platform: platform.clone(),
+                rel,
+                hash,
+                abi_overlay: None,
+            });
+        }
+    }
+    let mut index_changed = apply_index_additions(&mut index, &overlay_additions);
+    let pending_index_additions = if opts.run.defer_index_additions {
+        file_additions
+    } else {
+        index_changed |= apply_index_additions(&mut index, &file_additions);
+        Vec::new()
+    };
+    if index_changed {
+        save_hot_index_if_changed(&index_path, &index).with_context(|| {
+            format!(
+                "persisting hot-index.json updates at {}",
+                index_path.display()
+            )
+        })?;
+    }
+
+    fs::rename(staged_dylib.path(), &out_dylib).with_context(|| {
         format!(
             "atomically publishing hot-patch dylib {} -> {}",
-            staged_dylib.display(),
+            staged_dylib.path().display(),
             out_dylib.display()
         )
     })?;
+    staged_dylib.disarm();
     let sign_ms = t_sign.elapsed().as_millis() as u64;
 
     let dylib_bytes = fs::metadata(&out_dylib)?.len();
@@ -1834,51 +1811,6 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
     let primary_source = explicit_file_opt
         .or_else(|| compiled_files.first().cloned())
         .unwrap_or_default();
-
-    // Drop immutable borrows of `index` before recording newly discovered `.swift` files so
-    // subsequent hot reloads track their hashes and layouts.
-    drop(dirty_targets);
-    drop(explicit_new_file_target);
-    drop(plat_targets);
-    let additions: Vec<HotIndexAddition> = newly_discovered_by_target
-        .into_iter()
-        .flat_map(|(target_name, platform, files)| {
-            files
-                .into_iter()
-                .map(move |(rel, hash, stored_props)| HotIndexAddition {
-                    target_name: target_name.clone(),
-                    platform: platform.clone(),
-                    rel,
-                    hash,
-                    stored_props,
-                    types_only: false,
-                })
-        })
-        .chain(
-            new_types_by_target
-                .into_iter()
-                .flat_map(|(target_name, platform, files)| {
-                    files
-                        .into_iter()
-                        .map(move |(rel, stored_props)| HotIndexAddition {
-                            target_name: target_name.clone(),
-                            platform: platform.clone(),
-                            rel,
-                            hash: String::new(),
-                            stored_props,
-                            types_only: true,
-                        })
-                }),
-        )
-        .collect();
-    let pending_index_additions = if opts.run.defer_index_additions {
-        additions
-    } else {
-        if apply_index_additions(&mut index, &additions) {
-            let _ = save_hot_index_if_changed(&index_path, &index);
-        }
-        Vec::new()
-    };
 
     Ok(DirectHotPatchResult {
         engine: "direct".to_string(),
@@ -1890,6 +1822,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         requires_full_rebuild: false,
         rebuild_reason: None,
         hot_ready: all_targets_hot_ready,
+        non_hot_ready_targets,
         patch_sha12,
         pending_index_additions,
         object_paths: objects.map(PatchObjects::keep).unwrap_or_default(),
@@ -1906,62 +1839,17 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
     })
 }
 
-pub(super) fn persist_app_hot_index(
-    opts: &MacosDirectBuildOptions,
-    source_root: &Path,
-    ctx: &DirectBuildCtx<'_>,
-    main_hot_entry: Option<DirectHotTargetEntry>,
-    built_deps: &BTreeMap<String, BuiltDirectTarget>,
-    spm_compiled: &CompiledSpmGraphOut,
-    app_paths: (&Path, &Path),
-) {
-    let tc = ctx.tc;
-    let shared_module_cache = ctx.shared_module_cache;
-    let (app_dir, app_exec_path) = app_paths;
-    let mut hot_targets: Vec<DirectHotTargetEntry> = Vec::new();
-    if let Some(entry) = main_hot_entry {
-        hot_targets.push(entry);
-    }
-    for dep_art in built_deps.values() {
-        if let Some(ref he) = dep_art.hot_entry {
-            hot_targets.push(he.clone());
-        }
-    }
-    for spm_art in spm_compiled.built_targets.values() {
-        if let Some(ref he) = spm_art.hot_entry {
-            let mut entry = he.clone();
-            entry.app_bundle_path = app_dir.to_path_buf();
-            entry.executable_path = app_exec_path.to_path_buf();
-            hot_targets.push(entry);
-        }
-    }
-    let hot_index_path = opts.work_dir.join("hot-index.json");
-    let current_plat = tc.platform.as_str();
-    if let Ok(raw_prev) = fs::read_to_string(&hot_index_path)
-        && let Ok(prev_idx) = serde_json::from_str::<DirectHotIndex>(&raw_prev)
-        && prev_idx.source_root == source_root
-    {
-        for mut prev_t in prev_idx.targets {
-            if !prev_t.platform.eq_ignore_ascii_case(current_plat) {
-                if prev_t.sdk_path.is_none() {
-                    prev_t.sdk_path = Some(prev_idx.sdk_path.clone());
-                }
-                if prev_t.sdk_version.is_none() && !prev_idx.sdk_version.is_empty() {
-                    prev_t.sdk_version = Some(prev_idx.sdk_version.clone());
-                }
-                hot_targets.push(prev_t);
-            }
-        }
-    }
-    let hot_index = DirectHotIndex {
-        version: 2,
-        source_root: source_root.to_path_buf(),
-        developer_dir: tc.developer_dir.clone(),
-        sdk_path: tc.sdk_path.clone(),
-        sdk_version: tc.sdk_version.clone(),
-        default_platform: tc.platform.as_str().to_string(),
-        shared_module_cache: shared_module_cache.to_path_buf(),
-        targets: hot_targets,
-    };
-    let _ = save_hot_index_for_build(&hot_index_path, &hot_index);
-}
+#[path = "hot_index.rs"]
+mod hot_index;
+
+#[cfg(test)]
+use hot_index::compute_static_and_spm_host_images;
+pub use hot_index::read_hot_index_json;
+use hot_index::resolve_entry_baseline_code_images;
+pub(super) use hot_index::{
+    persist_app_hot_index, read_hot_index_json_confined, PersistAppHotIndexSpec,
+};
+
+#[cfg(test)]
+#[path = "hot_tests.rs"]
+mod tests;

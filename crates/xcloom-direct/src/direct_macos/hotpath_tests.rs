@@ -22,7 +22,8 @@ use super::resources::{
     generate_dsym_cached, lipo_universal_cached, DsymJob,
 };
 use super::spm_target::{
-    compute_spm_target_cache_key, spm_target_uses_testing_frameworks, SpmTargetKeyInputs,
+    compute_spm_perfile_target_env_key, compute_spm_target_cache_key,
+    spm_target_uses_testing_frameworks, SpmPerFileEnvKeyInputs, SpmTargetKeyInputs,
 };
 use super::*;
 use crate::pbxproj_build::{
@@ -62,6 +63,8 @@ fn hotpath_test_tc(root: &Path) -> MacosDirectToolchain {
             build_version_platform_id: 7,
             swift_interface_compiler_version: None,
             swift_concurrency_min_target: None,
+            swift_os_runtime_min_target: None,
+            swift_compat_not_needed_starting_in: BTreeMap::new(),
         },
         swiftc_bin: PathBuf::from("/usr/bin/true"),
         swift_frontend_bin: None,
@@ -140,6 +143,8 @@ fn hotpath_empty_target(id: &str, name: &str, ptype: &str) -> ResolvedPbxTarget 
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings: BTreeMap::new(),
         settings_diagnostics: Vec::new(),
     }
@@ -861,7 +866,7 @@ fn prebaked_pcm_real_swift_frontend_end_to_end_bake_mismatch_and_compile() {
         ])
         .arg(&out_obj)
         .args(frontend_sdk_canon_args(
-            ApplePlatform::IosSimulator,
+            xcloom_core::config::SdkTarget::from_platform(ApplePlatform::IosSimulator),
             &tc.sdk_version,
             true,
             Some(&session_file),
@@ -970,6 +975,7 @@ exit 0
         recursive_header_roots: Vec::new(),
         cocoapods_pods_root: None,
         available_configurations: vec!["Debug".into()],
+        test_target_ids: BTreeMap::new(),
     };
     let mut built_deps = BTreeMap::new();
     built_deps.insert(
@@ -1000,6 +1006,7 @@ exit 0
             has_cxx: false,
             pre_signed: false,
             embedded_profile_bundle_id: None,
+            embedded_dynamic_spm_frameworks: Vec::new(),
             hot_entry: None,
         },
     );
@@ -1072,6 +1079,7 @@ exit 0
     let mut timings = MacosDirectPhaseTimingsMs::default();
     let spec = AppBundleAssembleSpec {
         opts: &opts,
+        resolved_project_path: &opts.project_path,
         proj: &proj,
         target: &target,
         is_debug: true,
@@ -1098,7 +1106,7 @@ exit 0
     };
 
     let assembled = assemble_and_sign_app_bundle(&spec, &mut timings).unwrap();
-    assert!(assembled.app_exec_path.is_file());
+    assert!(assembled.code_image_path.is_file());
     assert!(app_dir.join("Greeting.txt").is_file());
     assert!(app_dir
         .join("Frameworks/CoreKit.framework/CoreKit")
@@ -1323,6 +1331,7 @@ exit 0
         core_data_models: Vec::new(),
         core_data_mapping_models: Vec::new(),
         dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
         plugin_usages: Vec::new(),
         swift_language_mode: "6".into(),
         deployment_target: Some("17.0".into()),
@@ -1375,6 +1384,7 @@ exit 0
         hdr_dirs: &[],
         sorted_sources: &sorted_sources,
         plugin_generated_swift: &[],
+        has_declared_resources: false,
     };
     // Because `spm_target_uses_testing_frameworks` already hashed every source file into `spm_sc`,
     // stripping read permissions from all Swift sources proves `compute_spm_target_cache_key`
@@ -1385,7 +1395,7 @@ exit 0
         for sf in &spm_spec.sources {
             fs::set_permissions(&sf.path, fs::Permissions::from_mode(0o000)).unwrap();
         }
-        let k_from_warm = compute_spm_target_cache_key(&key_inputs, &spm_sc, &hdr_cache);
+        let k_from_warm = compute_spm_target_cache_key(&key_inputs, None, &spm_sc, &hdr_cache);
         for sf in &spm_spec.sources {
             fs::set_permissions(&sf.path, fs::Permissions::from_mode(0o644)).unwrap();
         }
@@ -1393,9 +1403,129 @@ exit 0
             "compute_spm_target_cache_key must reuse hashes populated by file_imports_testing",
         );
         let fresh_sc = StatHashCache::in_memory();
-        let (k2, _) = compute_spm_target_cache_key(&key_inputs, &fresh_sc, &hdr_cache).unwrap();
+        let (k2, _) =
+            compute_spm_target_cache_key(&key_inputs, None, &fresh_sc, &hdr_cache).unwrap();
         assert_eq!(k1, k2, "parallel Rayon SPM key must be 100% deterministic");
     }
+}
+
+#[test]
+fn spm_perfile_target_env_key_isolates_hot_ready_and_testing_frameworks() {
+    let td = tempfile::tempdir().unwrap();
+    let src_root = td.path().join("pkg");
+    let work_root = td.path().join("work");
+    let cache_dir = td.path().join("cache");
+    let shared_mc = td.path().join("mc");
+    for d in [&src_root, &work_root, &cache_dir, &shared_mc] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let tc = hotpath_test_tc(td.path());
+    let normalizer = DepPathNormalizer::new(
+        &src_root,
+        Some(&src_root),
+        Some(&work_root),
+        &cache_dir,
+        &tc,
+        &shared_mc,
+    );
+    let stat_cache = StatHashCache::in_memory();
+    let spec = ResolvedSpmTarget {
+        key: "local-pkg::FeatureKit".into(),
+        package_identity: "local-pkg".into(),
+        package_name: "LocalPkg".into(),
+        package_root: src_root.clone(),
+        name: "FeatureKit".into(),
+        module_name: "FeatureKit".into(),
+        target_type: SpmTargetType::Regular,
+        target_dir: src_root.join("Sources/FeatureKit"),
+        public_headers_dir: None,
+        sources: Vec::new(),
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "6".into(),
+        deployment_target: Some("17.0".into()),
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+    let tc_domain = [0x33u8; 32];
+    let tuning = SpmBuildTuning::from_build_settings(&BTreeMap::new(), true, "arm64");
+    let compute = |spec_ref: &ResolvedSpmTarget,
+                   enable_spm_hot_ready: bool,
+                   uses_testing_frameworks: bool,
+                   is_executable_with_main_swift: bool,
+                   hdr_dirs: &[PathBuf],
+                   swift_xcc_flags: &[String]| {
+        compute_spm_perfile_target_env_key(&SpmPerFileEnvKeyInputs {
+            tc_domain: &tc_domain,
+            spec: spec_ref,
+            package_c99: "local_pkg",
+            is_debug: true,
+            enable_spm_testing: true,
+            enable_spm_hot_ready,
+            uses_testing_frameworks,
+            is_executable_with_main_swift,
+            has_resource_bundle: false,
+            tuning: &tuning,
+            hdr_dirs,
+            swift_xcc_flags,
+            target_macros: &[],
+            target_xcframeworks: &[],
+            dep_arts: &[],
+            cocoapods_state_digest: None,
+            normalizer: &normalizer,
+            stat_cache: &stat_cache,
+        })
+        .unwrap()
+    };
+
+    let k_plain = compute(&spec, false, false, false, &[], &[]);
+    let k_hot = compute(&spec, true, false, false, &[], &[]);
+    let k_test = compute(&spec, false, true, false, &[], &[]);
+    let k_both = compute(&spec, true, true, false, &[], &[]);
+    assert_eq!(
+        k_plain,
+        compute(&spec, false, false, false, &[], &[]),
+        "env key must be deterministic"
+    );
+    let unique: std::collections::BTreeSet<[u8; 32]> =
+        [k_plain, k_hot, k_test, k_both].into_iter().collect();
+    assert_eq!(
+        unique.len(),
+        4,
+        "hot_ready and uses_testing_frameworks must each produce distinct per-file .o CAS target_env_key digests"
+    );
+
+    // `is_executable_with_main_swift`, `hdr_dirs`, and the `swift_flags`/`swift_xcc_flags`
+    // domain separator must also isolate env keys.
+    let k_exec_main = compute(&spec, false, false, true, &[], &[]);
+    assert_ne!(k_exec_main, k_plain);
+    let hdr_a = src_root.join("include");
+    fs::create_dir_all(&hdr_a).unwrap();
+    let k_hdr = compute(&spec, false, false, false, &[hdr_a], &[]);
+    assert_ne!(k_hdr, k_plain);
+
+    let mut spec_sf = spec.clone();
+    spec_sf.swift_flags = vec!["-DFOO=1".into()];
+    let k_in_swift_flags = compute(&spec_sf, false, false, false, &[], &[]);
+    let k_in_xcc_flags = compute(&spec, false, false, false, &[], &["-DFOO=1".into()]);
+    assert_ne!(
+        k_in_swift_flags, k_in_xcc_flags,
+        "moving a flag between swift_flags and swift_xcc_flags must produce distinct env keys"
+    );
 }
 
 /// T1 oracle: a real iOS Simulator golden bake stages the SwiftUI cross-import overlays. Swift

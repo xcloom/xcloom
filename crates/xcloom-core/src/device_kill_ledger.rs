@@ -295,8 +295,7 @@ pub fn record_at(path: &Path, entry: &KillEntry, now_ms: u64) -> Result<()> {
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let lock = open_private(&lock_path(path), false)?;
-    lock.lock()
+    let _lock = crate::fs_safe::LockedFile::lock_exclusive(open_private(&lock_path(path), false)?)
         .with_context(|| format!("locking {}", lock_path(path).display()))?;
 
     let mut file = open_private(path, true)?;
@@ -314,8 +313,6 @@ pub fn record_at(path: &Path, entry: &KillEntry, now_ms: u64) -> Result<()> {
                 .with_context(|| format!("replacing {}", path.display()))?;
         }
     }
-    // Dropping `lock` releases the flock.
-    drop(lock);
     Ok(())
 }
 

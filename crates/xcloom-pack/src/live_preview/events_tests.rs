@@ -70,6 +70,7 @@ fn all_kinds() -> Vec<LiveEventKind> {
             rebound_objc: 0,
             compile_ms: 900,
             roundtrip_ms: 400,
+            segments: Default::default(),
         },
         LiveEventKind::ApplyFailed {
             generation: 8,
@@ -211,4 +212,101 @@ fn terminal_lines_say_the_old_code_keeps_running_on_failures() {
         crash,
         "[device] crash: SIGSEGV in patch 3 | /tmp/a/crashes/x.json"
     );
+}
+
+#[test]
+fn patch_segments_split_the_receipt_wait_and_serialize_only_what_was_measured() {
+    // The host waited 900 ms for the receipt; the device spent 600 fetching and 40 rebinding.
+    let seg = PatchSegments::for_delivery(150, 900, Some(600), Some(40));
+    assert_eq!(seg.ack_ms, Some(260));
+    assert_eq!(seg.upload_ms, Some(150));
+    // An older runtime reports no device segments: the wait is not split.
+    let old = PatchSegments::for_delivery(150, 900, None, Some(40));
+    assert_eq!((old.device_fetch_ms, old.ack_ms), (None, None));
+    // Device time longer than the host's wait (coarse device clock) never underflows.
+    assert_eq!(
+        PatchSegments::for_delivery(1, 10, Some(9), Some(9)).ack_ms,
+        Some(0)
+    );
+
+    let full = PatchSegments {
+        compile_ms: Some(820),
+        ..seg
+    };
+    let applied = LiveEventKind::Applied {
+        generation: 3,
+        baseline_uuid: uuid(),
+        rebound_swift: 1,
+        rebound_objc: 0,
+        compile_ms: 820,
+        roundtrip_ms: 1050,
+        segments: full,
+    };
+    let line = serde_json::to_value(LiveEvent::new(1, applied.clone())).unwrap();
+    assert_eq!(
+        line["segments"],
+        serde_json::json!({
+            "compile_ms": 820, "upload_ms": 150, "device_fetch_ms": 600,
+            "rebind_ms": 40, "ack_ms": 260
+        })
+    );
+    let back: LiveEvent = serde_json::from_value(line).unwrap();
+    assert_eq!(back.kind, applied);
+    assert_eq!(
+        full.summary(),
+        "compile 820ms | upload 150ms | device fetch 600ms | rebind 40ms | ack 260ms"
+    );
+
+    // Nothing measured: no `segments` key, and a line without one reads back as empty.
+    let bare = LiveEventKind::Applied {
+        generation: 4,
+        baseline_uuid: uuid(),
+        rebound_swift: 1,
+        rebound_objc: 0,
+        compile_ms: 10,
+        roundtrip_ms: 20,
+        segments: PatchSegments::default(),
+    };
+    let line = serde_json::to_value(LiveEvent::new(2, bare.clone())).unwrap();
+    assert!(line.get("segments").is_none(), "{line}");
+    assert_eq!(
+        serde_json::from_value::<LiveEvent>(line).unwrap().kind,
+        bare
+    );
+}
+
+/// The terminal line never drops the wait for the device: when the receipt carries no device
+/// segments (a `.dev` runtime older than the split), the whole delivery time stays on the line.
+#[test]
+fn applied_line_keeps_the_device_wait_when_the_runtime_sends_no_segments() {
+    let applied = |segments: PatchSegments| LiveEventKind::Applied {
+        generation: 7,
+        baseline_uuid: uuid(),
+        rebound_swift: 2,
+        rebound_objc: 0,
+        compile_ms: 820,
+        roundtrip_ms: 1400,
+        segments,
+    };
+    let split = PatchSegments {
+        compile_ms: Some(820),
+        ..PatchSegments::for_delivery(150, 900, Some(600), Some(40))
+    };
+    let old_runtime = PatchSegments {
+        compile_ms: Some(820),
+        ..PatchSegments::for_delivery(150, 900, None, None)
+    };
+    for (segments, timing) in [
+        (
+            split,
+            "compile 820ms | upload 150ms | device fetch 600ms | rebind 40ms | ack 260ms",
+        ),
+        (old_runtime, "compile 820ms | upload 150ms | device 1400ms"),
+        (PatchSegments::default(), "compile 820ms | device 1400ms"),
+    ] {
+        assert_eq!(
+            render_event_line(&applied(segments)).unwrap(),
+            format!("[#7] applied | {timing} | rebound swift=2 objc=0")
+        );
+    }
 }

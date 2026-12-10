@@ -1,0 +1,5 @@
+date: 2026-12-09T13:31:21Z
+xcloom: xcloom 0.11.2 (216f0acf2eb4)
+rustc: rustc 1.98.0 (88d9e12ae 2026-08-18)
+macOS: 26.6.2 (25G83)
+chip: Apple M3 Ultra

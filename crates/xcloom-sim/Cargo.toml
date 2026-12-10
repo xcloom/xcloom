@@ -26,6 +26,7 @@ oracle-tests = []
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
@@ -44,18 +45,18 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tar = "0.4"
+tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 xcloom-core = { workspace = true, features = ["http-client"] }
+xcloom-edge-relay.workspace = true
 xcloom-sign.workspace = true
 xcloom-sym.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-xcloom-edge-relay.workspace = true
+xcloom-pack.workspace = true
 xcloom-test-support.workspace = true
 
 # Whole-file real iOS Simulator oracle suite: T1 only (see [features] above).
@@ -88,4 +89,22 @@ required-features = ["oracle-tests"]
 [[test]]
 name = "voice_note_lifecycle_oracle"
 path = "tests/voice_note_lifecycle_oracle.rs"
+required-features = ["oracle-tests"]
+
+# Real iOS Simulator slim-vs-stock 7-capability parity oracle: T1 only.
+[[test]]
+name = "slim_vs_stock_parity_oracle"
+path = "tests/slim_vs_stock_parity_oracle.rs"
+required-features = ["oracle-tests"]
+
+# Real compiled two-layer .dev carrier + A2 rollback + Bundle(for:) + iphonesimulator SDK smoke: T1 only.
+[[test]]
+name = "two_layer_dev_oracle"
+path = "tests/two_layer_dev_oracle.rs"
+required-features = ["oracle-tests"]
+
+# Real booted iOS Simulator R4 .dev overlay screenshot + geometry/contrast/AX3 regression oracle: T1 only.
+[[test]]
+name = "dev_overlay_r4_regression_oracle"
+path = "tests/dev_overlay_r4_regression_oracle.rs"
 required-features = ["oracle-tests"]

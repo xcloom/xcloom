@@ -513,6 +513,10 @@ impl<'a> CommandRunner for TrackedBootCommandRunner<'a> {
             stderr: out.stderr,
         })
     }
+
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        crate::boot::query_sim_boot_instance_info(udid)
+    }
 }
 
 pub(crate) fn is_raced_boot_error_text(msg: &str) -> bool {

@@ -252,13 +252,23 @@ fn analyze_in_memory_bytes(
     bytes: &[u8],
     dsyms: &DsymIndex,
 ) -> AnalyzedItem {
-    let sha256 = hex::encode(Sha256::digest(bytes));
-    let is_dsym = rel_path.contains(".dSYM/");
     let macho = if is_probably_macho(bytes) {
         inspect_macho_deep(&rel_path, bytes).ok()
     } else {
         None
     };
+    analyze_in_memory_bytes_with_macho(rel_path, compressed_bytes, bytes, dsyms, macho)
+}
+
+fn analyze_in_memory_bytes_with_macho(
+    rel_path: String,
+    compressed_bytes: u64,
+    bytes: &[u8],
+    dsyms: &DsymIndex,
+    macho: Option<MachoBinaryAudit>,
+) -> AnalyzedItem {
+    let sha256 = hex::encode(Sha256::digest(bytes));
+    let is_dsym = rel_path.contains(".dSYM/");
 
     let lower = rel_path.to_ascii_lowercase();
     let sym_attr = if macho.is_some() && !is_dsym {
@@ -672,11 +682,9 @@ pub fn analyze_target_with_inputs(path: &Path, inputs: &XrayInputs) -> Result<Xr
             .unwrap_or("Binary")
             .to_string();
         let est_comp = estimate_compressed_size(&fname, bytes.len() as u64);
-        (
-            vec![analyze_in_memory_bytes(fname, est_comp, &bytes, &dsyms)],
-            None,
-            est_comp,
-        )
+        let macho = inspect_macho_deep(&fname, &bytes)?;
+        let item = analyze_in_memory_bytes_with_macho(fname, est_comp, &bytes, &dsyms, Some(macho));
+        (vec![item], None, est_comp)
     } else if path.is_dir() && ext == "xcarchive" {
         let apps_dir = path.join("Products").join("Applications");
         let app_dir = fs::read_dir(&apps_dir)
@@ -3020,5 +3028,87 @@ mod tests {
         assert_eq!(compact["uncompressed_bytes"], rep.uncompressed_bytes);
         let human = crate::report::render_compact_summary(&rep, None);
         assert!(human.contains("XCLoom X-Ray Summary"), "{human}");
+    }
+
+    #[test]
+    fn xray_bundle_preserves_fat_static_archive_with_headerpad_unavailable_reason() {
+        let td = tempfile::tempdir().unwrap();
+        let app = td.path().join("ArchiveBundle.app");
+        let fw = app.join("Frameworks").join("Foo.framework");
+        fs::create_dir_all(&fw).unwrap();
+
+        // Universal FAT32 binary whose slice is an ar static archive (`!<arch>\n`), not a Mach-O
+        // executable/dylib. `inspect_macho_deep` must keep auditing it instead of dropping it from
+        // `report.binaries`, while recording why `headerpad` is unavailable.
+        let mut ar_slice = b"!<arch>\n".to_vec();
+        ar_slice.resize(64, b' ');
+        let slice_off = 64u32;
+        let mut fat_ar = Vec::new();
+        fat_ar.extend_from_slice(&0xcafe_babeu32.to_be_bytes());
+        fat_ar.extend_from_slice(&1u32.to_be_bytes());
+        fat_ar.extend_from_slice(&0x0100_000cu32.to_be_bytes()); // arm64
+        fat_ar.extend_from_slice(&0u32.to_be_bytes());
+        fat_ar.extend_from_slice(&slice_off.to_be_bytes());
+        fat_ar.extend_from_slice(&(ar_slice.len() as u32).to_be_bytes());
+        fat_ar.extend_from_slice(&4u32.to_be_bytes());
+        fat_ar.resize(slice_off as usize, 0);
+        fat_ar.extend_from_slice(&ar_slice);
+        fs::write(fw.join("Foo"), &fat_ar).unwrap();
+
+        let rep = analyze_target(&app).unwrap();
+        let entry = rep
+            .binaries
+            .iter()
+            .find(|b| b.relative_path == "Frameworks/Foo.framework/Foo")
+            .expect("FAT static archive inside Frameworks/ must remain in report.binaries");
+        assert_eq!(entry.fat_slices.len(), 1);
+        assert_eq!(entry.fat_slices[0].arch, "arm64");
+        assert!(entry.headerpad.is_none());
+        let reason = entry
+            .headerpad_unavailable_reason
+            .as_deref()
+            .expect("headerpad_unavailable_reason must explain why headerpad was not measured");
+        assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn xray_bare_file_reports_headerpad_and_fails_closed_on_corrupt_macho() {
+        let td = tempfile::tempdir().unwrap();
+
+        // 1. Valid thin 64-bit Mach-O with 1 LC_SEGMENT_64 + 1 section at offset 2248.
+        let seg_sz = 72u32 + 80;
+        let mut valid = vec![0u8; 4096];
+        for (i, w) in [0xfeed_facfu32, 0x0100_000c, 0, 2, 1, seg_sz, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            valid[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        valid[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        valid[36..40].copy_from_slice(&seg_sz.to_le_bytes());
+        valid[40..46].copy_from_slice(b"__TEXT");
+        valid[80..88].copy_from_slice(&4096u64.to_le_bytes());
+        valid[96..100].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+        valid[104 + 40..104 + 48].copy_from_slice(&16u64.to_le_bytes());
+        valid[104 + 48..104 + 52].copy_from_slice(&2248u32.to_le_bytes());
+        let valid_path = td.path().join("ValidBin");
+        fs::write(&valid_path, &valid).unwrap();
+
+        let rep = analyze_target(&valid_path).unwrap();
+        assert_eq!(rep.binaries.len(), 1);
+        let hp = rep.binaries[0]
+            .headerpad
+            .expect("valid bare Mach-O must populate headerpad");
+        assert_eq!(hp.free_headerpad_bytes, 2248 - (32 + seg_sz as u64));
+        assert!(rep.binaries[0].headerpad_unavailable_reason.is_none());
+
+        // 2. Corrupt bare Mach-O (LC_SEGMENT_64 nsects=999 exceeds cmdsize) fails closed.
+        let mut corrupt = valid;
+        corrupt[96..100].copy_from_slice(&999u32.to_le_bytes());
+        let corrupt_path = td.path().join("CorruptBin");
+        fs::write(&corrupt_path, &corrupt).unwrap();
+        let err = analyze_target(&corrupt_path)
+            .expect_err("corrupt bare Mach-O must fail closed instead of returning empty binaries");
+        assert!(err.to_string().contains("nsects"), "{err:#}");
     }
 }

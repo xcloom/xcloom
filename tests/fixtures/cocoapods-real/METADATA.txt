@@ -1,0 +1,11 @@
+generator: pod install --no-repo-update
+cocoapods_version: 1.17.0
+xcodegen_version: Version: 2.46.0
+xcode_version: Xcode 27.2 Build version 27B52
+recorded_on: 2026-12-07
+shapes:
+  - 01-dynamic-framework: use_frameworks! + Swift dynamic framework pod (DynKit)
+  - 02-static-linkage: use_frameworks! :linkage => :static + Swift static framework pod (StatKit)
+  - 03-modular-headers: use_modular_headers! + ObjC static library pod with umbrella/modulemap (ObjCModKit)
+  - 04-vendored-xcframework: vendored_frameworks + compiled ios-arm64-simulator VendorSDK.xcframework
+  - 05-resource-bundles-and-cp-user: resource_bundles (ResKitAssets.bundle) + podspec script_phase ([CP-User] GenerateResStamp)

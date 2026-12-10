@@ -120,6 +120,9 @@ pub struct LocalBuildOptions {
     pub extension_profiles: Vec<PathBuf>,
     pub profile_search_dirs: Vec<PathBuf>,
     pub adhoc_inspect: bool,
+    /// Suppress the `--adhoc-inspect` stderr/report warning when an outer command (such as
+    /// `xcloom preview`) intentionally builds unsigned before re-signing the final bundle itself.
+    pub suppress_adhoc_inspect_warning: bool,
     pub wait_processing: bool,
     pub changelog: String,
     pub groups: Vec<String>,
@@ -191,6 +194,17 @@ pub struct LocalBuildOptions {
     /// `SpmCacheTrustLevel::LocalDev`, `use_cli_endpoint = true`). Best-effort: falls back cleanly
     /// when offline, unauthenticated, or unconnected.
     pub cli_remote_spm_cache: Option<super::remote_spm_cache::RemoteSpmCacheConfig>,
+    /// Compile Swift targets with hot-reload instrumentation (`-enable-implicit-dynamic`) and
+    /// isolate direct-build work outputs under the `hot_ready` variant directory.
+    pub hot_ready: bool,
+    /// Apply the line-preserving SwiftUI `--source-tags` transform via `-vfsoverlay`
+    /// (`use-external-names: false`), without mirroring the repository on disk.
+    pub source_tags: bool,
+    /// Build artifact layout dimension (`DevLayout::SingleBinary` by default; `DevLayout::TwoLayer`
+    /// reserved for opt-in two-layer `.dev` builds).
+    pub dev_layout: xcloom_direct::DevLayout,
+    /// True when the caller explicitly requested `--no-runtime` (disables two-layer `.dev`).
+    pub no_runtime: bool,
 }
 
 impl LocalBuildOptions {
@@ -202,6 +216,21 @@ impl LocalBuildOptions {
                 self.hosted_ephemeral_vm,
             )
         })
+    }
+
+    /// Resolve the first-class 3D [`xcloom_direct::BuildVariant`] for this build request.
+    ///
+    /// Also detects `-enable-implicit-dynamic` passed via `OTHER_SWIFT_FLAGS=...` in
+    /// `extra_xcode_args` so hot-ready builds always land in an isolated variant work directory.
+    pub fn effective_build_variant(&self) -> xcloom_direct::BuildVariant {
+        let implicit_dynamic_in_flags = self.extra_xcode_args.iter().any(|arg| {
+            arg.starts_with("OTHER_SWIFT_FLAGS=") && arg.contains("-enable-implicit-dynamic")
+        });
+        xcloom_direct::BuildVariant {
+            source_tags: self.source_tags,
+            hot_ready: self.hot_ready || implicit_dynamic_in_flags,
+            dev_layout: self.dev_layout,
+        }
     }
 }
 

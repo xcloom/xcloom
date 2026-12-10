@@ -1,16 +1,20 @@
 pub mod guideline_252;
 pub mod itms_rules;
+pub(crate) mod nested_versions;
 pub mod privacy_manifest;
 pub mod purpose_strings;
 mod render;
 pub mod signing_checks;
+pub(crate) mod third_party_sdks;
 
 #[cfg(test)]
 mod privacy_manifest_tests;
 #[cfg(test)]
 mod sim_mode_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(test)]
+mod third_party_sdks_tests;
 
 use crate::diff_oracle::{
     ensure_no_symlink_ancestors, validate_confined_zip_rel_path, APPLE_DOUBLE_MAGIC,
@@ -38,6 +42,9 @@ pub use privacy_manifest::{
 };
 pub use render::{format_preflight_human, format_preflight_human_with, run_preflight_cmd};
 pub use signing_checks::is_upload_impossible_issue;
+pub(crate) use third_party_sdks::{
+    ITMS_91065_UNCHECKED_BOUNDARY, THIRD_PARTY_SDK_STATIC_LINK_BOUNDARY,
+};
 
 // Preflight extraction & traversal limits.
 //
@@ -117,6 +124,11 @@ pub struct PreflightReport {
     /// or `xcloom-appstore-review` review.
     #[serde(default)]
     pub scope: String,
+    /// Explicit coverage boundaries that could not be verified from this target (for example,
+    /// statically linked third-party SDKs or `ITMS-91065` vendor `.xcframework` signatures on
+    /// `.app`/`.ipa` inputs without archive `Signatures/` metadata).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_boundaries: Vec<String>,
 }
 
 /// Options for [`preflight_artifact_with_options`].
@@ -139,10 +151,13 @@ pub const SIMULATOR_BUILD_CODE: &str = "XCLOOM-PREFLIGHT-SIMULATOR-BUILD";
 pub const SEVERITY_DEFERRED: &str = "deferred";
 
 /// Issues a simulator build always has and a signed device archive must fix: code signature and
-/// entitlements (`ITMS-90035/90045/90046/90047/90165`, the missing or non-distribution profile `ITMS-90174/90161`, and the `ITMS-90347` TeamIdentifier
-/// mismatch between host and extension signatures) and the simulator slice itself (`ITMS-90087`,
-/// `ITMS-90208` simulator platform). Findings a simulator build already decides stay errors: the
-/// `ITMS-90347` extension bundle-identifier prefix (read from `Info.plist`) and other
+/// entitlements (`ITMS-90035/90045/90046/90047/90165`), the missing or non-distribution profile
+/// (`ITMS-90174/90161`), the `ITMS-90347` `TeamIdentifier` mismatch between host and extension
+/// signatures, and the simulator slice itself (`ITMS-90087`, `ITMS-90208` simulator platform).
+/// Findings a simulator build already decides stay errors: the `ITMS-90347` extension/Watch/Clip
+/// bundle-identifier prefix (read from `Info.plist`), Watch/App Clip nested version parity
+/// (`ITMS-90473`), third-party SDK privacy manifests (`ITMS-91061`), vendor `.xcframework`
+/// signature failures (`ITMS-91065`, when checking an `.xcarchive` with `Signatures/`), and other
 /// `ITMS-90208` causes (bad `MinimumOSVersion`).
 ///
 /// `XCLOOM-252-SYM` Swift dynamic-replacement chain entries are deferred too: XCLoom's hot-reload
@@ -169,8 +184,9 @@ pub(crate) fn push_unique_preflight_issue(out: &mut Vec<PreflightIssue>, issue: 
     }
 }
 
-/// `< 200ms` Offline App Store `ITMS-*` & Guideline `2.5.2` Preflight Validator (`.ipa`, `.app`, or `.xcarchive`).
-/// Scans **every** `*.app` bundle in `Payload/` or `Products/Applications/` plus `.xcarchive/dSYMs/*.dSYM`.
+/// `< 200ms` Offline App Store `ITMS-*` & Guideline `2.5.2` Preflight Validator (`.ipa`, `.app`, `.xcarchive`, or `.xcframework`).
+/// Scans **every** `*.app` bundle in `Payload/` or `Products/Applications/`, `.xcarchive/dSYMs/*.dSYM`,
+/// `.xcarchive/Signatures/*.signature`, and standalone `.xcframework` wrappers.
 pub fn preflight_artifact(target: &Path, method_str: &str) -> Result<PreflightReport> {
     preflight_artifact_with_options(target, method_str, PreflightOptions::default())
 }
@@ -196,7 +212,7 @@ pub fn parse_preflight_method(
 pub enum PreflightInputError {
     /// Nothing exists at the path.
     NotFound(PathBuf),
-    /// The path exists but is not an `.ipa`, `.app` or `.xcarchive`.
+    /// The path exists but is not an `.ipa`, `.app`, `.xcarchive`, or `.xcframework`.
     Unsupported(PathBuf),
 }
 
@@ -221,7 +237,7 @@ impl std::fmt::Display for PreflightInputError {
             Self::NotFound(p) => write!(f, "preflight target does not exist: {}", p.display()),
             Self::Unsupported(p) => write!(
                 f,
-                "unsupported preflight target {} (expected .ipa, .app, or .xcarchive)",
+                "unsupported preflight target {} (expected .ipa, .app, .xcarchive, or .xcframework)",
                 p.display()
             ),
         }
@@ -236,11 +252,54 @@ pub fn preflight_artifact_with_options(
     opts: PreflightOptions,
 ) -> Result<PreflightReport> {
     let t0 = Instant::now();
-    if fs::symlink_metadata(target).is_err() {
-        return Err(PreflightInputError::NotFound(target.to_path_buf()).into());
-    }
+    let target_sm = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(_) => return Err(PreflightInputError::NotFound(target.to_path_buf()).into()),
+    };
     let (method, strict_mode) = parse_preflight_method(method_str)?;
     let method_label = method.as_str().to_string();
+
+    let target_ext = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !target_sm.file_type().is_symlink() && target_sm.is_dir() && target_ext == "xcframework" {
+        if opts.simulator_precheck {
+            bail!(
+                "XCLOOM-PREFLIGHT-NOT-SIMULATOR: --simulator-precheck only applies to simulator .app builds; {} is an .xcframework",
+                target.display()
+            );
+        }
+        let (issues, checks_passed) = third_party_sdks::audit_xcframework_wrapper(target, method);
+        let summary = PreflightSummary {
+            passed: checks_passed,
+            errors: issues.iter().filter(|i| i.severity == "error").count(),
+            warnings: issues.iter().filter(|i| i.severity == "warning").count(),
+            deferred: 0,
+        };
+        return Ok(PreflightReport {
+            ok: summary.errors == 0,
+            target: target.display().to_string(),
+            method: method_label,
+            bundle_id: target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string(),
+            short_version: String::new(),
+            build_version: String::new(),
+            checks_passed,
+            summary,
+            issues,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            simulator_precheck: false,
+            simulator_precheck_auto: false,
+            simulator_build: false,
+            scope: PREFLIGHT_SCOPE_NOTE.to_string(),
+            unchecked_boundaries: Vec::new(),
+        });
+    }
 
     let mut stage_tmp: Option<tempfile::TempDir> = None;
     let app_dirs = resolve_app_bundles_for_preflight(target, &mut stage_tmp)?;
@@ -251,10 +310,10 @@ pub fn preflight_artifact_with_options(
     let mut primary_short_version = String::new();
     let mut primary_build_version = String::new();
     let mut all_simulator_builds = !app_dirs.is_empty();
+    let mut any_macos_bundle = false;
     let mut simulator_apps: Vec<String> = Vec::new();
 
-    let is_xcarchive =
-        target.is_dir() && target.extension().and_then(|s| s.to_str()) == Some("xcarchive");
+    let is_xcarchive = target_sm.is_dir() && target_ext == "xcarchive";
     if is_xcarchive {
         for sym_err in scan_bundle_for_illegal_symlinks(target, false) {
             push_unique_preflight_issue(
@@ -278,6 +337,7 @@ pub fn preflight_artifact_with_options(
         }
         checks_passed += single.checks_passed;
         all_simulator_builds &= single.is_simulator_build;
+        any_macos_bundle |= single.is_macos_bundle;
         if single.is_simulator_build {
             simulator_apps.push(
                 app_dir
@@ -291,6 +351,17 @@ pub fn preflight_artifact_with_options(
         }
     }
 
+    let mut signatures_dir_checked = false;
+    if is_xcarchive {
+        let (sig_issues, sig_checks, sig_present) =
+            third_party_sdks::audit_xcarchive_sdk_signatures(target, method, any_macos_bundle);
+        signatures_dir_checked = sig_present;
+        checks_passed += sig_checks;
+        for iss in sig_issues {
+            push_unique_preflight_issue(&mut issues, iss);
+        }
+    }
+
     if method == ExportMethod::AppStore && is_xcarchive {
         let dsym_issues = collect_archive_dsyms_252_issues_with_limits(
             target,
@@ -300,6 +371,11 @@ pub fn preflight_artifact_with_options(
         for iss in dsym_issues {
             push_unique_preflight_issue(&mut issues, iss);
         }
+    }
+
+    let mut unchecked_boundaries = vec![THIRD_PARTY_SDK_STATIC_LINK_BOUNDARY.to_string()];
+    if !signatures_dir_checked {
+        unchecked_boundaries.push(ITMS_91065_UNCHECKED_BOUNDARY.to_string());
     }
 
     let precheck_auto = opts.auto_simulator_precheck
@@ -359,6 +435,7 @@ pub fn preflight_artifact_with_options(
         simulator_precheck_auto: precheck_auto,
         simulator_build: all_simulator_builds,
         scope: PREFLIGHT_SCOPE_NOTE.to_string(),
+        unchecked_boundaries,
     })
 }
 

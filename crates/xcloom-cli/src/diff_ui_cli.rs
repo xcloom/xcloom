@@ -17,7 +17,7 @@ use crate::matrix_cli::{
 use crate::output::{CliError, Output};
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,13 +139,18 @@ pub struct DiffUiArgs {
     /// Allow `--init-baseline` to overwrite an existing baseline config file
     #[arg(long)]
     pub force: bool,
-    /// Upsert an idempotent Markdown UI diff health card on GitHub Pull Request `#<N>` via `gh`
+    /// Upsert an idempotent Markdown UI diff health card on GitHub Pull Request `#<N>` via `gh`.
+    /// When XCLoom Cloud credentials are present and neither `--dry-run-comment` nor
+    /// `--composite-image-url` is given, the screenshots and report are first uploaded to XCLoom
+    /// Cloud so the card links the hosted images
     #[arg(long = "comment-pr", value_name = "NUMBER")]
     pub comment_pr: Option<u64>,
     /// Explicit GitHub repository (`owner/repo`) used with `--comment-pr`
     #[arg(long = "gh-repo", value_name = "OWNER/REPO")]
     pub gh_repo: Option<String>,
-    /// Render and print the exact GitHub PR Markdown health card without invoking `gh`
+    /// Render and print the GitHub PR Markdown health card without posting it with `gh` or
+    /// uploading to XCLoom Cloud; its image links stay local unless `--upload` or
+    /// `--composite-image-url` is given
     #[arg(long = "dry-run-comment")]
     pub dry_run_comment: bool,
     /// Optional composite diff matrix image URL or repo-relative path embedded in the PR health card
@@ -479,7 +484,9 @@ pub(crate) fn write_bytes_atomic_nofollow(dest: &Path, bytes: &[u8], label: &str
         .and_then(|n| n.to_str())
         .unwrap_or("output");
     let mut nonce = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut nonce)
+        .expect("OS CSPRNG failed");
     let tmp_path = parent.join(format!(
         ".{stem}.xcloom-tmp-{}-{}",
         std::process::id(),
@@ -1641,15 +1648,30 @@ pub(crate) fn compute_diff_ui_audit_findings_count(report: &DiffUiReport) -> usi
     total
 }
 
+/// Whether `diff-ui` uploads to XCLoom Cloud without `--upload`: only for a real PR comment
+/// (`--comment-pr` without `--dry-run-comment`; a dry run must not publish screenshots), when the
+/// caller gave no `--composite-image-url` of its own and cloud credentials are present.
+pub(crate) fn should_auto_upload(
+    comment_pr: Option<u64>,
+    dry_run_comment: bool,
+    composite_image_url: Option<&str>,
+    has_credentials: bool,
+) -> bool {
+    comment_pr.is_some() && !dry_run_comment && composite_image_url.is_none() && has_credentials
+}
+
 async fn finalize_diff_ui_cloud_and_pr(
     mut out: DiffUiCommandOutput,
     repo_root: &Path,
     opts: &DiffUiOptions,
 ) -> Result<DiffUiCommandOutput> {
     let wants_pr = opts.comment_pr.is_some() || opts.dry_run_comment;
-    let should_auto_upload = wants_pr
-        && opts.composite_image_url.is_none()
-        && xcloom_core::config::CloudCredentials::resolve_effective(None, None).is_some();
+    let should_auto_upload = should_auto_upload(
+        opts.comment_pr,
+        opts.dry_run_comment,
+        opts.composite_image_url.as_deref(),
+        xcloom_core::config::CloudCredentials::resolve_effective(None, None).is_some(),
+    );
 
     let mut hosted_composite_url: Option<String> = None;
     let mut hosted_audit_url: Option<String> = None;
@@ -2838,6 +2860,8 @@ mod tests {
     #[tokio::test]
     async fn diff_ui_init_baseline_respects_o_excl_force_masks_and_dry_run_pr_comment() {
         let td = tempfile::tempdir().unwrap();
+        let mut env = xcloom_test_support::EnvGuard::new();
+        env.isolate_cloud(&td.path().join("cloud"));
         let repo = td.path().join("repo");
         let base_dir = td.path().join("base");
         let head_dir = td.path().join("head");
@@ -2911,6 +2935,99 @@ mod tests {
         .unwrap();
         assert_eq!(unmasked.masked_pixels_total, 0);
         assert_eq!(unmasked.verdict, DiffUiVerdict::Fail);
+    }
+
+    #[test]
+    fn auto_upload_happens_only_for_a_real_pr_comment_with_credentials_and_no_given_image() {
+        let url = Some("https://ci.example/matrix.png");
+        // (--comment-pr, --dry-run-comment, --composite-image-url, logged in) => auto-upload
+        let cases = [
+            ((Some(42), false, None, true), true),
+            ((Some(42), true, None, true), false),
+            ((Some(42), false, url, true), false),
+            ((Some(42), false, None, false), false),
+            ((None, true, None, true), false),
+            ((None, false, None, true), false),
+            ((Some(42), true, url, false), false),
+        ];
+        for ((pr, dry_run, image, logged_in), want) in cases {
+            assert_eq!(
+                should_auto_upload(pr, dry_run, image, logged_in),
+                want,
+                "comment_pr={pr:?} dry_run={dry_run} image={image:?} logged_in={logged_in}"
+            );
+        }
+    }
+
+    /// With XCLoom Cloud credentials present, `--comment-pr N --dry-run-comment` renders the
+    /// comment without sending anything to the cloud. Adding `--upload` to the same flags sends
+    /// the upload to the same server: the dry run does not override an explicit upload, and the
+    /// server was reachable all along.
+    #[tokio::test]
+    async fn diff_ui_dry_run_comment_sends_nothing_to_a_logged_in_cloud() {
+        use axum::http::{Method, StatusCode, Uri};
+        use std::sync::Mutex;
+
+        let td = tempfile::tempdir().unwrap();
+        let calls: Arc<Mutex<Vec<(Method, String)>>> = Arc::default();
+        let seen = Arc::clone(&calls);
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push((method, uri.path().to_string()));
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut env = xcloom_test_support::EnvGuard::new();
+        env.isolate_cloud(&td.path().join("cloud"))
+            .set("XCLOOM_CLOUD_URL", format!("http://{addr}"))
+            .set("XCLOOM_TOKEN", "vxe_diff_ui_dry_run_test");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let repo = td.path().join("repo");
+        let (base_dir, head_dir) = (td.path().join("base"), td.path().join("head"));
+        for dir in [&repo, &base_dir, &head_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let png = make_solid_png(8, 8, [240, 240, 240, 255]);
+        fs::write(base_dir.join("light_standard.png"), &png).unwrap();
+        fs::write(head_dir.join("light_standard.png"), &png).unwrap();
+        let opts = DiffUiOptions {
+            repo,
+            base_dir: Some(base_dir),
+            head_dir: Some(head_dir),
+            out_dir: Some(td.path().join("repo/.xcloom/diff-ui")),
+            no_baseline_config: true,
+            comment_pr: Some(42),
+            gh_repo: Some("acme/ios-app".to_string()),
+            dry_run_comment: true,
+            json: true,
+            ..DiffUiOptions::default()
+        };
+
+        let res = execute_diff_ui(&opts).await.unwrap();
+        let pr = res.pr_comment.as_ref().expect("dry-run PR comment report");
+        assert!(pr.dry_run);
+        assert_eq!(pr.pr_number, 42);
+        assert!(pr.body.contains("diff-matrix.png"), "{}", pr.body);
+        assert!(res.cloud_audit.is_none());
+        assert_eq!(calls.lock().unwrap().as_slice(), []);
+
+        let err = execute_diff_ui(&DiffUiOptions {
+            upload: true,
+            ..opts
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("/v1/audits"), "{err:#}");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [(Method::POST, "/v1/audits".to_string())]
+        );
     }
 
     #[tokio::test]

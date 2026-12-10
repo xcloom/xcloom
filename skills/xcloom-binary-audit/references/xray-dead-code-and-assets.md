@@ -25,6 +25,7 @@ Check these concrete binary fields before diving into dead-code candidates:
   - `global_bytes` (`global_symbols`): defined external symbols in `MH_EXECUTE` app/extension executables (`filetype == 2`). `STRIP_STYLE=all` removes them, but keep `STRIP_STYLE=non-global` on any target loaded by a unit-test bundle through `BUNDLE_LOADER`.
   - `undefined_bytes` (`undefined_symbols`) and `dynamic_referenced_symbols`: required by dyld or `strip`; not reclaimable.
 - **Swift reflection metadata (`swift_reflection_str_bytes`)**: bytes in `__swift5_reflstr` and `__swift5_fieldmd`. Setting `SWIFT_REFLECTION_METADATA_LEVEL=none` strips reflection strings only if the app and its SDKs do not rely on Swift `Mirror` or reflection-based DI/serialization/logging. Verify `Mirror(` and third-party dependency requirements in source before recommending it.
+- **Mach-O header padding (`binaries[].headerpad`, `headerpad_unavailable_reason`)**: reports `macho_header_bytes`, `ncmds`, `sizeofcmds`, `load_commands_end_offset`, `first_sect_offset`, `first_data_offset`, and `free_headerpad_bytes` from `xcloom_core::macho::inspect_macho_headerpad` (reporting the minimum-headroom slice for Universal FAT binaries) so load-command injection headroom is measured before rewriting a binary. When a binary cannot be measured (for example, a universal `!<arch>` static archive), `headerpad` is omitted and `headerpad_unavailable_reason` states why.
 
 ## 3. Verifying Dead-Code Candidates (`dead_strip.dead_functions`, `dead_swift_types`)
 

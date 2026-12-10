@@ -201,11 +201,29 @@ pub struct MacosDirectBuildOptions {
     /// Emit hot-reload dynamic dispatch thunks (`-Xfrontend -enable-implicit-dynamic`) on host
     /// app/framework targets and local SwiftPM targets, and link with `-Wl,-interposable`.
     pub hot_ready: bool,
+    /// Apply line-preserving SwiftUI source-location tags (`xcloom.src:<file>:<line>:<view>`) via
+    /// `-vfsoverlay (use-external-names: false)` without mirroring the repository on disk.
+    pub source_tags: bool,
+    /// Build artifact layout dimension (`DevLayout::SingleBinary` by default; `DevLayout::TwoLayer`
+    /// opts into two-layer `.dev` split linking) for 3D [`BuildVariantId`] isolation.
+    pub dev_layout: DevLayout,
+    /// True when the caller explicitly requested `--no-runtime` (disables two-layer `.dev`).
+    pub no_runtime: bool,
     /// True for untrusted PR builds (strictly suppresses local `-index-store-path` writes in
     /// addition to `!allow_untrusted_plugins`).
     pub untrusted_pr: bool,
     /// Optional shared atomic progress counters observed by remote worker heartbeats.
     pub progress: Option<Arc<DirectProgressCounters>>,
+    /// What the run uses the scheme `scheme_or_target` names for. The build is refused when that
+    /// scheme has contents the engine ignores for this use (Build action pre- and post-actions,
+    /// and for [`SchemeUse::Archive`](crate::xcscheme::SchemeUse::Archive) the Archive action's
+    /// too). `None` for the host app a test build assembles: the test scheme was checked instead,
+    /// and the app's own scheme is not part of that run.
+    pub scheme_use: Option<crate::xcscheme::SchemeUse>,
+    /// True when the caller (e.g. `engine_select` before `xcodebuild -resolvePackageDependencies`)
+    /// already executed this scheme's trusted `BuildAction` `<PreActions>` for the current
+    /// invocation, preventing duplicate `<PreActions>` execution inside `build_macos_direct`.
+    pub scheme_pre_actions_already_ran: bool,
 }
 
 /// Resolve the default cross-project global direct CAS directory for immutable third-party
@@ -279,8 +297,27 @@ impl MacosDirectBuildOptions {
             workspace_confine_root: None,
             script_env: BTreeMap::new(),
             hot_ready: false,
+            source_tags: false,
+            dev_layout: DevLayout::SingleBinary,
+            no_runtime: false,
             untrusted_pr: false,
             progress: None,
+            scheme_use: Some(crate::xcscheme::SchemeUse::Build),
+            scheme_pre_actions_already_ran: false,
+        }
+    }
+
+    /// Canonical 3D [`BuildVariant`] (`source_tags`, `hot_ready`, `dev_layout`) for this build.
+    pub fn effective_variant(&self) -> BuildVariant {
+        let hot_ready = self.hot_ready
+            || self
+                .extra_build_settings
+                .get("OTHER_SWIFT_FLAGS")
+                .is_some_and(|v| v.contains("-enable-implicit-dynamic"));
+        BuildVariant {
+            source_tags: self.source_tags,
+            hot_ready,
+            dev_layout: self.dev_layout,
         }
     }
 }
@@ -289,12 +326,46 @@ impl MacosDirectBuildOptions {
 pub struct MacosDirectPhaseTimingsMs {
     pub plan_ms: u64,
     pub spm_ms: u64,
+    #[serde(default)]
+    pub scripts_ms: u64,
     pub compile_ms: u64,
     pub assets_ms: u64,
     pub link_ms: u64,
     pub bundle_sign_ms: u64,
     #[serde(default)]
     pub dsym_ms: u64,
+    #[serde(default)]
+    pub finalize_ms: u64,
+    #[serde(default)]
+    pub receipt_ms: u64,
+}
+
+impl MacosDirectPhaseTimingsMs {
+    /// Sum of all non-overlapping direct-engine top-level phase timings in milliseconds.
+    pub fn attributed_ms(&self) -> u64 {
+        self.plan_ms
+            .saturating_add(self.spm_ms)
+            .saturating_add(self.scripts_ms)
+            .saturating_add(self.compile_ms)
+            .saturating_add(self.assets_ms)
+            .saturating_add(self.link_ms)
+            .saturating_add(self.bundle_sign_ms)
+            .saturating_add(self.dsym_ms)
+            .saturating_add(self.finalize_ms)
+            .saturating_add(self.receipt_ms)
+    }
+}
+
+/// Measured execution record for one always-run `PBXShellScriptBuildPhase`
+/// (`alwaysOutOfDate = 1` or empty declared outputs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectAlwaysRunScriptPhase {
+    pub target: String,
+    pub name: String,
+    pub stage: crate::pbxproj_build::PbxScriptStage,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub memo_hit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +482,37 @@ pub struct MacosDirectBuildResult {
         skip_serializing_if = "crate::perf_audit::PerfAudit::is_empty"
     )]
     pub perf_audit: crate::perf_audit::PerfAudit,
+    /// Always-run `PBXShellScriptBuildPhase` entries (`alwaysOutOfDate = 1` or empty outputs)
+    /// executed or memo-replayed during this build, with per-phase wall-clock duration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_run_scripts: Vec<DirectAlwaysRunScriptPhase>,
+    /// Canonical reason why the top-level build receipt was not saved after this build
+    /// (`None` when the receipt was saved, served from an existing receipt, or for standalone
+    /// `Package.swift` builds, which do not persist top-level Xcode build receipts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_skip_reason: Option<ReceiptSkipReason>,
+    /// Scrubbed project-relative path (or `<external>/<name>`) that triggered a file-based
+    /// receipt skip such as `input_mtime_after_build_start`, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_skip_path: Option<String>,
+    /// Structured per-action cache key breakdowns emitted by the Direct Engine `ActionPlan`
+    /// (Clang compile, Swift compile, Link) for `xcloom cache-why` / `--explain-cache`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_key_breakdowns: Vec<ActionKeyBreakdown>,
+    /// Number of action key breakdowns omitted because the per-build 2048-action buffer cap was
+    /// reached.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub action_breakdowns_truncated: usize,
+    /// Content-addressed 3D [`BuildVariantId`] (`source_tags`, `hot_ready`, `dev_layout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    /// Number of `.swift` files materialized into virtual `-vfsoverlay` shadow paths during this
+    /// build (`0` when no source transform modified any file).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub transformed_swift_files: usize,
+    /// Number of SwiftUI `var body: some View` sites tagged by `--source-tags`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub source_tagged_sites: usize,
 }
 
 #[derive(Default)]
@@ -442,9 +544,20 @@ pub(super) struct CasCounters {
     /// Swift targets whose whole-target entry went only to local-only `swift-inc-local`.
     pub(super) local_only_swift_targets: Mutex<BTreeSet<String>>,
     pub(super) pcm_audit: Mutex<Option<crate::perf_audit::PerfAuditPcm>>,
+    /// Targets built a slower way than the fast path (`perf_audit.direct_fallbacks`).
+    pub(super) fallbacks: Mutex<BTreeSet<crate::perf_audit::DirectFallback>>,
+    /// Always-run `PBXShellScriptBuildPhase` timings recorded during this build.
+    pub(super) always_run_scripts: Mutex<Vec<DirectAlwaysRunScriptPhase>>,
+    /// Bounded per-action cache key breakdowns (keyed by `action_id`) for `cache-why`.
+    pub(super) action_breakdowns: Mutex<BTreeMap<String, ActionKeyBreakdown>>,
+    /// Number of action breakdowns dropped because `action_breakdowns` hit its 2048-entry cap.
+    pub(super) action_breakdowns_truncated: AtomicUsize,
     pub(super) diagnostics:
         std::sync::Arc<Mutex<Vec<xcloom_core::diagnostics::CompilerDiagnostic>>>,
     pub(super) progress: Option<Arc<DirectProgressCounters>>,
+    pub(super) variant: BuildVariant,
+    pub(super) transformed_swift_files: AtomicUsize,
+    pub(super) source_tagged_sites: AtomicUsize,
 }
 
 impl CasCounters {
@@ -494,9 +607,49 @@ impl CasCounters {
             g.insert(name.to_string());
         }
     }
-    /// Engine half of `perf_audit`: `.pcm` seed outcome and Swift cache coverage.
+    pub(super) fn record_always_run_script(&self, entry: DirectAlwaysRunScriptPhase) {
+        if let Ok(mut g) = self.always_run_scripts.lock() {
+            g.push(entry);
+        }
+    }
+    pub(super) fn take_always_run_scripts(&self) -> Vec<DirectAlwaysRunScriptPhase> {
+        let mut out = self
+            .always_run_scripts
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            a.stage
+                .cmp(&b.stage)
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+    /// Record that `target` left the fast path `category`, and why.
+    pub(super) fn record_fallback(
+        &self,
+        target: &str,
+        category: crate::perf_audit::DirectFallbackCategory,
+        reason: impl Into<String>,
+    ) {
+        if let Ok(mut g) = self.fallbacks.lock() {
+            g.insert(crate::perf_audit::DirectFallback {
+                target: target.to_string(),
+                category,
+                reason: reason.into(),
+            });
+        }
+    }
+    /// Engine half of `perf_audit`: fast-path fallbacks, `.pcm` seed outcome and Swift cache
+    /// coverage.
     pub(super) fn perf_audit(&self) -> crate::perf_audit::PerfAudit {
         let mut audit = crate::perf_audit::PerfAudit {
+            direct_fallbacks: self
+                .fallbacks
+                .lock()
+                .map(|g| g.iter().cloned().collect())
+                .unwrap_or_default(),
             pcm: self.pcm_audit.lock().ok().and_then(|g| g.clone()),
             swift: Some(crate::perf_audit::PerfAuditSwift {
                 perfile_o_hits: self.perfile_o_hits.load(Ordering::Relaxed),
@@ -610,6 +763,75 @@ impl CasCounters {
             .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
+    pub(super) const MAX_RECORDED_BREAKDOWNS: usize = 2048;
+
+    pub(super) fn try_record_action_breakdown_with<F: FnOnce() -> Option<ActionKeyBreakdown>>(
+        &self,
+        action_id: &str,
+        outcome: ActionCacheOutcome,
+        build: F,
+    ) {
+        let can_record = self
+            .action_breakdowns
+            .lock()
+            .map(|g| {
+                g.len() < Self::MAX_RECORDED_BREAKDOWNS
+                    || g.contains_key(action_id)
+                    || (outcome == ActionCacheOutcome::Miss
+                        && g.values().any(|b| b.outcome != ActionCacheOutcome::Miss))
+            })
+            .unwrap_or(false);
+        if !can_record {
+            if outcome == ActionCacheOutcome::Miss {
+                self.action_breakdowns_truncated
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        if let Some(breakdown) = build() {
+            self.record_action_breakdown(breakdown);
+        }
+    }
+
+    pub(super) fn record_action_breakdown_with<F: FnOnce() -> ActionKeyBreakdown>(
+        &self,
+        action_id: &str,
+        outcome: ActionCacheOutcome,
+        build: F,
+    ) {
+        self.try_record_action_breakdown_with(action_id, outcome, || Some(build()));
+    }
+
+    pub(super) fn record_action_breakdown(&self, breakdown: ActionKeyBreakdown) {
+        if let Ok(mut g) = self.action_breakdowns.lock() {
+            if g.len() < Self::MAX_RECORDED_BREAKDOWNS || g.contains_key(&breakdown.action_id) {
+                g.insert(breakdown.action_id.clone(), breakdown);
+                return;
+            }
+            if breakdown.outcome == ActionCacheOutcome::Miss {
+                if let Some(evict_id) = g
+                    .iter()
+                    .find(|(_, b)| b.outcome != ActionCacheOutcome::Miss)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&evict_id);
+                    g.insert(breakdown.action_id.clone(), breakdown);
+                } else {
+                    self.action_breakdowns_truncated
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    pub(super) fn take_action_breakdowns(&self) -> Vec<ActionKeyBreakdown> {
+        self.action_breakdowns
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g).into_values().collect())
+            .unwrap_or_default()
+    }
+    pub(super) fn take_action_breakdowns_truncated(&self) -> usize {
+        self.action_breakdowns_truncated.swap(0, Ordering::Relaxed)
+    }
     /// Spawn a background CAS recording/commit task whose lifetime is bounded by this build.
     /// All spawned tasks are joined deterministically by [`Self::join_bg_cas`] before
     /// `build_macos_direct` returns (and in [`Drop`] on early error).
@@ -663,7 +885,8 @@ pub fn compute_swift_target_cache_key(
     let mut hasher = Sha256::new();
     hasher.update(tag);
     hasher.update(tc_domain);
-    for f in flags {
+    let norm_flags = normalize_xcloom_vfsoverlay_argv(flags);
+    for f in &norm_flags {
         let norm = normalize_cache_key_arg(f, source_root);
         hasher.update(norm.as_bytes());
         hasher.update(b"\0");
@@ -695,7 +918,7 @@ pub fn compute_swift_target_cache_key(
         let rel = display_rel(sf, source_root);
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        let bytes = fs::read(sf).with_context(|| format!("reading {}", sf.display()))?;
+        let bytes = SwiftSourceReader::read_bytes(sf)?;
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
@@ -894,9 +1117,11 @@ pub(super) type SwiftFileDigests = Vec<([u8; 32], u64)>;
 ///
 /// Returns `(target_cache_key, per_file_digests)` where `per_file_digests[i]` is `(sha256, len)`
 /// for `inp.swift_files[i]`, allowing callers to reuse both digests and file sizes directly without
-/// extra `hash_file` or `fs::metadata` passes.
+/// extra `hash_file` or `fs::metadata` passes. When `resolved_sources` is supplied, resolves
+/// virtual shadow paths FIRST before calling `StatHashCache::hash_file` (Rule 2).
 pub(super) fn compute_swift_target_cache_key_fast(
     inp: &SwiftKeyInputs<'_>,
+    resolved_sources: Option<&[SwiftSourceInput]>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<(String, SwiftFileDigests)> {
     let SwiftKeyInputs {
@@ -932,7 +1157,8 @@ pub(super) fn compute_swift_target_cache_key_fast(
         hasher.update(llvm_lto.as_str().as_bytes());
         hasher.update(b"\0");
     }
-    for f in flags {
+    let norm_flags = normalize_xcloom_vfsoverlay_argv(flags);
+    for f in &norm_flags {
         let norm = normalize_cache_key_arg(f, source_root);
         hasher.update(norm.as_bytes());
         hasher.update(b"\0");
@@ -995,7 +1221,8 @@ pub(super) fn compute_swift_target_cache_key_fast(
     ));
     let file_hashes: Vec<(String, u64, [u8; 32])> = swift_files
         .par_iter()
-        .map(|sf| -> Result<(String, u64, [u8; 32])> {
+        .enumerate()
+        .map(|(idx, sf)| -> Result<(String, u64, [u8; 32])> {
             // Generated sources materialized from CAS (under the cache roots or the per-checkout
             // `cas-mat/` dir) are keyed by file name and content, never by their absolute path.
             let rel = if sf.starts_with(ctx.cache_dir)
@@ -1010,7 +1237,18 @@ pub(super) fn compute_swift_target_cache_key_fast(
             } else {
                 display_rel(sf, source_root)
             };
-            let (len, d) = stat_cache.hash_file(sf)?;
+            // Rule 2: resolve materialized virtual shadow path FIRST before hashing via stat_cache.
+            let (len, d) = if let Some(inp) = resolved_sources.and_then(|rs| rs.get(idx)) {
+                if inp.shadow_path().is_some() {
+                    stat_cache.hash_file(inp.effective_path())?
+                } else if inp.is_virtual() {
+                    (inp.byte_len, inp.content_digest)
+                } else {
+                    stat_cache.hash_file(sf)?
+                }
+            } else {
+                stat_cache.hash_file(sf)?
+            };
             Ok((rel, len, d))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1056,6 +1294,7 @@ pub fn compute_actool_cache_key(
         device_families,
         dev_lang,
         true,
+        false,
         None,
     )
 }
@@ -1073,6 +1312,7 @@ pub(super) fn compute_actool_cache_key_with_symbols(
     device_families: &[String],
     dev_lang: &str,
     generate_swift_asset_symbols: bool,
+    generate_swift_asset_symbol_extensions: bool,
     asset_optimization: Option<&str>,
 ) -> Result<String> {
     compute_actool_cache_key_with_symbols_and_stat_cache(
@@ -1087,6 +1327,7 @@ pub(super) fn compute_actool_cache_key_with_symbols(
         device_families,
         dev_lang,
         generate_swift_asset_symbols,
+        generate_swift_asset_symbol_extensions,
         asset_optimization,
         None,
     )
@@ -1105,6 +1346,7 @@ pub(super) fn compute_actool_cache_key_with_symbols_and_stat_cache(
     device_families: &[String],
     dev_lang: &str,
     generate_swift_asset_symbols: bool,
+    generate_swift_asset_symbol_extensions: bool,
     asset_optimization: Option<&str>,
     stat_cache: Option<&StatHashCache>,
 ) -> Result<String> {
@@ -1120,10 +1362,32 @@ pub(super) fn compute_actool_cache_key_with_symbols_and_stat_cache(
         device_families,
         dev_lang,
         generate_swift_asset_symbols,
+        generate_swift_asset_symbol_extensions,
         asset_optimization,
         "actool",
         stat_cache,
     )
+}
+
+/// Inputs hashed into an `actool` / `xcloom-car` CAS key via
+/// [`compute_actool_cache_key_for_inputs`], including explicit Layer A extra flags such as
+/// `ASSETCATALOG_OTHER_FLAGS`.
+pub(super) struct ActoolKeyInputs<'a> {
+    pub(super) catalogs: &'a [PathBuf],
+    pub(super) source_root: &'a Path,
+    pub(super) app_icon_name: Option<&'a str>,
+    pub(super) accent_color_name: Option<&'a str>,
+    pub(super) widget_bg_color_name: Option<&'a str>,
+    pub(super) sdk_target: xcloom_core::config::SdkTarget,
+    pub(super) min_os: &'a str,
+    pub(super) xcode_product_build: &'a str,
+    pub(super) device_families: &'a [String],
+    pub(super) dev_lang: &'a str,
+    pub(super) generate_swift_asset_symbols: bool,
+    pub(super) generate_swift_asset_symbol_extensions: bool,
+    pub(super) asset_optimization: Option<&'a str>,
+    pub(super) extra_flags: &'a [String],
+    pub(super) backend_tag: &'a str,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,28 +1403,75 @@ pub(super) fn compute_actool_cache_key_with_backend_and_stat_cache(
     device_families: &[String],
     dev_lang: &str,
     generate_swift_asset_symbols: bool,
+    generate_swift_asset_symbol_extensions: bool,
     asset_optimization: Option<&str>,
     backend_tag: &str,
     stat_cache: Option<&StatHashCache>,
 ) -> Result<String> {
+    compute_actool_cache_key_for_inputs(
+        &ActoolKeyInputs {
+            catalogs,
+            source_root,
+            app_icon_name,
+            accent_color_name,
+            widget_bg_color_name,
+            sdk_target: xcloom_core::config::SdkTarget::from_platform(platform),
+            min_os,
+            xcode_product_build,
+            device_families,
+            dev_lang,
+            generate_swift_asset_symbols,
+            generate_swift_asset_symbol_extensions,
+            asset_optimization,
+            extra_flags: &[],
+            backend_tag,
+        },
+        stat_cache,
+    )
+}
+
+pub(super) fn compute_actool_cache_key_for_inputs(
+    inp: &ActoolKeyInputs<'_>,
+    stat_cache: Option<&StatHashCache>,
+) -> Result<String> {
+    let ActoolKeyInputs {
+        catalogs,
+        source_root,
+        app_icon_name,
+        accent_color_name,
+        widget_bg_color_name,
+        sdk_target,
+        min_os,
+        xcode_product_build,
+        device_families,
+        dev_lang,
+        generate_swift_asset_symbols,
+        generate_swift_asset_symbol_extensions,
+        asset_optimization,
+        extra_flags,
+        backend_tag,
+    } = *inp;
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-direct-actool-v6\0");
+    hasher.update(b"xcloom-direct-actool-v10\0");
     hasher.update(backend_tag.as_bytes());
     hasher.update(b"\0");
-    hasher.update([u8::from(generate_swift_asset_symbols)]);
+    hasher.update([
+        u8::from(generate_swift_asset_symbols),
+        u8::from(generate_swift_asset_symbols && generate_swift_asset_symbol_extensions),
+    ]);
     hasher.update(asset_optimization.unwrap_or("").as_bytes());
     hasher.update(b"\0");
-    hasher.update(platform.as_str().as_bytes());
+    hasher.update(sdk_target.sdk_platform_name().as_bytes());
     hasher.update(b"\0");
     hasher.update(min_os.as_bytes());
     hasher.update(b"\0");
     hasher.update(xcode_product_build.as_bytes());
     hasher.update(b"\0");
-    hasher.update(app_icon_name.unwrap_or("").as_bytes());
+    hasher.update(app_icon_name.map(str::trim).unwrap_or("").as_bytes());
     hasher.update(b"\0");
-    hasher.update(accent_color_name.unwrap_or("").as_bytes());
+    hasher.update(accent_color_name.map(str::trim).unwrap_or("").as_bytes());
     hasher.update(b"\0");
-    hasher.update(widget_bg_color_name.unwrap_or("").as_bytes());
+    hasher.update(widget_bg_color_name.map(str::trim).unwrap_or("").as_bytes());
     hasher.update(b"\0");
     hasher.update(dev_lang.as_bytes());
     hasher.update(b"\0");
@@ -1169,6 +1480,12 @@ pub(super) fn compute_actool_cache_key_with_backend_and_stat_cache(
         hasher.update(b",");
     }
     hasher.update(b"\0");
+    hasher.update((extra_flags.len() as u64).to_le_bytes());
+    for flag in extra_flags {
+        let norm = normalize_cache_key_arg(flag, source_root);
+        hasher.update(norm.as_bytes());
+        hasher.update(b"\0");
+    }
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for cat in catalogs {
@@ -1283,19 +1600,6 @@ pub(super) fn compute_link_cache_key_with_stat_cache(
         ordered_inputs,
         cocoapods_state_digest,
     } = *inp;
-    let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-direct-link-v4\0");
-    hasher.update(tc_domain);
-    hasher.update(triple.as_bytes());
-    hasher.update(b"\0");
-    hasher.update([u8::from(is_dylib), u8::from(is_appex), u8::from(is_debug)]);
-    hasher.update(install_name.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    for f in normalized_link_flags {
-        let norm = normalize_cache_key_arg(f, source_root);
-        hasher.update(norm.as_bytes());
-        hasher.update(b"\0");
-    }
     // Preserve exact command-line link order (rayon `.par_iter().collect()` preserves slice order;
     // do NOT sort digests because ld64 symbol/archive resolution and layout depend on input order).
     let input_digests: Vec<[u8; 32]> = ordered_inputs
@@ -1320,15 +1624,46 @@ pub(super) fn compute_link_cache_key_with_stat_cache(
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    hasher.update((input_digests.len() as u64).to_le_bytes());
-    for d in input_digests {
-        hasher.update(d);
+    let norm_roots = NormalizationRoots::for_cache_key(source_root, None);
+    Ok(compute_link_cache_key_pure(&LinkCacheKeyPureInput {
+        tc_domain,
+        triple,
+        is_dylib,
+        is_appex,
+        is_debug,
+        install_name,
+        norm_roots: &norm_roots,
+        key_flags: normalized_link_flags,
+        ordered_input_digests: &input_digests,
+        cocoapods_state_digest,
+    }))
+}
+
+/// Stat-cached digest of a `.swiftmodule` directory for `ActionKeyBreakdown.upstream_abi`,
+/// avoiding uncached disk reads on whole-target CAS hits.
+pub(super) fn hash_swiftmodule_dir_stat_cached(
+    module_name: &str,
+    smod_dir: &Path,
+    stat_cache: &StatHashCache,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(module_name.as_bytes());
+    h.update(b"\0");
+    let sm_file = smod_dir.join(format!("{module_name}.swiftmodule"));
+    if let Ok((len, dig)) = stat_cache.hash_file(&sm_file) {
+        h.update(len.to_le_bytes());
+        h.update(dig);
+    } else if let Ok(entries) = fs::read_dir(smod_dir) {
+        let mut mod_files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        mod_files.sort();
+        for mf in mod_files {
+            if let Ok((len, dig)) = stat_cache.hash_file(&mf) {
+                h.update(len.to_le_bytes());
+                h.update(dig);
+            }
+        }
     }
-    if let Some(cp_digest) = cocoapods_state_digest {
-        hasher.update(b"CP\0");
-        hasher.update(cp_digest);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    h.finalize().into()
 }
 
 pub(super) fn hash_file_len_prefixed(p: &Path) -> Result<[u8; 32]> {

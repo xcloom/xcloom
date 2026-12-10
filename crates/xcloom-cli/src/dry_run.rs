@@ -61,6 +61,76 @@ fn non_empty(s: &str) -> Option<&str> {
     (!t.is_empty()).then_some(t)
 }
 
+/// Resolve the exact `.xcloom.json` + CLI `DEVELOPMENT_TEAM` + `XCLOOM_COMPILATION_MODE` extra
+/// build settings passed to Direct Engine preflight and builds. Shared by `dry_run` and
+/// `verify parity` so both mirror real build settings verbatim.
+pub(crate) fn resolve_direct_extra_build_settings(
+    vcfg: Option<&XCLoomRepoConfig>,
+    mode: &str,
+    team_id: &str,
+) -> BTreeMap<String, String> {
+    let comp_mode_env = std::env::var("XCLOOM_COMPILATION_MODE").ok();
+    let mut extra_settings: BTreeMap<String, String> =
+        xcloom_worker::resolve_repo_swift_compiler_settings(vcfg, comp_mode_env.as_deref());
+    if let Some(cfg) = vcfg {
+        for (k, v) in &cfg.build_settings {
+            extra_settings.insert(k.clone(), v.clone());
+        }
+        if mode != "archive" {
+            for (k, v) in &cfg.build_only_settings {
+                extra_settings.insert(k.clone(), v.clone());
+            }
+        } else {
+            for (k, v) in &cfg.version_placeholders {
+                extra_settings.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let team_hint = non_empty(team_id)
+        .or_else(|| vcfg.and_then(|c| non_empty(&c.team_id)))
+        .unwrap_or("");
+    if !team_hint.is_empty() && !extra_settings.contains_key("DEVELOPMENT_TEAM") {
+        extra_settings.insert("DEVELOPMENT_TEAM".into(), team_hint.to_string());
+    }
+    extra_settings
+}
+
+/// Check whether Direct Engine device/archive signing material is available from explicit CLI
+/// inputs or the local XCLoom provisioning/signing cache. Shared by `dry_run` and `verify parity`.
+pub(crate) struct DirectSigningProbeInput<'a> {
+    pub cache_base: &'a Path,
+    pub repo_real: &'a Path,
+    pub vcfg: Option<&'a XCLoomRepoConfig>,
+    pub scheme: &'a str,
+    pub configuration: &'a str,
+    pub platform: ApplePlatform,
+    pub mode: &'a str,
+    pub team_id: &'a str,
+    pub untrusted_pr: bool,
+    pub has_explicit_signing: bool,
+    pub check_store_cache: bool,
+}
+
+pub(crate) fn resolve_direct_device_signing_available(inp: &DirectSigningProbeInput<'_>) -> bool {
+    if inp.has_explicit_signing {
+        return true;
+    }
+    if inp.untrusted_pr || !inp.check_store_cache {
+        return false;
+    }
+    let (store_hit, _) = xcloom_worker::probe_local_direct_device_signing(
+        inp.cache_base,
+        inp.repo_real,
+        inp.vcfg,
+        inp.scheme,
+        inp.configuration,
+        inp.platform,
+        inp.mode,
+        inp.team_id,
+    );
+    store_hit
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_local_mac_dry_run_engine(
     args: &BuildArgs,
@@ -73,7 +143,7 @@ fn resolve_local_mac_dry_run_engine(
     platform_enum: ApplePlatform,
     configuration: &str,
     notes: &mut Vec<String>,
-) -> (&'static str, Option<String>, Option<Vec<String>>) {
+) -> (Option<&'static str>, Option<String>, Option<Vec<String>>) {
     let requested_engine = xcloom_worker::resolve_local_build_engine(args.engine.as_deref())
         .unwrap_or_else(|e| {
             notes.push(format!("invalid --engine value ({e}); defaulting to auto"));
@@ -95,43 +165,40 @@ fn resolve_local_mac_dry_run_engine(
         let reason = (requested_engine == LocalBuildEngine::Auto)
             .then(|| xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches))
             .flatten();
-        return ("xcodebuild", reason, None);
+        return (Some("xcodebuild"), reason, None);
     }
 
     match requested_engine {
-        LocalBuildEngine::Xcodebuild => return ("xcodebuild", None, None),
-        LocalBuildEngine::Direct => return ("direct", None, None),
+        LocalBuildEngine::Xcodebuild => return (Some("xcodebuild"), None, None),
+        LocalBuildEngine::Direct => return (Some("direct"), None, None),
         LocalBuildEngine::Auto => {}
     }
 
     if let Some(reason) = xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches) {
-        return ("xcodebuild", Some(reason), None);
+        return (Some("xcodebuild"), Some(reason), None);
     }
 
     let repo_real = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let cache_base = xcloom_core::cache_root::cache_root();
-    let mut has_direct_device_signing =
+    let has_explicit_signing =
         args.p12.is_some() || (args.cert.is_some() && args.key.is_some()) || args.adhoc_inspect;
-    if !has_direct_device_signing
-        && !args.untrusted_pr
-        && ((platform_enum == ApplePlatform::Ios && mode == "build")
-            || (mode == "archive"
-                && xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches).is_none()))
-    {
-        let (store_hit, _) = xcloom_worker::probe_local_direct_device_signing(
-            &cache_base,
-            &repo_real,
+    let check_store_cache = (platform_enum == ApplePlatform::Ios && mode == "build")
+        || (mode == "archive"
+            && xcloom_worker::local_pipeline::xcodebuild_only_reason(&switches).is_none());
+    let has_direct_device_signing =
+        resolve_direct_device_signing_available(&DirectSigningProbeInput {
+            cache_base: &cache_base,
+            repo_real: &repo_real,
             vcfg,
-            scheme.unwrap_or(""),
+            scheme: scheme.unwrap_or(""),
             configuration,
-            platform_enum,
+            platform: platform_enum,
             mode,
-            &args.team_id,
-        );
-        if store_hit {
-            has_direct_device_signing = true;
-        }
-    }
+            team_id: &args.team_id,
+            untrusted_pr: args.untrusted_pr,
+            has_explicit_signing,
+            check_store_cache,
+        });
 
     let mut extra_dev_args: Vec<String> = Vec::new();
     if let Some(ref xc_req) =
@@ -214,29 +281,7 @@ fn resolve_local_mac_dry_run_engine(
     {
         sp_dirs.push(snap);
     }
-    let comp_mode_env = std::env::var("XCLOOM_COMPILATION_MODE").ok();
-    let mut extra_settings: BTreeMap<String, String> =
-        xcloom_worker::resolve_repo_swift_compiler_settings(vcfg, comp_mode_env.as_deref());
-    if let Some(cfg) = vcfg {
-        for (k, v) in &cfg.build_settings {
-            extra_settings.insert(k.clone(), v.clone());
-        }
-        if mode != "archive" {
-            for (k, v) in &cfg.build_only_settings {
-                extra_settings.insert(k.clone(), v.clone());
-            }
-        } else {
-            for (k, v) in &cfg.version_placeholders {
-                extra_settings.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    let team_hint = non_empty(&args.team_id)
-        .or_else(|| vcfg.and_then(|c| non_empty(&c.team_id)))
-        .unwrap_or("");
-    if !team_hint.is_empty() && !extra_settings.contains_key("DEVELOPMENT_TEAM") {
-        extra_settings.insert("DEVELOPMENT_TEAM".into(), team_hint.to_string());
-    }
+    let extra_settings = resolve_direct_extra_build_settings(vcfg, mode, &args.team_id);
     let project_hint = workspace.or(project).map(|rel| repo_real.join(rel));
 
     // Strictly read-only preflight (`cache_dir: None`) — zero writes, zero builds.
@@ -258,12 +303,12 @@ fn resolve_local_mac_dry_run_engine(
     );
 
     match verdict {
-        DirectAutoPreflight::Eligible { .. } => ("direct", None, None),
+        DirectAutoPreflight::Eligible { .. } => (Some("direct"), None, None),
         DirectAutoPreflight::InvalidInput { reason, .. } => {
             notes.push(reason.clone());
-            ("direct", Some(reason), None)
+            (None, Some(reason), None)
         }
-        DirectAutoPreflight::Fallback { reason } => ("xcodebuild", Some(reason), None),
+        DirectAutoPreflight::Fallback { reason } => (Some("xcodebuild"), Some(reason), None),
         DirectAutoPreflight::NeedsRemoteSpmResolve {
             project_kind,
             ref missing_identities,
@@ -275,9 +320,9 @@ fn resolve_local_mac_dry_run_engine(
                 && auto_resolve_enabled
                 && (is_standalone_spm || (scheme.is_some() && has_container))
             {
-                ("direct", None, Some(missing_identities.clone()))
+                (Some("direct"), None, Some(missing_identities.clone()))
             } else {
-                ("xcodebuild", verdict.fallback_reason(), None)
+                (Some("xcodebuild"), verdict.fallback_reason(), None)
             }
         }
     }
@@ -377,8 +422,18 @@ pub(crate) fn build_plan(
             .map(String::from)
             .or_else(|| vcfg.and_then(|c| non_empty(&c.platform)).map(String::from)),
     };
-    let configuration =
-        xcloom_worker::resolve_local_configuration_for(non_empty(&args.configuration), mode, vcfg);
+    let config_project_hint = workspace
+        .as_deref()
+        .or(project.as_deref())
+        .map(|rel| repo_dir.join(rel));
+    let configuration = xcloom_worker::resolve_local_configuration_for_project(
+        non_empty(&args.configuration),
+        mode,
+        vcfg,
+        repo_dir,
+        scheme.as_deref(),
+        config_project_hint.as_deref(),
+    );
     let xcode = non_empty(&args.xcode).map(String::from).or_else(|| {
         vcfg.and_then(|c| c.xcode_version.as_deref().and_then(non_empty))
             .map(String::from)
@@ -408,7 +463,7 @@ pub(crate) fn build_plan(
     let testflight_blocked = mode == "testflight" && !args.allow_asc_writes;
     // Where that real run stops: the plan still lists every step, with this marker in front of
     // the first one the run would not reach.
-    let mut stop: Option<(usize, &str)> = None;
+    let mut stop: Option<(usize, String, &'static str)> = None;
 
     let mut steps: Vec<String> = Vec::new();
     let mut external: Vec<String> = Vec::new();
@@ -427,7 +482,11 @@ pub(crate) fn build_plan(
                 ));
             }
             if testflight_blocked {
-                stop = Some((steps.len(), "stop before building: local TestFlight runs require --allow-asc-writes because the upload writes to App Store Connect"));
+                stop = Some((
+                    steps.len(),
+                    "stop before building: local TestFlight runs require --allow-asc-writes because the upload writes to App Store Connect".to_string(),
+                    "(not run without --allow-asc-writes)",
+                ));
             }
             let (eng, fb, missing_spm) = resolve_local_mac_dry_run_engine(
                 args,
@@ -441,7 +500,7 @@ pub(crate) fn build_plan(
                 &configuration,
                 &mut notes,
             );
-            selected_engine = Some(eng);
+            selected_engine = eng;
             fallback_reason = fb;
             let mut build_steps = Vec::new();
             if let Some(missing) = missing_spm {
@@ -470,32 +529,43 @@ pub(crate) fn build_plan(
                     .map(|x| format!(" using Xcode {x}"))
                     .unwrap_or_default(),
             );
-            if eng == "direct" {
-                if standalone_spm {
-                    let tgt_label = scheme
-                        .as_deref()
-                        .map(|s| format!("target/product {s} in Package.swift"))
-                        .unwrap_or_else(|| "Package.swift".to_string());
-                    build_steps.push(format!(
-                        "build {tgt_label} ({configuration}){target_txt} with XCLoom Direct Engine and local CAS"
-                    ));
-                } else {
-                    let from = if xcodegen_spec {
-                        " from project.yml"
+            match eng {
+                Some("direct") => {
+                    if standalone_spm {
+                        let tgt_label = scheme
+                            .as_deref()
+                            .map(|s| format!("target/product {s} in Package.swift"))
+                            .unwrap_or_else(|| "Package.swift".to_string());
+                        build_steps.push(format!(
+                            "build {tgt_label} ({configuration}){target_txt} with XCLoom Direct Engine and local CAS"
+                        ));
                     } else {
-                        container_flag.as_str()
-                    };
+                        let from = if xcodegen_spec {
+                            " from project.yml"
+                        } else {
+                            container_flag.as_str()
+                        };
+                        build_steps.push(format!(
+                            "build scheme {scheme_txt}{from} ({configuration}){target_txt} with XCLoom Direct Engine and local CAS"
+                        ));
+                    }
+                }
+                Some(_) => {
+                    let action = if xcode_archive { "archive" } else { "build" };
                     build_steps.push(format!(
-                        "build scheme {scheme_txt}{from} ({configuration}){target_txt} with XCLoom Direct Engine and local CAS"
+                        "xcodebuild {action} -scheme {scheme_txt}{container_flag} -configuration {configuration}{target_txt} with XCLoom's local compilation cache"
                     ));
                 }
-            } else {
-                let action = if xcode_archive { "archive" } else { "build" };
-                build_steps.push(format!(
-                    "xcodebuild {action} -scheme {scheme_txt}{container_flag} -configuration {configuration}{target_txt} with XCLoom's local compilation cache"
-                ));
+                None => {
+                    let why = fallback_reason
+                        .clone()
+                        .unwrap_or_else(|| "invalid build input".to_string());
+                    if stop.is_none() {
+                        stop = Some((steps.len(), why, "(not run: invalid input)"));
+                    }
+                }
             }
-            if signs && !xcode_archive {
+            if signs && !xcode_archive && eng.is_some() {
                 build_steps.push(
                     "assemble the .xcarchive (app, extensions, dSYMs) from the build products"
                         .into(),
@@ -560,7 +630,11 @@ pub(crate) fn build_plan(
 
     if testflight_blocked {
         if execution_name == "remote" {
-            stop = Some((steps.len(), "the signing worker rejects the job before building: TestFlight uploads require --allow-asc-writes"));
+            stop = Some((
+                steps.len(),
+                "the signing worker rejects the job before building: TestFlight uploads require --allow-asc-writes".to_string(),
+                "(not run without --allow-asc-writes)",
+            ));
         }
         notes.push("nothing is uploaded to App Store Connect without --allow-asc-writes; pass it to run every step through the upload".into());
     }
@@ -599,7 +673,8 @@ pub(crate) fn build_plan(
     if testflight_blocked && stop.is_none() {
         stop = Some((
             steps.len(),
-            "stop before the upload: TestFlight uploads require --allow-asc-writes",
+            "stop before the upload: TestFlight uploads require --allow-asc-writes".to_string(),
+            "(not run without --allow-asc-writes)",
         ));
     }
     if mode == "testflight" {
@@ -621,13 +696,25 @@ pub(crate) fn build_plan(
         }
     }
 
-    let stops_at_step = stop.map(|(at, why)| {
+    let stops_at_step = stop.map(|(at, why, skip_prefix)| {
         for s in steps.iter_mut().skip(at) {
-            *s = format!("(not run without --allow-asc-writes) {s}");
+            *s = format!("{skip_prefix} {s}");
         }
         steps.insert(at, format!("STOP: {why}"));
         at
     });
+
+    // Only emit structured `fallbacks[]` when preflight actually selected a non-direct fallback
+    // engine; `DirectAutoPreflight::InvalidInput` emits `selected_engine == None` and must never
+    // be attributed to an XCLoom fallback rule.
+    let structured_fallbacks = if selected_engine.is_some_and(|e| e != "direct") {
+        fallback_reason
+            .as_deref()
+            .map(xcloom_direct::structured_fallbacks_from_reason)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     Ok(crate::output::json_status_document(
         json!({
@@ -640,6 +727,7 @@ pub(crate) fn build_plan(
             "configuration": configuration,
             "selected_engine": selected_engine,
             "fallback_reason": fallback_reason,
+            "fallbacks": structured_fallbacks,
             "project_kind": detection.kind().map(project_detect::ProjectKind::as_str),
             "workspace": workspace,
             "project": project,
@@ -820,6 +908,8 @@ mod tests {
 
     #[test]
     fn local_mac_release_dry_run_selects_direct_engine_without_writes() {
+        // The fixture must build on the Direct engine whichever Xcode the host has.
+        xcloom_direct::product_spec::live::test_specs::assume_matched();
         let td = tempfile::tempdir().unwrap();
         let xp = td.path().join("Demo.xcodeproj");
         let app_dir = td.path().join("Demo");
@@ -1005,5 +1095,158 @@ let package = Package(
         assert!(p_asc["fallback_reason"]
             .as_str()
             .is_some_and(|r| r.contains("allow-asc-writes")));
+    }
+
+    #[test]
+    fn invalid_scheme_emits_empty_fallbacks_array() {
+        xcloom_direct::product_spec::live::test_specs::assume_matched();
+        let td = tempfile::tempdir().unwrap();
+        let xp = td.path().join("Demo.xcodeproj");
+        let app_dir = td.path().join("Demo");
+        std::fs::create_dir_all(xp.join("xcshareddata/xcschemes")).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("App.swift"), "import Foundation\n").unwrap();
+        let pbxproj = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		F001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		B001 = { isa = PBXBuildFile; fileRef = F001; };
+		P001 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Demo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		G002 = { isa = PBXGroup; children = ( F001, ); path = Demo; sourceTree = "<group>"; };
+		G001 = { isa = PBXGroup; children = ( G002, P001, ); sourceTree = "<group>"; };
+		S001 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B001, ); runOnlyForDeploymentPostprocessing = 0; };
+		C001 = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = com.example.demo; GENERATE_INFOPLIST_FILE = YES; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; }; name = Debug; };
+		CL01 = { isa = XCConfigurationList; buildConfigurations = ( C001, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		T001 = { isa = PBXNativeTarget; buildConfigurationList = CL01; buildPhases = ( S001, ); buildRules = (); dependencies = (); name = Demo; productName = Demo; productReference = P001; productType = "com.apple.product-type.application"; };
+		CL00 = { isa = XCConfigurationList; buildConfigurations = ( C001, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		PRJ1 = { isa = PBXProject; buildConfigurationList = CL00; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; mainGroup = G001; targets = ( T001, ); };
+	};
+	rootObject = PRJ1;
+}
+"#;
+        std::fs::write(xp.join("project.pbxproj"), pbxproj).unwrap();
+        std::fs::write(
+            xp.join("xcshareddata/xcschemes/Demo.xcscheme"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version="1.7"><BuildAction><BuildActionEntries><BuildActionEntry buildForRunning="YES"><BuildableReference BlueprintIdentifier="T001" BuildableName="Demo.app" BlueprintName="Demo" ReferencedContainer="container:Demo.xcodeproj"/></BuildActionEntry></BuildActionEntries></BuildAction></Scheme>"#,
+        )
+        .unwrap();
+
+        let args = BuildArgs {
+            local: true,
+            scheme: "DoesNotExistScheme".to_string(),
+            configuration: "Debug".to_string(),
+            engine: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let plan = build_plan(&args, "build", td.path(), None, &Execution::LocalMac).unwrap();
+        assert!(
+            plan["selected_engine"].is_null(),
+            "InvalidInput must emit selected_engine: null: {plan}"
+        );
+        assert!(
+            plan["fallbacks"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+            "InvalidInput must not emit structured fallbacks: {plan}"
+        );
+    }
+
+    #[test]
+    fn dry_run_infers_scheme_custom_configuration_and_reports_null_engine_on_invalid_config() {
+        xcloom_direct::product_spec::live::test_specs::assume_matched();
+        let td = tempfile::tempdir().unwrap();
+        let xp = td.path().join("ProtonDemo.xcodeproj");
+        std::fs::create_dir_all(xp.join("xcshareddata/xcschemes")).unwrap();
+        let app_dir = td.path().join("Demo");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("App.swift"), "import Foundation\n").unwrap();
+        let pbxproj = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		F001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		B001 = { isa = PBXBuildFile; fileRef = F001; };
+		P001 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Demo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		G002 = { isa = PBXGroup; children = ( F001, ); path = Demo; sourceTree = "<group>"; };
+		G001 = { isa = PBXGroup; children = ( G002, P001, ); sourceTree = "<group>"; };
+		S001 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B001, ); runOnlyForDeploymentPostprocessing = 0; };
+		C001 = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = com.example.demo; GENERATE_INFOPLIST_FILE = YES; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; }; name = "Debug-QA"; };
+		C002 = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = com.example.demo; GENERATE_INFOPLIST_FILE = YES; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; }; name = "Release-QA"; };
+		CL01 = { isa = XCConfigurationList; buildConfigurations = ( C001, C002, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = "Release-QA"; };
+		T001 = { isa = PBXNativeTarget; buildConfigurationList = CL01; buildPhases = ( S001, ); buildRules = (); dependencies = (); name = Demo; productName = Demo; productReference = P001; productType = "com.apple.product-type.application"; };
+		CL00 = { isa = XCConfigurationList; buildConfigurations = ( C001, C002, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = "Release-QA"; };
+		PRJ1 = { isa = PBXProject; buildConfigurationList = CL00; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; mainGroup = G001; targets = ( T001, ); };
+	};
+	rootObject = PRJ1;
+}
+"#;
+        std::fs::write(xp.join("project.pbxproj"), pbxproj).unwrap();
+        std::fs::write(
+            xp.join("xcshareddata/xcschemes/iOS.xcscheme"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version="1.7">
+  <BuildAction><BuildActionEntries><BuildActionEntry buildForRunning="YES"><BuildableReference BlueprintIdentifier="T001" BuildableName="Demo.app" BlueprintName="Demo" ReferencedContainer="container:ProtonDemo.xcodeproj"/></BuildActionEntry></BuildActionEntries></BuildAction>
+  <LaunchAction buildConfiguration="Debug-QA"/>
+  <ArchiveAction buildConfiguration="Release-QA"/>
+</Scheme>"#,
+        )
+        .unwrap();
+
+        // 1. Omitted `--configuration` infers `Debug-QA` from `<LaunchAction>` and selects direct.
+        let args = BuildArgs {
+            local: true,
+            scheme: "iOS".to_string(),
+            engine: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let plan = build_plan(&args, "build", td.path(), None, &Execution::LocalMac).unwrap();
+        assert_eq!(plan["configuration"].as_str(), Some("Debug-QA"));
+        assert_eq!(plan["selected_engine"].as_str(), Some("direct"));
+        assert!(plan["fallback_reason"].is_null());
+
+        // 2. Explicit unknown `--configuration Bogus` must NEVER claim `selected_engine: "direct"`.
+        let bad_args = BuildArgs {
+            configuration: "Bogus".to_string(),
+            ..args
+        };
+        let bad_plan =
+            build_plan(&bad_args, "build", td.path(), None, &Execution::LocalMac).unwrap();
+        assert_eq!(bad_plan["configuration"].as_str(), Some("Bogus"));
+        assert!(
+            bad_plan["selected_engine"].is_null(),
+            "invalid configuration must emit selected_engine: null, got: {bad_plan}"
+        );
+        assert!(
+            bad_plan["fallbacks"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+            "invalid configuration must emit empty fallbacks array, got: {bad_plan}"
+        );
+        assert!(
+            bad_plan["fallback_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("Bogus")),
+            "expected configuration error in fallback_reason, got: {bad_plan}"
+        );
+        assert!(
+            bad_plan["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|t| t.starts_with("STOP:"))),
+            "expected STOP step for invalid input: {bad_plan}"
+        );
+        assert!(
+            !bad_plan["steps"].as_array().unwrap().iter().any(|s| s
+                .as_str()
+                .is_some_and(|t| t.contains("XCLoom Direct Engine"))),
+            "invalid input dry-run must not emit Direct Engine build step: {bad_plan}"
+        );
     }
 }

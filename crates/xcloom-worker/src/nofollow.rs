@@ -146,7 +146,10 @@ impl DirFd {
         }
         // SAFETY: `tmp_fd` was just returned by `openat` and is uniquely owned here.
         let mut file = File::from(unsafe { OwnedFd::from_raw_fd(tmp_fd) });
-        if let Err(err) = file.write_all(data).and_then(|_| file.sync_all()) {
+        if let Err(err) = file
+            .write_all(data)
+            .and_then(|_| xcloom_core::fs_safe::sync_to_disk(&file))
+        {
             drop(file);
             unsafe {
                 libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);

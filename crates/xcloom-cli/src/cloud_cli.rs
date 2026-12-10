@@ -559,7 +559,9 @@ fn read_direct_cas_ms(build_out: &Value, key: &str) -> Option<f64> {
 
 /// Convert real measured local Direct Engine `phase_timings_ms` and remote CAS transfer timings
 /// into standardized Cloud build phase entries. Never fabricates durations when timings are
-/// absent, and never sets `metered: true` because local Mac builds are not cloud-metered.
+/// absent, never sets `metered: true` because local Mac builds are not cloud-metered, and prefers
+/// non-overlapped `remote_cas_push_wait_ms` over raw background `remote_cas_push_ms` so overlapped
+/// archive/export/outbox work is not double-counted.
 pub(crate) fn build_local_cloud_phases(build_out: &Value, ok: bool) -> Vec<Value> {
     let pt = build_out.get("phase_timings_ms").and_then(Value::as_object);
     let read_pt = |key: &str| -> f64 {
@@ -571,7 +573,7 @@ pub(crate) fn build_local_cloud_phases(build_out: &Value, ok: bool) -> Vec<Value
 
     let mut phases = Vec::new();
 
-    let plan_ms = read_pt("plan_ms");
+    let plan_ms = read_pt("plan_ms") + read_pt("pipeline_ms") + read_pt("receipt_ms");
     if plan_ms > 0.0 {
         phases.push(json!({
             "key": "plan",
@@ -591,8 +593,11 @@ pub(crate) fn build_local_cloud_phases(build_out: &Value, ok: bool) -> Vec<Value
         }));
     }
 
-    let compile_ms =
-        read_pt("spm_ms") + read_pt("compile_ms") + read_pt("assets_ms") + read_pt("link_ms");
+    let compile_ms = read_pt("spm_ms")
+        + read_pt("scripts_ms")
+        + read_pt("compile_ms")
+        + read_pt("assets_ms")
+        + read_pt("link_ms");
     if compile_ms > 0.0 {
         phases.push(json!({
             "key": "compile",
@@ -602,7 +607,7 @@ pub(crate) fn build_local_cloud_phases(build_out: &Value, ok: bool) -> Vec<Value
         }));
     }
 
-    let export_ms = read_pt("bundle_sign_ms") + read_pt("dsym_ms");
+    let export_ms = read_pt("bundle_sign_ms") + read_pt("dsym_ms") + read_pt("finalize_ms");
     if export_ms > 0.0 {
         phases.push(json!({
             "key": "export",
@@ -612,7 +617,9 @@ pub(crate) fn build_local_cloud_phases(build_out: &Value, ok: bool) -> Vec<Value
         }));
     }
 
-    let push_ms = read_direct_cas_ms(build_out, "remote_cas_push_ms").unwrap_or(0.0);
+    let push_ms = read_direct_cas_ms(build_out, "remote_cas_push_wait_ms")
+        .or_else(|| read_direct_cas_ms(build_out, "remote_cas_push_ms"))
+        .unwrap_or(0.0);
     if push_ms > 0.0 {
         phases.push(json!({
             "key": "cas_push",
@@ -967,6 +974,83 @@ mod unit_tests {
                 json!({ "key": "cas_prefetch", "label": "Cache prefetch", "seconds": 0.21, "status": "done" }),
                 json!({ "key": "compile", "label": "Compile & link", "seconds": 0.95, "status": "failed" }),
             ]
+        );
+
+        // Additive Direct Engine fields (`pipeline_ms`, `receipt_ms`, `scripts_ms`, `finalize_ms`)
+        // roll into their parent Cloud phases without creating unknown keys.
+        let build_extended = json!({
+            "status": "succeeded",
+            "phase_timings_ms": {
+                "plan_ms": 200,
+                "pipeline_ms": 15,
+                "receipt_ms": 435,
+                "spm_ms": 300,
+                "scripts_ms": 1050,
+                "compile_ms": 800,
+                "assets_ms": 50,
+                "link_ms": 500,
+                "bundle_sign_ms": 120,
+                "dsym_ms": 0,
+                "finalize_ms": 30,
+                "unattributed_ms": 10
+            }
+        });
+        let phases_ext = build_local_cloud_phases(&build_extended, true);
+        assert_eq!(
+            phases_ext,
+            vec![
+                json!({ "key": "plan", "label": "Plan build graph", "seconds": 0.65, "status": "done" }),
+                json!({ "key": "compile", "label": "Compile & link", "seconds": 2.7, "status": "done" }),
+                json!({ "key": "export", "label": "Bundle & sign", "seconds": 0.15, "status": "done" }),
+            ]
+        );
+
+        // Overlapped background CAS push reports only its non-overlapped wait tail in `cas_push`
+        // so phase durations stay additive and never exceed total build wall time.
+        let build_overlapped_partial = json!({
+            "status": "succeeded",
+            "total_seconds": 1.64,
+            "phase_timings_ms": {
+                "plan_ms": 100,
+                "pipeline_ms": 75,
+                "receipt_ms": 5,
+                "spm_ms": 200,
+                "scripts_ms": 100,
+                "compile_ms": 400,
+                "assets_ms": 50,
+                "link_ms": 100,
+                "bundle_sign_ms": 40,
+                "dsym_ms": 0,
+                "finalize_ms": 5,
+                "unattributed_ms": 15
+            },
+            "remote_cas_push_ms": 500,
+            "remote_cas_push_wait_ms": 50
+        });
+        let phases_partial = build_local_cloud_phases(&build_overlapped_partial, true);
+        assert_eq!(
+            phases_partial,
+            vec![
+                json!({ "key": "plan", "label": "Plan build graph", "seconds": 0.18, "status": "done" }),
+                json!({ "key": "compile", "label": "Compile & link", "seconds": 0.85, "status": "done" }),
+                json!({ "key": "export", "label": "Bundle & sign", "seconds": 0.045, "status": "done" }),
+                json!({ "key": "cas_push", "label": "Cache push", "seconds": 0.05, "status": "done" }),
+            ]
+        );
+        let sum_partial: f64 = phases_partial
+            .iter()
+            .map(|p| p["seconds"].as_f64().unwrap())
+            .sum();
+        assert!(sum_partial <= 1.64, "sum={sum_partial}");
+
+        // When background push finished completely during archive/export (`remote_cas_push_wait_ms = 0`),
+        // `cas_push` is omitted rather than falling back to the overlapped `remote_cas_push_ms`.
+        let mut build_overlapped_zero = build_overlapped_partial.clone();
+        build_overlapped_zero["remote_cas_push_wait_ms"] = json!(0);
+        let phases_zero = build_local_cloud_phases(&build_overlapped_zero, true);
+        assert!(
+            !phases_zero.iter().any(|p| p["key"] == json!("cas_push")),
+            "fully overlapped push must not emit duplicate cas_push phase: {phases_zero:?}"
         );
     }
 

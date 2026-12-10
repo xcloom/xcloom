@@ -814,10 +814,11 @@ fn normalize_node_command_line_for_key(
     orig_path_to_key: &BTreeMap<String, String>,
     normalizer: &ExplicitModulePathNormalizer,
 ) -> Vec<String> {
-    let mut out = Vec::with_capacity(cmd.len());
+    let stripped_cmd = strip_xcloom_vfsoverlay_argv(cmd);
+    let mut out = Vec::with_capacity(stripped_cmd.len());
     let mut i = 0usize;
-    while i < cmd.len() {
-        let a = cmd[i].as_str();
+    while i < stripped_cmd.len() {
+        let a = stripped_cmd[i].as_str();
         if a == "-o" {
             i += 2;
             continue;
@@ -827,7 +828,7 @@ fn normalize_node_command_line_for_key(
             continue;
         }
         if a == "-Xcc"
-            && let Some(next) = cmd.get(i + 1)
+            && let Some(next) = stripped_cmd.get(i + 1)
         {
             if next == "-working-directory" {
                 i += 4;
@@ -1405,20 +1406,27 @@ pub(super) struct ExplicitModulesRequest<'a> {
     /// Source file paths passed to `swift-frontend` (relative to `compile_cwd` or absolute).
     pub(super) swift_inputs: &'a [String],
     pub(super) compile_cwd: &'a Path,
+    /// Optional map from compiler-visible Swift source path to its materialized virtual shadow
+    /// path (Rule 1: scan-cache import extraction reads transformed bytes when present).
+    pub(super) virtual_source_map: Option<&'a BTreeMap<PathBuf, PathBuf>>,
 }
 
 /// Strip frontend flags that are invalid or redundant for `-scan-dependencies` (output flags,
-/// debug-info flags, incremental flags) while keeping target, SDK, language version, search paths,
-/// modulemaps, defines, plugins, and bridging header intact.
+/// debug-info flags, incremental flags, `-vfsoverlay`) while keeping target, SDK, language
+/// version, search paths, modulemaps, defines, plugins, and bridging header intact.
 fn build_scan_dependencies_args(
     fe_common_args: &[String],
     swift_inputs: &[String],
     scan_mc_dir: &Path,
 ) -> Vec<String> {
+    // Source-tag overlays only rewrite files that already import SwiftUI (which transitively
+    // imports UIKit/Foundation/CoreFoundation for the EOF footer), so stripping XCLoom's own
+    // `-vfsoverlay` keeps explicit-module dependency graphs shared across variants.
+    let cleaned_fe = strip_xcloom_vfsoverlay_argv(fe_common_args);
     let mut args = vec!["-frontend".to_string(), "-scan-dependencies".to_string()];
     let mut i = 0usize;
-    while i < fe_common_args.len() {
-        let a = fe_common_args[i].as_str();
+    while i < cleaned_fe.len() {
+        let a = cleaned_fe[i].as_str();
         if matches!(
             a,
             "-o" | "-emit-module-path"
@@ -1445,7 +1453,7 @@ fn build_scan_dependencies_args(
             i += 1;
             continue;
         }
-        args.push(fe_common_args[i].clone());
+        args.push(cleaned_fe[i].clone());
         i += 1;
     }
     args.push("-module-cache-path".to_string());
@@ -1940,19 +1948,27 @@ pub(super) fn prepare_explicit_modules(
     })
 }
 
-/// Record a structured explicit-module fallback reason and mark `explicit_module_fallback = true`.
+/// Record a structured explicit-module fallback for `target_name` (the target's name, which the
+/// build report shows, not its Swift module name) and mark `explicit_module_fallback = true`.
 pub(super) fn record_explicit_module_fallback(
-    module_name: &str,
+    target_name: &str,
     err: &anyhow::Error,
     counters: &CasCounters,
 ) {
     counters
         .explicit_module_fallback
         .store(true, Ordering::Relaxed);
+    counters.record_fallback(
+        target_name,
+        crate::perf_audit::DirectFallbackCategory::ExplicitModules,
+        format!(
+            "explicit module planning failed, compiled with the implicit module cache: {err:#}"
+        ),
+    );
     if crate::direct_profile_enabled() {
         eprintln!(
             "[direct-explicit-modules] fallback target={} reason={:#}",
-            module_name, err
+            target_name, err
         );
     }
 }

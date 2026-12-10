@@ -1123,6 +1123,7 @@ pub(crate) fn run_order_profile_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcloom_test_support::PlistWriteNoSyncExt;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1258,7 +1259,7 @@ mod tests {
         );
         info.insert("CFBundleVersion".into(), plist::Value::String("1".into()));
         plist::Value::Dictionary(info)
-            .to_file_xml(app.join("Info.plist"))
+            .write_xml_nosync(app.join("Info.plist"))
             .unwrap();
         fs::write(app.join("README.txt"), b"hello").unwrap();
 
@@ -1394,7 +1395,7 @@ mod tests {
                 plist::Value::String("io.xcloom.demo".into()),
             );
             plist::Value::Dictionary(info)
-                .to_file_xml(app.join("Info.plist"))
+                .write_xml_nosync(app.join("Info.plist"))
                 .unwrap();
             fs::copy(&exe, app.join("demo")).unwrap();
             app

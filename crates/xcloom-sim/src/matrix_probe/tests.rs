@@ -492,3 +492,540 @@ fn compact_info_comes_from_one_device_listing() {
     let empty = super::compact_device::compact_info_from_listing(&serde_json::Value::Null, "x");
     assert_eq!(empty.udid, "x");
 }
+
+#[test]
+fn matrix_content_size_mapping_and_grouping_cover_all_dynamic_type_cells() {
+    // Spaced, hyphenated, underscored, and canonical UIKit names must all normalize identically
+    // through the single Rust mapping table.
+    for raw in [
+        "ax_xxxl",
+        "ax-xxxl",
+        "xxxl",
+        "accessibility-extra-extra-extra-large",
+        "accessibility_extra_extra_extra_large",
+        "accessibility extra extra extra large",
+        "UICTContentSizeCategoryAccessibilityXXXL",
+    ] {
+        assert_eq!(
+            matrix_dynamic_type_to_simctl_content_size(raw),
+            "accessibility-extra-extra-extra-large",
+            "simctl normalization failed for '{raw}'"
+        );
+        assert_eq!(
+            matrix_dynamic_type_to_uikit_category(raw),
+            "UICTContentSizeCategoryAccessibilityXXXL",
+            "UIKit normalization failed for '{raw}'"
+        );
+    }
+    for raw in [
+        "extra-small",
+        "extra_small",
+        "extra small",
+        "xs",
+        "UICTContentSizeCategoryXS",
+    ] {
+        assert_eq!(
+            matrix_dynamic_type_to_simctl_content_size(raw),
+            "extra-small",
+            "simctl normalization failed for '{raw}'"
+        );
+        assert_eq!(
+            matrix_dynamic_type_to_uikit_category(raw),
+            "UICTContentSizeCategoryXS",
+            "UIKit normalization failed for '{raw}'"
+        );
+    }
+    assert_eq!(matrix_dynamic_type_to_simctl_content_size("large"), "large");
+    // Negative / unknown inputs fall back cleanly to `"large"` / `UICTContentSizeCategoryL`.
+    for unknown in ["", "   ", "not-a-valid-size", "huge_font"] {
+        assert_eq!(
+            matrix_dynamic_type_to_simctl_content_size(unknown),
+            "large",
+            "unexpected fallback for '{unknown}'"
+        );
+        assert_eq!(
+            matrix_dynamic_type_to_uikit_category(unknown),
+            "UICTContentSizeCategoryL",
+            "unexpected UIKit fallback for '{unknown}'"
+        );
+    }
+    assert_eq!(
+        simctl_content_size_to_uikit_category("accessibility-extra-extra-extra-large"),
+        "UICTContentSizeCategoryAccessibilityXXXL"
+    );
+    assert_eq!(
+        simctl_content_size_to_uikit_category("large"),
+        "UICTContentSizeCategoryL"
+    );
+    // Wire cell JSON must carry canonical `content_size_category` so ObjC parses no aliases.
+    let spaced_cell = MatrixCellSpec {
+        id: "spaced".into(),
+        label: "Spaced".into(),
+        style: "dark".into(),
+        dynamic_type: "accessibility extra extra extra large".into(),
+        direction: "ltr".into(),
+        width_pt: 0,
+        height_pt: 0,
+        device_class: None,
+    };
+    let wire = MatrixProbeClient::cell_payload_json(&spaced_cell);
+    assert_eq!(
+        wire.get("content_size_category")
+            .and_then(serde_json::Value::as_str),
+        Some("UICTContentSizeCategoryAccessibilityXXXL"),
+        "wire cell payload must include canonical content_size_category: {wire}"
+    );
+
+    // SimContentSizeGuard must neither fabricate `"large"` nor mutate the shared simulator when
+    // the prior setting could not be read (`original == None`).
+    let mut unknown_guard = SimContentSizeGuard::from_parts_for_test(
+        "00000000-0000-4000-8000-000000000000",
+        None,
+        None,
+        false,
+    );
+    assert!(unknown_guard.original_for_test().is_none());
+    assert!(
+        !unknown_guard
+            .set("accessibility-extra-extra-extra-large")
+            .unwrap(),
+        "set() must refuse to mutate simulator when original content_size is unreadable"
+    );
+    assert!(!unknown_guard.was_mutated_for_test());
+    unknown_guard.restore().unwrap();
+    assert!(unknown_guard.original_for_test().is_none());
+
+    let cells = default_four_cell_matrix();
+    // Auto / Screen group distinct content sizes while preserving original indices.
+    let grouped = group_matrix_cells_by_content_size(&cells, MatrixCapturePolicy::Auto);
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0].0, "large");
+    assert_eq!(
+        grouped[0]
+            .1
+            .iter()
+            .map(|(i, c)| (*i, c.id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(0, "light_standard"), (1, "compact_se"), (3, "rtl"),]
+    );
+    assert_eq!(grouped[1].0, "accessibility-extra-extra-extra-large");
+    assert_eq!(
+        grouped[1]
+            .1
+            .iter()
+            .map(|(i, c)| (*i, c.id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(2, "dark_ax_xxxl")]
+    );
+
+    // Offscreen keeps all cells in a single launch group (no relaunch).
+    let offscreen = group_matrix_cells_by_content_size(&cells, MatrixCapturePolicy::Offscreen);
+    assert_eq!(offscreen.len(), 1);
+    assert_eq!(offscreen[0].1.len(), 4);
+}
+
+/// Real T1 iOS Simulator oracle proving `AX-XXXL` scales BOTH SwiftUI (`@Environment(\.dynamicTypeSize)`,
+/// `@ScaledMetric`, and `PureMetricsView` without `@Environment`) AND UIKit `UIFontMetrics`
+/// (`scaledFont`, `UIFontMetrics.default.scaledValue`, `UIContentSizeCategory.didChangeNotification`,
+/// and `viewDidLoad` init) cleanly in offscreen mode, hot screen sweep, and pre-launch grouped sweep.
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+#[tokio::test]
+async fn matrix_ax_xxxl_scales_swiftui_dynamic_type_and_uikit_uifontmetrics_on_real_simulator() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("MetricsOracle.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let swift_src = tmp.path().join("App.swift");
+    std::fs::write(
+        &swift_src,
+        r#"
+import SwiftUI
+import UIKit
+
+final class OracleStore {
+    static let shared = OracleStore()
+    var dynamicTypeSize = ""
+    var scaledMetric17: CGFloat = 0
+    var suiDefaultInBody: CGFloat = 0
+    var pureMetricsInBody: CGFloat = 0
+}
+
+struct PureMetricsView: View {
+    var body: some View {
+        let sz = UIFontMetrics.default.scaledValue(for: 17)
+        let _ = { OracleStore.shared.pureMetricsInBody = sz }()
+        Text("Pure \(Int(sz))").font(.system(size: sz))
+    }
+}
+
+struct DynamicEnvView: View {
+    @Environment(\.dynamicTypeSize) var dts
+    @ScaledMetric(relativeTo: .body) var scaled17: CGFloat = 17
+    var body: some View {
+        let defVal = UIFontMetrics.default.scaledValue(for: 17)
+        let _ = {
+            OracleStore.shared.dynamicTypeSize = String(describing: dts)
+            OracleStore.shared.scaledMetric17 = scaled17
+            OracleStore.shared.suiDefaultInBody = defVal
+        }()
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Body").font(.body)
+            PureMetricsView()
+        }
+    }
+}
+
+final class RootVC: UIViewController {
+    let autoLabel = UILabel()
+    let valTraitLabel = UILabel()
+    let notifLabel = UILabel()
+    let initOnlyLabel = UILabel()
+    var notifCount = 0
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        autoLabel.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 17))
+        autoLabel.adjustsFontForContentSizeCategory = true
+        autoLabel.text = "Auto"
+
+        valTraitLabel.font = .systemFont(ofSize: UIFontMetrics.default.scaledValue(for: 17))
+        valTraitLabel.text = "ValTrait"
+
+        notifLabel.font = .systemFont(ofSize: UIFontMetrics.default.scaledValue(for: 17))
+        notifLabel.text = "Notif"
+
+        initOnlyLabel.font = .systemFont(ofSize: UIFontMetrics.default.scaledValue(for: 17))
+        initOnlyLabel.text = "InitOnly"
+
+        let host = UIHostingController(rootView: DynamicEnvView())
+        addChild(host)
+        let stack = UIStackView(arrangedSubviews: [autoLabel, valTraitLabel, notifLabel, initOnlyLabel, host.view])
+        stack.axis = .vertical
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+        ])
+        host.didMove(toParent: self)
+
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
+            self.valTraitLabel.font = .systemFont(ofSize: UIFontMetrics.default.scaledValue(for: 17))
+            self.writeMetrics()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIContentSizeCategory.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.notifCount += 1
+            self.notifLabel.font = .systemFont(ofSize: UIFontMetrics.default.scaledValue(for: 17))
+            self.writeMetrics()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        writeMetrics()
+    }
+
+    func writeMetrics() {
+        let doc: [String: Any] = [
+            "app_category": UIApplication.shared.preferredContentSizeCategory.rawValue,
+            "metrics_default_17": UIFontMetrics.default.scaledValue(for: 17),
+            "metrics_body_font_17": UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 17)).pointSize,
+            "uikit_auto_pt": autoLabel.font.pointSize,
+            "uikit_val_trait_pt": valTraitLabel.font.pointSize,
+            "uikit_notif_pt": notifLabel.font.pointSize,
+            "uikit_init_only_pt": initOnlyLabel.font.pointSize,
+            "notif_count": notifCount,
+            "sui_dynamic_type": OracleStore.shared.dynamicTypeSize,
+            "sui_scaled_metric": OracleStore.shared.scaledMetric17,
+            "sui_default_in_body": OracleStore.shared.suiDefaultInBody,
+            "sui_pure_metrics": OracleStore.shared.pureMetricsInBody,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys]) {
+            let p = (NSTemporaryDirectory() as NSString).appendingPathComponent("oracle_metrics.json")
+            try? data.write(to: URL(fileURLWithPath: p))
+        }
+    }
+}
+
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let ws = scene as? UIWindowScene else { return }
+        let w = UIWindow(windowScene: ws)
+        w.rootViewController = RootVC()
+        w.makeKeyAndVisible()
+        window = w
+    }
+}
+
+@main class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(_ a: UIApplication, configurationForConnecting s: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let c = UISceneConfiguration(name: "Default", sessionRole: s.role)
+        c.delegateClass = SceneDelegate.self
+        return c
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let bundle_id = "dev.xcloom.matrix.uifontmetrics.oracle";
+    std::fs::write(
+        app_dir.join("Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>MetricsOracle</string>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleName</key><string>MetricsOracle</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>UIApplicationSceneManifest</key><dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UISceneConfigurations</key><dict>
+      <key>UIWindowSceneSessionRoleApplication</key><array><dict>
+        <key>UISceneConfigurationName</key><string>Default</string>
+        <key>UISceneDelegateClassName</key><string>MetricsOracle.SceneDelegate</string>
+      </dict></array>
+    </dict>
+  </dict>
+</dict></plist>"#
+        ),
+    )
+    .unwrap();
+
+    let sdk_out = Command::new("/usr/bin/xcrun")
+        .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+        .output()
+        .expect("xcrun --show-sdk-path");
+    assert!(sdk_out.status.success(), "iphonesimulator SDK required");
+    let sdk = String::from_utf8_lossy(&sdk_out.stdout).trim().to_string();
+
+    let compile = Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "iphonesimulator",
+            "swiftc",
+            "-target",
+            "arm64-apple-ios17.0-simulator",
+            "-sdk",
+            &sdk,
+            "-module-name",
+            "MetricsOracle",
+            "-parse-as-library",
+            "-o",
+            app_dir.join("MetricsOracle").to_str().unwrap(),
+            swift_src.to_str().unwrap(),
+        ])
+        .output()
+        .expect("swiftc");
+    assert!(
+        compile.status.success(),
+        "swiftc failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let sign = Command::new("/usr/bin/codesign")
+        .args(["-s", "-", "--force", app_dir.to_str().unwrap()])
+        .output()
+        .expect("codesign");
+    assert!(sign.status.success());
+
+    let probe = ensure_matrix_probe_dylib_in_dir(tmp.path()).unwrap();
+
+    // Acquire a clean Shutdown simulator (boots via sim-boot / slim queue and shuts down on Drop!).
+    let sim_guard =
+        crate::SimLeaseGuard::acquire_for_target(&crate::SimLeaseTarget::default(), None)
+            .expect("acquiring clean iOS Simulator via SimLeaseGuard");
+    let udid = sim_guard.udid().to_string();
+    crate::sim_install_app(&udid, &app_dir).unwrap();
+
+    let data_dir = crate::get_simulator_app_data_container(&udid, bundle_id).unwrap();
+    let app_tmp = data_dir.join("tmp");
+    std::fs::create_dir_all(&app_tmp).unwrap();
+    let injected = app_tmp.join("libxcloom_matrix_probe.dylib");
+    std::fs::copy(&probe.path, &injected).unwrap();
+    let disc_file = app_tmp.join(MATRIX_PROBE_DISCOVERY_FILENAME);
+    let metrics_file = app_tmp.join("oracle_metrics.json");
+
+    let launch_probe = |token: &str| {
+        let _ = std::fs::remove_file(&disc_file);
+        let _ = std::fs::remove_file(&metrics_file);
+        let out = xcloom_core::simctl_runner::SimctlCommand::launch(&udid, bundle_id)
+            .env("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", &injected)
+            .env("SIMCTL_CHILD_XCLOOM_MATRIX_PORT", "0")
+            .env("SIMCTL_CHILD_XCLOOM_MATRIX_READY_FILE", &disc_file)
+            .env("SIMCTL_CHILD_XCLOOM_RUNNER_TOKEN", token)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "simctl launch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let wait_client = |token: String| {
+        let disc_file = disc_file.clone();
+        let metrics_file = metrics_file.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut tick = tokio::time::interval(Duration::from_millis(80));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                if let Ok(disc) = MatrixProbeDiscovery::from_json_file(&disc_file)
+                    && let Ok(ep) = disc.to_endpoint()
+                {
+                    let c = MatrixProbeClient::new(ep).with_token(&token);
+                    if let Ok(h) = c.health().await
+                        && h["has_window"].as_bool() == Some(true)
+                        && metrics_file.is_file()
+                    {
+                        return (c, h);
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for probe");
+                tick.tick().await;
+            }
+        }
+    };
+
+    let read_metrics = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&metrics_file).unwrap()).unwrap()
+    };
+
+    let mut content_guard = SimContentSizeGuard::new(&udid);
+    content_guard.set("large").unwrap();
+
+    // 1. Launch under `large` and verify baseline is 17pt.
+    let mut app_guard = crate::SimAppRunGuard::new(udid.clone(), bundle_id.to_string());
+    launch_probe("oracle-tok-1");
+    let (client, health) = wait_client("oracle-tok-1".into()).await;
+    assert_eq!(
+        health["application_content_size_category"].as_str(),
+        Some("UICTContentSizeCategoryL"),
+        "{health}"
+    );
+    let base = read_metrics();
+    assert_eq!(base["uikit_auto_pt"].as_f64(), Some(17.0), "{base}");
+    assert_eq!(base["sui_dynamic_type"].as_str(), Some("large"), "{base}");
+
+    // 2. Apply `dark_ax_xxxl` via `apply_cell` (in-process swizzle + trait override + notification)
+    //    AND via `run_matrix_sweep` (real `simctl ui content_size` + restore).
+    let ax_cell = MatrixCellSpec {
+        id: "dark_ax_xxxl".into(),
+        label: "Dark + AX-XXXL".into(),
+        style: "dark".into(),
+        dynamic_type: "ax_xxxl".into(),
+        direction: "ltr".into(),
+        width_pt: 0,
+        height_pt: 0,
+        device_class: None,
+    };
+    let mut cells = vec![ax_cell.clone()];
+    let geometry = MatrixWindowGeometry::from_health(&health).unwrap();
+    let plan = plan_cell_captures(&mut cells, &geometry, MatrixCapturePolicy::Screen).unwrap();
+    let _ = client.apply_cell(&cells[0]).await.unwrap();
+    let inproc = read_metrics();
+    assert!(
+        inproc["metrics_default_17"].as_f64().unwrap_or(0.0) >= 40.0,
+        "in-process UIFontMetrics.default.scaledValue(for: 17) must scale in AX-XXXL: {inproc}"
+    );
+    assert!(
+        inproc["uikit_val_trait_pt"].as_f64().unwrap_or(0.0) >= 40.0,
+        "UIKit trait-change UIFontMetrics label must scale in AX-XXXL: {inproc}"
+    );
+    assert!(
+        inproc["uikit_notif_pt"].as_f64().unwrap_or(0.0) >= 40.0,
+        "UIKit notification UIFontMetrics label must scale in AX-XXXL: {inproc}"
+    );
+    assert!(
+        inproc["uikit_auto_pt"].as_f64().unwrap_or(0.0) >= 40.0,
+        "UIKit adjustsFontForContentSizeCategory label must scale in AX-XXXL: {inproc}"
+    );
+    assert_eq!(
+        inproc["sui_dynamic_type"].as_str(),
+        Some("accessibility5"),
+        "{inproc}"
+    );
+    assert!(
+        inproc["sui_scaled_metric"].as_f64().unwrap_or(0.0) >= 40.0,
+        "SwiftUI @ScaledMetric must scale in AX-XXXL: {inproc}"
+    );
+    client.restore_window().await.unwrap();
+
+    // Run full screen sweep and verify simulator content_size restores back to `large`.
+    let sweep = run_matrix_sweep(
+        &client,
+        &udid,
+        &cells,
+        &plan,
+        &geometry,
+        MatrixSweepOptions {
+            policy: MatrixCapturePolicy::Screen,
+            settle_max_ms: 1500,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep.cells.len(), 1);
+    let restored_size = Command::new("/usr/bin/xcrun")
+        .args(["simctl", "ui", &udid, "content_size"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&restored_size.stdout).trim(),
+        "large",
+        "run_matrix_sweep must restore simulator content_size"
+    );
+    app_guard.finish();
+
+    // 3. Pre-launch grouped content_size (`xcloom matrix` path): even views that read
+    //    `UIFontMetrics.default.scaledValue` only in `viewDidLoad` or in SwiftUI `body`
+    //    WITHOUT `@Environment(\.dynamicTypeSize)` scale to AX-XXXL!
+    content_guard
+        .set("accessibility-extra-extra-extra-large")
+        .unwrap();
+    let mut app_guard2 = crate::SimAppRunGuard::new(udid.clone(), bundle_id.to_string());
+    launch_probe("oracle-tok-2");
+    let (_client2, health2) = wait_client("oracle-tok-2".into()).await;
+    assert_eq!(
+        health2["application_content_size_category"].as_str(),
+        Some("UICTContentSizeCategoryAccessibilityXXXL"),
+        "{health2}"
+    );
+    let prelaunch = read_metrics();
+    assert!(
+        prelaunch["uikit_init_only_pt"].as_f64().unwrap_or(0.0) >= 40.0,
+        "viewDidLoad-only UIFontMetrics label must scale under grouped AX-XXXL launch: {prelaunch}"
+    );
+    assert!(
+        prelaunch["sui_pure_metrics"].as_f64().unwrap_or(0.0) >= 40.0,
+        "SwiftUI PureMetricsView (no @Environment) must scale under grouped AX-XXXL launch: {prelaunch}"
+    );
+    assert!(
+        prelaunch["uikit_auto_pt"].as_f64().unwrap_or(0.0) >= 40.0,
+        "UIKit auto-scaling label must scale: {prelaunch}"
+    );
+    assert_eq!(
+        prelaunch["sui_dynamic_type"].as_str(),
+        Some("accessibility5"),
+        "{prelaunch}"
+    );
+    app_guard2.finish();
+    content_guard.restore().unwrap();
+    sim_guard.release().unwrap();
+}

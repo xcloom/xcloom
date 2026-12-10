@@ -217,3 +217,75 @@ fn product_label_is_app_only_for_app_bundles() {
         assert_eq!(product_label(path), label, "{path}");
     }
 }
+
+/// A-2: each Direct fallback is one line naming its category, target and reason (first line,
+/// capped); a report without `fallbacks` still names its delegated targets.
+#[test]
+fn local_summary_lists_direct_fallbacks() {
+    let mut b = direct_ok();
+    b["delegated_targets"] = json!(["LegacyKit"]);
+    b["fallbacks"] = json!([
+        {"target": "LegacyKit", "category": "delegated_target", "reason": "built with xcodebuild: [build-rule] Sources/x.y"},
+        {"target": "AppMacros", "category": "host_macro", "reason": format!("built with `swift build`: direct host compilation failed: {}\nsecond line", "e".repeat(300))},
+    ]);
+    let out = format_local_build_summary(&b, PIPE, None, None);
+    assert!(
+        out.contains("\n  fallback (delegated target) LegacyKit: built with xcodebuild: [build-rule] Sources/x.y\n"),
+        "{out}"
+    );
+    let macro_line = out
+        .lines()
+        .find(|l| l.contains("(host macro) AppMacros"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        macro_line.ends_with('…') && !out.contains("second line"),
+        "{out}"
+    );
+    assert_eq!(
+        macro_line.chars().count(),
+        "  fallback (host macro) AppMacros: ".chars().count() + 161
+    );
+    assert!(!out.contains("built by xcodebuild"), "{out}");
+
+    b["fallbacks"] = json!([]);
+    let out = format_local_build_summary(&b, PIPE, None, None);
+    assert!(out.contains("\n  built by xcodebuild: LegacyKit"), "{out}");
+    assert!(!out.contains("fallback ("), "{out}");
+}
+
+#[test]
+fn local_summary_renders_always_run_scripts_and_receipt_skip_reason() {
+    let mut b = direct_ok();
+    b["always_run_scripts"] = json!({
+        "count": 2,
+        "total_ms": 1240,
+        "names": ["Generate Strings", "Write Git Branch"],
+        "phases": []
+    });
+    b["receipt_skip_reason"] = json!("input_mtime_after_build_start");
+    b["receipt_skip_path"] = json!("Sources/Marker.swift");
+    let out = format_local_build_summary(&b, PIPE, None, None);
+    assert!(
+        out.contains("\n  scripts  2 always-run (1.2s): Generate Strings, Write Git Branch\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\n  receipt  skipped (input_mtime_after_build_start: Sources/Marker.swift)\n"
+        ),
+        "{out}"
+    );
+
+    b.as_object_mut().unwrap().remove("receipt_skip_path");
+    b["receipt_skip_reason"] = json!("scripts_not_memoizable");
+    b["always_run_scripts"]["total_ms"] = json!(380);
+    let out2 = format_local_build_summary(&b, PIPE, None, None);
+    assert!(
+        out2.contains("\n  scripts  2 always-run (380ms): Generate Strings, Write Git Branch\n"),
+        "{out2}"
+    );
+    assert!(
+        out2.contains("\n  receipt  skipped (scripts_not_memoizable)\n"),
+        "{out2}"
+    );
+}

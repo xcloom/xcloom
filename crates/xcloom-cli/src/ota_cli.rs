@@ -9,7 +9,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use clap::Args;
 use futures_util::stream::Stream;
-use rand::RngCore;
+use rand::TryRng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,13 +40,11 @@ const MAX_OTA_ARCHIVE_ENTRIES: usize = 32_768;
 
 #[path = "ota_relay_upload.rs"]
 mod relay_upload;
+pub(crate) use relay_upload::upload_ota_bundle_assets_to_relay;
 #[cfg(test)]
 pub(crate) use relay_upload::{
     put_file_streaming, redact_ota_secrets, upload_ota_ipa_to_relay_with_limits,
     upload_timeout_for, OTA_MULTIPART_PART_BYTES, OTA_MULTIPART_THRESHOLD_BYTES,
-};
-pub(crate) use relay_upload::{
-    read_error_text_capped, read_json_capped, upload_ota_bundle_assets_to_relay,
 };
 
 #[derive(Args, Clone)]
@@ -378,35 +376,14 @@ impl From<&OtaArgs> for OtaOptions {
 }
 
 pub(crate) fn no_redirect_http_client(timeout: Duration) -> Result<Client> {
-    if timeout == Duration::from_secs(10) {
-        static CLIENT_10S: std::sync::OnceLock<std::result::Result<Client, String>> =
-            std::sync::OnceLock::new();
-        let res = CLIENT_10S.get_or_init(|| {
-            xcloom_core::http_client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .tcp_nodelay(true)
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|e| e.to_string())
-        });
-        return match res {
-            Ok(c) => Ok(c.clone()),
-            Err(msg) => bail!("building no-redirect HTTP client: {msg}"),
-        };
-    }
-    xcloom_core::http_client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .build()
-        .context("building no-redirect HTTP client")
+    xcloom_core::http_client::no_redirect_client(timeout)
 }
 
 pub(crate) fn random_hex(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut buf)
+        .expect("OS CSPRNG failed");
     hex::encode(buf)
 }
 

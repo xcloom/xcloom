@@ -1,10 +1,7 @@
-use super::body_guard::extract_swift_body_sensitive_fragments;
-use super::swift_layout::{
-    extract_swift_declaration_skeleton, extract_swift_nominal_layouts, NominalTypeLayout,
-};
-use super::{is_binary_content, lex_swift, BranchFileDiff, SwitchGear, TokenKind};
+use super::{is_binary_content, BranchFileDiff, SwitchGear};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use xcloom_core::swift_syntax::extract_swift_branch_safety_surface;
 
 /// Classify the minimal safe branch switch gear between baseline and target branch diffs.
 ///
@@ -55,7 +52,7 @@ fn non_swift_change_reason(diff: &BranchFileDiff) -> Option<String> {
     if path_lower.ends_with(".entitlements") {
         return Some(format!("entitlements changed: {path}"));
     }
-    if is_appex_diff(diff, &path_lower) {
+    if is_appex_path_or_metadata(diff, &path_lower) {
         return Some(format!("app extension (.appex) target changed: {path}"));
     }
     let has_binary_content = diff.base_contents.as_deref().is_some_and(is_binary_content)
@@ -108,61 +105,65 @@ fn non_swift_change_reason(diff: &BranchFileDiff) -> Option<String> {
 }
 
 /// Compare Swift declaration skeletons, stored layouts (keyed by `(file, type)` so same-named
-/// types in different files never collide) and body-sensitive fragments. Parse errors fail
-/// closed.
+/// types in different files never collide) and body-sensitive fragments via `tree-sitter-swift`
+/// CST extraction. Parse errors fail closed.
 fn classify_swift_diffs(
     diffs: &[&BranchFileDiff],
     reasons: &mut BTreeSet<String>,
     changed_types: &mut Vec<String>,
 ) {
-    let mut base_types: BTreeMap<(String, String), NominalTypeLayout> = BTreeMap::new();
-    let mut branch_types: BTreeMap<(String, String), NominalTypeLayout> = BTreeMap::new();
+    let mut base_types: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut branch_types: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     let mut skeleton_changed_files: BTreeSet<String> = BTreeSet::new();
 
     for diff in diffs {
         let path = &diff.path;
-        let mut parse = |side: &str, src: Option<&str>| -> Option<(Vec<String>, Vec<String>)> {
+        let mut parse = |side: &str, src: Option<&str>| {
             let src = src?;
-            let parsed = extract_swift_declaration_skeleton(src).and_then(|skel| {
-                extract_swift_body_sensitive_fragments(src).map(|frags| (skel, frags))
-            });
-            match parsed {
+            match extract_swift_branch_safety_surface(src) {
                 Ok(v) => Some(v),
                 Err(err) => {
-                    reasons.insert(format!("Swift parse failed in {side} {path}: {err}"));
+                    let msg = err.to_string();
+                    if msg.contains("nesting depth exceeded") {
+                        reasons.insert(format!(
+                            "Swift CST nesting depth exceeded in {side} {path}: {msg}"
+                        ));
+                    } else {
+                        reasons.insert(format!("Swift parse failed in {side} {path}: {msg}"));
+                    }
                     None
                 }
             }
         };
         let base = parse("base", diff.base_contents.as_deref());
         let branch = parse("branch", diff.branch_contents.as_deref());
-        let (base_skel, base_frags) = base.unzip();
-        let (branch_skel, branch_frags) = branch.unzip();
-        if base_skel != branch_skel {
+        if base.as_ref().is_some_and(|s| s.has_appex_entry_point)
+            || branch.as_ref().is_some_and(|s| s.has_appex_entry_point)
+        {
+            reasons.insert(format!("app extension (.appex) target changed: {path}"));
+            continue;
+        }
+        if base.as_ref().map(|s| &s.declaration_skeleton)
+            != branch.as_ref().map(|s| &s.declaration_skeleton)
+        {
             skeleton_changed_files.insert(path.clone());
         }
-        if let (Some(b), Some(r)) = (&base_frags, &branch_frags)
-            && b != r
+        if let (Some(b), Some(r)) = (&base, &branch)
+            && b.body_sensitive_fragments != r.body_sensitive_fragments
         {
             reasons.insert(format!(
                 "body of an opaque `some` declaration or a body-local type changed: {path}"
             ));
         }
 
-        for (side, src, out) in [
-            ("base", diff.base_contents.as_deref(), &mut base_types),
-            ("branch", diff.branch_contents.as_deref(), &mut branch_types),
-        ] {
-            let Some(src) = src else { continue };
-            match extract_swift_nominal_layouts(src) {
-                Ok(parsed) => {
-                    for (fq_name, layout) in parsed {
-                        out.insert((path.clone(), fq_name), layout);
-                    }
-                }
-                Err(err) => {
-                    reasons.insert(format!("Swift parse failed in {side} {path}: {err}"));
-                }
+        if let Some(b) = base {
+            for (fq_name, layout) in b.type_layout_skeletons {
+                base_types.insert((path.clone(), fq_name), layout);
+            }
+        }
+        if let Some(r) = branch {
+            for (fq_name, layout) in r.type_layout_skeletons {
+                branch_types.insert((path.clone(), fq_name), layout);
             }
         }
     }
@@ -269,57 +270,15 @@ fn is_c_family_source_path(path_lower: &str) -> bool {
     )
 }
 
-fn is_appex_diff(diff: &BranchFileDiff, path_lower: &str) -> bool {
+fn is_appex_path_or_metadata(diff: &BranchFileDiff, path_lower: &str) -> bool {
     if let Some(ext) = diff.target_extension.as_deref()
         && !ext.trim().is_empty()
     {
         return true;
     }
-    if path_lower.ends_with(".appex")
+    path_lower.ends_with(".appex")
         || path_lower.contains(".appex/")
         || path_lower.contains(".appex\\")
-    {
-        return true;
-    }
-    // Detect Swift files that define a standalone Widget / LiveActivity extension entry point
-    // using the Swift lexer so comments and string literals never false-positive.
-    if path_lower.ends_with(".swift") {
-        let touches_widget_bundle = [
-            diff.base_contents.as_deref(),
-            diff.branch_contents.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|src| {
-            let Ok(toks) = lex_swift(src) else {
-                return false;
-            };
-            let mut has_widget_bundle = false;
-            let mut has_at_main = false;
-            let mut has_activity_config = false;
-            for win in toks.windows(2) {
-                if matches!(win[0].kind, TokenKind::At)
-                    && matches!(&win[1].kind, TokenKind::Ident(s) if s == "main")
-                {
-                    has_at_main = true;
-                }
-            }
-            for tok in &toks {
-                if let TokenKind::Ident(s) = &tok.kind {
-                    if s == "WidgetBundle" {
-                        has_widget_bundle = true;
-                    } else if s == "ActivityConfiguration" {
-                        has_activity_config = true;
-                    }
-                }
-            }
-            has_widget_bundle || (has_at_main && has_activity_config)
-        });
-        if touches_widget_bundle {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_info_plist_path(path_lower: &str) -> bool {

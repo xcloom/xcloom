@@ -36,6 +36,97 @@ fn discovers_host_prebuilt_swift_plugin_dirs_and_formats_flags() {
     assert_eq!(flags.len(), 4);
     assert_eq!(flags[0], "-plugin-path");
     assert_eq!(flags[2], "-plugin-path");
+
+    // When a sibling `<Platform>.platform/Developer/usr/bin/swift-plugin-server` exists (real
+    // Xcode iPhoneOS/WatchOS/MacOSX platforms), platform plugins MUST route through
+    // `-external-plugin-path <dir>#<server>` so plugins linking `@rpath/libAppIntentSchemas.dylib`
+    // load via the platform plugin server rather than the toolchain's in-process server; toolchain
+    // plugin dirs stay on `-plugin-path` even when the toolchain also ships `swift-plugin-server`.
+    let tc_server = bin_dir.join("swift-plugin-server");
+    fs::write(&tc_server, b"#!/bin/sh\n").unwrap();
+    let plat_server = td
+        .path()
+        .join("iPhoneOS.platform/Developer/usr/bin/swift-plugin-server");
+    fs::create_dir_all(plat_server.parent().unwrap()).unwrap();
+    fs::write(&plat_server, b"#!/bin/sh\n").unwrap();
+
+    let flags_with_server = swiftc_host_plugin_args(&dirs);
+    assert_eq!(flags_with_server.len(), 4);
+    assert_eq!(flags_with_server[0], "-plugin-path");
+    assert_eq!(flags_with_server[2], "-external-plugin-path");
+    assert_eq!(
+        flags_with_server[3],
+        format!(
+            "{}#{}",
+            fs::canonicalize(&plat_plugins).unwrap().display(),
+            fs::canonicalize(&plat_server).unwrap().display()
+        )
+    );
+
+    // An unrelated ancestor ending in `.platform` (not `<...>.platform/Developer/usr/...`) must
+    // NOT be treated as an Apple platform plugin directory, even if `swift-plugin-server` exists.
+    let unrelated_plugins = td
+        .path()
+        .join("ci/foo.platform/toolchain/usr/lib/swift/host/plugins");
+    let unrelated_srv = td
+        .path()
+        .join("ci/foo.platform/toolchain/usr/bin/swift-plugin-server");
+    let unrelated_dev_srv = td
+        .path()
+        .join("ci/foo.platform/Developer/usr/bin/swift-plugin-server");
+    fs::create_dir_all(&unrelated_plugins).unwrap();
+    fs::create_dir_all(unrelated_srv.parent().unwrap()).unwrap();
+    fs::create_dir_all(unrelated_dev_srv.parent().unwrap()).unwrap();
+    fs::write(&unrelated_srv, b"#!/bin/sh\n").unwrap();
+    fs::write(&unrelated_dev_srv, b"#!/bin/sh\n").unwrap();
+    let unrelated_flags = swiftc_host_plugin_args(std::slice::from_ref(&unrelated_plugins));
+    assert_eq!(
+        unrelated_flags,
+        vec![
+            "-plugin-path".to_string(),
+            unrelated_plugins.display().to_string()
+        ]
+    );
+
+    // A `#` in the path would split `-external-plugin-path <dir>#<server>` ambiguously, so it must
+    // fall back to `-plugin-path`.
+    let hash_plugins = td
+        .path()
+        .join("dir#1/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins");
+    let hash_srv = td
+        .path()
+        .join("dir#1/iPhoneOS.platform/Developer/usr/bin/swift-plugin-server");
+    fs::create_dir_all(&hash_plugins).unwrap();
+    fs::create_dir_all(hash_srv.parent().unwrap()).unwrap();
+    fs::write(&hash_srv, b"#!/bin/sh\n").unwrap();
+    let hash_flags = swiftc_host_plugin_args(std::slice::from_ref(&hash_plugins));
+    assert_eq!(
+        hash_flags,
+        vec![
+            "-plugin-path".to_string(),
+            hash_plugins.display().to_string()
+        ]
+    );
+
+    // Non-macOS guard must detect thin/FAT32/FAT64 Mach-O binaries (including via symlink)
+    // and allow native ELF/script servers.
+    let macho64 = td.path().join("server-macho64");
+    let fat64 = td.path().join("server-fat64");
+    let elf = td.path().join("server-elf");
+    let script = td.path().join("server-script");
+    let macho_link = td.path().join("server-macho-link");
+    fs::write(&macho64, 0xcffa_edfeu32.to_be_bytes()).unwrap();
+    fs::write(&fat64, 0xcafe_babfu32.to_be_bytes()).unwrap();
+    fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+    fs::write(&script, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&macho64, &macho_link).unwrap();
+    assert!(is_macho_or_fat_binary(&macho64));
+    assert!(is_macho_or_fat_binary(&fat64));
+    #[cfg(unix)]
+    assert!(is_macho_or_fat_binary(&macho_link));
+    assert!(!is_macho_or_fat_binary(&elf));
+    assert!(!is_macho_or_fat_binary(&script));
 }
 
 #[test]
@@ -123,6 +214,7 @@ fn host_macro_compilation_strips_darwin_env_caches_binary_and_emits_load_plugin_
         module_name: "StringifyPlugin".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
 
     let cache_dir = td.path().join("cache");
@@ -252,6 +344,7 @@ fn host_macro_compilation_tries_target_before_product_and_falls_back_cleanly() {
         module_name: "InternalMacro".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let compiled = compile_host_macro_target(
         &shared.swift_bin,
@@ -283,6 +376,7 @@ fn host_macro_compilation_tries_target_before_product_and_falls_back_cleanly() {
         module_name: "ProdMacro".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let compiled_prod = compile_host_macro_target(
         &shared.swift_bin,
@@ -323,6 +417,7 @@ fn host_macro_compilation_locates_wasm_plugin_and_marks_is_wasm() {
         module_name: "SandboxedMacro".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let compiled = compile_host_macro_target(
         &shared.swift_bin,
@@ -351,6 +446,7 @@ fn compute_host_macro_pkg_hash_changes_on_source_or_manifest_mutation() {
         module_name: "MP".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let h1 = compute_host_macro_pkg_hash(&spec, Some("Swift 6.1"));
     fs::write(pkg.join("Sources/MP/A.swift"), "let x = 2\n").unwrap();
@@ -625,6 +721,7 @@ fn swift64_host_macro_uses_native_build_system_and_discovers_swiftbuild_products
         module_name: "StampMacros".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let comp_a = compile_host_macro_target(
         &shared.swift_bin,
@@ -649,6 +746,7 @@ fn swift64_host_macro_uses_native_build_system_and_discovers_swiftbuild_products
         module_name: "LegacyMacro".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let comp_b = compile_host_macro_target(
         &shared.swift_bin,
@@ -673,6 +771,7 @@ fn swift64_host_macro_uses_native_build_system_and_discovers_swiftbuild_products
         module_name: "OutMacro".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let comp_c = compile_host_macro_target(
         &shared.swift_bin,
@@ -728,6 +827,7 @@ fn host_macro_strips_all_c_cxx_swift_toolchain_env_and_confines_custom_path() {
             module_name: "EscMacro".into(),
             custom_path: Some(bad_custom.into()),
             dependencies: Vec::new(),
+            pin_closure: None,
         };
         assert!(compile_host_macro_target(
             &shared.swift_bin,
@@ -1119,6 +1219,7 @@ let package = Package(
         module_name: "SwiftfinMacros".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let compiled_a = compile_host_macro_target(
         &fake_swift,
@@ -1155,6 +1256,7 @@ let package = Package(
         module_name: "BareMacros".into(),
         custom_path: None,
         dependencies: Vec::new(),
+        pin_closure: None,
     };
     let compiled_b = compile_host_macro_target(
         &fake_swift,
@@ -1259,6 +1361,7 @@ fn host_macro_pkg_hash_is_64_hex_and_tracks_helper_targets_and_local_deps() {
         module_name: "MyMacro".into(),
         custom_path: None,
         dependencies: vec!["MacroHelpers".into()],
+        pin_closure: None,
     };
 
     let h1 = compute_host_macro_pkg_hash(&spec, Some("Swift 6.2"));
@@ -1297,5 +1400,98 @@ proptest! {
         prop_assert!(!id.contains('/'));
         prop_assert!(!id.contains('\\'));
         prop_assert!(id != "." && id != "..");
+    }
+}
+
+/// A-2: the host-macro key covers only the `Package.resolved` pins of the macro's dependency
+/// closure, for both the package's own file and the workspace file.
+#[test]
+fn host_macro_key_hashes_only_the_pins_of_the_macro_dependency_closure() {
+    let td = tempfile::tempdir().unwrap();
+    let pkg = td.path().join("AppMacros");
+    fs::create_dir_all(pkg.join("Sources/AppMacros")).unwrap();
+    fs::write(
+        pkg.join("Package.swift"),
+        "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"AppMacros\", targets: [.macro(name: \"AppMacros\")])\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("Sources/AppMacros/M.swift"), "struct M {}\n").unwrap();
+    let ws_pr = td.path().join("Package.resolved");
+    let local_pr = pkg.join("Package.resolved");
+    let pins = |syntax: &str, alamofire: &str| {
+        format!(
+            r#"{{"version":2,"pins":[
+  {{"identity":"alamofire","kind":"remoteSourceControl","location":"https://github.com/Alamofire/Alamofire.git","state":{{"revision":"{alamofire}","version":"5.9.0"}}}},
+  {{"identity":"swift-syntax","kind":"remoteSourceControl","location":"https://github.com/swiftlang/swift-syntax.git","state":{{"revision":"{syntax}","version":"600.0.1"}}}}
+]}}"#
+        )
+    };
+    // `AppMacros` is a local path package: it has no pin, so only swift-syntax is in the closure.
+    let closure: BTreeSet<String> = ["swift-syntax"].into_iter().map(String::from).collect();
+    // A closure package the file does not pin under that identity (a renamed or missing pin).
+    let unpinned: BTreeSet<String> = ["swift-syntax", "swift-case-paths"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut spec = SpmMacroTargetSpec {
+        package_name: "AppMacros".into(),
+        package_dir: pkg.clone(),
+        target_name: "AppMacros".into(),
+        module_name: "AppMacros".into(),
+        custom_path: None,
+        dependencies: Vec::new(),
+        pin_closure: Some(closure.clone()),
+    };
+
+    for (resolved, ws) in [(&ws_pr, Some(ws_pr.as_path())), (&local_pr, None)] {
+        let _ = fs::remove_file(&ws_pr);
+        let _ = fs::remove_file(&local_pr);
+        let ctx = HostMacroHashContext {
+            workspace_package_resolved: ws,
+            host_macos_sdk_build_version: Some("25C5"),
+        };
+        let key = |spec: &SpmMacroTargetSpec| {
+            compute_host_macro_pkg_hash_with_context(spec, Some("Swift 6.4.2"), &ctx)
+        };
+        let label = resolved.display();
+        spec.pin_closure = Some(closure.clone());
+        fs::write(resolved, pins("aaa", "111")).unwrap();
+        let base = key(&spec);
+
+        // Bumping a pin outside the closure keeps the cached plugin.
+        fs::write(resolved, pins("aaa", "222")).unwrap();
+        assert_eq!(key(&spec), base, "{label}: unrelated pin changed the key");
+        // Reordering pins or whitespace does not matter either.
+        fs::write(resolved, pins("aaa", "222").replace('\n', "")).unwrap();
+        assert_eq!(key(&spec), base, "{label}: formatting changed the key");
+
+        // A pin inside the closure must invalidate it.
+        fs::write(resolved, pins("bbb", "222")).unwrap();
+        let bumped = key(&spec);
+        assert_ne!(bumped, base, "{label}: closure pin did not change the key");
+
+        // Unknown closure: the whole file is hashed, so the unrelated bump counts.
+        spec.pin_closure = None;
+        let full = key(&spec);
+        fs::write(resolved, pins("bbb", "333")).unwrap();
+        assert_ne!(key(&spec), full, "{label}: full-file key ignored a pin");
+
+        // A closure package without a pin in the file: the whole file is hashed, so the
+        // unrelated bump counts again.
+        spec.pin_closure = Some(unpinned.clone());
+        let before = key(&spec);
+        fs::write(resolved, pins("bbb", "444")).unwrap();
+        assert_ne!(
+            key(&spec),
+            before,
+            "{label}: unpinned closure narrowed the key"
+        );
+
+        // A file the parser rejects is hashed whole even with a known closure.
+        spec.pin_closure = Some(closure.clone());
+        fs::write(resolved, "{\"version\":9,\"pins\":[]} a").unwrap();
+        let a = key(&spec);
+        fs::write(resolved, "{\"version\":9,\"pins\":[]} b").unwrap();
+        assert_ne!(key(&spec), a, "{label}: unparsable file was not hashed");
     }
 }

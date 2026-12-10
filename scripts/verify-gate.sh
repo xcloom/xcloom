@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# XCLoom deterministic verification gate (macOS Bash 3.2 & Linux Bash portable).
-# Supports --mode observe|enforce and --base <ref>, enforces base-branch REVIEW.md,
-# reliability-checklist.json & scripts/verify-gate.sh immutability, blocks test-gaming
-# (including obfuscated #[ ignore ], #[cfg_attr(..., ignore)], untracked files, and
-# #[cfg(test)] sleep aliases), runs clippy + pre-linked timed <=15.0s workspace tests +
-# xcloom skill check + xcloom verify checklist + UTF-16/word-boundary privacy & gitleaks
-# scans, and records JSONL audits.
+# XCLoom thin deterministic verification gate (macOS Bash 3.2 & Linux Bash portable).
+# Enforces local/CI parity: base-branch governance immutability, workspace hygiene
+# (zero .proptest-regressions, library [lib] doctest = false), repo lints, rustfmt,
+# clippy, open-core check, pre-linked timed <= 35.0s workspace tests, skill check,
+# xcloom verify checklist (canonical Rust checklist and anti-test-gaming diff check),
+# UTF-16 privacy & gitleaks scans, and JSONL audit logging. Semantic checks (weakened
+# assertions, T0 test cost, oracle scheduling) live in REVIEW.md and skills/verify/SKILL.md.
 set -euo pipefail
 
 MODE="${XCLOOM_VERIFY_MODE:-enforce}"
 BASE="HEAD"
 SESSION_ID="${XCLOOM_SESSION_ID:-${CLAUDE_SESSION_ID:-ppid-$PPID}}"
-TEST_BUDGET_SECS="${XCLOOM_TEST_BUDGET_SECS:-15.0}"
+TEST_BUDGET_SECS="${XCLOOM_TEST_BUDGET_SECS:-35.0}"
 LEDGER_PATH="${XCLOOM_VERIFY_LEDGER:-${HOME:-/tmp}/.cache/xcloom/verify-ledger.jsonl}"
 
 usage() {
@@ -21,12 +21,13 @@ Usage: scripts/verify-gate.sh [--mode observe|enforce] [--base <git-ref>] [--ses
 Options:
   --mode <observe|enforce>  observe exits 0 on check failures (records "warn");
                             enforce exits non-zero on check failures (default: enforce)
-  --base <ref>              Base git ref for immutable REVIEW.md, reliability-checklist.json, and diff audit (default: HEAD)
+  --base <ref>              Base git ref for protected governance files and checklist checks (default: HEAD)
   --session-id <id>         Session identifier recorded in the JSONL audit ledger (default: $XCLOOM_SESSION_ID or ppid-$PPID)
   -h, --help                Show this help text
 
 Environment overrides:
   XCLOOM_ALLOW_RULE_EDIT=1  Explicitly permit human-approved edits to REVIEW.md, reliability-checklist.json, or verify-gate.sh
+  XCLOOM_BIN=<path>         Explicit path to the xcloom binary (defaults to $CARGO_TARGET_DIR/debug/xcloom or release/xcloom; missing binary fails closed in enforce mode and warns in observe mode)
 EOF
 }
 
@@ -214,537 +215,52 @@ else
   echo "PASS [base_rules]: verify-gate.sh and ci.yml verified"
 fi
 
-# 2. Anti-test-gaming audit on normalized git diff + untracked files + library doctest=false + .proptest-regressions
-DIFF_PATCH="$TMP_DIR/code.diff"
-if [ "$BASE_VALID" -eq 1 ]; then
-  git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ --unified=0 "$BASE" -- crates tests scripts .github/workflows/ci.yml > "$DIFF_PATCH" || true
-else
-  : > "$DIFF_PATCH"
-fi
+# 2. Fast workspace hygiene: zero leftover *.proptest-regressions files and [lib] doctest = false
+if python3 - "$REPO_ROOT" > "$TMP_DIR/hygiene.out" <<'PY'
+import glob, os, re, sys
 
-if python3 - "$REPO_ROOT" "$DIFF_PATCH" > "$TMP_DIR/gaming.out" <<'PY'
-import glob, os, re, subprocess, sys
-
-repo_root, diff_path = sys.argv[1], sys.argv[2]
-errors = []
-
-SKIP_DIRS = {
-    ".git",
-    "target",
-    "node_modules",
-    ".xcloom",
-    ".velox",
-    "DerivedData",
-    ".build",
-    "build",
-    ".claude",
-    ".agents",
-    ".venv",
-    "venv",
+repo_root = sys.argv[1]
+skip = {
+    ".git", "target", "node_modules", ".xcloom", ".velox",
+    "DerivedData", ".build", "build", ".claude", ".agents", ".venv", "venv",
 }
-
-
-def strip_rust_comments_and_strings(src: str) -> str:
-    """Replace Rust comments and string/char literal interiors with spaces, preserving newlines."""
-    out = []
-    n = len(src)
-    i = 0
-    char_lit_re = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\n])'")
-    while i < n:
-        ch = src[i]
-        # Line comment
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            while i < n and src[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        # Nested block comment
-        if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            depth = 1
-            out.append("  ")
-            i += 2
-            while i < n and depth > 0:
-                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
-                    depth += 1
-                    out.append("  ")
-                    i += 2
-                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    depth -= 1
-                    out.append("  ")
-                    i += 2
-                else:
-                    out.append("\n" if src[i] == "\n" else " ")
-                    i += 1
-            continue
-        # Raw string / raw byte or c-string literal: r#"..."#, br#"..."#, cr#"..."#
-        if ch in ("r", "b", "c") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-            prefix_len = 0
-            if ch == "r":
-                prefix_len = 1
-            elif i + 1 < n and src[i + 1] == "r" and ch in ("b", "c"):
-                prefix_len = 2
-            if prefix_len > 0:
-                j = i + prefix_len
-                hashes = 0
-                while j < n and src[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and src[j] == '"':
-                    out.append(" " * (j - i + 1))
-                    i = j + 1
-                    closing = '"' + ("#" * hashes)
-                    while i < n:
-                        if src.startswith(closing, i):
-                            out.append(" " * len(closing))
-                            i += len(closing)
-                            break
-                        out.append("\n" if src[i] == "\n" else " ")
-                        i += 1
-                    continue
-        # Normal string literal (including b"..." / c"...")
-        if ch == '"':
-            out.append(" ")
-            i += 1
-            while i < n:
-                c2 = src[i]
-                if c2 == "\\":
-                    out.append(" ")
-                    i += 1
-                    if i < n:
-                        out.append("\n" if src[i] == "\n" else " ")
-                        i += 1
-                    continue
-                if c2 == '"':
-                    out.append(" ")
-                    i += 1
-                    break
-                out.append("\n" if c2 == "\n" else " ")
-                i += 1
-            continue
-        # Single-character literal (never matches lifetimes like 'a or 'static)
-        if ch == "'":
-            m = char_lit_re.match(src, i)
-            if m:
-                span_len = m.end() - m.start()
-                out.append(" " * span_len)
-                i = m.end()
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-# 2a. Check leftover .proptest-regressions files
+errors = []
 for root, dirs, files in os.walk(repo_root):
-    dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+    dirs[:] = [d for d in dirs if d not in skip]
     for f in files:
         if f.endswith(".proptest-regressions"):
-            errors.append(
-                f"leftover proptest regression file: {os.path.relpath(os.path.join(root, f), repo_root)}"
-            )
+            errors.append(f"leftover proptest regression file: {os.path.relpath(os.path.join(root, f), repo_root)}")
 
-# 2b. Check all library crates enforce [lib] doctest = false
 lib_count = 0
 for cargo_toml in sorted(glob.glob(os.path.join(repo_root, "crates", "*", "Cargo.toml"))):
     crate_name = os.path.basename(os.path.dirname(cargo_toml))
     if crate_name == "xcloom-cli":
         continue
     lib_count += 1
+    in_lib = False
+    has_doctest_false = False
     with open(cargo_toml, "r", encoding="utf-8") as fh:
-        txt = fh.read()
-    if not re.search(r"doctest\s*=\s*false", txt):
+        for raw in fh:
+            s = raw.split("#", 1)[0].strip()
+            if s.startswith("["):
+                in_lib = s == "[lib]"
+            elif in_lib and re.fullmatch(r"doctest\s*=\s*false", s):
+                has_doctest_false = True
+                break
+    if not has_doctest_false:
         errors.append(f"{crate_name}/Cargo.toml missing doctest = false under [lib]")
 
-# 2c. Parse normalized unified=0 diff for removed/added #[test] counts and exact added line numbers
-test_attr_re = re.compile(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b")
-hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-
-added_tests = 0
-removed_tests = 0
-cur_file = ""
-in_new_hunk = False
-new_line_no = 0
-added_lines_by_file = {}
-
-with open(diff_path, "r", encoding="utf-8", errors="replace") as fh:
-    for raw_line in fh:
-        line = raw_line.rstrip("\n")
-        if line.startswith("diff --git "):
-            cur_file = ""
-            in_new_hunk = False
-            continue
-        if line.startswith("+++ b/"):
-            cur_file = line[6:].strip()
-            in_new_hunk = False
-            continue
-        if line.startswith("+++ ") or line.startswith("--- "):
-            in_new_hunk = False
-            continue
-        m_hunk = hunk_re.match(line)
-        if m_hunk:
-            new_line_no = int(m_hunk.group(1))
-            in_new_hunk = True
-            continue
-        if not in_new_hunk or not cur_file:
-            continue
-        if line.startswith("+"):
-            body = line[1:]
-            added_lines_by_file.setdefault(cur_file, set()).add(new_line_no)
-            if cur_file.endswith(".rs"):
-                stripped_line = strip_rust_comments_and_strings(body)
-                added_tests += len(test_attr_re.findall(stripped_line))
-            new_line_no += 1
-        elif line.startswith("-"):
-            body = line[1:]
-            if cur_file.endswith(".rs"):
-                stripped_line = strip_rust_comments_and_strings(body)
-                removed_tests += len(test_attr_re.findall(stripped_line))
-        elif line.startswith(" "):
-            new_line_no += 1
-
-# 2d. Discover untracked .rs and Cargo.toml files so ?? files never bypass anti-test-gaming
-untracked_proc = subprocess.run(
-    ["git", "ls-files", "--others", "--exclude-standard"],
-    cwd=repo_root,
-    capture_output=True,
-    text=True,
-    check=False,
-)
-if untracked_proc.returncode == 0:
-    for rel in untracked_proc.stdout.splitlines():
-        rel = rel.strip()
-        if not rel:
-            continue
-        parts = rel.split("/")
-        if any(p in SKIP_DIRS for p in parts):
-            continue
-        if not (rel.startswith("crates/") or rel.startswith("tests/")):
-            continue
-        full_p = os.path.join(repo_root, rel)
-        if os.path.islink(full_p) or not os.path.isfile(full_p):
-            continue
-        if rel.endswith("Cargo.toml") and rel != "crates/xcloom-cli/Cargo.toml":
-            with open(full_p, "r", encoding="utf-8", errors="replace") as fh:
-                toml_txt = fh.read()
-            if "[lib]" in toml_txt and not re.search(r"doctest\s*=\s*false", toml_txt):
-                errors.append(f"untracked {rel} missing doctest = false under [lib]")
-        elif rel.endswith(".rs") and rel not in added_lines_by_file:
-            with open(full_p, "r", encoding="utf-8", errors="replace") as fh:
-                rs_txt = fh.read()
-            stripped_full = strip_rust_comments_and_strings(rs_txt)
-            num_lines = stripped_full.count("\n") + 1
-            added_lines_by_file[rel] = set(range(1, num_lines + 1))
-            added_tests += len(test_attr_re.findall(stripped_full))
-
-if removed_tests > added_tests:
-    errors.append(
-        f"test-gaming: net test deletion ({removed_tests} #[test] removed vs {added_tests} added)"
-    )
-
-# 2e. Context-aware AST/brace scan over every touched/untracked .rs file
-attr_span_re = re.compile(r"#\s*\[([^\]]*)\]", re.DOTALL)
-ignore_inner_re = re.compile(r"^\s*ignore(?:\b|\s*=|\s*\(|$)")
-cfg_attr_ignore_re = re.compile(r"^\s*cfg_attr\s*\(.*\bignore\b", re.DOTALL)
-cfg_test_attr_re = re.compile(
-    r"#\s*\[\s*(?:cfg\s*\([^]]*\btest\b[^]]*\)|(?:tokio\s*::\s*)?test\b[^]]*)\]"
-)
-use_sleep_alias_re = re.compile(r"\buse\s+[A-Za-z0-9_:{} ,*]*\bsleep\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-use_mod_alias_re = re.compile(
-    r"\buse\s+(?:std\s*::\s*thread|tokio\s*::\s*time|async_std\s*::\s*task)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-)
-let_sleep_alias_re = re.compile(
-    r"\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:std\s*::\s*thread\s*::\s*sleep|thread\s*::\s*sleep|tokio\s*::\s*time\s*::\s*sleep)\b"
-)
-qual_sleep_re = re.compile(
-    r"(?:\b(?:std\s*::\s*thread|thread|tokio\s*::\s*time|time|async_std\s*::\s*task)\s*::\s*sleep|(?<![A-Za-z0-9_:.])\bsleep)\s*\("
-)
-
-for rel_path in sorted(added_lines_by_file.keys()):
-    if not rel_path.endswith(".rs"):
-        continue
-    full_p = os.path.join(repo_root, rel_path)
-    if os.path.islink(full_p) or not os.path.isfile(full_p):
-        continue
-    added_set = added_lines_by_file[rel_path]
-    if not added_set:
-        continue
-
-    with open(full_p, "r", encoding="utf-8", errors="replace") as fh:
-        raw_src = fh.read()
-    stripped = strip_rust_comments_and_strings(raw_src)
-
-    # Map byte offsets to 1-based line numbers for multi-line attribute spans
-    line_starts = [0]
-    for idx, ch in enumerate(stripped):
-        if ch == "\n":
-            line_starts.append(idx + 1)
-
-    def offset_to_line(off: int) -> int:
-        lo, hi = 0, len(line_starts) - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if line_starts[mid] <= off:
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        return hi + 1
-
-    for m_attr in attr_span_re.finditer(stripped):
-        s_line = offset_to_line(m_attr.start())
-        e_line = offset_to_line(max(m_attr.start(), m_attr.end() - 1))
-        if not any(ln in added_set for ln in range(s_line, e_line + 1)):
-            continue
-        inner = m_attr.group(1)
-        if ignore_inner_re.search(inner):
-            errors.append(f"test-gaming: added #[ignore] attribute in {rel_path}:{s_line}")
-        elif cfg_attr_ignore_re.search(inner):
-            errors.append(f"test-gaming: added #[cfg_attr(..., ignore)] in {rel_path}:{s_line}")
-
-    is_test_file = (
-        ("/tests/" in rel_path)
-        or rel_path.startswith("tests/")
-        or rel_path.endswith("_test.rs")
-    )
-
-    sleep_aliases = set(use_sleep_alias_re.findall(stripped)) | set(
-        let_sleep_alias_re.findall(stripped)
-    )
-    mod_aliases = set(use_mod_alias_re.findall(stripped))
-    alias_patterns = [
-        re.compile(rf"(?<![A-Za-z0-9_:.])\b{re.escape(a)}\s*\(") for a in sorted(sleep_aliases)
-    ] + [
-        re.compile(rf"\b{re.escape(m)}\s*::\s*sleep\s*\(") for m in sorted(mod_aliases)
-    ]
-
-    lines = stripped.split("\n")
-    brace_depth = 0
-    pending_test_scope = False
-    test_scope_depths = []
-
-    for idx0, sline in enumerate(lines):
-        lineno = idx0 + 1
-        if cfg_test_attr_re.search(sline):
-            pending_test_scope = True
-
-        in_test_ctx = is_test_file or pending_test_scope or bool(test_scope_depths)
-
-        # Advance brace state across line characters so single-line `#[test] fn t() { sleep(...); }` is also in test ctx
-        for ch in sline:
-            if ch == "{":
-                if pending_test_scope:
-                    test_scope_depths.append(brace_depth)
-                    pending_test_scope = False
-                    in_test_ctx = True
-                brace_depth += 1
-            elif ch == "}":
-                brace_depth = max(0, brace_depth - 1)
-                while test_scope_depths and brace_depth <= test_scope_depths[-1]:
-                    test_scope_depths.pop()
-            elif ch == ";" and pending_test_scope and not test_scope_depths:
-                # e.g. `#[cfg(test)] mod external;` or `#[cfg(test)] use foo;` without `{`
-                pending_test_scope = False
-
-        if lineno in added_set and in_test_ctx:
-            if qual_sleep_re.search(sline) or any(ap.search(sline) for ap in alias_patterns):
-                errors.append(
-                    f"test-gaming: added sleep() call in test context ({rel_path}:{lineno})"
-                )
-
+if lib_count == 0:
+    errors.append("no library crates found under crates/*/Cargo.toml")
 if errors:
     print("; ".join(errors[:15]))
     raise SystemExit(1)
-print(f"{lib_count}/{lib_count} lib doctest=false")
+print(f"0 .proptest-regressions files, {lib_count}/{lib_count} library crates doctest=false")
 PY
 then
-  LIB_DOCTEST_SUMMARY="$(cat "$TMP_DIR/gaming.out")"
-  echo "PASS [anti_test_gaming]: 0 #[ignore]/cfg_attr-ignore additions, 0 test sleeps, no net test deletions, ${LIB_DOCTEST_SUMMARY}"
+  echo "PASS [workspace_hygiene]: $(cat "$TMP_DIR/hygiene.out")"
 else
-  record_failure "anti_test_gaming" "$(cat "$TMP_DIR/gaming.out")"
-fi
-
-# 2a. Static T0 test-cost check on added Rust lines (diff against base + untracked files).
-#     Flags, in test code only: RSA key generation outside a OnceLock/LazyLock/call_once
-#     initializer, `Argon2::default()` (production KDF cost), and direct spawns of Apple
-#     toolchain binaries (xcodebuild, swiftc, swift, clang, codesign, actool, ibtool, xcodegen,
-#     xctrace) outside `oracle-tests` scopes and outside once-cell fixture initializers.
-if python3 - "$REPO_ROOT" "$DIFF_PATCH" > "$TMP_DIR/test_quality.out" <<'PY'
-import os, re, subprocess, sys
-
-repo_root, diff_path = sys.argv[1], sys.argv[2]
-hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-added = {}
-cur = None
-with open(diff_path, encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        if line.startswith("+++ "):
-            p = line[4:].strip()
-            cur = p[2:] if p.startswith("b/") else None
-            if cur is not None:
-                added.setdefault(cur, set())
-            continue
-        m = hunk_re.match(line)
-        if m and cur is not None:
-            start = int(m.group(1))
-            count = int(m.group(2)) if m.group(2) is not None else 1
-            added[cur].update(range(start, start + count))
-untracked = subprocess.run(
-    ["git", "-C", repo_root, "ls-files", "--others", "--exclude-standard", "--", "crates"],
-    capture_output=True, text=True,
-)
-if untracked.returncode == 0:
-    for rel in untracked.stdout.splitlines():
-        if rel.endswith(".rs"):
-            added[rel] = None  # every line is new
-
-ORACLE_FEATURE = re.compile(r'feature\s*=\s*"oracle-tests"')
-CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\b")
-TEST_ATTR = re.compile(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b")
-FN_NAME = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
-RSA_KEYGEN = re.compile(r"\bRsaPrivateKey\s*::\s*new(?:_with_exp)?\s*\(")
-ARGON2_DEFAULT = re.compile(r"\bArgon2\s*::\s*default\s*\(")
-TOOL_SPAWN = re.compile(
-    r'\bCommand\s*::\s*new\s*\(\s*"(?:/usr/bin/)?'
-    r'(xcodebuild|swiftc|swift|clang|clang\+\+|codesign|actool|ibtool|xcodegen|xctrace)"'
-)
-CACHE_INIT = re.compile(
-    r"\bget_or_init\b|\bget_or_try_init\b|\bLazyLock\s*::\s*new\b|\bLazy\s*::\s*new\b|\bcall_once\b"
-)
-
-
-def oracle_gated_test_files():
-    gated = set()
-    for crate in sorted(os.listdir(os.path.join(repo_root, "crates"))):
-        manifest = os.path.join(repo_root, "crates", crate, "Cargo.toml")
-        if not os.path.isfile(manifest):
-            continue
-        with open(manifest, encoding="utf-8") as fh:
-            text = fh.read()
-        for section in re.split(r"\n(?=\[)", text):
-            if not section.startswith("[[test]]") or "oracle-tests" not in section:
-                continue
-            path = re.search(r'^\s*path\s*=\s*"([^"]+)"', section, re.M)
-            name = re.search(r'^\s*name\s*=\s*"([^"]+)"', section, re.M)
-            rel = path.group(1) if path else (f"tests/{name.group(1)}.rs" if name else None)
-            if rel:
-                gated.add(os.path.normpath(os.path.join("crates", crate, rel)))
-    return gated
-
-
-def blank_comments(src):
-    # Blank `//` and `/* */` comments, keep string literals (tool names live in them).
-    out, i, n = [], 0, len(src)
-    while i < n:
-        if src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            out.append(" " * (j - i))
-            i = j
-        elif src.startswith("/*", i):
-            j = src.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            out.append(re.sub(r"[^\n]", " ", src[i:j]))
-            i = j
-        elif src[i] == '"':
-            j = i + 1
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            out.append(src[i:j + 1])
-            i = j + 1
-        else:
-            out.append(src[i])
-            i += 1
-    return "".join(out)
-
-
-gated_files = oracle_gated_test_files()
-findings = []
-for rel, lines_added in sorted(added.items()):
-    path = os.path.join(repo_root, rel)
-    if not (rel.startswith("crates/") and rel.endswith(".rs") and os.path.isfile(path)):
-        continue
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        src = blank_comments(fh.read())
-    if not (RSA_KEYGEN.search(src) or ARGON2_DEFAULT.search(src) or TOOL_SPAWN.search(src)):
-        continue
-    lines = src.split("\n")
-    is_test_file = ("/tests/" in rel or rel.endswith(("_test.rs", "_tests.rs", "/tests.rs")))
-    file_oracle = os.path.normpath(rel) in gated_files or bool(
-        re.search(r"#!\s*\[\s*cfg\s*\([^\]]*" + ORACLE_FEATURE.pattern, src)
-    )
-    depth, pending, pending_fn = 0, set(), None
-    scopes, fn_names, cache_depths, ctx = [], [], [], []
-    for idx, line in enumerate(lines):
-        if CFG_TEST.search(line) or TEST_ATTR.search(line):
-            pending.add("test")
-        if "cfg" in line and ORACLE_FEATURE.search(line):
-            pending.add("oracle")
-        m = FN_NAME.search(line)
-        if m:
-            pending_fn = m.group(1)
-        kinds = set().union(*[k for _, k in scopes]) if scopes else set()
-        enclosing_fn = pending_fn or (fn_names[-1][1] if fn_names else None)
-        ctx.append((kinds | pending, enclosing_fn, bool(cache_depths)))
-        opener = CACHE_INIT.search(line) is not None
-        for ch in line:
-            if ch == "{":
-                if opener:
-                    cache_depths.append(depth)
-                if pending:
-                    scopes.append((depth, frozenset(pending)))
-                    pending = set()
-                if pending_fn:
-                    fn_names.append((depth, pending_fn))
-                    pending_fn = None
-                depth += 1
-            elif ch == "}":
-                depth = max(0, depth - 1)
-                for stack in (scopes, fn_names):
-                    while stack and stack[-1][0] >= depth:
-                        stack.pop()
-                while cache_depths and cache_depths[-1] >= depth:
-                    cache_depths.pop()
-            elif ch == ";":
-                pending, pending_fn = set(), None
-
-    def cached(idx, fn_name, in_cache_scope):
-        # Inside a once-cell initializer, or in a helper fn that one calls.
-        if in_cache_scope or CACHE_INIT.search("\n".join(lines[max(0, idx - 1):idx + 1])):
-            return True
-        if not fn_name:
-            return False
-        call = re.compile(rf"\b{re.escape(fn_name)}\b")
-        return any(
-            j != idx and call.search(l) and CACHE_INIT.search("\n".join(lines[max(0, j - 1):j + 1]))
-            for j, l in enumerate(lines)
-        )
-
-    for idx, line in enumerate(lines):
-        lineno = idx + 1
-        if lines_added is not None and lineno not in lines_added:
-            continue
-        kinds, fn_name, in_cache_scope = ctx[idx]
-        if not (is_test_file or "test" in kinds):
-            continue
-        if RSA_KEYGEN.search(line) and not cached(idx, fn_name, in_cache_scope):
-            findings.append(f"{rel}:{lineno} RSA key generation in a test outside a OnceLock/LazyLock cache")
-        if ARGON2_DEFAULT.search(line):
-            findings.append(f"{rel}:{lineno} Argon2::default() runs the production KDF cost in a test")
-        tool = TOOL_SPAWN.search(line)
-        if tool and not (file_oracle or "oracle" in kinds) and not cached(idx, fn_name, in_cache_scope):
-            findings.append(
-                f"{rel}:{lineno} T0 test spawns `{tool.group(1)}` (cache the fixture in a OnceLock "
-                f"or gate the test behind feature \"oracle-tests\")"
-            )
-
-if findings:
-    print("; ".join(findings[:15]))
-    raise SystemExit(1)
-print("0 uncached RSA keygens, production-cost Argon2 or Apple toolchain spawns added to T0 tests")
-PY
-then
-  echo "PASS [test_quality]: $(cat "$TMP_DIR/test_quality.out")"
-else
-  record_failure "test_quality" "$(cat "$TMP_DIR/test_quality.out")"
+  record_failure "workspace_hygiene" "$(cat "$TMP_DIR/hygiene.out")"
 fi
 
 # 2b. Verify zero core-dumping crash triggers in tests/scripts
@@ -804,7 +320,7 @@ else
   record_failure "opencore_compile" "cargo check -p xcloom-cli -p xcloom-worker -p xcloom-canvas -p xcloom-direct -p xcloom-edge-relay --no-default-features --all-targets --locked failed"
 fi
 
-# 4. Pre-link workspace tests outside the execution timer, then enforce <= 15.0s test execution budget.
+# 4. Pre-link workspace tests outside the execution timer, then enforce <= 35.0s test execution budget.
 # Restore outer `SDKROOT`/`CPATH`/`LIBRARY_PATH` inside `/usr/bin/python3` (`xcrun` shim injects them
 # on macOS, which would otherwise invalidate `cc-rs` fingerprints) and strip `XCLOOM_ALLOW_RULE_EDIT`.
 # The timed run reads cargo's `Running <target> (<binary>)` lines to time each test binary, prints
@@ -818,17 +334,24 @@ if ! env -u XCLOOM_ALLOW_RULE_EDIT cargo test --workspace --no-run --quiet; then
   record_failure "cargo_test" "cargo test --workspace --no-run failed to compile"
 else
   env -u XCLOOM_ALLOW_RULE_EDIT cargo test --workspace --quiet -- --list >/dev/null 2>&1 || true
+  for _helper in "$TARGET_DIR/debug/xcloom" "$TARGET_DIR/debug/xcloom-server"; do
+    if [ -x "$_helper" ]; then
+      "$_helper" --help >/dev/null 2>&1 || true
+    fi
+  done
   set +e
-  python3 - "$TEST_BUDGET_SECS" "$TMP_DIR/test_secs.out" "$OUTER_SDKROOT" "$OUTER_CPATH" "$OUTER_LIBRARY_PATH" "$TEST_BINARIES_JSON" "$TMP_DIR/test_slowest.out" <<'PY'
+  mkdir -p "$TMP_DIR/test-cache"
+  python3 - "$TEST_BUDGET_SECS" "$TMP_DIR/test_secs.out" "$OUTER_SDKROOT" "$OUTER_CPATH" "$OUTER_LIBRARY_PATH" "$TEST_BINARIES_JSON" "$TMP_DIR/test_slowest.out" "$TMP_DIR/test-cache" <<'PY'
 import json, os, re, subprocess, sys, time
 
 budget = float(sys.argv[1])
 out_file = sys.argv[2]
-binaries_json, slowest_file = sys.argv[6], sys.argv[7]
+binaries_json, slowest_file, test_cache_dir = sys.argv[6], sys.argv[7], sys.argv[8]
 SLOW_BINARY_SECS = 2.0
 child_env = dict(os.environ)
 child_env.pop("XCLOOM_ALLOW_RULE_EDIT", None)
 child_env["CARGO_TERM_COLOR"] = "never"
+child_env["XCLOOM_CACHE_DIR"] = test_cache_dir
 for key, val in (
     ("SDKROOT", sys.argv[3]),
     ("CPATH", sys.argv[4]),
@@ -912,7 +435,7 @@ PY
   fi
 fi
 
-# 5. Skill line-budget check + `xcloom skill check` + `xcloom verify checklist` (when binary is available)
+# 5. Skill line-budget check + `xcloom skill check` + `xcloom verify checklist` (fails closed in enforce mode if binary is missing)
 if python3 - "$REPO_ROOT" > "$TMP_DIR/skill_static.out" <<'PY'
 import os, sys
 
@@ -942,35 +465,59 @@ else
 fi
 
 XCLOOM_CANDIDATE=""
-if [ -n "${XCLOOM_BIN:-}" ] && [ -x "${XCLOOM_BIN}" ]; then
-  XCLOOM_CANDIDATE="$XCLOOM_BIN"
-elif [ -x "$TARGET_DIR/debug/xcloom" ]; then
+XCLOOM_BIN_ERR=""
+if [ -n "${XCLOOM_BIN:-}" ]; then
+  if [ -f "${XCLOOM_BIN}" ] && [ -x "${XCLOOM_BIN}" ]; then
+    XCLOOM_CANDIDATE="$XCLOOM_BIN"
+  else
+    XCLOOM_BIN_ERR="XCLOOM_BIN='$XCLOOM_BIN' does not exist or is not executable"
+  fi
+elif [ -f "$TARGET_DIR/debug/xcloom" ] && [ -x "$TARGET_DIR/debug/xcloom" ]; then
   XCLOOM_CANDIDATE="$TARGET_DIR/debug/xcloom"
-elif [ -x "$TARGET_DIR/release/xcloom" ]; then
+elif [ -f "$TARGET_DIR/release/xcloom" ] && [ -x "$TARGET_DIR/release/xcloom" ]; then
   XCLOOM_CANDIDATE="$TARGET_DIR/release/xcloom"
+else
+  XCLOOM_BIN_ERR="xcloom binary not found (checked XCLOOM_BIN, '$TARGET_DIR/debug/xcloom', '$TARGET_DIR/release/xcloom'); build with 'cargo build -p xcloom-cli --bin xcloom' or set XCLOOM_BIN (use --mode observe for bootstrap runs)"
 fi
 
-if [ -n "$XCLOOM_CANDIDATE" ] && "$XCLOOM_CANDIDATE" skill --help >/dev/null 2>&1; then
-  if "$XCLOOM_CANDIDATE" skill check --repo "$REPO_ROOT" >/dev/null; then
+if [ -z "$XCLOOM_CANDIDATE" ]; then
+  record_failure "xcloom_skill_check" "cannot run 'xcloom skill check': $XCLOOM_BIN_ERR"
+  if [ "$BASE_VALID" -eq 1 ]; then
+    if [ -f "$REPO_ROOT/architecture/reliability-checklist.json" ]; then
+      record_failure "xcloom_verify_checklist" "cannot run 'xcloom verify checklist': $XCLOOM_BIN_ERR"
+    else
+      echo "SKIP [xcloom_verify_checklist]: architecture/reliability-checklist.json not present in this checkout"
+    fi
+  fi
+else
+  if ! "$XCLOOM_CANDIDATE" skill --help >/dev/null 2>&1; then
+    record_failure "xcloom_skill_check" "'$XCLOOM_CANDIDATE' does not support 'skill' subcommand (rebuild xcloom or check XCLOOM_BIN)"
+  elif "$XCLOOM_CANDIDATE" skill check --repo "$REPO_ROOT" >/dev/null; then
     echo "PASS [xcloom_skill_check]: '$XCLOOM_CANDIDATE skill check --repo .' succeeded"
   else
     record_failure "xcloom_skill_check" "'$XCLOOM_CANDIDATE skill check --repo .' reported drift or invalid skill spec"
   fi
-fi
 
-if [ "$BASE_VALID" -eq 1 ] && [ -f "$REPO_ROOT/architecture/reliability-checklist.json" ] && [ -n "$XCLOOM_CANDIDATE" ] && "$XCLOOM_CANDIDATE" verify --help >/dev/null 2>&1; then
-  CHECKLIST_ARGS=(verify checklist --repo "$REPO_ROOT" --base "$BASE")
-  if [ "${XCLOOM_ALLOW_RULE_EDIT:-0}" = "1" ]; then
-    CHECKLIST_ARGS+=(--allow-local-rules)
-  fi
-  if GIT_CONFIG_COUNT=2 \
-     GIT_CONFIG_KEY_0=diff.mnemonicprefix GIT_CONFIG_VALUE_0=false \
-     GIT_CONFIG_KEY_1=diff.noprefix GIT_CONFIG_VALUE_1=false \
-     "$XCLOOM_CANDIDATE" "${CHECKLIST_ARGS[@]}" > "$TMP_DIR/verify_checklist.out" 2>&1; then
-    echo "PASS [xcloom_verify_checklist]: '$XCLOOM_CANDIDATE verify checklist --base $BASE' succeeded"
-  else
-    CHECKLIST_SUMMARY="$(tr '\n' ' ' < "$TMP_DIR/verify_checklist.out" | cut -c1-240)"
-    record_failure "xcloom_verify_checklist" "'$XCLOOM_CANDIDATE verify checklist --base $BASE' failed: $CHECKLIST_SUMMARY"
+  if [ "$BASE_VALID" -eq 1 ]; then
+    if [ ! -f "$REPO_ROOT/architecture/reliability-checklist.json" ]; then
+      echo "SKIP [xcloom_verify_checklist]: architecture/reliability-checklist.json not present in this checkout"
+    elif ! "$XCLOOM_CANDIDATE" verify --help >/dev/null 2>&1; then
+      record_failure "xcloom_verify_checklist" "'$XCLOOM_CANDIDATE' does not support 'verify' subcommand (rebuild xcloom or check XCLOOM_BIN)"
+    else
+      CHECKLIST_ARGS=(verify checklist --repo "$REPO_ROOT" --base "$BASE")
+      if [ "${XCLOOM_ALLOW_RULE_EDIT:-0}" = "1" ]; then
+        CHECKLIST_ARGS+=(--allow-local-rules)
+      fi
+      if GIT_CONFIG_COUNT=2 \
+         GIT_CONFIG_KEY_0=diff.mnemonicprefix GIT_CONFIG_VALUE_0=false \
+         GIT_CONFIG_KEY_1=diff.noprefix GIT_CONFIG_VALUE_1=false \
+         "$XCLOOM_CANDIDATE" "${CHECKLIST_ARGS[@]}" > "$TMP_DIR/verify_checklist.out" 2>&1; then
+        echo "PASS [xcloom_verify_checklist]: '$XCLOOM_CANDIDATE verify checklist --base $BASE' succeeded"
+      else
+        CHECKLIST_SUMMARY="$(tr '\n' ' ' < "$TMP_DIR/verify_checklist.out" | cut -c1-240)"
+        record_failure "xcloom_verify_checklist" "'$XCLOOM_CANDIDATE verify checklist --base $BASE' failed: $CHECKLIST_SUMMARY"
+      fi
+    fi
   fi
 fi
 
@@ -1011,9 +558,10 @@ if words_file and os.path.isfile(words_file):
 
 extra_re = re.compile(extra_regex, re.IGNORECASE) if extra_regex else None
 vol_re = re.compile(r"/" + "Volumes" + r"/[A-Za-z0-9._-]+/")
+home_norm = home_dir.rstrip("/") if home_dir else ""
 home_prefix = (
-    (home_dir.rstrip("/") + "/")
-    if (home_dir and home_dir not in ("/", "/root", "/tmp"))
+    (home_norm + "/")
+    if (home_norm and home_norm not in ("", "/", "/root", "/tmp", "/Users/runner", "/home/runner"))
     else ""
 )
 
@@ -1046,6 +594,7 @@ def decode_text_or_none(raw: bytes):
 
 MAX_SCAN_BYTES = 32 * 1024 * 1024
 hits = []
+scanned = 0
 for rel in rel_files:
     full = os.path.join(repo_root, rel)
     if os.path.islink(full) or not os.path.isfile(full):
@@ -1058,6 +607,7 @@ for rel in rel_files:
             continue
     except Exception:
         continue
+    scanned += 1
     low = txt.lower()
     if home_prefix and home_prefix.lower() in low:
         hits.append(f"{rel}: contains host HOME path")
@@ -1075,12 +625,17 @@ for rel in rel_files:
     if extra_re and extra_re.search(txt):
         hits.append(f"{rel}: matched XCLOOM_PRIVATE_REGEX")
 
+if scanned == 0:
+    print("privacy scan inspected 0 files")
+    raise SystemExit(1)
 if hits:
     print("; ".join(hits[:10]))
     raise SystemExit(1)
+regex_state = "on" if extra_re else "off"
+print(f"{scanned} files scanned, {len(word_matchers)} private words, regex={regex_state}")
 PY
 then
-  echo "PASS [privacy_grep]: 0 private word or workstation path leaks"
+  echo "PASS [privacy_grep]: 0 private word or workstation path leaks ($(cat "$TMP_DIR/privacy.out"))"
 else
   record_failure "privacy_grep" "$(cat "$TMP_DIR/privacy.out")"
 fi

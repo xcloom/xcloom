@@ -9,6 +9,8 @@
 //! - Generic signature headers & normalized requirements (`TargetTypeGenericContextDescriptorHeader`)
 //!   inside `Mn`, catching generic parameter and protocol/same-type constraint changes.
 //! - Protocol conformances (`_$s...Mc`) newly attached to existing types.
+//! - Underlying types of opaque result types (`_$s...QOMQ`, [`opaque`]), which callers in
+//!   unchanged files keep reading from the baseline.
 //!
 //! Fails closed (`needs_full_ota`) whenever reflection metadata or reflection names are disabled
 //! (`-disable-reflection-metadata` / `-disable-reflection-names`) or any symbolic type reference
@@ -21,20 +23,121 @@ use object::{
     Architecture, Endianness, Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationFlags,
     RelocationTarget, SectionIndex, SymbolIndex, SymbolSection,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::path::Path;
 
+#[path = "hot_layout_opaque.rs"]
+mod opaque;
+pub use opaque::{OpaqueSubstitutions, OpaqueTypeAbi};
+
+#[path = "hot_layout_overlay.rs"]
+mod overlay;
+pub(crate) use overlay::verify_patch_objects_against_baselines_with_overlay;
+pub use overlay::{
+    check_module_presence_in_baseline, extract_new_abi_overlay, merge_overlay_into_baseline,
+    AcceptedPatchAbiOverlay,
+};
+
+/// Upper bound on Mach-O binary size read for ABI verification (1 GiB).
+const MAX_MACHO_ABI_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub(super) fn read_bounded_macho_bytes(path: &Path) -> Result<Vec<u8>> {
+    use xcloom_core::fs_safe::{read_bounded_regular_bytes, BoundedReadError};
+    match read_bounded_regular_bytes(path, MAX_MACHO_ABI_BYTES, None) {
+        Ok(bytes) => Ok(bytes),
+        Err(BoundedReadError::Symlink) => {
+            let canon = std::fs::canonicalize(path)
+                .with_context(|| format!("resolving Mach-O symlink {}", path.display()))?;
+            read_bounded_regular_bytes(&canon, MAX_MACHO_ABI_BYTES, None)
+                .map_err(|e| e.into_anyhow("Mach-O binary", path, None, None))
+        }
+        Err(err) => Err(err.into_anyhow("Mach-O binary", path, None, None)),
+    }
+}
+
+/// Extract the Swift module name from a mangled Swift symbol (`_$s<len><Module>...`).
+pub(super) fn extract_swift_mangled_module(sym: &str) -> Option<&str> {
+    let rest = sym.strip_prefix("_$s")?;
+    let digit_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return None;
+    }
+    let len: usize = rest.get(..digit_end)?.parse().ok()?;
+    if len == 0 {
+        return None;
+    }
+    let end = digit_end.checked_add(len)?;
+    rest.get(digit_end..end)
+}
+
+/// Detect a nominal/protocol type-kind swap (`struct` <-> `class`/`actor` <-> `enum` <-> `protocol`)
+/// where Swift changes the mangled type suffix (`V`/`C`/`O` for nominal types, bare stem for
+/// protocols) so the patched type would otherwise appear brand-new.
+fn find_swapped_type_kind_in_baseline(
+    mangled_base: &str,
+    patch_kind: DescriptorKind,
+    baseline: &SwiftBinaryAbi,
+) -> Option<String> {
+    if !mangled_base.starts_with("_$s") || mangled_base.len() <= 4 {
+        return None;
+    }
+    match patch_kind {
+        DescriptorKind::Nominal => {
+            let last = *mangled_base.as_bytes().last()?;
+            if !matches!(last, b'V' | b'C' | b'O') {
+                return None;
+            }
+            let stem = &mangled_base[..mangled_base.len() - 1];
+            for &other in b"VCO" {
+                if other == last {
+                    continue;
+                }
+                let cand = format!("{stem}{}", other as char);
+                if baseline
+                    .types
+                    .get(&cand)
+                    .is_some_and(|b| b.descriptor_kind == DescriptorKind::Nominal)
+                {
+                    return Some(cand);
+                }
+            }
+            if baseline
+                .types
+                .get(stem)
+                .is_some_and(|b| b.descriptor_kind == DescriptorKind::Protocol)
+            {
+                return Some(stem.to_string());
+            }
+            None
+        }
+        DescriptorKind::Protocol => {
+            for &other in b"VCO" {
+                let cand = format!("{mangled_base}{}", other as char);
+                if baseline
+                    .types
+                    .get(&cand)
+                    .is_some_and(|b| b.descriptor_kind == DescriptorKind::Nominal)
+                {
+                    return Some(cand);
+                }
+            }
+            None
+        }
+    }
+}
+
 /// One normalized field or enum case from `__TEXT,__swift5_fieldmd`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwiftFieldRecordAbi {
     pub name: String,
     pub flags: u32,
     pub mangled_type: String,
 }
 
-/// One normalized generic requirement from a `TypeContextDescriptor` (`Mn`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One normalized generic requirement from a `TypeContextDescriptor` (`Mn`) or
+/// `ProtocolDescriptor` (`Mp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwiftGenericRequirementAbi {
     pub flags: u32,
     pub param: String,
@@ -42,7 +145,7 @@ pub struct SwiftGenericRequirementAbi {
 }
 
 /// Extracted compiler ABI fingerprint for one Swift nominal type (`Mn`) or protocol (`Mp`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwiftTypeAbi {
     /// Canonical mangled type base (e.g. `_$s4Demo6MyViewV`, without `Mn`/`MF`/`Mp` suffix).
     pub mangled_base: String,
@@ -57,9 +160,19 @@ pub struct SwiftTypeAbi {
     pub generic_params: Vec<u8>,
     pub generic_requirements: Vec<SwiftGenericRequirementAbi>,
     pub conformances: BTreeSet<String>,
+    /// Protocol descriptor (`Mp`) header flags, `(num_requirements_in_signature, num_requirements)`,
+    /// space-separated ordered `AssociatedTypeNames`, and ordered `TargetProtocolRequirement` flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_flags: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_req_counts: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_type_names: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocol_requirement_flags: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DescriptorKind {
     Nominal,
     Protocol,
@@ -77,6 +190,11 @@ pub struct SwiftBinaryAbi {
     /// baseline conformances).
     pub unresolved_conformances: BTreeSet<String>,
     pub has_fieldmd_section: bool,
+    /// Underlying types of every opaque result type (`_$s...QOMQ`), keyed by declaration.
+    pub opaque_types: BTreeMap<String, OpaqueTypeAbi>,
+    /// Swift module names that define at least one nominal type (`Mn`), protocol (`Mp`), or
+    /// opaque-result (`QOMQ`) descriptor in this image.
+    pub defined_swift_modules: BTreeSet<String>,
 }
 
 /// A concrete ABI/layout incompatibility requiring a Full OTA rebuild.
@@ -103,6 +221,12 @@ pub enum BinaryLayoutChange {
         conformance: String,
     },
     UnverifiableReflectionMetadata {
+        mangled_base: String,
+        detail: String,
+    },
+    /// The concrete type behind a declaration's `some P` result changed; `mangled_base` names the
+    /// declaration.
+    OpaqueUnderlyingTypeChanged {
         mangled_base: String,
         detail: String,
     },
@@ -146,6 +270,13 @@ impl std::fmt::Display for BinaryLayoutChange {
             } => write!(
                 f,
                 "{mangled_base}: unverifiable Swift reflection metadata ({detail})"
+            ),
+            Self::OpaqueUnderlyingTypeChanged {
+                mangled_base,
+                detail,
+            } => write!(
+                f,
+                "{mangled_base}: underlying type of the opaque result type changed ({detail}); baseline code the patch does not replace would keep the old type's metadata"
             ),
         }
     }
@@ -1053,7 +1184,14 @@ pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
         conformances_by_owner: BTreeMap::new(),
         unresolved_conformances: BTreeSet::new(),
         has_fieldmd_section: view.find_section("__TEXT", "__swift5_fieldmd").is_some(),
+        opaque_types: opaque::collect(&view),
+        defined_swift_modules: BTreeSet::new(),
     };
+    for decl in abi.opaque_types.keys() {
+        if let Some(mod_name) = extract_swift_mangled_module(decl) {
+            abi.defined_swift_modules.insert(mod_name.to_string());
+        }
+    }
 
     // 1. Collect all `Mn` (nominal type) and `Mp` (protocol) descriptors and their address-ordered
     //    `Tq` method / witness descriptors in the same section.
@@ -1130,12 +1268,31 @@ pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
                 .map(|(_, name)| name.clone())
                 .collect();
 
-            let parsed_generic = if kind == DescriptorKind::Nominal {
-                parse_nominal_generic_signature(&view, sidx, start_off)?
+            let (parsed_generic, parsed_proto) = if kind == DescriptorKind::Nominal {
+                (
+                    parse_nominal_generic_signature(&view, sidx, start_off)?,
+                    None,
+                )
             } else {
-                ParsedGenericSignature::default()
+                let proto = parse_protocol_descriptor(&view, sidx, start_off)?;
+                (
+                    ParsedGenericSignature {
+                        header: None,
+                        params: Vec::new(),
+                        requirements: proto.requirements,
+                    },
+                    Some((
+                        proto.flags,
+                        proto.req_counts,
+                        proto.associated_type_names,
+                        proto.requirement_flags,
+                    )),
+                )
             };
 
+            if let Some(mod_name) = extract_swift_mangled_module(base) {
+                abi.defined_swift_modules.insert(mod_name.to_string());
+            }
             let entry = abi
                 .types
                 .entry(base.clone())
@@ -1152,11 +1309,21 @@ pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
                     generic_params: Vec::new(),
                     generic_requirements: Vec::new(),
                     conformances: BTreeSet::new(),
+                    protocol_flags: None,
+                    protocol_req_counts: None,
+                    associated_type_names: None,
+                    protocol_requirement_flags: Vec::new(),
                 });
             entry.ordered_tq_methods = ordered_tqs;
             entry.generic_header = parsed_generic.header;
             entry.generic_params = parsed_generic.params;
             entry.generic_requirements = parsed_generic.requirements;
+            if let Some((flags, req_counts, assoc_names, req_flags)) = parsed_proto {
+                entry.protocol_flags = Some(flags);
+                entry.protocol_req_counts = Some(req_counts);
+                entry.associated_type_names = assoc_names;
+                entry.protocol_requirement_flags = req_flags;
+            }
         }
     }
 
@@ -1233,6 +1400,10 @@ pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
                 generic_params: Vec::new(),
                 generic_requirements: Vec::new(),
                 conformances: BTreeSet::new(),
+                protocol_flags: None,
+                protocol_req_counts: None,
+                associated_type_names: None,
+                protocol_requirement_flags: Vec::new(),
             });
         entry.has_field_descriptor = true;
         entry.field_kind = Some(field_kind);
@@ -1370,7 +1541,85 @@ fn parse_nominal_generic_signature(
     let reqs_off = params_off
         .checked_add(padded_params)
         .ok_or_else(|| anyhow!("generic requirements offset overflow"))?;
+    let reqs = parse_generic_requirements_at(view, sidx, reqs_off, num_reqs as usize)?;
+
+    Ok(ParsedGenericSignature {
+        header: Some((num_params, num_reqs, num_key, num_extra)),
+        params,
+        requirements: reqs,
+    })
+}
+
+struct ParsedProtocolDescriptor {
+    flags: u32,
+    req_counts: (u32, u32),
+    associated_type_names: Option<String>,
+    requirements: Vec<SwiftGenericRequirementAbi>,
+    requirement_flags: Vec<u32>,
+}
+
+/// Parse `TargetProtocolDescriptor` (`Mp`):
+/// `+0 Flags`, `+4 Parent`, `+8 Name`, `+12 NumRequirementsInSignature`, `+16 NumRequirements`,
+/// `+20 AssociatedTypeNames` (relative cstr), followed by `NumRequirementsInSignature` 12-byte
+/// `TargetGenericRequirementDescriptor` entries (inheritance + `associatedtype` constraints),
+/// followed by `NumRequirements` 8-byte `TargetProtocolRequirement` entries.
+fn parse_protocol_descriptor(
+    view: &MachoAbiView<'_>,
+    sidx: SectionIndex,
+    mp_off: usize,
+) -> Result<ParsedProtocolDescriptor> {
+    let sec = view
+        .sections
+        .get(&sidx)
+        .ok_or_else(|| anyhow!("missing protocol descriptor section"))?;
+    let trailing_off = mp_off
+        .checked_add(24)
+        .ok_or_else(|| anyhow!("TargetProtocolDescriptor offset overflow at +{mp_off}"))?;
+    if trailing_off > sec.data.len() {
+        bail!("truncated TargetProtocolDescriptor at +{mp_off}");
+    }
+    let flags = read_u32_le(sec.data, mp_off)?;
+    let num_reqs_in_sig = read_u32_le(sec.data, mp_off + 12)?;
+    let num_reqs = read_u32_le(sec.data, mp_off + 16)?;
+    let associated_type_names = view.resolve_cstr_ptr(sidx, mp_off + 20)?;
+
+    let requirements =
+        parse_generic_requirements_at(view, sidx, trailing_off, num_reqs_in_sig as usize)?;
+    let proto_reqs_off = (num_reqs_in_sig as usize)
+        .checked_mul(12)
+        .and_then(|d| trailing_off.checked_add(d))
+        .ok_or_else(|| anyhow!("protocol requirements table offset overflow at +{mp_off}"))?;
     let num_reqs_usize = num_reqs as usize;
+    let max_proto_reqs = sec.data.len().saturating_sub(proto_reqs_off) / 8;
+    if num_reqs_usize > max_proto_reqs {
+        bail!(
+            "truncated TargetProtocolRequirement table at +{proto_reqs_off}: count={num_reqs_usize} exceeds capacity ({max_proto_reqs})"
+        );
+    }
+    let mut requirement_flags = Vec::with_capacity(num_reqs_usize);
+    for i in 0..num_reqs_usize {
+        let roff = proto_reqs_off + i * 8;
+        requirement_flags.push(read_u32_le(sec.data, roff)?);
+    }
+    Ok(ParsedProtocolDescriptor {
+        flags,
+        req_counts: (num_reqs_in_sig, num_reqs),
+        associated_type_names,
+        requirements,
+        requirement_flags,
+    })
+}
+
+fn parse_generic_requirements_at(
+    view: &MachoAbiView<'_>,
+    sidx: SectionIndex,
+    reqs_off: usize,
+    num_reqs_usize: usize,
+) -> Result<Vec<SwiftGenericRequirementAbi>> {
+    let sec = view
+        .sections
+        .get(&sidx)
+        .ok_or_else(|| anyhow!("missing descriptor section"))?;
     let max_reqs = sec.data.len().saturating_sub(reqs_off) / 12;
     if num_reqs_usize > max_reqs {
         bail!("truncated generic requirements at +{reqs_off}: count={num_reqs_usize} exceeds capacity ({max_reqs})");
@@ -1437,12 +1686,7 @@ fn parse_nominal_generic_signature(
             content,
         });
     }
-
-    Ok(ParsedGenericSignature {
-        header: Some((num_params, num_reqs, num_key, num_extra)),
-        params,
-        requirements: reqs,
-    })
+    Ok(reqs)
 }
 
 /// Compare compiled patch `.o` ABI snapshots against the running app's baseline executable ABI.
@@ -1450,7 +1694,8 @@ fn parse_nominal_generic_signature(
 /// New types absent from `baseline` are allowed (hot-patch supports adding new types).
 /// Any existing type whose stored fields, enum cases, kind/superclass, ordered `Tq` vtable/witness
 /// slots, generic signature/constraints, or reflection metadata availability changed produces a
-/// fail-closed [`BinaryLayoutChange`].
+/// fail-closed [`BinaryLayoutChange`], and so does an existing declaration whose opaque result
+/// type now has a different underlying type.
 pub fn diff_swift_binary_abi(
     baseline: &SwiftBinaryAbi,
     patch_objs: &[SwiftBinaryAbi],
@@ -1460,6 +1705,7 @@ pub fn diff_swift_binary_abi(
     let any_patch_conformances = patch_objs
         .iter()
         .any(|p| !p.conformances_by_owner.is_empty() || !p.unresolved_conformances.is_empty());
+    let any_patch_opaque = patch_objs.iter().any(|p| !p.opaque_types.is_empty());
     let any_patch_nominal = patch_objs.iter().any(|p| {
         p.types
             .values()
@@ -1476,7 +1722,13 @@ pub fn diff_swift_binary_abi(
         });
         return changes;
     }
-    if (any_patch_types || any_patch_conformances) && baseline.types.is_empty() {
+    // A target of free functions has opaque descriptors and no type descriptors; only a baseline
+    // with neither has lost its symbol table.
+    let baseline_stripped = baseline.types.is_empty()
+        && (any_patch_types
+            || any_patch_conformances
+            || (any_patch_opaque && baseline.opaque_types.is_empty()));
+    if baseline_stripped {
         changes.push(BinaryLayoutChange::UnverifiableReflectionMetadata {
             mangled_base: "<baseline>".into(),
             detail: "baseline executable contains no readable Swift type descriptors (symbol table stripped?)".into(),
@@ -1502,17 +1754,26 @@ pub fn diff_swift_binary_abi(
     for patch in patch_objs {
         for (mangled_base, p_ty) in &patch.types {
             let Some(b_ty) = baseline.types.get(mangled_base) else {
-                // Brand-new type added in this hot patch: allowed.
+                if let Some(prev_base) =
+                    find_swapped_type_kind_in_baseline(mangled_base, p_ty.descriptor_kind, baseline)
+                {
+                    changes.push(BinaryLayoutChange::KindOrSuperclassChanged {
+                        mangled_base: mangled_base.clone(),
+                        detail: format!("type kind changed from '{prev_base}' to '{mangled_base}'"),
+                    });
+                }
                 continue;
             };
 
             // Fail closed if reflection metadata or reflection names are missing on EITHER side
-            // for an existing nominal type (even if both baseline and patch disabled reflection).
+            // for an existing nominal type (covers both `-disable-reflection-metadata` and
+            // `@objc enum`, which emits no `__swift5_fieldmd` descriptor so raw-value edits cannot
+            // be proven ABI-compatible from Swift reflection metadata alone).
             if b_ty.descriptor_kind == DescriptorKind::Nominal {
                 if !b_ty.has_field_descriptor || !p_ty.has_field_descriptor {
                     changes.push(BinaryLayoutChange::UnverifiableReflectionMetadata {
                         mangled_base: mangled_base.clone(),
-                        detail: "missing __swift5_fieldmd descriptor for nominal type (is -disable-reflection-metadata enabled?)".into(),
+                        detail: "missing __swift5_fieldmd descriptor for nominal type (@objc enum raw values are not stored in reflection metadata, or -disable-reflection-metadata enabled)".into(),
                     });
                     continue;
                 }
@@ -1523,6 +1784,23 @@ pub fn diff_swift_binary_abi(
                     });
                     continue;
                 }
+            } else if b_ty.protocol_flags != p_ty.protocol_flags
+                || b_ty.protocol_req_counts != p_ty.protocol_req_counts
+                || b_ty.associated_type_names != p_ty.associated_type_names
+                || b_ty.protocol_requirement_flags != p_ty.protocol_requirement_flags
+            {
+                changes.push(BinaryLayoutChange::VtableOrderOrMethodsChanged {
+                    mangled_base: mangled_base.clone(),
+                    detail: format!(
+                        "protocol descriptor changed: counts {:?} -> {:?}, associated_types {:?} -> {:?}, req_flags {} -> {}",
+                        b_ty.protocol_req_counts,
+                        p_ty.protocol_req_counts,
+                        b_ty.associated_type_names,
+                        p_ty.associated_type_names,
+                        b_ty.protocol_requirement_flags.len(),
+                        p_ty.protocol_requirement_flags.len(),
+                    ),
+                });
             }
 
             if b_ty.field_kind != p_ty.field_kind || b_ty.superclass != p_ty.superclass {
@@ -1600,37 +1878,48 @@ pub fn diff_swift_binary_abi(
                 });
             }
         }
+        opaque::diff(&baseline.opaque_types, &patch.opaque_types, &mut changes);
     }
     changes
 }
 
-/// Resolve the baseline main Mach-O binary path inside an `.app` bundle (iOS flat bundle or macOS
-/// `Contents/MacOS/<exe>` bundle) using `Info.plist`'s `CFBundleExecutable`.
+/// Resolve the active Swift code image inside an `.app` bundle via `observe_app_layout`.
 pub fn resolve_app_bundle_executable(app_bundle: &Path) -> Option<std::path::PathBuf> {
-    let flat_plist = app_bundle.join("Info.plist");
-    let macos_plist = app_bundle.join("Contents").join("Info.plist");
-    let (plist_path, is_macos) = if macos_plist.is_file() {
-        (macos_plist, true)
-    } else if flat_plist.is_file() {
-        (flat_plist, false)
-    } else {
-        return None;
+    xcloom_core::macho::observe_app_layout(app_bundle)
+        .ok()
+        .map(|obs| obs.code_image_path)
+}
+
+/// Resolve the baseline Swift code image for a hot-index target, failing closed on bad companions.
+pub(super) fn resolve_target_baseline_code_image(
+    app_bundle_path: &Path,
+    executable_path: &Path,
+) -> Option<Result<std::path::PathBuf>> {
+    use xcloom_core::macho::{
+        observe_app_layout, observe_executable_code_image, CodeIdentityError,
     };
-    let val = plist::Value::from_file(&plist_path).ok()?;
-    let exe = val
-        .as_dictionary()?
-        .get("CFBundleExecutable")?
-        .as_string()?
-        .trim();
-    if exe.is_empty() || exe.contains('/') || exe.contains("..") {
-        return None;
+    let has_app = !app_bundle_path.as_os_str().is_empty();
+    let has_exe = !executable_path.as_os_str().is_empty();
+    if has_app {
+        let res = match observe_app_layout(app_bundle_path) {
+            Ok(obs) => Ok(obs.code_image_path),
+            Err(e)
+                if has_exe
+                    && matches!(
+                        e.downcast_ref::<CodeIdentityError>(),
+                        Some(CodeIdentityError::MissingInfoPlist(_))
+                    ) =>
+            {
+                observe_executable_code_image(executable_path).map(|o| o.code_image_path)
+            }
+            Err(e) => Err(e),
+        };
+        Some(res)
+    } else if has_exe {
+        Some(observe_executable_code_image(executable_path).map(|o| o.code_image_path))
+    } else {
+        None
     }
-    let path = if is_macos {
-        app_bundle.join("Contents").join("MacOS").join(exe)
-    } else {
-        app_bundle.join(exe)
-    };
-    path.is_file().then_some(path)
 }
 
 /// Verify compiled patch `.o` files against the target's baseline Mach-O executable before linking.
@@ -1639,48 +1928,14 @@ pub fn verify_patch_objects_against_baseline_binary(
     baseline_binary: &Path,
     patch_obj_paths: &[std::path::PathBuf],
 ) -> Vec<BinaryLayoutChange> {
-    let baseline_bytes = match fs::read(baseline_binary) {
-        Ok(b) => b,
-        Err(e) => {
-            return vec![BinaryLayoutChange::UnverifiableReflectionMetadata {
-                mangled_base: baseline_binary.display().to_string(),
-                detail: format!("could not read baseline binary: {e}"),
-            }];
-        }
-    };
-    let baseline_abi = match extract_swift_binary_abi(&baseline_bytes) {
-        Ok(a) => a,
-        Err(e) => {
-            return vec![BinaryLayoutChange::UnverifiableReflectionMetadata {
-                mangled_base: baseline_binary.display().to_string(),
-                detail: format!("could not parse baseline Swift ABI: {e:#}"),
-            }];
-        }
-    };
-
-    let mut patch_abis = Vec::with_capacity(patch_obj_paths.len());
-    for obj_path in patch_obj_paths {
-        let obj_bytes = match fs::read(obj_path) {
-            Ok(b) => b,
-            Err(e) => {
-                return vec![BinaryLayoutChange::UnverifiableReflectionMetadata {
-                    mangled_base: obj_path.display().to_string(),
-                    detail: format!("could not read compiled patch object: {e}"),
-                }];
-            }
-        };
-        match extract_swift_binary_abi(&obj_bytes) {
-            Ok(a) => patch_abis.push(a),
-            Err(e) => {
-                return vec![BinaryLayoutChange::UnverifiableReflectionMetadata {
-                    mangled_base: obj_path.display().to_string(),
-                    detail: format!("could not extract Swift ABI from patch object: {e:#}"),
-                }];
-            }
-        }
-    }
-
-    diff_swift_binary_abi(&baseline_abi, &patch_abis)
+    verify_patch_objects_against_baselines_with_overlay(
+        &[baseline_binary.to_path_buf()],
+        "",
+        false,
+        &AcceptedPatchAbiOverlay::default(),
+        patch_obj_paths,
+    )
+    .0
 }
 
 #[cfg(test)]

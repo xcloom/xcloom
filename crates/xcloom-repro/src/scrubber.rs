@@ -2,9 +2,9 @@
 mod tests;
 
 use anyhow::{bail, Result};
-use hmac::{Hmac, Mac};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use hmac::{Hmac, KeyInit, Mac};
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
@@ -49,10 +49,10 @@ fn hmac_sha256(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 32] {
 }
 
 impl ScrubContext {
-    /// Create a fresh scrubbing context with a 256-bit CSPRNG salt from `OsRng`.
+    /// Create a fresh scrubbing context with a 256-bit CSPRNG salt from `SysRng`.
     pub fn new_random() -> Self {
         let mut salt = [0u8; 32];
-        OsRng.fill_bytes(&mut salt);
+        SysRng.try_fill_bytes(&mut salt).expect("OS CSPRNG failed");
         Self { salt }
     }
 

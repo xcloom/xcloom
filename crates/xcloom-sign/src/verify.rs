@@ -356,7 +356,7 @@ pub(crate) fn verify_sealed_resources(
             if sm.file_type().is_symlink() {
                 bail!("sealed nested code item replaced with symlink: {rel}");
             }
-            let nested_rep = verify_signature_pure(&full_p)
+            let nested_rep = verify_signature_pure_with_enclosing_root(&full_p, Some(bundle_root))
                 .with_context(|| format!("verifying nested code item {rel}"))?;
             let slice_hashes: Vec<Vec<u8>> = nested_rep
                 .slice_cdhashes
@@ -670,6 +670,19 @@ fn verify_macho_code_directory<'a>(
 
 /// Cross-platform pure-Rust cryptographic Mach-O & Apple bundle signature verifier (Linux & macOS).
 pub fn verify_signature_pure(path: &Path) -> Result<SignatureVerifyReport> {
+    verify_signature_pure_with_enclosing_root(path, None)
+}
+
+/// Like [`verify_signature_pure`], but confines relative symlinks inside nested bundles (such as
+/// `Host.app/PlugIns/Ext.appex/Shared.bundle -> ../../Shared.bundle`) to `enclosing_root` when
+/// `path` lies inside `enclosing_root`, matching Apple `codesign --verify --deep --strict`.
+pub(crate) fn verify_signature_pure_with_enclosing_root(
+    path: &Path,
+    enclosing_root: Option<&Path>,
+) -> Result<SignatureVerifyReport> {
+    let confinement_root = enclosing_root
+        .filter(|root| path.starts_with(root))
+        .unwrap_or(path);
     let (seal_root_opt, exec_rel_opt, macho_path, info_bytes, cr_bytes) = if path.is_dir() {
         let validated = validate_bundle_for_codesign(path)?;
         let seal_root = validated.seal_root;
@@ -870,7 +883,12 @@ pub fn verify_signature_pure(path: &Path) -> Result<SignatureVerifyReport> {
                         hash_type.name()
                     );
                 }
-                verify_sealed_resources(path, &seal_root, static_exec_rel.as_deref(), cr_b)?;
+                verify_sealed_resources(
+                    confinement_root,
+                    &seal_root,
+                    static_exec_rel.as_deref(),
+                    cr_b,
+                )?;
 
                 let apple_generic_anchor = req_bytes_opt
                     .as_deref()
@@ -1255,7 +1273,7 @@ pub fn verify_signature_pure(path: &Path) -> Result<SignatureVerifyReport> {
         bail!("no Mach-O code slots verified in {}", macho_path.display());
     }
     if let (Some(seal_root), Some(cr)) = (&seal_root_opt, &cr_bytes) {
-        verify_sealed_resources(path, seal_root, exec_rel_opt.as_deref(), cr)?;
+        verify_sealed_resources(confinement_root, seal_root, exec_rel_opt.as_deref(), cr)?;
     }
     let summary = agg_chain.finish();
 

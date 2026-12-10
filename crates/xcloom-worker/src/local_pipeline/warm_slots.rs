@@ -1058,7 +1058,7 @@ pub struct WarmSlotLease {
     slot_index: usize,
     src_dir: PathBuf,
     derived_data_dir: PathBuf,
-    lock_file: File,
+    lock_file: xcloom_core::fs_safe::LockedFile,
     worktree_path: PathBuf,
     git_head: String,
     affinity_hit: bool,
@@ -1090,14 +1090,8 @@ impl Drop for WarmSlotLease {
             git_head: self.git_head.clone(),
             last_used_unix_s: now_unix_s(),
         };
-        let _ = write_slot_metadata(&mut self.lock_file, &meta);
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.lock_file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        let _ = write_slot_metadata(self.lock_file.file_mut(), &meta);
+        // `self.lock_file: LockedFile` drops immediately after this method and calls `unlock_file`.
     }
 }
 
@@ -1116,37 +1110,6 @@ fn open_slot_lock_file(path: &Path) -> Result<File> {
     opts.open(path)
         .with_context(|| format!("opening warm slot lock {}", path.display()))
 }
-
-#[cfg(unix)]
-fn try_flock_exclusive(file: &File) -> bool {
-    use std::os::unix::io::AsRawFd;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return true;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return false;
-    }
-}
-
-#[cfg(not(unix))]
-fn try_flock_exclusive(_file: &File) -> bool {
-    true
-}
-
-#[cfg(unix)]
-fn unlock_flock(file: &File) {
-    use std::os::unix::io::AsRawFd;
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-    }
-}
-
-#[cfg(not(unix))]
-fn unlock_flock(_file: &File) {}
 
 fn read_slot_metadata_from_file(file: &mut File) -> Option<WarmSlotMetadata> {
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -1209,7 +1172,7 @@ pub fn acquire_warm_slot(
         struct Candidate {
             idx: usize,
             slot_dir: PathBuf,
-            file: File,
+            file: xcloom_core::fs_safe::LockedFile,
             meta: Option<WarmSlotMetadata>,
             tier: u8,
             affinity_hit: bool,
@@ -1221,9 +1184,10 @@ pub fn acquire_warm_slot(
         for idx in 0..max_slots {
             let slot_dir = pool_dir.join(format!("slot-{idx}"));
             let lock_path = slot_dir.join("slot.lock");
-            let mut file = open_slot_lock_file(&lock_path)?;
-            if try_flock_exclusive(&file) {
-                let meta = read_slot_metadata_from_file(&mut file);
+            let file = open_slot_lock_file(&lock_path)?;
+            if let Ok(Some(mut locked)) = xcloom_core::fs_safe::LockedFile::try_lock_exclusive(file)
+            {
+                let meta = read_slot_metadata_from_file(locked.file_mut());
                 let is_warm = slot_dir.join("DerivedData").is_dir();
                 let exact_worktree_match = meta.as_ref().is_some_and(|m| {
                     !m.worktree_path.is_empty() && m.worktree_path == caller_repo_str
@@ -1244,7 +1208,7 @@ pub fn acquire_warm_slot(
                 free.push(Candidate {
                     idx,
                     slot_dir,
-                    file,
+                    file: locked,
                     meta,
                     tier,
                     affinity_hit,
@@ -1272,9 +1236,7 @@ pub fn acquire_warm_slot(
                     .then_with(|| a.idx.cmp(&b.idx))
             });
             let mut winner = free.remove(0);
-            for other in free {
-                unlock_flock(&other.file);
-            }
+            drop(free);
             let src_dir = winner.slot_dir.join("src");
             let derived_data_dir = winner.slot_dir.join("DerivedData");
             fs::create_dir_all(&src_dir)?;
@@ -1285,7 +1247,7 @@ pub fn acquire_warm_slot(
                 git_head: git_head.to_string(),
                 last_used_unix_s: now_unix_s(),
             };
-            write_slot_metadata(&mut winner.file, &meta)?;
+            write_slot_metadata(winner.file.file_mut(), &meta)?;
             return Ok(Some(WarmSlotLease {
                 slot_index: winner.idx,
                 src_dir,
@@ -1354,14 +1316,13 @@ pub fn list_warm_slot_pool_status(pool_dir: &Path, max_slots: usize) -> Vec<Warm
         let meta = read_slot_metadata_path(&lock_path).unwrap_or_default();
         let locked = if lock_path.is_file() {
             match OpenOptions::new().read(true).open(&lock_path) {
-                Ok(f) => {
-                    if try_flock_exclusive(&f) {
-                        unlock_flock(&f);
+                Ok(f) => match xcloom_core::fs_safe::LockedFile::try_lock_exclusive(f) {
+                    Ok(Some(lock)) => {
+                        drop(lock);
                         false
-                    } else {
-                        true
                     }
-                }
+                    Ok(None) | Err(_) => true,
+                },
                 Err(_) => false,
             }
         } else {
@@ -1422,16 +1383,18 @@ pub fn clean_warm_slot_pool(pool_dir: &Path, dry_run: bool) -> WarmSlotCleanOutc
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let lock_path = slot_dir.join("slot.lock");
-        let held_lock = if lock_path.is_file() {
+        let _held_lock = if lock_path.is_file() {
             match open_slot_lock_file(&lock_path) {
-                Ok(f) if try_flock_exclusive(&f) => Some(f),
-                Ok(_) => {
-                    any_skipped = true;
-                    out.skipped_notes.push(format!(
-                        "warm build slot '{slot_name}' is actively locked by another build; skipped"
-                    ));
-                    continue;
-                }
+                Ok(f) => match xcloom_core::fs_safe::LockedFile::try_lock_exclusive(f) {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) | Err(_) => {
+                        any_skipped = true;
+                        out.skipped_notes.push(format!(
+                            "warm build slot '{slot_name}' is actively locked by another build; skipped"
+                        ));
+                        continue;
+                    }
+                },
                 Err(_) => None,
             }
         } else {
@@ -1440,9 +1403,6 @@ pub fn clean_warm_slot_pool(pool_dir: &Path, dry_run: bool) -> WarmSlotCleanOutc
         let sz = dir_bytes_approx(&slot_dir);
         if dry_run || fs::remove_dir_all(&slot_dir).is_ok() {
             out.removed.push((slot_dir, sz));
-        }
-        if let Some(f) = held_lock {
-            unlock_flock(&f);
         }
     }
     if !dry_run && !any_skipped {

@@ -36,29 +36,12 @@ pub fn discover_preseeded_source_packages(
     let mut checkouts: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut artifacts: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
 
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for d in explicit_dirs {
-        if d.is_dir() && !roots.contains(d) {
-            roots.push(d.clone());
-        }
-    }
-    if let Ok(env_dir) = std::env::var("XCLOOM_SPM_SOURCE_PACKAGES_DIR") {
-        let p = PathBuf::from(env_dir.trim());
-        if p.is_dir() && !roots.contains(&p) {
-            roots.push(p);
-        }
-    }
-    for cand in [
-        source_root.join(".build"),
-        source_root.join("SourcePackages"),
-    ] {
-        if cand.is_dir() && !roots.contains(&cand) {
-            roots.push(cand);
-        }
-    }
+    let roots = super::plugins::collect_preseeded_spm_roots(explicit_dirs, source_root);
 
     for root in roots {
-        let chk_dir = if root.join("checkouts").is_dir() {
+        let chk_dir = if fs::symlink_metadata(root.join("checkouts"))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
             root.join("checkouts")
         } else {
             root.clone()
@@ -79,102 +62,22 @@ pub fn discover_preseeded_source_packages(
             }
         }
         let art_dir = root.join("artifacts");
-        if art_dir.is_dir() {
-            index_artifacts_recursive(&art_dir, &art_dir, &mut artifacts);
+        if fs::symlink_metadata(&art_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+            super::plugins::index_artifact_dirs_recursive(
+                &art_dir,
+                &art_dir,
+                "xcframework",
+                0,
+                &mut artifacts,
+            );
         }
     }
 
     (checkouts, artifacts)
 }
 
-fn index_artifacts_recursive(
-    root: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<(String, String), PathBuf>,
-) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if !p.is_dir() {
-            continue;
-        }
-        if p.extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("xcframework"))
-        {
-            if let Ok(rel) = p.strip_prefix(root) {
-                let comps: Vec<String> = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                    .collect();
-                let stem = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if let Some(pkg) = comps.first() {
-                    out.entry((pkg.clone(), stem.clone()))
-                        .or_insert_with(|| p.clone());
-                    if comps.len() >= 2 {
-                        out.entry((pkg.clone(), comps[1].clone()))
-                            .or_insert_with(|| p.clone());
-                    }
-                }
-                out.entry((String::new(), stem))
-                    .or_insert_with(|| p.clone());
-            }
-        } else {
-            index_artifacts_recursive(root, &p, out);
-        }
-    }
-}
-
-pub(super) fn parse_swift_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
-    // Matches e.g. "Apple Swift version 6.4 (swiftlang-...)" or "6.2" or "5.9.1"
-    let s = raw
-        .find("version ")
-        .map(|i| &raw[i + "version ".len()..])
-        .unwrap_or(raw)
-        .trim();
-    let tok = s
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .next()
-        .unwrap_or("");
-    let mut parts = tok.split('.').filter(|p| !p.is_empty());
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let patch: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    Some((major, minor, patch))
-}
-
-/// Select the active manifest file SwiftPM uses for `swift_version`, matching SwiftPM's
-/// `ManifestLoader` precedence:
-/// 1. `Package@swift-<major>.<minor>.<patch>.swift`
-/// 2. `Package@swift-<major>.<minor>.swift`
-/// 3. `Package@swift-<major>.swift`
-/// 4. `Package.swift`
-///
-/// Older minor-version manifests (e.g. `Package@swift-6.0.swift`) are NOT selected on newer Swift
-/// toolchains (e.g. Swift 6.4.2): SwiftPM only matches exact `<M>.<m>.<p>`, `<M>.<m>`, or `<M>`
-/// before falling back to `Package.swift`.
-pub(super) fn select_active_package_swift_file(pkg_dir: &Path, swift_version: &str) -> PathBuf {
-    let default_path = pkg_dir.join("Package.swift");
-    let Some((major, minor, patch)) = parse_swift_version_tuple(swift_version) else {
-        return default_path;
-    };
-    for cand in [
-        pkg_dir.join(format!("Package@swift-{major}.{minor}.{patch}.swift")),
-        pkg_dir.join(format!("Package@swift-{major}.{minor}.swift")),
-        pkg_dir.join(format!("Package@swift-{major}.swift")),
-    ] {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    default_path
-}
+pub(super) use super::dump_package::parse_swift_version_tuple;
+pub(crate) use super::dump_package::select_active_package_swift_file;
 
 fn dump_package_timeout() -> std::time::Duration {
     let secs = std::env::var("XCLOOM_DUMP_PACKAGE_TIMEOUT_SECS")
@@ -561,7 +464,15 @@ fn extract_package_dep_refs(dump: &Value, pkg_root: &Path) -> PackageDepRefs {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_else(|| normalize_spm_identity(path_str));
-                    local_deps.push((id, resolved));
+                    local_deps.push((id, resolved.clone()));
+                    if let Some(alias) = item
+                        .get("nameForTargetDependencyResolutionOnly")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_spm_identity)
+                        .filter(|s| !s.is_empty())
+                    {
+                        local_deps.push((alias, resolved));
+                    }
                 }
             }
         }
@@ -587,7 +498,15 @@ fn extract_package_dep_refs(dump: &Value, pkg_root: &Path) -> PackageDepRefs {
                     normalize_spm_identity(&url)
                 };
                 if !eff_id.is_empty() {
-                    remote_deps.push((eff_id, url));
+                    remote_deps.push((eff_id, url.clone()));
+                }
+                if let Some(alias) = item
+                    .get("nameForTargetDependencyResolutionOnly")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_spm_identity)
+                    .filter(|s| !s.is_empty())
+                {
+                    remote_deps.push((alias, url));
                 }
             }
         }
@@ -830,9 +749,12 @@ fn load_full_spm_graph_inner(
         .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
         .collect();
     let (checkouts, artifacts) = discover_preseeded_source_packages(preseeded_dirs, source_root);
+    let artifact_bundles =
+        plugins::discover_preseeded_artifact_bundles(preseeded_dirs, source_root);
     let mut graph = FullSpmGraph {
         checkouts_by_identity: checkouts.clone(),
         artifacts_by_key: artifacts,
+        artifact_bundles_by_key: artifact_bundles,
         ..Default::default()
     };
 
@@ -1184,6 +1106,7 @@ fn load_full_spm_graph_inner(
                 let Some(pname) = prod.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                validate_single_path_component(pname, "SwiftPM product name")?;
                 let tkeys: Vec<String> = prod
                     .get("targets")
                     .and_then(|v| v.as_array())
@@ -1195,13 +1118,32 @@ fn load_full_spm_graph_inner(
                     })
                     .unwrap_or_default();
                 products_map.insert(pname.to_string(), tkeys.clone());
+                let kind = match prod
+                    .get("type")
+                    .and_then(|t| t.get("library"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                {
+                    Some("dynamic") => SpmProductKind::Dynamic,
+                    Some("static") => SpmProductKind::Static,
+                    _ => SpmProductKind::Automatic,
+                };
+                let scoped = SpmScopedProduct {
+                    package_identity: identity.clone(),
+                    name: pname.to_string(),
+                    kind,
+                    target_keys: tkeys.clone(),
+                };
                 graph
                     .scoped_products
-                    .insert((identity.clone(), pname.to_string()), tkeys.clone());
-                graph.scoped_products.insert(
-                    (pkg_name.to_ascii_lowercase(), pname.to_string()),
-                    tkeys.clone(),
-                );
+                    .insert((identity.clone(), pname.to_string()), scoped.clone());
+                let pkg_name_low = pkg_name.to_ascii_lowercase();
+                if pkg_name_low != *identity {
+                    graph
+                        .scoped_products
+                        .insert((pkg_name_low, pname.to_string()), scoped);
+                }
                 graph
                     .products_by_name
                     .entry(pname.to_string())
@@ -1241,20 +1183,20 @@ fn load_full_spm_graph_inner(
     }
 
     // Pass 2: Materialize every target's settings, sources, resources, headers, & resolved deps in parallel!
-    let all_pkg_targets: Vec<Vec<(String, ResolvedSpmTarget)>> = dumped_pkgs
+    type Pass2TargetOut = (String, ResolvedSpmTarget, Vec<(String, String)>, bool);
+    let all_pkg_targets: Vec<Vec<Pass2TargetOut>> = dumped_pkgs
         .par_iter()
-        .map(
-            |(pdir, identity, dump)| -> Result<Vec<(String, ResolvedSpmTarget)>> {
-                let mut out_targets: Vec<(String, ResolvedSpmTarget)> = Vec::new();
-                let pkg_name = dump
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(identity)
-                    .to_string();
-                let default_traits = parse_default_traits(dump);
-                let pkg_swift_mode = parse_package_default_swift_mode(dump);
-                let pkg_deployment_target = dump
-                    .get("platforms")
+        .map(|(pdir, identity, dump)| -> Result<Vec<Pass2TargetOut>> {
+            let mut out_targets: Vec<Pass2TargetOut> = Vec::new();
+            let pkg_name = dump
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(identity)
+                .to_string();
+            let default_traits = parse_default_traits(dump);
+            let pkg_swift_mode = parse_package_default_swift_mode(dump);
+            let pkg_deployment_target =
+                dump.get("platforms")
                     .and_then(|v| v.as_array())
                     .and_then(|arr| {
                         let wanted = platform_spm_name(platform);
@@ -1271,647 +1213,656 @@ fn load_full_spm_graph_inner(
                             }
                         })
                     });
-                let pkg_c_std = dump
-                    .get("cLanguageStandard")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let pkg_cxx_std = dump
-                    .get("cxxLanguageStandard")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
+            let pkg_c_std = dump
+                .get("cLanguageStandard")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let pkg_cxx_std = dump
+                .get("cxxLanguageStandard")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
 
-                let local_target_names: BTreeSet<String> = dump
-                    .get("targets")
+            let local_target_names: BTreeSet<String> = dump
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| {
+                            t.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(ToString::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let (local_dep_refs, remote_dep_refs) = extract_package_dep_refs(dump, pdir);
+            let mut dep_alias_to_identity: BTreeMap<String, String> = BTreeMap::new();
+            for (id, dpath) in &local_dep_refs {
+                let canon = fs::canonicalize(dpath).unwrap_or_else(|_| dpath.clone());
+                if let Some(dir_name) = canon.file_name().and_then(|s| s.to_str()) {
+                    let real_id = normalize_spm_identity(dir_name);
+                    dep_alias_to_identity.insert(id.clone(), real_id.clone());
+                    dep_alias_to_identity.insert(real_id.clone(), real_id);
+                }
+            }
+            for (id, url) in &remote_dep_refs {
+                let url_id = normalize_spm_identity(url);
+                if let Some(chk) = checkouts.get(id).or_else(|| checkouts.get(&url_id))
+                    && let Some(dir_name) = chk.file_name().and_then(|s| s.to_str())
+                {
+                    let real_id = normalize_spm_identity(dir_name);
+                    dep_alias_to_identity.insert(id.clone(), real_id.clone());
+                    dep_alias_to_identity.insert(url_id, real_id);
+                }
+            }
+            // Map Swift 5.2-5.5 deprecated `.package(name: ..., path:/url:)` aliases so
+            // `.product(name: ..., package: "<name>")` resolves to the package's real identity.
+            if let Some(deps_arr) = dump.get("dependencies").and_then(|v| v.as_array()) {
+                for dep in deps_arr {
+                    for kind_key in ["fileSystem", "sourceControl"] {
+                        if let Some(arr) = dep.get(kind_key).and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let (Some(alias), Some(id)) = (
+                                    item.get("nameForTargetDependencyResolutionOnly")
+                                        .and_then(|v| v.as_str()),
+                                    item.get("identity").and_then(|v| v.as_str()),
+                                ) {
+                                    let id_low = id.to_ascii_lowercase();
+                                    let real_id = dep_alias_to_identity
+                                        .get(&id_low)
+                                        .cloned()
+                                        .unwrap_or(id_low);
+                                    dep_alias_to_identity
+                                        .insert(alias.to_ascii_lowercase(), real_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(targets_arr) = dump.get("targets").and_then(|v| v.as_array()) else {
+                return Ok(out_targets);
+            };
+            let keep_tests = include_root_tests && root_canon_dirs.contains(pdir);
+            let non_test_count = targets_arr
+                .iter()
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) != Some("test"))
+                .count();
+            let test_count = targets_arr
+                .iter()
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("test"))
+                .count();
+
+            for tobj in targets_arr {
+                let Some(tname) = tobj.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let ttype = match tobj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("regular")
+                {
+                    "regular" => SpmTargetType::Regular,
+                    "executable" => SpmTargetType::Executable,
+                    "system" => SpmTargetType::System,
+                    "binary" => SpmTargetType::Binary,
+                    "macro" => SpmTargetType::Macro,
+                    "plugin" => SpmTargetType::Plugin,
+                    "test" => SpmTargetType::Test,
+                    _ => SpmTargetType::Regular,
+                };
+                if ttype == SpmTargetType::Test && !keep_tests {
+                    continue;
+                }
+                let key = format!("{identity}::{tname}");
+
+                let explicit_target_path = tobj.get("path").and_then(|v| v.as_str());
+                let target_dir = if let Some(cp) = explicit_target_path {
+                    let raw = pdir.join(cp);
+                    ensure_path_confined_to_source_root(
+                        &raw,
+                        pdir,
+                        &format!("SwiftPM target '{tname}' path"),
+                    )?;
+                    super::sources::strip_curdir_components(&raw)
+                } else {
+                    super::sources::resolve_default_spm_target_dir(
+                        pdir,
+                        tname,
+                        ttype == SpmTargetType::Plugin,
+                        ttype == SpmTargetType::Test,
+                        if ttype == SpmTargetType::Test {
+                            test_count <= 1
+                        } else {
+                            non_test_count <= 1
+                        },
+                    )
+                };
+                if explicit_target_path.is_none() && target_dir.symlink_metadata().is_ok() {
+                    ensure_path_confined_to_source_root(
+                        &target_dir,
+                        pdir,
+                        &format!("SwiftPM target '{tname}' path"),
+                    )?;
+                }
+
+                let binary_xcframework_path = if ttype == SpmTargetType::Binary {
+                    let local_bin = if let Some(rel) = explicit_target_path {
+                        let cand = pdir.join(rel);
+                        ensure_path_confined_to_source_root(
+                            &cand,
+                            pdir,
+                            &format!("SwiftPM binary target '{tname}' path"),
+                        )?;
+                        cand.is_dir().then_some(cand)
+                    } else {
+                        None
+                    };
+                    local_bin.or_else(|| {
+                        graph
+                            .artifacts_by_key
+                            .get(&(identity.clone(), tname.to_ascii_lowercase()))
+                            .or_else(|| {
+                                graph
+                                    .artifacts_by_key
+                                    .get(&(String::new(), tname.to_ascii_lowercase()))
+                            })
+                            .cloned()
+                    })
+                } else {
+                    None
+                };
+
+                let system_modulemap_path = if ttype == SpmTargetType::System {
+                    let mm = target_dir.join("module.modulemap");
+                    if mm.symlink_metadata().is_ok() {
+                        ensure_path_confined_to_source_root(
+                            &mm,
+                            pdir,
+                            &format!("SwiftPM system target '{tname}' modulemap"),
+                        )?;
+                    }
+                    mm.is_file().then_some(mm)
+                } else {
+                    None
+                };
+
+                let pub_hdr_rel = tobj.get("publicHeadersPath").and_then(|v| v.as_str());
+                let public_headers_dir =
+                    if matches!(ttype, SpmTargetType::Regular | SpmTargetType::Executable) {
+                        let cand = match pub_hdr_rel {
+                            Some(rel) if rel.trim().is_empty() => target_dir.clone(),
+                            Some(rel) => target_dir.join(rel),
+                            None => target_dir.join("include"),
+                        };
+                        if pub_hdr_rel.is_some() || cand.symlink_metadata().is_ok() {
+                            ensure_path_confined_to_source_root(
+                                &cand,
+                                pdir,
+                                &format!("SwiftPM target '{tname}' publicHeadersPath"),
+                            )?;
+                        }
+                        cand.is_dir().then_some(cand)
+                    } else {
+                        None
+                    };
+
+                // Parse dependencies (evaluating platform/config/trait conditions!). A
+                // dependency whose condition holds here but not for a host macOS debug build,
+                // or the other way round, or that does not resolve at all, is recorded in
+                // `has_unrepresented_host_deps`, so host macro builds do not take this
+                // closure for the host's.
+                let mut dep_keys: Vec<String> = Vec::new();
+                let mut dyn_prod_deps: Vec<(String, String)> = Vec::new();
+                let mut has_unrepresented_host_deps = false;
+                let dep_inactive = |cond: Option<&Value>, unrepresented: &mut bool| {
+                    let active = is_spm_condition_active(cond, platform, is_debug, &default_traits);
+                    *unrepresented |= active
+                        != is_spm_condition_active(
+                            cond,
+                            ApplePlatform::MacOs,
+                            true,
+                            &default_traits,
+                        );
+                    !active
+                };
+                if let Some(deps) = tobj.get("dependencies").and_then(|v| v.as_array()) {
+                    for d in deps {
+                        if let Some(arr) = d.get("target").and_then(|v| v.as_array()) {
+                            if dep_inactive(arr.get(1), &mut has_unrepresented_host_deps) {
+                                continue;
+                            }
+                            if let Some(tn) = arr.first().and_then(|v| v.as_str()) {
+                                let dk = format!("{identity}::{tn}");
+                                if !dep_keys.contains(&dk) {
+                                    dep_keys.push(dk);
+                                }
+                            } else {
+                                has_unrepresented_host_deps = true;
+                            }
+                        } else if let Some(arr) = d.get("product").and_then(|v| v.as_array()) {
+                            if dep_inactive(arr.get(3), &mut has_unrepresented_host_deps) {
+                                continue;
+                            }
+                            let prod_name = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+                            let pkg_ref = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                            let pkg_low = pkg_ref.to_ascii_lowercase();
+                            let resolved_pkg = dep_alias_to_identity
+                                .get(&pkg_low)
+                                .or_else(|| name_to_identity.get(&pkg_low))
+                                .map(String::as_str)
+                                .unwrap_or(&pkg_low);
+                            if let Some(prod) = graph.resolve_product(prod_name, Some(resolved_pkg))
+                            {
+                                if prod.kind == SpmProductKind::Dynamic {
+                                    let entry = (prod.package_identity.clone(), prod.name.clone());
+                                    if !dyn_prod_deps.contains(&entry) {
+                                        dyn_prod_deps.push(entry);
+                                    }
+                                }
+                                for mk in &prod.target_keys {
+                                    if !dep_keys.contains(mk) {
+                                        dep_keys.push(mk.clone());
+                                    }
+                                }
+                            } else if let Some(mapped) =
+                                graph.resolve_product_targets(prod_name, Some(resolved_pkg))
+                            {
+                                for mk in mapped {
+                                    if !dep_keys.contains(mk) {
+                                        dep_keys.push(mk.clone());
+                                    }
+                                }
+                            } else {
+                                has_unrepresented_host_deps = true;
+                            }
+                        } else if let Some(arr) = d.get("byName").and_then(|v| v.as_array()) {
+                            if dep_inactive(arr.get(1), &mut has_unrepresented_host_deps) {
+                                continue;
+                            }
+                            let Some(bn) = arr.first().and_then(|v| v.as_str()) else {
+                                has_unrepresented_host_deps = true;
+                                continue;
+                            };
+                            if local_target_names.contains(bn) {
+                                let dk = format!("{identity}::{bn}");
+                                if !dep_keys.contains(&dk) {
+                                    dep_keys.push(dk);
+                                }
+                            } else if let Some(prod) = graph.resolve_product(bn, None) {
+                                if prod.kind == SpmProductKind::Dynamic {
+                                    let entry = (prod.package_identity.clone(), prod.name.clone());
+                                    if !dyn_prod_deps.contains(&entry) {
+                                        dyn_prod_deps.push(entry);
+                                    }
+                                }
+                                for mk in &prod.target_keys {
+                                    if !dep_keys.contains(mk) {
+                                        dep_keys.push(mk.clone());
+                                    }
+                                }
+                            } else if let Some(mapped) = graph.resolve_product_targets(bn, None) {
+                                for mk in mapped {
+                                    if !dep_keys.contains(mk) {
+                                        dep_keys.push(mk.clone());
+                                    }
+                                }
+                            } else {
+                                has_unrepresented_host_deps = true;
+                            }
+                        } else {
+                            has_unrepresented_host_deps = true;
+                        }
+                    }
+                }
+
+                // Parse plugin usages
+                let mut plugin_usages = Vec::new();
+                if let Some(pus) = tobj.get("pluginUsages").and_then(|v| v.as_array()) {
+                    for pu in pus {
+                        if let Some(arr) = pu.get("plugin").and_then(|v| v.as_array())
+                            && let Some(pname) = arr.first().and_then(|v| v.as_str())
+                        {
+                            let pkg_opt = arr
+                                .get(1)
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_ascii_lowercase());
+                            plugin_usages.push((pname.to_string(), pkg_opt));
+                        }
+                    }
+                }
+
+                // Parse target settings (swift/c/cxx/linker) with conditions!
+                let mut swift_language_mode = pkg_swift_mode.clone();
+                let mut swift_flags = Vec::new();
+                // SwiftPM SE-0450: every active package trait defines `-D<TraitName>` for Swift targets.
+                for tr in &default_traits {
+                    if tr != "default" && !tr.is_empty() {
+                        let flag = format!("-D{tr}");
+                        if !swift_flags.contains(&flag) {
+                            swift_flags.push(flag);
+                        }
+                    }
+                }
+                let mut c_flags = Vec::new();
+                let mut cxx_flags = Vec::new();
+                let mut linker_frameworks = Vec::new();
+                let mut linker_libraries = Vec::new();
+                let mut header_search_dirs: Vec<PathBuf> = Vec::new();
+                if let Some(ref ph) = public_headers_dir {
+                    header_search_dirs.push(ph.clone());
+                }
+
+                if let Some(settings) = tobj.get("settings").and_then(|v| v.as_array()) {
+                    for s in settings {
+                        if !is_spm_condition_active(
+                            s.get("condition"),
+                            platform,
+                            is_debug,
+                            &default_traits,
+                        ) {
+                            continue;
+                        }
+                        let tool = s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(kind) = s.get("kind").and_then(|v| v.as_object()) else {
+                            continue;
+                        };
+                        match tool {
+                            "swift" => {
+                                if let Some(v) = kind
+                                    .get("swiftLanguageMode")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    swift_language_mode = normalize_swift_mode(v);
+                                } else if let Some(v) = kind
+                                    .get("enableUpcomingFeature")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    swift_flags.push("-enable-upcoming-feature".into());
+                                    swift_flags.push(v.to_string());
+                                } else if let Some(v) = kind
+                                    .get("enableExperimentalFeature")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    swift_flags.push("-enable-experimental-feature".into());
+                                    swift_flags.push(v.to_string());
+                                } else if let Some(v) = kind
+                                    .get("defaultIsolation")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    if !v.eq_ignore_ascii_case("nonisolated") {
+                                        swift_flags.push("-default-isolation".into());
+                                        swift_flags.push(v.to_string());
+                                    }
+                                } else if let Some(v) = kind
+                                    .get("define")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    swift_flags.push(format!("-D{v}"));
+                                } else if let Some(v) = kind
+                                    .get("interoperabilityMode")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    if v.eq_ignore_ascii_case("Cxx") {
+                                        swift_flags
+                                            .push("-cxx-interoperability-mode=default".into());
+                                    }
+                                } else if kind.contains_key("strictMemorySafety") {
+                                    swift_flags.push("-strict-memory-safety".into());
+                                } else if let Some(arr) = kind
+                                    .get("unsafeFlags")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_array())
+                                    && allow_untrusted_plugins
+                                {
+                                    for tok in arr.iter().filter_map(|v| v.as_str()) {
+                                        swift_flags.push(tok.to_string());
+                                    }
+                                }
+                            }
+                            "c" | "cxx" => {
+                                let dest = if tool == "c" {
+                                    &mut c_flags
+                                } else {
+                                    &mut cxx_flags
+                                };
+                                if let Some(def_obj) = kind.get("define") {
+                                    if let Some(dname) = def_obj.get("_0").and_then(|v| v.as_str())
+                                    {
+                                        if let Some(dval) =
+                                            def_obj.get("_1").and_then(|v| v.as_str())
+                                        {
+                                            dest.push(format!("-D{dname}={dval}"));
+                                        } else {
+                                            dest.push(format!("-D{dname}"));
+                                        }
+                                    }
+                                } else if let Some(rel) = kind
+                                    .get("headerSearchPath")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    let p = target_dir.join(rel);
+                                    ensure_path_confined_to_source_root(
+                                        &p,
+                                        pdir,
+                                        &format!("SwiftPM target '{tname}' headerSearchPath"),
+                                    )?;
+                                    if !header_search_dirs.contains(&p) {
+                                        header_search_dirs.push(p.clone());
+                                    }
+                                    dest.push("-I".into());
+                                    dest.push(p.display().to_string());
+                                } else if let Some(arr) = kind
+                                    .get("unsafeFlags")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_array())
+                                    && allow_untrusted_plugins
+                                {
+                                    for tok in arr.iter().filter_map(|v| v.as_str()) {
+                                        dest.push(tok.to_string());
+                                    }
+                                }
+                            }
+                            "linker" => {
+                                if let Some(fw) = kind
+                                    .get("linkedFramework")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    if !linker_frameworks.iter().any(|x| x == fw) {
+                                        linker_frameworks.push(fw.to_string());
+                                    }
+                                } else if let Some(lib) = kind
+                                    .get("linkedLibrary")
+                                    .and_then(|o| o.get("_0"))
+                                    .and_then(|v| v.as_str())
+                                    && !linker_libraries.iter().any(|x| x == lib)
+                                {
+                                    linker_libraries.push(lib.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Collect excluded paths, explicit sources, and resource rules
+                let exclude_paths: Vec<PathBuf> = tobj
+                    .get("exclude")
                     .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|t| {
-                                t.get("name")
-                                    .and_then(|n| n.as_str())
-                                    .map(ToString::to_string)
-                            })
+                            .filter_map(|v| v.as_str())
+                            .map(|rel| super::sources::join_spm_rel(&target_dir, rel))
                             .collect()
                     })
                     .unwrap_or_default();
 
-                let (local_dep_refs, remote_dep_refs) = extract_package_dep_refs(dump, pdir);
-                let mut dep_alias_to_identity: BTreeMap<String, String> = BTreeMap::new();
-                for (id, dpath) in &local_dep_refs {
-                    let canon = fs::canonicalize(dpath).unwrap_or_else(|_| dpath.clone());
-                    if let Some(dir_name) = canon.file_name().and_then(|s| s.to_str()) {
-                        let real_id = normalize_spm_identity(dir_name);
-                        dep_alias_to_identity.insert(id.clone(), real_id.clone());
-                        dep_alias_to_identity.insert(real_id.clone(), real_id);
-                    }
-                }
-                for (id, url) in &remote_dep_refs {
-                    let url_id = normalize_spm_identity(url);
-                    if let Some(chk) = checkouts.get(id).or_else(|| checkouts.get(&url_id))
-                        && let Some(dir_name) = chk.file_name().and_then(|s| s.to_str())
-                    {
-                        let real_id = normalize_spm_identity(dir_name);
-                        dep_alias_to_identity.insert(id.clone(), real_id.clone());
-                        dep_alias_to_identity.insert(url_id, real_id);
-                    }
-                }
-                // Map Swift 5.2-5.5 deprecated `.package(name: ..., path:/url:)` aliases so
-                // `.product(name: ..., package: "<name>")` resolves to the package's real identity.
-                if let Some(deps_arr) = dump.get("dependencies").and_then(|v| v.as_array()) {
-                    for dep in deps_arr {
-                        for kind_key in ["fileSystem", "sourceControl"] {
-                            if let Some(arr) = dep.get(kind_key).and_then(|v| v.as_array()) {
-                                for item in arr {
-                                    if let (Some(alias), Some(id)) = (
-                                        item.get("nameForTargetDependencyResolutionOnly")
-                                            .and_then(|v| v.as_str()),
-                                        item.get("identity").and_then(|v| v.as_str()),
-                                    ) {
-                                        let id_low = id.to_ascii_lowercase();
-                                        let real_id = dep_alias_to_identity
-                                            .get(&id_low)
-                                            .cloned()
-                                            .unwrap_or(id_low);
-                                        dep_alias_to_identity
-                                            .insert(alias.to_ascii_lowercase(), real_id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut explicit_resource_paths: Vec<PathBuf> = Vec::new();
+                let mut resources: Vec<PbxResourceItem> = Vec::new();
+                let mut copy_resources: Vec<PathBuf> = Vec::new();
+                let mut core_data_models: Vec<PathBuf> = Vec::new();
+                let mut core_data_mapping_models: Vec<PathBuf> = Vec::new();
 
-                let Some(targets_arr) = dump.get("targets").and_then(|v| v.as_array()) else {
-                    return Ok(out_targets);
-                };
-                let keep_tests = include_root_tests && root_canon_dirs.contains(pdir);
-                let non_test_count = targets_arr
-                    .iter()
-                    .filter(|t| t.get("type").and_then(|v| v.as_str()) != Some("test"))
-                    .count();
-                let test_count = targets_arr
-                    .iter()
-                    .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("test"))
-                    .count();
-
-                for tobj in targets_arr {
-                    let Some(tname) = tobj.get("name").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let ttype = match tobj
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("regular")
-                    {
-                        "regular" => SpmTargetType::Regular,
-                        "executable" => SpmTargetType::Executable,
-                        "system" => SpmTargetType::System,
-                        "binary" => SpmTargetType::Binary,
-                        "macro" => SpmTargetType::Macro,
-                        "plugin" => SpmTargetType::Plugin,
-                        "test" => SpmTargetType::Test,
-                        _ => SpmTargetType::Regular,
-                    };
-                    if ttype == SpmTargetType::Test && !keep_tests {
-                        continue;
-                    }
-                    let key = format!("{identity}::{tname}");
-
-                    let explicit_target_path = tobj.get("path").and_then(|v| v.as_str());
-                    let target_dir = if let Some(cp) = explicit_target_path {
-                        pdir.join(cp)
-                    } else if ttype == SpmTargetType::Plugin {
-                        let p1 = pdir.join("Plugins").join(tname);
-                        if p1.is_dir() {
-                            p1
-                        } else {
-                            pdir.join("Plugins")
-                        }
-                    } else if ttype == SpmTargetType::Test {
-                        let std_dir = pdir.join("Tests").join(tname);
-                        if std_dir.is_dir() || test_count > 1 {
-                            std_dir
-                        } else {
-                            let flat = pdir.join("Tests");
-                            if flat.is_dir() {
-                                flat
-                            } else {
-                                std_dir
-                            }
-                        }
-                    } else {
-                        let std_dir = pdir.join("Sources").join(tname);
-                        if std_dir.is_dir() || non_test_count > 1 {
-                            std_dir
-                        } else {
-                            let flat = pdir.join("Sources");
-                            if flat.is_dir() {
-                                flat
-                            } else {
-                                std_dir
-                            }
-                        }
-                    };
-                    if explicit_target_path.is_some() || target_dir.symlink_metadata().is_ok() {
+                let mut has_declared_resources = false;
+                if let Some(res_arr) = tobj.get("resources").and_then(|v| v.as_array()) {
+                    has_declared_resources = !res_arr.is_empty();
+                    for r in res_arr {
+                        let Some(rel) = r.get("path").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let raw_rpath = target_dir.join(rel);
                         ensure_path_confined_to_source_root(
-                            &target_dir,
+                            &raw_rpath,
                             pdir,
-                            &format!("SwiftPM target '{tname}' path"),
+                            &format!("SwiftPM target '{tname}' resource"),
                         )?;
-                    }
-
-                    let binary_xcframework_path = if ttype == SpmTargetType::Binary {
-                        let local_bin = if let Some(rel) = explicit_target_path {
-                            let cand = pdir.join(rel);
-                            ensure_path_confined_to_source_root(
-                                &cand,
-                                pdir,
-                                &format!("SwiftPM binary target '{tname}' path"),
-                            )?;
-                            cand.is_dir().then_some(cand)
-                        } else {
-                            None
-                        };
-                        local_bin.or_else(|| {
-                            graph
-                                .artifacts_by_key
-                                .get(&(identity.clone(), tname.to_ascii_lowercase()))
-                                .or_else(|| {
-                                    graph
-                                        .artifacts_by_key
-                                        .get(&(String::new(), tname.to_ascii_lowercase()))
-                                })
-                                .cloned()
-                        })
-                    } else {
-                        None
-                    };
-
-                    let system_modulemap_path = if ttype == SpmTargetType::System {
-                        let mm = target_dir.join("module.modulemap");
-                        if mm.symlink_metadata().is_ok() {
-                            ensure_path_confined_to_source_root(
-                                &mm,
-                                pdir,
-                                &format!("SwiftPM system target '{tname}' modulemap"),
-                            )?;
-                        }
-                        mm.is_file().then_some(mm)
-                    } else {
-                        None
-                    };
-
-                    let pub_hdr_rel = tobj
-                        .get("publicHeadersPath")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty());
-                    let public_headers_dir =
-                        if matches!(ttype, SpmTargetType::Regular | SpmTargetType::Executable) {
-                            let cand = match pub_hdr_rel {
-                                Some(rel) => target_dir.join(rel),
-                                None => target_dir.join("include"),
-                            };
-                            if pub_hdr_rel.is_some() || cand.symlink_metadata().is_ok() {
-                                ensure_path_confined_to_source_root(
-                                    &cand,
-                                    pdir,
-                                    &format!("SwiftPM target '{tname}' publicHeadersPath"),
-                                )?;
+                        let rpath = super::sources::strip_curdir_components(&raw_rpath);
+                        explicit_resource_paths.push(rpath.clone());
+                        let is_copy = r.get("rule").and_then(|o| o.get("copy")).is_some();
+                        if is_copy {
+                            if rpath.exists() {
+                                copy_resources.push(rpath);
                             }
-                            cand.is_dir().then_some(cand)
-                        } else {
-                            None
-                        };
-
-                    // Parse dependencies (evaluating platform/config/trait conditions!)
-                    let mut dep_keys: Vec<String> = Vec::new();
-                    if let Some(deps) = tobj.get("dependencies").and_then(|v| v.as_array()) {
-                        for d in deps {
-                            if let Some(arr) = d.get("target").and_then(|v| v.as_array()) {
-                                let cond = arr.get(1);
-                                if !is_spm_condition_active(
-                                    cond,
-                                    platform,
-                                    is_debug,
-                                    &default_traits,
-                                ) {
-                                    continue;
-                                }
-                                if let Some(tn) = arr.first().and_then(|v| v.as_str()) {
-                                    let dk = format!("{identity}::{tn}");
-                                    if !dep_keys.contains(&dk) {
-                                        dep_keys.push(dk);
-                                    }
-                                }
-                            } else if let Some(arr) = d.get("product").and_then(|v| v.as_array()) {
-                                let cond = arr.get(3);
-                                if !is_spm_condition_active(
-                                    cond,
-                                    platform,
-                                    is_debug,
-                                    &default_traits,
-                                ) {
-                                    continue;
-                                }
-                                let prod_name = arr.first().and_then(|v| v.as_str()).unwrap_or("");
-                                let pkg_ref = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                                let pkg_low = pkg_ref.to_ascii_lowercase();
-                                let resolved_pkg = dep_alias_to_identity
-                                    .get(&pkg_low)
-                                    .or_else(|| name_to_identity.get(&pkg_low))
-                                    .map(String::as_str)
-                                    .unwrap_or(&pkg_low);
-                                if let Some(mapped) =
-                                    graph.resolve_product_targets(prod_name, Some(resolved_pkg))
-                                {
-                                    for mk in mapped {
-                                        if !dep_keys.contains(mk) {
-                                            dep_keys.push(mk.clone());
-                                        }
-                                    }
-                                }
-                            } else if let Some(arr) = d.get("byName").and_then(|v| v.as_array()) {
-                                let cond = arr.get(1);
-                                if !is_spm_condition_active(
-                                    cond,
-                                    platform,
-                                    is_debug,
-                                    &default_traits,
-                                ) {
-                                    continue;
-                                }
-                                if let Some(bn) = arr.first().and_then(|v| v.as_str()) {
-                                    if local_target_names.contains(bn) {
-                                        let dk = format!("{identity}::{bn}");
-                                        if !dep_keys.contains(&dk) {
-                                            dep_keys.push(dk);
-                                        }
-                                    } else if let Some(mapped) =
-                                        graph.resolve_product_targets(bn, None)
-                                    {
-                                        for mk in mapped {
-                                            if !dep_keys.contains(mk) {
-                                                dep_keys.push(mk.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Parse plugin usages
-                    let mut plugin_usages = Vec::new();
-                    if let Some(pus) = tobj.get("pluginUsages").and_then(|v| v.as_array()) {
-                        for pu in pus {
-                            if let Some(arr) = pu.get("plugin").and_then(|v| v.as_array())
-                                && let Some(pname) = arr.first().and_then(|v| v.as_str())
-                            {
-                                let pkg_opt = arr
-                                    .get(1)
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_ascii_lowercase());
-                                plugin_usages.push((pname.to_string(), pkg_opt));
-                            }
-                        }
-                    }
-
-                    // Parse target settings (swift/c/cxx/linker) with conditions!
-                    let mut swift_language_mode = pkg_swift_mode.clone();
-                    let mut swift_flags = Vec::new();
-                    // SwiftPM SE-0450: every active package trait defines `-D<TraitName>` for Swift targets.
-                    for tr in &default_traits {
-                        if tr != "default" && !tr.is_empty() {
-                            let flag = format!("-D{tr}");
-                            if !swift_flags.contains(&flag) {
-                                swift_flags.push(flag);
-                            }
-                        }
-                    }
-                    let mut c_flags = Vec::new();
-                    let mut cxx_flags = Vec::new();
-                    let mut linker_frameworks = Vec::new();
-                    let mut linker_libraries = Vec::new();
-                    let mut header_search_dirs: Vec<PathBuf> = Vec::new();
-                    if let Some(ref ph) = public_headers_dir {
-                        header_search_dirs.push(ph.clone());
-                    }
-
-                    if let Some(settings) = tobj.get("settings").and_then(|v| v.as_array()) {
-                        for s in settings {
-                            if !is_spm_condition_active(
-                                s.get("condition"),
-                                platform,
-                                is_debug,
-                                &default_traits,
-                            ) {
-                                continue;
-                            }
-                            let tool = s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-                            let Some(kind) = s.get("kind").and_then(|v| v.as_object()) else {
-                                continue;
-                            };
-                            match tool {
-                                "swift" => {
-                                    if let Some(v) = kind
-                                        .get("swiftLanguageMode")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        swift_language_mode = normalize_swift_mode(v);
-                                    } else if let Some(v) = kind
-                                        .get("enableUpcomingFeature")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        swift_flags.push("-enable-upcoming-feature".into());
-                                        swift_flags.push(v.to_string());
-                                    } else if let Some(v) = kind
-                                        .get("enableExperimentalFeature")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        swift_flags.push("-enable-experimental-feature".into());
-                                        swift_flags.push(v.to_string());
-                                    } else if let Some(v) = kind
-                                        .get("defaultIsolation")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        if !v.eq_ignore_ascii_case("nonisolated") {
-                                            swift_flags.push("-default-isolation".into());
-                                            swift_flags.push(v.to_string());
-                                        }
-                                    } else if let Some(v) = kind
-                                        .get("define")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        swift_flags.push(format!("-D{v}"));
-                                    } else if let Some(v) = kind
-                                        .get("interoperabilityMode")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        if v.eq_ignore_ascii_case("Cxx") {
-                                            swift_flags
-                                                .push("-cxx-interoperability-mode=default".into());
-                                        }
-                                    } else if kind.contains_key("strictMemorySafety") {
-                                        swift_flags.push("-strict-memory-safety".into());
-                                    } else if let Some(arr) = kind
-                                        .get("unsafeFlags")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_array())
-                                        && allow_untrusted_plugins
-                                    {
-                                        for tok in arr.iter().filter_map(|v| v.as_str()) {
-                                            swift_flags.push(tok.to_string());
-                                        }
-                                    }
-                                }
-                                "c" | "cxx" => {
-                                    let dest = if tool == "c" {
-                                        &mut c_flags
-                                    } else {
-                                        &mut cxx_flags
-                                    };
-                                    if let Some(def_obj) = kind.get("define") {
-                                        if let Some(dname) =
-                                            def_obj.get("_0").and_then(|v| v.as_str())
-                                        {
-                                            if let Some(dval) =
-                                                def_obj.get("_1").and_then(|v| v.as_str())
-                                            {
-                                                dest.push(format!("-D{dname}={dval}"));
-                                            } else {
-                                                dest.push(format!("-D{dname}"));
-                                            }
-                                        }
-                                    } else if let Some(rel) = kind
-                                        .get("headerSearchPath")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        let p = target_dir.join(rel);
-                                        ensure_path_confined_to_source_root(
-                                            &p,
-                                            pdir,
-                                            &format!("SwiftPM target '{tname}' headerSearchPath"),
-                                        )?;
-                                        if !header_search_dirs.contains(&p) {
-                                            header_search_dirs.push(p.clone());
-                                        }
-                                        dest.push("-I".into());
-                                        dest.push(p.display().to_string());
-                                    } else if let Some(arr) = kind
-                                        .get("unsafeFlags")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_array())
-                                        && allow_untrusted_plugins
-                                    {
-                                        for tok in arr.iter().filter_map(|v| v.as_str()) {
-                                            dest.push(tok.to_string());
-                                        }
-                                    }
-                                }
-                                "linker" => {
-                                    if let Some(fw) = kind
-                                        .get("linkedFramework")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        if !linker_frameworks.iter().any(|x| x == fw) {
-                                            linker_frameworks.push(fw.to_string());
-                                        }
-                                    } else if let Some(lib) = kind
-                                        .get("linkedLibrary")
-                                        .and_then(|o| o.get("_0"))
-                                        .and_then(|v| v.as_str())
-                                        && !linker_libraries.iter().any(|x| x == lib)
-                                    {
-                                        linker_libraries.push(lib.to_string());
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    // Collect excluded paths, explicit sources, and resource rules
-                    let exclude_paths: Vec<PathBuf> = tobj
-                        .get("exclude")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str())
-                                .map(|rel| target_dir.join(rel))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let mut explicit_resource_paths: Vec<PathBuf> = Vec::new();
-                    let mut resources: Vec<PbxResourceItem> = Vec::new();
-                    let mut copy_resources: Vec<PathBuf> = Vec::new();
-                    let mut core_data_models: Vec<PathBuf> = Vec::new();
-                    let mut core_data_mapping_models: Vec<PathBuf> = Vec::new();
-
-                    if let Some(res_arr) = tobj.get("resources").and_then(|v| v.as_array()) {
-                        for r in res_arr {
-                            let Some(rel) = r.get("path").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            let rpath = target_dir.join(rel);
-                            ensure_path_confined_to_source_root(
+                        } else if rpath.exists() {
+                            super::sources::collect_processed_spm_resources(
                                 &rpath,
                                 pdir,
-                                &format!("SwiftPM target '{tname}' resource"),
-                            )?;
-                            explicit_resource_paths.push(rpath.clone());
-                            let is_copy = r.get("rule").and_then(|o| o.get("copy")).is_some();
-                            if is_copy {
-                                if rpath.exists() {
-                                    copy_resources.push(rpath);
-                                }
-                            } else if rpath.exists() {
-                                collect_processed_spm_resources(
-                                    &rpath,
-                                    &mut resources,
-                                    &mut core_data_models,
-                                    &mut core_data_mapping_models,
-                                )?;
-                            }
-                        }
-                    }
-
-                    let explicit_sources: Vec<String> = tobj
-                        .get("sources")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let mut sources: Vec<PbxSourceFile> = Vec::new();
-                    let mut header_dirs_set: BTreeSet<PathBuf> =
-                        header_search_dirs.iter().cloned().collect();
-                    if matches!(
-                        ttype,
-                        SpmTargetType::Regular
-                            | SpmTargetType::Executable
-                            | SpmTargetType::Macro
-                            | SpmTargetType::Plugin
-                            | SpmTargetType::Test
-                    ) && target_dir.is_dir()
-                    {
-                        if !explicit_sources.is_empty() {
-                            for srel in &explicit_sources {
-                                let sp = target_dir.join(srel);
-                                ensure_path_confined_to_source_root(
-                                    &sp,
-                                    pdir,
-                                    &format!("SwiftPM target '{tname}' source"),
-                                )?;
-                                if sp.is_file() {
-                                    if let Some(lang) = SourceLanguage::from_path_with_assembly(&sp)
-                                    {
-                                        sources.push(PbxSourceFile {
-                                            path: sp,
-                                            language: lang,
-                                            compiler_flags: Vec::new(),
-                                        });
-                                    }
-                                } else if sp.is_dir() {
-                                    collect_spm_target_sources_recursive(
-                                        &sp,
-                                        &exclude_paths,
-                                        &explicit_resource_paths,
-                                        &mut sources,
-                                        &mut resources,
-                                        &mut core_data_models,
-                                        &mut core_data_mapping_models,
-                                        &mut header_dirs_set,
-                                        false,
-                                    )?;
-                                }
-                            }
-                        } else {
-                            collect_spm_target_sources_recursive(
-                                &target_dir,
-                                &exclude_paths,
-                                &explicit_resource_paths,
-                                &mut sources,
                                 &mut resources,
                                 &mut core_data_models,
                                 &mut core_data_mapping_models,
-                                &mut header_dirs_set,
-                                true,
+                                None,
                             )?;
                         }
                     }
-
-                    // Also include target_dir itself in header search dirs for C/C++ targets (many C packages
-                    // `#include "foo.h"` relative to target root!).
-                    let is_c_target = !sources.is_empty()
-                        && sources.iter().all(|s| s.language != SourceLanguage::Swift);
-                    if is_c_target && target_dir.is_dir() {
-                        header_dirs_set.insert(target_dir.clone());
-                    }
-
-                    // Sort deterministically
-                    sources.sort_by(|a, b| a.path.cmp(&b.path));
-                    core_data_models.sort();
-                    core_data_models.dedup();
-                    core_data_mapping_models.sort();
-                    core_data_mapping_models.dedup();
-
-                    let target_package_access = tobj
-                        .get("packageAccess")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    out_targets.push((
-                        key.clone(),
-                        ResolvedSpmTarget {
-                            key,
-                            package_identity: identity.clone(),
-                            package_name: pkg_name.clone(),
-                            package_root: pdir.clone(),
-                            name: tname.to_string(),
-                            module_name: c99_ext_identifier(tname),
-                            target_type: ttype,
-                            target_dir,
-                            public_headers_dir,
-                            sources,
-                            resources,
-                            copy_resources,
-                            core_data_models,
-                            core_data_mapping_models,
-                            dependency_keys: dep_keys,
-                            plugin_usages,
-                            swift_language_mode,
-                            deployment_target: pkg_deployment_target.clone(),
-                            package_access: target_package_access,
-                            swift_flags,
-                            c_flags,
-                            cxx_flags,
-                            c_language_standard: pkg_c_std.clone(),
-                            cxx_language_standard: pkg_cxx_std.clone(),
-                            linker_frameworks,
-                            linker_libraries,
-                            binary_xcframework_path,
-                            system_modulemap_path,
-                            header_search_dirs: header_dirs_set.into_iter().collect(),
-                        },
-                    ));
                 }
-                Ok(out_targets)
-            },
-        )
+
+                let explicit_sources: Vec<String> = tobj
+                    .get("sources")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut sources: Vec<PbxSourceFile> = Vec::new();
+                let mut header_dirs_set: BTreeSet<PathBuf> =
+                    header_search_dirs.iter().cloned().collect();
+                if matches!(
+                    ttype,
+                    SpmTargetType::Regular
+                        | SpmTargetType::Executable
+                        | SpmTargetType::Macro
+                        | SpmTargetType::Plugin
+                        | SpmTargetType::Test
+                ) && target_dir.is_dir()
+                {
+                    super::sources::collect_spm_target_files(
+                        &super::sources::SpmTargetFilesRequest {
+                            package_root: pdir,
+                            confine_root: pdir,
+                            target_dir: &target_dir,
+                            target_name: tname,
+                            exclude_paths: &exclude_paths,
+                            explicit_sources: &explicit_sources,
+                            explicit_resources: &explicit_resource_paths,
+                            collect_implicit_resources: super::sources::spm_dump_supports_resources(
+                                dump,
+                            ),
+                        },
+                        &mut super::sources::SpmTargetFilesOut {
+                            sources: &mut sources,
+                            resources: &mut resources,
+                            core_data_models: &mut core_data_models,
+                            core_data_mapping_models: &mut core_data_mapping_models,
+                            header_dirs: &mut header_dirs_set,
+                            linux_issues: None,
+                        },
+                    )?;
+                }
+
+                // Also include target_dir itself in header search dirs for C/C++ targets (many C packages
+                // `#include "foo.h"` relative to target root!).
+                let is_c_target = !sources.is_empty()
+                    && sources.iter().all(|s| s.language != SourceLanguage::Swift);
+                if is_c_target && target_dir.is_dir() {
+                    header_dirs_set.insert(target_dir.clone());
+                }
+
+                // Sort deterministically
+                sources.sort_by(|a, b| a.path.cmp(&b.path));
+                core_data_models.sort();
+                core_data_models.dedup();
+                core_data_mapping_models.sort();
+                core_data_mapping_models.dedup();
+
+                let target_package_access = tobj
+                    .get("packageAccess")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                out_targets.push((
+                    key.clone(),
+                    ResolvedSpmTarget {
+                        key,
+                        package_identity: identity.clone(),
+                        package_name: pkg_name.clone(),
+                        package_root: pdir.clone(),
+                        name: tname.to_string(),
+                        module_name: c99_ext_identifier(tname),
+                        target_type: ttype,
+                        target_dir,
+                        public_headers_dir,
+                        sources,
+                        resources,
+                        copy_resources,
+                        core_data_models,
+                        core_data_mapping_models,
+                        dependency_keys: dep_keys,
+                        has_unrepresented_host_deps,
+                        plugin_usages,
+                        swift_language_mode,
+                        deployment_target: pkg_deployment_target.clone(),
+                        package_access: target_package_access,
+                        swift_flags,
+                        c_flags,
+                        cxx_flags,
+                        c_language_standard: pkg_c_std.clone(),
+                        cxx_language_standard: pkg_cxx_std.clone(),
+                        linker_frameworks,
+                        linker_libraries,
+                        binary_xcframework_path,
+                        system_modulemap_path,
+                        header_search_dirs: header_dirs_set.into_iter().collect(),
+                    },
+                    dyn_prod_deps,
+                    has_declared_resources,
+                ));
+            }
+            Ok(out_targets)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     for pkg_targets in all_pkg_targets {
-        for (k, t) in pkg_targets {
+        for (k, t, dyn_deps, has_decl_res) in pkg_targets {
+            if !dyn_deps.is_empty() {
+                graph
+                    .target_dynamic_product_deps
+                    .insert(k.clone(), dyn_deps);
+            }
+            if has_decl_res {
+                graph.targets_with_declared_resources.insert(k.clone());
+            }
             graph.targets.insert(k, t);
         }
     }
@@ -1995,190 +1946,4 @@ pub(super) fn extract_resolved_package_identities(source_root: &Path) -> Vec<Str
         }
     }
     ids.into_iter().collect()
-}
-
-fn is_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
-    excludes.iter().any(|ex| path == ex || path.starts_with(ex))
-}
-
-fn collect_processed_spm_resources(
-    path: &Path,
-    out: &mut Vec<PbxResourceItem>,
-    core_data_models: &mut Vec<PathBuf>,
-    core_data_mapping_models: &mut Vec<PathBuf>,
-) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "xcdatamodeld" || ext == "xcdatamodel" {
-        let pb = path.to_path_buf();
-        if !core_data_models.contains(&pb) {
-            core_data_models.push(pb);
-        }
-        return Ok(());
-    }
-    if ext == "xcmappingmodel" {
-        let pb = path.to_path_buf();
-        if !core_data_mapping_models.contains(&pb) {
-            core_data_mapping_models.push(pb);
-        }
-        return Ok(());
-    }
-    if path.is_dir() {
-        if ext == "xcassets" {
-            out.push(PbxResourceItem::XcAssets(path.to_path_buf()));
-            return Ok(());
-        }
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str())
-            && let Some(lang) = fname.strip_suffix(".lproj")
-        {
-            let mut children: Vec<PathBuf> =
-                fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
-            children.sort();
-            for child in children {
-                if child.is_file() {
-                    out.push(PbxResourceItem::LocalizedFile {
-                        lang: lang.to_string(),
-                        path: child,
-                    });
-                }
-            }
-            return Ok(());
-        }
-        let mut children: Vec<PathBuf> = fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
-        children.sort();
-        for child in children {
-            let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with('.')
-                || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
-            {
-                continue;
-            }
-            collect_processed_spm_resources(
-                &child,
-                out,
-                core_data_models,
-                core_data_mapping_models,
-            )?;
-        }
-        return Ok(());
-    }
-    if ext == "xcstrings" {
-        out.push(PbxResourceItem::XcStrings(path.to_path_buf()));
-    } else if path.is_file() {
-        out.push(PbxResourceItem::BundleFile(path.to_path_buf()));
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_spm_target_sources_recursive(
-    dir: &Path,
-    excludes: &[PathBuf],
-    explicit_resources: &[PathBuf],
-    sources: &mut Vec<PbxSourceFile>,
-    auto_resources: &mut Vec<PbxResourceItem>,
-    core_data_models: &mut Vec<PathBuf>,
-    core_data_mapping_models: &mut Vec<PathBuf>,
-    header_dirs: &mut BTreeSet<PathBuf>,
-    collect_implicit_resources: bool,
-) -> Result<()> {
-    if !dir.is_dir() || is_excluded(dir, excludes) {
-        return Ok(());
-    }
-    let mut children: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
-    children.sort();
-    for child in children {
-        let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.starts_with('.')
-            || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
-            || is_excluded(&child, excludes)
-        {
-            continue;
-        }
-        if explicit_resources
-            .iter()
-            .any(|r| child == *r || child.starts_with(r))
-        {
-            continue;
-        }
-        let ext = child
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "xcdatamodeld" || ext == "xcdatamodel" {
-            if collect_implicit_resources && !core_data_models.contains(&child) {
-                core_data_models.push(child);
-            }
-            continue;
-        }
-        if ext == "xcmappingmodel" {
-            if collect_implicit_resources && !core_data_mapping_models.contains(&child) {
-                core_data_mapping_models.push(child);
-            }
-            continue;
-        }
-        if child.is_dir() {
-            if matches!(
-                ext.as_str(),
-                "docc" | "playground" | "xcodeproj" | "xcworkspace"
-            ) {
-                continue;
-            }
-            if ext == "xcassets" {
-                if collect_implicit_resources {
-                    auto_resources.push(PbxResourceItem::XcAssets(child));
-                }
-                continue;
-            }
-            if let Some(lang) = name.strip_suffix(".lproj") {
-                if collect_implicit_resources {
-                    let mut lchildren: Vec<PathBuf> =
-                        fs::read_dir(&child)?.flatten().map(|e| e.path()).collect();
-                    lchildren.sort();
-                    for lc in lchildren {
-                        if lc.is_file() {
-                            auto_resources.push(PbxResourceItem::LocalizedFile {
-                                lang: lang.to_string(),
-                                path: lc,
-                            });
-                        }
-                    }
-                }
-                continue;
-            }
-            collect_spm_target_sources_recursive(
-                &child,
-                excludes,
-                explicit_resources,
-                sources,
-                auto_resources,
-                core_data_models,
-                core_data_mapping_models,
-                header_dirs,
-                collect_implicit_resources,
-            )?;
-        } else if child.is_file() {
-            if let Some(lang) = SourceLanguage::from_path_with_assembly(&child) {
-                sources.push(PbxSourceFile {
-                    path: child,
-                    language: lang,
-                    compiler_flags: Vec::new(),
-                });
-            } else if matches!(ext.as_str(), "h" | "hpp" | "hxx") {
-                if let Some(parent) = child.parent() {
-                    header_dirs.insert(parent.to_path_buf());
-                }
-            } else if ext == "xcstrings" && collect_implicit_resources {
-                auto_resources.push(PbxResourceItem::XcStrings(child));
-            }
-        }
-    }
-    Ok(())
 }

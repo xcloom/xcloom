@@ -17,7 +17,6 @@ use super::*;
 use crate::direct_profile_enabled;
 use crate::pbxproj_build::{compute_object_cache_toolchain_digest, SourceLanguage};
 use crate::spm_graph::{FullSpmGraph, ResolvedSpmTarget, SpmTargetType};
-#[cfg(unix)]
 use crate::spm_macros::HostMacroFlockGuard;
 use crate::spm_macros::{
     compile_host_macro_target_with_context, compiled_macro_from_path,
@@ -44,24 +43,87 @@ pub(super) struct HostMacroDirectPlan {
     pub(super) nested_macro_keys: BTreeSet<String>,
     /// Shared host library / system dependency keys compiled ONCE for all direct macros.
     pub(super) shared_host_dep_keys: BTreeSet<String>,
-    /// Target keys that must fall back to `compile_host_macro_target` (`swift build`).
-    pub(super) fallback_macro_keys: Vec<String>,
+    /// Target keys that must fall back to `compile_host_macro_target` (`swift build`), each with
+    /// the reason.
+    pub(super) fallback_macro_keys: Vec<(String, String)>,
 }
 
-fn is_target_direct_host_eligible(spec: &ResolvedSpmTarget) -> bool {
+/// Identities (lowercase) of the checked-out source-control packages that macro target `mtk`
+/// and every target it depends on, transitively, come from: the packages whose
+/// `Package.resolved` pins can change the compiled plugin. Local path packages have no pin and
+/// are left out (their manifests and sources are hashed directly); a package counts as checked
+/// out when its identity names a checkout or its root lies in one.
+///
+/// `None`, so the cache key hashes every pin, when the graph cannot vouch for the closure:
+/// `mtk` or a dependency is not in `graph`, a target in the closure uses a build tool plugin
+/// (the plugin's package is not a dependency edge), or a target's dependencies differ from those
+/// of the host macOS debug build of the macro (`has_unrepresented_host_deps`).
+pub(super) fn macro_pin_closure(graph: &FullSpmGraph, mtk: &str) -> Option<BTreeSet<String>> {
+    let checkout_roots: BTreeSet<PathBuf> = graph
+        .checkouts_by_identity
+        .values()
+        .flat_map(|p| [p.clone(), fs::canonicalize(p).unwrap_or_else(|_| p.clone())])
+        .collect();
+    let mut identities = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![mtk];
+    while let Some(key) = stack.pop() {
+        if !visited.insert(key) {
+            continue;
+        }
+        let target = graph.targets.get(key)?;
+        if !target.plugin_usages.is_empty() || target.has_unrepresented_host_deps {
+            return None;
+        }
+        let identity = target.package_identity.to_ascii_lowercase();
+        if graph.checkouts_by_identity.contains_key(&identity)
+            || checkout_roots
+                .iter()
+                .any(|root| target.package_root.starts_with(root))
+        {
+            identities.insert(identity);
+        }
+        stack.extend(target.dependency_keys.iter().map(String::as_str));
+    }
+    Some(identities)
+}
+
+/// Why `spec` cannot be compiled by the direct host compiler; `None` when it can.
+///
+/// The direct host compiler links the closure from `dependency_keys`, which the graph evaluated
+/// for the app's platform and configuration. A target whose edges differ from the macOS Debug
+/// host build's (`has_unrepresented_host_deps`) would compile without an edge the host keeps,
+/// possibly cleanly under `#if canImport`, or link one `swift build` leaves out, so it goes to
+/// `swift build`, which resolves the host closure itself.
+fn direct_host_blocker(spec: &ResolvedSpmTarget) -> Option<&'static str> {
+    if spec.has_unrepresented_host_deps
+        && matches!(
+            spec.target_type,
+            SpmTargetType::Regular | SpmTargetType::Macro | SpmTargetType::System
+        )
+    {
+        return Some(
+            "has a dependency edge that the macOS host build and this platform's graph resolve differently",
+        );
+    }
     match spec.target_type {
         SpmTargetType::Regular | SpmTargetType::Macro => {
-            spec.plugin_usages.is_empty()
-                && spec.resources.is_empty()
-                && spec.copy_resources.is_empty()
-                && spec.core_data_models.is_empty()
-                && spec.core_data_mapping_models.is_empty()
+            if !spec.plugin_usages.is_empty() {
+                Some("uses a build tool plugin")
+            } else if !spec.resources.is_empty() || !spec.copy_resources.is_empty() {
+                Some("has resources")
+            } else if !spec.core_data_models.is_empty() || !spec.core_data_mapping_models.is_empty()
+            {
+                Some("has Core Data models")
+            } else {
+                None
+            }
         }
-        SpmTargetType::System => true,
-        SpmTargetType::Binary
-        | SpmTargetType::Executable
-        | SpmTargetType::Plugin
-        | SpmTargetType::Test => false,
+        SpmTargetType::System => None,
+        SpmTargetType::Binary => Some("is a binary target"),
+        SpmTargetType::Executable => Some("is an executable target"),
+        SpmTargetType::Plugin => Some("is a plugin target"),
+        SpmTargetType::Test => Some("is a test target"),
     }
 }
 
@@ -79,33 +141,33 @@ pub(super) fn plan_host_macros_direct(
 
     for mtk in macro_keys {
         let Some(root_spec) = graph.targets.get(mtk) else {
-            fallback_macro_keys.push(mtk.clone());
+            fallback_macro_keys.push((mtk.clone(), "not in the SwiftPM graph".to_string()));
             continue;
         };
-        if !is_target_direct_host_eligible(root_spec) {
-            fallback_macro_keys.push(mtk.clone());
+        if let Some(why) = direct_host_blocker(root_spec) {
+            fallback_macro_keys.push((mtk.clone(), format!("the macro {why}")));
             continue;
         }
         let mut reg_closure = BTreeSet::new();
         let mut mac_closure = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut stack: Vec<String> = root_spec.dependency_keys.clone();
-        let mut ok = true;
+        let mut blocked: Option<String> = None;
         while let Some(dk) = stack.pop() {
             if dk == *mtk {
                 // Direct/indirect self-cycle on a macro target cannot be scheduled directly.
-                ok = false;
+                blocked = Some("it depends on itself".to_string());
                 break;
             }
             if !visited.insert(dk.clone()) {
                 continue;
             }
             let Some(dep_spec) = graph.targets.get(&dk) else {
-                ok = false;
+                blocked = Some(format!("dependency '{dk}' is not in the SwiftPM graph"));
                 break;
             };
-            if !is_target_direct_host_eligible(dep_spec) {
-                ok = false;
+            if let Some(why) = direct_host_blocker(dep_spec) {
+                blocked = Some(format!("dependency '{dk}' {why}"));
                 break;
             }
             if dep_spec.target_type == SpmTargetType::Macro {
@@ -119,12 +181,13 @@ pub(super) fn plan_host_macros_direct(
                 }
             }
         }
-        if ok {
-            direct_macro_keys.push(mtk.clone());
-            shared_host_dep_keys.extend(reg_closure);
-            nested_macro_keys.extend(mac_closure);
-        } else {
-            fallback_macro_keys.push(mtk.clone());
+        match blocked {
+            None => {
+                direct_macro_keys.push(mtk.clone());
+                shared_host_dep_keys.extend(reg_closure);
+                nested_macro_keys.extend(mac_closure);
+            }
+            Some(why) => fallback_macro_keys.push((mtk.clone(), why)),
         }
     }
 
@@ -314,7 +377,6 @@ fn compile_and_link_single_host_macro_direct(
         return compiled_macro_from_path(ms, existing);
     }
 
-    #[cfg(unix)]
     let _flock_guard =
         HostMacroFlockGuard::lock(&host_macros_root.join(format!(".{pkg_hash}.lock")))?;
 
@@ -531,7 +593,13 @@ where
     }
 
     let hash_ctx_ref = &hash_ctx;
-    let run_fallback_one = |mtk: &str, ms: &SpmMacroTargetSpec| -> Result<()> {
+    // Every macro built here left the direct host compiler; `reason` says why.
+    let run_fallback_one = |mtk: &str, ms: &SpmMacroTargetSpec, reason: &str| -> Result<()> {
+        req.ctx.counters.record_fallback(
+            &ms.target_name,
+            crate::perf_audit::DirectFallbackCategory::HostMacro,
+            format!("built with `swift build`: {reason}"),
+        );
         let start_ms = req.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
         let t_macro = Instant::now();
         let compiled = compile_host_macro_target_with_context(
@@ -566,7 +634,7 @@ where
                 let first_err_ref = &first_err;
                 let run_fb = &run_fallback_one;
                 s.spawn(move || {
-                    if let Err(e) = run_fb(mtk, ms) {
+                    if let Err(e) = run_fb(mtk, ms, "XCLOOM_DIRECT_HOST_MACROS=0") {
                         let mut g = first_err_ref.lock().unwrap();
                         if g.is_none() {
                             *g = Some(e);
@@ -607,6 +675,12 @@ where
         None
     };
 
+    let all_with = |reason: String| -> Vec<(String, String)> {
+        uncached_keys
+            .iter()
+            .map(|k| (k.clone(), reason.clone()))
+            .collect()
+    };
     let (direct_keys, nested_keys, fallback_keys, host_tc_opt) = match host_tc_res {
         Some(Ok(htc)) => (
             plan.direct_macro_keys,
@@ -620,18 +694,16 @@ where
                     "[direct-profile] host_macros direct toolchain probe failed ({err:#}); falling back to swift build"
                 );
             }
-            (Vec::new(), BTreeSet::new(), uncached_keys, None)
+            let why = format!("the host macOS toolchain probe failed: {err:#}");
+            (Vec::new(), BTreeSet::new(), all_with(why), None)
         }
-        None => (
+        None if missing_nested_specs => (
             Vec::new(),
             BTreeSet::new(),
-            if missing_nested_specs {
-                uncached_keys
-            } else {
-                plan.fallback_macro_keys
-            },
+            all_with("a nested macro it depends on has no SwiftPM spec".to_string()),
             None,
         ),
+        None => (Vec::new(), BTreeSet::new(), plan.fallback_macro_keys, None),
     };
 
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
@@ -644,13 +716,12 @@ where
 
     std::thread::scope(|outer| {
         // Fallback macros run via `swift build` concurrently.
-        for fbk in &fallback_keys {
+        for (fbk, why) in &fallback_keys {
             if let Some(&ms) = spec_by_key.get(fbk.as_str()) {
-                let fbk = fbk.clone();
                 let run_fb = &run_fallback_one;
                 let err_ref = &record_err;
                 outer.spawn(move || {
-                    if let Err(e) = run_fb(&fbk, ms) {
+                    if let Err(e) = run_fb(fbk, ms, why) {
                         err_ref(e);
                     }
                 });
@@ -696,6 +767,8 @@ where
                 llvm_lto: LlvmLtoMode::Off,
                 swift_lto: LlvmLtoMode::Off,
                 hot_ready: false,
+                explicit_hot_ready: false,
+                generate_dsyms: false,
             };
             let host_counters = CasCounters::default();
             let host_hdr_cache: Mutex<BTreeMap<PathBuf, [u8; 32]>> = Mutex::new(BTreeMap::new());
@@ -781,6 +854,7 @@ where
 
             let t_host_deps = Instant::now();
             let direct_ok_macros: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+            let direct_errs: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
             let host_profs: Mutex<Vec<SpmTargetProfile>> = Mutex::new(Vec::new());
 
             std::thread::scope(|hs| {
@@ -798,39 +872,21 @@ where
                         let art = BuiltDirectSpmTarget {
                             key: spec.key.clone(),
                             module_name: spec.module_name.clone(),
-                            archive_path: None,
-                            archive_digest: None,
-                            swiftmodule_dir: None,
-                            swiftmodule_digest: None,
-                            abi_pruned: false,
-                            recompiled_this_build: false,
                             public_headers_dir: pub_h.clone(),
                             modulemap_path: spec.system_modulemap_path.clone(),
-                            resource_bundle: None,
-                            resource_bundle_digest: String::new(),
-                            macro_plugins: Vec::new(),
-                            xcframeworks: Vec::new(),
                             linker_frameworks: spec.linker_frameworks.clone(),
                             linker_libraries: spec.linker_libraries.clone(),
-                            has_cxx: false,
-                            has_objc: false,
-                            hot_entry: None,
+                            ..Default::default()
                         };
                         host_interfaces.lock().unwrap().insert(
                             tk.clone(),
                             SpmInterfaceInfo {
                                 module_name: spec.module_name.clone(),
-                                swiftmodule_dir: None,
-                                swiftmodule_digest: None,
-                                abi_pruned: false,
-                                recompiled_this_build: false,
                                 public_headers_dir: pub_h,
                                 modulemap_path: spec.system_modulemap_path.clone(),
-                                macro_plugins: Vec::new(),
-                                xcframeworks: Vec::new(),
                                 linker_frameworks: spec.linker_frameworks.clone(),
                                 linker_libraries: spec.linker_libraries.clone(),
-                                has_cxx: false,
+                                ..Default::default()
                             },
                         );
                         host_built.lock().unwrap().insert(tk.clone(), art);
@@ -930,7 +986,8 @@ where
                             &SpmSingleTargetSpec {
                                 spec,
                                 graph: req.graph,
-                                dep_arts: &dep_arts,
+                                dep_arts: &dep_arts.declared,
+                                declared_dep_arts: &dep_arts.declared,
                                 source_root: req.source_root,
                                 work_root: host_work_ref,
                                 min_os: host_min_os_ref,
@@ -989,6 +1046,7 @@ where
                     let host_hdr_ref = &host_hdr_cache;
                     let host_pcm_gate_ref = &host_pcm_gate;
                     let ok_set_ref = &direct_ok_macros;
+                    let direct_errs_ref = &direct_errs;
                     let on_ready_ref = &on_ready;
                     hs.spawn(move || {
                             let start_ms = req.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
@@ -1091,6 +1149,10 @@ where
                                             ms.target_name
                                         );
                                     }
+                                    direct_errs_ref
+                                        .lock()
+                                        .unwrap()
+                                        .insert(mtk.clone(), format!("{err:#}"));
                                     if is_depended_by_host {
                                         err_ref(err);
                                     }
@@ -1130,15 +1192,21 @@ where
 
             // Transparently fall back to `swift build` for any direct macro that did not finish.
             let ok_set = direct_ok_macros.into_inner().unwrap();
+            let mut direct_errs = direct_errs.into_inner().unwrap();
+            let deps_err = host_err.lock().unwrap().as_ref().map(|e| format!("{e:#}"));
             for mtk in &direct_keys {
                 if !ok_set.contains(mtk)
                     && let Some(&ms) = spec_by_key.get(mtk.as_str())
                 {
-                    let mtk = mtk.clone();
+                    let why = match (direct_errs.remove(mtk), &deps_err) {
+                        (Some(e), _) => format!("direct host compilation failed: {e}"),
+                        (None, Some(e)) => format!("a shared host dependency failed: {e}"),
+                        (None, None) => "direct host compilation did not finish".to_string(),
+                    };
                     let run_fb = &run_fallback_one;
                     let err_ref = &record_err;
                     outer.spawn(move || {
-                        if let Err(e) = run_fb(&mtk, ms) {
+                        if let Err(e) = run_fb(mtk, ms, &why) {
                             err_ref(e);
                         }
                     });
@@ -1175,6 +1243,7 @@ mod tests {
             core_data_models: Vec::new(),
             core_data_mapping_models: Vec::new(),
             dependency_keys: deps.iter().map(|s| (*s).to_string()).collect(),
+            has_unrepresented_host_deps: false,
             plugin_usages: Vec::new(),
             swift_language_mode: "5".into(),
             deployment_target: None,
@@ -1255,7 +1324,13 @@ mod tests {
             plan.direct_macro_keys,
             vec!["case-paths::CasePathsMacros", "stateful::StatefulMacros"]
         );
-        assert_eq!(plan.fallback_macro_keys, vec!["custom::PluginMacro"]);
+        assert_eq!(
+            plan.fallback_macro_keys,
+            vec![(
+                "custom::PluginMacro".to_string(),
+                "the macro uses a build tool plugin".to_string()
+            )]
+        );
         assert!(plan.nested_macro_keys.is_empty());
         assert_eq!(plan.shared_host_dep_keys.len(), 3);
         assert!(plan
@@ -1275,6 +1350,229 @@ mod tests {
         assert!(nested_plan
             .nested_macro_keys
             .contains("case-paths::CasePathsMacros"));
+    }
+
+    #[test]
+    fn macro_pin_closure_follows_transitive_target_dependencies_only() {
+        let mut graph = FullSpmGraph::default();
+        for (key, tt, deps) in [
+            ("swift-syntax::SwiftSyntax", SpmTargetType::Regular, &[][..]),
+            (
+                "swift-syntax::SwiftSyntaxMacros",
+                SpmTargetType::Regular,
+                &["swift-syntax::SwiftSyntax"][..],
+            ),
+            ("shim::Shim", SpmTargetType::Regular, &[][..]),
+            (
+                "Helpers::MacroHelpers",
+                SpmTargetType::Regular,
+                &["swift-syntax::SwiftSyntaxMacros", "shim::Shim"][..],
+            ),
+            (
+                "app-macros::AppMacros",
+                SpmTargetType::Macro,
+                &["Helpers::MacroHelpers"][..],
+            ),
+            ("alamofire::Alamofire", SpmTargetType::Regular, &[][..]),
+            (
+                "broken::BrokenMacros",
+                SpmTargetType::Macro,
+                &["missing::Gone"][..],
+            ),
+        ] {
+            graph
+                .targets
+                .insert(key.into(), mk_spm_target(key, tt, deps));
+        }
+        // swift-syntax and alamofire are checkouts named by identity; `shim` is checked out under
+        // another directory name, so only its root places it in a checkout. `app-macros` and
+        // `Helpers` are local path packages without pins.
+        for (id, root) in [
+            ("swift-syntax", "/tmp/swift-syntax"),
+            ("alamofire", "/tmp/alamofire"),
+            ("swift-shim", "/tmp/shim"),
+        ] {
+            graph
+                .checkouts_by_identity
+                .insert(id.into(), PathBuf::from(root));
+        }
+        let closure = macro_pin_closure(&graph, "app-macros::AppMacros").unwrap();
+        assert_eq!(
+            closure.into_iter().collect::<Vec<_>>(),
+            ["shim", "swift-syntax"]
+        );
+        // A dependency the graph does not know leaves the closure unknown (full-file hashing).
+        assert_eq!(macro_pin_closure(&graph, "broken::BrokenMacros"), None);
+        assert_eq!(macro_pin_closure(&graph, "nope::Nope"), None);
+
+        // A build tool plugin anywhere in the closure brings in a package that is not a
+        // dependency edge, so the closure is unknown.
+        let mut with_plugin = graph.clone();
+        with_plugin
+            .targets
+            .get_mut("swift-syntax::SwiftSyntax")
+            .unwrap()
+            .plugin_usages
+            .push(("Gen".into(), Some("gen-plugin".into())));
+        assert_eq!(
+            macro_pin_closure(&with_plugin, "app-macros::AppMacros"),
+            None
+        );
+
+        // So does a dependency the graph dropped that the host macOS debug build keeps.
+        let mut host_only = graph.clone();
+        host_only
+            .targets
+            .get_mut("Helpers::MacroHelpers")
+            .unwrap()
+            .has_unrepresented_host_deps = true;
+        assert_eq!(macro_pin_closure(&host_only, "app-macros::AppMacros"), None);
+        assert!(macro_pin_closure(&host_only, "swift-syntax::SwiftSyntaxMacros").is_some());
+    }
+
+    /// A checked-out package `host-macros` under `root` whose macros reach helpers through
+    /// `.when(platforms: [.macOS])` and `.when(configuration: .debug)` edges, directly or via
+    /// `Bridge`, loaded as a SwiftPM graph for `platform` and configuration.
+    fn load_host_conditional_macro_graph(
+        root: &Path,
+        platform: ApplePlatform,
+        is_debug: bool,
+    ) -> FullSpmGraph {
+        let pkg = root.join("SourcePackages/checkouts/host-macros");
+        let names = [
+            "MacHelper",
+            "DebugHelper",
+            "IOSHelper",
+            "Bridge",
+            "OnMac",
+            "OnDebug",
+            "OnIOS",
+            "ViaBridge",
+            "Plain",
+        ];
+        for name in names {
+            let dir = pkg.join("Sources").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{name}.swift")), "public let v = 1\n").unwrap();
+        }
+        fs::write(
+            pkg.join("Package.swift"),
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+import CompilerPluginSupport
+
+let package = Package(
+    name: "HostMacros",
+    targets: [
+        .target(name: "MacHelper"),
+        .target(name: "DebugHelper"),
+        .target(name: "IOSHelper"),
+        .target(name: "Bridge", dependencies: [.target(name: "MacHelper", condition: .when(platforms: [.macOS]))]),
+        .macro(name: "OnMac", dependencies: [.target(name: "MacHelper", condition: .when(platforms: [.macOS]))]),
+        .macro(name: "OnDebug", dependencies: [.target(name: "DebugHelper", condition: .when(configuration: .debug))]),
+        .macro(name: "OnIOS", dependencies: [.target(name: "IOSHelper", condition: .when(platforms: [.iOS]))]),
+        .macro(name: "ViaBridge", dependencies: ["Bridge"]),
+        .macro(name: "Plain", dependencies: ["MacHelper"]),
+    ]
+)
+"#,
+        )
+        .unwrap();
+        crate::spm_graph::load_full_spm_graph(
+            Path::new("/usr/bin/swift"),
+            Path::new("/Applications/Xcode.app/Contents/Developer"),
+            "6.4",
+            &root.join("cas"),
+            None,
+            root,
+            &[],
+            &["host-macros".to_string()],
+            &[],
+            &[],
+            platform,
+            is_debug,
+            false,
+        )
+        .unwrap()
+    }
+
+    /// A-2: a macro whose dependency holds only on macOS or in Debug is planned from an iOS
+    /// Release graph that leaves it out, and one whose dependency holds only on iOS from a graph
+    /// that keeps it, so its key hashes every pin; the macOS Debug graph resolves each edge as
+    /// the host does and narrows the key.
+    #[test]
+    fn macro_pin_closure_falls_back_for_host_only_conditional_dependencies() {
+        let td = tempfile::tempdir().unwrap();
+        let pinned = Some(BTreeSet::from(["host-macros".to_string()]));
+
+        let ios_release = load_host_conditional_macro_graph(td.path(), ApplePlatform::Ios, false);
+        for mtk in [
+            "host-macros::OnMac",
+            "host-macros::OnDebug",
+            "host-macros::OnIOS",
+            "host-macros::ViaBridge",
+        ] {
+            assert_eq!(macro_pin_closure(&ios_release, mtk), None, "{mtk}");
+        }
+        assert_eq!(
+            macro_pin_closure(&ios_release, "host-macros::Plain"),
+            pinned
+        );
+
+        let macos_debug = load_host_conditional_macro_graph(td.path(), ApplePlatform::MacOs, true);
+        for mtk in [
+            "host-macros::OnMac",
+            "host-macros::OnDebug",
+            "host-macros::OnIOS",
+            "host-macros::ViaBridge",
+            "host-macros::Plain",
+        ] {
+            assert_eq!(macro_pin_closure(&macos_debug, mtk), pinned, "{mtk}");
+        }
+    }
+
+    /// A-2: the direct host compiler links the closure this platform's graph resolved, so a
+    /// macro that reaches a macOS-only or Debug-only edge in an iOS Release graph, or an iOS-only
+    /// edge the host build leaves out, is built with `swift build` and says why; on the macOS
+    /// Debug graph the same macros compile directly.
+    #[test]
+    fn plan_host_macros_direct_falls_back_for_host_only_conditional_dependencies() {
+        let td = tempfile::tempdir().unwrap();
+        let keys: Vec<String> = ["OnMac", "OnDebug", "OnIOS", "ViaBridge", "Plain"]
+            .into_iter()
+            .map(|n| format!("host-macros::{n}"))
+            .collect();
+        let why = "has a dependency edge that the macOS host build and this platform's graph resolve differently";
+
+        let ios_release = load_host_conditional_macro_graph(td.path(), ApplePlatform::Ios, false);
+        let plan = plan_host_macros_direct(&ios_release, &keys);
+        assert_eq!(plan.direct_macro_keys, ["host-macros::Plain"]);
+        assert_eq!(
+            plan.fallback_macro_keys,
+            [
+                ("host-macros::OnMac".to_string(), format!("the macro {why}")),
+                (
+                    "host-macros::OnDebug".to_string(),
+                    format!("the macro {why}")
+                ),
+                ("host-macros::OnIOS".to_string(), format!("the macro {why}")),
+                (
+                    "host-macros::ViaBridge".to_string(),
+                    format!("dependency 'host-macros::Bridge' {why}")
+                ),
+            ]
+        );
+
+        let macos_debug = load_host_conditional_macro_graph(td.path(), ApplePlatform::MacOs, true);
+        let plan = plan_host_macros_direct(&macos_debug, &keys);
+        assert_eq!(plan.direct_macro_keys, keys);
+        assert!(plan.fallback_macro_keys.is_empty());
+        assert_eq!(
+            plan.shared_host_dep_keys,
+            BTreeSet::from(
+                ["Bridge", "DebugHelper", "MacHelper"].map(|n| format!("host-macros::{n}"))
+            )
+        );
     }
 
     #[test]
@@ -1320,6 +1618,7 @@ mod tests {
             module_name: "MyMacros".into(),
             custom_path: None,
             dependencies: Vec::new(),
+            pin_closure: None,
         };
 
         let ctx_v1 = HostMacroHashContext {

@@ -2,22 +2,29 @@
 //! (`01-P1-12`), `.xcassets` live reapply (`02-P1-12`), and physical-device `.ips` crash capture &
 //! symbolication (`02-P1-11`) helpers for `xcloom dev` and `xcloom run`.
 
-use super::dev_tunnel::{finalize_layout_rebuild_report, DevTunnel};
+use super::dev_tunnel::{
+    finalize_layout_rebuild_report, push_dev_resource_patch_over_tunnel,
+    reset_dev_resources_over_tunnel, DevTunnel,
+};
 use super::keychain_sign;
 use super::{
-    infer_swift_module_name, physical_device_selector, prepare_dev_hot_agent_env, DevOptions,
+    collect_repo_xcassets, infer_swift_module_name, physical_device_selector,
+    prepare_dev_hot_agent_env, snapshot_xcstrings_bytes, DevOptions,
 };
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xcloom_canvas::{hot_reload_host_flags, CanvasWorkspace};
 use xcloom_car::{compile_xcassets_multi, CompileXcassetsOptions};
 use xcloom_core::config::ApplePlatform;
+use xcloom_direct::{DirectResourceChangeFile, DirectResourceHotOutcome};
+use xcloom_pack::resource_patch::BlockingResourceChange;
 use xcloom_sim::physical_device::{DeviceActRequest, PhysicalAgentLink};
 use xcloom_sim::telemetry::parse_or_symbolicate_ips_file;
 use xcloom_sim::{
@@ -384,6 +391,1049 @@ pub(crate) async fn reinstall_and_relaunch_dev_app(
         install_res,
         relaunch_res,
         replayed_actions,
+    }
+}
+
+/// Outcome of attempting an incremental C-1 resource hot-patch in `xcloom dev`.
+pub(crate) enum DevResourceHotOutcome {
+    /// Patch was built and confirmed applied in-process by the running app (zero relaunch).
+    AppliedHot,
+    /// Classifier rejected one or more changed resources or stack recovery escalated; caller must
+    /// run a full rebuild (`reset_sent == true` when an overlay reset was attempted).
+    RequiresFullRebuild {
+        reason: String,
+        blocking: Vec<BlockingResourceChange>,
+        reset_sent: bool,
+    },
+    /// Patch build or live delivery failed; app state was preserved.
+    Failed,
+    /// Direct hot index or baseline UUID unavailable (unmanaged or non-Direct build); caller
+    /// should fall back to legacy `.xcassets` recompilation / manual rebuild notice.
+    NotManagedFallback,
+}
+
+pub(crate) struct DevResourceHotContext<'a> {
+    pub(crate) args: &'a DevOptions,
+    pub(crate) repo_real: &'a Path,
+    pub(crate) direct_plat: &'a str,
+    pub(crate) preferred_variant: Option<&'a xcloom_direct::BuildVariant>,
+    pub(crate) baseline_code_uuid: Option<&'a str>,
+    pub(crate) relaunch_pending: bool,
+    pub(crate) changes: &'a [DirectResourceChangeFile],
+    pub(crate) session_modified_resources: &'a BTreeMap<PathBuf, bool>,
+    pub(crate) session_tracked: bool,
+    pub(crate) needs_cumulative_repush: bool,
+    pub(crate) previous_xcstrings: &'a BTreeMap<PathBuf, Vec<u8>>,
+    pub(crate) patch_gen: u64,
+    pub(crate) is_physical_device: bool,
+    pub(crate) active_sim_udid: Option<&'a str>,
+    pub(crate) persistent_device_client: Option<&'a PhysicalAgentLink>,
+}
+
+enum DevResourcePushOutcome {
+    Applied {
+        reloaded: Option<bool>,
+        push_ms: f64,
+    },
+    StackFull,
+}
+
+async fn push_dev_resource_bundle(
+    args: &DevOptions,
+    repo_real: &Path,
+    is_physical_device: bool,
+    active_sim_udid: Option<&str>,
+    persistent_device_client: Option<&PhysicalAgentLink>,
+    dev_tunnel: Option<&mut DevTunnel>,
+    wire_bundle_bytes: &[u8],
+) -> Result<DevResourcePushOutcome> {
+    let push_t0 = Instant::now();
+    if let Some(tun) = dev_tunnel {
+        let pair_wait = Duration::from_secs(args.ack_timeout_secs.clamp(1, 20));
+        match push_dev_resource_patch_over_tunnel(tun, wire_bundle_bytes, pair_wait).await {
+            Ok(o) => Ok(DevResourcePushOutcome::Applied {
+                reloaded: o.reloaded,
+                push_ms: o.push_ms,
+            }),
+            Err(err)
+                if crate::hot_resource_reload::is_resource_stack_full_error(&format!(
+                    "{err:#}"
+                )) =>
+            {
+                Ok(DevResourcePushOutcome::StackFull)
+            }
+            Err(err) => Err(err),
+        }
+    } else if is_physical_device {
+        let cli = persistent_device_client
+            .context("persistent_device_client unavailable for physical resource push")?;
+        match cli.push_and_reload_resources(wire_bundle_bytes) {
+            Ok(r) if r.ok => Ok(DevResourcePushOutcome::Applied {
+                reloaded: Some(true),
+                push_ms: r.push_reload_ms,
+            }),
+            Ok(_) => anyhow::bail!("device runner rejected resource patch (ok=false)"),
+            Err(err)
+                if crate::hot_resource_reload::is_resource_stack_full_error(&format!(
+                    "{err:#}"
+                )) =>
+            {
+                Ok(DevResourcePushOutcome::StackFull)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        let tok = crate::hot_reload_cli::resolve_loopback_token(
+            args.hot_port,
+            Some(repo_real),
+            active_sim_udid,
+        );
+        let bytes = wire_bundle_bytes.to_vec();
+        let port = args.hot_port;
+        let receipt = tokio::task::spawn_blocking(move || {
+            xcloom_canvas::hot_reload::send_loopback_reload_resources_request_with_token(
+                port,
+                &bytes,
+                tok.as_deref(),
+            )
+        })
+        .await
+        .context("joining loopback resource reload task")??;
+        if receipt["ok"].as_bool() == Some(true) {
+            Ok(DevResourcePushOutcome::Applied {
+                reloaded: Some(true),
+                push_ms: push_t0.elapsed().as_secs_f64() * 1000.0,
+            })
+        } else if crate::hot_resource_reload::is_resource_stack_full_receipt(&receipt) {
+            Ok(DevResourcePushOutcome::StackFull)
+        } else {
+            anyhow::bail!(
+                "XCLoomHotAgent rejected resource patch ({}): {}",
+                receipt["error_kind"].as_str().unwrap_or("rejected"),
+                receipt["error"]
+                    .as_str()
+                    .or_else(|| receipt["detail"].as_str())
+                    .unwrap_or("unknown error")
+            )
+        }
+    }
+}
+
+pub(crate) async fn reset_dev_resources_on_target(
+    args: &DevOptions,
+    repo_real: &Path,
+    is_physical_device: bool,
+    active_sim_udid: Option<&str>,
+    persistent_device_client: Option<&PhysicalAgentLink>,
+    dev_tunnel: Option<&mut DevTunnel>,
+) -> Result<()> {
+    let pair_wait = Duration::from_secs(args.ack_timeout_secs.clamp(1, 20));
+    reset_dev_resources_on_target_with_wait(
+        args,
+        repo_real,
+        is_physical_device,
+        active_sim_udid,
+        persistent_device_client,
+        dev_tunnel,
+        pair_wait,
+    )
+    .await
+}
+
+async fn reset_dev_resources_on_target_with_wait(
+    args: &DevOptions,
+    repo_real: &Path,
+    is_physical_device: bool,
+    active_sim_udid: Option<&str>,
+    persistent_device_client: Option<&PhysicalAgentLink>,
+    dev_tunnel: Option<&mut DevTunnel>,
+    pair_wait: Duration,
+) -> Result<()> {
+    if let Some(tun) = dev_tunnel {
+        reset_dev_resources_over_tunnel(tun, pair_wait).await
+    } else if is_physical_device {
+        let cli = persistent_device_client
+            .context("persistent_device_client unavailable for physical resource reset")?;
+        cli.reset_resources()
+    } else {
+        let tok = crate::hot_reload_cli::resolve_loopback_token(
+            args.hot_port,
+            Some(repo_real),
+            active_sim_udid,
+        );
+        let port = args.hot_port;
+        let receipt = tokio::task::spawn_blocking(move || {
+            xcloom_canvas::hot_reload::send_loopback_reset_resources_request_with_token(
+                port,
+                tok.as_deref(),
+            )
+        })
+        .await
+        .context("joining loopback resource reset task")??;
+        crate::hot_resource_reload::verify_reset_resources_receipt(&receipt)
+    }
+}
+
+/// Attempt C-1 incremental resource hot-routing in `xcloom dev` using Direct Engine's
+/// `hot-index.json` and `plan_and_build_direct_resource_patch`.
+pub(crate) async fn try_handle_dev_resource_changes(
+    ctx: DevResourceHotContext<'_>,
+    mut dev_tunnel: Option<&mut DevTunnel>,
+) -> Result<DevResourceHotOutcome> {
+    let DevResourceHotContext {
+        args,
+        repo_real,
+        direct_plat,
+        preferred_variant,
+        baseline_code_uuid,
+        relaunch_pending,
+        changes,
+        session_modified_resources,
+        session_tracked,
+        needs_cumulative_repush,
+        previous_xcstrings,
+        patch_gen,
+        is_physical_device,
+        active_sim_udid,
+        persistent_device_client,
+    } = ctx;
+    if changes.is_empty() {
+        return Ok(DevResourceHotOutcome::NotManagedFallback);
+    }
+    if relaunch_pending {
+        return Ok(DevResourceHotOutcome::RequiresFullRebuild {
+            reason: "previous rebuild did not install/relaunch onto the running host; full rebuild and relaunch required".into(),
+            blocking: Vec::new(),
+            reset_sent: false,
+        });
+    }
+    let Some(baseline_uuid) = baseline_code_uuid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DevResourceHotOutcome::NotManagedFallback);
+    };
+    let work_dir = crate::hot_reload_cli::resolve_active_direct_hot_work_dir_for_platform(
+        repo_real,
+        preferred_variant,
+        Some(direct_plat),
+    );
+    if !work_dir.join("hot-index.json").is_file() {
+        return Ok(DevResourceHotOutcome::NotManagedFallback);
+    }
+
+    let effective_changes = if needs_cumulative_repush {
+        if !session_tracked || session_modified_resources.is_empty() {
+            return Ok(DevResourceHotOutcome::RequiresFullRebuild {
+                reason: "previous resource overlay reset requires cumulative repush, but complete session history is unavailable; full rebuild required".into(),
+                blocking: Vec::new(),
+                reset_sent: true,
+            });
+        }
+        crate::hot_resource_reload::cumulative_session_resource_changes(
+            session_modified_resources,
+            changes,
+        )
+    } else {
+        changes.to_vec()
+    };
+
+    let t0 = Instant::now();
+    let work_dir_owned = work_dir.clone();
+    let plat_owned = direct_plat.to_string();
+    let baseline_owned = baseline_uuid.to_string();
+    let changes_owned = effective_changes;
+    let prev_xcstrings_owned = previous_xcstrings.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        crate::hot_resource_reload::build_direct_resource_patch_from_work_dir(
+            &work_dir_owned,
+            &plat_owned,
+            patch_gen,
+            &baseline_owned,
+            &changes_owned,
+            &prev_xcstrings_owned,
+            None,
+        )
+    })
+    .await
+    .context("joining direct resource hot-patch builder task")?;
+
+    match plan {
+        Ok(DirectResourceHotOutcome::RequiresFullRebuild { blocking }) => {
+            let reason = crate::hot_resource_reload::format_blocking_reasons(&blocking);
+            Ok(DevResourceHotOutcome::RequiresFullRebuild {
+                reason,
+                blocking,
+                reset_sent: needs_cumulative_repush,
+            })
+        }
+        Ok(DirectResourceHotOutcome::PatchReady {
+            mut wire_bundle_bytes,
+            mut updated_count,
+            mut deleted_count,
+            ..
+        }) => {
+            let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let first_push = push_dev_resource_bundle(
+                args,
+                repo_real,
+                is_physical_device,
+                active_sim_udid,
+                persistent_device_client,
+                dev_tunnel.as_deref_mut(),
+                &wire_bundle_bytes,
+            )
+            .await;
+
+            let push_res: Result<(Option<bool>, f64)> = match first_push {
+                Ok(DevResourcePushOutcome::Applied { reloaded, push_ms }) => {
+                    Ok((reloaded, push_ms))
+                }
+                Ok(DevResourcePushOutcome::StackFull) => {
+                    struct DevTargetTransport<'a> {
+                        args: &'a DevOptions,
+                        repo_real: &'a Path,
+                        is_physical_device: bool,
+                        active_sim_udid: Option<&'a str>,
+                        persistent_device_client: Option<&'a PhysicalAgentLink>,
+                        dev_tunnel: Option<&'a mut DevTunnel>,
+                    }
+                    impl crate::hot_resource_reload::ResourceStackRecoveryTransport for DevTargetTransport<'_> {
+                        type Applied = (Option<bool>, f64);
+                        async fn reset_resources(&mut self) -> Result<()> {
+                            reset_dev_resources_on_target(
+                                self.args,
+                                self.repo_real,
+                                self.is_physical_device,
+                                self.active_sim_udid,
+                                self.persistent_device_client,
+                                self.dev_tunnel.as_deref_mut(),
+                            )
+                            .await
+                        }
+                        async fn push_cumulative(
+                            &mut self,
+                            wire_bundle_bytes: &[u8],
+                        ) -> Result<
+                            crate::hot_resource_reload::StackFullPushResult<(Option<bool>, f64)>,
+                        > {
+                            match push_dev_resource_bundle(
+                                self.args,
+                                self.repo_real,
+                                self.is_physical_device,
+                                self.active_sim_udid,
+                                self.persistent_device_client,
+                                self.dev_tunnel.as_deref_mut(),
+                                wire_bundle_bytes,
+                            )
+                            .await?
+                            {
+                                DevResourcePushOutcome::Applied { reloaded, push_ms } => {
+                                    Ok(crate::hot_resource_reload::StackFullPushResult::Applied((
+                                        reloaded, push_ms,
+                                    )))
+                                }
+                                DevResourcePushOutcome::StackFull => {
+                                    Ok(crate::hot_resource_reload::StackFullPushResult::StackFull)
+                                }
+                            }
+                        }
+                    }
+                    let work_dir_c = work_dir.clone();
+                    let plat_c = direct_plat.to_string();
+                    let base_c = baseline_uuid.to_string();
+                    let prev_x_c = previous_xcstrings.clone();
+                    let recovery_gen = patch_gen.saturating_add(1);
+                    let mut transport = DevTargetTransport {
+                        args,
+                        repo_real,
+                        is_physical_device,
+                        active_sim_udid,
+                        persistent_device_client,
+                        dev_tunnel,
+                    };
+                    let recovery = crate::hot_resource_reload::recover_from_resource_stack_full(
+                        &mut transport,
+                        session_tracked,
+                        session_modified_resources,
+                        changes,
+                        |cumulative| async move {
+                            tokio::task::spawn_blocking(move || {
+                                crate::hot_resource_reload::build_direct_resource_patch_from_work_dir(
+                                    &work_dir_c,
+                                    &plat_c,
+                                    recovery_gen,
+                                    &base_c,
+                                    &cumulative,
+                                    &prev_x_c,
+                                    None,
+                                )
+                            })
+                            .await
+                            .context("joining cumulative resource recovery builder task")?
+                        },
+                    )
+                    .await;
+                    match recovery {
+                        crate::hot_resource_reload::StackFullRecoveryOutcome::Recovered {
+                            applied: (reloaded, push_ms),
+                            wire_bundle_bytes: cum_bytes,
+                            updated_count: cum_upd,
+                            deleted_count: cum_del,
+                        } => {
+                            wire_bundle_bytes = cum_bytes;
+                            updated_count = cum_upd;
+                            deleted_count = cum_del;
+                            Ok((reloaded, push_ms))
+                        }
+                        crate::hot_resource_reload::StackFullRecoveryOutcome::EscalateFullRebuild {
+                            reason,
+                            blocking,
+                            reset_sent,
+                        } => {
+                            return Ok(DevResourceHotOutcome::RequiresFullRebuild {
+                                reason,
+                                blocking,
+                                reset_sent,
+                            });
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match push_res {
+                Ok((reloaded, push_ms)) => {
+                    if args.json {
+                        crate::emit_json_line(serde_json::to_string_pretty(&json!({
+                            "event": "resource_hot_patch",
+                            "patch_gen": patch_gen,
+                            "succeeded": true,
+                            "reloaded": reloaded,
+                            "updated_count": updated_count,
+                            "deleted_count": deleted_count,
+                            "bundle_bytes": wire_bundle_bytes.len(),
+                            "build_ms": build_ms,
+                            "push_ms": push_ms,
+                            "total_ms": total_ms,
+                        }))?);
+                    } else {
+                        println!(
+                            "  [RESOURCE HOT-RELOAD v{patch_gen}] {updated_count} updated, {deleted_count} deleted ({} bytes) applied live in {total_ms:.1} ms",
+                            wire_bundle_bytes.len()
+                        );
+                    }
+                    Ok(DevResourceHotOutcome::AppliedHot)
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if args.json {
+                        crate::emit_json_line(serde_json::to_string_pretty(&json!({
+                            "event": "resource_hot_patch",
+                            "patch_gen": patch_gen,
+                            "succeeded": false,
+                            "reloaded": false,
+                            "error": msg,
+                            "total_ms": total_ms,
+                        }))?);
+                    } else {
+                        println!(
+                            "  [RESOURCE HOT-RELOAD FAILED v{patch_gen}] patch built ({build_ms:.1} ms) but NOT applied: {msg}"
+                        );
+                    }
+                    Ok(DevResourceHotOutcome::Failed)
+                }
+            }
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if args.json {
+                crate::emit_json_line(serde_json::to_string_pretty(&json!({
+                    "event": "resource_hot_patch",
+                    "patch_gen": patch_gen,
+                    "succeeded": false,
+                    "reloaded": false,
+                    "error": msg,
+                }))?);
+            } else {
+                println!("  [RESOURCE HOT-RELOAD FAILED v{patch_gen}] {msg}");
+            }
+            Ok(DevResourceHotOutcome::Failed)
+        }
+    }
+}
+
+type ResourceChangeDigests = BTreeMap<PathBuf, Option<[u8; 32]>>;
+
+struct ResourceRetryState {
+    digests: ResourceChangeDigests,
+    attempts: u32,
+    next_retry_at: Instant,
+}
+
+/// Watch-loop state for C-1 incremental resource hot-routing in `xcloom dev`: tracks session-wide
+/// modified resources (for `resource_stack_full` cumulative recovery), prior `.xcstrings` snapshots
+/// (for fail-closed source-language change checks), and bounded retry backoff on transient errors.
+pub(crate) struct DevResourceWatchState {
+    pub(crate) xcstrings_contents: BTreeMap<PathBuf, Vec<u8>>,
+    pub(crate) session_modified_resources: BTreeMap<PathBuf, bool>,
+    pub(crate) needs_cumulative_repush: bool,
+    retry_state: Option<ResourceRetryState>,
+}
+
+impl DevResourceWatchState {
+    pub(crate) fn new(xcstrings_contents: BTreeMap<PathBuf, Vec<u8>>) -> Self {
+        Self {
+            xcstrings_contents,
+            session_modified_resources: BTreeMap::new(),
+            needs_cumulative_repush: false,
+            retry_state: None,
+        }
+    }
+
+    pub(crate) fn should_attempt(
+        &mut self,
+        changes: &[DirectResourceChangeFile],
+        current: &BTreeMap<PathBuf, [u8; 32]>,
+    ) -> bool {
+        if changes.is_empty() {
+            self.retry_state = None;
+            return false;
+        }
+        let digests = Self::change_digests(changes, current);
+        match &self.retry_state {
+            Some(st) if st.digests == digests => {
+                st.attempts < 3 && Instant::now() >= st.next_retry_at
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn commit_baseline(
+        changes: &[DirectResourceChangeFile],
+        current: &BTreeMap<PathBuf, [u8; 32]>,
+        baseline: &mut BTreeMap<PathBuf, [u8; 32]>,
+    ) {
+        for ch in changes {
+            if let Some(d) = current.get(&ch.path) {
+                baseline.insert(ch.path.clone(), *d);
+            } else {
+                baseline.remove(&ch.path);
+            }
+        }
+    }
+
+    pub(crate) fn record_applied(
+        &mut self,
+        repo_real: &Path,
+        changes: &[DirectResourceChangeFile],
+        current: &BTreeMap<PathBuf, [u8; 32]>,
+        baseline: &mut BTreeMap<PathBuf, [u8; 32]>,
+    ) {
+        Self::commit_baseline(changes, current, baseline);
+        self.retry_state = None;
+        self.needs_cumulative_repush = false;
+        for ch in changes {
+            self.session_modified_resources
+                .insert(ch.path.clone(), ch.is_deletion);
+            if ch
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xcstrings"))
+            {
+                if ch.is_deletion {
+                    self.xcstrings_contents.remove(&ch.path);
+                } else if let Ok(bytes) = xcloom_core::fs_safe::read_bounded_regular_bytes(
+                    &ch.path,
+                    16 * 1024 * 1024,
+                    Some(repo_real),
+                ) {
+                    self.xcstrings_contents.insert(ch.path.clone(), bytes);
+                }
+            }
+        }
+    }
+
+    /// Record one failed attempt and return `true` when the 3-attempt retry budget is exhausted.
+    pub(crate) fn record_retry(
+        &mut self,
+        changes: &[DirectResourceChangeFile],
+        current: &BTreeMap<PathBuf, [u8; 32]>,
+    ) -> bool {
+        let digests = Self::change_digests(changes, current);
+        let attempts = match &self.retry_state {
+            Some(st) if st.digests == digests => st.attempts.saturating_add(1),
+            _ => 1,
+        };
+        let exhausted = attempts >= 3;
+        self.retry_state = Some(ResourceRetryState {
+            digests,
+            attempts,
+            next_retry_at: Instant::now() + Duration::from_secs(2),
+        });
+        exhausted
+    }
+
+    /// Record that an overlay reset was attempted without a succeeding cumulative push or rebuild.
+    /// Forces any subsequent resource delivery to push the full cumulative session union.
+    pub(crate) fn mark_needs_cumulative_repush(&mut self, changes: &[DirectResourceChangeFile]) {
+        self.needs_cumulative_repush = true;
+        for ch in changes {
+            self.session_modified_resources
+                .insert(ch.path.clone(), ch.is_deletion);
+        }
+    }
+
+    pub(crate) fn clear_after_rebuild(
+        &mut self,
+        changes: &[DirectResourceChangeFile],
+        current: &BTreeMap<PathBuf, [u8; 32]>,
+        baseline: &mut BTreeMap<PathBuf, [u8; 32]>,
+        fresh_xcstrings: BTreeMap<PathBuf, Vec<u8>>,
+    ) {
+        Self::commit_baseline(changes, current, baseline);
+        self.retry_state = None;
+        self.needs_cumulative_repush = false;
+        self.session_modified_resources.clear();
+        self.xcstrings_contents = fresh_xcstrings;
+    }
+
+    pub(crate) fn clear_retry(&mut self) {
+        self.retry_state = None;
+    }
+
+    fn change_digests(
+        changes: &[DirectResourceChangeFile],
+        current: &BTreeMap<PathBuf, [u8; 32]>,
+    ) -> BTreeMap<PathBuf, Option<[u8; 32]>> {
+        changes
+            .iter()
+            .map(|ch| (ch.path.clone(), current.get(&ch.path).copied()))
+            .collect()
+    }
+}
+
+/// Retry post-relaunch overlay clearing under ONE shared deadline across up to 3 attempts so
+/// tunnel/loopback retries stay strictly bounded and report failures explicitly.
+pub(crate) async fn reset_dev_resources_after_relaunch(
+    args: &DevOptions,
+    repo_real: &Path,
+    is_physical_device: bool,
+    active_sim_udid: Option<&str>,
+    persistent_device_client: Option<&PhysicalAgentLink>,
+    mut dev_tunnel: Option<&mut DevTunnel>,
+) -> Result<()> {
+    let budget = Duration::from_secs(args.ack_timeout_secs.clamp(2, 8));
+    let deadline = Instant::now() + budget;
+    let mut last_err = anyhow::anyhow!(
+        "post-relaunch resource overlay reset exhausted {} s budget",
+        budget.as_secs()
+    );
+    for _ in 0..3 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        tokio::time::sleep(remaining.min(Duration::from_millis(350))).await;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match tokio::time::timeout(
+            remaining,
+            reset_dev_resources_on_target_with_wait(
+                args,
+                repo_real,
+                is_physical_device,
+                active_sim_udid,
+                persistent_device_client,
+                dev_tunnel.as_deref_mut(),
+                remaining,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => last_err = err,
+            Err(_) => {
+                last_err = anyhow::anyhow!(
+                    "post-relaunch resource overlay reset timed out after {} s",
+                    budget.as_secs()
+                );
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub(crate) fn finalize_dev_resource_rebuild_report(
+    rebuild_attempted: bool,
+    rebuild_ok: bool,
+    rebuild_err_detail: Option<String>,
+    install_res: Option<std::result::Result<(), String>>,
+    relaunch_res: Option<std::result::Result<(), String>>,
+    post_reset_err: Option<String>,
+) -> super::dev_tunnel::LayoutRebuildReport {
+    let mut report =
+        finalize_layout_rebuild_report(rebuild_attempted, rebuild_ok, install_res, relaunch_res);
+    if !rebuild_ok && let Some(detail) = rebuild_err_detail {
+        report.reason = Some(format!("rebuild failed: {detail}"));
+    } else if report.applied
+        && let Some(reset_err) = post_reset_err
+    {
+        report.applied = false;
+        report.reason = Some(format!(
+            "rebuilt and relaunched, but clearing persisted resource overlay failed ({reset_err}); stale overlays may remain until reset or reinstall"
+        ));
+    }
+    report
+}
+
+pub(crate) fn emit_dev_resource_retry_exhausted(
+    json_mode: bool,
+    patch_gen: u64,
+    changes: &[DirectResourceChangeFile],
+) -> Result<()> {
+    let paths: Vec<String> = changes
+        .iter()
+        .map(|c| c.path.display().to_string())
+        .collect();
+    if json_mode {
+        crate::emit_json_line(serde_json::to_string_pretty(&json!({
+            "event": "resource_hot_patch_exhausted",
+            "patch_gen": patch_gen,
+            "attempts": 3,
+            "files": paths,
+            "error": "resource hot-reload failed 3 consecutive times; save again or restart `xcloom dev` for a full rebuild",
+        }))?);
+    } else {
+        println!(
+            "  [RESOURCE HOT-RELOAD EXHAUSTED v{patch_gen}] 3 consecutive attempts failed for {}; pausing retries until the next edit (or restart `xcloom dev` for a full rebuild)",
+            paths.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_dev_resource_rebuild_event(
+    json_mode: bool,
+    patch_gen: u64,
+    reason: &str,
+    blocking: &[BlockingResourceChange],
+    report: &super::dev_tunnel::LayoutRebuildReport,
+    rebuild_ms: f64,
+    replayed_actions: usize,
+) -> Result<()> {
+    if json_mode {
+        crate::emit_json_line(serde_json::to_string_pretty(&json!({
+            "event": "resource_full_rebuild",
+            "patch_gen": patch_gen,
+            "requires_full_rebuild": true,
+            "blocking": blocking,
+            "reason": reason,
+            "succeeded": report.applied,
+            "rebuilt": report.rebuilt,
+            "installed": report.installed,
+            "relaunched": report.relaunched,
+            "applied": report.applied,
+            "rebuild_reason": report.reason,
+            "rebuild_ms": rebuild_ms,
+            "replayed_actions": replayed_actions,
+        }))?);
+    } else if report.applied {
+        println!(
+            "  [RESOURCE-REBUILD v{patch_gen}] full rebuild required ({reason}) -> rebuilt, reinstalled and relaunched in {rebuild_ms:.1} ms (replayed {replayed_actions} action(s))"
+        );
+    } else {
+        println!(
+            "  [RESOURCE-REBUILD v{patch_gen}] full rebuild required ({reason}) -> NOT applied: {}",
+            report.reason.as_deref().unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
+/// Inputs borrowed from `xcloom dev`'s watch loop to handle one batch of resource edits.
+pub(crate) struct DevResourceLoopInputs<'a> {
+    pub(crate) args: &'a DevOptions,
+    pub(crate) repo_real: &'a Path,
+    pub(crate) effective_configuration: Option<String>,
+    pub(crate) has_xcode_proj: bool,
+    pub(crate) is_physical_device: bool,
+    pub(crate) is_tunnel_device: bool,
+    pub(crate) is_macos_target: bool,
+    pub(crate) dev_lower: &'a str,
+    pub(crate) active_sim_udid: Option<&'a str>,
+    pub(crate) active_bundle_id: &'a str,
+    pub(crate) sdk_opt_ref: Option<&'a Path>,
+    pub(crate) physical_signing: Option<&'a keychain_sign::DevPhysicalSigning>,
+    pub(crate) tunnel_launch_env: &'a [(String, String)],
+    pub(crate) persistent_device_client: Option<&'a PhysicalAgentLink>,
+    pub(crate) patch_out_dir: &'a Path,
+    pub(crate) changed_resources: &'a [DirectResourceChangeFile],
+    pub(crate) changed_xcassets: bool,
+    pub(crate) current: &'a BTreeMap<PathBuf, [u8; 32]>,
+    pub(crate) patch_gen: u64,
+}
+
+/// Dispatch one batch of watched resource edits in `xcloom dev` (incremental `XCLRP1` hot push,
+/// bounded retry, fail-closed full rebuild with overlay clearing, or legacy `.xcassets` fallback).
+/// Returns `Ok(true)` when a watch event was emitted.
+pub(crate) async fn handle_dev_resource_watch_batch(
+    inp: DevResourceLoopInputs<'_>,
+    resource_watch: &mut DevResourceWatchState,
+    baseline: &mut BTreeMap<PathBuf, [u8; 32]>,
+    host_baseline: &mut super::dev_loop::DevHostBaselineState,
+    built_app_dir: &mut Option<PathBuf>,
+    mut dev_tunnel: Option<&mut DevTunnel>,
+) -> Result<bool> {
+    let direct_plat = if inp.physical_signing.is_some() {
+        "ios"
+    } else if inp.is_macos_target {
+        "macos"
+    } else {
+        "ios-simulator"
+    };
+    let preferred_variant = if !inp.args.skip_initial_build {
+        Some(
+            super::dev_loop::build_dev_local_build_options(
+                inp.args,
+                inp.repo_real,
+                direct_plat,
+                inp.effective_configuration.clone(),
+                false,
+            )
+            .effective_build_variant(),
+        )
+    } else {
+        crate::hot_reload_cli::load_hot_session_state(inp.repo_real).and_then(|s| s.build_variant)
+    };
+    let baseline_uuid_str = host_baseline
+        .running_host_uuid
+        .as_ref()
+        .map(|u| u.as_str().to_string());
+    let res_outcome = try_handle_dev_resource_changes(
+        DevResourceHotContext {
+            args: inp.args,
+            repo_real: inp.repo_real,
+            direct_plat,
+            preferred_variant: preferred_variant.as_ref(),
+            baseline_code_uuid: baseline_uuid_str.as_deref(),
+            relaunch_pending: host_baseline.relaunch_pending,
+            changes: inp.changed_resources,
+            session_modified_resources: &resource_watch.session_modified_resources,
+            session_tracked: !inp.args.skip_initial_build,
+            needs_cumulative_repush: resource_watch.needs_cumulative_repush,
+            previous_xcstrings: &resource_watch.xcstrings_contents,
+            patch_gen: inp.patch_gen,
+            is_physical_device: inp.is_physical_device,
+            active_sim_udid: inp.active_sim_udid,
+            persistent_device_client: inp.persistent_device_client,
+        },
+        dev_tunnel.as_deref_mut(),
+    )
+    .await?;
+
+    match res_outcome {
+        DevResourceHotOutcome::AppliedHot => {
+            resource_watch.record_applied(
+                inp.repo_real,
+                inp.changed_resources,
+                inp.current,
+                baseline,
+            );
+            Ok(true)
+        }
+        DevResourceHotOutcome::Failed => {
+            if resource_watch.record_retry(inp.changed_resources, inp.current) {
+                emit_dev_resource_retry_exhausted(
+                    inp.args.json,
+                    inp.patch_gen,
+                    inp.changed_resources,
+                )?;
+            }
+            Ok(true)
+        }
+        DevResourceHotOutcome::RequiresFullRebuild {
+            reason,
+            blocking,
+            reset_sent,
+        } => {
+            let t_reb = Instant::now();
+            let rebuild_attempted = !inp.args.skip_initial_build
+                && std::env::consts::OS == "macos"
+                && inp.has_xcode_proj;
+            let (mut rebuild_ok, mut rebuild_err_detail, mut post_reset_err) = (false, None, None);
+            let (mut install_res, mut relaunch_res, mut replayed_actions) = (None, None, 0);
+            if rebuild_attempted {
+                let rebuild_kc = matches!(
+                    inp.physical_signing,
+                    Some(keychain_sign::DevPhysicalSigning::MacOsKeychain { .. })
+                );
+                let local_opts = super::dev_loop::build_dev_local_build_options(
+                    inp.args,
+                    inp.repo_real,
+                    direct_plat,
+                    inp.effective_configuration.clone(),
+                    rebuild_kc,
+                );
+                match xcloom_worker::run_local_pipeline(local_opts).await {
+                    Ok(res) => {
+                        rebuild_ok = res["status"].as_str() == Some("succeeded");
+                        if !rebuild_ok {
+                            rebuild_err_detail = res["error"]
+                                .as_str()
+                                .or_else(|| res["detail"].as_str())
+                                .map(str::to_string);
+                        } else if let Some(ap) = res["app_path"].as_str() {
+                            let pre_reset_ok = reset_dev_resources_on_target(
+                                inp.args,
+                                inp.repo_real,
+                                inp.is_physical_device,
+                                inp.active_sim_udid,
+                                inp.persistent_device_client,
+                                dev_tunnel.as_deref_mut(),
+                            )
+                            .await
+                            .is_ok();
+                            let app_p = PathBuf::from(ap);
+                            *built_app_dir = Some(app_p.clone());
+                            let outcome = {
+                                let ctx = DevAppRelaunchContext {
+                                    args: inp.args,
+                                    repo_real: inp.repo_real,
+                                    is_physical_device: inp.is_physical_device,
+                                    is_tunnel_device: inp.is_tunnel_device,
+                                    is_macos_target: inp.is_macos_target,
+                                    dev_lower: inp.dev_lower,
+                                    active_sim_udid: inp.active_sim_udid,
+                                    active_bundle_id: inp.active_bundle_id,
+                                    sdk_opt_ref: inp.sdk_opt_ref,
+                                    physical_signing: inp.physical_signing,
+                                    tunnel_launch_env: inp.tunnel_launch_env,
+                                    persistent_device_client: inp.persistent_device_client,
+                                    dev_tunnel: dev_tunnel.as_deref(),
+                                };
+                                match (inp.active_sim_udid, inp.active_bundle_id.is_empty()) {
+                                    (Some(udid), false) => {
+                                        super::dev_loop::delta_install_and_relaunch(
+                                            &ctx, udid, &app_p,
+                                        )
+                                        .await
+                                        .0
+                                    }
+                                    _ => reinstall_and_relaunch_dev_app(&ctx, &app_p).await,
+                                }
+                            };
+                            install_res = outcome.install_res;
+                            relaunch_res = outcome.relaunch_res;
+                            replayed_actions = outcome.replayed_actions;
+                            if !pre_reset_ok
+                                && install_res.as_ref().is_some_and(Result::is_ok)
+                                && relaunch_res.as_ref().is_some_and(Result::is_ok)
+                                && let Err(err) = reset_dev_resources_after_relaunch(
+                                    inp.args,
+                                    inp.repo_real,
+                                    inp.is_physical_device,
+                                    inp.active_sim_udid,
+                                    inp.persistent_device_client,
+                                    dev_tunnel.as_deref_mut(),
+                                )
+                                .await
+                            {
+                                post_reset_err = Some(format!("{err:#}"));
+                            }
+                        }
+                    }
+                    Err(err) => rebuild_err_detail = Some(format!("{err:#}")),
+                }
+            }
+            let rebuild_ms = t_reb.elapsed().as_secs_f64() * 1000.0;
+            let report = finalize_dev_resource_rebuild_report(
+                rebuild_attempted,
+                rebuild_ok,
+                rebuild_err_detail,
+                install_res,
+                relaunch_res,
+                post_reset_err,
+            );
+            host_baseline.record_rebuild_outcome(
+                &report,
+                built_app_dir
+                    .as_deref()
+                    .and_then(crate::hot_reload_cli::resolve_app_or_exec_uuid),
+            );
+            if report.applied {
+                let fresh_xs = snapshot_xcstrings_bytes(inp.repo_real, inp.current);
+                resource_watch.clear_after_rebuild(
+                    inp.changed_resources,
+                    inp.current,
+                    baseline,
+                    fresh_xs,
+                );
+                super::dev_loop::refresh_hot_session(
+                    inp.repo_real,
+                    built_app_dir.as_deref(),
+                    crate::hot_reload_cli::HotSessionState::default,
+                );
+            } else {
+                if reset_sent {
+                    resource_watch.mark_needs_cumulative_repush(inp.changed_resources);
+                }
+                if resource_watch.record_retry(inp.changed_resources, inp.current) {
+                    emit_dev_resource_retry_exhausted(
+                        inp.args.json,
+                        inp.patch_gen,
+                        inp.changed_resources,
+                    )?;
+                }
+            }
+            emit_dev_resource_rebuild_event(
+                inp.args.json,
+                inp.patch_gen,
+                &reason,
+                &blocking,
+                &report,
+                rebuild_ms,
+                replayed_actions,
+            )?;
+            Ok(true)
+        }
+        DevResourceHotOutcome::NotManagedFallback => {
+            DevResourceWatchState::commit_baseline(inp.changed_resources, inp.current, baseline);
+            resource_watch.clear_retry();
+            if inp.changed_xcassets {
+                let catalogs = collect_repo_xcassets(inp.repo_real);
+                let ctx = DevAppRelaunchContext {
+                    args: inp.args,
+                    repo_real: inp.repo_real,
+                    is_physical_device: inp.is_physical_device,
+                    is_tunnel_device: inp.is_tunnel_device,
+                    is_macos_target: inp.is_macos_target,
+                    dev_lower: inp.dev_lower,
+                    active_sim_udid: inp.active_sim_udid,
+                    active_bundle_id: inp.active_bundle_id,
+                    sdk_opt_ref: inp.sdk_opt_ref,
+                    physical_signing: inp.physical_signing,
+                    tunnel_launch_env: inp.tunnel_launch_env,
+                    persistent_device_client: inp.persistent_device_client,
+                    dev_tunnel: dev_tunnel.as_deref(),
+                };
+                if handle_dev_xcassets_change(
+                    &ctx,
+                    &catalogs,
+                    built_app_dir.as_deref(),
+                    inp.patch_out_dir,
+                )
+                .await?
+                {
+                    super::dev_loop::refresh_hot_session(
+                        inp.repo_real,
+                        built_app_dir.as_deref(),
+                        crate::hot_reload_cli::HotSessionState::default,
+                    );
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
     }
 }
 

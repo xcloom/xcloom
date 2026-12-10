@@ -6,10 +6,10 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xcloom-hero-worktree.zh-dark@2x.png">
-  <img src="docs/assets/xcloom-hero-worktree.zh-light@2x.png" width="1200" alt="新 git worktree 首次构建：6 个公开 iOS 应用上 xcloom 对比 xcodebuild，提速 3.96x 至 51.5x">
+  <img src="docs/assets/xcloom-hero-worktree.zh-light@2x.png" width="1200" alt="新 git worktree 首次构建：Xcode 27.1 上 6 个公开 iOS 应用 xcloom 对比 xcodebuild，提速 3.96x 至 51.5x">
 </picture>
 
-*6 个公开 iOS 应用在新建 git worktree 中的首次构建耗时（`xcodebuild` 对比 `xcloom build --engine direct`，3 轮中位数；[完整数据](#实测基准)与[复现记录](docs/claims-ledger.md)）。*
+*六个公开 iOS 应用在新建 git worktree 中的首次构建耗时（`xcodebuild` 对比 `xcloom`，Xcode 27.1，3 轮中位数）。在 Xcode 27.2 的 `34` 个原生 iOS 应用语料库上，直接构建引擎编译出 `28/34`（`82.4%`）个有效签名的 `.app`，其中 `19/34`（`55.9%`）与 `xcodebuild` 的递归 `.app` 文件清单完全一致，`--engine auto` 整体通过率为 `30/34`（`88.2%`）（[完整数据](#实测基准)与[复现记录](docs/claims-ledger.md)）。*
 
 在 macOS 上编译 iOS / macOS 应用仍需安装 Xcode 以提供 SDK 与编译器。支持的工程默认走直接构建引擎；工程用到引擎尚未覆盖的构建规则时，自动回退到 `xcodebuild`，并在构建输出中说明原因。现有仓库可直接运行，无需配置文件、无需改动工程、无需注册账号或配置任何 Agent。
 
@@ -32,6 +32,7 @@ curl -fsSL https://xcloom.dev/install.sh | sh
 
 ```sh
 xcloom build                             # 用直接构建引擎与本地跨工作树缓存编译
+xcloom verify parity --repo .            # 对照 xcodebuild 核验直接引擎设置与产物（加 --full 做完整对比）
 xcloom run                               # 构建、启动精简模拟器、安装运行并输出日志
 xcloom hot --file App/Home.swift         # 把单个 Swift 文件编译为签名 .dylib 补丁（加 --reload 推送到运行中的模拟器）
 ```
@@ -44,12 +45,12 @@ git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 
 需要核查本机 Xcode、签名证书与 App Store Connect 凭据时可运行 `xcloom doctor`。构建和发版命令支持 `--dry-run`，所有命令均支持 `--json` 结构化输出（退出码：`0` 成功、`1` 失败、`2` 参数错误）。
 
-## 核心能力
+## 四条主路径
 
-- **跨工作树直接构建与远程缓存（`build`、`xcodebuild`、`cache serve`）：** 直接调用 Xcode 自带的 `swiftc`、`clang`、`actool`、`ibtool`、`metal` 与 `xcstringstool`，以基于 APFS `clonefile(2)` 的内容寻址缓存跨 git worktree 复用产物（6 个公开 iOS 应用新工作树首次构建提速 `3.96x`–`51.5x`），并支持自托管 HTTP 或 S3/R2 远程二级缓存（[docs/direct-engine.md](docs/direct-engine.md)、[docs/remote-cas.md](docs/remote-cas.md)）。
-- **单文件 `.dylib` 热补丁与并存 `.dev` OTA（`hot`、`preview`、`ota`、`tunnel`）：** 只重新编译改动的 Swift 文件，生成签名 `.dylib`（Food Truck 热态 `0.37 s`；Signal-iOS `1.93 s` 对比 `xcodebuild` `27.37 s`，提速 `14.2x`）；扫码通过 HTTPS 安装独立的 `.dev` 版本，不覆盖真机上的 TestFlight 或正式版应用（[skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)）。
-- **排队裁剪模拟器与界面校验（`sim`、`matrix`、`diff-ui`、`e2e`、`ux`）：** 为模拟器冷启动排队，避免并行任务同时启动拖垮本机；启动前停用应用用不到的模拟器服务，最小 SwiftUI 应用物理内存由 `1.70 GiB` 降至 `0.72 GiB`（`-57.3%`），守护进程由 `190` 降至 `85`（`-55.3%`）。生成四态界面拼图（默认浅色、深色、Compact SE、深色 + AX-XXXL；RTL 等其他状态通过 `--states` 指定）与 PR 视觉差分卡片。
-- **免弹窗签名、`Assets.car`、预检与崩溃符号化：** `0.70 s` 打出 `85 MB` `.ipa`（`pack-ipa`），`0.43 s` 在内存中生成 Mach-O `CS_SuperBlob` 与 CMS 签名（`sign`），编译与检视 `Assets.car`（`car`），离线运行 `ITMS-*`、隐私清单与 `2.5.2` 检查（`preflight`）、包体符号可达性分析（`xray`，`0.37 s`）及 `.ips` 崩溃符号化（`symbolicate`，`41 ms` 对比 `atos` `501 ms`），以上耗时均在 macOS 上测得。在 Linux `x86_64` 上原生验证过的有 `car`、`sign`、`preflight`、`xray`、`symbolicate`、`upload-asc --dry-run` 与 `cache serve`。
+- **跨工作树直接构建、等价校验与远程缓存（`build`、`bench`、`verify parity`、`cache serve`）：** 直接调用 Xcode 自带的 `swiftc`、`clang`、`actool`、`ibtool`、`metal` 与 `xcstringstool`，以基于 APFS `clonefile(2)` 的内容寻址缓存跨 git worktree 复用产物（新工作树首次构建提速 `3.96x`–`51.5x`；Xcode 27.2 语料库上直接引擎编译通过 `28/34` 个有效签名 `.app`、`--engine auto` 通过 `30/34`），用 `verify parity` 对照 `xcodebuild` 核验构建等价，并支持自托管 HTTP 或 S3/R2 远程二级缓存（[docs/direct-engine.md](docs/direct-engine.md)、[docs/remote-cas.md](docs/remote-cas.md)）。
+- **真机实时预览与单文件 `.dylib` 热补丁（`preview --live`、`hot`、`ota`、`tunnel`、`provision --dev-for`）：** 只重新编译改动的 Swift 文件并生成签名 `.dylib` 补丁（Food Truck 热态 `0.37 s`；Signal-iOS `1.93 s` 对比 `xcodebuild` `27.37 s`，提速 `14.2x`），在 `--hot-ready` 构建上同步热重载 `.xcstrings`/`.strings` 与资源改动（`14/14` 个 `iOS >= 17.0` 公开应用通过验证），扫码通过 HTTPS 安装独立的 `.dev` 版本，不覆盖真机上的 TestFlight 或正式版应用（[skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)）。
+- **排队裁剪模拟器、运行与测试（`sim`、`run`、`test`、`matrix`、`diff-ui`）：** 为模拟器冷启动排队，避免并行任务同时启动拖垮本机；启动前停用应用用不到的模拟器服务，最小 SwiftUI 应用物理内存由 `1.70 GiB` 降至 `0.72 GiB`（`-57.3%`），守护进程由 `190` 降至 `85`（`-55.3%`）。支持 XCTest 与 SwiftPM 测试、四态界面拼图（默认浅色、深色、Compact SE、深色 + AX-XXXL；RTL 等其他状态通过 `--states` 指定）与 PR 视觉差分卡片。
+- **上架预检、免弹窗签名与 TestFlight 发版（`testflight`、`preflight`、`sign`、`pack-ipa`、`car`、`xray`、`symbolicate`）：** `0.70 s` 打出 `85 MB` `.ipa`（`pack-ipa`），`0.43 s` 在内存中生成 Mach-O `CS_SuperBlob` 与 CMS 签名（`sign`），编译与检视 `Assets.car`（`car`），离线运行 `ITMS-*`、隐私清单与 `2.5.2` 检查（`preflight`）、包体符号可达性分析（`xray`，`0.37 s`）及 `.ips` 崩溃符号化（`symbolicate`，`41 ms` 对比 `atos` `501 ms`），以上耗时均在 macOS 上测得。在 Linux `x86_64` 上原生验证过的有 `car`、`sign`、`preflight`、`xray`、`symbolicate`、`upload-asc --dry-run` 与 `cache serve`。
 
 ## 实测基准
 
@@ -60,17 +61,15 @@ git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 
 *`iPhone Air`（`iOS 27.3`，启动后静置 `12 s`，两轮交替中位数，`ri_phys_footprint`）每台已启动模拟器内存与进程数对比，每组均与各自的原生启动对照（[复现记录](docs/claims-ledger.md)）。*
 
-### 六个公开 iOS 应用（`xcloom` 对比 `xcodebuild`）
+### 四个公开 iOS 应用（`xcloom` 对比 `xcodebuild`）
 
-Mac15,14（Apple M3 Ultra、macOS 26.6.2、Xcode 27.1，`iphonesimulator` `arm64` Debug，`XCLOOM_NO_GLOBAL_CAS=1`，远程 SwiftPM 依赖预先解析）3 轮中位数。6 个仓库均经直接构建引擎完成（`fallback_reason=-`），并通过 `codesign --verify --deep --strict`、`plutil -lint` 与改动符号校验。原始数据见 [tests/corpus/bench/large-oss-direct-engine/](tests/corpus/bench/large-oss-direct-engine/)；在自己的仓库中可运行 `xcloom bench --repo . --rounds 2 --markdown` 直接复测。
+耗时数据为 Mac15,14（Apple M3 Ultra、macOS 26.6.2、Xcode 27.1、`iphonesimulator` `arm64` Debug、`XCLOOM_NO_GLOBAL_CAS=1`，远程 SwiftPM 依赖预先解析）上的 3 轮中位数。在 Xcode 27.2（`27B52`）下，`tests/corpus/corpus.json` 覆盖 `41` 个固定提交的公开仓库（尝试构建 `34` 个原生 iOS 应用）：直接引擎编译出 `28/34`（`82.4%`）个有效签名 `.app`，其中 `19/34`（`55.9%`）与 `xcodebuild` 的递归 `.app` 文件清单零差异（最初 18 个原生应用的零差异通过率由 `5/18` 提至 `13/18`，即 `72.2%`），`--engine auto` 整体通过率为 `30/34`（`88.2%`）；另有 `14/14` 个 `iOS >= 17.0` 应用通过 `--hot-ready` 编译验证。原始 TSV 与逐应用明细见 [tests/corpus/bench/large-oss-direct-engine/](tests/corpus/bench/large-oss-direct-engine/) 与 [tests/corpus/bench/v0.11.2-baselines/](tests/corpus/bench/v0.11.2-baselines/)；在自己的仓库中可运行 `xcloom bench --repo . --rounds 2 --markdown` 直接复测。
 
 | 公开仓库（固定提交） | 空缓存冷构 A（`wt1`） | 无改动重编 B（`wt1`） | 新建工作树 C（`wt2`） | 单行改动 D（`wt2`） |
 | --- | ---: | ---: | ---: | ---: |
 | `apple/sample-food-truck`（`3954a769e99f`） | `7.78 s` vs `23.90 s`（`3.07x`） | `0.22 s` vs `3.63 s`（`16.5x`） | `0.45 s`（`11/0`）vs `23.16 s`（`51.5x`） | `1.51 s` vs `5.43 s`（`3.60x`） |
 | `Dimillian/IceCubesApp`（`98098b9c4b59`） | `26.85 s` vs `45.68 s`（`1.70x`） | `0.63 s` vs `12.08 s`（`19.2x`） | `1.00 s`（`63/0`）vs `45.97 s`（`46.0x`） | `3.30 s` vs `12.94 s`（`3.92x`） |
-| `Ranchero-Software/NetNewsWire`（`cf07204cce7f`） | `14.27 s` vs `23.22 s`（`1.63x`） | `0.51 s` vs `15.12 s`（`29.6x`） | `1.60 s`（`54/4`）vs `22.47 s`（`14.0x`） | `3.49 s` vs `14.29 s`（`4.09x`） |
 | `jellyfin/Swiftfin`（`5d48ca973c9e`） | `56.65 s` vs `70.55 s`（`1.25x`） | `2.03 s` vs `11.74 s`（`5.78x`） | `3.03 s`（`78/0`）vs `58.70 s`（`19.4x`） | `18.28 s` vs `32.83 s`（`1.80x`） |
-| `signalapp/Signal-iOS`（`a690a26d2cfe`） | `69.02 s` vs `76.70 s`（`1.11x`） | `1.94 s` vs `10.27 s`（`5.29x`） | `5.15 s`（`75/0`）vs `74.10 s`（`14.4x`） | `14.18 s` vs `31.16 s`（`2.20x`） |
 | `wikimedia/wikipedia-ios`（`11a763dea0c8`） | `48.37 s` vs `62.34 s`（`1.29x`） | `9.70 s` vs `23.50 s`（`2.42x`） | `11.95 s`（`311/0`）vs `47.36 s`（`3.96x`） | `16.00 s` vs `23.96 s`（`1.50x`） |
 
 ### 子系统实测与 Linux 原生验证
@@ -79,7 +78,7 @@ Mac15,14（Apple M3 Ultra、macOS 26.6.2、Xcode 27.1，`iphonesimulator` `arm64
 
 | 子系统 | 对照基线 | XCLoom |
 | --- | --- | --- |
-| 单文件 `.dylib` 热补丁（`xcloom hot`） | `xcodebuild` 重新构建 Signal-iOS（`85.4 MB`）：`27.37 s` | Signal-iOS `89 KB` `.dylib`：`1.93 s`（`14.2x`）；Food Truck 热态：`0.37 s` |
+| 单文件 `.dylib` 热补丁（`xcloom hot`） | `xcodebuild` 重新构建 Signal-iOS（`85.4 MB`）：`27.37 s` | Food Truck 热态：`0.37 s`；Signal-iOS `89 KB` `.dylib`：`1.93 s`（`14.2x`） |
 | `.xcarchive -> .ipa` 压包（`85 MB`，26 个嵌套包） | `ditto` + `codesign -s -` + `ditto`：`1.40 s` | `pack-ipa`（`64 MB` 分波 SIMD `zlib-rs`，ad-hoc）：`0.70 s`（`2.0x`） |
 | Mach-O 与 CMS 签名（`85 MB`，27 个包） | `/usr/bin/codesign --force --deep -s -`：`0.35 s` | `xcloom sign`：CMS `0.43 s` / ad-hoc `0.35 s`（macOS）；Linux `x86_64` 原生通过 |
 | 模拟器启动前裁剪（`iPhone Air`，`iOS 27.3`） | 原生：`1.70 GiB`–`1.88 GiB`，`190`–`213` 进程 | 默认：`1.50 GiB`（`-20.3%`）、`140` 进程（`-34.3%`）；`--for`：`0.72 GiB`（`-57.3%`）、`85` 进程（`-55.3%`） |
@@ -182,9 +181,9 @@ bearer_token_env_var = "XCLOOM_TOKEN"
 Codex 调用 MCP 工具时最多等 `tool_timeout_sec`（未设置时为 60）。在 Codex 里调用构建工具，`wait_seconds` 请设为 40 或更小，或者给 `xcloom-cloud` 调大 `tool_timeout_sec`。
 
 <details>
-<summary>完整索引：65 个命令与 37 个 MCP 工具</summary>
+<summary>完整命令与 MCP 工具索引</summary>
 
-| 分类 | CLI 子命令（65 个，加 4 个旧缓存命令名共 `69` 个） | MCP 工具（`37`） |
+| 分类 | CLI 子命令（`69`，见 `xcloom help --all`） | MCP 工具（`37`，见 `xcloom mcp --profile full`） |
 | --- | --- | --- |
 | 初始化、诊断与 Skill | `init`, `doctor`, `disk`, `explain`, `trace`, `toolchain`, `frameworks`, `lsp`, `bsp`, `completions`, `mcp`, `skill`, `telemetry`, `login`, `logout`, `whoami`, `context` | `xcloom_disk`, `xcloom_explain`, `xcloom_trace`, `xcloom_toolchain`, `xcloom_frameworks`, `xcloom_skill` |
 | 构建、热补丁与测试 | `build`, `xcodebuild`, `bench`, `hot`, `bisect`, `run`, `dev`, `test`, `clean` | `xcloom_build`, `xcloom_hot`, `xcloom_test` |
@@ -241,7 +240,7 @@ rm -rf ~/.config/xcloom ~/.xcloom ~/.cache/xcloom
 - **[跨网 OTA 与隧道](skills/xcloom/references/ota-and-cloudflare-tunnel.md)：** 把 `.dev` 构建装到不在同一网络的手机上，并向它推送实时补丁。
 - **[实测台账](docs/claims-ledger.md)：** 文档中每个数字对应的脚本与实测记录。
 - **[工作树缓存](docs/worktree-cache.md)** 与 **[测试与验证](docs/testing.md)：** `xcodebuild` 引擎的跨工作树缓存，以及如何运行基准与验证脚本。
-- **[匿名统计说明](docs/telemetry.md)** 与 **[许可协议说明](docs/licensing.md)：** 统计会发送哪些数据、如何关闭，以及各部分适用的许可协议。
+- **[匿名统计说明](docs/telemetry.md)** 与 **[许可协议说明](docs/licensing.md)：** 默认关闭的匿名统计开关与开启后的字段范围，以及各部分适用的许可协议。
 
 ## 范围、匿名统计与许可
 
@@ -249,7 +248,7 @@ rm -rf ~/.config/xcloom ~/.xcloom ~/.cache/xcloom
 
 **实验性能力。** 无头 Canvas 分支图（`canvas`）与 `iPhone Duo` 双屏检查（依赖 iOS 27.1 SDK）目前由测试工程与模拟输入覆盖，尚未在真机或真实 Apple 服务 CI 上做端到端验证。
 
-**匿名统计。** CLI 匿名统计在交互式开发机上默认开启（可关闭），在 CI 中默认关闭。首次运行时在 `stderr` 打印一行提示（`--json` 与 MCP stdio 不输出），且当次不上报，便于在发送任何事件前关闭。采集范围限定在 32 项字段白名单内，90 天后自动删除，不采集源码、文件路径、项目名、凭据、原始 `stderr` 或客户端 IP（实现见 [crates/xcloom-cli/src/telemetry.rs](crates/xcloom-cli/src/telemetry.rs)，规范见 [docs/telemetry.md](docs/telemetry.md)）；可随时通过 `xcloom telemetry off`、`DO_NOT_TRACK=1` 或 `XCLOOM_NO_TELEMETRY=1` 关闭。
+**匿名统计。** CLI 匿名统计默认关闭（opt-in），在交互式开发机与 CI 中均不上报、不打印 `stderr` 提示，也不创建 `~/.config/xcloom/telemetry.json`。仅在显式执行 `xcloom telemetry on` 或设置 `XCLOOM_TELEMETRY=1` 时开启；`xcloom telemetry off`、`DO_NOT_TRACK=1`、`XCLOOM_NO_TELEMETRY=1` 及 CI 环境变量始终优先生效。开启后仅采集 32 项字段白名单，90 天后自动删除，不采集源码、文件路径、项目名、凭据、原始 `stderr` 或客户端 IP（实现见 [crates/xcloom-cli/src/telemetry.rs](crates/xcloom-cli/src/telemetry.rs)，规范见 [docs/telemetry.md](docs/telemetry.md)）。如需在关闭统计的情况下本地排查直接构建引擎回退原因，可运行 `xcloom verify parity --redact-report <file>`。
 
 **许可协议。** 按组件分别授权（详见 [docs/licensing.md](docs/licensing.md) 与 [NOTICE](NOTICE)）：
 - **Agent Skill（`skills/`）与插件清单：** Apache-2.0（[skills/LICENSE-APACHE](skills/LICENSE-APACHE)、[LICENSE-APACHE](LICENSE-APACHE)）。

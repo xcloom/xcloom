@@ -18,38 +18,44 @@ use xcloom_sim::{
     MachOBuildPlatform, SimInstrumentedLaunchSpec, SimLeaseGuard,
 };
 
-/// Read the C source behind `pub const <const_name>: &str`, whether it is an inline raw string
-/// (`r#"..."#`) or `include_str!("<relative path>")`.
+/// Read the C source behind `pub const|static <const_name>: &str`, whether it is an inline raw
+/// string (`r#"..."#`) or `include_str!("<relative path>")`.
 fn extract_raw_rust_const(rs_path: &Path, const_name: &str) -> String {
     let src = fs::read_to_string(rs_path)
         .unwrap_or_else(|e| panic!("reading {} for {const_name}: {e}", rs_path.display()));
-    let include_marker = format!("pub const {const_name}: &str = include_str!(\"");
-    if let Some(pos) = src.find(&include_marker) {
-        let tail = &src[pos + include_marker.len()..];
-        let end = tail
-            .find("\")")
-            .unwrap_or_else(|| panic!("unterminated include_str! for {const_name}"));
-        let included = rs_path
-            .parent()
-            .expect("source file has a parent dir")
-            .join(&tail[..end]);
-        return fs::read_to_string(&included).unwrap_or_else(|e| {
-            panic!(
-                "reading include_str! target {} for {const_name}: {e}",
-                included.display()
-            )
-        });
+    for kw in ["const", "static"] {
+        let include_marker = format!("pub {kw} {const_name}: &str = include_str!(\"");
+        if let Some(pos) = src.find(&include_marker) {
+            let tail = &src[pos + include_marker.len()..];
+            let end = tail
+                .find("\")")
+                .unwrap_or_else(|| panic!("unterminated include_str! for {const_name}"));
+            let included = rs_path
+                .parent()
+                .expect("source file has a parent dir")
+                .join(&tail[..end]);
+            return fs::read_to_string(&included).unwrap_or_else(|e| {
+                panic!(
+                    "reading include_str! target {} for {const_name}: {e}",
+                    included.display()
+                )
+            });
+        }
     }
-    let marker = format!("pub const {const_name}: &str = r#\"");
-    let start = src
-        .find(&marker)
-        .unwrap_or_else(|| panic!("missing {marker} in {}", rs_path.display()))
-        + marker.len();
-    let tail = &src[start..];
-    let end = tail
-        .find("\"#;")
-        .unwrap_or_else(|| panic!("unterminated raw string for {const_name}"));
-    tail[..end].to_string()
+    for kw in ["const", "static"] {
+        let marker = format!("pub {kw} {const_name}: &str = r#\"");
+        if let Some(pos) = src.find(&marker) {
+            let tail = &src[pos + marker.len()..];
+            let end = tail
+                .find("\"#;")
+                .unwrap_or_else(|| panic!("unterminated raw string for {const_name}"));
+            return tail[..end].to_string();
+        }
+    }
+    panic!(
+        "missing pub const/static {const_name}: &str in {}",
+        rs_path.display()
+    );
 }
 
 /// Frameworks and `-l` libraries `XCLOOM_REPRO_SHIM_C` links against (mirrors

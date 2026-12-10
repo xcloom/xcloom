@@ -123,7 +123,7 @@ fn stage_spm_test_resource_bundle(
     {
         return Ok(None);
     }
-    let bname = format!("{}_{}.bundle", spec.package_name, spec.name);
+    let bname = super::spm_target::spm_resource_bundle_name(spec);
     let bdir = target_work_dir.join(&bname);
     if bdir.exists() {
         let _ = fs::remove_dir_all(&bdir);
@@ -131,6 +131,8 @@ fn stage_spm_test_resource_bundle(
     fs::create_dir_all(&bdir)?;
     let mut xcassets = Vec::new();
     let mut metal_sources = Vec::new();
+    let ib_entries = super::spm_target::collect_confined_spm_ib_entries(spec, &spec.package_root)?;
+    super::spm_target::validate_spm_bundle_resource_destinations(spec, &ib_entries)?;
     for r in &spec.resources {
         match r {
             PbxResourceItem::XcAssets(p) => xcassets.push(p.clone()),
@@ -139,15 +141,25 @@ fn stage_spm_test_resource_bundle(
                 let _ = compile_xcstrings_cached(p, pkg_root, &bdir, &xc_ctx)?;
             }
             PbxResourceItem::LocalizedFile { lang, path } => {
+                if super::spm_target::is_spm_ib_file(path) {
+                    continue;
+                }
                 if path.exists() {
                     let lp = bdir.join(format!("{lang}.lproj"));
                     fs::create_dir_all(&lp)?;
                     if let Some(fname) = path.file_name() {
-                        clone_or_copy_entry(path, &lp.join(fname))?;
+                        super::spm_target::copy_spm_resource_dereferencing_symlinks(
+                            path,
+                            &lp.join(fname),
+                            pkg_root,
+                        )?;
                     }
                 }
             }
             PbxResourceItem::BundleFile(path) => {
+                if super::spm_target::is_spm_ib_file(path) {
+                    continue;
+                }
                 if path.is_file()
                     && path
                         .extension()
@@ -160,7 +172,11 @@ fn stage_spm_test_resource_bundle(
                 } else if path.exists()
                     && let Some(fname) = path.file_name()
                 {
-                    clone_or_copy_entry(path, &bdir.join(fname))?;
+                    super::spm_target::copy_spm_resource_dereferencing_symlinks(
+                        path,
+                        &bdir.join(fname),
+                        pkg_root,
+                    )?;
                 }
             }
         }
@@ -169,7 +185,11 @@ fn stage_spm_test_resource_bundle(
         if cp.exists()
             && let Some(fname) = cp.file_name()
         {
-            clone_or_copy_entry(cp, &bdir.join(fname))?;
+            super::spm_target::copy_spm_resource_dereferencing_symlinks(
+                cp,
+                &bdir.join(fname),
+                pkg_root,
+            )?;
         }
     }
     if !xcassets.is_empty() {
@@ -185,6 +205,7 @@ fn stage_spm_test_resource_bundle(
                 device_families,
                 dev_lang: "en",
                 generate_swift_asset_symbols: false,
+                generate_swift_asset_symbol_extensions: false,
                 asset_optimization: None,
             },
             &spm_test_ctx.with_cache_dir(effective_cache_dir),
@@ -192,6 +213,18 @@ fn stage_spm_test_resource_bundle(
         if let Some(sym) = act.generated_symbols_swift {
             extra_generated_swift.push(sym);
         }
+    }
+    if !ib_entries.is_empty() {
+        let ib_module_name = super::spm_target::spm_resource_bundle_stem(spec);
+        let _ = compile_ibtool_entries_cached(
+            &ib_entries,
+            pkg_root,
+            &bdir,
+            &ib_module_name,
+            min_os,
+            device_families,
+            &spm_test_ctx.with_cache_dir(effective_cache_dir),
+        )?;
     }
     if !metal_sources.is_empty() {
         let _ = compile_metal_cached(
@@ -269,10 +302,9 @@ fn stage_spm_test_resource_bundle(
     let accessor = target_work_dir.join("resource_bundle_accessor.swift");
     fs::write(
         &accessor,
-        render_swift6_sendable_bundle_module_accessor(&format!(
-            "{}_{}",
-            spec.package_name, spec.name
-        )),
+        render_swift6_sendable_bundle_module_accessor(
+            &super::spm_target::spm_resource_bundle_stem(spec),
+        ),
     )?;
     extra_generated_swift.push(accessor);
     Ok(Some((bname, bdir, bdig)))
@@ -335,7 +367,7 @@ fn build_spm_test_pbx_target(
         prefix_header: None,
         modulemap_file: None,
         sources: spec.sources.clone(),
-        header_search_dirs: spec.header_search_dirs.clone(),
+        header_search_dirs: Vec::new(),
         resources: Vec::new(),
         interface_builder_files: Vec::new(),
         metal_sources: Vec::new(),
@@ -358,6 +390,8 @@ fn build_spm_test_pbx_target(
         dep_embed_subdirs: Default::default(),
         dep_keep_headers: Default::default(),
         swift_package_products: Vec::new(),
+        embedded_spm_products: Vec::new(),
+        embedded_xcframeworks: Vec::new(),
         build_settings,
         settings_diagnostics: Vec::new(),
     }
@@ -418,7 +452,7 @@ fn compile_and_sign_standalone_spm_test_target(
 
     let mut dep_swiftmodules: Vec<(String, PathBuf, Option<[u8; 32]>)> = Vec::new();
     let mut dep_modulemaps: Vec<PathBuf> = Vec::new();
-    let mut effective_header_dirs = spm_test_target.header_search_dirs.clone();
+    let mut effective_header_dirs = spec.header_search_dirs.clone();
     for hd in &extra_generated_hdr_dirs {
         if !effective_header_dirs.contains(hd) {
             effective_header_dirs.push(hd.clone());
@@ -548,7 +582,8 @@ fn compile_and_sign_standalone_spm_test_target(
                 for cf in &src.compiler_flags {
                     flags.push(cf.clone());
                 }
-                compile_c_file_cached_direct(
+                compile_c_file_cached_direct_for_target(
+                    &spec.name,
                     &CCompileSpec {
                         src: &src.path,
                         source_root: confine_root,
@@ -713,6 +748,9 @@ fn compile_and_sign_standalone_spm_test_target(
         products_dir: products_dir.to_path_buf(),
         uses_xctest,
         uses_swift_testing,
+        skipped_tests: Vec::new(),
+        selected_tests: Vec::new(),
+        selection_is_allowlist: false,
     })
 }
 
@@ -1055,6 +1093,7 @@ pub(super) fn build_standalone_spm_direct_tests(
                 delegated_target_ids: &empty_delegated,
                 extra_spm_roots: &dep_roots,
                 app_target_id: "",
+                project_path: None,
                 source_root: &confine_root,
                 work_root: &opts.work_dir,
                 min_os: &min_os,
@@ -1067,6 +1106,7 @@ pub(super) fn build_standalone_spm_direct_tests(
                 generate_dsyms: false,
                 script_env: &opts.script_env,
                 host_plugin_flags: &host_plugin_flags,
+                phase2_origin: None,
             },
             &spm_test_ctx,
         )?
@@ -1074,9 +1114,10 @@ pub(super) fn build_standalone_spm_direct_tests(
         CompiledSpmGraphOut {
             graph: spm_graph,
             built_targets: BTreeMap::new(),
+            dynamic_frameworks: BTreeMap::new(),
             precompiled_pbx: BTreeMap::new(),
             trace_spans: Vec::new(),
-            spm_only_ms: 0,
+            phase2_intervals: Vec::new(),
         }
     };
 
@@ -1132,11 +1173,14 @@ pub(super) fn build_standalone_spm_direct_tests(
         xctest_agent_bin: xctest_agent_bin.to_path_buf(),
         swift_testing_runner_bin,
         swift_testing_inject_dylib: None,
+        xctest_host_inject_dylib: None,
         platform_frameworks_dir: tc.platform_dev_dir.join("Library/Frameworks"),
         platform_private_frameworks_dir: tc.platform_dev_dir.join("Library/PrivateFrameworks"),
         platform_usr_lib_dir: tc.platform_dev_dir.join("usr/lib"),
         products_dir,
         bundles: built_bundles,
+        test_env: BTreeMap::new(),
+        test_args: Vec::new(),
         build_seconds: t_total.elapsed().as_secs_f64(),
         cas_hits: counters.hits.load(Ordering::Relaxed),
         cas_misses: counters.misses.load(Ordering::Relaxed),
@@ -1171,6 +1215,7 @@ mod tests {
             core_data_models: Vec::new(),
             core_data_mapping_models: Vec::new(),
             dependency_keys: deps.iter().map(|s| (*s).to_string()).collect(),
+            has_unrepresented_host_deps: false,
             plugin_usages: Vec::new(),
             swift_language_mode: "5".into(),
             deployment_target: dt.map(str::to_string),
@@ -1280,6 +1325,191 @@ mod tests {
                 &overrides,
             ),
             "15.2"
+        );
+    }
+
+    #[test]
+    fn stage_spm_test_resource_bundle_compiles_ib_keeps_copy_verbatim_and_fails_without_ibtool() {
+        let td = tempfile::tempdir().unwrap();
+        let pkg_root = td.path().join("SoloTestPkg");
+        let test_dir = pkg_root.join("Tests/SoloLibTests");
+        fs::create_dir_all(test_dir.join("en.lproj")).unwrap();
+        let xib = test_dir.join("Fixture.xib");
+        let sb = test_dir.join("en.lproj/Flow.storyboard");
+        let copied = test_dir.join("Raw.xib");
+        fs::write(&xib, "<document type='xib'/>").unwrap();
+        fs::write(&sb, "<document type='storyboard'/>").unwrap();
+        fs::write(&copied, "<document raw='1'/>").unwrap();
+
+        let cache_dir = td.path().join("cache");
+        let work_dir = td.path().join("work");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        let stat_cache = StatHashCache::load(&cache_dir);
+        let hdr_cache = Mutex::new(BTreeMap::new());
+        let counters = CasCounters::default();
+        let families = vec!["iphone".to_string(), "ipad".to_string()];
+
+        let mut spec = fake_spm_target("solo-test-pkg::Solo-LibTests", Some("17.0"), &[]);
+        spec.package_name = "solo-test-pkg".into();
+        spec.name = "Solo-LibTests".into();
+        spec.module_name = "Solo_LibTests".into();
+        spec.package_root = pkg_root.clone();
+        spec.target_dir = test_dir.clone();
+        spec.target_type = SpmTargetType::Test;
+        spec.resources = vec![
+            PbxResourceItem::BundleFile(xib.clone()),
+            PbxResourceItem::LocalizedFile {
+                lang: "en".into(),
+                path: sb.clone(),
+            },
+        ];
+        spec.copy_resources = vec![copied.clone()];
+
+        // 1. Missing `ibtool_bin` fails closed with `DirectUnsupportedError`.
+        let tc_no_ib = super::super::tests::synthetic_test_toolchain(td.path(), None);
+        let ctx_no_ib = DirectBuildCtx {
+            tc: &tc_no_ib,
+            tc_domain: None,
+            cache_dir: &cache_dir,
+            global_cache_dir: None,
+            shared_module_cache: td.path(),
+            session_file: None,
+            sandbox: None,
+            flag_policy: None,
+            stat_cache: &stat_cache,
+            hdr_dir_cache: &hdr_cache,
+            budget: None,
+            pcm_gate: None,
+            counters: &counters,
+            cocoapods_state_digest: None,
+            source_packages_dirs: &[],
+            index_store_path: None,
+            mat_dir: None,
+        };
+        let mut gen_swift = Vec::new();
+        let mut gen_objc = Vec::new();
+        let mut gen_hdrs = Vec::new();
+        let err = stage_spm_test_resource_bundle(
+            &spec,
+            &pkg_root,
+            &work_dir,
+            "17.0",
+            &families,
+            &cache_dir,
+            &ctx_no_ib,
+            &mut gen_swift,
+            &mut gen_objc,
+            &mut gen_hdrs,
+        )
+        .unwrap_err();
+        assert!(
+            crate::unsupported::DirectUnsupportedError::find(&err).is_some()
+                && format!("{err:#}").contains("[interface-builder]"),
+            "missing ibtool in standalone test resource staging must fail closed, got: {err:#}"
+        );
+
+        // 2. Stub `ibtool` compiles `.xib` -> `.nib`, localized `.storyboard` ->
+        //    `en.lproj/*.storyboardc`, and keeps `.copy(...)` verbatim.
+        let fake_ibtool = td.path().join("fake-test-ibtool.sh");
+        xcloom_test_support::write_cached_stub_script(
+            &fake_ibtool,
+            r#"#!/bin/sh
+set -eu
+mode=""
+out_dir=""
+module=""
+inp=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --compilation-directory) mode="compile"; out_dir="$2"; shift 2 ;;
+    --link) mode="link"; out_dir="$2"; shift 2 ;;
+    --module) module="$2"; shift 2 ;;
+    --minimum-deployment-target|--target-device) shift 2 ;;
+    --errors|--warnings|--notices|--auto-activate-custom-fonts) shift ;;
+    *) inp="$1"; shift ;;
+  esac
+done
+if [ "$mode" = "compile" ]; then
+  case "$inp" in
+    *.xib)
+      base=$(basename "$inp" .xib)
+      printf 'test-nib:%s' "$module" > "$out_dir/$base.nib"
+      ;;
+    *.storyboard)
+      base=$(basename "$inp" .storyboard)
+      mkdir -p "$out_dir/$base.storyboardc"
+      printf 'test-sbc:%s' "$module" > "$out_dir/$base.storyboardc/Info.plist"
+      ;;
+  esac
+elif [ "$mode" = "link" ]; then
+  base=$(basename "$inp")
+  cp -R "$inp" "$out_dir/$base"
+fi
+"#,
+        );
+        let mut tc = super::super::tests::synthetic_test_toolchain(td.path(), None);
+        tc.ibtool_bin = Some(fake_ibtool);
+        let ctx = DirectBuildCtx {
+            tc: &tc,
+            ..ctx_no_ib
+        };
+        let staged = stage_spm_test_resource_bundle(
+            &spec,
+            &pkg_root,
+            &work_dir,
+            "17.0",
+            &families,
+            &cache_dir,
+            &ctx,
+            &mut gen_swift,
+            &mut gen_objc,
+            &mut gen_hdrs,
+        )
+        .expect("standalone test resource bundle staging with ibtool must succeed")
+        .expect("expected bundle output");
+        let bdir = staged.1;
+        assert_eq!(
+            fs::read_to_string(bdir.join("Fixture.nib")).unwrap(),
+            "test-nib:solo-test-pkg_Solo-LibTests"
+        );
+        assert!(!bdir.join("Fixture.xib").exists());
+        assert_eq!(
+            fs::read_to_string(bdir.join("en.lproj/Flow.storyboardc/Info.plist")).unwrap(),
+            "test-sbc:solo-test-pkg_Solo-LibTests"
+        );
+        assert!(!bdir.join("en.lproj/Flow.storyboard").exists());
+        assert_eq!(
+            fs::read_to_string(bdir.join("Raw.xib")).unwrap(),
+            "<document raw='1'/>"
+        );
+        assert!(!bdir.join("Raw.nib").exists());
+
+        // 3. Duplicate flattened `.xib` in standalone testTarget fails closed.
+        fs::create_dir_all(test_dir.join("Sub")).unwrap();
+        let dup_xib = test_dir.join("Sub/Fixture.xib");
+        fs::write(&dup_xib, "<document dup='1'/>").unwrap();
+        let mut dup_spec = spec.clone();
+        dup_spec
+            .resources
+            .push(PbxResourceItem::BundleFile(dup_xib));
+        let err_dup = stage_spm_test_resource_bundle(
+            &dup_spec,
+            &pkg_root,
+            &work_dir,
+            "17.0",
+            &families,
+            &cache_dir,
+            &ctx,
+            &mut gen_swift,
+            &mut gen_objc,
+            &mut gen_hdrs,
+        )
+        .unwrap_err();
+        let msg_dup = format!("{err_dup:#}");
+        assert!(
+            msg_dup.contains("multiple resources named 'Fixture.xib' in target 'Solo-LibTests'"),
+            "duplicate .xib in standalone test target must fail closed, got: {msg_dup}"
         );
     }
 }

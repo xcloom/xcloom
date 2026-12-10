@@ -978,3 +978,151 @@ let package = Package(
     assert!(joined.contains("-DSWIFT_PACKAGE"), "{joined}");
     assert!(joined.contains("-index-store-path "), "{joined}");
 }
+
+#[test]
+fn bsp_sourcekit_options_never_emit_vfsoverlay_flags() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    let src = root.join("Sources");
+    let fake_sdk = td.path().join("iPhoneSimulator.sdk");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&fake_sdk).unwrap();
+    let card_swift = src.join("Card.swift");
+    fs::write(
+        &card_swift,
+        "import SwiftUI\nstruct Card: View { var body: some View { Text(\"hi\") } }\n",
+    )
+    .unwrap();
+    let canon_root = fs::canonicalize(&root).unwrap();
+    let canon_card = fs::canonicalize(&card_swift).unwrap();
+    let target = BspTargetRecord {
+        uri: "xcloom://target/DemoApp".into(),
+        display_name: "DemoApp".into(),
+        module_name: "DemoApp".into(),
+        base_dir: canon_root.clone(),
+        platform: BspTargetPlatform::IosSimulator,
+        min_os: "18.0".into(),
+        is_app: true,
+        is_test: false,
+        is_appex: false,
+        is_spm: false,
+        sources: vec![crate::pbxproj_build::PbxSourceFile {
+            path: canon_card.clone(),
+            language: crate::pbxproj_build::SourceLanguage::Swift,
+            compiler_flags: Vec::new(),
+        }],
+        generated_sources: Vec::new(),
+        source_dirs: Vec::new(),
+        exclude_paths: Vec::new(),
+        header_search_dirs: Vec::new(),
+        framework_search_dirs: Vec::new(),
+        bridging_header: None,
+        build_settings: BTreeMap::new(),
+        dep_uris: Vec::new(),
+        dep_module_search_dirs: Vec::new(),
+        hot_entry: Some(DirectHotTargetEntry {
+            target_name: "DemoApp".into(),
+            module_name: "DemoApp".into(),
+            triple: "arm64-apple-ios18.0-simulator".into(),
+            platform: "ios-simulator".into(),
+            min_os: "18.0".into(),
+            sdk_path: Some(fake_sdk.clone()),
+            swift_files_rel: vec!["Sources/Card.swift".into()],
+            base_flags: vec![
+                "-target".into(),
+                "arm64-apple-ios18.0-simulator".into(),
+                "-sdk".into(),
+                fake_sdk.display().to_string(),
+                "-module-name".into(),
+                "DemoApp".into(),
+                "-vfsoverlay".into(),
+                "/tmp/cache/vfs-overlays/0123456789abcdef-fedcba9876543210.yaml".into(),
+                "-vfsoverlay".into(),
+                "/repo/config/user-overlay.yaml".into(),
+                "-vfsoverlay=/tmp/cache/vfs-overlays/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.yaml".into(),
+                "-Xfrontend".into(),
+                "-vfsoverlay".into(),
+                "-Xfrontend".into(),
+                "/tmp/cache/vfs-overlays/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.yaml".into(),
+                "-ivfsoverlay".into(),
+                "/tmp/cache/vfs-overlays/1111111111111111-2222222222222222.yaml".into(),
+                "-Xcc".into(),
+                "-ivfsoverlay".into(),
+                "-Xcc".into(),
+                "/tmp/cache/vfs-overlays/cccccccccccccccccccccccccccccccc.yaml".into(),
+                "-Xcc".into(),
+                "-DCLANG_OK=1".into(),
+                "-DDEBUG".into(),
+            ],
+            dep_search_args: vec![
+                "-Xcc".into(),
+                "-ivfsoverlay=/tmp/cache/vfs-overlays/dddddddddddddddddddddddddddddddd.yaml".into(),
+                "-Xcc".into(),
+                "-DDEP_OK=1".into(),
+            ],
+            ..DirectHotTargetEntry::default()
+        }),
+    };
+    let index_store = td.path().join("Index.noindex/DataStore");
+    let opts = options::build_sourcekit_options(
+        &target,
+        &canon_card,
+        Some("swift"),
+        Some(&fake_sdk),
+        &index_store,
+        &canon_root,
+    );
+    assert!(
+        !opts.iter().any(|a| a.contains("vfs-overlays")),
+        "BSP Swift sourceKitOptions must strip XCLoom-managed overlay YAML paths: {opts:?}"
+    );
+    assert!(
+        opts.iter().any(|a| a == "/repo/config/user-overlay.yaml"),
+        "BSP Swift sourceKitOptions must preserve user-supplied -vfsoverlay flags: {opts:?}"
+    );
+    assert!(opts.iter().any(|a| a == "-DDEBUG"), "{opts:?}");
+    assert!(opts.iter().any(|a| a == "-DCLANG_OK=1"), "{opts:?}");
+
+    // Clang BSP options must strip XCLoom `-Xcc -ivfsoverlay` from both `base_flags` and `dep_search_args`.
+    let bridge_m = canon_root.join("Sources/Bridge.m");
+    fs::write(&bridge_m, "int bridge(void) { return 1; }\n").unwrap();
+    let clang_opts = options::build_sourcekit_options(
+        &target,
+        &bridge_m,
+        Some("objective-c"),
+        Some(&fake_sdk),
+        &index_store,
+        &canon_root,
+    );
+    assert!(
+        !clang_opts.iter().any(|a| a.contains("vfs-overlays")),
+        "BSP Clang sourceKitOptions must strip XCLoom overlay paths: {clang_opts:?}"
+    );
+    assert!(
+        clang_opts.iter().any(|a| a == "-DCLANG_OK=1"),
+        "{clang_opts:?}"
+    );
+    assert!(
+        clang_opts.iter().any(|a| a == "-DDEP_OK=1"),
+        "{clang_opts:?}"
+    );
+}
+
+#[test]
+fn bsp_discover_work_dir_finds_variant_hot_index_when_plain_absent() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let dd = td.path().join("dd");
+    let cache = td.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    let hot_dir = crate::direct_macos::direct_build_work_dir(
+        &dd,
+        &crate::direct_macos::BuildVariant::hot_ready_only(),
+    );
+    fs::create_dir_all(&hot_dir).unwrap();
+    fs::write(hot_dir.join("hot-index.json"), b"{}").unwrap();
+    assert_eq!(
+        discover_bsp_work_dir_with(&repo, Some(&dd), &cache),
+        hot_dir
+    );
+}

@@ -1,0 +1,35 @@
+id	commit	build_source	macho_platform	entry_point_kind	free_headerpad_bytes	input_signed	nested_bundles_count	auto_mode_status	strip_mode_ok	installability_ok	dev_plutil_ok	dev_apple_codesign_ok	dev_xcloom_sign_verify_ok	ipa_ok	main_xcloom_dylibs	nested_zero_injection_ok	crash_reporters	rasp_indicators	google_service_mismatches	login_callbacks	stripped_entitlements_count	detail
+aidoku	40e3311a597e	direct	2	uikit_swift_@main_appdelegate	5992	true	0	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	6	ok
+amperfy	dd74c681e812	direct	2	uikit_swift_@main_appdelegate	7360	true	0	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	3	ok
+anishelf	4de48e8bb524	direct	2	swiftui_@main	6728	true	2	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	6	ok
+apple-backyard-birds	1843d5655bf8	direct	2	swiftui_@main	10440	true	3	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	3	ok
+apple-food-truck	3954a769e99f	direct	2	swiftui_@main	9560	true	1	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+audiokit-cookbook	c37d41daedf1	direct	2	swiftui_@main	7592	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+bitchat	1c782c122145	direct	2	swiftui_@main	8032	true	2	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	10	ok
+bookplayer	5841a39afddb	xcodebuild	2	uikit_scenedelegate	4432	false	4	unsigned_input_na	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	Sentry	-	0	-	0	ok
+damus	4a94f666d7e1	direct	2	swiftui_@main	5312	true	3	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	Sentry	-	0	-	15	ok
+feather	c6711cff7760	xcodebuild	2	swiftui_@main	7840	false	0	unsigned_input_na	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+fsnotes	e91d3190e6f3	direct	2	uikit_scenedelegate	7744	true	2	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	13	ok
+home-assistant-ios	ac2896d2f14a	xcodebuild	2	swiftui_@main	3080	false	9	unsigned_input_na	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+icecubes	98098b9c4b59	direct	2	swiftui_@main	5736	true	4	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	12	ok
+icysky	03560c6a3027	direct	2	swiftui_@main	8992	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+keepassium	ffd930d6836f	xcodebuild	2	uikit_scenedelegate	7264	false	2	unsigned_input_na	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	Google Sign-In:com.googleusercontent.apps.563540931668-qep200es3dnjajnjcnk1dgfsdnm1v9f2	0	ok
+kickstarter-ios	2c710dec9ec2	direct	2	uikit_scenedelegate	4248	true	1	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	FirebaseCrashlytics	-	0	Facebook Login:fb69103156693	6	ok
+mastodon-ios	93d2cddc3af7	direct	2	uikit_swift_@main_appdelegate	7360	true	5	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	9	ok
+mlem	0d0301f88182	direct	2	swiftui_@main	6536	true	1	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	1	ok
+netnewswire	cf07204cce7f	direct	2	uikit_swift_@main_appdelegate	7824	true	2	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	11	ok
+owncloud-ios	81caf4b36026	xcodebuild	2	uikit_scenedelegate	5552	false	5	unsigned_input_na	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	PLCrashReporter	-	0	-	0	ok
+owntracks-ios	5413984e8fe7	direct	2	uikit_scenedelegate	8712	true	1	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	5	ok
+pathtracker	2c6cffd3c0a3	direct	2	swiftui_@main	7256	true	3	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	16	ok
+pocketdex	c2e77c41ca9f	direct	2	swiftui_@main	9656	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+pulse-demo	37b4702fced8	direct	2	swiftui_@main	8992	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+runestone	7a6d485f2a27	direct	2	uikit_swift_@main_appdelegate	10320	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+signal-ios	a690a26d2cfe	direct	2	uikit_swift_@main_appdelegate	4448	true	2	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	40	ok
+swift-paperless	07745001f403	xcodebuild	2	swiftui_@main	6968	false	1	unsigned_input_na	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	0	ok
+swiftfin	5d48ca973c9e	direct	2	swiftui_@main	4472	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	1	ok
+thunderbird-ios	b41cfaa9662c	direct	2	swiftui_@main	8736	true	0	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	Microsoft MSAL:msauth.net.thunderbird.ios	0	ok
+unwrap	f5fdfcd31bd9	direct	2	swiftui_@main	9792	true	0	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	1	ok
+whisperkit	9f99b5cb6a90	direct	2	swiftui_@main	9464	true	1	pass	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	1	ok
+wikipedia-ios	11a763dea0c8	direct	2	uikit_swift_@main_appdelegate	6680	true	4	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	9	ok
+wordpress-ios	a78af4a5a301	direct	2	uikit_scenedelegate	936	true	3	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	Sentry	-	0	-	16	ok
+yattee	10ea2798eee4	direct	2	swiftui_@main	6384	true	1	blocked	true	true	true	true	true	true	libXCLoomDevOverlay.dylib,libXCLoomHotKernel.dylib	true	-	-	0	-	6	ok

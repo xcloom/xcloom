@@ -70,8 +70,29 @@ pub fn apply_framework_env(
     build_env: &mut HashMap<String, String>,
     user_explicit_keys: &HashSet<String>,
 ) -> Option<xcloom_frameworks::EnvResolution> {
+    match apply_framework_env_for_container(repo_root, build_env, user_explicit_keys, None) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("xcloom (local): warning: {err:#}");
+            None
+        }
+    }
+}
+
+pub(crate) fn apply_framework_env_for_container(
+    repo_root: &Path,
+    build_env: &mut HashMap<String, String>,
+    user_explicit_keys: &HashSet<String>,
+    explicit_container: Option<&Path>,
+) -> Result<Option<xcloom_frameworks::EnvResolution>> {
     let cfg = session_independent_framework_env_config(build_env);
-    apply_framework_env_with_config(repo_root, build_env, user_explicit_keys, &cfg)
+    apply_framework_env_with_config_for_container(
+        repo_root,
+        build_env,
+        user_explicit_keys,
+        &cfg,
+        explicit_container,
+    )
 }
 
 pub fn apply_framework_env_with_config(
@@ -80,13 +101,42 @@ pub fn apply_framework_env_with_config(
     user_explicit_keys: &HashSet<String>,
     resolver_cfg: &xcloom_frameworks::EnvResolverConfig,
 ) -> Option<xcloom_frameworks::EnvResolution> {
-    let detection = xcloom_frameworks::detect_project(repo_root).ok()?;
+    match apply_framework_env_with_config_for_container(
+        repo_root,
+        build_env,
+        user_explicit_keys,
+        resolver_cfg,
+        None,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("xcloom (local): warning: {err:#}");
+            None
+        }
+    }
+}
+
+fn apply_framework_env_with_config_for_container(
+    repo_root: &Path,
+    build_env: &mut HashMap<String, String>,
+    user_explicit_keys: &HashSet<String>,
+    resolver_cfg: &xcloom_frameworks::EnvResolverConfig,
+    explicit_container: Option<&Path>,
+) -> Result<Option<xcloom_frameworks::EnvResolution>> {
+    let detection =
+        match xcloom_frameworks::detect_project_for_container(repo_root, explicit_container) {
+            Ok(d) => d,
+            Err(err @ xcloom_frameworks::DetectError::SymlinkEscape { .. }) => {
+                return Err(err.into());
+            }
+            Err(_) => return Ok(None),
+        };
     if matches!(
         detection.framework,
         xcloom_frameworks::FrameworkKind::NativeXcode
             | xcloom_frameworks::FrameworkKind::NativeSwiftPm
     ) {
-        return None;
+        return Ok(None);
     }
     let resolution = xcloom_frameworks::resolve_build_env(&detection, resolver_cfg);
     let is_explicit = |key: &str| {
@@ -130,7 +180,7 @@ pub fn apply_framework_env_with_config(
             build_env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
         }
     }
-    Some(resolution)
+    Ok(Some(resolution))
 }
 
 /// Collects user-facing environment diagnostics (such as `.nvmrc`/`engines.node`
@@ -194,28 +244,36 @@ fn parse_xcconfig_var_value(path: &Path, key: &str) -> Option<String> {
     found
 }
 
-/// Inspects `xcloom_frameworks::detect_project(repo_root).missing_prerequisites` and
-/// `EnvResolution.missing_tools` before invoking any native build engine so missing CocoaPods
-/// (`Pods/`), Expo `ios/`, Flutter `Generated.xcconfig`, broken `FLUTTER_ROOT`, or missing `node`
-/// prerequisites surface a clear actionable error instead of letting a build compile and crash.
+/// Inspects `xcloom_frameworks::detect_project_for_container(repo_root, explicit_container)`
+/// (`missing_prerequisites`) and `EnvResolution.missing_tools` before invoking any native build
+/// engine so missing CocoaPods (`Pods/`), Expo `ios/`, Flutter `Generated.xcconfig`, broken
+/// `FLUTTER_ROOT`, or missing `node` prerequisites surface a clear actionable error instead of
+/// letting a build compile and crash. When an explicit non-CocoaPods `.xcodeproj` is selected,
+/// a sibling `Podfile` belonging to another `.xcodeproj` does not trigger `missing_pods_dir`.
 ///
 /// Returns non-blocking prerequisite warning messages when no build-blocking prerequisite is
 /// absent.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn check_local_framework_prerequisites(repo_root: &Path) -> Result<Vec<String>> {
-    check_local_framework_prerequisites_with_env(repo_root, None)
+    check_local_framework_prerequisites_with_env_and_container(repo_root, None, None)
 }
 
-/// Variant of [`check_local_framework_prerequisites`] that incorporates explicit user build env
-/// overrides (from `.xcloom.json` `build_env` or `XCLOOM_BUILD_ENV_PASS`) when resolving framework
-/// toolchains such as `NODE_BINARY` and `FLUTTER_ROOT`.
-pub fn check_local_framework_prerequisites_with_env(
+/// Checks local framework prerequisites with explicit user build env overrides (from `.xcloom.json`
+/// `build_env` or `XCLOOM_BUILD_ENV_PASS`) and an optional explicitly selected `.xcodeproj` or
+/// `.xcworkspace` container.
+pub(crate) fn check_local_framework_prerequisites_with_env_and_container(
     repo_root: &Path,
     explicit_build_env: Option<&HashMap<String, String>>,
+    explicit_container: Option<&Path>,
 ) -> Result<Vec<String>> {
-    let Ok(detection) = xcloom_frameworks::detect_project(repo_root) else {
-        return Ok(Vec::new());
-    };
+    let detection =
+        match xcloom_frameworks::detect_project_for_container(repo_root, explicit_container) {
+            Ok(d) => d,
+            Err(err @ xcloom_frameworks::DetectError::SymlinkEscape { .. }) => {
+                return Err(err.into());
+            }
+            Err(_) => return Ok(Vec::new()),
+        };
     let mut blocking: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     for mp in &detection.missing_prerequisites {

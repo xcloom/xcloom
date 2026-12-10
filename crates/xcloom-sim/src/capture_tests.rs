@@ -1,5 +1,6 @@
 use super::*;
 use crate::png_diff::{encode_png_rgba, RgbaImage};
+use xcloom_test_support::PlistWriteNoSyncExt;
 
 const W: u32 = 60;
 const H: u32 = 130;
@@ -1760,7 +1761,7 @@ fn installing_a_live_activity_app_on_a_widgets_slim_simulator_warns() {
     info.insert("CFBundleExecutable".into(), "Demo".into());
     info.insert("NSSupportsLiveActivities".into(), true.into());
     plist::Value::Dictionary(info)
-        .to_file_xml(app.join("Info.plist"))
+        .write_xml_nosync(app.join("Info.plist"))
         .unwrap();
     fs::write(app.join("Demo"), b"").unwrap();
 

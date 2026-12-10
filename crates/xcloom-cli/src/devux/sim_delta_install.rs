@@ -10,7 +10,6 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -229,9 +228,8 @@ fn file_sha256(path: &Path, meta: &fs::Metadata) -> Result<[u8; 32]> {
         return Ok(h);
     }
     let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).with_context(|| format!("reading {}", path.display()))?;
-    let digest: [u8; 32] = hasher.finalize().into();
+    let digest = xcloom_core::sha256_reader_bytes(&mut file)
+        .with_context(|| format!("reading {}", path.display()))?;
     if let Some(k) = key
         && let Ok(mut c) = hash_cache().lock()
     {

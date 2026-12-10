@@ -328,3 +328,117 @@ fn ios_targets_count_the_repo_minimum_as_a_chosen_deployment_target() {
         sdk_default_deployment_target_note(t, ApplePlatform::MacOs, Some("17.0"), "27.2").is_some()
     );
 }
+
+#[test]
+fn momc_deployment_target_emits_two_separate_args_for_every_apple_platform() {
+    let cases = [
+        (ApplePlatform::Ios, "15.0", "--iphoneos-deployment-target"),
+        (
+            ApplePlatform::IosSimulator,
+            "16.4",
+            "--iphoneos-deployment-target",
+        ),
+        (ApplePlatform::MacOs, "14.0", "--macosx-deployment-target"),
+        (
+            ApplePlatform::WatchOs,
+            "10.0",
+            "--watchos-deployment-target",
+        ),
+        (ApplePlatform::TvOs, "17.0", "--appletvos-deployment-target"),
+        (ApplePlatform::VisionOs, "2.0", "--xros-deployment-target"),
+    ];
+    for (platform, min_os, expected_flag) in cases {
+        let args = resources::momc_deployment_target_args(platform, min_os);
+        assert_eq!(args, [expected_flag.to_string(), min_os.to_string()]);
+        assert!(
+            !args[0].contains('='),
+            "momc silently ignores --<platform>-deployment-target=<ver>; must be two args"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn momc_generate_passes_two_arg_deployment_target_to_tool() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let cache = td.path().join("cache");
+    let model = repo.join("App.xcdatamodeld/Model.xcdatamodel");
+    fs::create_dir_all(&model).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(model.join("contents"), "<model/>").unwrap();
+
+    // Stub mirrors real Xcode 27.2 (27B52) `xcrun momc --action generate`: requires two separate
+    // argv tokens (`--iphoneos-deployment-target` `<ver>`) to emit `Identifiable` conformances.
+    let stub = td.path().join("fake-momc-dt.sh");
+    let argv_log = td.path().join("momc-argv.txt");
+    xcloom_test_support::write_cached_stub_script(
+        &stub,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+out=""
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "{log}"
+  out="$arg"
+done
+printf 'extension Item : Identifiable {{}}\n' > "$out/Item+CoreDataProperties.swift"
+"#,
+            log = argv_log.display()
+        ),
+    );
+
+    let mut tc = synthetic_test_toolchain(td.path(), None);
+    tc.platform = ApplePlatform::IosSimulator;
+    tc.momc_bin = Some(stub);
+    let stat_cache = crate::spm_graph::StatHashCache::in_memory();
+    let hdr_cache = std::sync::Mutex::new(BTreeMap::new());
+    let counters = CasCounters::default();
+    let ctx = DirectBuildCtx {
+        tc: &tc,
+        tc_domain: None,
+        cache_dir: &cache,
+        global_cache_dir: None,
+        shared_module_cache: td.path(),
+        session_file: None,
+        sandbox: None,
+        flag_policy: None,
+        stat_cache: &stat_cache,
+        hdr_dir_cache: &hdr_cache,
+        budget: None,
+        pcm_gate: None,
+        counters: &counters,
+        cocoapods_state_digest: None,
+        source_packages_dirs: &[],
+        index_store_path: None,
+        mat_dir: None,
+    };
+
+    let generated = resources::generate_momc_sources_cached(
+        &[repo.join("App.xcdatamodeld")],
+        &repo,
+        "App",
+        "15.0",
+        Some("5.0"),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(generated.swift_files.len(), 1);
+    let logged: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        logged
+            .windows(2)
+            .any(|w| w[0] == "--iphoneos-deployment-target" && w[1] == "15.0"),
+        "expected two-arg deployment target in momc argv, got: {logged:?}"
+    );
+    assert!(
+        !logged
+            .iter()
+            .any(|a| a.starts_with("--iphoneos-deployment-target=")),
+        "must not emit single-arg = form: {logged:?}"
+    );
+}

@@ -76,3 +76,53 @@ fn swift_testing_issue_line_parses_location_and_text() {
     assert_eq!(console::classify("↳ why"), ConsoleLine::Detail("why"));
     assert_eq!(console::classify("↳ "), ConsoleLine::Other);
 }
+
+#[cfg(unix)]
+#[test]
+fn scheme_testable_names_workspace_matches_project_repo_confinement() {
+    use std::os::unix::fs::symlink;
+
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let outside = td.path().join("outside");
+    let ios_dir = repo.join("ios");
+    let ws = ios_dir.join("App.xcworkspace");
+    let in_repo_shared = repo.join("shared/xcshareddata");
+    let out_shared = outside.join("shared/xcshareddata");
+
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(in_repo_shared.join("xcschemes")).unwrap();
+    std::fs::create_dir_all(out_shared.join("xcschemes")).unwrap();
+    std::fs::write(
+        ws.join("contents.xcworkspacedata"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><Workspace version = "1.0"></Workspace>"#,
+    )
+    .unwrap();
+    let scheme_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version = "1.7">
+   <TestAction><Testables><TestableReference skipped = "NO">
+      <BuildableReference BuildableName = "AppTests.xctest" BlueprintName = "AppTests"
+         ReferencedContainer = "container:App.xcodeproj"></BuildableReference>
+   </TestableReference></Testables></TestAction>
+</Scheme>"#;
+    std::fs::write(in_repo_shared.join("xcschemes/App.xcscheme"), scheme_xml).unwrap();
+    std::fs::write(out_shared.join("xcschemes/App.xcscheme"), scheme_xml).unwrap();
+
+    symlink("../../shared/xcshareddata", ws.join("xcshareddata")).unwrap();
+    let args = vec!["-workspace".to_string(), "ios/App.xcworkspace".to_string()];
+    assert_eq!(
+        scheme_testable_names(&repo, &repo, &args, "App"),
+        vec!["AppTests".to_string()]
+    );
+    // Narrower `ios_dir` confinement rejects the sibling-dir symlink, while wider `&repo` accepts it.
+    let sub_args = vec!["-workspace".to_string(), "App.xcworkspace".to_string()];
+    assert_eq!(
+        scheme_testable_names(&ios_dir, &repo, &sub_args, "App"),
+        vec!["AppTests".to_string()]
+    );
+    assert!(scheme_testable_names(&ios_dir, &ios_dir, &sub_args, "App").is_empty());
+
+    std::fs::remove_file(ws.join("xcshareddata")).unwrap();
+    symlink(&out_shared, ws.join("xcshareddata")).unwrap();
+    assert!(scheme_testable_names(&repo, &repo, &args, "App").is_empty());
+}

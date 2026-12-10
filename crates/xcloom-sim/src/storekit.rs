@@ -189,6 +189,64 @@ pub fn stage_storekit_configuration_for_simulator(
     stage_storekit_configuration_at(&devices_root, &clean_udid, bundle_id, storekit_path)
 }
 
+/// Stage `storekit_path` for `bundle_id` on booted simulator `udid`, failing closed if staging
+/// returns an error or the simulator has no `group.com.apple.storekit` AppGroup container.
+pub fn stage_storekit_configuration_required(
+    udid: &str,
+    bundle_id: &str,
+    storekit_path: &Path,
+) -> Result<PathBuf> {
+    require_staged_storekit_path(
+        stage_storekit_configuration_for_simulator(udid, bundle_id, storekit_path),
+        udid,
+        bundle_id,
+        storekit_path,
+    )
+}
+
+/// Stage `storekit_path` under `devices_root`, failing closed on I/O errors or a missing
+/// `group.com.apple.storekit` container.
+#[cfg(test)]
+fn stage_storekit_configuration_at_required(
+    devices_root: &Path,
+    udid: &str,
+    bundle_id: &str,
+    storekit_path: &Path,
+) -> Result<PathBuf> {
+    require_staged_storekit_path(
+        stage_storekit_configuration_at(devices_root, udid, bundle_id, storekit_path),
+        udid,
+        bundle_id,
+        storekit_path,
+    )
+}
+
+fn require_staged_storekit_path(
+    staged: Result<Option<PathBuf>>,
+    udid: &str,
+    bundle_id: &str,
+    storekit_path: &Path,
+) -> Result<PathBuf> {
+    let dest = staged.with_context(|| {
+        format!(
+            "staging StoreKit configuration '{}' for simulator {} ({})",
+            storekit_path.display(),
+            udid,
+            bundle_id
+        )
+    })?;
+    let Some(dest) = dest else {
+        bail!(
+            "StoreKit configuration '{}' could not be staged: simulator {} has no {} container for '{}'",
+            storekit_path.display(),
+            udid,
+            STOREKIT_APP_GROUP_ID,
+            bundle_id
+        );
+    };
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +303,51 @@ mod tests {
         );
         assert!(stage_storekit_configuration_at(td.path(), udid, "../escape", &src).is_err());
         assert!(stage_storekit_configuration_at(td.path(), udid, "a/b", &src).is_err());
+    }
+
+    #[test]
+    fn required_staging_propagates_copy_and_missing_container_errors() {
+        let td = tempfile::tempdir().unwrap();
+        let udid = "00000000-0000-4000-8000-0000000000E5";
+        let src = td.path().join("Demo.storekit");
+        fs::write(&src, br#"{"identifier":"OK"}"#).unwrap();
+
+        // Missing `group.com.apple.storekit` container fails closed.
+        let missing =
+            stage_storekit_configuration_at_required(td.path(), udid, "dev.xcloom.demo", &src)
+                .expect_err("missing storekitd container must fail closed");
+        assert!(
+            format!("{missing:#}").contains("no group.com.apple.storekit container"),
+            "{missing:#}"
+        );
+
+        // Missing source `.storekit` file propagates underlying error with context.
+        let missing_src = td.path().join("Absent.storekit");
+        let io_err = stage_storekit_configuration_at_required(
+            td.path(),
+            udid,
+            "dev.xcloom.demo",
+            &missing_src,
+        )
+        .expect_err("unreadable StoreKit source must propagate");
+        let io_msg = format!("{io_err:#}");
+        assert!(
+            io_msg.contains("Absent.storekit") && io_msg.contains("dev.xcloom.demo"),
+            "{io_msg}"
+        );
+
+        // Once the container exists, required staging returns the written destination path.
+        let sk_group = td
+            .path()
+            .join(udid)
+            .join("data/Containers/Shared/AppGroup/BBBB-STOREKIT");
+        write_group_metadata(&sk_group, STOREKIT_APP_GROUP_ID);
+        let dest =
+            stage_storekit_configuration_at_required(td.path(), udid, "dev.xcloom.demo", &src)
+                .expect("staging should succeed once StoreKit container exists");
+        assert_eq!(
+            dest,
+            sk_group.join("Documents/Persistence/Octane/dev.xcloom.demo/Configuration.storekit")
+        );
     }
 }

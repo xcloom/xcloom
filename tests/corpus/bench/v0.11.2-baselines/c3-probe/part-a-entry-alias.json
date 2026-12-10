@@ -1,0 +1,483 @@
+{
+  "xcode": "Xcode 27.2 Build version 27B52",
+  "simulator_runtime_verified": true,
+  "all_6_conditions_passed": true,
+  "conditions": {
+    "c1_exported_symbols_list_dead_strip": {
+      "passed": true,
+      "targets": {
+        "ios_sim": {
+          "without_append_rc": 0,
+          "without_append_stderr": "",
+          "without_append_exports": [
+            "_keep_helper"
+          ],
+          "with_append_rc": 0,
+          "with_append_stderr": "",
+          "with_append_nm_globals": [
+            "_keep_helper",
+            "_xcloom_app_main"
+          ],
+          "with_append_dyld_exports": [
+            "_keep_helper",
+            "_xcloom_app_main"
+          ],
+          "dead_helper_stripped": true,
+          "passed": true
+        },
+        "ios_dev": {
+          "without_append_rc": 0,
+          "without_append_stderr": "",
+          "without_append_exports": [
+            "_keep_helper"
+          ],
+          "with_append_rc": 0,
+          "with_append_stderr": "",
+          "with_append_nm_globals": [
+            "_keep_helper",
+            "_xcloom_app_main"
+          ],
+          "with_append_dyld_exports": [
+            "_keep_helper",
+            "_xcloom_app_main"
+          ],
+          "dead_helper_stripped": true,
+          "passed": true
+        }
+      }
+    },
+    "c2_executable_only_linker_flags": {
+      "passed": true,
+      "targets": {
+        "ios_sim": {
+          "dylib_flag_probes": {
+            "stack_size": {
+              "dylib_rc": 1,
+              "dylib_stderr": "ld: -stack_size option can only be used when linking a main executable\nclang: error: linker command failed with exit code 1 (use -v to see invocation)",
+              "dylib_has_info_plist_section": false
+            },
+            "pagezero_size": {
+              "dylib_rc": 1,
+              "dylib_stderr": "ld: -pagezero_size can only be used when linking a main executable\nclang: error: linker command failed with exit code 1 (use -v to see invocation)",
+              "dylib_has_info_plist_section": false
+            },
+            "pie": {
+              "dylib_rc": 0,
+              "dylib_stderr": "ld: warning: -pie being ignored. It is only used when linking a main executable",
+              "dylib_has_info_plist_section": false
+            },
+            "sectcreate_info_plist": {
+              "dylib_rc": 0,
+              "dylib_stderr": "",
+              "dylib_has_info_plist_section": true
+            }
+          },
+          "thin_stub_baseline": {
+            "header": {
+              "magic": "0xfeedfacf",
+              "filetype": 2,
+              "flags_hex": "0x00200085",
+              "has_mh_pie": true
+            },
+            "pagezero_vmsize": "0x0000000100000000",
+            "lc_main_stacksize": 0,
+            "has_info_plist_section": false
+          },
+          "thin_stub_with_flags": {
+            "header": {
+              "magic": "0xfeedfacf",
+              "filetype": 2,
+              "flags_hex": "0x00200085",
+              "has_mh_pie": true
+            },
+            "pagezero_vmsize": "0x0000000100000000",
+            "lc_main_stacksize": 16777216,
+            "has_info_plist_section": true
+          },
+          "baseline_delta": {
+            "stacksize_changed_0_to_16m": true,
+            "info_plist_added_over_baseline": true,
+            "note": "MH_PIE and __PAGEZERO 0x100000000 are also arm64 executable defaults on the baseline stub; -stack_size and -sectcreate __info_plist change LC_MAIN stacksize (0 -> 16777216) and add __TEXT,__info_plist."
+          },
+          "clean_dylib": {
+            "filetype": 6,
+            "exports_xcloom_app_main": true,
+            "has_info_plist_section": false
+          },
+          "passed": true
+        },
+        "ios_dev": {
+          "dylib_flag_probes": {
+            "stack_size": {
+              "dylib_rc": 1,
+              "dylib_stderr": "ld: -stack_size option can only be used when linking a main executable\nclang: error: linker command failed with exit code 1 (use -v to see invocation)",
+              "dylib_has_info_plist_section": false
+            },
+            "pagezero_size": {
+              "dylib_rc": 1,
+              "dylib_stderr": "ld: -pagezero_size can only be used when linking a main executable\nclang: error: linker command failed with exit code 1 (use -v to see invocation)",
+              "dylib_has_info_plist_section": false
+            },
+            "pie": {
+              "dylib_rc": 0,
+              "dylib_stderr": "ld: warning: -pie being ignored. It is only used when linking a main executable",
+              "dylib_has_info_plist_section": false
+            },
+            "sectcreate_info_plist": {
+              "dylib_rc": 0,
+              "dylib_stderr": "",
+              "dylib_has_info_plist_section": true
+            }
+          },
+          "thin_stub_baseline": {
+            "header": {
+              "magic": "0xfeedfacf",
+              "filetype": 2,
+              "flags_hex": "0x00200085",
+              "has_mh_pie": true
+            },
+            "pagezero_vmsize": "0x0000000100000000",
+            "lc_main_stacksize": 0,
+            "has_info_plist_section": false
+          },
+          "thin_stub_with_flags": {
+            "header": {
+              "magic": "0xfeedfacf",
+              "filetype": 2,
+              "flags_hex": "0x00200085",
+              "has_mh_pie": true
+            },
+            "pagezero_vmsize": "0x0000000100000000",
+            "lc_main_stacksize": 16777216,
+            "has_info_plist_section": true
+          },
+          "baseline_delta": {
+            "stacksize_changed_0_to_16m": true,
+            "info_plist_added_over_baseline": true,
+            "note": "MH_PIE and __PAGEZERO 0x100000000 are also arm64 executable defaults on the baseline stub; -stack_size and -sectcreate __info_plist change LC_MAIN stacksize (0 -> 16777216) and add __TEXT,__info_plist."
+          },
+          "clean_dylib": {
+            "filetype": 6,
+            "exports_xcloom_app_main": true,
+            "has_info_plist_section": false
+          },
+          "passed": true
+        }
+      }
+    },
+    "c3_custom_entry_point": {
+      "passed": true,
+      "targets": {
+        "ios_sim": {
+          "dyld_exports": {
+            "_custom_main": "0x00000468",
+            "_xcloom_app_main": "0x00000468"
+          },
+          "alias_offset_equal": true,
+          "codesign_strict_ok": true,
+          "raw_e_flag_on_dylib_rc": 0,
+          "raw_e_flag_on_dylib_stderr": "ld: warning: ignoring -e, not used for output type",
+          "runtime_exec": {
+            "runtime": "slim-iphonesimulator-dyld_sim",
+            "rc": 0,
+            "stdout": "XCLOOM_C3_CUSTOM_MAIN argc=1",
+            "stderr": ""
+          },
+          "passed": true
+        },
+        "ios_dev": {
+          "dyld_exports": {
+            "_custom_main": "0x00004000",
+            "_xcloom_app_main": "0x00004000"
+          },
+          "alias_offset_equal": true,
+          "codesign_strict_ok": true,
+          "raw_e_flag_on_dylib_rc": 0,
+          "raw_e_flag_on_dylib_stderr": "ld: warning: ignoring -e, not used for output type",
+          "runtime_exec": null,
+          "passed": true
+        },
+        "macos": {
+          "dyld_exports": {
+            "_custom_main": "0x00000450",
+            "_xcloom_app_main": "0x00000450"
+          },
+          "alias_offset_equal": true,
+          "codesign_strict_ok": true,
+          "raw_e_flag_on_dylib_rc": 0,
+          "raw_e_flag_on_dylib_stderr": "ld: warning: ignoring -e, not used for output type",
+          "runtime_exec": {
+            "runtime": "host-arm64-macos",
+            "rc": 0,
+            "stdout": "XCLOOM_C3_CUSTOM_MAIN argc=1",
+            "stderr": ""
+          },
+          "passed": true
+        }
+      }
+    },
+    "c4_fail_closed_mach_header_and_missing_main": {
+      "passed": true,
+      "targets": {
+        "ios_sim": {
+          "mh_execute_header": {
+            "nm_u_detected": true,
+            "nm_u_symbols": [
+              "__mh_execute_header"
+            ],
+            "ld_dylib_rc": 1,
+            "ld_dylib_stderr": "Undefined symbols for architecture arm64:\n  \"__mh_execute_header\", referenced from:\n      _get_exec_hdr in c4_mh_ios_sim.o\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1 (use -v to see invocation)"
+          },
+          "ns_get_mach_execute_header": {
+            "nm_u_detected": true,
+            "nm_u_symbols": [
+              "__NSGetMachExecuteHeader"
+            ],
+            "ld_dylib_rc": 0,
+            "ld_dylib_stderr": "",
+            "requires_static_prelink_gate": true
+          },
+          "missing_main": {
+            "nm_gU_missing_main": true,
+            "nm_gU_symbols": [
+              "_helper_only"
+            ],
+            "ld_dylib_rc": 1,
+            "ld_dylib_stderr": "Undefined symbols for architecture arm64:\n  \"_main\", referenced from:\n      _xcloom_app_main in command-line-aliases-file\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1 (use -v to see invocation)"
+          },
+          "passed": true
+        },
+        "ios_dev": {
+          "mh_execute_header": {
+            "nm_u_detected": true,
+            "nm_u_symbols": [
+              "__mh_execute_header"
+            ],
+            "ld_dylib_rc": 1,
+            "ld_dylib_stderr": "Undefined symbols for architecture arm64:\n  \"__mh_execute_header\", referenced from:\n      _get_exec_hdr in c4_mh_ios_dev.o\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1 (use -v to see invocation)"
+          },
+          "ns_get_mach_execute_header": {
+            "nm_u_detected": true,
+            "nm_u_symbols": [
+              "__NSGetMachExecuteHeader"
+            ],
+            "ld_dylib_rc": 0,
+            "ld_dylib_stderr": "",
+            "requires_static_prelink_gate": true
+          },
+          "missing_main": {
+            "nm_gU_missing_main": true,
+            "nm_gU_symbols": [
+              "_helper_only"
+            ],
+            "ld_dylib_rc": 1,
+            "ld_dylib_stderr": "Undefined symbols for architecture arm64:\n  \"_main\", referenced from:\n      _xcloom_app_main in command-line-aliases-file\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1 (use -v to see invocation)"
+          },
+          "passed": true
+        }
+      }
+    },
+    "c5_three_shell_forms_no_parse_as_library": {
+      "passed": true,
+      "thin_stubs": {
+        "ios_sim": {
+          "lc_uuid": "123C2A3C-1785-3F3D-ACFB-D390CB8C998F",
+          "linked_dylibs": [
+            "/usr/lib/libSystem.B.dylib"
+          ],
+          "zero_appcode_lc_load_dylib": true,
+          "codesign_strict_ok": true,
+          "sha256": "64bcdd182b3625a002edf5effe18105d4540f06ee7ebf87744ee24ade3f78f3b"
+        },
+        "ios_dev": {
+          "lc_uuid": "D2C2C2A7-9944-3445-9A37-302DAAA62D19",
+          "linked_dylibs": [
+            "/usr/lib/libSystem.B.dylib"
+          ],
+          "zero_appcode_lc_load_dylib": true,
+          "codesign_strict_ok": true,
+          "sha256": "41c0dfe1fdcbe869502023175aca0e363a6f25da2ee4b9ed691e28e11e87698f"
+        },
+        "macos": {
+          "lc_uuid": "38203A84-B9EE-3059-9E9C-63C1FE0E79A4",
+          "linked_dylibs": [
+            "/usr/lib/libSystem.B.dylib"
+          ],
+          "zero_appcode_lc_load_dylib": true,
+          "codesign_strict_ok": true,
+          "sha256": "50dd241bfd28895e83c180acc892437cfd51b0ca762c40b6120149d9e51b65d6"
+        }
+      },
+      "forms": {
+        "swift_at_main": {
+          "ios_sim": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": {
+              "runtime": "slim-iphonesimulator-dyld_sim",
+              "rc": 0,
+              "stdout": "XCLOOM_C3_FORM=swift_at_main helper=101",
+              "stderr": ""
+            },
+            "passed": true
+          },
+          "ios_dev": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": null,
+            "passed": true
+          },
+          "macos": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": {
+              "runtime": "host-arm64-macos",
+              "rc": 0,
+              "stdout": "XCLOOM_C3_FORM=swift_at_main helper=101",
+              "stderr": ""
+            },
+            "passed": true
+          }
+        },
+        "swift_top_level_main": {
+          "ios_sim": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": {
+              "runtime": "slim-iphonesimulator-dyld_sim",
+              "rc": 0,
+              "stdout": "XCLOOM_C3_FORM=swift_top_level_main helper=202",
+              "stderr": ""
+            },
+            "passed": true
+          },
+          "ios_dev": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": null,
+            "passed": true
+          },
+          "macos": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": {
+              "runtime": "host-arm64-macos",
+              "rc": 0,
+              "stdout": "XCLOOM_C3_FORM=swift_top_level_main helper=202",
+              "stderr": ""
+            },
+            "passed": true
+          }
+        },
+        "objc_main": {
+          "ios_sim": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": {
+              "runtime": "slim-iphonesimulator-dyld_sim",
+              "rc": 0,
+              "stdout": "XCLOOM_C3_FORM=objc_main helper=303",
+              "stderr": ""
+            },
+            "passed": true
+          },
+          "ios_dev": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": null,
+            "passed": true
+          },
+          "macos": {
+            "forced_parse_as_library": false,
+            "stub_zero_appcode_lc_load_dylib": true,
+            "exports_xcloom_app_main": true,
+            "codesign_strict_ok": true,
+            "runtime_exec": {
+              "runtime": "host-arm64-macos",
+              "rc": 0,
+              "stdout": "XCLOOM_C3_FORM=objc_main helper=303",
+              "stderr": ""
+            },
+            "passed": true
+          }
+        }
+      },
+      "single_file_at_main_without_parse_as_library_note": {
+        "rc": 1,
+        "stderr": "<WORK_DIR>/SingleAtMain.swift:1:1: error: 'main' attribute cannot be used in a module that contains top-level code\n1 | @main struct Single { static func main() {} }\n  | |- error: 'main' attribute cannot be used in a module that contains top-level code\n  | |- note: top-level code defined in this source file\n  | `- note: pass '-parse-as-library' to compiler invocation if this is intentional\n2 |",
+        "implication": "Preserve the target's existing Swift compile flags (single-file @main targets already carry -parse-as-library from Xcode); never force-inject -parse-as-library globally or top-level main.swift fails."
+      }
+    },
+    "c6_code_identity_lc_uuid_and_gen_swap": {
+      "passed": true,
+      "targets": {
+        "ios_sim": {
+          "stub_lc_uuid": "123C2A3C-1785-3F3D-ACFB-D390CB8C998F",
+          "gen1_lc_uuid": "82114EBA-6DBC-37E0-9813-9B4E0BEE80BA",
+          "gen2_lc_uuid": "71BCEFB9-F19A-35F6-B901-B4D1AB44A1B2",
+          "three_distinct_lc_uuids": true,
+          "stub_sha256_unchanged": true,
+          "runtime_gen1": {
+            "runtime": "slim-iphonesimulator-dyld_sim",
+            "rc": 0,
+            "stdout": "XCLOOM_C3_GEN=1",
+            "stderr": ""
+          },
+          "runtime_gen2": {
+            "runtime": "slim-iphonesimulator-dyld_sim",
+            "rc": 0,
+            "stdout": "XCLOOM_C3_GEN=2",
+            "stderr": ""
+          },
+          "passed": true
+        },
+        "ios_dev": {
+          "stub_lc_uuid": "D2C2C2A7-9944-3445-9A37-302DAAA62D19",
+          "gen1_lc_uuid": "46AB7196-1686-3C80-B996-A52399DED975",
+          "gen2_lc_uuid": "50F360C1-E41B-3DBE-8956-E6527B420B7E",
+          "three_distinct_lc_uuids": true,
+          "stub_sha256_unchanged": true,
+          "runtime_gen1": null,
+          "runtime_gen2": null,
+          "passed": true
+        },
+        "macos": {
+          "stub_lc_uuid": "38203A84-B9EE-3059-9E9C-63C1FE0E79A4",
+          "gen1_lc_uuid": "C169E557-5513-34D4-8241-383C06C9313F",
+          "gen2_lc_uuid": "F5EAB9FB-EDAB-3A9C-9F86-1EF9513AAD5B",
+          "three_distinct_lc_uuids": true,
+          "stub_sha256_unchanged": true,
+          "runtime_gen1": {
+            "runtime": "host-arm64-macos",
+            "rc": 0,
+            "stdout": "XCLOOM_C3_GEN=1",
+            "stderr": ""
+          },
+          "runtime_gen2": {
+            "runtime": "host-arm64-macos",
+            "rc": 0,
+            "stdout": "XCLOOM_C3_GEN=2",
+            "stderr": ""
+          },
+          "passed": true
+        }
+      }
+    }
+  }
+}

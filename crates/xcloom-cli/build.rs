@@ -45,4 +45,15 @@ fn main() {
         });
     let suffix = commit.map(|c| format!(" ({c})")).unwrap_or_default();
     println!("cargo:rustc-env=XCLOOM_VERSION_SUFFIX={suffix}");
+
+    // On macOS release binaries, restrict the Mach-O dyld export trie to `_main`: `xcloom` is a
+    // standalone executable never `dlopen`'d by other images, and without this ld64 retains tens
+    // of thousands of non-internalized ThinLTO Rust symbols (~6.0 MiB under `opt-level = "s"`) in
+    // `LC_DYLD_EXPORTS_TRIE` / `LC_DYLD_INFO_ONLY` even after `strip = "symbols"`. ObjC classes
+    // remain registered through `__DATA_CONST,__objc_classlist`.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    if target_os == "macos" && profile == "release" {
+        println!("cargo:rustc-link-arg-bin=xcloom=-Wl,-exported_symbol,_main");
+    }
 }

@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64_STD;
+use p256::elliptic_curve::Generate as _;
 use p256::pkcs8::{EncodePrivateKey, LineEnding};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +18,7 @@ use xcloom_sign::der_cms::{
 };
 
 fn creds(dir: &Path) -> AscCredentials {
-    let sk = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let sk = SigningKey::generate();
     let p8 = dir.join("AuthKey_REG1.p8");
     fs::write(&p8, sk.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
     AscCredentials {
@@ -751,6 +752,9 @@ fn provisioned_assets_debug_and_json_never_print_the_private_key() {
         reused_existing_cert: false,
         revoked_certificate_ids: Vec::new(),
         synced_capabilities_by_bundle_id: Default::default(),
+        warnings: Vec::new(),
+        manual_checklist: Vec::new(),
+        dev_discovery: None,
     };
     let dbg = format!("{assets:?}");
     assert!(!dbg.contains("SECRETMATERIAL"), "{dbg}");
@@ -1166,12 +1170,13 @@ fn inline_asc_private_key_supports_raw_pem_escaped_pem_base64_and_path_fallback(
     use base64::engine::general_purpose::STANDARD as B64_STD;
     use base64::Engine;
     use p256::ecdsa::SigningKey;
+    use p256::elliptic_curve::Generate as _;
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
     use std::collections::HashMap;
 
     let td = tempfile::tempdir().unwrap();
     let key_dir = td.path().join("inline-keys");
-    let key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let key = SigningKey::generate();
     let raw_pem = key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
     let escaped_pem = raw_pem.replace('\n', "\\n");
     let b64_pem = B64_STD.encode(raw_pem.as_bytes());

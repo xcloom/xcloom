@@ -1,0 +1,1 @@
+hello-from-real-cocoapods-resource-bundle

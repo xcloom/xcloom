@@ -6,10 +6,10 @@ A single-binary CLI for Apple-platform builds, Swift hot-patching, slim simulato
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xcloom-hero-worktree.en-dark@2x.png">
-  <img src="docs/assets/xcloom-hero-worktree.en-light@2x.png" width="1200" alt="First build in a new git worktree: xcloom vs xcodebuild on six public iOS apps, 3.96x to 51.5x faster">
+  <img src="docs/assets/xcloom-hero-worktree.en-light@2x.png" width="1200" alt="First build in a new git worktree: xcloom vs xcodebuild on six public iOS apps (Xcode 27.1), 3.96x to 51.5x faster">
 </picture>
 
-*First build in a fresh git worktree across six public iOS apps (`xcodebuild` vs `xcloom build --engine direct`, 3-round median; [full matrix](#benchmarks) and [reproduction ledger](docs/claims-ledger.md)).*
+*First build in a fresh git worktree across six public iOS apps (`xcodebuild` vs `xcloom`, Xcode 27.1, 3-round median). On Xcode 27.2 across `34` native iOS apps, `28/34` (`82.4%`) compile valid signed `.app` bundles with the direct engine, `19/34` (`55.9%`) match `xcodebuild`'s recursive `.app` file list with zero diffs, and `30/34` (`88.2%`) pass under `--engine auto` ([full matrix](#benchmarks) and [claims ledger](docs/claims-ledger.md)).*
 
 Local iOS and macOS compilation uses macOS with Xcode SDKs and compilers. Supported projects compile directly; build rules the direct engine does not cover fall back to `xcodebuild` and print the reason. Works on existing repositories with no config file, project edits, account, or agent setup required.
 
@@ -32,8 +32,9 @@ Run directly inside any directory with an `.xcodeproj`, `.xcworkspace`, XcodeGen
 
 ```sh
 xcloom build                             # compile with the direct engine and local cross-worktree cache
+xcloom verify parity --repo .            # compare direct engine settings against xcodebuild (add --full for binary diff)
 xcloom run                               # build, boot a slim simulator, install, launch, and stream logs
-xcloom hot --file App/Home.swift         # compile one edited Swift file into a signed .dylib patch (add --reload to push to a running sim)
+xcloom hot --file App/Home.swift         # compile one edited Swift file into a signed .dylib patch (add --reload for a running sim)
 ```
 
 To test the cross-worktree cache, build once, then build again in a second worktree of the same repository. Local builds share one content-addressed cache under `~/.cache/xcloom` keyed by repository-relative paths, so a fresh worktree reuses compiled actions and runs only misses ([docs/direct-engine.md](docs/direct-engine.md)); `xcloom build --local --explain-cache` prints each miss and its cause.
@@ -44,12 +45,12 @@ git worktree add --detach ../wt2 && cd ../wt2 && xcloom build
 
 Run `xcloom doctor` to check Xcode versions, signing identities, and App Store Connect credentials. Build and release commands accept `--dry-run`, and every command accepts `--json` (`0` ok, `1` failure, `2` usage error).
 
-## What It Replaces
+## Four Core Workflows
 
-- **Cross-worktree builds & remote CAS (`build`, `xcodebuild`, `cache serve`):** Drives Xcode's `swiftc`, `clang`, `actool`, `ibtool`, `metal`, and `xcstringstool` directly with an APFS `clonefile(2)` content-addressed cache shared across git worktrees (`3.96x`–`51.5x` faster fresh worktree builds across six public iOS apps), plus self-hosted HTTP or S3/R2 remote L2 caching ([docs/direct-engine.md](docs/direct-engine.md), [docs/remote-cas.md](docs/remote-cas.md)).
-- **Single-file `.dylib` hot patches & side-by-side `.dev` OTA (`hot`, `preview`, `ota`, `tunnel`):** Rebuilds one Swift file into a signed `.dylib` (`0.37 s` warm on Food Truck; `1.93 s` vs `27.37 s`, `14.2x` on Signal-iOS) and installs a `.dev` companion app over HTTPS QR without touching your TestFlight or production install ([skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)).
-- **Queued slim simulators & visual checks (`sim`, `matrix`, `diff-ui`, `e2e`, `ux`):** Queues cold boots so parallel runs do not overload the Mac, and turns off simulator services the app does not use before boot, cutting minimal SwiftUI app boot memory from `1.70 GiB` to `0.72 GiB` (`-57.3%`) and daemons from `190` to `85` (`-55.3%`). Generates 4-state contact sheets (Light, Dark, Compact SE, Dark + AX-XXXL by default; RTL and other states via `--states`) and PR visual-diff cards.
-- **Keychain-free signing, `Assets.car`, preflight & crash symbolication:** Packs an `85 MB` archive in `0.70 s` (`pack-ipa`), signs Mach-O `CS_SuperBlob` and CMS structures in memory in `0.43 s` without Keychain (`sign`), compiles and inspects `Assets.car` (`car`), runs offline `ITMS-*` / Privacy Manifest / `2.5.2` checks (`preflight`), analyzes binary reachability (`xray`, `0.37 s`), and symbolicates `.ips` crashes (`symbolicate`, `41 ms` vs `501 ms` `atos`); the timings are from macOS. Verified natively on Linux `x86_64`: `car`, `sign`, `preflight`, `xray`, `symbolicate`, `upload-asc --dry-run`, and `cache serve`.
+- **Cross-worktree builds, parity & remote CAS (`build`, `bench`, `verify parity`, `cache serve`):** Drives Xcode's `swiftc`, `clang`, `actool`, `ibtool`, `metal`, and `xcstringstool` directly with an APFS `clonefile(2)` content-addressed cache shared across git worktrees (`3.96x`–`51.5x` faster fresh worktree builds in the Xcode 27.1 matrix; `28/34` valid signed direct `.app` builds and `30/34` `--engine auto` pass rate on Xcode 27.2), compares settings and outputs against `xcodebuild` (`verify parity`), and supports self-hosted HTTP or S3/R2 remote L2 caching ([docs/direct-engine.md](docs/direct-engine.md), [docs/remote-cas.md](docs/remote-cas.md)).
+- **Live device preview & single-file `.dylib` hot patches (`preview --live`, `hot`, `ota`, `tunnel`, `provision --dev-for`):** Compiles edited Swift files into signed `.dylib` patches (`0.37 s` warm on Food Truck; `1.93 s` vs `27.37 s`, `14.2x` on Signal-iOS), routes live `.xcstrings`/`.strings` and asset edits on `--hot-ready` builds (`14/14` `iOS >= 17.0` apps verified), and installs a side-by-side `.dev` companion app over HTTPS QR without touching your TestFlight or production install ([skills/xcloom/references/ota-and-cloudflare-tunnel.md](skills/xcloom/references/ota-and-cloudflare-tunnel.md)).
+- **Queued slim simulators, run & tests (`sim`, `run`, `test`, `matrix`, `diff-ui`):** Queues cold boots so parallel runs do not overload the Mac, and turns off simulator services the app does not use before boot, cutting minimal SwiftUI app boot memory from `1.70 GiB` to `0.72 GiB` (`-57.3%`) and daemons from `190` to `85` (`-55.3%`). Runs XCTest and SwiftPM suites, 4-state contact sheets (Light, Dark, Compact SE, Dark + AX-XXXL by default; RTL and other states via `--states`), and PR visual-diff cards.
+- **Release preflight, signing & TestFlight (`testflight`, `preflight`, `sign`, `pack-ipa`, `car`, `xray`, `symbolicate`):** Packs an `85 MB` archive in `0.70 s` (`pack-ipa`), signs Mach-O `CS_SuperBlob` and CMS structures in memory in `0.43 s` without Keychain (`sign`), compiles and inspects `Assets.car` (`car`), runs offline `ITMS-*` / Privacy Manifest / `2.5.2` checks (`preflight`), analyzes binary reachability (`xray`, `0.37 s`), and symbolicates `.ips` crashes (`symbolicate`, `41 ms` vs `501 ms` `atos`); the timings are from macOS. Verified natively on Linux `x86_64`: `car`, `sign`, `preflight`, `xray`, `symbolicate`, `upload-asc --dry-run`, and `cache serve`.
 
 ## Benchmarks
 
@@ -60,17 +61,15 @@ Run `xcloom doctor` to check Xcode versions, signing identities, and App Store C
 
 *Memory per booted `iPhone Air` simulator (`iOS 27.3`, `12 s` settle, 2-round alternating median, `ri_phys_footprint`; each mode compared against its paired stock run; [docs/claims-ledger.md](docs/claims-ledger.md)).*
 
-### Six Public iOS Apps (`xcloom` vs `xcodebuild`)
+### Four Public iOS Apps (`xcloom` vs `xcodebuild`)
 
-3-round median on Mac15,14 (Apple M3 Ultra, macOS 26.6.2, Xcode 27.1, `iphonesimulator` `arm64` Debug, `XCLOOM_NO_GLOBAL_CAS=1`, pre-resolved SwiftPM packages). All 6 repositories compiled with `engine=direct` (`fallback_reason=-`) and passed `codesign --verify --deep --strict`, `plutil -lint`, and Mach-O marker checks. Raw TSVs live in [tests/corpus/bench/large-oss-direct-engine/](tests/corpus/bench/large-oss-direct-engine/); benchmark your own repo with `xcloom bench --repo . --rounds 2 --markdown`.
+3-round median timings from Mac15,14 (Apple M3 Ultra, macOS 26.6.2, Xcode 27.1, `iphonesimulator` `arm64` Debug, `XCLOOM_NO_GLOBAL_CAS=1`, pre-resolved SwiftPM packages). On Xcode 27.2 (`27B52`), `tests/corpus/corpus.json` tracks `41` pinned repositories (`34` native iOS apps attempted): `28/34` (`82.4%`) compile valid signed `.app` bundles with the direct engine, `19/34` (`55.9%`) match `xcodebuild`'s recursive `.app` file list with zero diffs (up from `5/18` to `13/18`, `72.2%`, on the initial 18-app set), and `30/34` (`88.2%`) pass under `--engine auto`, with `14/14` `iOS >= 17.0` apps compiling cleanly under `--hot-ready`. Raw TSVs and per-app diffs live in [tests/corpus/bench/large-oss-direct-engine/](tests/corpus/bench/large-oss-direct-engine/) and [tests/corpus/bench/v0.11.2-baselines/](tests/corpus/bench/v0.11.2-baselines/); benchmark your own repo with `xcloom bench --repo . --rounds 2 --markdown`.
 
 | Repository (Pinned SHA) | Cold A (`wt1`) `xcloom` vs `native` | No-Change B (`wt1`) `xcloom` vs `native` | New Worktree C (`wt2`) `xcloom` vs `native` | 1-Line Edit D (`wt2`) `xcloom` vs `native` |
 | --- | ---: | ---: | ---: | ---: |
 | `apple/sample-food-truck` (`3954a769e99f`) | `7.78 s` vs `23.90 s` (`3.07x`) | `0.22 s` vs `3.63 s` (`16.5x`) | `0.45 s` (`11/0`) vs `23.16 s` (`51.5x`) | `1.51 s` vs `5.43 s` (`3.60x`) |
 | `Dimillian/IceCubesApp` (`98098b9c4b59`) | `26.85 s` vs `45.68 s` (`1.70x`) | `0.63 s` vs `12.08 s` (`19.2x`) | `1.00 s` (`63/0`) vs `45.97 s` (`46.0x`) | `3.30 s` vs `12.94 s` (`3.92x`) |
-| `Ranchero-Software/NetNewsWire` (`cf07204cce7f`) | `14.27 s` vs `23.22 s` (`1.63x`) | `0.51 s` vs `15.12 s` (`29.6x`) | `1.60 s` (`54/4`) vs `22.47 s` (`14.0x`) | `3.49 s` vs `14.29 s` (`4.09x`) |
 | `jellyfin/Swiftfin` (`5d48ca973c9e`) | `56.65 s` vs `70.55 s` (`1.25x`) | `2.03 s` vs `11.74 s` (`5.78x`) | `3.03 s` (`78/0`) vs `58.70 s` (`19.4x`) | `18.28 s` vs `32.83 s` (`1.80x`) |
-| `signalapp/Signal-iOS` (`a690a26d2cfe`) | `69.02 s` vs `76.70 s` (`1.11x`) | `1.94 s` vs `10.27 s` (`5.29x`) | `5.15 s` (`75/0`) vs `74.10 s` (`14.4x`) | `14.18 s` vs `31.16 s` (`2.20x`) |
 | `wikimedia/wikipedia-ios` (`11a763dea0c8`) | `48.37 s` vs `62.34 s` (`1.29x`) | `9.70 s` vs `23.50 s` (`2.42x`) | `11.95 s` (`311/0`) vs `47.36 s` (`3.96x`) | `16.00 s` vs `23.96 s` (`1.50x`) |
 
 ### Tooling & Native Linux Verification
@@ -79,7 +78,7 @@ Every measurement below has a runnable script and recorded row in [docs/claims-l
 
 | Subsystem | Baseline | XCLoom |
 | --- | --- | --- |
-| Single-file `.dylib` hot patch (`xcloom hot`) | `xcodebuild` Signal-iOS rebuild (`85.4 MB`): `27.37 s` | Signal-iOS `89 KB` `.dylib`: `1.93 s` (`14.2x`); Food Truck warm: `0.37 s` |
+| Single-file `.dylib` hot patch (`xcloom hot`) | `xcodebuild` Signal-iOS rebuild (`85.4 MB`): `27.37 s` | Food Truck warm: `0.37 s`; Signal-iOS `89 KB` `.dylib`: `1.93 s` (`14.2x`) |
 | `.xcarchive -> .ipa` pack (`85 MB`, 26 bundles) | `ditto` + `codesign -s -` + `ditto`: `1.40 s` | `pack-ipa` (`64 MB` wave SIMD `zlib-rs`, ad-hoc): `0.70 s` (`2.0x`) |
 | Mach-O & CMS signing (`85 MB`, 27 bundles) | `/usr/bin/codesign --force --deep -s -`: `0.35 s` | `xcloom sign`: `0.43 s` CMS / `0.35 s` ad-hoc (macOS); verified on Linux `x86_64` |
 | Simulator pre-boot slimming (`iPhone Air`, `iOS 27.3`) | Stock: `1.70 GiB`–`1.88 GiB`, `190`–`213` daemons | Default: `1.50 GiB` (`-20.3%`), `140` daemons (`-34.3%`); `--for`: `0.72 GiB` (`-57.3%`), `85` daemons (`-55.3%`) |
@@ -182,9 +181,9 @@ bearer_token_env_var = "XCLOOM_TOKEN"
 Codex ends an MCP tool call after `tool_timeout_sec` (60 unless set), so in Codex pass `wait_seconds` of 40 or less to the build tools, or raise `tool_timeout_sec` for `xcloom-cloud`.
 
 <details>
-<summary>Full reference: 65 commands and 37 MCP tools</summary>
+<summary>Full command and MCP tool reference</summary>
 
-| Domain | CLI Subcommands (65, plus 4 older cache names: `69`) | MCP Tools (`37`) |
+| Domain | CLI Subcommands (`69`, via `xcloom help --all`) | MCP Tools (`37`, via `xcloom mcp --profile full`) |
 | --- | --- | --- |
 | Setup, Diagnostics & Skill | `init`, `doctor`, `disk`, `explain`, `trace`, `toolchain`, `frameworks`, `lsp`, `bsp`, `completions`, `mcp`, `skill`, `telemetry`, `login`, `logout`, `whoami`, `context` | `xcloom_disk`, `xcloom_explain`, `xcloom_trace`, `xcloom_toolchain`, `xcloom_frameworks`, `xcloom_skill` |
 | Build, Hot-Patch & Test | `build`, `xcodebuild`, `bench`, `hot`, `bisect`, `run`, `dev`, `test`, `clean` | `xcloom_build`, `xcloom_hot`, `xcloom_test` |
@@ -241,7 +240,7 @@ rm -rf ~/.config/xcloom ~/.xcloom ~/.cache/xcloom
 - **[Remote OTA & Tunnel](skills/xcloom/references/ota-and-cloudflare-tunnel.md):** install `.dev` builds on a phone outside your network and push live patches to it.
 - **[Claims Ledger](docs/claims-ledger.md):** the script and recorded measurement behind every number in these docs.
 - **[Worktree Cache](docs/worktree-cache.md)** & **[Testing](docs/testing.md):** the `xcodebuild`-engine cache across worktrees, and how to run the benchmark and verification scripts.
-- **[Telemetry](docs/telemetry.md)** & **[Licensing](docs/licensing.md):** what telemetry sends and how to turn it off, and which license covers which part.
+- **[Telemetry](docs/telemetry.md)** & **[Licensing](docs/licensing.md):** opt-in telemetry controls and what is collected when enabled, and which license covers which part.
 
 ## Scope, Telemetry & License
 
@@ -249,7 +248,7 @@ rm -rf ~/.config/xcloom ~/.xcloom ~/.cache/xcloom
 
 **Experimental.** The headless Canvas DAG (`canvas`) and `iPhone Duo` dual-display checks (iOS 27.1 SDK) are verified with fixtures and simulated inputs rather than live device or Apple service CI.
 
-**Telemetry.** CLI telemetry is opt-out on interactive machines and disabled by default in CI. Your first run prints a one-line `stderr` notice (suppressed on `--json` and MCP stdio) and sends zero events so you can opt out before anything is transmitted. Events follow a strict 32-field allowlist with 90-day deletion and never include code, file paths, project names, credentials, raw `stderr`, or client IPs ([crates/xcloom-cli/src/telemetry.rs](crates/xcloom-cli/src/telemetry.rs), [docs/telemetry.md](docs/telemetry.md)); disable anytime with `xcloom telemetry off`, `DO_NOT_TRACK=1`, or `XCLOOM_NO_TELEMETRY=1`.
+**Telemetry.** CLI telemetry is opt-in (`enabled: false` by default on interactive machines and in CI). Fresh installs send zero events, print no `stderr` notice, and create no `~/.config/xcloom/telemetry.json`. Opt in with `xcloom telemetry on` or `XCLOOM_TELEMETRY=1`; disable controls (`xcloom telemetry off`, `DO_NOT_TRACK=1`, `XCLOOM_NO_TELEMETRY=1`, and CI variables) always take precedence. When enabled, events follow a strict 32-field allowlist with 90-day deletion and never include code, file paths, project names, credentials, raw `stderr`, or client IPs ([crates/xcloom-cli/src/telemetry.rs](crates/xcloom-cli/src/telemetry.rs), [docs/telemetry.md](docs/telemetry.md)). To investigate Direct Engine fallbacks locally without enabling telemetry, run `xcloom verify parity --redact-report <file>`.
 
 **License.** Tiered by component (see [docs/licensing.md](docs/licensing.md) and [NOTICE](NOTICE)):
 - **Agent skills (`skills/`) and plugin manifests:** Apache-2.0 ([skills/LICENSE-APACHE](skills/LICENSE-APACHE), [LICENSE-APACHE](LICENSE-APACHE)).

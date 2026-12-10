@@ -286,13 +286,19 @@ pub async fn run_app_cmd(args: &RunArgs) -> Result<()> {
                 .map(|c| c.scheme.trim())
                 .filter(|s| !s.is_empty())
         });
+    let confine_root = run_helpers::resolve_cli_confine_root(
+        &repo_real,
+        container_path.as_deref(),
+        vcfg.as_ref(),
+        false,
+    );
     let effective_configuration = run_helpers::resolve_cli_configuration(
         &args.configuration,
         vcfg.as_ref(),
         container_path.as_deref(),
         scheme_hint,
         "build",
-        Some(&repo_real),
+        Some(&confine_root),
     );
     let keychain_fallback = platform == ApplePlatform::Ios
         && keychain_sign::is_local_keychain_ios_fallback_candidate(&team_hint);
@@ -332,6 +338,7 @@ pub async fn run_app_cmd(args: &RunArgs) -> Result<()> {
         remote_cas_url: args.remote_cas.clone(),
         remote_cas_token: args.remote_cas_token.clone(),
         remote_cas_read_only: args.remote_cas_read_only,
+        hot_ready,
         extra_xcode_args: if hot_ready {
             crate::hot_reload_cli::hot_ready_extra_xcode_args()
         } else {
@@ -610,6 +617,10 @@ pub async fn run_app_cmd(args: &RunArgs) -> Result<()> {
             &bundle_id,
             &app_path,
             k,
+            xcloom_direct::BuildVariant {
+                hot_ready,
+                ..xcloom_direct::BuildVariant::plain()
+            },
         );
     }
     let keep_sim_note = kept.as_ref().map(kept_sim_note);

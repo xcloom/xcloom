@@ -1,7 +1,5 @@
-mod body_guard;
 mod rewrite;
 mod safety;
-mod swift_layout;
 #[cfg(test)]
 mod tests;
 
@@ -11,7 +9,7 @@ use std::ops::Range;
 
 pub use rewrite::{
     format_xcloom_source_tag, parse_xcloom_source_tag, rewrite_swiftui_opaque_bodies,
-    rewrite_swiftui_opaque_bodies_with_source_tags, stage_swift_with_dev_source_tags,
+    rewrite_swiftui_source_tags_line_preserving, stage_swift_with_dev_source_tags,
     stage_swift_with_opaque_body_erasure, SourceTagSite, SourceTaggedBodyRewrite,
     XCLOOM_SOURCE_TAG_PREFIX,
 };
@@ -183,7 +181,6 @@ pub(super) struct Token {
     pub(super) kind: TokenKind,
     pub(super) start: usize,
     pub(super) end: usize,
-    pub(super) had_newline_before: bool,
 }
 
 /// Lex Swift source into code tokens while skipping line comments, arbitrarily nested block
@@ -193,16 +190,12 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
-    let mut saw_newline = true;
 
     while i < len {
         let b = bytes[i];
 
         // Whitespace
         if b.is_ascii_whitespace() {
-            if b == b'\n' || b == b'\r' {
-                saw_newline = true;
-            }
             i += 1;
             continue;
         }
@@ -222,9 +215,6 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
-                if bytes[i] == b'\n' {
-                    saw_newline = true;
-                }
                 if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                     depth += 1;
                     i += 2;
@@ -255,9 +245,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                     kind: TokenKind::StringLit,
                     start: hash_start,
                     end,
-                    had_newline_before: saw_newline,
                 });
-                saw_newline = false;
                 i = end;
                 continue;
             }
@@ -267,10 +255,8 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                     kind: TokenKind::Hash,
                     start: hash_start + k,
                     end: hash_start + k + 1,
-                    had_newline_before: saw_newline && k == 0,
                 });
             }
-            saw_newline = false;
             continue;
         }
 
@@ -282,9 +268,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                 kind: TokenKind::StringLit,
                 start,
                 end,
-                had_newline_before: saw_newline,
             });
-            saw_newline = false;
             i = end;
             continue;
         }
@@ -303,9 +287,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                     kind: TokenKind::Ident(ident),
                     start,
                     end: i,
-                    had_newline_before: saw_newline,
                 });
-                saw_newline = false;
                 continue;
             }
             bail!("unterminated backtick identifier in Swift source at byte offset {start}");
@@ -322,9 +304,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                 kind: TokenKind::Ident(src[start..i].to_string()),
                 start,
                 end: i,
-                had_newline_before: saw_newline,
             });
-            saw_newline = false;
             continue;
         }
 
@@ -342,9 +322,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                 kind: TokenKind::NumberLit,
                 start,
                 end: i,
-                had_newline_before: saw_newline,
             });
-            saw_newline = false;
             continue;
         }
 
@@ -354,9 +332,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
                 kind: TokenKind::Arrow,
                 start: i,
                 end: i + 2,
-                had_newline_before: saw_newline,
             });
-            saw_newline = false;
             i += 2;
             continue;
         }
@@ -386,9 +362,7 @@ pub(super) fn lex_swift(src: &str) -> Result<Vec<Token>> {
             kind,
             start: i,
             end: next,
-            had_newline_before: saw_newline,
         });
-        saw_newline = false;
         i = next;
     }
 
@@ -660,36 +634,4 @@ pub(super) fn skip_attributes_and_modifiers(tokens: &[Token], mut idx: usize) ->
         }
     }
     idx
-}
-
-pub(super) fn validate_balanced_delimiters(tokens: &[Token]) -> Result<()> {
-    validate_balanced_braces(tokens)?;
-    let mut paren_depth: isize = 0;
-    let mut bracket_depth: isize = 0;
-    for tok in tokens {
-        match tok.kind {
-            TokenKind::LParen => paren_depth += 1,
-            TokenKind::RParen => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    bail!("unmatched ')' at byte offset {}", tok.start);
-                }
-            }
-            TokenKind::LBracket => bracket_depth += 1,
-            TokenKind::RBracket => {
-                bracket_depth -= 1;
-                if bracket_depth < 0 {
-                    bail!("unmatched ']' at byte offset {}", tok.start);
-                }
-            }
-            _ => {}
-        }
-    }
-    if paren_depth != 0 {
-        bail!("unbalanced parentheses in Swift source ({paren_depth} unclosed '(')");
-    }
-    if bracket_depth != 0 {
-        bail!("unbalanced brackets in Swift source ({bracket_depth} unclosed '[')");
-    }
-    Ok(())
 }

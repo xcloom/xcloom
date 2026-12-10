@@ -10,10 +10,13 @@ use crate::spm_macros::{
     discover_host_swift_plugin_dirs, swiftc_host_plugin_args, CompiledHostMacroPlugin,
 };
 use crate::xcframework::{
-    resolve_xcframework_slice, stage_dynamic_xcframework_into_app,
+    resolve_xcframework_slice_for_target, stage_dynamic_xcframework_into_app,
     stage_xcframework_companion_bundles, ResolvedXcFrameworkSlice, XcFrameworkLinkage,
 };
-use crate::xcodegen::parse_xcodegen_file;
+use crate::xcodegen::{
+    parse_xcodegen_file, xcodegen_resolve_scheme_target_hint,
+    xcodegen_resolve_scheme_testable_names, xcodegen_scheme_unsupported_inputs,
+};
 use crate::xcscheme::{resolve_scheme_blueprint_name, resolve_scheme_testable_names};
 use anyhow::{bail, Result};
 use plist::{Dictionary, Value as PlistValue};
@@ -155,6 +158,15 @@ pub struct BuiltDirectTestBundle {
     pub products_dir: PathBuf,
     pub uses_xctest: bool,
     pub uses_swift_testing: bool,
+    /// Per-target skipped test identifiers from `.xcscheme` `<SkippedTests>` or `.xctestplan`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_tests: Vec<String>,
+    /// Per-target selected test identifiers from `.xcscheme` `<SelectedTests>` or `.xctestplan`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_tests: Vec<String>,
+    /// When `true`, only `selected_tests` run (allowlist mode).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selection_is_allowlist: bool,
 }
 
 /// Output of `build_macos_direct_tests` with toolchain runtime paths required to run `.xctest`
@@ -171,11 +183,19 @@ pub struct MacosDirectTestBuildResult {
     pub swift_testing_runner_bin: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swift_testing_inject_dylib: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xctest_host_inject_dylib: Option<PathBuf>,
     pub platform_frameworks_dir: PathBuf,
     pub platform_private_frameworks_dir: PathBuf,
     pub platform_usr_lib_dir: PathBuf,
     pub products_dir: PathBuf,
     pub bundles: Vec<BuiltDirectTestBundle>,
+    /// Resolved and macro-expanded environment variables from `.xcscheme` / `.xctestplan`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub test_env: BTreeMap<String, String>,
+    /// Resolved and macro-expanded CLI arguments from `.xcscheme` / `.xctestplan`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_args: Vec<String>,
     pub build_seconds: f64,
     pub cas_hits: usize,
     pub cas_misses: usize,
@@ -204,7 +224,7 @@ pub(super) fn detect_test_frameworks(
     let mut uses_xctest = !c_family.is_empty();
     let mut uses_swift_testing = false;
     for sf in swift_files {
-        if let Ok(txt) = fs::read_to_string(&sf.path) {
+        if let Ok(txt) = SwiftSourceReader::read_utf8(&sf.path) {
             if txt.contains("import XCTest") || txt.contains("XCTestCase") {
                 uses_xctest = true;
             }
@@ -216,119 +236,162 @@ pub(super) fn detect_test_frameworks(
     (uses_xctest, uses_swift_testing)
 }
 
+struct LoadedDirectTestProject {
+    proj: PbxProject,
+    effective_target_hint: Option<String>,
+    testable_names: Vec<String>,
+    confine_root: PathBuf,
+    scheme_file: Option<PathBuf>,
+}
+
 fn load_direct_test_project(
     resolved_kind: LinuxProjectKind,
     resolved_project_path: &Path,
     opts: &MacosDirectTestBuildOptions,
     tc: &MacosDirectToolchain,
     stat_cache: &StatHashCache,
-) -> Result<(PbxProject, Option<String>, Vec<String>, PathBuf)> {
-    let (proj, effective_target_hint, testable_names, confine_root) = match resolved_kind {
-        LinuxProjectKind::XcWorkspace => {
-            let confine_root = opts.workspace_confine_root.clone().or_else(|| {
-                super::preflight::resolve_workspace_confine_root(
-                    &opts.project_path,
-                    resolved_project_path,
-                )
-            });
-            let ws = super::preflight::load_or_parse_xcworkspace_cached_confined(
-                resolved_project_path,
-                confine_root.as_deref(),
-                opts.scheme_or_target.as_deref(),
-                &opts.configuration,
-                opts.platform,
-                &tc.sdk_version,
-                &opts.extra_build_settings,
-                &opts.cache_dir,
-                stat_cache,
-            )?;
-            let confine = confine_root.unwrap_or_else(|| ws.merged_project.source_root.clone());
-            (
-                ws.merged_project,
-                ws.effective_target_hint,
-                ws.testable_names,
-                confine,
-            )
-        }
-        LinuxProjectKind::XcodeProj => {
-            let xcodeproj_dir = if resolved_project_path.file_name().and_then(|s| s.to_str())
-                == Some("project.pbxproj")
-            {
-                resolved_project_path
-                    .parent()
-                    .unwrap_or(resolved_project_path)
-                    .to_path_buf()
-            } else {
-                resolved_project_path.to_path_buf()
-            };
-            let confine_root = opts.workspace_confine_root.clone().unwrap_or_else(|| {
-                let repo_base = xcodeproj_dir.parent().unwrap_or(&xcodeproj_dir);
-                let untrusted_pr =
-                    !opts.allow_untrusted_plugins || xcloom_core::config::is_untrusted_pr_env();
-                let vcfg = xcloom_core::config::XCLoomRepoConfig::load_optional_with_policy(
-                    repo_base,
-                    untrusted_pr,
-                )
-                .ok()
-                .flatten();
-                super::preflight::resolve_trusted_project_confine_root(
-                    repo_base,
-                    &xcodeproj_dir,
-                    vcfg.as_ref(),
-                    !opts.allow_run_scripts,
-                )
-            });
-            let proj = crate::pbxproj_build::parse_xcodeproj_with_subprojects_graph(
-                resolved_project_path,
-                Some(&confine_root),
-                |xp_dir, member_confine| {
-                    super::preflight::load_or_parse_xcodeproj_cached_confined(
-                        xp_dir,
-                        &opts.configuration,
-                        opts.platform,
-                        &tc.sdk_version,
-                        &opts.extra_build_settings,
-                        &opts.cache_dir,
-                        stat_cache,
-                        Some(member_confine),
+) -> Result<LoadedDirectTestProject> {
+    let (proj, effective_target_hint, testable_names, scheme_file, confine_root) =
+        match resolved_kind {
+            LinuxProjectKind::XcWorkspace => {
+                let confine_root = opts.workspace_confine_root.clone().or_else(|| {
+                    super::preflight::resolve_workspace_confine_root(
+                        &opts.project_path,
+                        resolved_project_path,
                     )
-                },
-            )?;
-            let testables = opts
-                .scheme_or_target
-                .as_deref()
-                .map(|s| resolve_scheme_testable_names(&xcodeproj_dir, s))
-                .unwrap_or_default();
-            let scheme_hint = opts.scheme_or_target.as_deref().map(|s| {
-                if proj
-                    .targets
-                    .iter()
-                    .any(|t| t.name == s || t.product_name == s)
+                });
+                let ws = super::preflight::load_or_parse_xcworkspace_cached_confined(
+                    resolved_project_path,
+                    confine_root.as_deref(),
+                    opts.scheme_or_target.as_deref(),
+                    &opts.configuration,
+                    opts.platform,
+                    &tc.sdk_version,
+                    &opts.extra_build_settings,
+                    &opts.cache_dir,
+                    stat_cache,
+                )?;
+                let confine = confine_root.unwrap_or_else(|| ws.merged_project.source_root.clone());
+                (
+                    ws.merged_project,
+                    ws.effective_target_hint,
+                    ws.testable_names,
+                    ws.scheme_file,
+                    confine,
+                )
+            }
+            LinuxProjectKind::XcodeProj => {
+                let xcodeproj_dir = if resolved_project_path.file_name().and_then(|s| s.to_str())
+                    == Some("project.pbxproj")
                 {
-                    s.to_string()
+                    resolved_project_path
+                        .parent()
+                        .unwrap_or(resolved_project_path)
+                        .to_path_buf()
                 } else {
-                    resolve_scheme_blueprint_name(&xcodeproj_dir, s)
-                        .unwrap_or_else(|| s.to_string())
-                }
-            });
-            (proj, scheme_hint, testables, confine_root)
-        }
-        LinuxProjectKind::XcodeGen => {
-            let mut proj = parse_xcodegen_file(
-                resolved_project_path,
-                &opts.configuration,
-                Some(&tc.sdk_version),
-            )?;
-            apply_extra_build_settings_to_targets(&mut proj, &opts.extra_build_settings)?;
-            let confine = proj.source_root.clone();
-            (proj, opts.scheme_or_target.clone(), Vec::new(), confine)
-        }
-        LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => unreachable!(),
-    };
+                    resolved_project_path.to_path_buf()
+                };
+                let confine_root = opts.workspace_confine_root.clone().unwrap_or_else(|| {
+                    let repo_base = xcodeproj_dir.parent().unwrap_or(&xcodeproj_dir);
+                    let untrusted_pr =
+                        !opts.allow_untrusted_plugins || xcloom_core::config::is_untrusted_pr_env();
+                    let vcfg = xcloom_core::config::XCLoomRepoConfig::load_optional_with_policy(
+                        repo_base,
+                        untrusted_pr,
+                    )
+                    .ok()
+                    .flatten();
+                    super::preflight::resolve_trusted_project_confine_root(
+                        repo_base,
+                        &xcodeproj_dir,
+                        vcfg.as_ref(),
+                        !opts.allow_run_scripts,
+                    )
+                });
+                let proj = crate::pbxproj_build::parse_xcodeproj_with_subprojects_graph(
+                    resolved_project_path,
+                    Some(&confine_root),
+                    |xp_dir, member_confine| {
+                        super::preflight::load_or_parse_xcodeproj_cached_confined(
+                            xp_dir,
+                            &opts.configuration,
+                            opts.platform,
+                            &tc.sdk_version,
+                            &opts.extra_build_settings,
+                            &opts.cache_dir,
+                            stat_cache,
+                            Some(member_confine),
+                        )
+                    },
+                )?;
+                let testables = opts
+                    .scheme_or_target
+                    .as_deref()
+                    .map(|s| resolve_scheme_testable_names(&xcodeproj_dir, s, Some(&confine_root)))
+                    .unwrap_or_default();
+                let scheme_hint = opts.scheme_or_target.as_deref().map(|s| {
+                    if proj
+                        .targets
+                        .iter()
+                        .any(|t| t.name == s || t.product_name == s)
+                    {
+                        s.to_string()
+                    } else {
+                        resolve_scheme_blueprint_name(&xcodeproj_dir, s, Some(&confine_root))
+                            .unwrap_or_else(|| s.to_string())
+                    }
+                });
+                let scheme_file = opts
+                    .scheme_or_target
+                    .as_deref()
+                    .and_then(|s| crate::xcscheme::xcodeproj_scheme_file(&xcodeproj_dir, s));
+                (proj, scheme_hint, testables, scheme_file, confine_root)
+            }
+            LinuxProjectKind::XcodeGen => {
+                let mut proj = parse_xcodegen_file(
+                    resolved_project_path,
+                    &opts.configuration,
+                    Some(&tc.sdk_version),
+                )?;
+                apply_extra_build_settings_to_targets(&mut proj, &opts.extra_build_settings)?;
+                let confine = proj.source_root.clone();
+                let scheme_str = opts.scheme_or_target.as_deref().unwrap_or("");
+                let testables = xcodegen_resolve_scheme_testable_names(
+                    resolved_project_path,
+                    &proj.source_root,
+                    scheme_str,
+                );
+                let hint = xcodegen_resolve_scheme_target_hint(
+                    resolved_project_path,
+                    &proj.source_root,
+                    scheme_str,
+                    &proj,
+                )
+                .or_else(|| opts.scheme_or_target.clone());
+                (proj, hint, testables, None, confine)
+            }
+            LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => unreachable!(),
+        };
+    // The same scheme check as the test preflight, for runs that skip it (`--engine direct`).
+    crate::unsupported::enforce_supported_inputs(
+        &crate::xcscheme::scheme_file_unsupported_inputs_for_platform(
+            scheme_file.as_deref(),
+            Some(&confine_root),
+            crate::xcscheme::SchemeUse::Test,
+            Some(opts.platform),
+        ),
+        &BTreeSet::new(),
+    )?;
     // `XcodeProj` and `XcWorkspace` already evaluate `opts.extra_build_settings` through
     // `SettingsStack` (expanding `$(inherited)` / `$(VAR)` cleanly), while `XcodeGen` calls
     // `apply_extra_build_settings_to_targets` above. Re-applying here would duplicate flags.
-    Ok((proj, effective_target_hint, testable_names, confine_root))
+    Ok(LoadedDirectTestProject {
+        proj,
+        effective_target_hint,
+        testable_names,
+        confine_root,
+        scheme_file,
+    })
 }
 
 fn ensure_host_app_built(
@@ -357,6 +420,7 @@ fn ensure_host_app_built(
     app_opts.workspace_confine_root = opts.workspace_confine_root.clone();
     app_opts.emit_app_swiftmodule = true;
     app_opts.code_sign = true;
+    app_opts.scheme_use = None;
     let app_res = build_macos_direct(&app_opts)?;
     counters.hits.fetch_add(app_res.cas_hits, Ordering::Relaxed);
     counters
@@ -452,6 +516,7 @@ fn build_host_apps_and_collect_order<'a>(
 #[allow(clippy::too_many_arguments)]
 fn build_test_dependencies(
     proj: &PbxProject,
+    resolved_project_path: &Path,
     combined_order: &[&ResolvedPbxTarget],
     host_apps_built: &BTreeMap<String, MacosDirectBuildResult>,
     delegated_ids: &BTreeSet<String>,
@@ -519,6 +584,7 @@ fn build_test_dependencies(
                 delegated_target_ids: delegated_ids,
                 extra_spm_roots: &[],
                 app_target_id: "",
+                project_path: Some(resolved_project_path),
                 source_root: &proj.source_root,
                 work_root: &opts.work_dir,
                 min_os: default_min_os,
@@ -531,6 +597,7 @@ fn build_test_dependencies(
                 generate_dsyms: false,
                 script_env: &opts.script_env,
                 host_plugin_flags,
+                phase2_origin: None,
             },
             base_ctx,
         )?
@@ -571,6 +638,7 @@ fn build_test_dependencies(
                     has_cxx: false,
                     pre_signed: true,
                     embedded_profile_bundle_id: None,
+                    embedded_dynamic_spm_frameworks: Vec::new(),
                     hot_entry: None,
                 },
             );
@@ -610,6 +678,7 @@ fn build_test_dependencies(
             &NonAppTargetBuildSpec {
                 target: dep_t,
                 proj,
+                resolved_project_path,
                 built_deps: &built_deps,
                 spm_compiled: &spm_compiled,
                 opts: &dep_build_opts,
@@ -620,7 +689,7 @@ fn build_test_dependencies(
                 is_debug,
                 state_root,
                 host_plugin_flags,
-                jobs_override: effective_jobs(),
+                jobs_override: Some(effective_jobs()),
             },
             delegated_ids.contains(&dep_t.id),
             base_ctx,
@@ -635,6 +704,7 @@ fn build_test_dependencies(
 fn compile_and_bundle_pbx_test_target(
     target: &ResolvedPbxTarget,
     proj: &PbxProject,
+    resolved_project_path: &Path,
     opts: &MacosDirectTestBuildOptions,
     host_apps_built: &BTreeMap<String, MacosDirectBuildResult>,
     spm_compiled: &CompiledSpmGraphOut,
@@ -666,12 +736,15 @@ fn compile_and_bundle_pbx_test_target(
 
     let mut target_spm_deps =
         resolve_direct_spm_artifacts(&target.swift_package_products, spm_compiled)?;
+    let direct_spm_keys: BTreeSet<String> = target_spm_deps.iter().map(|a| a.key.clone()).collect();
     let mut target_macro_plugins: Vec<CompiledHostMacroPlugin> = Vec::new();
     let mut resolved_xcframeworks: Vec<ResolvedXcFrameworkSlice> = Vec::new();
     for xcf_p in &target.xcframeworks {
-        if let Ok(slice) = resolve_xcframework_slice(xcf_p, tc.platform, &target_arch) {
-            resolved_xcframeworks.push(slice);
-        }
+        resolved_xcframeworks.push(resolve_xcframework_slice_for_target(
+            xcf_p,
+            tc.sdk_target(),
+            &target_arch,
+        )?);
     }
     for spm_art in &target_spm_deps {
         for mp in &spm_art.macro_plugins {
@@ -749,10 +822,46 @@ fn compile_and_bundle_pbx_test_target(
         }
     }
 
+    let implicit_compile_spm_deps: Vec<BuiltDirectSpmTarget> = {
+        let mut all_prods = target.swift_package_products.clone();
+        for p in &transitive_spm_prods {
+            if !all_prods.contains(p) {
+                all_prods.push(p.clone());
+            }
+        }
+        let declared_keys: BTreeSet<&str> =
+            target_spm_deps.iter().map(|a| a.key.as_str()).collect();
+        resolve_direct_spm_compile_only_artifacts(&all_prods, spm_compiled)
+            .into_iter()
+            .filter(|a| !declared_keys.contains(a.key.as_str()))
+            .collect()
+    };
+    for sa in &implicit_compile_spm_deps {
+        for mp in &sa.macro_plugins {
+            if !target_macro_plugins
+                .iter()
+                .any(|x| x.sha256_hex == mp.sha256_hex)
+            {
+                target_macro_plugins.push(mp.clone());
+            }
+        }
+    }
+
     let mut dep_swiftmodules: Vec<(String, PathBuf, Option<[u8; 32]>)> = Vec::new();
     let mut dep_modulemaps: Vec<PathBuf> = Vec::new();
     let mut dep_framework_dirs: Vec<PathBuf> = Vec::new();
-    let mut effective_header_dirs = target.header_search_dirs.clone();
+    let mut effective_header_dirs: Vec<PathBuf> = target
+        .header_search_dirs
+        .iter()
+        .filter_map(|hd| {
+            crate::pbxproj_build::remap_header_search_dir(
+                hd,
+                &tc.sdk_path,
+                &proj.source_root,
+                base_ctx.source_packages_dirs,
+            )
+        })
+        .collect();
     let mut has_recompiled_abi_pruned_dep = collect_built_dep_compile_inputs(
         target,
         proj,
@@ -775,6 +884,13 @@ fn compile_and_bundle_pbx_test_target(
         ) {
             has_recompiled_abi_pruned_dep = true;
         }
+        append_host_app_bridging_header_dirs(
+            ht,
+            &tc.sdk_path,
+            &proj.source_root,
+            base_ctx.source_packages_dirs,
+            &mut effective_header_dirs,
+        );
         if let Some(h_art) = built_deps.get(&ht.id)
             && let Some(ref sm) = h_art.swiftmodule_dir
             && !dep_swiftmodules
@@ -788,7 +904,10 @@ fn compile_and_bundle_pbx_test_target(
             ));
         }
     }
-    for spm_art in &target_spm_deps {
+    for spm_art in target_spm_deps
+        .iter()
+        .chain(implicit_compile_spm_deps.iter())
+    {
         if spm_art.recompiled_this_build && spm_art.abi_pruned {
             has_recompiled_abi_pruned_dep = true;
         }
@@ -797,7 +916,11 @@ fn compile_and_bundle_pbx_test_target(
         {
             effective_header_dirs.push(hd.clone());
         }
-        if let Some(ref sm) = spm_art.swiftmodule_dir {
+        if let Some(ref sm) = spm_art.swiftmodule_dir
+            && !dep_swiftmodules
+                .iter()
+                .any(|(m, d, _)| m == &spm_art.module_name && d == sm)
+        {
             dep_swiftmodules.push((
                 spm_art.module_name.clone(),
                 sm.clone(),
@@ -808,6 +931,24 @@ fn compile_and_bundle_pbx_test_target(
             && !dep_modulemaps.contains(mm)
         {
             dep_modulemaps.push(mm.clone());
+        }
+    }
+    for spm_art in &implicit_compile_spm_deps {
+        for xcf in &spm_art.xcframeworks {
+            if xcf.framework_name.is_some() && !dep_framework_dirs.contains(&xcf.slice_dir) {
+                dep_framework_dirs.push(xcf.slice_dir.clone());
+            }
+            if let Some(ref hd) = xcf.headers_dir
+                && !effective_header_dirs.contains(hd)
+            {
+                effective_header_dirs.push(hd.clone());
+            }
+            if xcf.framework_name.is_none()
+                && let Some(ref mm) = xcf.modulemap_path
+                && !dep_modulemaps.contains(mm)
+            {
+                dep_modulemaps.push(mm.clone());
+            }
         }
     }
 
@@ -896,7 +1037,8 @@ fn compile_and_bundle_pbx_test_target(
     let mut extra_generated_objc: Vec<PbxSourceFile> = Vec::new();
     let catalogs = target_asset_catalogs(target);
     if !catalogs.is_empty() {
-        let act = compile_xcassets_actool_cached(
+        let act = compile_target_xcassets_actool_cached(
+            target,
             &ActoolRequest {
                 catalogs: &catalogs,
                 source_root: &proj.source_root,
@@ -908,6 +1050,8 @@ fn compile_and_bundle_pbx_test_target(
                 device_families: &device_families,
                 dev_lang: &dev_lang,
                 generate_swift_asset_symbols: target_generates_swift_asset_symbols(target),
+                generate_swift_asset_symbol_extensions:
+                    target_generates_swift_asset_symbol_extensions(target),
                 asset_optimization: resolve_asset_catalog_optimization(&target.build_settings),
             },
             &test_target_ctx,
@@ -986,6 +1130,7 @@ fn compile_and_bundle_pbx_test_target(
             &ScriptPhaseEnv {
                 target,
                 source_root: &proj.source_root,
+                project_path: Some(resolved_project_path),
                 target_work_dir: &target_work_dir,
                 products_dir,
                 bundle_dir: &target_work_dir,
@@ -1109,6 +1254,7 @@ fn compile_and_bundle_pbx_test_target(
                         src,
                         triple: &triple,
                         sdk_path: &tc.sdk_path,
+                        developer_dir: Some(tc.developer_dir.as_path()),
                         is_debug,
                         is_appex: false,
                         emit_debug_info,
@@ -1126,7 +1272,8 @@ fn compile_and_bundle_pbx_test_target(
                         extra_pre_flags: &extra_pre_flags,
                         hdr_fps: &hdr_fps,
                     });
-                compile_c_file_cached_direct(
+                compile_c_file_cached_direct_for_target(
+                    &target.name,
                     &CCompileSpec {
                         src: &src.path,
                         source_root: &proj.source_root,
@@ -1202,11 +1349,40 @@ fn compile_and_bundle_pbx_test_target(
         } else {
             Vec::new()
         };
-    let (link_spm_deps, host_loaded_spm_keys) = if test_host_executable_path.is_some() {
+    let host_dyn_fw_names: BTreeSet<String> = host_app_spm_deps
+        .iter()
+        .filter_map(|a| {
+            a.dynamic_framework_bundle
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .collect();
+    let (mut link_spm_deps, host_loaded_spm_keys) = if test_host_executable_path.is_some() {
         filter_xctest_spm_deps_for_host_bundle_loader(&target_spm_deps, &host_app_spm_deps)
     } else {
         (target_spm_deps.clone(), BTreeSet::new())
     };
+    if test_host_executable_path.is_some() {
+        // Dynamic SwiftPM frameworks inherited solely from the host app (not directly linked by
+        // the test target) are already loaded by `TEST_HOST`; keep them compile-only rather than
+        // emitting spurious `-framework <Name>` `LC_LOAD_DYLIB` entries on the `.xctest` binary.
+        for sa in &mut link_spm_deps {
+            if !direct_spm_keys.contains(&sa.key)
+                && sa
+                    .dynamic_framework_bundle
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|fname| host_dyn_fw_names.contains(fname))
+            {
+                sa.dynamic_framework_bundle = None;
+                sa.dynamic_framework_product_name = None;
+                sa.dynamic_framework_digest = None;
+            }
+        }
+    }
 
     let test_cas_ctx = test_target_ctx.with_cache_dir(test_target_ctx.effective_signed_cas_root());
     let (link_key, _, _) = link_target_cached_direct(
@@ -1313,6 +1489,63 @@ fn compile_and_bundle_pbx_test_target(
             embedded_digests.insert(fname.to_string(), d);
         }
     }
+    let host_fw_dir = test_host_app_path.as_ref().map(|hp| {
+        if is_macos {
+            hp.join("Contents/Frameworks")
+        } else {
+            hp.join("Frameworks")
+        }
+    });
+    let xctest_dyn_spm_refs: Vec<&BuiltDirectSpmTarget> = target_spm_deps
+        .iter()
+        .filter(|a| {
+            let Some(fname) = a
+                .dynamic_framework_bundle
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            else {
+                return false;
+            };
+            if host_dyn_fw_names.contains(fname) {
+                return false;
+            }
+            if let Some(ref hfd) = host_fw_dir
+                && hfd.join(fname).is_dir()
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let xctest_fw_key_prefix = if is_macos {
+        "Contents/Frameworks"
+    } else {
+        "Frameworks"
+    };
+    let mut xctest_mutated = false;
+    if super::app_bundle::embed_spm_dynamic_frameworks(
+        &super::app_bundle::SpmDynFwEmbedSpec {
+            frameworks_dir: &xctest_fw_dir,
+            frameworks_key_prefix: xctest_fw_key_prefix,
+            spm_deps: &xctest_dyn_spm_refs,
+            policy: super::app_bundle::SpmDynFwEmbedPolicy::All,
+            code_sign: true,
+            prev_digests: &prev_bstate.embedded_digests,
+        },
+        &mut embedded_digests,
+        None,
+    )? {
+        xctest_mutated = true;
+    }
+    if super::app_bundle::prune_stale_embedded_bundles(
+        &xctest_dir,
+        &xctest_res_dir,
+        &prev_bstate.embedded_digests,
+        &embedded_digests,
+    ) {
+        xctest_mutated = true;
+    }
     let xctest_fw_parent = if is_macos {
         xctest_dir.join("Contents")
     } else {
@@ -1359,7 +1592,10 @@ fn compile_and_bundle_pbx_test_target(
     } else {
         xctest_dir.join("_CodeSignature/CodeResources")
     };
-    if prev_bstate.signed_bundle_digest != bundle_digest || !code_sig_path.is_file() {
+    if xctest_mutated
+        || prev_bstate.signed_bundle_digest != bundle_digest
+        || !code_sig_path.is_file()
+    {
         sign_app_tree_pure(&xctest_dir, "", &BTreeMap::new(), &SigningMaterial::AdHoc)?;
     }
 
@@ -1393,6 +1629,9 @@ fn compile_and_bundle_pbx_test_target(
         products_dir: products_dir.to_path_buf(),
         uses_xctest,
         uses_swift_testing,
+        skipped_tests: Vec::new(),
+        selected_tests: Vec::new(),
+        selection_is_allowlist: false,
     })
 }
 
@@ -1678,7 +1917,13 @@ pub fn build_macos_direct_tests(
         );
     }
 
-    let (mut proj, effective_target_hint, testable_names, confine_root) = load_direct_test_project(
+    let LoadedDirectTestProject {
+        mut proj,
+        effective_target_hint,
+        testable_names,
+        confine_root,
+        scheme_file,
+    } = load_direct_test_project(
         resolved_kind,
         &resolved_project_path,
         opts,
@@ -1756,6 +2001,12 @@ pub fn build_macos_direct_tests(
     // The same unsupported-input plan as the test preflight: dependency targets with issues are
     // delegated to xcodebuild, anything else stops the build.
     let mut delegated_ids: BTreeSet<String> = BTreeSet::new();
+    let specs = crate::product_spec::live::check_active_xcode(
+        Some(&tc.developer_dir),
+        Some(&opts.cache_dir),
+    );
+    let untrusted_source_build =
+        !opts.allow_untrusted_plugins || xcloom_core::config::is_untrusted_pr_env();
     for tt in &test_targets {
         let plan = super::preflight::plan_test_bundle_graph(
             &proj,
@@ -1766,9 +2017,39 @@ pub fn build_macos_direct_tests(
             opts.allow_untrusted_plugins
                 && opts.allow_run_scripts
                 && resolved_kind != LinuxProjectKind::XcodeGen,
+            &specs,
+            super::eligibility::EligibilityContext {
+                untrusted_source_build,
+                developer_dir: Some(tc.developer_dir.as_path()),
+            },
         );
         crate::unsupported::enforce_supported_inputs(&plan.remaining, &BTreeSet::new())?;
         delegated_ids.extend(plan.delegated_ids);
+    }
+    let mut all_test_graph_targets: Vec<&ResolvedPbxTarget> = Vec::new();
+    let mut seen_tids: BTreeSet<&str> = BTreeSet::new();
+    for tt in &test_targets {
+        for root in std::iter::once(*tt).chain(proj.resolve_host_app_target_for_test(tt)) {
+            if let Ok(order) = proj.topological_build_order(&root.id) {
+                for t in order {
+                    if (t.id == root.id || target_supports_platform(t, opts.platform))
+                        && seen_tids.insert(t.id.as_str())
+                    {
+                        all_test_graph_targets.push(t);
+                    }
+                }
+            }
+        }
+    }
+    if resolved_kind == LinuxProjectKind::XcodeGen {
+        let xg_scheme_issues = xcodegen_scheme_unsupported_inputs(
+            &resolved_project_path,
+            &proj.source_root,
+            opts.scheme_or_target.as_deref().unwrap_or(""),
+            &all_test_graph_targets,
+            crate::xcscheme::SchemeUse::Test,
+        );
+        crate::unsupported::enforce_supported_inputs(&xg_scheme_issues, &BTreeSet::new())?;
     }
 
     let is_debug = opts.configuration.eq_ignore_ascii_case("debug");
@@ -1817,6 +2098,17 @@ pub fn build_macos_direct_tests(
 
     let config_scope = opts.platform.products_dir_name(&opts.configuration);
     let products_dir = opts.work_dir.join("Products").join(&config_scope);
+    let scheme_test_exec = crate::xctestplan::resolve_scheme_test_execution_for_project(
+        scheme_file.as_deref(),
+        Some(&confine_root),
+        &proj,
+        &opts.configuration,
+        Some(&products_dir),
+    );
+    crate::unsupported::enforce_supported_inputs(
+        &scheme_test_exec.unsupported_issues,
+        &BTreeSet::new(),
+    )?;
     fs::create_dir_all(&products_dir)?;
     let state_root = opts.work_dir.join("state").join(&config_scope);
     fs::create_dir_all(&state_root)?;
@@ -1850,6 +2142,7 @@ pub fn build_macos_direct_tests(
 
     let (spm_compiled, built_deps) = build_test_dependencies(
         &proj,
+        &resolved_project_path,
         &combined_order,
         &host_apps_built,
         &delegated_ids,
@@ -1870,7 +2163,7 @@ pub fn build_macos_direct_tests(
             crate::xcscheme::resolve_scheme_storekit_configuration(
                 &resolved_project_path,
                 scheme_name,
-                Some(&proj.source_root),
+                Some(&confine_root),
             )
         });
 
@@ -1879,6 +2172,7 @@ pub fn build_macos_direct_tests(
         let mut bundle = compile_and_bundle_pbx_test_target(
             target,
             &proj,
+            &resolved_project_path,
             opts,
             &host_apps_built,
             &spm_compiled,
@@ -1894,6 +2188,24 @@ pub fn build_macos_direct_tests(
             && let Some(ref scheme_sk) = scheme_storekit_config
         {
             bundle.storekit_configuration_path = Some(scheme_sk.clone());
+        }
+        if let Some(sel) = scheme_test_exec
+            .per_target_selection
+            .get(&target.name)
+            .or_else(|| {
+                scheme_test_exec
+                    .per_target_selection
+                    .get(&target.product_name)
+            })
+            .or_else(|| {
+                scheme_test_exec
+                    .per_target_selection
+                    .get(&target.module_name)
+            })
+        {
+            bundle.skipped_tests = sel.skipped_tests.clone();
+            bundle.selected_tests = sel.selected_tests.clone();
+            bundle.selection_is_allowlist = sel.selection_is_allowlist;
         }
         built_bundles.push(bundle);
     }
@@ -1915,6 +2227,13 @@ pub fn build_macos_direct_tests(
     } else {
         None
     };
+    let xctest_host_inject_dylib = if opts.platform == ApplePlatform::IosSimulator
+        && built_bundles.iter().any(|b| b.test_host_app_path.is_some())
+    {
+        super::swift_testing_runner::ensure_xctest_host_inject_dylib(&tc, runner_cache)?
+    } else {
+        None
+    };
 
     counters.join_bg_cas();
     stat_cache.save_if_dirty();
@@ -1927,11 +2246,14 @@ pub fn build_macos_direct_tests(
         xctest_agent_bin,
         swift_testing_runner_bin,
         swift_testing_inject_dylib,
+        xctest_host_inject_dylib,
         platform_frameworks_dir: tc.platform_dev_dir.join("Library/Frameworks"),
         platform_private_frameworks_dir: tc.platform_dev_dir.join("Library/PrivateFrameworks"),
         platform_usr_lib_dir: tc.platform_dev_dir.join("usr/lib"),
         products_dir,
         bundles: built_bundles,
+        test_env: scheme_test_exec.test_env,
+        test_args: scheme_test_exec.test_args,
         build_seconds: t_total.elapsed().as_secs_f64(),
         cas_hits: counters.hits.load(Ordering::Relaxed),
         cas_misses: counters.misses.load(Ordering::Relaxed),
@@ -1947,6 +2269,33 @@ pub fn build_macos_direct_tests(
             .map(|t| t.name.clone())
             .collect(),
     })
+}
+
+/// `@testable import HostApp` imports the host app's `.swiftmodule`, which references its ObjC
+/// bridging header (or modulemap) and any headers that bridging header `#import`s. Under Swift 6
+/// Release builds (`-O`), `swiftc` omits bridging-header `-I` search paths from the serialized
+/// `.swiftmodule`, so hosted unit-test compilations must inherit them explicitly (remapping
+/// `/usr/include/...` entries into `sdk_path`).
+fn append_host_app_bridging_header_dirs(
+    host_app: &ResolvedPbxTarget,
+    sdk_path: &Path,
+    source_root: &Path,
+    source_packages_dirs: &[PathBuf],
+    effective_header_dirs: &mut Vec<PathBuf>,
+) {
+    if host_app.bridging_header.is_some() || host_app.modulemap_file.is_some() {
+        for hd in &host_app.header_search_dirs {
+            if let Some(mapped) = crate::pbxproj_build::remap_header_search_dir(
+                hd,
+                sdk_path,
+                source_root,
+                source_packages_dirs,
+            ) && !effective_header_dirs.contains(&mapped)
+            {
+                effective_header_dirs.push(mapped);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2056,6 +2405,8 @@ mod unit_tests {
             dep_embed_subdirs: Default::default(),
             dep_keep_headers: Default::default(),
             swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
             build_settings,
             settings_diagnostics: Vec::new(),
         };
@@ -2327,6 +2678,8 @@ targets:
                 None,
                 &pass_specs,
                 &empty_st,
+                None,
+                None,
             );
             assert_eq!(
                 auto,
@@ -2393,6 +2746,8 @@ targets:
                 None,
                 &specs,
                 &empty_st,
+                None,
+                None,
             );
             assert!(
                 matches!(&auto, DirectAutoPreflight::Fallback { reason } if reason.contains(expected_missing)),
@@ -2452,6 +2807,8 @@ targets:
                 None,
                 &specs,
                 &empty_st,
+                None,
+                None,
             );
             assert_eq!(
                 auto,
@@ -2557,9 +2914,12 @@ targets:
         opts.scheme_or_target = Some("CustomApp".to_string());
         assert_eq!(opts.configuration, "Staging");
 
-        let (loaded_proj, _, testables, _) =
-            load_direct_test_project(LinuxProjectKind::XcodeProj, &proj, &opts, &tc, &stat_cache)
-                .unwrap();
+        let LoadedDirectTestProject {
+            proj: loaded_proj,
+            testable_names: testables,
+            ..
+        } = load_direct_test_project(LinuxProjectKind::XcodeProj, &proj, &opts, &tc, &stat_cache)
+            .unwrap();
         assert_eq!(testables, vec!["CustomTests".to_string()]);
         let test_target = loaded_proj
             .targets
@@ -2588,14 +2948,15 @@ targets:
             "SWIFT_ACTIVE_COMPILATION_CONDITIONS".to_string(),
             "$(inherited) EXTRA_$(CUSTOM_TAG)".to_string(),
         );
-        let (loaded_extra, _, _, _) = load_direct_test_project(
+        let loaded_extra = load_direct_test_project(
             LinuxProjectKind::XcodeProj,
             &proj,
             &opts_extra,
             &tc,
             &stat_cache,
         )
-        .unwrap();
+        .unwrap()
+        .proj;
         let target_extra = loaded_extra
             .targets
             .iter()
@@ -2609,6 +2970,111 @@ targets:
         assert_eq!(
             conds, "STAGING EXTRA_ALPHA",
             "expected SettingsStack expansion without duplicate tokens, got: {conds:?}"
+        );
+    }
+
+    #[test]
+    fn append_host_app_bridging_header_dirs_inherits_only_for_bridged_or_modulemap_hosts() {
+        let sdk = PathBuf::from("/FakeXcode/iPhoneSimulator.sdk");
+        let existing = PathBuf::from("/repo/Tests");
+        let nested = PathBuf::from("/repo/iOS/UIKit Extensions");
+        let shared = PathBuf::from("/repo/Shared");
+        let sdk_xml2 = PathBuf::from("/usr/include/libxml2");
+        let mapped_xml2 = sdk.join("usr/include/libxml2");
+
+        let mut host = ResolvedPbxTarget {
+            id: "T_APP".into(),
+            name: "NetNewsWire-iOS".into(),
+            product_name: "NetNewsWire".into(),
+            module_name: "NetNewsWire".into(),
+            product_type: "com.apple.product-type.application".into(),
+            bundle_id: "io.xcloom.nnw".into(),
+            marketing_version: "1.0".into(),
+            current_project_version: "1".into(),
+            deployment_target: "17.0".into(),
+            explicit_deployment_target: None,
+            infoplist_file: None,
+            info_plist_properties: plist::Dictionary::new(),
+            generate_infoplist: true,
+            code_sign_entitlements: None,
+            inline_entitlements: None,
+            bridging_header: None,
+            public_headers: Vec::new(),
+            private_headers: Vec::new(),
+            project_headers: Vec::new(),
+            prefix_header: None,
+            modulemap_file: None,
+            sources: Vec::new(),
+            header_search_dirs: vec![shared.clone(), nested.clone(), sdk_xml2.clone()],
+            resources: Vec::new(),
+            interface_builder_files: Vec::new(),
+            metal_sources: Vec::new(),
+            icon_bundles: Vec::new(),
+            core_data_models: Vec::new(),
+            core_data_mapping_models: Vec::new(),
+            intent_definitions: Vec::new(),
+            ml_models: Vec::new(),
+            scn_assets: Vec::new(),
+            sprite_atlases: Vec::new(),
+            build_rules: Vec::new(),
+            extra_build_rule_inputs: Vec::new(),
+            copy_files: Vec::new(),
+            legacy_target: None,
+            shell_script_phases: Vec::new(),
+            xcframeworks: Vec::new(),
+            system_frameworks: Vec::new(),
+            system_libraries: Vec::new(),
+            dependency_target_ids: Vec::new(),
+            dep_embed_subdirs: Default::default(),
+            dep_keep_headers: Default::default(),
+            swift_package_products: Vec::new(),
+            embedded_spm_products: Vec::new(),
+            embedded_xcframeworks: Vec::new(),
+            build_settings: BTreeMap::new(),
+            settings_diagnostics: Vec::new(),
+        };
+
+        // Pure Swift host without bridging header or modulemap does not widen test `-I`.
+        let mut dirs = vec![existing.clone()];
+        append_host_app_bridging_header_dirs(&host, &sdk, Path::new("/repo"), &[], &mut dirs);
+        assert_eq!(dirs, vec![existing.clone()]);
+
+        // Host with ObjC bridging header propagates its search dirs without duplicates and
+        // remaps `/usr/include/libxml2` into `<sdk>/usr/include/libxml2`.
+        host.bridging_header = Some(PathBuf::from("/repo/iOS/NetNewsWire-iOS-Bridging-Header.h"));
+        let mut dirs_bridged = vec![existing.clone(), shared.clone()];
+        append_host_app_bridging_header_dirs(
+            &host,
+            &sdk,
+            Path::new("/repo"),
+            &[],
+            &mut dirs_bridged,
+        );
+        assert_eq!(
+            dirs_bridged,
+            vec![
+                existing.clone(),
+                shared.clone(),
+                nested.clone(),
+                mapped_xml2.clone()
+            ]
+        );
+
+        // Host with explicit modulemap propagates its search dirs with SDK remapping as well.
+        host.bridging_header = None;
+        host.modulemap_file = Some(PathBuf::from("/repo/iOS/module.modulemap"));
+        let mut dirs_mm = vec![existing.clone()];
+        append_host_app_bridging_header_dirs(&host, &sdk, Path::new("/repo"), &[], &mut dirs_mm);
+        assert_eq!(dirs_mm, vec![existing, shared, nested, mapped_xml2]);
+
+        // Direct test target's own `/usr/include/libxml2` header dir also remaps into `sdk`.
+        assert_eq!(
+            crate::pbxproj_build::remap_sdk_usr_include(&sdk_xml2, &sdk),
+            sdk.join("usr/include/libxml2")
+        );
+        assert_eq!(
+            crate::pbxproj_build::remap_sdk_usr_include(Path::new("/repo/LocalHeaders"), &sdk),
+            PathBuf::from("/repo/LocalHeaders")
         );
     }
 }

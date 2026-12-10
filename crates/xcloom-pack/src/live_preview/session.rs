@@ -13,7 +13,7 @@
 //! it loaded it; a full rebuild is done only when the device reports the new build.
 
 use super::chain_store::{sha256_hex, ChainStore};
-use super::events::{ErrorPhase, LiveEvent, LiveEventKind, LiveSummary};
+use super::events::{ErrorPhase, LiveEvent, LiveEventKind, LiveSummary, PatchSegments};
 use super::full_ota::{
     self, FullOtaEffect, FullOtaEvent, FullOtaState, OtaFailPhase, DEFAULT_INSTALL_TIMEOUT_MS,
 };
@@ -26,11 +26,13 @@ use super::session_ipc::{
 };
 use super::sync::{reconcile, DeliveryAttempts, DesiredChain, SyncAction, SyncPolicy};
 use super::{
-    ChangedFilesBatch, FsNotifyLiveWatcher, LivePreviewConfig, LiveWaker, SourceTreeWatcher,
+    ChangedFileEntry, ChangedFilesBatch, FileChangeKind, FsNotifyLiveWatcher, LivePreviewConfig,
+    LiveWaker, SourceTreeWatcher,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,14 +44,19 @@ use xcloom_core::process_guard::CancelToken;
 /// retry, or install wait is running.
 const TICK: Duration = Duration::from_millis(25);
 
-/// A compiled, signed patch.
+/// A compiled, signed patch (either a Swift hot-patch `.dylib` or a C-1 `XCLRP1` resource bundle).
 pub trait ChainPatch: Send + 'static {
-    /// The signed dylib.
+    /// The signed dylib (or `XCLRP1` resource patch wire bundle when [`Self::is_resource_patch`] is true).
     fn bytes(&self) -> &[u8];
     /// What [`LiveReloadBackend::on_applied`] needs once the device has loaded it; stored with
     /// the patch so a resend after a host restart still has it.
     fn sidecar(&self) -> serde_json::Value {
         serde_json::Value::Null
+    }
+    /// `true` when this patch is an incremental C-1 resource patch (`XCLRP1`) delivered
+    /// independently of the Swift code patch chain (`applied_gen`).
+    fn is_resource_patch(&self) -> bool {
+        false
     }
 }
 
@@ -88,6 +95,24 @@ pub trait LiveReloadBackend: Send + 'static {
         false
     }
 
+    /// Whether this backend can build and deliver incremental C-1 resource patches
+    /// (`.xcassets`, `.lproj/*.strings[dict]`, `.xcstrings`) without a full rebuild.
+    fn supports_resource_hot_routing(&self) -> bool {
+        false
+    }
+
+    /// Deliver a standalone C-1 resource patch (`XCLRP1`) without mutating the Swift code patch
+    /// chain (`applied_gen`).
+    fn deliver_resource_patch(&mut self, _generation: u64, _bytes: &[u8]) -> DeliveryReport {
+        DeliveryReport {
+            failure: Some((
+                ErrorPhase::Delivery,
+                "resource hot-routing delivery is not implemented by this backend".into(),
+            )),
+            ..DeliveryReport::default()
+        }
+    }
+
     /// Rebuild the whole `.dev` app and offer it to the device.
     fn full_rebuild(&mut self, reasons: &[String]) -> FullRebuildOutcome {
         FullRebuildOutcome::Failed {
@@ -105,6 +130,31 @@ pub trait LiveReloadBackend: Send + 'static {
     }
 }
 
+/// Maximum transient delivery retries for a pure-resource or mixed-batch C-1 resource push.
+pub const MAX_RESOURCE_DELIVERY_RETRIES: u32 = 3;
+
+/// True when a resource delivery failure is transient (network/timeout blip) and safe to retry,
+/// as opposed to a permanent protocol, contract, UUID, or full-rebuild error.
+pub fn is_transient_resource_delivery_error(
+    phase: ErrorPhase,
+    msg: &str,
+    needs_full_rebuild: bool,
+) -> bool {
+    if needs_full_rebuild || !matches!(phase, ErrorPhase::Delivery | ErrorPhase::Timeout) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    !(lower.contains("unexpected device receipt kind")
+        || lower.contains("invalid_baseline_code_uuid")
+        || lower.contains("full rebuild")
+        || lower.contains("resource_stack_full")
+        || lower.contains("rejected")
+        || lower.contains("predates")
+        || lower.contains("does not start with")
+        || lower.contains("missing the")
+        || lower.contains("not implemented"))
+}
+
 /// Result of [`LiveReloadBackend::compile`].
 #[derive(Debug)]
 pub enum LiveCompileOutcome<P> {
@@ -113,6 +163,14 @@ pub enum LiveCompileOutcome<P> {
         patch: P,
     },
     Failed {
+        compile_ms: u64,
+        phase: ErrorPhase,
+        error: String,
+        diagnostics: Vec<CompilerDiagnostic>,
+    },
+    /// Resource packaging failed on a pure-resource or mixed Swift+Resource batch before Swift
+    /// compilation ran; preserves uncompiled Swift edits while flagging the resource for fallback.
+    ResourceFailed {
         compile_ms: u64,
         phase: ErrorPhase,
         error: String,
@@ -127,11 +185,14 @@ pub enum LiveCompileOutcome<P> {
 }
 
 /// The device's answer to one link.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkAck {
     pub generation: u64,
     pub rebound_swift: usize,
     pub rebound_objc: usize,
+    /// Delivery segments of this link ([`PatchSegments::for_delivery`]); `compile_ms` is filled
+    /// in by the session.
+    pub segments: PatchSegments,
 }
 
 /// A link the device tried and refused to load.
@@ -152,6 +213,20 @@ pub struct DeliveryReport {
     pub rejected: Option<LinkRejection>,
     /// Why the delivery stopped early (no pairing, relay error, no answer in time).
     pub failure: Option<(ErrorPhase, String)>,
+    /// Failure delivering an accompanying C-1 resource patch (kept separate from `rejected` so a
+    /// resource error never evicts an already-loaded Swift code link from `DesiredChain`).
+    pub resource_failure: Option<(ErrorPhase, String)>,
+    /// Set when C-1 resource delivery or `resource_stack_full` recovery requires a full `.dev`
+    /// rebuild (fed to `SchedEvent::FullRebuildNeeded`).
+    pub resource_needs_full_rebuild: Option<String>,
+    /// Set when a mixed Swift+Resource delivery kept unapplied resource edits that should be
+    /// requeued into `dirty` via `SchedEvent::PushFinishedRetryResources` (transient resource
+    /// delivery failure or non-timeout Swift link rejection).
+    pub retry_mixed_resources: bool,
+    /// Absolute paths of unapplied resource files to requeue into `dirty` when
+    /// `retry_mixed_resources` is set so retries triggered during a resync or a Swift-only
+    /// multi-link delivery never drop earlier pending resources.
+    pub retry_resource_files: Vec<PathBuf>,
     pub roundtrip_ms: u64,
 }
 
@@ -230,6 +305,13 @@ enum JobDone<B: LiveReloadBackend> {
     Delivered {
         epoch: u64,
         backend: B,
+        report: DeliveryReport,
+    },
+    DeliveredResource {
+        epoch: u64,
+        backend: B,
+        compile_ms: u64,
+        sidecar: serde_json::Value,
         report: DeliveryReport,
     },
     Rebuilt {
@@ -316,6 +398,9 @@ pub struct LivePreviewSession<B: LiveReloadBackend> {
     session_id: String,
     /// The last crash the device reported, kept in `state.json`.
     last_crash: Option<LastCrash>,
+    /// Consecutive transient delivery retries for pure-resource batches (capped at
+    /// [`MAX_RESOURCE_DELIVERY_RETRIES`]).
+    resource_delivery_retries: u32,
     out: Vec<LiveEvent>,
     state_dirty: bool,
 }
@@ -353,6 +438,41 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         )
     }
 
+    /// Start a session over a caller-constructed [`FsNotifyLiveWatcher`].
+    pub fn with_fs_notify_watcher(
+        config: LivePreviewConfig,
+        watcher: FsNotifyLiveWatcher,
+        backend: B,
+        ipc: LiveSessionPaths,
+    ) -> Result<Self> {
+        config.validate()?;
+        Self::build(
+            config,
+            LiveWatcherMode::FsNotify(watcher),
+            backend,
+            ipc,
+            None,
+        )
+    }
+
+    /// [`Self::with_fs_notify_watcher`] in a session directory whose lock the caller already holds.
+    pub fn with_fs_notify_watcher_holding(
+        config: LivePreviewConfig,
+        watcher: FsNotifyLiveWatcher,
+        backend: B,
+        ipc: LiveSessionPaths,
+        lock: SessionLock,
+    ) -> Result<Self> {
+        config.validate()?;
+        Self::build(
+            config,
+            LiveWatcherMode::FsNotify(watcher),
+            backend,
+            ipc,
+            Some(lock),
+        )
+    }
+
     /// Start a session over the native OS watcher ([`FsNotifyLiveWatcher`]).
     pub fn with_fs_notify(
         config: LivePreviewConfig,
@@ -362,13 +482,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         config.validate()?;
         let watcher =
             FsNotifyLiveWatcher::with_extensions(&config.repo_root, &config.watch_extensions)?;
-        Self::build(
-            config,
-            LiveWatcherMode::FsNotify(watcher),
-            backend,
-            ipc,
-            None,
-        )
+        Self::with_fs_notify_watcher(config, watcher, backend, ipc)
     }
 
     /// [`Self::with_fs_notify`] in a session directory whose lock the caller already holds (it
@@ -382,13 +496,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         config.validate()?;
         let watcher =
             FsNotifyLiveWatcher::with_extensions(&config.repo_root, &config.watch_extensions)?;
-        Self::build(
-            config,
-            LiveWatcherMode::FsNotify(watcher),
-            backend,
-            ipc,
-            Some(lock),
-        )
+        Self::with_fs_notify_watcher_holding(config, watcher, backend, ipc, lock)
     }
 
     fn build(
@@ -420,6 +528,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         let mut policy =
             SchedulerPolicy::for_host(config.debounce_ms, cores, backend.supports_full_rebuild());
         policy.manual_apply = config.manual_apply;
+        policy.resource_hot_routing = backend.supports_resource_hot_routing();
         let (done_tx, done_rx) = mpsc::channel();
         let started = Instant::now();
         let mut session = Self {
@@ -460,6 +569,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             _lock: lock,
             session_id: uuid::Uuid::new_v4().to_string(),
             last_crash: None,
+            resource_delivery_retries: 0,
             out: Vec::new(),
             state_dirty: true,
         };
@@ -619,6 +729,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 LiveWatcherMode::Polling(w) => w.poll_changes((self.clock)(), 0)?,
             };
             if let Some(sb) = sync_batch {
+                self.resource_delivery_retries = 0;
                 self.emit(LiveEventKind::ChangeDetected {
                     files: sb.rel_paths(),
                 })?;
@@ -673,7 +784,17 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                     backend, report, ..
                 } => {
                     self.backend = Some(backend);
-                    self.on_delivered(report)?;
+                    let _ = self.on_delivered(report)?;
+                }
+                JobDone::DeliveredResource {
+                    epoch,
+                    backend,
+                    compile_ms,
+                    sidecar,
+                    report,
+                } => {
+                    self.backend = Some(backend);
+                    let _ = self.on_delivered_resource(epoch, compile_ms, &sidecar, report)?;
                 }
                 JobDone::Rebuilt {
                     epoch,
@@ -847,8 +968,23 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 if ready_epoch != epoch {
                     bail!("scheduler asked to push #{epoch} but the ready patch is #{ready_epoch}");
                 }
-                let links = self.join_chain(epoch, compile_ms, &patch, now_ms)?;
-                self.spawn_delivery(epoch, links, now_ms)?;
+                if patch.is_resource_patch() {
+                    let bytes = patch.bytes().to_vec();
+                    let sidecar = patch.sidecar();
+                    self.spawn_job(epoch, CancelToken::new(), move |mut backend| {
+                        let report = backend.deliver_resource_patch(epoch, &bytes);
+                        JobDone::DeliveredResource {
+                            epoch,
+                            backend,
+                            compile_ms,
+                            sidecar,
+                            report,
+                        }
+                    })?;
+                } else {
+                    let links = self.join_chain(epoch, compile_ms, &patch, now_ms)?;
+                    self.spawn_delivery(epoch, links, now_ms)?;
+                }
             }
             SchedAction::StartResync { epoch } => {
                 let Some(desired) = self.sync.desired.as_ref() else {
@@ -1050,32 +1186,56 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 self.job = None;
                 let result = match outcome {
                     LiveCompileOutcome::Ready { compile_ms, patch } => {
-                        let bytes = patch.bytes().len() as u64;
-                        let policy = self.sync.policy.clone();
-                        match self.anchor()?.map(|d| {
-                            d.plan_append(epoch, &sha256_hex(patch.bytes()), bytes, &policy)
-                        }) {
-                            Some(Ok(_)) => {
-                                self.ready = Some((epoch, compile_ms, patch));
-                                CompileResult::Ready
+                        if patch.is_resource_patch() {
+                            match self.anchor()? {
+                                Some(_) => {
+                                    self.ready = Some((epoch, compile_ms, patch));
+                                    CompileResult::Ready
+                                }
+                                None => {
+                                    self.failure = Some(CompileFailure {
+                                        epoch,
+                                        phase: ErrorPhase::Compile,
+                                        error: format!(
+                                            "hot reload is unavailable for this build: {}",
+                                            self.sync
+                                                .unanchored
+                                                .as_deref()
+                                                .unwrap_or("no installed build is known")
+                                        ),
+                                        diagnostics: Vec::new(),
+                                    });
+                                    CompileResult::Failed
+                                }
                             }
-                            Some(Err(refusal)) => CompileResult::NeedsFullRebuild {
-                                reason: refusal.reason(),
-                            },
-                            None => {
-                                self.failure = Some(CompileFailure {
-                                    epoch,
-                                    phase: ErrorPhase::Compile,
-                                    error: format!(
-                                        "hot reload is unavailable for this build: {}",
-                                        self.sync
-                                            .unanchored
-                                            .as_deref()
-                                            .unwrap_or("no installed build is known")
-                                    ),
-                                    diagnostics: Vec::new(),
-                                });
-                                CompileResult::Failed
+                        } else {
+                            let bytes = patch.bytes().len() as u64;
+                            let policy = self.sync.policy.clone();
+                            match self.anchor()?.map(|d| {
+                                d.plan_append(epoch, &sha256_hex(patch.bytes()), bytes, &policy)
+                            }) {
+                                Some(Ok(_)) => {
+                                    self.ready = Some((epoch, compile_ms, patch));
+                                    CompileResult::Ready
+                                }
+                                Some(Err(refusal)) => CompileResult::NeedsFullRebuild {
+                                    reason: refusal.reason(),
+                                },
+                                None => {
+                                    self.failure = Some(CompileFailure {
+                                        epoch,
+                                        phase: ErrorPhase::Compile,
+                                        error: format!(
+                                            "hot reload is unavailable for this build: {}",
+                                            self.sync
+                                                .unanchored
+                                                .as_deref()
+                                                .unwrap_or("no installed build is known")
+                                        ),
+                                        diagnostics: Vec::new(),
+                                    });
+                                    CompileResult::Failed
+                                }
                             }
                         }
                     }
@@ -1092,6 +1252,20 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                             diagnostics,
                         });
                         CompileResult::Failed
+                    }
+                    LiveCompileOutcome::ResourceFailed {
+                        phase,
+                        error,
+                        diagnostics,
+                        ..
+                    } => {
+                        self.failure = Some(CompileFailure {
+                            epoch,
+                            phase,
+                            error,
+                            diagnostics,
+                        });
+                        CompileResult::ResourceFailed
                     }
                     LiveCompileOutcome::NeedsFullRebuild { reason, .. } => {
                         CompileResult::NeedsFullRebuild { reason }
@@ -1111,8 +1285,28 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             } => {
                 self.backend = Some(backend);
                 self.job = None;
-                self.on_delivered(report)?;
-                self.feed(SchedEvent::PushFinished { epoch })?;
+                if let Some(extra_files) = self.on_delivered(report)? {
+                    self.feed(SchedEvent::PushFinishedRetryResources { epoch, extra_files })?;
+                } else {
+                    self.feed(SchedEvent::PushFinished { epoch })?;
+                }
+            }
+            JobDone::DeliveredResource {
+                epoch,
+                backend,
+                compile_ms,
+                sidecar,
+                report,
+            } => {
+                self.backend = Some(backend);
+                self.job = None;
+                if let Some(extra_files) =
+                    self.on_delivered_resource(epoch, compile_ms, &sidecar, report)?
+                {
+                    self.feed(SchedEvent::PushFinishedRetryResources { epoch, extra_files })?;
+                } else {
+                    self.feed(SchedEvent::PushFinished { epoch })?;
+                }
             }
             JobDone::Rebuilt {
                 epoch,
@@ -1121,6 +1315,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             } => {
                 self.backend = Some(backend);
                 self.job = None;
+                self.resource_delivery_retries = 0;
                 let result = self.on_rebuilt(epoch, outcome)?;
                 self.feed(SchedEvent::FullRebuildFinished { epoch, result })?;
             }
@@ -1128,7 +1323,40 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
         Ok(())
     }
 
-    fn on_delivered(&mut self, report: DeliveryReport) -> Result<()> {
+    fn retry_resource_entries(&self, paths: Vec<PathBuf>) -> Vec<ChangedFileEntry> {
+        let canonical_root = std::fs::canonicalize(&self.config.repo_root).ok();
+        paths
+            .into_iter()
+            .map(|abs_path| {
+                let rel_path = abs_path
+                    .strip_prefix(&self.config.repo_root)
+                    .ok()
+                    .or_else(|| {
+                        canonical_root
+                            .as_deref()
+                            .and_then(|root| abs_path.strip_prefix(root).ok())
+                    })
+                    .unwrap_or(&abs_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let kind = if abs_path.exists() {
+                    FileChangeKind::Modified
+                } else {
+                    FileChangeKind::Deleted
+                };
+                ChangedFileEntry {
+                    rel_path,
+                    abs_path,
+                    kind,
+                }
+            })
+            .collect()
+    }
+
+    fn on_delivered(&mut self, report: DeliveryReport) -> Result<Option<Vec<ChangedFileEntry>>> {
+        let max_acked_gen = report.acks.iter().map(|a| a.generation).max();
+        let retry_mixed_resources = report.retry_mixed_resources;
+        let retry_resource_files = report.retry_resource_files;
         for ack in report.acks {
             if ack.generation > self.sync.handled_through {
                 self.sync.acks.insert(ack.generation, ack);
@@ -1144,7 +1372,12 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 .filter(|r| r.phase == ErrorPhase::Timeout)
                 .map(|r| (r.phase, r.error.clone()))
         });
-        self.handle_applied(report.roundtrip_ms)?;
+        let mixed_res_fail_gen = report.resource_failure.as_ref().map(|_| {
+            max_acked_gen
+                .or_else(|| self.sync.reported.as_ref().map(|d| d.applied_gen))
+                .unwrap_or(self.sync.last_gen)
+        });
+        self.handle_applied(report.roundtrip_ms, mixed_res_fail_gen)?;
         if let Some(rej) = report.rejected
             && rej.phase != ErrorPhase::Timeout
             && self
@@ -1186,11 +1419,125 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 })?;
             }
         }
-        Ok(())
+        let needs_rebuild = report.resource_needs_full_rebuild.is_some();
+        if let Some(reason) = report.resource_needs_full_rebuild {
+            self.feed(SchedEvent::FullRebuildNeeded { reason })?;
+        }
+        if let Some((phase, error)) = report.resource_failure {
+            self.stats.failure(self.config.max_consecutive_failures);
+            let generation = mixed_res_fail_gen.unwrap_or(self.sync.last_gen);
+            self.emit(LiveEventKind::ApplyFailed {
+                generation,
+                phase,
+                error,
+            })?;
+        }
+        let requeue = if retry_mixed_resources
+            && !needs_rebuild
+            && self.resource_delivery_retries < MAX_RESOURCE_DELIVERY_RETRIES
+        {
+            self.resource_delivery_retries = self.resource_delivery_retries.saturating_add(1);
+            Some(self.retry_resource_entries(retry_resource_files))
+        } else {
+            if !retry_mixed_resources {
+                self.resource_delivery_retries = 0;
+            }
+            None
+        };
+        Ok(requeue)
+    }
+
+    fn on_delivered_resource(
+        &mut self,
+        epoch: u64,
+        compile_ms: u64,
+        sidecar: &serde_json::Value,
+        report: DeliveryReport,
+    ) -> Result<Option<Vec<ChangedFileEntry>>> {
+        let retry_resource_files = report.retry_resource_files;
+        if let Some(device) = report.device {
+            self.record_device_state(device)?;
+        }
+        if let Some(ack) = report.acks.into_iter().find(|a| a.generation == epoch) {
+            self.resource_delivery_retries = 0;
+            if let Some(backend) = self.backend.as_mut()
+                && let Err(err) = backend.on_applied(epoch, sidecar)
+            {
+                eprintln!(
+                    "xcloom preview --live: warning: after resource patch #{epoch} loaded: {err:#}"
+                );
+            }
+            let baseline_uuid = self
+                .sync
+                .reported
+                .as_ref()
+                .map(|d| d.baseline_uuid.clone())
+                .or_else(|| self.sync.desired.as_ref().map(|d| d.baseline_uuid.clone()))
+                .context("resource patch applied without anchored baseline UUID")?;
+            let mut segments = ack.segments;
+            segments.compile_ms = Some(compile_ms);
+            self.stats
+                .applied(epoch, Some(compile_ms), report.roundtrip_ms);
+            self.emit(LiveEventKind::Applied {
+                generation: epoch,
+                baseline_uuid,
+                rebound_swift: ack.rebound_swift,
+                rebound_objc: ack.rebound_objc,
+                compile_ms,
+                roundtrip_ms: report.roundtrip_ms,
+                segments,
+            })?;
+            return Ok(None);
+        }
+        self.stats.failure(self.config.max_consecutive_failures);
+        let (phase, error) = if let Some((phase, err)) = report.resource_failure {
+            (phase, err)
+        } else if let Some(rej) = report.rejected {
+            (rej.phase, rej.error)
+        } else if let Some((phase, err)) = report.failure {
+            (phase, err)
+        } else {
+            (
+                ErrorPhase::Delivery,
+                "device did not acknowledge resource patch".into(),
+            )
+        };
+        let needs_rebuild_reason = report.resource_needs_full_rebuild.or_else(|| {
+            error
+                .contains("invalid_baseline_code_uuid")
+                .then(|| format!("resource patch baseline mismatch: {error}"))
+        });
+        let requeue = if let Some(reason) = needs_rebuild_reason {
+            self.resource_delivery_retries = 0;
+            let _ = self.feed(SchedEvent::FullRebuildNeeded { reason });
+            None
+        } else if is_transient_resource_delivery_error(phase, &error, false)
+            && self.resource_delivery_retries < MAX_RESOURCE_DELIVERY_RETRIES
+        {
+            self.resource_delivery_retries = self.resource_delivery_retries.saturating_add(1);
+            Some(self.retry_resource_entries(retry_resource_files))
+        } else {
+            self.resource_delivery_retries = 0;
+            None
+        };
+        self.emit(LiveEventKind::ApplyFailed {
+            generation: epoch,
+            phase,
+            error,
+        })?;
+        Ok(requeue)
     }
 
     /// Announce every link the device now reports loaded that this session has not handled.
-    fn handle_applied(&mut self, roundtrip_ms: u64) -> Result<()> {
+    /// When `suppress_applied_gen` is `Some(g)` (mixed batch whose resources failed after Swift
+    /// code loaded), `g`'s code sidecar and `handled_through` are still committed so `DesiredChain`
+    /// stays accurate, while omitting `LiveEventKind::Applied` so `on_delivered` emits only
+    /// `LiveEventKind::ApplyFailed`.
+    fn handle_applied(
+        &mut self,
+        roundtrip_ms: u64,
+        suppress_applied_gen: Option<u64>,
+    ) -> Result<()> {
         let Some(device) = self.sync.reported.clone() else {
             return Ok(());
         };
@@ -1213,6 +1560,8 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             let (swift, objc) = ack
                 .as_ref()
                 .map_or((0, 0), |a| (a.rebound_swift, a.rebound_objc));
+            let mut segments = ack.as_ref().map(|a| a.segments).unwrap_or_default();
+            segments.compile_ms = awaiting.as_ref().map(|a| a.compile_ms);
             if ack.is_some() && swift + objc == 0 {
                 self.stats.failure(self.config.max_consecutive_failures);
                 self.emit(LiveEventKind::ApplyFailed {
@@ -1232,6 +1581,9 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
             {
                 eprintln!("xcloom preview --live: warning: after patch #{g} loaded: {err:#}");
             }
+            if suppress_applied_gen == Some(g) {
+                continue;
+            }
             self.stats
                 .applied(g, awaiting.map(|a| a.compile_ms), roundtrip_ms);
             self.emit(LiveEventKind::Applied {
@@ -1241,6 +1593,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
                 rebound_objc: objc,
                 compile_ms: awaiting.map_or(0, |a| a.compile_ms),
                 roundtrip_ms,
+                segments,
             })?;
         }
         self.sync.acks.retain(|&g, _| g > self.sync.handled_through);
@@ -1313,7 +1666,7 @@ impl<B: LiveReloadBackend> LivePreviewSession<B> {
     /// round trip of their own to report.
     fn on_device_state(&mut self, state: DeviceState) -> Result<()> {
         self.record_device_state(state)?;
-        self.handle_applied(0)
+        self.handle_applied(0, None)
     }
 
     fn record_device_state(&mut self, state: DeviceState) -> Result<()> {

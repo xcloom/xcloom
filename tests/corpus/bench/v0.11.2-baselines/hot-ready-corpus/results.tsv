@@ -1,0 +1,16 @@
+id	commit	min_os	ok	verified	engine	wall_s	shim_files	routed_symbol_files	binary_router_ref	hot_ready_targets	total_hot_targets	resource_targets	detail
+anishelf	4de48e8bb524	26.0	true	true	direct	28.55	1	1	true	5	5	5	plutil=0 codesign=0
+apple-backyard-birds	1843d5655bf8	17.2	true	true	direct	20.07	1	4	true	5	5	5	plutil=0 codesign=0
+fsnotes	e91d3190e6f3	18.0	true	true	direct	22.27	0	1	true	3	3	3	plutil=0 codesign=0
+icecubes	98098b9c4b59	18.5	true	true	direct	30.44	1	2	true	18	18	18	plutil=0 codesign=0
+icysky	03560c6a3027	26.0	true	true	direct	24.39	1	1	true	15	15	15	plutil=0 codesign=0
+mastodon-ios	93d2cddc3af7	18.6	true	true	direct	44.13	1	2	true	14	14	14	plutil=0 codesign=0
+netnewswire	cf07204cce7f	18.0	true	true	direct	18.43	1	1	true	20	20	20	plutil=0 codesign=0
+owntracks-ios	5413984e8fe7	18.6	true	true	direct	15.12	0	1	true	1	1	1	plutil=0 codesign=0
+pathtracker	2c6cffd3c0a3	26.0	true	true	direct	26.07	1	0	true	2	2	2	plutil=0 codesign=0
+pocketdex	c2e77c41ca9f	26.0	true	true	direct	7.31	1	1	true	1	1	1	plutil=0 codesign=0
+swiftfin	5d48ca973c9e	18.6	true	true	direct	55.06	1	1	true	2	2	2	plutil=0 codesign=0
+unwrap	f5fdfcd31bd9	27.0	true	true	direct	9.10	1	1	true	1	1	1	plutil=0 codesign=0
+whisperkit	9f99b5cb6a90	17.0	true	true	direct	12.95	1	0	true	4	4	4	plutil=0 codesign=0
+yattee	10ea2798eee4	18.0	true	true	direct	46.21	1	1	true	2	2	2	plutil=0 codesign=0
+apple-backyard-birds (XCLOOM_NO_RESOURCE_HOT=1)	1843d5655bf8	17.2	true	true	direct	18.14	0	0	false	5	5	5	plutil=0 codesign=0

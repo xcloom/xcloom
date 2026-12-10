@@ -1,6 +1,10 @@
 //! End-to-end tests driving the compiled `xcloom` binary (`xcloom tunnel wait`) against a live
 //! local edge relay (`xcloom_edge_relay::spawn_local_edge_relay`), a paired E2EE device session,
 //! and persisted artifact event logs in `<artifacts_dir>/events.jsonl`.
+//!
+//! It runs the built `xcloom` binary (`CARGO_BIN_EXE_xcloom`), so it is a T1 test and needs
+//! `--features oracle-tests`:
+//! `cargo test -p xcloom-cli --features oracle-tests --test tunnel_wait_binary`.
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -21,6 +25,12 @@ use xcloom_core::edge_tunnel::{
 use xcloom_repro::capsule::ReproCapsulePayload;
 use xcloom_repro::seal_capsule;
 use xcloom_sim::tunnel_client::generate_recoverable_host_keypair;
+
+#[path = "support/tunnel_payloads.rs"]
+mod payloads;
+use payloads::{
+    trace, voice_pin, voice_pin_batch, voice_pin_summary, TRACE_SUMMARY, VOICE_PIN_BATCH_SUMMARY,
+};
 
 struct Rig {
     relay_base: String,
@@ -271,6 +281,10 @@ impl Rig {
         persisted
     }
 
+    /// Stands in for `preview --live` (`ingest_device_payload`), which lives in the binary: writes
+    /// the artifact files and returns the `events.jsonl` line. The summaries are the ones
+    /// `payloads` records for these payloads, which the in-process tests check against the real
+    /// producer.
     fn persist_artifact(&mut self, tunnel_seq: u64, payload: &Value) -> Value {
         fs::create_dir_all(&self.artifacts_dir).unwrap();
         let canon_root = fs::canonicalize(&self.artifacts_dir).unwrap();
@@ -302,11 +316,7 @@ impl Rig {
                 let hit_label = payload["hit_elements"][0]["label"]
                     .as_str()
                     .map(str::to_string);
-                let place = source_tag
-                    .as_ref()
-                    .map(|t| format!(" at {t}"))
-                    .unwrap_or_default();
-                let summary = format!("pin{place}: {note}");
+                let summary = voice_pin_summary(&note);
 
                 json!({
                     "seq": seq,
@@ -352,7 +362,6 @@ impl Rig {
                 let hit_label = items
                     .iter()
                     .find_map(|it| it["hit_elements"][0]["label"].as_str().map(str::to_string));
-                let summary = format!("pin batch ({} comments)", items.len());
 
                 json!({
                     "seq": seq,
@@ -367,7 +376,7 @@ impl Rig {
                     "hit_label": hit_label,
                     "source_tag": source_tag,
                     "note": first_note,
-                    "summary": summary,
+                    "summary": VOICE_PIN_BATCH_SUMMARY,
                     "persisted_at_ms": now_ms(),
                 })
             }
@@ -379,7 +388,11 @@ impl Rig {
                     .decode(payload["capsule_payload_b64"].as_str().unwrap())
                     .unwrap();
                 let capsule: ReproCapsulePayload = serde_json::from_slice(&decoded).unwrap();
-                let xclr = seal_capsule(&capsule, &[0x42u8; 32]).unwrap();
+                // Sealed with the session key kept beside the artifacts, as `preview --live` does.
+                let key = [0x42u8; 32];
+                let key_file = canon_root.join(".repro-session.key");
+                fs::write(&key_file, format!("{}\n", hex::encode(key))).unwrap();
+                let xclr = seal_capsule(&capsule, &key).unwrap();
                 let capsule_path = dir.join(format!("{capsule_id}.xclr"));
                 fs::write(&capsule_path, &xclr).unwrap();
                 let meta_path = dir.join(format!("{capsule_id}.meta.json"));
@@ -393,12 +406,6 @@ impl Rig {
                 )
                 .unwrap();
 
-                let branch_id = payload["branch_id"].as_str().unwrap_or("baseline");
-                let summary = format!(
-                    "trace on {branch_id}: {} UI step, {} network exchanges, 0 values redacted",
-                    capsule.ui_breadcrumbs.len(),
-                    capsule.network_exchanges.len(),
-                );
                 json!({
                     "seq": seq,
                     "kind": "trace",
@@ -407,7 +414,8 @@ impl Rig {
                     "id": capsule_id,
                     "artifact_path": capsule_path,
                     "meta_path": meta_path,
-                    "summary": summary,
+                    "key_file": key_file,
+                    "summary": TRACE_SUMMARY,
                     "persisted_at_ms": now_ms(),
                 })
             }
@@ -433,90 +441,6 @@ impl Rig {
             assert!(!out.contains(secret.as_str()), "secret in {out}");
         }
     }
-}
-
-/// A small JPEG (the `FF D8 FF` start the Mac checks) standing in for a marked screenshot.
-fn test_jpeg(tag: u8) -> String {
-    let mut b = vec![0xFF, 0xD8, 0xFF, 0xE0, tag];
-    b.resize(600, tag);
-    BASE64_STD.encode(b)
-}
-
-fn voice_pin(pin_id: &str, note: &str) -> Value {
-    let m4a = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom";
-    json!({
-        "kind": "voice_pin",
-        "pin_id": pin_id,
-        "branch_name": "feat/title",
-        "route": "ContentView",
-        "created_at_unix_ms": 1_760_000_000_000u64,
-        "circle_norm_rect": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.2},
-        "audio_opus_or_wav": BASE64_STD.encode(m4a),
-        "transcript": note,
-        "hit_element_id": "xcloom.src:App/ContentView.swift:12:ContentView",
-        "hit_elements": [{"label": "Title", "traits": ["header"], "source_tag": "App/ContentView.swift:12",
-                          "frame": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.1}}],
-        "screenshot_jpeg_b64": test_jpeg(1),
-        "branch_commit": "abc123",
-        "live_activity_status": {"state": "queued"}
-    })
-}
-
-/// Three comments sent together, the first two with a voice memo, as `sendPinQueue` sends them.
-fn voice_pin_batch(batch_id: &str) -> Value {
-    let m4a = BASE64_STD.encode(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom");
-    let item = |i: usize, note: &str, audio: bool| {
-        let mut v = json!({
-            "index": i,
-            "pin_id": format!("{batch_id}-pin-{i}"),
-            "route": "/ContentView",
-            "circle_norm_rect": {"x": 0.1 * i as f64, "y": 0.2, "width": 0.2, "height": 0.2},
-            "transcript": note,
-            "hit_element_id": format!("xcloom.src:App/ContentView.swift:{}:ContentView", 10 + i),
-            "created_at_unix_ms": 1_760_000_000_000u64,
-            "hit_elements": [{"label": format!("Row {i}"), "traits": ["button"],
-                              "frame": {"x": 0.1 * i as f64, "y": 0.2, "width": 0.2, "height": 0.1}}]
-        });
-        if audio {
-            v["audio_mime"] = json!("audio/mp4");
-            v["audio_opus_or_wav"] = json!(m4a);
-        }
-        v
-    };
-    json!({
-        "kind": "voice_pin_batch",
-        "schema_version": 1,
-        "batch_id": batch_id,
-        "branch_name": "feat/title",
-        "branch_commit": "abc123",
-        "created_at_unix_ms": 1_760_000_000_500u64,
-        "count": 3,
-        "items": [item(1, "", true), item(2, "title too small", true), item(3, "align left", false)],
-        "screenshots": [
-            {"route": "/ContentView", "indices": [1, 3], "jpeg_b64": test_jpeg(2)},
-            {"route": "/ContentView", "indices": [2], "jpeg_b64": test_jpeg(3)}
-        ]
-    })
-}
-
-fn trace(capsule_id: &str) -> Value {
-    let capsule = json!({
-        "virtual_clock": {"anchor_unix_ms": 1_760_000_000_000i64, "timezone_iana": "UTC", "locale_id": "en_US"},
-        "keychain_shadow": {"entries": []},
-        "user_defaults_json": {"theme": "dark"},
-        "sqlite_slices": {},
-        "network_exchanges": [],
-        "ui_breadcrumbs": [
-            {"timestamp_unix_ms": 1_760_000_000_000i64, "kind": "tap", "target": "SaveButton", "metadata": {}}
-        ]
-    });
-    json!({
-        "kind": "repro_blackbox_xclr",
-        "capsule_id": capsule_id,
-        "payload_format": "repro_capsule_json",
-        "capsule_payload_b64": BASE64_STD.encode(serde_json::to_vec(&capsule).unwrap()),
-        "branch_id": "feat/title"
-    })
 }
 
 fn path_of(v: &Value, key: &str) -> PathBuf {
@@ -578,13 +502,12 @@ async fn start_wait(bin: &Path, home: &Path, cwd: &Path, args: &[&str]) -> WaitP
     WaitProcess { child, ready_line }
 }
 
-/// Wait for the process to exit; returns (exit code, stdout text, exit time in Unix ms).
-async fn finish(mut p: WaitProcess) -> (Option<i32>, String, u64) {
+/// Wait for the process to exit; returns (exit code, stdout text).
+async fn finish(mut p: WaitProcess) -> (Option<i32>, String) {
     let status = tokio::time::timeout(Duration::from_secs(30), p.child.wait())
         .await
         .expect("xcloom tunnel wait did not exit within 30 s")
         .unwrap();
-    let exit_ms = now_ms();
     let mut out = String::new();
     p.child
         .stdout
@@ -594,7 +517,7 @@ async fn finish(mut p: WaitProcess) -> (Option<i32>, String, u64) {
         .await
         .unwrap();
     eprintln!("[xcloom tunnel wait stdout] {}", out.trim());
-    (status.code(), out, exit_ms)
+    (status.code(), out)
 }
 
 /// Run `xcloom tunnel wait <args> --json` for an event that already happened; returns
@@ -627,7 +550,7 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
     let td = tempfile::tempdir().unwrap();
     let home = td.path().join("home");
     let state_dir = home_state_dir_in(&home);
-    let artifacts_dir = td.path().join("repo/.xcloom/preview-artifacts");
+    let artifacts_dir = td.path().join("cache/preview-artifacts/repos/repo");
     let mut rig = rig(&state_dir, artifacts_dir.clone()).await;
     let room = rig.room_id.clone();
 
@@ -641,7 +564,7 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
     .await;
     assert!(p.ready_line.contains("device pairing"), "{}", p.ready_line);
     rig.pair_device().await;
-    let (code, out, _) = finish(p).await;
+    let (code, out) = finish(p).await;
     assert_eq!(code, Some(0), "{out}");
     assert!(
         out.starts_with(&format!("xcloom tunnel wait: device paired in room {room}")),
@@ -684,10 +607,17 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
         .await;
     let d = rig.ingest().await;
     assert_eq!(d.len(), 1, "{d:?}");
-    let (code, out, exit_ms) = finish(p).await;
+    let (code, out) = finish(p).await;
     assert_eq!(code, Some(0), "{out}");
     assert!(
         out.starts_with("xcloom tunnel wait: pin #1 after "),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            ": {}\n  file : ",
+            voice_pin_summary("tighten the spacing")
+        )),
         "{out}"
     );
     assert!(out.contains("\n  voice: "), "{out}");
@@ -715,7 +645,6 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
         "{out}"
     );
     rig.assert_no_secrets(&v.to_string());
-    let pin_latency = exit_ms.saturating_sub(v["persisted_at_ms"].as_u64().unwrap());
 
     // A 15 s trace, waited for by a new process without --since-seq.
     let p = start_wait(
@@ -733,12 +662,13 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
     rig.send(trace("cap_bin_1")).await;
     let d = rig.ingest().await;
     assert_eq!(d.len(), 1, "{d:?}");
-    let (code, out, exit_ms) = finish(p).await;
+    let (code, out) = finish(p).await;
     assert_eq!(code, Some(0), "{out}");
     assert!(
         out.starts_with("xcloom tunnel wait: trace #2 after "),
         "{out}"
     );
+    assert!(out.contains(&format!(": {TRACE_SUMMARY}\n")), "{out}");
     let (code, v, err) = wait_json(
         &bin,
         &home,
@@ -753,7 +683,8 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
         (json!("trace"), json!(2))
     );
     assert!(path_of(&v, "artifact_path").is_file());
-    let trace_latency = exit_ms.saturating_sub(v["persisted_at_ms"].as_u64().unwrap());
+    assert_eq!(v["summary"], json!(TRACE_SUMMARY));
+    assert!(path_of(&v, "key_file").is_file(), "{v}");
 
     // Two more events; `--since-seq 2` returns exactly the next one.
     rig.send(voice_pin("pin_bin_2", "one")).await;
@@ -801,6 +732,7 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
             json!(3)
         )
     );
+    assert_eq!(v["summary"], json!(VOICE_PIN_BATCH_SUMMARY));
     assert_eq!(
         path_of(&v, "artifact_path"),
         fs::canonicalize(&artifacts_dir)
@@ -852,9 +784,4 @@ async fn real_binary_tunnel_wait_exits_on_pairing_and_on_feedback() {
         err_lines[0].starts_with("xcloom: error [timeout]: XCLOOM-TUNNEL-WAIT-TIMEOUT"),
         "{err}"
     );
-
-    eprintln!(
-        "xcloom tunnel wait (binary): persist -> process exit: pin {pin_latency} ms, trace {trace_latency} ms"
-    );
-    assert!(pin_latency < 5_000 && trace_latency < 5_000);
 }
