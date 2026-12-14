@@ -63,7 +63,7 @@ impl TestRunDir {
             .collect();
         let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!(
-            "{RUN_DIR_PREFIX}{}-{}-{seq}",
+            "{RUN_DIR_PREFIX}{}-{}-{seq:08}",
             chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
             std::process::id()
         );
@@ -72,6 +72,13 @@ impl TestRunDir {
         let active = fs::File::open(&dir)
             .and_then(LockedFile::lock_shared)
             .map(ActiveRun);
+        if let Ok(ref active) = active {
+            // Stamp creation with the same SystemTime::now() clock that ActiveRun::drop
+            // uses. On Linux, mkdir() uses coarse VFS time (1-4 ms behind CLOCK_REALTIME),
+            // which otherwise makes a newly created active run sort older than an earlier
+            // run whose Drop already called set_modified(SystemTime::now()).
+            let _ = active.0.file().set_modified(SystemTime::now());
+        }
         drop(admission);
         let active = active
             .map_err(anyhow::Error::from)

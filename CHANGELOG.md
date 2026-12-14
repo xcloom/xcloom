@@ -4,6 +4,12 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.2] - 2026-12-15
+
+### Fixed
+
+- **Linux `test-runs` rotation clock and sequence ordering**: Stamped newly created `TestRunDir` directories with `SystemTime::now()` to match `ActiveRun::drop` (avoiding Linux coarse VFS creation timestamps sorting active runs older than earlier dropped runs) and zero-padded sequence suffixes (`{seq:08}`) for monotonic tie-breaking across decimal boundaries.
+
 ## [0.13.1] - 2026-12-15
 
 ### Fixed

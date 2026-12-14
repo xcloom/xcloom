@@ -742,6 +742,48 @@ fn run_dirs_rotate_and_name_their_artifacts() {
     assert!(a.raw_log.unwrap().ends_with("console.log"));
 }
 
+#[test]
+fn run_dirs_sort_monotonically_across_sequence_digits_and_equal_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut created = Vec::new();
+    // Create 12 sequential runs so sequence numbers always cross at least one decimal digit boundary.
+    for _ in 0..12 {
+        let run = TestRunDir::create(tmp.path(), 12).unwrap();
+        created.push(run.path().to_owned());
+        drop(run);
+    }
+    let mut sorted = created.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted, created,
+        "run directory names must sort in creation order across decimal digit rollovers"
+    );
+
+    // Stamp all 12 directories with the exact same mtime so pruning must tie-break by name.
+    let same = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for dir in &created {
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(same)
+            .unwrap();
+    }
+    let latest = TestRunDir::create(tmp.path(), 3).unwrap();
+    let mut remaining: Vec<_> = std::fs::read_dir(tmp.path().join("test-runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    remaining.sort();
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(
+        remaining,
+        vec![
+            created[10].clone(),
+            created[11].clone(),
+            latest.path().to_owned()
+        ]
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 40, max_shrink_iters: 64, failure_persistence: None, ..ProptestConfig::default() })]
 
