@@ -20,6 +20,9 @@ From the project directory, use the first command that answers the question. Tes
 | Run parallel tasks in one checkout | Give each task a separate absolute `--work-dir` (MCP `work_dir`) outside the checkout. Keep its path for `--only-failed` retries. |
 | Check a fix | Retry with `--only-failed` (MCP `only_failed: true`). Rerun the original selection before reporting it passed. A fix can break a previously passing test. |
 | Run a known regression | `xcloom test --filter CheckoutTests/testTotal --json` |
+| Verify UI across Light/Dark & Dynamic Type | `xcloom matrix --app <app_path> --states light,dark,ax-xxxl --out /tmp/ui-matrix --json` (or `xcloom_matrix`) |
+| Capture or drive a live simulator screen | `xcloom sim screenshot ./shot.png --udid <UDID> --install <app_path> --json` or `xcloom sim snapshot --udid <UDID> --json` |
+| Hot-patch a SwiftUI edit (`@State` kept) | `xcloom hot --local --reload --json` (or `xcloom_hot`) |
 
 Use the repository's device queue and lease rules. `--affected` alone selects committed changes only. Check the selected targets and actual test results. A dry run only plans. An empty affected selection returns `runner: "affected-skip"` and exits 1 with `no_affected_tests` on execution. An empty dry run exits 0. Run `--only-failed` separately.
 

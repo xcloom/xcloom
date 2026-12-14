@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(target_os = "macos")]
 use crate::direct_macos::{build_macos_direct, MacosDirectBuildOptions};
 use crate::pbxproj_build::PbxProject;
 use crate::spm_graph::StatHashCache;

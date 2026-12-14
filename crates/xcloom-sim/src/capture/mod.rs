@@ -28,9 +28,11 @@ pub use deadline::{
     screenshot_deadline, SimScreenshotError, ENV_SCREENSHOT_TIMEOUT_MS, SCREENSHOT_TIMEOUT,
     SIMULATOR_NOT_BOOTED,
 };
-pub(crate) use display_io::{
-    active_developer_dir_for_capture, convert_surface_buffer_to_rgba, invalidate_native_capture,
-};
+#[cfg(target_os = "macos")]
+pub(crate) use display_io::active_developer_dir_for_capture;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use display_io::convert_surface_buffer_to_rgba;
+pub(crate) use display_io::invalidate_native_capture;
 pub use display_io::{
     build_simctl_enumerate_args, build_simctl_screenshot_args, capture_duo_dual_screenshots,
     capture_screenshot_png_bytes, capture_screenshot_png_bytes_for_display,

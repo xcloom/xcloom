@@ -130,3 +130,27 @@ fn bundle_spm_cli_wires_sdk_flag_into_info_plist_metadata() {
         "unexpected error: {missing_err:#}"
     );
 }
+
+#[test]
+fn pack_ipa_cli_omitting_signing_identity_defers_to_method_default() {
+    use clap::Parser;
+    let parsed = crate::Cli::try_parse_from([
+        "xcloom",
+        "pack-ipa",
+        "Sample.xcarchive",
+        "Sample.ipa",
+        "--rust-sign",
+        "--method",
+        "development",
+        "--no-fallback",
+    ])
+    .expect("pack-ipa CLI flags must parse");
+    let crate::Commands::PackIpa(args) = parsed.cmd else {
+        panic!("expected PackIpa command");
+    };
+    assert!(
+        args.signing_identity.is_empty(),
+        "omitting --signing-identity must stay empty so plan_ipa_signing selects the method/platform default (got {:?})",
+        args.signing_identity
+    );
+}

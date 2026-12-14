@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(target_os = "macos")]
 use crate::direct_macos::core_budget::CoreBudget;
 use crate::direct_macos::keys::CasCounters;
 use crate::direct_macos::parse_os_version_strict;
@@ -6,7 +7,6 @@ use crate::direct_macos::parse_os_version_strict;
 use crate::direct_macos::toolchain::probe_macos_direct_toolchain;
 use std::collections::BTreeMap;
 use std::fs;
-#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;

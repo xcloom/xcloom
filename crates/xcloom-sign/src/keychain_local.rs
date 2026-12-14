@@ -14,7 +14,9 @@ use crate::entitlements_policy::{
 use crate::profile::{
     select_best_profile, ProfileChannel, ProfileSelectionCriteria, ProvisioningProfileMeta,
 };
-use anyhow::{bail, Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use plist::Dictionary;
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", test))]

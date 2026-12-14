@@ -8,6 +8,7 @@ use anyhow::Result;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use xcloom_core::config::home_dir;
 
 /// Default directories scanned for macOS/iOS Simulator crash reports.

@@ -4,6 +4,14 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-15
+
+### Fixed
+
+- **`xcloom pack-ipa` method-aware default signing identity**: Removed the hardcoded `"Apple Distribution"` CLI default on `--signing-identity` so omitting the flag defers to `plan_ipa_signing`'s method- and platform-aware default (`Apple Development` for `--method development`, `3rd Party Mac Developer Application` / `Developer ID Application` for macOS, `Apple Distribution` for iOS distribution) while keeping `--rust-sign` fail-closed for distribution exports and explicit real identities without certificates.
+- **Linux `--all-targets` test and clippy compilation**: Fixed `Path`/`PathBuf` imports in `xcloom-direct` `bundle/tests.rs` on non-macOS targets and gated macOS-only imports in `xcloom-sign`, `xcloom-sym`, `xcloom-xray`, `xcloom-sim`, and `xcloom-direct` tests cleanly with `#[cfg(target_os = "macos")]` / `#[cfg(any(target_os = "macos", test))]`.
+- **Agent skill first-screen UI workflow**: Added `xcloom matrix`, `xcloom sim screenshot`/`snapshot`, and `xcloom hot --local --reload` to the top-level `Start with the task` table in `skills/xcloom/SKILL.md`.
+
 ## [0.13.0] - 2026-12-15
 
 ### Breaking Changes

@@ -42,8 +42,12 @@ pub(crate) struct PackIpaArgs {
     /// Apple Developer Team ID used to pick the signing identity and profiles
     #[arg(long = "team-id", default_value = "", hide_default_value = true)]
     pub(crate) team_id: String,
-    /// Keychain signing identity name (when not signing with --p12 or --cert/--key)
-    #[arg(long = "signing-identity", default_value = "Apple Distribution")]
+    /// Keychain signing identity name (defaults from --method and platform when omitted; ignored with --p12 or --cert/--key)
+    #[arg(
+        long = "signing-identity",
+        default_value = "",
+        hide_default_value = true
+    )]
     pub(crate) signing_identity: String,
     /// Distribution method: app-store, ad-hoc, development or enterprise
     #[arg(long = "method", default_value = "app-store", value_parser = crate::args::ExportMethodValueParser { allow_strict: false })]

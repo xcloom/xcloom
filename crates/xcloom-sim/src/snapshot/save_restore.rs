@@ -1,9 +1,11 @@
 //! Transactional container and simulator app snapshot save, verification, restore, and seeding.
 
+#[cfg(target_os = "macos")]
+use super::cow::sim_keychain_dir_from_container;
 use super::cow::{
     capture_keychain_files, clone_container_tree, clone_entry_or_copy, compute_snapshot_tree_stats,
-    restore_keychain_files_transactional, sim_keychain_dir_from_container,
-    verify_tree_confined_no_symlinks, DirCleanupGuard, SnapshotTreeStats,
+    restore_keychain_files_transactional, verify_tree_confined_no_symlinks, DirCleanupGuard,
+    SnapshotTreeStats,
 };
 use super::store::{
     current_unix_secs, next_staging_nonce, validate_snapshot_name, RestoreContainerSnapshotOptions,
@@ -506,6 +508,7 @@ where
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_sim_device_state_from_json(raw: &[u8], udid: &str) -> Result<Option<String>> {
     let val: serde_json::Value =
         serde_json::from_slice(raw).context("parsing `xcrun simctl list devices -j` JSON")?;

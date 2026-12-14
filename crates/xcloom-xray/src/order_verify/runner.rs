@@ -1,19 +1,25 @@
 //! Live macOS/iOS Simulator cold-launch page-fault A/B measurement and verdict classification.
 
 use super::layout::verify_macho_order_layout_with_digests;
-use super::linkmap::{
-    analyze_linkmap_file_order_contribution, parse_order_file_symbols, signed_delta_i64,
+#[cfg(any(target_os = "macos", test))]
+use super::linkmap::signed_delta_i64;
+use super::linkmap::{analyze_linkmap_file_order_contribution, parse_order_file_symbols};
+#[cfg(target_os = "macos")]
+use super::model::{
+    build_alternating_schedule, AbArm, AbRoundMeasurement, AbScheduleStep, LaunchRusageSample,
 };
 use super::model::{
-    build_alternating_schedule, AbArm, AbRoundMeasurement, AbScheduleStep, AbVerifyTarget,
-    LaunchRusageSample, LinkMapOrderAnalysis, MachoOrderLayoutCheck, OrderVerifyOptions,
+    AbVerifyTarget, LinkMapOrderAnalysis, MachoOrderLayoutCheck, OrderVerifyOptions,
     OrderVerifyReport, OrderVerifyStatus, PackageLaunchContribution,
 };
+#[cfg(any(target_os = "macos", test))]
 use super::render::fmt_opt_metric;
+#[cfg(any(target_os = "macos", test))]
 use crate::report::fmt_bytes;
 use anyhow::{bail, Context, Result};
 #[cfg(any(target_os = "macos", test))]
 use plist::Value;
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(any(target_os = "macos", test))]

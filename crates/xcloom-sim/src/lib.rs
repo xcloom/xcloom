@@ -63,6 +63,8 @@ use anyhow::bail;
 #[cfg(test)]
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use actions::retry_transient_simctl_launch;
 pub use actions::{
     list_sim_devices, parse_xy_point, sim_install_app, sim_install_app_report, sim_launch_app,
     sim_launch_app_with_env, sim_launch_app_with_terminate, sim_open_url, sim_press_button,
@@ -71,11 +73,13 @@ pub use actions::{
     SimAppRunGuard, SimInstallReport, SimWaitReport, TAP_PRESS_DWELL_SECS,
 };
 pub(crate) use actions::{
-    retry_transient_simctl_launch, sim_launch_app_no_settle, sim_press_button_axe_fallback,
-    sim_press_button_no_settle, sim_press_key_axe_fallback, sim_press_key_no_settle,
-    sim_swipe_no_settle_on_display, sim_tap_no_settle, sim_tap_resolved,
-    terminate_sim_app_if_running, type_text_verified_with, TERMINATE_SETTLE_MS,
-    TRANSIENT_LAUNCH_ESRCH_BACKOFF_MS,
+    sim_launch_app_no_settle, sim_press_button_axe_fallback, sim_press_button_no_settle,
+    sim_press_key_axe_fallback, sim_press_key_no_settle, sim_swipe_no_settle_on_display,
+    sim_tap_no_settle, sim_tap_resolved, type_text_verified_with,
+};
+#[cfg(target_os = "macos")]
+pub(crate) use actions::{
+    terminate_sim_app_if_running, TERMINATE_SETTLE_MS, TRANSIENT_LAUNCH_ESRCH_BACKOFF_MS,
 };
 pub use flow::{
     run_sim_flow, run_sim_flow_with_options, SimFlowOptions, SimFlowReport, SimFlowStep,
