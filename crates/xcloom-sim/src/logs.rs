@@ -9,13 +9,14 @@ use std::fmt;
 use std::io::Read;
 use std::str::FromStr;
 use std::time::Duration;
+use xcloom_core::simctl_runner::SimctlCommand;
 
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 #[cfg(target_os = "macos")]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "macos")]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
 
@@ -703,34 +704,28 @@ pub fn build_sim_log_predicate(opts: &LogFilterOptions) -> Result<Option<String>
     }
 }
 
-/// Construct validated `xcrun simctl spawn <udid> log show ...` argv for a snapshot log fetch.
-pub fn build_sim_log_args(udid: &str, opts: &LogFilterOptions) -> Result<Vec<String>> {
+fn build_sim_log_command(udid: &str, opts: &LogFilterOptions) -> Result<SimctlCommand> {
     let clean_udid = validate_explicit_sim_udid(udid)?.to_ascii_uppercase();
     let since = validate_since_spec(&opts.since_spec)?;
     let predicate = build_sim_log_predicate(opts)?;
 
-    let mut args = vec![
-        "simctl".to_string(),
-        "spawn".to_string(),
-        clean_udid,
-        "log".to_string(),
-        "show".to_string(),
-        "--last".to_string(),
-        since,
-        "--style".to_string(),
-        "ndjson".to_string(),
-    ];
+    let mut cmd = SimctlCommand::spawn(&clean_udid, "log");
+    cmd.args(["show", "--last", &since, "--style", "ndjson"]);
     if opts.min_level <= LogLevel::Info {
-        args.push("--info".to_string());
+        cmd.arg("--info");
     }
     if opts.min_level == LogLevel::Debug {
-        args.push("--debug".to_string());
+        cmd.arg("--debug");
     }
     if let Some(pred) = predicate {
-        args.push("--predicate".to_string());
-        args.push(pred);
+        cmd.args(["--predicate", &pred]);
     }
-    Ok(args)
+    Ok(cmd)
+}
+
+/// Construct validated `xcrun simctl spawn <udid> log show ...` argv for a snapshot log fetch.
+pub fn build_sim_log_args(udid: &str, opts: &LogFilterOptions) -> Result<Vec<String>> {
+    Ok(build_sim_log_command(udid, opts)?.argv_strings())
 }
 
 /// Construct validated `xcrun simctl spawn <udid> log stream ...` argv for live streaming (`--follow`).
@@ -744,22 +739,12 @@ pub fn build_sim_log_stream_args(udid: &str, opts: &LogFilterOptions) -> Result<
         LogLevel::Default | LogLevel::Error | LogLevel::Fault => "default",
     };
 
-    let mut args = vec![
-        "simctl".to_string(),
-        "spawn".to_string(),
-        clean_udid,
-        "log".to_string(),
-        "stream".to_string(),
-        "--style".to_string(),
-        "ndjson".to_string(),
-        "--level".to_string(),
-        stream_level.to_string(),
-    ];
+    let mut cmd = SimctlCommand::spawn(&clean_udid, "log");
+    cmd.args(["stream", "--style", "ndjson", "--level", stream_level]);
     if let Some(pred) = predicate {
-        args.push("--predicate".to_string());
-        args.push(pred);
+        cmd.args(["--predicate", &pred]);
     }
-    Ok(args)
+    Ok(cmd.argv_strings())
 }
 
 #[cfg(target_os = "macos")]
@@ -831,19 +816,19 @@ pub fn fetch_sim_logs_snapshot(
     opts: &LogFilterOptions,
     timeout: Option<Duration>,
 ) -> Result<FilteredLogsResult> {
-    let args = build_sim_log_args(udid, opts)?;
+    let cmd = build_sim_log_command(udid, opts)?;
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (args, timeout);
+        let _ = (cmd, timeout);
         bail!("Simulator unified logs (`xcrun simctl spawn log show`) require macOS");
     }
 
     #[cfg(target_os = "macos")]
     {
         let budget = timeout.unwrap_or(DEFAULT_LOG_FETCH_TIMEOUT);
-        let mut child = Command::new("/usr/bin/xcrun")
-            .args(&args)
+        let mut child = cmd
+            .to_command()
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)

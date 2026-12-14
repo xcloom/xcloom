@@ -60,7 +60,7 @@ pub struct ConvertedMaestroFlow {
 /// Maestro flows commonly separate metadata (`appId`, `name`, `env`) from commands with `---`.
 fn split_maestro_documents(raw: &str) -> Result<(Option<YamlValue>, YamlValue)> {
     let mut docs: Vec<YamlValue> =
-        serde_saphyr::from_str_multiple_with_options(raw, crate::yaml::yaml_options())
+        serde_saphyr::from_str_multiple_with_options(raw, xcloom_core::yaml::yaml_options())
             .context("parsing Maestro YAML document")?;
     docs.retain(|doc| !doc.is_null());
     match docs.len() {

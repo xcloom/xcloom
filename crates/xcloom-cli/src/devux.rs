@@ -244,9 +244,8 @@ mod test_xcodebuild;
 mod watch_helpers;
 pub use watch_helpers::infer_swift_module_name;
 pub(crate) use watch_helpers::is_watchable_resource_path;
-#[allow(unused_imports)]
 use watch_helpers::{
-    all_search_safe, collect_repo_xcassets, discover_swift_search_flags, snapshot_source_digests,
+    collect_repo_xcassets, discover_swift_search_flags, snapshot_source_digests,
     snapshot_xcstrings_bytes,
 };
 

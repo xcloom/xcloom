@@ -12,8 +12,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use xcloom_core::config::XCLoomRepoConfig;
+use xcloom_core::pbxproj_cocoapods::extract_pbx_object_body;
 use xcloom_direct::xcscheme::{parse_xcscheme_xml, read_scheme_file, select_primary_buildable};
 use xcloom_direct::xcworkspace::parse_xcworkspace;
+use xcloom_worker::is_complete_xcodeproj;
 
 const XCODEBUILD_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -123,7 +125,7 @@ impl Container {
 }
 
 /// Actionable diagnostic recorded when a partial `.xcworkspace` or `.xcodeproj` directory is
-/// skipped because its required manifest (`contents.xcworkspacedata` or `project.pbxproj`) is absent.
+/// skipped because its required manifest (`contents.xcworkspacedata`, `project.pbxproj` or `project.xcproj`) is absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PartialContainerHint {
     pub(crate) rel: String,
@@ -139,10 +141,6 @@ pub(crate) struct ContainerSearch {
 
 fn is_complete_workspace(path: &Path) -> bool {
     path.is_dir() && path.join("contents.xcworkspacedata").is_file()
-}
-
-fn is_complete_xcodeproj(path: &Path) -> bool {
-    path.is_dir() && path.join("project.pbxproj").is_file()
 }
 
 fn build_partial_hint(
@@ -180,18 +178,18 @@ fn build_partial_hint(
         ContainerKind::Project => {
             if has_xcodegen {
                 format!(
-                    "skipped incomplete project `{rel}` (missing `project.pbxproj`): run `xcodegen generate` to generate the Xcode project"
+                    "skipped incomplete project `{rel}` (missing `project.pbxproj` or `project.xcproj`): run `xcodegen generate` to generate the Xcode project"
                 )
             } else if has_tuist {
                 format!(
-                    "skipped incomplete project `{rel}` (missing `project.pbxproj`): run `tuist generate` to generate the Xcode project"
+                    "skipped incomplete project `{rel}` (missing `project.pbxproj` or `project.xcproj`): run `tuist generate` to generate the Xcode project"
                 )
             } else if has_podfile {
                 format!(
-                    "skipped incomplete project `{rel}` (missing `project.pbxproj`): run `pod install` or your project generator first"
+                    "skipped incomplete project `{rel}` (missing `project.pbxproj` or `project.xcproj`): run `pod install` or your project generator first"
                 )
             } else {
-                format!("skipped incomplete project `{rel}` (missing `project.pbxproj`)")
+                format!("skipped incomplete project `{rel}` (missing `project.pbxproj` or `project.xcproj`)")
             }
         }
     };
@@ -669,7 +667,7 @@ pub(crate) fn xcodegen_app_targets(repo: &Path) -> Vec<String> {
     let Some(raw) = small_file.then(|| fs::read_to_string(&path).ok()).flatten() else {
         return Vec::new();
     };
-    let Ok(doc) = xcloom_sim::yaml::from_yaml_str::<serde_json::Value>(&raw) else {
+    let Ok(doc) = xcloom_core::yaml::from_yaml_str::<serde_json::Value>(&raw) else {
         return Vec::new();
     };
     let mut names: Vec<String> = doc["targets"]
@@ -886,43 +884,6 @@ pub(crate) fn shared_scheme_names(container: &Container) -> Vec<String> {
         .into_iter()
         .map(|c| c.name)
         .collect()
-}
-
-/// Extracts the body of a `PBXNativeTarget` object starting immediately after
-/// `isa = PBXNativeTarget;`, advancing until its enclosing `{ ... }` block closes.
-fn extract_pbx_object_body(rest: &str) -> &str {
-    let bytes = rest.as_bytes();
-    let mut depth = 1i32;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_quotes = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_quotes = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &rest[..i];
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    rest
 }
 
 fn parse_pbxproj_app_targets_from_str(txt: &str) -> Vec<String> {

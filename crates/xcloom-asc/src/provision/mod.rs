@@ -1,5 +1,6 @@
 pub mod asc_sync;
 pub mod dev_for;
+mod resolve;
 pub mod store;
 
 #[cfg(test)]
@@ -16,16 +17,17 @@ pub use dev_for::{
     DevProvisionTargetSummary, ManualChecklistItem,
 };
 pub use store::{
-    check_volume_ownership_enforced, compute_signing_identity_digest, legacy_flat_store_pending,
-    list_cached_team_ids, load_team_manifest, match_cached_cert_for_explicit_profile,
-    match_cached_cert_for_explicit_profile_readonly, migrate_legacy_flat_store,
-    provisioning_cache_has_usable_cert_readonly, read_team_manifest, resolve_local_signing_bundle,
-    resolve_local_signing_bundle_readonly, resolve_local_signing_bundle_simple,
-    save_team_manifest_locked, scan_cached_team_ids, set_macos_backup_exclude_xattr,
-    try_load_cached_signing_assets, try_load_cached_signing_assets_for_team,
-    try_load_cached_signing_assets_with_options, AmbiguousTeamError, CachedCertEntry,
-    CachedProfileEntry, CertSource, ExplicitProfileStoreLookup, LocalSigningResolveRequest,
-    MigrationReport, ProvisionLock, ResolvedProfileMatch, ResolvedSigningBundle, TeamManifestRead,
+    check_volume_ownership_enforced, compute_signing_identity_digest, is_signing_manifest_corrupt,
+    legacy_flat_store_pending, list_cached_team_ids, load_team_manifest,
+    match_cached_cert_for_explicit_profile, match_cached_cert_for_explicit_profile_readonly,
+    migrate_legacy_flat_store, provisioning_cache_has_usable_cert_readonly, read_team_manifest,
+    resolve_local_signing_bundle, resolve_local_signing_bundle_readonly,
+    resolve_local_signing_bundle_simple, save_team_manifest_locked, scan_cached_team_ids,
+    set_macos_backup_exclude_xattr, try_load_cached_signing_assets,
+    try_load_cached_signing_assets_for_team, try_load_cached_signing_assets_with_options,
+    AmbiguousTeamError, CachedCertEntry, CachedProfileEntry, CertSource,
+    ExplicitProfileStoreLookup, LocalSigningResolveRequest, MigrationReport, ProvisionLock,
+    ResolvedProfileMatch, ResolvedSigningBundle, SigningManifestCorruptError, TeamManifestRead,
     TeamProvisionManifest, EXPIRY_REFRESH_MARGIN_SECS, PROVISION_MANIFEST_SCHEMA_VERSION,
 };
 

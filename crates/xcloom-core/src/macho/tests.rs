@@ -4110,3 +4110,179 @@ fn parse_macho_structural_summary_and_entitlements_section() {
     .unwrap();
     assert!(extract_macho_entitlements_section(&bad_ent_path).is_err());
 }
+
+const _: () = {
+    assert!(MH_MAGIC == 0xfeed_face);
+    assert!(MH_CIGAM == 0xcefa_edfe);
+    assert!(MH_MAGIC_64 == 0xfeed_facf);
+    assert!(MH_CIGAM_64 == 0xcffa_edfe);
+    assert!(FAT_MAGIC == 0xcafe_babe);
+    assert!(FAT_CIGAM == 0xbeba_feca);
+    assert!(FAT_MAGIC_64 == 0xcafe_babf);
+    assert!(FAT_CIGAM_64 == 0xbfba_feca);
+    assert!(LC_SEGMENT == 0x01);
+    assert!(LC_SYMTAB == 0x02);
+    assert!(LC_DYSYMTAB == 0x0b);
+    assert!(LC_LOAD_DYLIB == 0x0c);
+    assert!(LC_ID_DYLIB == 0x0d);
+    assert!(LC_SEGMENT_64 == 0x19);
+    assert!(LC_UUID == 0x1b);
+    assert!(LC_CODE_SIGNATURE == 0x1d);
+    assert!(LC_LAZY_LOAD_DYLIB == 0x20);
+    assert!(LC_DYLD_INFO == 0x22);
+    assert!(LC_VERSION_MIN_MACOSX == 0x24);
+    assert!(LC_VERSION_MIN_IPHONEOS == 0x25);
+    assert!(LC_FUNCTION_STARTS == 0x26);
+    assert!(LC_DATA_IN_CODE == 0x29);
+    assert!(LC_VERSION_MIN_TVOS == 0x2f);
+    assert!(LC_VERSION_MIN_WATCHOS == 0x30);
+    assert!(LC_BUILD_VERSION == 0x32);
+    assert!(LC_LOAD_WEAK_DYLIB == 0x8000_0018);
+    assert!(LC_RPATH == 0x8000_001c);
+    assert!(LC_REEXPORT_DYLIB == 0x8000_001f);
+    assert!(LC_DYLD_INFO_ONLY == 0x8000_0022);
+    assert!(LC_LOAD_UPWARD_DYLIB == 0x8000_0023);
+    assert!(LC_DYLD_EXPORTS_TRIE == 0x8000_0033);
+    assert!(LC_DYLD_CHAINED_FIXUPS == 0x8000_0034);
+    assert!(PLATFORM_MACOS == 1);
+    assert!(PLATFORM_IOS == 2);
+    assert!(PLATFORM_TVOS == 3);
+    assert!(PLATFORM_WATCHOS == 4);
+    assert!(PLATFORM_BRIDGEOS == 5);
+    assert!(PLATFORM_MACCATALYST == 6);
+    assert!(PLATFORM_IOSSIMULATOR == 7);
+    assert!(PLATFORM_TVOSSIMULATOR == 8);
+    assert!(PLATFORM_WATCHOSSIMULATOR == 9);
+    assert!(PLATFORM_DRIVERKIT == 10);
+    assert!(PLATFORM_XROS == 11);
+    assert!(PLATFORM_XROSSIMULATOR == 12);
+};
+
+#[test]
+fn parse_macho_header_and_load_commands_handle_valid_and_malformed_slices() {
+    // 1. Valid 64-bit little-endian thin slice with two load commands (LC_UUID + LC_RPATH).
+    let mut uuid_cmd = Vec::new();
+    uuid_cmd.extend_from_slice(&LC_UUID.to_le_bytes());
+    uuid_cmd.extend_from_slice(&24u32.to_le_bytes());
+    uuid_cmd.extend_from_slice(&[0x42; 16]);
+
+    let rpath_str = b"@executable_path/Frameworks\0";
+    let rpath_cmdsize = (12 + rpath_str.len()).div_ceil(8) * 8;
+    let mut rpath_cmd = Vec::with_capacity(rpath_cmdsize);
+    rpath_cmd.extend_from_slice(&LC_RPATH.to_le_bytes());
+    rpath_cmd.extend_from_slice(&(rpath_cmdsize as u32).to_le_bytes());
+    rpath_cmd.extend_from_slice(&12u32.to_le_bytes());
+    rpath_cmd.extend_from_slice(rpath_str);
+    rpath_cmd.resize(rpath_cmdsize, 0);
+
+    let sizeofcmds = (uuid_cmd.len() + rpath_cmd.len()) as u32;
+    let mut slice64 = Vec::new();
+    slice64.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    slice64.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+    slice64.extend_from_slice(&2u32.to_le_bytes()); // arm64e subtype
+    slice64.extend_from_slice(&MH_DYLIB.to_le_bytes());
+    slice64.extend_from_slice(&2u32.to_le_bytes()); // ncmds
+    slice64.extend_from_slice(&sizeofcmds.to_le_bytes());
+    slice64.extend_from_slice(&MH_APP_EXTENSION_SAFE.to_le_bytes());
+    slice64.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    slice64.extend_from_slice(&uuid_cmd);
+    slice64.extend_from_slice(&rpath_cmd);
+    // Trailing payload bytes after load commands must not disturb parsing.
+    slice64.extend_from_slice(&[0xaa; 16]);
+
+    let hdr = parse_macho_header(&slice64).expect("valid 64-bit slice header");
+    assert_eq!(
+        hdr,
+        MachoHeaderInfo {
+            is_64: true,
+            big_endian: false,
+            cputype: 0x0100_000c,
+            cpusubtype: 2,
+            filetype: MH_DYLIB,
+            ncmds: 2,
+            sizeofcmds,
+            flags: MH_APP_EXTENSION_SAFE,
+            header_size: 32,
+        }
+    );
+
+    let (parsed_hdr, cmds) = parse_macho_load_commands(&slice64).expect("valid load commands");
+    assert_eq!(parsed_hdr, hdr);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].offset, 32);
+    assert_eq!(cmds[0].cmd, LC_UUID);
+    assert_eq!(cmds[0].cmdsize, 24);
+    assert_eq!(cmds[0].data, uuid_cmd.as_slice());
+    assert_eq!(cmds[1].offset, 56);
+    assert_eq!(cmds[1].cmd, LC_RPATH);
+    assert_eq!(cmds[1].cmdsize, rpath_cmdsize);
+    assert_eq!(cmds[1].data, rpath_cmd.as_slice());
+
+    // 2. Valid 32-bit big-endian slice (MH_MAGIC) parses with header_size == 28.
+    let mut slice32_be = Vec::new();
+    slice32_be.extend_from_slice(&MH_MAGIC.to_be_bytes());
+    slice32_be.extend_from_slice(&0x0000_000cu32.to_be_bytes());
+    slice32_be.extend_from_slice(&0u32.to_be_bytes());
+    slice32_be.extend_from_slice(&MH_EXECUTE.to_be_bytes());
+    slice32_be.extend_from_slice(&1u32.to_be_bytes());
+    slice32_be.extend_from_slice(&24u32.to_be_bytes());
+    slice32_be.extend_from_slice(&0u32.to_be_bytes());
+    slice32_be.extend_from_slice(&LC_UUID.to_be_bytes());
+    slice32_be.extend_from_slice(&24u32.to_be_bytes());
+    slice32_be.extend_from_slice(&[0x99; 16]);
+    let (hdr32, cmds32) = parse_macho_load_commands(&slice32_be).expect("valid 32-bit BE slice");
+    assert!(!hdr32.is_64);
+    assert!(hdr32.big_endian);
+    assert_eq!(hdr32.header_size, 28);
+    assert_eq!(cmds32.len(), 1);
+    assert_eq!(cmds32[0].offset, 28);
+    assert_eq!(cmds32[0].cmd, LC_UUID);
+
+    // 3. Truncated headers and unsupported magics must fail closed.
+    assert!(parse_macho_header(&[]).is_err());
+    assert!(parse_macho_header(&[0xcf, 0xfa, 0xed]).is_err());
+    assert!(parse_macho_header(&slice64[..31]).is_err());
+    assert!(parse_macho_header(&slice32_be[..27]).is_err());
+    let mut fat_magic_buf = vec![0u8; 64];
+    fat_magic_buf[..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+    assert!(parse_macho_header(&fat_magic_buf).is_err());
+
+    // 4. sizeofcmds exceeding slice length fails closed.
+    let mut trunc_cmds = slice64[..32 + sizeofcmds as usize - 1].to_vec();
+    assert!(parse_macho_header(&trunc_cmds).is_err());
+    assert!(parse_macho_load_commands(&trunc_cmds).is_err());
+    // u32::MAX sizeofcmds overflow check.
+    trunc_cmds[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse_macho_header(&trunc_cmds).is_err());
+
+    // 5. cmdsize < 8 (0 and 4) fails closed.
+    for bad_cmdsize in [0u32, 4, 7] {
+        let mut bad = slice64.clone();
+        bad[36..40].copy_from_slice(&bad_cmdsize.to_le_bytes());
+        let err = parse_macho_load_commands(&bad).expect_err("cmdsize < 8 must be rejected");
+        assert!(
+            err.to_string().contains("invalid Mach-O load command size"),
+            "unexpected error for cmdsize={bad_cmdsize}: {err}"
+        );
+    }
+
+    // 6. cmdsize overflowing past sizeofcmds (both slightly past and u32::MAX) fails closed.
+    for overflow_cmdsize in [sizeofcmds + 8, u32::MAX] {
+        let mut bad = slice64.clone();
+        bad[36..40].copy_from_slice(&overflow_cmdsize.to_le_bytes());
+        assert!(
+            parse_macho_load_commands(&bad).is_err(),
+            "cmdsize={overflow_cmdsize} past sizeofcmds must fail"
+        );
+    }
+
+    // 7. ncmds claiming an extra command past sizeofcmds fails closed.
+    let mut extra_ncmds = slice64.clone();
+    extra_ncmds[16..20].copy_from_slice(&3u32.to_le_bytes());
+    let err =
+        parse_macho_load_commands(&extra_ncmds).expect_err("ncmds exceeding sizeofcmds must fail");
+    assert!(
+        err.to_string().contains("load command table truncated"),
+        "unexpected error: {err}"
+    );
+}

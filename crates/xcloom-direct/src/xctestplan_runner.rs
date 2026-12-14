@@ -1,9 +1,9 @@
-//! Single canonical Direct Engine test-pass execution helper shared by
-//! `xcloom-direct::direct_macos::xctest_run` and `xcloom-cli::test_extras_cli::direct_run`.
+//! Single canonical Direct Engine test-pass execution helper used by
+//! `xcloom-direct::direct_test_run`.
 //!
 //! Owns child environment assembly (`SIMCTL_CHILD_*` + scheme `test_env` + `DYLD_*`), simulator
-//! `TEST_HOST` installation + StoreKit staging, `.xctestconfiguration` writing, hosted
-//! `xcrun simctl launch --console --terminate-running-process` vs unhosted `simctl spawn` /
+//! `TEST_HOST` installation + caller-injected StoreKit staging, `.xctestconfiguration` writing,
+//! hosted `xcrun simctl launch --console --terminate-running-process` vs unhosted `simctl spawn` /
 //! macOS `xctest` / `XCLoomSwiftTestingRunner` invocation, and structured `HostedTestStatus`
 //! outcome classification.
 
@@ -26,6 +26,11 @@ use xcloom_core::simctl_runner::SimctlCommand;
 
 const MINIMAL_CLEAN_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// Callback that stages a `.storekit` configuration file for `bundle_id` on simulator `udid`,
+/// returning the staged path or an error. Callers that link `xcloom-sim` supply
+/// `xcloom_sim::storekit::stage_storekit_configuration_required`.
+pub type StoreKitStageFn = fn(&str, &str, &Path) -> Result<PathBuf>;
+
 /// Execution context for running one or more passes of a `MacosDirectTestBuildResult`.
 pub struct DirectTestPassContext<'a> {
     pub built: &'a MacosDirectTestBuildResult,
@@ -33,6 +38,9 @@ pub struct DirectTestPassContext<'a> {
     pub fw_path: &'a str,
     pub lib_path: &'a str,
     pub untrusted_env: Option<&'a HashMap<String, String>>,
+    /// Required when any hosted iOS bundle declares `storekit_configuration_path`; fails closed
+    /// with an explicit error when omitted so `xcloom-direct` never depends on `xcloom-sim`.
+    pub stage_storekit: Option<StoreKitStageFn>,
 }
 
 /// Request parameters for a single XCTest pass.
@@ -100,6 +108,51 @@ impl ChildEnv {
         }
         self
     }
+
+    fn apply_swift_testing_env(&mut self, req: &DirectSwiftTestingPassRequest<'_>) -> Result<()> {
+        if !req.filters.is_empty() {
+            self.set(XCLOOM_ST_FILTERS_ENV, serde_json::to_string(req.filters)?);
+        }
+        if !req.skips.is_empty() {
+            self.set(XCLOOM_ST_SKIPS_ENV, serde_json::to_string(req.skips)?);
+        }
+        if let Some(stream) = req.event_stream_path {
+            self.set(XCLOOM_ST_EVENT_STREAM_ENV, stream);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_storekit_stager_available(
+    stem: &str,
+    sk_path: Option<&Path>,
+    stage_storekit: Option<StoreKitStageFn>,
+) -> Result<()> {
+    let Some(sk_path) = sk_path else {
+        return Ok(());
+    };
+    if stage_storekit.is_none() {
+        bail!(
+            "hosted test bundle '{stem}' requires StoreKit configuration '{}', \
+             but no StoreKit staging callback was supplied by the caller",
+            sk_path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_bundle_storekit_if_needed(
+    udid: &str,
+    host_bid: &str,
+    stem: &str,
+    sk_path: Option<&Path>,
+    stage_storekit: Option<StoreKitStageFn>,
+) -> Result<()> {
+    validate_storekit_stager_available(stem, sk_path, stage_storekit)?;
+    if let (Some(sk_path), Some(stage_fn)) = (sk_path, stage_storekit) {
+        stage_fn(udid, host_bid, sk_path)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn finalize_direct_pass(
@@ -244,6 +297,11 @@ impl DirectTestPassContext<'_> {
         else {
             bail!("hosted test bundle '{stem}' missing TEST_HOST metadata");
         };
+        validate_storekit_stager_available(
+            stem,
+            bundle.storekit_configuration_path.as_deref(),
+            self.stage_storekit,
+        )?;
         let mut inst_cmd = SimctlCommand::install(udid, host_app);
         if let Some(env_map) = self.untrusted_env {
             inst_cmd.clean_env(env_map);
@@ -258,9 +316,13 @@ impl DirectTestPassContext<'_> {
                 String::from_utf8_lossy(&inst.stderr).trim()
             );
         }
-        if let Some(ref sk_path) = bundle.storekit_configuration_path {
-            xcloom_sim::storekit::stage_storekit_configuration_required(udid, host_bid, sk_path)?;
-        }
+        stage_bundle_storekit_if_needed(
+            udid,
+            host_bid,
+            stem,
+            bundle.storekit_configuration_path.as_deref(),
+            self.stage_storekit,
+        )?;
         *installed_bid = Some(host_bid.clone());
         Ok(host_bid.clone())
     }
@@ -414,15 +476,7 @@ impl DirectTestPassContext<'_> {
             let Some(inject) = self.built.swift_testing_inject_dylib.as_ref() else {
                 return Ok(None);
             };
-            if !filters.is_empty() {
-                env.set(XCLOOM_ST_FILTERS_ENV, serde_json::to_string(filters)?);
-            }
-            if !skips.is_empty() {
-                env.set(XCLOOM_ST_SKIPS_ENV, serde_json::to_string(skips)?);
-            }
-            if let Some(stream) = req.event_stream_path {
-                env.set(XCLOOM_ST_EVENT_STREAM_ENV, stream);
-            }
+            env.apply_swift_testing_env(req)?;
             if self.sim_udid.is_some() {
                 let host_bid = self.ensure_sim_host_installed(bundle, stem, installed_bid)?;
                 let sp = pass_td.path().join("hosted-st-status.json");
@@ -457,15 +511,7 @@ impl DirectTestPassContext<'_> {
             let use_env_mode = !self.built.test_args.is_empty() || !skips.is_empty();
             let c = if use_env_mode {
                 env.set("XCLOOM_ST_USE_ENV_ARGS", "1");
-                if !filters.is_empty() {
-                    env.set(XCLOOM_ST_FILTERS_ENV, serde_json::to_string(filters)?);
-                }
-                if !skips.is_empty() {
-                    env.set(XCLOOM_ST_SKIPS_ENV, serde_json::to_string(skips)?);
-                }
-                if let Some(stream) = req.event_stream_path {
-                    env.set(XCLOOM_ST_EVENT_STREAM_ENV, stream);
-                }
+                env.apply_swift_testing_env(req)?;
                 let mut c = self.spawn_command(runner, &env);
                 c.args(&self.built.test_args);
                 c

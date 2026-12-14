@@ -7,6 +7,22 @@ description: "Builds, tests, previews, signs, verifies, and ships iOS, iPadOS, m
 
 XCLoom replaces `xcodebuild -exportArchive`, `fastlane`, Keychain `codesign`, `actool`, `atos`, and VPN device tunnels with a single binary on macOS and Linux. Pass `--json` on CLI commands or call `xcloom_*` MCP tools directly for compact JSON output (`xcloom mcp` lists 11 core tools by default; `--profile full` lists every tool; headless Canvas exposes an HTTP/SSE API).
 
+## Start with the task
+
+From the project directory, use the first command that answers the question. Tests build what they need.
+
+| Task | First call |
+| --- | --- |
+| Check a local build | `xcloom build --local --json` |
+| Keep a build for later installation or comparison | `xcloom build --local --products-dir "$(mktemp -d)" --json` or `xcloom_build` with a fresh `products_dir` outside the checkout. Use the returned `app_path`. Another build can replace the default output. |
+| Test uncommitted edits | `xcloom test --affected-worktree --json` or `xcloom_test` with `{"affected_worktree":true}` |
+| Test PR changes plus current edits | `xcloom test --affected main...HEAD --affected-worktree --json` or `xcloom_test` with `{"affected":"main...HEAD","affected_worktree":true}` |
+| Run parallel tasks in one checkout | Give each task a separate absolute `--work-dir` (MCP `work_dir`) outside the checkout. Keep its path for `--only-failed` retries. |
+| Check a fix | Retry with `--only-failed` (MCP `only_failed: true`). Rerun the original selection before reporting it passed. A fix can break a previously passing test. |
+| Run a known regression | `xcloom test --filter CheckoutTests/testTotal --json` |
+
+Use the repository's device queue and lease rules. `--affected` alone selects committed changes only. Check the selected targets and actual test results. A dry run only plans. An empty affected selection returns `runner: "affected-skip"` and exits 1 with `no_affected_tests` on execution. An empty dry run exits 0. Run `--only-failed` separately.
+
 ## Which Path to Use
 
 | Situation | Command | What happens |
@@ -36,6 +52,7 @@ Local mode (1) in detail:
 
 - **Engine**: local Debug `build`/`run`/`test` and signed `archive` default to `--engine auto`, which picks the direct engine for supported `.xcodeproj`/`project.yml` apps, unit tests (including Core Data `.xcdatamodeld` via `momc`, Metal, CoreML, Intents, Copy Files, and Xcode 16 synchronized folders), `--platform ios` with signing credentials or `--adhoc-inspect`, and `archive` when signing does not require Keychain IPC or `--xcode-archive`/`--xcode-export`. Anything else falls back to `xcodebuild` and names why in `engine_fallback_reason`.
 - **Cache**: an embedded Unix-socket LLVM/Swift CAS (`~/.cache/xcloom/cas-l1`) shared by all worktrees with worktree-independent keys (`/^wt`, `/^dd` prefix maps), shared SDK modules, `Package.resolved`-keyed SwiftPM checkouts (`--locked-packages`), bounded auto-GC, and `--explain-cache` miss attribution.
+- For `project.xcproj` inside an Xcode project, keep `--engine auto` on trusted Macs. Direct cannot parse this JSON format. Restricted builds reject it during source checks. Keep the trust policy in place.
 - **Stable inputs**: a stable `xcodebuild` environment, automatic Swift `.priors` incremental-state repair on verified versions (`XCLOOM_CACHE_FIX_PRIORS=off` to disable), `.xcloom-gen-stamp` preserving `project.pbxproj` `mtime`, a constant compile-time `CURRENT_PROJECT_VERSION=1`, and Release-over-Beta `.xcode-version` selection.
 
 ## Commands by Task
@@ -60,8 +77,8 @@ Local mode (1) in detail:
 - **Errors with `--json`** print `{"ok": false, "error": {"code", "message", "exit_code", "summary", "likely_cause", "next_command"}}` to stdout; result documents carry the same top-level `ok`, and their `error` object has the same fields. MCP error results carry the same document.
   - `summary` is one line, `likely_cause` one sentence, and `next_command` one command to run as-is. Placeholders such as `<BUNDLE_ID>` mark values only the user knows; a capitalized sentence means no command fits.
   - When the scheme is unknown or could not be picked, `error.available_schemes` lists the choices and `next_command` is `xcloom <command> --scheme <first>`.
-  - Codes returned alongside a report with `ok: false`: `test_failed` and `test_report_incomplete` (`xcloom test`; the second when an expected test has no result), `sim_assert_failed` (`sim assert`), `sim_diff_failed` (`sim diff`), `not_equivalent` (`verify diff-ipa` / `diff-archive` / `parity --full`), `bundle_invariant_failed` (`verify bundle-invariants`), `upload_blocked` (`upload-asc --dry-run` whose upload the checks would block), `ci_gate_failed` (`ci report --fail-on-error`), `ci_lint_failed` (`ci lint` found an error), `products_dir_failed` (`build --products-dir` could not place the products), `merge_conflict` (`merge pbxproj` / `merge xcstrings` left conflicts), and `cas_gc_roots_busy` (`cache gc` skipped a root a build is using).
-  - Other stable codes: `usage_error`, `runtime_error`, `build_failed`, `project_not_found`, `missing_generated_project`, `scheme_not_detected`, `generator_failed`, `ambiguous_booted_simulator` (no `--udid` while several simulators are booted), and `XCLOOM-CLOUD-LOGIN-REQUIRED` (`status`, `usage`, `whoami` and other cloud commands with no saved login; run `xcloom login`).
+  - Codes returned alongside a report with `ok: false`: `no_affected_tests` (empty affected selection), `test_failed` (check `error.stage` for a failed Xcode build) and `test_report_incomplete` (an expected test has no result), `sim_assert_failed` (`sim assert`), `sim_diff_failed` (`sim diff`), `not_equivalent` (`verify diff-ipa` / `diff-archive` / `parity --full`), `bundle_invariant_failed` (`verify bundle-invariants`), `upload_blocked` (`upload-asc --dry-run` whose upload the checks would block), `ci_gate_failed` (`ci report --fail-on-error`), `ci_lint_failed` (`ci lint` found an error), `products_dir_failed` (`build --products-dir` could not place the products), `merge_conflict` (`merge pbxproj` / `merge xcstrings` left conflicts), and `cas_gc_roots_busy` (`cache gc` skipped a root a build is using).
+  - Other stable codes: `usage_error`, `runtime_error`, `build_failed`, `project_not_found`, `missing_generated_project`, `scheme_not_detected`, `generator_failed`, `affected_generation_required` (preview cannot verify generated inputs), `affected_graph_unavailable` (selection could not load the project), `ambiguous_booted_simulator` (no `--udid` while several simulators are booted), and `XCLOOM-CLOUD-LOGIN-REQUIRED` (`status`, `usage`, `whoami` and other cloud commands with no saved login; run `xcloom login`).
   - Cloud commands also return `auth_failed` (token refused), `unavailable` (the server has no such route yet, `usage --period` it does not report, or a remote build left no `.app`), `build_not_found`, and `logs_purged`.
   - In human mode (without `--json`), matching Apple/Xcode errors also append a one-line `Hint: <root_cause> -> <command>` footer on stderr, unless the error already names that command.
 - **Exit codes**: `0` success, `1` the command failed (including failed builds, failed gates, `sim diff` mismatch, and `doctor` critical failures or `--strict` warnings), `2` invalid usage (unknown or inapplicable flag, or a flag value clap rejects such as `sim ui --content-size huge`).

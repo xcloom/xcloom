@@ -1,13 +1,27 @@
-use super::*;
-use crate::pbxproj_build::{unique_cache_tmp_path, PbxSourceFile, ResolvedPbxTarget};
+use super::action_plan::SwiftSourceReader;
+use super::bundle::ensure_tree_owner_writable;
+use super::keys::{atomic_commit_dir_to_cas, cas_hit_dir};
+use super::link::{set_exec_permissions, BuiltDirectTarget};
+use super::spm_build::BuiltDirectSpmTarget;
+use super::toolchain::{
+    direct_command_with_sandbox, resolve_effective_developer_dir, run_direct_tool_with_sandbox,
+    MacosDirectToolchain, NEXT_STAGE_SEQ,
+};
+use super::DirectBuildCtx;
+use crate::pbxproj_build::{
+    finish_checked_output, unique_cache_tmp_path, PbxSourceFile, ResolvedPbxTarget,
+};
+use crate::spm_graph::StatHashCache;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
+use xcloom_core::swift_syntax::strip_swift_comments_and_strings;
 
 const DEFAULT_APPINTENTS_PROTOCOLS: &[&str] = &[
     "AppEntity",
@@ -49,68 +63,6 @@ const DEFAULT_APPINTENTS_PROTOCOLS: &[&str] = &[
     "_IntentValueRepresentable",
 ];
 
-/// Strip Swift `//` and `/* ... */` comments and string literals into spaces so import/protocol
-/// token checks never false-positive on comments or strings.
-fn strip_swift_comments_and_strings(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if block_depth > 0 {
-            if b == b'/' && next == Some(b'*') {
-                block_depth += 1;
-                i += 2;
-            } else if b == b'*' && next == Some(b'/') {
-                block_depth -= 1;
-                out.push(b' ');
-                i += 2;
-            } else {
-                if b == b'\n' {
-                    out.push(b'\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && next == Some(b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && next == Some(b'*') {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            out.push(b' ');
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'\n' {
-                    out.push(b'\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        out.push(b);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
     let hb = haystack.as_bytes();
     let nb = needle.as_bytes();
@@ -134,7 +86,7 @@ fn contains_ident_token(haystack: &str, needle: &str) -> bool {
 
 /// Detect whether a Swift source file imports `AppIntents` or conforms to `AppIntent` /
 /// `AppShortcutsProvider` / `WidgetConfigurationIntent`.
-pub(super) fn swift_source_uses_appintents(bytes: &[u8]) -> bool {
+pub(crate) fn swift_source_uses_appintents(bytes: &[u8]) -> bool {
     let raw = String::from_utf8_lossy(bytes);
     if !raw.contains("AppIntent")
         && !raw.contains("AppShortcutsProvider")
@@ -142,7 +94,7 @@ pub(super) fn swift_source_uses_appintents(bytes: &[u8]) -> bool {
     {
         return false;
     }
-    let cleaned = strip_swift_comments_and_strings(bytes);
+    let cleaned = strip_swift_comments_and_strings(&raw);
     for line in cleaned.lines() {
         let trimmed = line.trim();
         if (trimmed.starts_with("import ") || trimmed.contains(" import "))
@@ -279,8 +231,214 @@ pub(super) struct AppIntentsExtractSpec<'a> {
     pub(super) compile_cwd: &'a Path,
     pub(super) swift_sources: &'a [PathBuf],
     pub(super) const_values_files: &'a [PathBuf],
+    /// Extracted `Metadata.appintents/extract.actionsdata` files from linked static libraries
+    /// (both SwiftPM static targets and Xcode static library targets), passed via
+    /// `--static-metadata-file-list` matching Xcode 27.2's `AppIntentsMetadataProcessor`.
+    pub(super) static_metadata_files: &'a [PathBuf],
     pub(super) binary_file: &'a Path,
     pub(super) dest_resources_dir: &'a Path,
+}
+
+/// Collect `Metadata.appintents/extract.actionsdata` files produced by static SwiftPM targets
+/// and static Xcode library dependencies linked directly into a bundle target.
+///
+/// Promoted dynamic SwiftPM frameworks and dynamic Xcode frameworks own their own
+/// `<Framework>.framework/Metadata.appintents/` and are excluded here so host bundles never
+/// duplicate dynamic-framework AppIntents metadata.
+pub(super) fn collect_static_appintents_metadata_files(
+    spm_deps: &[BuiltDirectSpmTarget],
+    built_deps: Option<(&ResolvedPbxTarget, &BTreeMap<String, BuiltDirectTarget>)>,
+) -> Vec<PathBuf> {
+    let mut out: BTreeSet<PathBuf> = BTreeSet::new();
+    for dep in spm_deps {
+        if dep.dynamic_framework_bundle.is_some() {
+            continue;
+        }
+        if let Some(ref archive) = dep.archive_path
+            && let Some(dir) = archive.parent()
+        {
+            let candidate = dir.join("Metadata.appintents/extract.actionsdata");
+            if candidate.is_file() {
+                out.insert(candidate);
+            }
+        }
+    }
+    if let Some((target, deps)) = built_deps {
+        for dep_id in &target.dependency_target_ids {
+            let Some(dep) = deps.get(dep_id) else {
+                continue;
+            };
+            if dep.product_type != "com.apple.product-type.library.static" {
+                continue;
+            }
+            if let Some(dir) = dep.link_path.as_deref().and_then(Path::parent) {
+                let candidate = dir.join("Metadata.appintents/extract.actionsdata");
+                if candidate.is_file() {
+                    out.insert(candidate);
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+pub(super) struct StaticLibraryAppIntentsSpec<'a> {
+    pub(super) module_name: &'a str,
+    pub(super) min_os: &'a str,
+    pub(super) triple: &'a str,
+    pub(super) source_root: Option<&'a Path>,
+    pub(super) compile_cwd: &'a Path,
+    pub(super) swift_sources: &'a [PathBuf],
+    pub(super) const_values_files: &'a [PathBuf],
+    pub(super) archive_file: &'a Path,
+    pub(super) out_dir: &'a Path,
+}
+
+/// Extract static-library AppIntents metadata (`<out_dir>/Metadata.appintents/extract.actionsdata`)
+/// for a static SwiftPM or Xcode library target using Xcode 27.2's
+/// `appintentsmetadataprocessor --force --compile-time-extraction --deployment-aware-processing
+/// --no-app-shortcuts-localization` flags so downstream host apps/extensions/frameworks can link
+/// it via `--static-metadata-file-list`.
+pub(super) fn extract_static_library_appintents_metadata(
+    spec: &StaticLibraryAppIntentsSpec<'_>,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<()> {
+    let meta_dir = spec.out_dir.join("Metadata.appintents");
+    if meta_dir.exists() {
+        let _ = fs::remove_dir_all(&meta_dir);
+    }
+    if spec.const_values_files.is_empty() {
+        return Ok(());
+    }
+    validate_expected_appintents_files(
+        spec.module_name,
+        "AppIntents .swiftconstvalues",
+        spec.const_values_files,
+    )?;
+    let processor = ctx.tc.appintents_processor_bin.as_ref().ok_or_else(|| {
+        anyhow::Error::new(crate::unsupported::DirectUnsupportedError::prefixed(
+            format!(
+                "static library '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
+                spec.module_name,
+                ctx.tc.developer_dir.display()
+            ),
+        ))
+    })?;
+    let stage_root = ctx.cache_dir.join("appintents").join(format!(
+        ".static-work-{}-{}",
+        std::process::id(),
+        NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&stage_root)?;
+    let mut sorted_srcs: Vec<String> = if let Some(sr) = spec.source_root {
+        let cwd = if spec.compile_cwd.is_dir() {
+            spec.compile_cwd
+        } else {
+            sr
+        };
+        resolve_appintents_source_entries(cwd, sr, spec.swift_sources)
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect()
+    } else {
+        spec.swift_sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    };
+    sorted_srcs.sort();
+    sorted_srcs.dedup();
+    let mut sorted_consts: Vec<String> = spec
+        .const_values_files
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    sorted_consts.sort();
+    let src_list_path = stage_root.join("sources.filelist");
+    let const_list_path = stage_root.join("consts.filelist");
+    write_newline_filelist(&src_list_path, sorted_srcs.iter().map(String::as_str))?;
+    write_newline_filelist(&const_list_path, sorted_consts.iter().map(String::as_str))?;
+    let mut args = build_appintents_processor_base_args(
+        &AppIntentsProcessorBaseArgs {
+            out_dir: spec.out_dir,
+            module_name: spec.module_name,
+            min_os: spec.min_os,
+            triple: spec.triple,
+            src_list_path: &src_list_path,
+            const_list_path: &const_list_path,
+            binary_file: spec.archive_file,
+        },
+        ctx.tc,
+    );
+    args.push("--force".to_string());
+    args.push("--compile-time-extraction".to_string());
+    args.push("--deployment-aware-processing".to_string());
+    args.push("--no-app-shortcuts-localization".to_string());
+    let run_res = run_appintents_tool_ctx(
+        processor,
+        &args,
+        Some(spec.compile_cwd),
+        ctx,
+        &format!("appintentsmetadataprocessor (static {})", spec.module_name),
+    );
+    let _ = fs::remove_dir_all(&stage_root);
+    run_res
+}
+
+fn write_newline_filelist<S: AsRef<str>>(
+    path: &Path,
+    items: impl IntoIterator<Item = S>,
+) -> Result<()> {
+    let body: String = items
+        .into_iter()
+        .map(|s| format!("{}\n", s.as_ref()))
+        .collect();
+    fs::write(path, body)?;
+    Ok(())
+}
+
+struct AppIntentsProcessorBaseArgs<'a> {
+    out_dir: &'a Path,
+    module_name: &'a str,
+    min_os: &'a str,
+    triple: &'a str,
+    src_list_path: &'a Path,
+    const_list_path: &'a Path,
+    binary_file: &'a Path,
+}
+
+fn build_appintents_processor_base_args(
+    args_spec: &AppIntentsProcessorBaseArgs<'_>,
+    tc: &MacosDirectToolchain,
+) -> Vec<String> {
+    let toolchain_dir = tc
+        .toolchain_usr_dir
+        .parent()
+        .unwrap_or(&tc.toolchain_usr_dir);
+    vec![
+        "--output".to_string(),
+        args_spec.out_dir.display().to_string(),
+        "--toolchain-dir".to_string(),
+        toolchain_dir.display().to_string(),
+        "--module-name".to_string(),
+        args_spec.module_name.to_string(),
+        "--sdk-root".to_string(),
+        tc.sdk_path.display().to_string(),
+        "--xcode-version".to_string(),
+        tc.xcode_product_build.clone(),
+        "--platform-family".to_string(),
+        appintents_platform_family(tc.platform).to_string(),
+        "--deployment-target".to_string(),
+        args_spec.min_os.to_string(),
+        "--target-triple".to_string(),
+        args_spec.triple.to_string(),
+        "--source-file-list".to_string(),
+        args_spec.src_list_path.display().to_string(),
+        "--swift-const-vals-list".to_string(),
+        args_spec.const_list_path.display().to_string(),
+        "--binary-file".to_string(),
+        args_spec.binary_file.display().to_string(),
+    ]
 }
 
 fn stage_appintents_nl_product_dir(
@@ -379,40 +537,41 @@ pub(super) fn resolve_appintents_source_entries<'a>(
     sorted_srcs
 }
 
-/// Invoke Xcode's `appintentsmetadataprocessor` (and `appintentsnltrainingprocessor` when SSU
-/// training inputs are present), cached in local CAS by binary + `.swiftconstvalues` + source +
-/// Info.plist/localization + SDK digest, to emit `<Bundle>/Metadata.appintents/`.
-pub(super) fn extract_appintents_metadata_cached(
-    spec: &AppIntentsExtractSpec<'_>,
-    ctx: &DirectBuildCtx<'_>,
-) -> Result<Option<String>> {
-    if spec.const_values_files.is_empty() {
-        return Ok(None);
-    }
-    let missing_consts: Vec<String> = spec
-        .const_values_files
+fn validate_expected_appintents_files(
+    target_name: &str,
+    label: &str,
+    files: &[PathBuf],
+) -> Result<()> {
+    let missing: Vec<String> = files
         .iter()
         .filter(|p| !p.is_file())
         .map(|p| p.display().to_string())
         .collect();
-    if !missing_consts.is_empty() {
+    if !missing.is_empty() {
         bail!(
-            "target '{}' is missing expected AppIntents .swiftconstvalues file(s): {}",
-            spec.target_name,
-            missing_consts.join(", ")
+            "target '{}' is missing expected {label} file(s): {}",
+            target_name,
+            missing.join(", ")
         );
     }
-    let tc = ctx.tc;
-    let processor = tc.appintents_processor_bin.as_ref().ok_or_else(|| {
-        anyhow::Error::new(crate::unsupported::DirectUnsupportedError::prefixed(
-            format!(
-                "target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
-                spec.target_name,
-                tc.developer_dir.display()
-            ),
-        ))
-    })?;
+    Ok(())
+}
 
+struct PreparedAppIntentsInputs<'a> {
+    key: String,
+    compile_cwd: &'a Path,
+    sorted_srcs: Vec<(String, &'a PathBuf)>,
+    sorted_consts: Vec<(String, &'a PathBuf)>,
+    sorted_static: Vec<(String, &'a PathBuf)>,
+    bundle_id: Option<&'a str>,
+    info_plist: Option<&'a Path>,
+}
+
+fn prepare_appintents_cas_inputs<'a>(
+    spec: &'a AppIntentsExtractSpec<'a>,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<PreparedAppIntentsInputs<'a>> {
+    let tc = ctx.tc;
     let compile_cwd = if spec.compile_cwd.is_dir() {
         spec.compile_cwd
     } else {
@@ -420,30 +579,26 @@ pub(super) fn extract_appintents_metadata_cached(
     };
     let sorted_srcs =
         resolve_appintents_source_entries(compile_cwd, spec.source_root, spec.swift_sources);
-
     let bundle_id = spec.bundle_id.filter(|b| !b.is_empty());
     let info_plist = spec.info_plist_path.filter(|p| p.is_file());
     let run_nl_training =
         tc.appintents_nl_processor_bin.is_some() && info_plist.is_some() && bundle_id.is_some();
 
     let mut hasher = Sha256::new();
-    hasher.update(b"xcloom-direct-appintents-v4\0");
-    hasher.update(tc.xcode_product_build.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(tc.sdk_version.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(tc.sdk_build_version.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(tc.platform.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(spec.min_os.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(spec.triple.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(spec.module_name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(bundle_id.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
+    hasher.update(b"xcloom-direct-appintents-v6\0");
+    for part in [
+        tc.xcode_product_build.as_str(),
+        tc.sdk_version.as_str(),
+        tc.sdk_build_version.as_str(),
+        tc.platform.as_str(),
+        spec.min_os,
+        spec.triple,
+        spec.module_name,
+        bundle_id.unwrap_or(""),
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\0");
+    }
     hasher.update([u8::from(spec.is_debug), u8::from(run_nl_training)]);
     if let Some(ip) = info_plist {
         let (ip_len, ip_dig) = ctx.stat_cache.hash_file(ip)?;
@@ -465,7 +620,7 @@ pub(super) fn extract_appintents_metadata_cached(
         hasher.update(d);
     }
 
-    let mut sorted_consts: Vec<(String, &PathBuf)> = spec
+    let mut sorted_consts: Vec<(String, &'a PathBuf)> = spec
         .const_values_files
         .iter()
         .map(|p| {
@@ -486,7 +641,81 @@ pub(super) fn extract_appintents_metadata_cached(
         hasher.update(Sha256::digest(&bytes));
     }
 
-    let key = hex::encode(hasher.finalize());
+    let mut sorted_static: Vec<(String, &'a PathBuf)> = spec
+        .static_metadata_files
+        .iter()
+        .map(|p| {
+            let label = p
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            (label, p)
+        })
+        .collect();
+    sorted_static.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    hasher.update(b"STATIC_META\0");
+    hasher.update((sorted_static.len() as u64).to_le_bytes());
+    for (label, p) in &sorted_static {
+        let bytes = fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(Sha256::digest(&bytes));
+    }
+
+    Ok(PreparedAppIntentsInputs {
+        key: hex::encode(hasher.finalize()),
+        compile_cwd,
+        sorted_srcs,
+        sorted_consts,
+        sorted_static,
+        bundle_id,
+        info_plist,
+    })
+}
+
+/// Invoke Xcode's `appintentsmetadataprocessor` (and `appintentsnltrainingprocessor` when SSU
+/// training inputs are present), cached in local CAS by binary + `.swiftconstvalues` + source +
+/// Info.plist/localization + SDK digest, to emit `<Bundle>/Metadata.appintents/`.
+pub(super) fn extract_appintents_metadata_cached(
+    spec: &AppIntentsExtractSpec<'_>,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<Option<String>> {
+    if spec.const_values_files.is_empty() && spec.static_metadata_files.is_empty() {
+        return Ok(None);
+    }
+    validate_expected_appintents_files(
+        spec.target_name,
+        "AppIntents .swiftconstvalues",
+        spec.const_values_files,
+    )?;
+    validate_expected_appintents_files(
+        spec.target_name,
+        "static AppIntents metadata",
+        spec.static_metadata_files,
+    )?;
+    let tc = ctx.tc;
+    let processor = tc.appintents_processor_bin.as_ref().ok_or_else(|| {
+        anyhow::Error::new(crate::unsupported::DirectUnsupportedError::prefixed(
+            format!(
+                "target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
+                spec.target_name,
+                tc.developer_dir.display()
+            ),
+        ))
+    })?;
+    let PreparedAppIntentsInputs {
+        key,
+        compile_cwd,
+        sorted_srcs,
+        sorted_consts,
+        sorted_static,
+        bundle_id,
+        info_plist,
+    } = prepare_appintents_cas_inputs(spec, ctx)?;
     let cas_entry = ctx.cache_dir.join("appintents").join(&key);
     let cas_meta_dir = cas_entry.join("Metadata.appintents");
     let cas_empty_sentinel = cas_entry.join(".no-intents");
@@ -506,52 +735,40 @@ pub(super) fn extract_appintents_metadata_cached(
         fs::create_dir_all(&stage_out)?;
         let src_list_path = stage_root.join("sources.filelist");
         let const_list_path = stage_root.join("consts.filelist");
-        let src_lines: String = sorted_srcs
-            .iter()
-            .map(|(entry, _)| format!("{entry}\n"))
-            .collect();
-        let const_lines: String = sorted_consts
-            .iter()
-            .map(|(_, p)| format!("{}\n", p.display()))
-            .collect();
-        fs::write(&src_list_path, src_lines)?;
-        fs::write(&const_list_path, const_lines)?;
+        write_newline_filelist(&src_list_path, sorted_srcs.iter().map(|(e, _)| e.as_str()))?;
+        write_newline_filelist(
+            &const_list_path,
+            sorted_consts.iter().map(|(_, p)| p.display().to_string()),
+        )?;
 
-        let toolchain_dir = tc
-            .toolchain_usr_dir
-            .parent()
-            .unwrap_or(&tc.toolchain_usr_dir);
-        let mut args = vec![
-            "--output".to_string(),
-            stage_out.display().to_string(),
-            "--toolchain-dir".to_string(),
-            toolchain_dir.display().to_string(),
-            "--module-name".to_string(),
-            spec.module_name.to_string(),
-            "--sdk-root".to_string(),
-            tc.sdk_path.display().to_string(),
-            "--xcode-version".to_string(),
-            tc.xcode_product_build.clone(),
-            "--platform-family".to_string(),
-            appintents_platform_family(tc.platform).to_string(),
-            "--deployment-target".to_string(),
-            spec.min_os.to_string(),
-            "--target-triple".to_string(),
-            spec.triple.to_string(),
-            "--source-file-list".to_string(),
-            src_list_path.display().to_string(),
-            "--swift-const-vals-list".to_string(),
-            const_list_path.display().to_string(),
-            "--binary-file".to_string(),
-            spec.binary_file.display().to_string(),
-            "--compile-time-extraction".to_string(),
-            "--deployment-aware-processing".to_string(),
-        ];
+        let mut args = build_appintents_processor_base_args(
+            &AppIntentsProcessorBaseArgs {
+                out_dir: &stage_out,
+                module_name: spec.module_name,
+                min_os: spec.min_os,
+                triple: spec.triple,
+                src_list_path: &src_list_path,
+                const_list_path: &const_list_path,
+                binary_file: spec.binary_file,
+            },
+            tc,
+        );
+        args.push("--compile-time-extraction".to_string());
+        args.push("--deployment-aware-processing".to_string());
+        if !sorted_static.is_empty() {
+            let static_list_path = stage_root.join("static-metadata.filelist");
+            write_newline_filelist(
+                &static_list_path,
+                sorted_static.iter().map(|(_, p)| p.display().to_string()),
+            )?;
+            args.push("--static-metadata-file-list".to_string());
+            args.push(static_list_path.display().to_string());
+        }
         if let Some(bid) = bundle_id {
             args.push("--bundle-identifier".to_string());
             args.push(bid.to_string());
         }
-        let run_res = run_direct_tool_ctx(
+        let run_res = run_appintents_tool_ctx(
             processor,
             &args,
             Some(compile_cwd),
@@ -603,7 +820,7 @@ pub(super) fn extract_appintents_metadata_cached(
                     staged_info.display().to_string(),
                     "--archive-ssu-assets".to_string(),
                 ]);
-                let nl_res = run_direct_tool_ctx(
+                let nl_res = run_appintents_tool_ctx(
                     nl_bin,
                     &nl_args,
                     Some(compile_cwd),
@@ -864,28 +1081,44 @@ fn install_nlu_locale_assets(cached: &Path, resources_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_appintents_source_entries_uses_explicit_compile_cwd_and_strips_source_root() {
-        let td = tempfile::tempdir().unwrap();
-        let src_root = td.path().join("repo");
-        let inc_dir = td.path().join("inc");
-        let dot_src = inc_dir.join(".src");
-        fs::create_dir_all(src_root.join("App/Donut")).unwrap();
-        fs::create_dir_all(dot_src.join("App/Donut")).unwrap();
-
-        let shadow_src = dot_src.join("App/Donut/ShowTopDonutsIntent.swift");
-        let repo_src = src_root.join("App/Donut/OtherIntent.swift");
-        fs::write(&shadow_src, b"import AppIntents\n").unwrap();
-        fs::write(&repo_src, b"import AppIntents\n").unwrap();
-
-        let srcs = [shadow_src, repo_src];
-        let entries = resolve_appintents_source_entries(&dot_src, &src_root, &srcs);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0, "App/Donut/OtherIntent.swift");
-        assert_eq!(entries[1].0, "App/Donut/ShowTopDonutsIntent.swift");
-    }
+/// Build a sandboxed `Command` for Apple's AppIntents toolchain binaries with
+/// `SWIFT_DETERMINISTIC_HASHING=1`.
+///
+/// Verified on Xcode 27.2 (`SiriSSUKitModel` / `ssu-cli-app` invoked by
+/// `appintentsnltrainingprocessor`): `root.ssu.yaml` and `SSUKitModel.hash(for:)` iterate Swift
+/// `Dictionary`/`Set` collections (locales and parameter synonyms) using the default randomized
+/// `Swift.Hasher` seed, emitting different `<lang>.lproj/nlu.appintents/<32-hex>.version`
+/// filenames on every run unless `SWIFT_DETERMINISTIC_HASHING=1` is set.
+pub(super) fn build_appintents_tool_command(
+    bin: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    tc: &MacosDirectToolchain,
+    sandbox: Option<&crate::sandbox::CommandSandbox>,
+) -> std::process::Command {
+    let mut cmd = direct_command_with_sandbox(bin, args, cwd, tc, sandbox);
+    cmd.env("SWIFT_DETERMINISTIC_HASHING", "1");
+    cmd
 }
+
+fn run_appintents_tool_ctx(
+    bin: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    ctx: &DirectBuildCtx<'_>,
+    step_label: &str,
+) -> Result<()> {
+    if std::env::var_os("XCLOOM_DIRECT_TRACE_TOOLS").is_some() {
+        eprintln!(
+            "xcloom tool [{step_label}]: SWIFT_DETERMINISTIC_HASHING=1 {} {}",
+            bin.display(),
+            args.join(" ")
+        );
+    }
+    let cmd = build_appintents_tool_command(bin, args, cwd, ctx.tc, ctx.sandbox);
+    finish_checked_output(cmd, bin, step_label)
+}
+
+#[cfg(test)]
+#[path = "appintents_tests.rs"]
+mod tests;

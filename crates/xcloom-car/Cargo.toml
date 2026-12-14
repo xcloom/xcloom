@@ -27,6 +27,7 @@ hex.workspace = true
 lzfse_rust = "0.2"
 plist.workspace = true
 png.workspace = true
+quick-xml.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

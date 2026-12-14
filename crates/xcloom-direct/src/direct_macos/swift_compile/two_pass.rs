@@ -2,7 +2,30 @@
 //! two-pass setup & PCH -> fail-closed CST incremental fast-path -> cold-build overlap /
 //! background leaf Stage-1 -> warm Stage-2 per-file CAS lookup & snapshot persistence.
 
-use super::*;
+use super::{
+    abi_pruning_enabled, append_vfsoverlay_args, bridging_pch_enabled,
+    build_and_save_swift_target_snapshot, build_swift_frontend_emit_module_args_pure,
+    collect_local_obj_keys, collect_own_swift_path_set, collect_tracked_swiftmodule_dirs,
+    compute_base_2pass_env_hex, compute_swift_module_abi_digest, compute_target_env_key,
+    dedup_compiler_diagnostics, diff_swift_file_cst, ensure_appintents_protocols_file,
+    extract_swift_file_cst_summary, finalize_2pass_local_env_hex, fs,
+    has_swift_perfile_artifact_key, load_swift_target_snapshot, local_obj_stamp_matches,
+    lookup_swift_perfile_cas, mark_perfile_swift_env_seen, parse_direct_compiler_warnings,
+    perf_core_jobs, perfile_cas_enabled, perfile_swift_env_seen,
+    plan_dynamic_swift_argv_for_prepared, prune_unlisted_rel_files, raw_swiftmodule_digest,
+    read_cached_sidecar_diagnostics, record_all_perfile_metas, record_swift_fastpath_artifact,
+    remove_swift_target_snapshot, restore_swift_objc_header_cas, restore_swift_perfile_by_key,
+    rewrite_import_objc_header_arg, run_bg_perfile_record_bundle, run_direct_tool_ctx_capture,
+    run_direct_tool_with_sandbox_capture, run_swift_frontend_lpt_batches,
+    save_swift_target_snapshot, try_precompile_bridging_header_pch, verify_swift_ext_deps_ref,
+    write_state_json_atomic, BTreeSet, BgPerFileBundle, DepPathNormalizer, Instant, Ordering,
+    ParsedSwiftAbiDescriptor, Path, PathBuf, PerFilePaths, PreparedSwiftInputs,
+    PreparedSwiftWorkdir, PublishMeta, Stage1Signal, SwiftCompileContext, SwiftEmitModuleArgSpec,
+    SwiftFileCstDiff, SwiftFrontendBatchSpec, SwiftIncState, SwiftPerFileEnv, SwiftPerFileMemo,
+    SwiftSnapshotVariant, SwiftSourceReader, SwiftStage1Interface, ToolKind, TwoPassSuccess,
+};
+use anyhow::Result;
+use rayon::prelude::*;
 
 struct TwoPassSetup<'a> {
     cctx: &'a SwiftCompileContext<'a>,
@@ -1054,6 +1077,37 @@ impl<'a> TwoPassSetup<'a> {
         let sd_rels_for_prune = pf.sd_rels.clone();
         let emit_perfile_deps = self.emit_perfile_deps;
 
+        let record_and_snapshot = |pf_env: &SwiftPerFileEnv<'_>,
+                                   producers: &[PublishMeta],
+                                   save_snapshot: bool|
+         -> (Option<Vec<(usize, String)>>, Option<String>) {
+            let recorded_metas = record_all_perfile_metas(
+                pf_env,
+                &pf,
+                &self.workdir.shadow_src_abs,
+                producers,
+                false,
+            );
+            if save_snapshot {
+                build_and_save_swift_target_snapshot(
+                    ctx.cache_dir,
+                    ctx.global_cache_dir,
+                    &self.target_env_key,
+                    self.inputs.uses_appintents,
+                    self.workdir.objc_header_rel.as_deref(),
+                    self.objc_hdr_abs.as_deref(),
+                    &intra_iface,
+                    &pf.rels,
+                    &pf.hashes,
+                    &self.inputs.swift_effective_paths,
+                    &recorded_metas,
+                );
+                collect_local_obj_keys(&recorded_metas, &self.base_2pass_env_hex, &intra_iface)
+            } else {
+                (None, None)
+            }
+        };
+
         let stage2_ok = if let Some(ok) = effective_cold_stage2_ok {
             if ok && emit_perfile_deps && n >= 16 {
                 let bg_producers = stage2.producer_snapshot();
@@ -1106,33 +1160,8 @@ impl<'a> TwoPassSetup<'a> {
                 );
                 pf_env.ensure_storage_dirs();
                 let producers = stage2.producer_snapshot();
-                let recorded_metas = record_all_perfile_metas(
-                    &pf_env,
-                    &pf,
-                    &self.workdir.shadow_src_abs,
-                    &producers,
-                    false,
-                );
-                if !spec.emit_module {
-                    build_and_save_swift_target_snapshot(
-                        ctx.cache_dir,
-                        ctx.global_cache_dir,
-                        &self.target_env_key,
-                        self.inputs.uses_appintents,
-                        self.workdir.objc_header_rel.as_deref(),
-                        self.objc_hdr_abs.as_deref(),
-                        &intra_iface,
-                        &pf.rels,
-                        &pf.hashes,
-                        &self.inputs.swift_effective_paths,
-                        &recorded_metas,
-                    );
-                    (recorded_2pass_obj_keys, final_2pass_env_hex) = collect_local_obj_keys(
-                        &recorded_metas,
-                        &self.base_2pass_env_hex,
-                        &intra_iface,
-                    );
-                }
+                (recorded_2pass_obj_keys, final_2pass_env_hex) =
+                    record_and_snapshot(&pf_env, &producers, !spec.emit_module);
             }
             ok
         } else {
@@ -1179,31 +1208,8 @@ impl<'a> TwoPassSetup<'a> {
             if ok && !spec.emit_module && emit_perfile_deps {
                 if miss_indices.len() == n {
                     let producers = stage2.producer_snapshot();
-                    let recorded_metas = record_all_perfile_metas(
-                        &pf_env,
-                        &pf,
-                        &self.workdir.shadow_src_abs,
-                        &producers,
-                        false,
-                    );
-                    build_and_save_swift_target_snapshot(
-                        ctx.cache_dir,
-                        ctx.global_cache_dir,
-                        &self.target_env_key,
-                        self.inputs.uses_appintents,
-                        self.workdir.objc_header_rel.as_deref(),
-                        self.objc_hdr_abs.as_deref(),
-                        &intra_iface,
-                        &pf.rels,
-                        &pf.hashes,
-                        &self.inputs.swift_effective_paths,
-                        &recorded_metas,
-                    );
-                    (recorded_2pass_obj_keys, final_2pass_env_hex) = collect_local_obj_keys(
-                        &recorded_metas,
-                        &self.base_2pass_env_hex,
-                        &intra_iface,
-                    );
+                    (recorded_2pass_obj_keys, final_2pass_env_hex) =
+                        record_and_snapshot(&pf_env, &producers, true);
                 } else {
                     // Interface-changing fallback invalidated the prior snapshot.
                     remove_swift_target_snapshot(

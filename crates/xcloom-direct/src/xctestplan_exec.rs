@@ -199,28 +199,32 @@ pub fn expand_scheme_test_args_env(
     (env_out, args_out, issues)
 }
 
-/// Validate that every enabled `.xctestplan` target resolves to a known target in `proj` so no
-/// enabled test target in a test plan is ever silently skipped.
+/// A shared scheme can deliberately enable no tests. Only an implicit scheme
+/// may infer test bundles from the project when there are no named testables.
 pub fn validate_testplan_targets_against_project(
     config: &ResolvedSchemeTestConfig,
     proj: &PbxProject,
     scheme_label: &str,
 ) -> Vec<UnsupportedInput> {
-    if !config.uses_test_plan {
-        return Vec::new();
+    if !config.uses_test_plan && config.testable_names.is_empty() {
+        return vec![UnsupportedInput::new(
+            "test-selection",
+            None,
+            format!("scheme '{scheme_label}' has no enabled test targets"),
+        )];
     }
     let mut issues = Vec::new();
-    for tname in &config.testable_names {
-        let found = proj
-            .targets
-            .iter()
-            .any(|t| t.name == *tname || t.product_name == *tname || t.module_name == *tname);
-        if !found {
+    for name in &config.testable_names {
+        if !proj.has_test_target(name) {
             issues.push(UnsupportedInput::new(
-                "test-plan",
-                Some(tname),
+                if config.uses_test_plan {
+                    "test-plan"
+                } else {
+                    "test-selection"
+                },
+                Some(name),
                 format!(
-                    "scheme '{scheme_label}' test plan enables test target '{tname}' not found in the loaded Xcode project targets"
+                    "scheme '{scheme_label}' cannot resolve test target '{name}' by target name"
                 ),
             ));
         }
@@ -344,7 +348,7 @@ pub fn looks_like_xctest_relative_id(rel_id: &str) -> bool {
     }
 }
 
-fn escape_swift_testing_regex_segment(seg: &str) -> String {
+pub(crate) fn escape_swift_testing_regex_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len() + 8);
     for ch in seg.chars() {
         if matches!(

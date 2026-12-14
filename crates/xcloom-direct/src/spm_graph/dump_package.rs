@@ -517,7 +517,7 @@ fn preflight_dump_disabled_by_env() -> bool {
         })
 }
 
-fn write_dump_json_atomic(dir: &Path, key: &str, bytes: &[u8]) {
+pub(super) fn write_dump_json_atomic(dir: &Path, key: &str, bytes: &[u8]) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
@@ -526,6 +526,78 @@ fn write_dump_json_atomic(dir: &Path, key: &str, bytes: &[u8]) {
     if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &dst).is_err() {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+pub(super) fn dump_package_timeout_with_default(default_secs: u64) -> std::time::Duration {
+    let secs = std::env::var("XCLOOM_DUMP_PACKAGE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_secs);
+    std::time::Duration::from_secs(secs)
+}
+
+pub(super) fn run_isolated_dump_package_cmd(
+    swift_bin: &Path,
+    pkg_dir: &Path,
+    iso_root: &Path,
+    shared_manifest_cache: Option<&Path>,
+    developer_dir: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(swift_bin);
+    if let Some(shared_cache) = shared_manifest_cache {
+        cmd.args(["package", "--manifest-cache", "local"])
+            .arg("--cache-path")
+            .arg(shared_cache);
+    } else {
+        cmd.args(["package", "--manifest-cache", "none"])
+            .arg("--cache-path")
+            .arg(iso_root.join("c"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    cmd.arg("--disable-sandbox");
+    cmd.arg("--config-path")
+        .arg(iso_root.join("cfg"))
+        .arg("--security-path")
+        .arg(iso_root.join("sec"))
+        .arg("--scratch-path")
+        .arg(iso_root.join("s"))
+        .arg("--package-path")
+        .arg(pkg_dir)
+        .arg("dump-package");
+    crate::sandbox::scrub_repo_code_env(&mut cmd);
+    if let Some(dev_dir) = developer_dir {
+        cmd.env("DEVELOPER_DIR", dev_dir);
+    }
+    cmd.env_remove("SDKROOT")
+        .env_remove("IPHONEOS_DEPLOYMENT_TARGET")
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .env_remove("SWIFT_EXEC")
+        .env_remove("CC");
+    crate::sandbox::run_command_with_pgroup_timeout(
+        cmd,
+        timeout,
+        &format!("swift package dump-package ({})", pkg_dir.display()),
+    )
+}
+
+pub(super) fn parse_dump_package_output(
+    pkg_dir: &Path,
+    out: std::process::Output,
+) -> Result<(Value, Vec<u8>)> {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "swift package dump-package failed for {} ({}):\n{}",
+            pkg_dir.display(),
+            xcloom_core::process_guard::exit_label(&out.status),
+            stderr.trim()
+        );
+    }
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("parsing dump-package JSON for {}", pkg_dir.display()))?;
+    Ok((val, out.stdout))
 }
 
 /// Evaluate `pkg_dir/Package.swift` via `swift package dump-package` with disk & in-process CAS
@@ -581,80 +653,36 @@ pub fn run_swift_dump_package_cached(
     let _ = fs::create_dir_all(&shared_manifest_cache);
     let iso_root = unique_cache_tmp_path(&iso_parent, "iso-dump", "d");
     let _ = fs::create_dir_all(&iso_root);
-    let iso_cache = iso_root.join("c");
-    let iso_cfg = iso_root.join("cfg");
-    let iso_sec = iso_root.join("sec");
-    let iso_scratch = iso_root.join("s");
-
-    let timeout_secs = std::env::var("XCLOOM_DUMP_PACKAGE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(60);
-
-    let run_once = |use_shared_manifest_cache: bool| -> Result<std::process::Output> {
-        let mut cmd = Command::new(swift_bin);
-        if use_shared_manifest_cache {
-            cmd.args(["package", "--manifest-cache", "local"])
-                .arg("--cache-path")
-                .arg(&shared_manifest_cache);
-        } else {
-            cmd.args(["package", "--manifest-cache", "none"])
-                .arg("--cache-path")
-                .arg(&iso_cache);
-        }
-        #[cfg(not(target_os = "macos"))]
-        cmd.arg("--disable-sandbox");
-        cmd.arg("--config-path")
-            .arg(&iso_cfg)
-            .arg("--security-path")
-            .arg(&iso_sec)
-            .arg("--scratch-path")
-            .arg(&iso_scratch)
-            .arg("--package-path")
-            .arg(pkg_dir)
-            .arg("dump-package");
-        crate::sandbox::scrub_repo_code_env(&mut cmd);
-        if let Some(dev_dir) = developer_dir {
-            cmd.env("DEVELOPER_DIR", dev_dir);
-        }
-        cmd.env_remove("SDKROOT")
-            .env_remove("IPHONEOS_DEPLOYMENT_TARGET")
-            .env_remove("MACOSX_DEPLOYMENT_TARGET")
-            .env_remove("SWIFT_EXEC")
-            .env_remove("CC");
-        crate::sandbox::run_command_with_pgroup_timeout(
-            cmd,
-            std::time::Duration::from_secs(timeout_secs),
-            &format!("swift package dump-package ({})", pkg_dir.display()),
-        )
-    };
+    let timeout = dump_package_timeout_with_default(60);
 
     // Share SwiftPM's local manifest cache (`PackageDescription` compiled module cache) across
     // parallel `dump-package` calls inside the same `cache_dir` (~2.1x faster on 15-manifest cold
     // graphs like Swiftfin), retrying once with `--manifest-cache none` if concurrent SQLite
     // locking ever fails.
-    let first_out = run_once(true);
+    let first_out = run_isolated_dump_package_cmd(
+        swift_bin,
+        pkg_dir,
+        &iso_root,
+        Some(&shared_manifest_cache),
+        developer_dir,
+        timeout,
+    );
     let out = match first_out {
         Ok(ref o) if o.status.success() => first_out,
-        _ => run_once(false),
+        _ => run_isolated_dump_package_cmd(
+            swift_bin,
+            pkg_dir,
+            &iso_root,
+            None,
+            developer_dir,
+            timeout,
+        ),
     };
     let _ = fs::remove_dir_all(&iso_root);
-    let out = out?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "swift package dump-package failed for {} ({}):\n{}",
-            pkg_dir.display(),
-            xcloom_core::process_guard::exit_label(&out.status),
-            stderr.trim()
-        );
-    }
-    let val: Value = serde_json::from_slice(&out.stdout)
-        .with_context(|| format!("parsing dump-package JSON for {}", pkg_dir.display()))?;
+    let (val, raw_stdout) = parse_dump_package_output(pkg_dir, out?)?;
     if allow_local_disk {
         if let Some(cdir) = cache_dir {
-            write_dump_json_atomic(&cdir.join(DUMP_CACHE_SUBDIR), &key, &out.stdout);
+            write_dump_json_atomic(&cdir.join(DUMP_CACHE_SUBDIR), &key, &raw_stdout);
         }
         store_in_process_dump_cache(key, val.clone());
     }
@@ -662,7 +690,7 @@ pub fn run_swift_dump_package_cached(
 }
 
 /// Opportunistic authoritative `swift package dump-package` lookup for preflight and graph
-/// analyzers (`resolve.rs`, `affected_tests.rs`) when declarative parsing encounters helper
+/// analyzers (`resolve.rs`, `affected.rs`) when declarative parsing encounters helper
 /// functions, macros, plugins, or imperative expressions.
 ///
 /// Returns `None` cleanly on Swift-less offline Linux hosts, under `allow_untrusted_plugins == false`,
@@ -885,167 +913,5 @@ pub(crate) fn select_active_package_swift_file(pkg_dir: &Path, swift_version: &s
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dump_package_cache_key_tracks_manifest_bytes_and_swift_version() {
-        let k1 = compute_package_dump_cache_key(Path::new("Package.swift"), b"v1", "6.0");
-        let k2 = compute_package_dump_cache_key(Path::new("Package.swift"), b"v2", "6.0");
-        let k3 = compute_package_dump_cache_key(Path::new("Package.swift"), b"v1", "6.2");
-        assert_ne!(k1, k2);
-        assert_ne!(k1, k3);
-    }
-
-    #[test]
-    fn dump_package_caches_mock_output_and_enforces_untrusted_gate() {
-        let tc = crate::test_fixtures::shared_mock_toolchain();
-        let td = tempfile::tempdir().unwrap();
-        let pkg = td.path().join("ComplexPkg");
-        let cas = td.path().join("cas");
-        fs::create_dir_all(&pkg).unwrap();
-        fs::write(
-            pkg.join("Package.swift"),
-            "// swift-tools-version: 6.0\nimport PackageDescription\nfunc helper() -> String { \"A\" }\nlet package = Package(name: helper())\n",
-        )
-        .unwrap();
-        fs::write(
-            pkg.join(".mock_dump_package.json"),
-            r#"{"name":"A","products":[{"name":"ALib","targets":["ATarget"]}],"targets":[{"name":"ATarget","type":"regular"}]}"#,
-        )
-        .unwrap();
-
-        // Untrusted gate must fail closed before invoking swift!
-        let err =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &pkg, "6.0", Some(&cas), false)
-                .expect_err("untrusted manifest evaluation must be refused");
-        assert!(err.to_string().contains("allow_untrusted_plugins"));
-
-        // Trusted call succeeds and populates disk CAS.
-        let (v1, hit1) =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &pkg, "6.0", Some(&cas), true)
-                .unwrap();
-        assert!(!hit1);
-        assert_eq!(v1.get("name").and_then(|v| v.as_str()), Some("A"));
-
-        // Second call hits cache cleanly (even if mock file is removed).
-        fs::remove_file(pkg.join(".mock_dump_package.json")).unwrap();
-        let (v2, hit2) =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &pkg, "6.0", Some(&cas), true)
-                .unwrap();
-        assert!(hit2);
-        assert_eq!(v1, v2);
-    }
-
-    #[test]
-    fn dump_package_skips_disk_cache_for_env_or_fs_reading_manifests_and_rejects_symlinks() {
-        assert!(manifest_reads_host_env_or_fs("let x = getenv(\"FOO\")"));
-        assert!(manifest_reads_host_env_or_fs(
-            "let args = CommandLine.arguments"
-        ));
-        assert!(manifest_reads_host_env_or_fs(
-            "let fm = NSFileManager.default"
-        ));
-        assert!(manifest_reads_host_env_or_fs(
-            "let s = try String(contentsOf: url)"
-        ));
-        assert!(manifest_reads_host_env_or_fs(
-            "let d = try Data(contentsOf: url)"
-        ));
-        assert!(!manifest_reads_host_env_or_fs(
-            "let package = Package(name: \"Pure\")"
-        ));
-
-        let tc = crate::test_fixtures::shared_mock_toolchain();
-        let td = tempfile::tempdir().unwrap();
-        let cas = td.path().join("cas");
-        // 1. FS-reading manifest MUST NEVER hit disk cache even when env is unchanged.
-        let fs_pkg = td.path().join("FsPkg");
-        fs::create_dir_all(&fs_pkg).unwrap();
-        fs::write(
-            fs_pkg.join("Package.swift"),
-            "// swift-tools-version: 6.0\nimport PackageDescription\nlet _ = FileManager.default\nlet package = Package(name: \"FsDyn\")\n",
-        )
-        .unwrap();
-        fs::write(
-            fs_pkg.join(".mock_dump_package.json"),
-            r#"{"name":"FsDyn1","products":[],"targets":[]}"#,
-        )
-        .unwrap();
-        let (fv1, fhit1) =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &fs_pkg, "6.0", Some(&cas), true)
-                .unwrap();
-        assert!(!fhit1);
-        assert_eq!(fv1.get("name").and_then(|v| v.as_str()), Some("FsDyn1"));
-        fs::write(
-            fs_pkg.join(".mock_dump_package.json"),
-            r#"{"name":"FsDyn2","products":[],"targets":[]}"#,
-        )
-        .unwrap();
-        let (fv2, fhit2) =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &fs_pkg, "6.0", Some(&cas), true)
-                .unwrap();
-        assert!(
-            !fhit2,
-            "fs-reading manifest must never hit disk spm-dump cache"
-        );
-        assert_eq!(fv2.get("name").and_then(|v| v.as_str()), Some("FsDyn2"));
-
-        // 2. Env-reading manifest caches locally by env digest, and invalidates when env changes.
-        let env_pkg = td.path().join("EnvPkg");
-        fs::create_dir_all(&env_pkg).unwrap();
-        fs::write(
-            env_pkg.join("Package.swift"),
-            "// swift-tools-version: 6.0\nimport PackageDescription\nlet _ = getenv(\"XCLOOM_TEST_DUMP_ENV_VAR\")\nlet package = Package(name: \"Dyn\")\n",
-        )
-        .unwrap();
-        fs::write(
-            env_pkg.join(".mock_dump_package.json"),
-            r#"{"name":"Dyn1","products":[],"targets":[]}"#,
-        )
-        .unwrap();
-        let (v1, hit1) =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &env_pkg, "6.0", Some(&cas), true)
-                .unwrap();
-        assert!(!hit1);
-        assert_eq!(v1.get("name").and_then(|v| v.as_str()), Some("Dyn1"));
-        let (v1_cached, hit1_cached) =
-            run_swift_dump_package_cached(&tc.swift_bin, None, &env_pkg, "6.0", Some(&cas), true)
-                .unwrap();
-        assert!(hit1_cached, "unchanged env should hit scoped local cache");
-        assert_eq!(v1_cached, v1);
-
-        // Scope key changes when env-reading manifest is evaluated with a different env digest.
-        let spec_env = compute_scoped_dump_cache_spec(
-            &env_pkg,
-            &env_pkg.join("Package.swift"),
-            fs::read(env_pkg.join("Package.swift")).unwrap().as_slice(),
-            "6.0",
-            None,
-        );
-        assert!(spec_env.allow_local_disk);
-        assert!(
-            !spec_env.allow_global_disk,
-            "env-reading manifest must never share global cross-project CAS"
-        );
-        let pkg = env_pkg;
-
-        #[cfg(unix)]
-        {
-            let sym_pkg = td.path().join("SymPkg");
-            fs::create_dir_all(&sym_pkg).unwrap();
-            std::os::unix::fs::symlink(pkg.join("Package.swift"), sym_pkg.join("Package.swift"))
-                .unwrap();
-            let err = run_swift_dump_package_cached(
-                &tc.swift_bin,
-                None,
-                &sym_pkg,
-                "6.0",
-                Some(&cas),
-                true,
-            )
-            .expect_err("symlinked Package.swift must be rejected");
-            assert!(err.to_string().contains("symlink"));
-        }
-    }
-}
+#[path = "dump_package_tests.rs"]
+mod tests;

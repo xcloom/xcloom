@@ -739,6 +739,8 @@ impl PreparedVariantRun {
     }
 }
 
+use xcloom_core::sha256_hex;
+
 /// SHA-256 of every regular file under `root` (skipping VCS/build/canvas directories and symlinks).
 pub(super) fn content_fingerprint(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -748,11 +750,6 @@ pub(super) fn content_fingerprint(root: &Path) -> BTreeMap<String, String> {
         }
     }
     out
-}
-
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(bytes))
 }
 
 /// Relative paths (`/`-separated) of regular files under `root`, skipping VCS/build/canvas

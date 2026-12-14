@@ -1,9 +1,18 @@
-use super::*;
+use super::action_plan::{
+    compute_link_cache_key_pure, ActionCacheOutcome, ActionKeyBreakdown, LinkCacheKeyPureInput,
+    NormalizationRoots, SwiftSourceInput, SwiftSourceReader,
+};
+use super::receipt::ReceiptSkipReason;
+use super::spm_build::fingerprint_header_dirs_memoized;
+use super::toolchain::{dedup_compiler_diagnostics, LlvmLtoMode, NEXT_STAGE_SEQ};
+use super::variant::{normalize_xcloom_vfsoverlay_argv, BuildVariant, DevLayout};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     display_rel, fingerprint_header_dirs_rel, hash_swiftmodule_dir, normalize_cache_key_arg,
     LinuxProjectKind,
 };
 use crate::sandbox::SandboxMode;
+use crate::spm_graph::StatHashCache;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -14,7 +23,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use xcloom_core::cas_entry;
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 use xcloom_sign::SigningMaterial;
@@ -373,7 +384,7 @@ pub struct DirectAlwaysRunScriptPhase {
     pub memo_hit: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MacosDirectBuildResult {
     pub engine: String,
     pub project_kind: LinuxProjectKind,
@@ -473,8 +484,8 @@ pub struct MacosDirectBuildResult {
     /// Non-app dependency target names built via Layer 2 per-target hybrid delegation (`xcodebuild`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_targets: Vec<String>,
-    /// `(bucket, entry_name)` pairs read from `global_cache_dir` during this build so remote-CAS
-    /// sync can still upload warm-Mac global artifacts whose mtime predates the current build.
+    /// Global CAS entries used to produce this product. A receipt retains these references
+    /// so a later remote sync can upload older artifacts even without fresh CAS lookups.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_global_cas_entries: Vec<(String, String)>,
     /// Per-target concurrent DAG spans recorded from real wall-clock measurements during this
@@ -491,6 +502,9 @@ pub struct MacosDirectBuildResult {
     /// executed or memo-replayed during this build, with per-phase wall-clock duration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_run_scripts: Vec<DirectAlwaysRunScriptPhase>,
+    /// This invocation validated and reused the whole product without consulting action CAS.
+    #[serde(default)]
+    pub receipt_hit: bool,
     /// Canonical reason why the top-level build receipt was not saved after this build
     /// (`None` when the receipt was saved, served from an existing receipt, or for standalone
     /// `Package.swift` builds, which do not persist top-level Xcode build receipts).
@@ -870,6 +884,27 @@ impl Drop for CasCounters {
     }
 }
 
+fn hash_swift_key_common_flags(
+    hasher: &mut Sha256,
+    flags: &[String],
+    source_root: &Path,
+    objc_header_name: Option<&str>,
+    macro_digests: &[String],
+) {
+    let norm_flags = normalize_xcloom_vfsoverlay_argv(flags);
+    for f in &norm_flags {
+        let norm = normalize_cache_key_arg(f, source_root);
+        hasher.update(norm.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(objc_header_name.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    for md in macro_digests {
+        hasher.update(md.as_bytes());
+        hasher.update(b"\0");
+    }
+}
+
 /// Compute a cross-worktree-stable whole-target Swift compilation cache key using repo-relative
 /// paths (`display_rel`), source file bytes, normalized flags, dependency module digests, and
 /// toolchain domain.
@@ -890,18 +925,13 @@ pub fn compute_swift_target_cache_key(
     let mut hasher = Sha256::new();
     hasher.update(tag);
     hasher.update(tc_domain);
-    let norm_flags = normalize_xcloom_vfsoverlay_argv(flags);
-    for f in &norm_flags {
-        let norm = normalize_cache_key_arg(f, source_root);
-        hasher.update(norm.as_bytes());
-        hasher.update(b"\0");
-    }
-    hasher.update(objc_header_name.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    for md in macro_digests {
-        hasher.update(md.as_bytes());
-        hasher.update(b"\0");
-    }
+    hash_swift_key_common_flags(
+        &mut hasher,
+        flags,
+        source_root,
+        objc_header_name,
+        macro_digests,
+    );
     if let Some(bh) = bridging_header
         && bh.is_file()
     {
@@ -1162,18 +1192,13 @@ pub(super) fn compute_swift_target_cache_key_fast(
         hasher.update(llvm_lto.as_str().as_bytes());
         hasher.update(b"\0");
     }
-    let norm_flags = normalize_xcloom_vfsoverlay_argv(flags);
-    for f in &norm_flags {
-        let norm = normalize_cache_key_arg(f, source_root);
-        hasher.update(norm.as_bytes());
-        hasher.update(b"\0");
-    }
-    hasher.update(objc_header_name.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    for md in macro_digests {
-        hasher.update(md.as_bytes());
-        hasher.update(b"\0");
-    }
+    hash_swift_key_common_flags(
+        &mut hasher,
+        flags,
+        source_root,
+        objc_header_name,
+        macro_digests,
+    );
     if let Some(bh) = bridging_header
         && bh.is_file()
     {
@@ -1336,84 +1361,8 @@ pub(super) use actool_key_test_helpers::{
 };
 
 #[cfg(test)]
-mod actool_key_test_helpers {
-    use super::*;
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::direct_macos) fn compute_actool_cache_key_with_symbols(
-        catalogs: &[PathBuf],
-        source_root: &Path,
-        app_icon_name: Option<&str>,
-        accent_color_name: Option<&str>,
-        widget_bg_color_name: Option<&str>,
-        platform: ApplePlatform,
-        min_os: &str,
-        xcode_product_build: &str,
-        device_families: &[String],
-        dev_lang: &str,
-        generate_swift_asset_symbols: bool,
-        generate_swift_asset_symbol_extensions: bool,
-        asset_optimization: Option<&str>,
-    ) -> Result<String> {
-        compute_actool_cache_key_with_backend_and_stat_cache(
-            catalogs,
-            source_root,
-            app_icon_name,
-            accent_color_name,
-            widget_bg_color_name,
-            platform,
-            min_os,
-            xcode_product_build,
-            device_families,
-            dev_lang,
-            generate_swift_asset_symbols,
-            generate_swift_asset_symbol_extensions,
-            asset_optimization,
-            "actool",
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::direct_macos) fn compute_actool_cache_key_with_backend_and_stat_cache(
-        catalogs: &[PathBuf],
-        source_root: &Path,
-        app_icon_name: Option<&str>,
-        accent_color_name: Option<&str>,
-        widget_bg_color_name: Option<&str>,
-        platform: ApplePlatform,
-        min_os: &str,
-        xcode_product_build: &str,
-        device_families: &[String],
-        dev_lang: &str,
-        generate_swift_asset_symbols: bool,
-        generate_swift_asset_symbol_extensions: bool,
-        asset_optimization: Option<&str>,
-        backend_tag: &str,
-        stat_cache: Option<&StatHashCache>,
-    ) -> Result<String> {
-        compute_actool_cache_key_for_inputs(
-            &ActoolKeyInputs {
-                catalogs,
-                source_root,
-                app_icon_name,
-                accent_color_name,
-                widget_bg_color_name,
-                sdk_target: xcloom_core::config::SdkTarget::from_platform(platform),
-                min_os,
-                xcode_product_build,
-                device_families,
-                dev_lang,
-                generate_swift_asset_symbols,
-                generate_swift_asset_symbol_extensions,
-                asset_optimization,
-                extra_flags: &[],
-                backend_tag,
-            },
-            stat_cache,
-        )
-    }
-}
+#[path = "keys_tests.rs"]
+mod actool_key_test_helpers;
 
 pub(super) fn compute_actool_cache_key_for_inputs(
     inp: &ActoolKeyInputs<'_>,
@@ -1666,6 +1615,15 @@ pub(super) fn collect_dir_files_sorted(
     prefix: &str,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
+    collect_dir_files_sorted_excluding(dir, prefix, |name| name == ".DS_Store", out)
+}
+
+pub(super) fn collect_dir_files_sorted_excluding(
+    dir: &Path,
+    prefix: &str,
+    exclude: fn(&str) -> bool,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
@@ -1673,13 +1631,14 @@ pub(super) fn collect_dir_files_sorted(
     if let Ok(canon) = fs::canonicalize(dir) {
         active_ancestors.insert(canon);
     }
-    collect_dir_files_sorted_inner(dir, prefix, 0, &mut active_ancestors, out)
+    collect_dir_files_sorted_inner(dir, prefix, 0, exclude, &mut active_ancestors, out)
 }
 
 fn collect_dir_files_sorted_inner(
     dir: &Path,
     prefix: &str,
     depth: usize,
+    exclude: fn(&str) -> bool,
     active_ancestors: &mut BTreeSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
@@ -1692,7 +1651,7 @@ fn collect_dir_files_sorted_inner(
         let Some(name) = child.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name == ".DS_Store" {
+        if exclude(name) {
             continue;
         }
         let rel = if prefix.is_empty() {
@@ -1711,7 +1670,14 @@ fn collect_dir_files_sorted_inner(
                 if let Ok(canon) = fs::canonicalize(&child)
                     && active_ancestors.insert(canon.clone())
                 {
-                    collect_dir_files_sorted_inner(&child, &rel, depth + 1, active_ancestors, out)?;
+                    collect_dir_files_sorted_inner(
+                        &child,
+                        &rel,
+                        depth + 1,
+                        exclude,
+                        active_ancestors,
+                        out,
+                    )?;
                     active_ancestors.remove(&canon);
                 }
             } else if target_meta.is_file() {
@@ -1721,7 +1687,14 @@ fn collect_dir_files_sorted_inner(
             let inserted = fs::canonicalize(&child)
                 .ok()
                 .filter(|c| active_ancestors.insert(c.clone()));
-            collect_dir_files_sorted_inner(&child, &rel, depth + 1, active_ancestors, out)?;
+            collect_dir_files_sorted_inner(
+                &child,
+                &rel,
+                depth + 1,
+                exclude,
+                active_ancestors,
+                out,
+            )?;
             if let Some(c) = inserted {
                 active_ancestors.remove(&c);
             }

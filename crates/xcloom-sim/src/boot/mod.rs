@@ -948,11 +948,54 @@ pub fn shutdown_simulator_with(
     let out = runner
         .run(XCRUN, &simctl_args(&["shutdown", udid]))
         .with_context(|| format!("running xcrun simctl shutdown {udid}"))?;
-    if !out.success && !out.stderr_text().contains("current state: Shutdown") {
+    if !out.success
+        && !out
+            .stderr_text()
+            .to_ascii_lowercase()
+            .contains("current state: shutdown")
+    {
         bail!("simctl shutdown failed on {udid}: {}", out.stderr_text());
     }
     if let (Some(dr), Some(tr)) = (devices_root, launchd_tmp_root) {
         let _ = restore_preboot_slim_plist_at(dr, tr, udid);
+    }
+    Ok(())
+}
+
+/// Shut down `udid` with a bounded timeout (treating already-`Shutdown` as idempotent success),
+/// without touching `disabled.plist` (callers that own pre-boot slimming restore it separately).
+pub(crate) fn shutdown_simulator_bounded(udid: &str, timeout: Duration) -> Result<()> {
+    let mut runner = backend::BoundedCommandRunner { timeout };
+    shutdown_simulator_with(&mut runner, udid, None, None)
+}
+
+/// Create a new simulator via `xcrun simctl create` and return its assigned UDID.
+pub(crate) fn create_simulator(name: &str, device_type: &str, runtime: &str) -> Result<String> {
+    let args = simctl_args(&["create", name, device_type, runtime]);
+    let out = SystemCommandRunner
+        .run(XCRUN, &args)
+        .with_context(|| format!("running xcrun simctl create {name} {device_type} {runtime}"))?;
+    if !out.success {
+        bail!(
+            "xcrun simctl create {name} {device_type} {runtime} failed: {}",
+            out.stderr_text()
+        );
+    }
+    let udid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if udid.is_empty() {
+        bail!("xcrun simctl create printed no UDID");
+    }
+    Ok(udid)
+}
+
+/// Delete a simulator via `xcrun simctl delete`.
+pub(crate) fn delete_simulator(udid: &str) -> Result<()> {
+    let args = simctl_args(&["delete", udid]);
+    let out = SystemCommandRunner
+        .run(XCRUN, &args)
+        .with_context(|| format!("running xcrun simctl delete {udid}"))?;
+    if !out.success {
+        bail!("xcrun simctl delete {udid} failed: {}", out.stderr_text());
     }
     Ok(())
 }
@@ -977,103 +1020,5 @@ pub fn shutdown_simulator_as(udid_or_name: &str, caller: &crate::lease::Caller) 
 }
 
 #[cfg(test)]
-pub(crate) mod fake {
-    use super::*;
-
-    type Responder = Box<dyn FnMut(&str, &[String]) -> CmdOutput>;
-
-    /// Recording [`CommandRunner`] that never spawns a process.
-    pub struct FakeRunner {
-        pub calls: Vec<Vec<String>>,
-        pub pauses: usize,
-        pre_boot_instance: Option<SimBootInstanceInfo>,
-        respond: Responder,
-    }
-
-    impl FakeRunner {
-        pub fn new(respond: impl FnMut(&str, &[String]) -> CmdOutput + 'static) -> Self {
-            Self {
-                calls: Vec::new(),
-                pauses: 0,
-                pre_boot_instance: None,
-                respond: Box::new(respond),
-            }
-        }
-
-        pub fn with_pre_boot_instance(mut self, info: SimBootInstanceInfo) -> Self {
-            self.pre_boot_instance = Some(info);
-            self
-        }
-
-        pub fn ran(&self, needle: &[&str]) -> bool {
-            self.calls.iter().any(|c| {
-                c.windows(needle.len())
-                    .any(|w| w.iter().zip(needle).all(|(a, b)| a == b))
-            })
-        }
-    }
-
-    impl CommandRunner for FakeRunner {
-        fn run(&mut self, program: &str, args: &[String]) -> Result<CmdOutput> {
-            let mut call = vec![program.to_string()];
-            call.extend(args.iter().cloned());
-            self.calls.push(call);
-            Ok((self.respond)(program, args))
-        }
-
-        fn pause(&mut self, _d: Duration) {
-            self.pauses += 1;
-        }
-
-        fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<SimBootInstanceInfo> {
-            self.pre_boot_instance.clone()
-        }
-    }
-
-    pub fn ok(stdout: &str) -> CmdOutput {
-        CmdOutput {
-            success: true,
-            code: Some(0),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: Vec::new(),
-        }
-    }
-
-    /// `launchctl print-disabled system` output as an iOS 27.3 simulator prints it, with the
-    /// paired-watch daemons `launchd_sim` lists as enabled and `disabled` marked disabled.
-    pub fn print_disabled(disabled: &[&str]) -> CmdOutput {
-        let mut out = String::from("\tdisabled services = {\n");
-        for l in ["com.apple.companionmessagesd", "com.apple.pairedsyncd"] {
-            out.push_str(&format!("\t\t\"{l}\" => enabled\n"));
-        }
-        for l in disabled {
-            out.push_str(&format!("\t\t\"{l}\" => disabled\n"));
-        }
-        out.push_str("\t}\n");
-        ok(&out)
-    }
-
-    pub fn fail(code: i32, stderr: &str) -> CmdOutput {
-        CmdOutput {
-            success: false,
-            code: Some(code),
-            stdout: Vec::new(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
-    }
-
-    pub fn devices_json(devs: &[(&str, &str, &str)]) -> String {
-        let items: Vec<String> = devs
-            .iter()
-            .map(|(udid, name, state)| {
-                format!(
-                    r#"{{"udid":"{udid}","name":"{name}","state":"{state}","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17"}}"#
-                )
-            })
-            .collect();
-        format!(
-            r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-26-0":[{}]}}}}"#,
-            items.join(",")
-        )
-    }
-}
+#[path = "fake_tests.rs"]
+pub(crate) mod fake;

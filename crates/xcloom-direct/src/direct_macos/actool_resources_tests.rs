@@ -1,4 +1,13 @@
-use super::*;
+use super::keys::compute_actool_cache_key_with_symbols;
+use super::resources::{
+    build_actool_compile_args_for_options, build_actool_symbols_args_with_extra,
+    catalogs_contain_any_app_icon, compute_effective_actool_cas_key,
+    fold_alternate_icons_into_actool_key, fold_standalone_icon_behavior_into_actool_key,
+    resolve_catalog_app_icon, resolve_target_actool_icon_options,
+    resolve_target_alternate_app_icons, sync_bundle_info_plist_if_changed,
+    target_generates_swift_asset_symbol_extensions, target_generates_swift_asset_symbols,
+    try_compile_xcassets_with_rust_car, ActoolRequest, TargetActoolIconOptions,
+};
 use crate::pbxproj_build::ResolvedPbxTarget;
 use plist::{Dictionary, Value as PlistValue};
 use std::collections::BTreeMap;
@@ -22,6 +31,7 @@ fn build_actool_compile_args(
         alternate_app_icon_names: effective_alt_icons.to_vec(),
         standalone_icon_behavior: standalone_icon_behavior.map(str::to_string),
         extra_flags: Vec::new(),
+        compress_pngs: None,
     };
     build_actool_compile_args_for_options(
         req,
@@ -1081,6 +1091,7 @@ fn standalone_icon_behavior_argv_cache_key_and_rust_car_routing() {
             alternate_app_icon_names: vec!["AltDark".to_string()],
             standalone_icon_behavior: Some("none".to_string()),
             extra_flags: Vec::new(),
+            compress_pngs: Some(true),
         }
     );
     let ios_sim = xcloom_core::config::SdkTarget::from_platform(ApplePlatform::IosSimulator);
@@ -1098,6 +1109,7 @@ fn standalone_icon_behavior_argv_cache_key_and_rust_car_routing() {
             alternate_app_icon_names: Vec::new(),
             standalone_icon_behavior: None,
             extra_flags: Vec::new(),
+            compress_pngs: None,
         },
         ios_sim,
         "27B52",
@@ -1263,24 +1275,89 @@ fn standalone_icon_behavior_argv_cache_key_and_rust_car_routing() {
         ios_comp_opts.extra_flags
     );
 
+    // `COMPRESS_PNG_FILES = NO` on iOS omits `--compress-pngs`, routes to Apple `actool`, and
+    // isolates the CAS key, while default iOS (`YES`) passes `--compress-pngs` and stays on
+    // `rust-car`. Conversely on macOS, default (`NO`) omits `--compress-pngs` (`rust-car`), while
+    // explicit `COMPRESS_PNG_FILES = YES` emits `--compress-pngs` (`actool`).
+    let ios_png_no_target =
+        minimal_app_target(BTreeMap::from([("COMPRESS_PNG_FILES".into(), "NO".into())]));
+    let ios_png_no_opts = resolve_target_actool_icon_options(
+        &ios_png_no_target,
+        &icon_cats,
+        ApplePlatform::IosSimulator,
+    );
+    assert_eq!(ios_png_no_opts.compress_pngs, Some(false));
+    assert!(ios_png_no_opts.extra_flags.is_empty());
+    let ios_png_no_argv = build_actool_compile_args_for_options(
+        &icon_req,
+        ios_sim,
+        &stage_out,
+        &stage_partial,
+        &ios_png_no_opts,
+    );
+    assert!(
+        !ios_png_no_argv.iter().any(|a| a == "--compress-pngs"),
+        "COMPRESS_PNG_FILES=NO on iOS must omit --compress-pngs: {ios_png_no_argv:?}"
+    );
+    let (ios_png_no_key, ios_png_no_backend) =
+        compute_effective_actool_cas_key(&icon_req, &ios_png_no_opts, ios_sim, "27B52", None)
+            .unwrap();
+    assert_eq!(ios_png_no_backend, "actool");
+    assert_ne!(ios_png_no_key, default_key);
+
+    let mac_sdk = xcloom_core::config::SdkTarget::from_platform(ApplePlatform::MacOs);
+    let mac_default_target = minimal_app_target(BTreeMap::new());
+    let mac_default_opts =
+        resolve_target_actool_icon_options(&mac_default_target, &icon_cats, ApplePlatform::MacOs);
+    assert_eq!(mac_default_opts.compress_pngs, Some(false));
+    let (mac_default_key, mac_default_backend) =
+        compute_effective_actool_cas_key(&icon_req, &mac_default_opts, mac_sdk, "27B52", None)
+            .unwrap();
+    assert_eq!(mac_default_backend, "rust-car");
+    let mac_png_yes_target = minimal_app_target(BTreeMap::from([(
+        "COMPRESS_PNG_FILES".into(),
+        "YES".into(),
+    )]));
+    let mac_png_yes_opts =
+        resolve_target_actool_icon_options(&mac_png_yes_target, &icon_cats, ApplePlatform::MacOs);
+    assert_eq!(mac_png_yes_opts.compress_pngs, Some(true));
+    let mac_png_yes_argv = build_actool_compile_args_for_options(
+        &icon_req,
+        mac_sdk,
+        &stage_out,
+        &stage_partial,
+        &mac_png_yes_opts,
+    );
+    assert!(
+        mac_png_yes_argv.iter().any(|a| a == "--compress-pngs"),
+        "COMPRESS_PNG_FILES=YES on macOS must emit --compress-pngs: {mac_png_yes_argv:?}"
+    );
+    let (mac_png_yes_key, mac_png_yes_backend) =
+        compute_effective_actool_cas_key(&icon_req, &mac_png_yes_opts, mac_sdk, "27B52", None)
+            .unwrap();
+    assert_eq!(mac_png_yes_backend, "actool");
+    assert_ne!(mac_png_yes_key, mac_default_key);
+
     // Source-level invariant: every target-owned actool compile site uses the canonical
-    // `compile_target_xcassets_actool_cached` helper (directly or via `compile_non_app_target_objects`
-    // in `watch.rs`) rather than calling raw `compile_xcassets_actool_cached` (which drops
+    // `compile_target_xcassets_actool_cached` helper (directly in `pbx_compile.rs` /
+    // `bundle/staging.rs`, or via the shared `pbx_compile` / `compile_non_app_target_objects`
+    // entrypoints) rather than calling raw `compile_xcassets_actool_cached` (which drops
     // alternate icons, complications, and standalone_icon_behavior).
     let direct_macos_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/direct_macos");
     for (rel, required_call) in [
-        ("app_build.rs", "compile_target_xcassets_actool_cached("),
-        ("non_app.rs", "compile_target_xcassets_actool_cached("),
+        ("pbx_compile.rs", "compile_target_xcassets_actool_cached("),
         (
             "bundle/staging.rs",
             "compile_target_xcassets_actool_cached(",
         ),
+        ("app_build/mod.rs", "compile_pbx_target_objects("),
+        ("non_app/mod.rs", "compile_pbx_target_objects("),
         (
             "spm_build/pbx_overlap.rs",
-            "compile_target_xcassets_actool_cached(",
+            "generate_pbx_asset_and_model_sources(",
         ),
         ("watch.rs", "compile_non_app_target_objects("),
-        ("tests_build.rs", "compile_target_xcassets_actool_cached("),
+        ("tests_build.rs", "generate_pbx_asset_and_model_sources("),
     ] {
         let src = fs::read_to_string(direct_macos_dir.join(rel))
             .unwrap_or_else(|e| panic!("reading {rel}: {e}"));
@@ -1293,4 +1370,53 @@ fn standalone_icon_behavior_argv_cache_key_and_rust_car_routing() {
             "{rel} must not bypass target icon options via compile_xcassets_actool_cached"
         );
     }
+}
+
+#[test]
+fn sync_bundle_info_plist_if_changed_honors_output_format_and_skips_unchanged() {
+    let td = tempfile::tempdir().unwrap();
+    let plist_path = td.path().join("Info.plist");
+    let mut dict = Dictionary::new();
+    dict.insert(
+        "CFBundleIdentifier".into(),
+        PlistValue::String("com.example.tests".into()),
+    );
+    let default_settings = BTreeMap::new();
+    let (h_bin, wrote1) = sync_bundle_info_plist_if_changed(
+        &plist_path,
+        &dict,
+        ApplePlatform::IosSimulator,
+        &default_settings,
+        "",
+    )
+    .unwrap();
+    assert!(wrote1);
+    assert!(fs::read(&plist_path).unwrap().starts_with(b"bplist00"));
+
+    // Identical hash + existing file skips rewriting.
+    let (h_bin2, wrote2) = sync_bundle_info_plist_if_changed(
+        &plist_path,
+        &dict,
+        ApplePlatform::IosSimulator,
+        &default_settings,
+        &h_bin,
+    )
+    .unwrap();
+    assert_eq!(h_bin, h_bin2);
+    assert!(!wrote2);
+
+    // Flipping INFOPLIST_OUTPUT_FORMAT to xml must change the hash and rewrite as XML.
+    let mut xml_settings = BTreeMap::new();
+    xml_settings.insert("INFOPLIST_OUTPUT_FORMAT".into(), "xml".into());
+    let (h_xml, wrote3) = sync_bundle_info_plist_if_changed(
+        &plist_path,
+        &dict,
+        ApplePlatform::IosSimulator,
+        &xml_settings,
+        &h_bin,
+    )
+    .unwrap();
+    assert_ne!(h_bin, h_xml);
+    assert!(wrote3);
+    assert!(fs::read(&plist_path).unwrap().starts_with(b"<?xml"));
 }

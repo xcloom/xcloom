@@ -1,6 +1,19 @@
+use super::action_plan::{
+    build_hot_frontend_common_args_pure, build_swift_frontend_emit_module_args_pure,
+    FileExistenceFact, HotFrontendCommonArgsSpec, SwiftEmitModuleArgSpec, SwiftSourceReader,
+};
 use super::hot_layout_binary::AcceptedPatchAbiOverlay;
-use super::*;
+use super::link::set_exec_permissions;
+use super::source_transform::prepare_hot_target_vfsoverlay;
+use super::swift_compile;
+use super::swift_compile::ensure_symlink;
+use super::toolchain::{
+    discover_macos_direct_frontend_plugin_args, set_path_mtime, MacosDirectToolchain,
+    NEXT_STAGE_SEQ,
+};
+use super::variant::{append_vfsoverlay_args, BuildVariant};
 use crate::pbxproj_build::{display_rel, finish_checked_output_limited, unique_cache_tmp_path};
+use crate::spm_graph::StatHashCache;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -596,7 +609,7 @@ pub(super) fn build_hot_target_entry(spec: DirectHotTargetBuildSpec<'_>) -> Dire
                 let (_, d) = sc.hash_file(&abs).ok()?;
                 Some((rel.clone(), hex::encode(d)))
             } else {
-                let h = SwiftSourceReader::sha256_hex(&abs).ok()?;
+                let h = SwiftSourceReader::sha256_file_hex(&abs).ok()?;
                 Some((rel.clone(), h))
             }
         })
@@ -718,7 +731,6 @@ fn make_requires_full_rebuild_result(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_hot_frontend_common_args(
     entry: &DirectHotTargetEntry,
     index: &DirectHotIndex,
@@ -1197,7 +1209,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
             && std::ptr::eq(matched_entry, *entry)
             && let Some(ref edited_abs) = explicit_file_opt
         {
-            let cur_hash = SwiftSourceReader::sha256_hex(edited_abs)?;
+            let cur_hash = SwiftSourceReader::sha256_file_hex(edited_abs)?;
             if seen_dirty_canon.insert(edited_abs.clone()) {
                 target_newly_discovered.push((new_rel.clone(), cur_hash.clone()));
                 target_dirty.push((new_rel.clone(), edited_abs.clone(), cur_hash));
@@ -1217,7 +1229,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
                     let added_abs = index.source_root.join(&nf);
                     let canon = fs::canonicalize(&added_abs).unwrap_or(added_abs);
                     if canon.is_file() && seen_dirty_canon.insert(canon.clone()) {
-                        let cur_hash = SwiftSourceReader::sha256_hex(&canon)?;
+                        let cur_hash = SwiftSourceReader::sha256_file_hex(&canon)?;
                         target_newly_discovered.push((nf.clone(), cur_hash.clone()));
                         target_dirty.push((nf, canon, cur_hash));
                     }
@@ -1230,7 +1242,7 @@ pub fn build_direct_hot_dylib(opts: &DirectHotPatchOptions) -> Result<DirectHotP
         for rel in &entry.swift_files_rel {
             let abs = index.source_root.join(rel);
             let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-            let cur_hash = SwiftSourceReader::sha256_hex(&canon)?;
+            let cur_hash = SwiftSourceReader::sha256_file_hex(&canon)?;
             let is_explicit = explicit_file_opt.as_deref() == Some(canon.as_path());
             let is_changed = match entry.file_hashes.get(rel) {
                 Some(prev_h) => prev_h != &cur_hash,

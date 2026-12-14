@@ -1,4 +1,5 @@
 use super::*;
+use xcloom_core::test_results::console::{self, ConsoleLine};
 
 // Swift Testing prints the comment passed to `#expect(..., "comment")` or
 // `Issue.record("comment")` on a `↳` line under the issue.

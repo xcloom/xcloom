@@ -5,12 +5,21 @@
 //! `-emit-dependencies-path` / `-emit-reference-dependencies-path`, optional AppIntents
 //! `-emit-const-values-path`, and immediate per-file `.o` CAS recording in one place.
 
-use super::*;
+use super::core_budget::pack_lpt_swift_batches;
+use super::perfile_cas::{record_swift_perfile_cas, SwiftPerFileEnv};
+use super::swift_compile::push_canonical_primary_file_inputs;
+use super::toolchain::{
+    cached_diag_sidecar_path, dedup_compiler_diagnostics, diagnostic_matches_source_rel,
+    parse_direct_compiler_warnings, perf_core_jobs, run_direct_tool_ctx_capture,
+    write_cached_sidecar_diagnostics,
+};
+use super::DirectBuildCtx;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
+use xcloom_core::cas_entry::PublishMeta;
 
 /// Parameters describing one parallel LPT `swift-frontend -c` codegen run.
 pub(super) struct SwiftFrontendBatchSpec<'a> {

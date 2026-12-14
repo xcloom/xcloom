@@ -26,11 +26,13 @@ pub use graph::{
 };
 pub use plugins::run_spm_build_tool_plugins_cached;
 pub use resolve::{
-    collect_and_reconcile_pbx_spm_seeds, collect_pbx_spm_seeds,
-    detect_same_process_duplicate_static_spm_product, pbx_spm_dep_pkg_hint,
-    reconcile_stale_pbx_spm_seeds, verify_pbx_spm_products_for_platform,
-    verify_standalone_spm_package_with_options, PbxSpmVerifyOptions, SpmProductCheckOutcome,
-    SpmProductSeeds, SpmProductStaticImageMap, StandaloneSpmVerifyOutcome,
+    cf_string_hash_utf16, collect_and_reconcile_pbx_spm_seeds, collect_pbx_spm_seeds,
+    compute_package_product_framework_name, pbx_spm_dep_pkg_hint, plan_spm_dynamic_promotions,
+    reconcile_stale_pbx_spm_seeds, sanitize_spm_bundle_id_component,
+    validate_dynamic_spm_unit_invariants, verify_pbx_spm_products_for_platform,
+    verify_standalone_spm_package_with_options, DynamicSpmUnitInvariantRow, DynamicSpmUnitKey,
+    PbxSpmVerifyOptions, PromotedDynamicSpmUnit, PromotionProductRef, SpmProductCheckOutcome,
+    SpmProductSeeds, SpmPromotionGraphView, SpmPromotionPlan, StandaloneSpmVerifyOutcome,
     StandaloneSpmVerifyRequest,
 };
 
@@ -44,9 +46,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
-const STAT_HASH_MAGIC_V1: &[u8; 8] = b"XLSH0001";
-const STAT_HASH_MAGIC_V2: &[u8; 8] = b"XLSH0002";
-const STAT_HASH_MAGIC_V3: &[u8; 8] = b"XLSH0003";
+use crate::local_stamp::LocalStamp;
+
+// Earlier rows lack device and change time. Rebuild their local index from source bytes.
+const STAT_HASH_MAGIC_V4: &[u8; 8] = b"XLSH0004";
 /// Bump whenever the `file_uses_appintents` heuristic changes so stale cached booleans are
 /// automatically ignored without discarding SHA-256 file hashes.
 const APPINTENTS_DETECTOR_VERSION: u8 = 1;
@@ -65,11 +68,7 @@ fn shard_index_for_path(path: &Path) -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StatHashEntry {
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: u32,
-    ino: u64,
-    dev: u64,
+    stamp: LocalStamp,
     sha256: [u8; 32],
     /// 0 = unknown, 1 = false (no AppIntents import/conformance), 2 = true.
     appintents: u8,
@@ -85,38 +84,54 @@ struct StatHashEntry {
 
 #[derive(Default)]
 struct StatShard {
+    #[cfg(test)]
+    reads: HashMap<PathBuf, usize>,
     entries: HashMap<PathBuf, StatHashEntry>,
     touched: HashMap<PathBuf, TouchedFileRecord>,
 }
 
-/// First observed `(len, mtime_sec, mtime_nsec, ino, sha256)` for a file hashed during a build.
-/// Used by build-receipt persistence to abort saving a receipt if an input changed mid-build.
+/// A receipt may only cover the inputs first observed by this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TouchedFileRecord {
-    pub(crate) len: u64,
-    pub(crate) mtime_sec: i64,
-    pub(crate) mtime_nsec: u32,
-    pub(crate) ino: u64,
+    pub(crate) stamp: LocalStamp,
     pub(crate) sha256: [u8; 32],
+}
+
+enum ImportProbe {
+    AppIntents(bool),
+    Testing(bool, Option<bool>),
+}
+
+impl StatHashEntry {
+    fn matches(&self, stamp: LocalStamp, allow_disk: bool) -> bool {
+        self.stamp == stamp
+            && stamp.reusable()
+            && (self.in_session || (allow_disk && stamp.mtime_sec < age_cutoff()))
+    }
+}
+
+fn age_cutoff() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    now.saturating_sub(2)
 }
 
 /// Per-build memoized git worktree status `(branch, head_sha, sorted_dirty_paths)`.
 pub(crate) type GitWorktreeStatusMemo = Option<(String, String, Vec<(String, String)>)>;
 
 /// Per-build memoized directory listing: `(watched_dir_stamps, sorted_rel_files)`.
-type DirFilesMemoEntry = (Vec<(PathBuf, i64, u32, u64)>, Vec<(String, PathBuf)>);
+type DirFilesMemoEntry = (Vec<(PathBuf, LocalStamp)>, Vec<(String, PathBuf)>);
 
 /// Per-build stat-validated memoized `hash_dir_headers` entry.
 struct DirHeadersMemoEntry {
-    watched_dirs: Vec<(PathBuf, i64, u32, u64)>,
-    watched_files: Vec<(PathBuf, u64, i64, u32, u64, u64)>,
+    watched_dirs: Vec<(PathBuf, LocalStamp)>,
+    watched_files: Vec<(PathBuf, LocalStamp)>,
     digest: [u8; 32],
 }
 
-/// Persistent `(len, mtime_sec, mtime_nsec, ino) -> sha256` stat-hash cache stored in compact
-/// binary form under `<cache_dir>/stat-hash-v1.bin`. Eliminates redundant disk reads & SHA-256
-/// hashing of thousands of unchanged Swift/C/header/resource files across warm builds while
-/// remaining 100% sound on any content, size, timestamp, or inode mutation.
+/// Local metadata index for file digests. Only byte length and SHA-256 enter content keys.
 pub struct StatHashCache {
     path: PathBuf,
     shards: [RwLock<StatShard>; STAT_CACHE_SHARDS],
@@ -169,6 +184,8 @@ impl StatHashCache {
                 entries.insert(k.clone(), cloned);
             }
             RwLock::new(StatShard {
+                #[cfg(test)]
+                reads: HashMap::new(),
                 entries,
                 touched: HashMap::new(),
             })
@@ -312,32 +329,19 @@ impl StatHashCache {
     /// Walk `dir` once per build (in parallel across top-level subdirectories such as `.imageset`s
     /// inside `.xcassets`), returning sorted `(rel_under_dir, abs_path)` file pairs with symlink
     /// cycle protection matching `collect_dir_files_sorted`. Memoized hits validate every watched
-    /// directory's `(mtime_sec, mtime_nsec, ino)` with a 2-second age guard so same-second
-    /// directory mutations are always observed immediately.
+    /// directory's local stamp with a 2-second age guard.
     pub(crate) fn get_or_collect_dir_files(&self, dir: &Path) -> Result<Vec<(String, PathBuf)>> {
         use rayon::prelude::*;
         use std::collections::BTreeSet;
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let cutoff = now_sec.saturating_sub(2);
-        let stat_dir = |d: &Path| -> Option<(i64, u32, u64)> {
-            let meta = fs::metadata(d).ok()?;
-            if !meta.is_dir() {
-                return None;
-            }
-            let (_, ms, mns, ino, _) = extract_stat_stamp(&meta);
-            Some((ms, mns, ino))
-        };
+        let cutoff = age_cutoff();
         if let Ok(g) = self.dir_files_memo.read()
             && let Some((watched, files)) = g.get(dir)
         {
             let fresh = !watched.is_empty()
-                && watched.par_iter().all(|(wd, ms, mns, ino)| {
-                    stat_dir(wd).is_some_and(|(cms, cmns, cino)| {
-                        cms < cutoff && cms == *ms && cmns == *mns && cino == *ino
-                    })
+                && watched.par_iter().all(|(wd, stamp)| {
+                    stamp.reusable()
+                        && stamp.mtime_sec < cutoff
+                        && LocalStamp::dir(wd) == Some(*stamp)
                 });
             if fresh {
                 return Ok(files.clone());
@@ -350,14 +354,13 @@ impl StatHashCache {
             depth: usize,
             ancestors: &mut BTreeSet<PathBuf>,
             out: &mut Vec<(String, PathBuf)>,
-            watched: &mut Vec<(PathBuf, i64, u32, u64)>,
+            watched: &mut Vec<(PathBuf, LocalStamp)>,
         ) {
             if depth >= MAX_DEPTH || !d.is_dir() {
                 return;
             }
             if let Ok(meta) = fs::metadata(d) {
-                let (_, ms, mns, ino, _) = extract_stat_stamp(&meta);
-                watched.push((d.to_path_buf(), ms, mns, ino));
+                watched.push((d.to_path_buf(), LocalStamp::new(&meta)));
             }
             let Ok(rd) = fs::read_dir(d) else {
                 return;
@@ -409,10 +412,10 @@ impl StatHashCache {
             }
         }
         let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let mut watched_dirs: Vec<(PathBuf, i64, u32, u64)> = Vec::new();
+        let mut watched_dirs: Vec<(PathBuf, LocalStamp)> = Vec::new();
         if dir.is_dir() {
-            if let Some((ms, mns, ino)) = stat_dir(dir) {
-                watched_dirs.push((dir.to_path_buf(), ms, mns, ino));
+            if let Some(stamp) = LocalStamp::dir(dir) {
+                watched_dirs.push((dir.to_path_buf(), stamp));
             }
             let root_canon = fs::canonicalize(dir).ok();
             let mut top_entries: Vec<(String, PathBuf)> = Vec::new();
@@ -486,78 +489,50 @@ impl StatHashCache {
         let path = cache_dir.join("stat-hash-v1.bin");
         let mut shard_maps: [StatShard; STAT_CACHE_SHARDS] =
             std::array::from_fn(|_| StatShard::default());
-        if let Ok(bytes) = fs::read(&path) {
-            let (version, keep_appintents, header_len) =
-                if bytes.len() >= 13 && &bytes[0..8] == STAT_HASH_MAGIC_V3 {
-                    let det_ver = bytes[8];
-                    (3u8, det_ver == APPINTENTS_DETECTOR_VERSION, 13usize)
-                } else if bytes.len() >= 12 && &bytes[0..8] == STAT_HASH_MAGIC_V2 {
-                    (2u8, false, 12usize)
-                } else if bytes.len() >= 12 && &bytes[0..8] == STAT_HASH_MAGIC_V1 {
-                    (1u8, false, 12usize)
-                } else {
-                    (0u8, false, 0usize)
+        if let Ok(bytes) = fs::read(&path)
+            && bytes.len() >= 13
+            && bytes.starts_with(STAT_HASH_MAGIC_V4)
+        {
+            let keep_appintents = bytes[8] == APPINTENTS_DETECTOR_VERSION;
+            let count = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+            for shard in &mut shard_maps {
+                shard
+                    .entries
+                    .reserve((count.min(200_000) / STAT_CACHE_SHARDS).max(16));
+            }
+            let mut data = &bytes[13..];
+            for _ in 0..count {
+                let Some(len) = data.split_off(..4) else {
+                    break;
                 };
-            if version != 0 {
-                let count_off = header_len - 4;
-                let count =
-                    u32::from_le_bytes(bytes[count_off..header_len].try_into().unwrap()) as usize;
-                let per_shard_hint = (count.min(200_000) / STAT_CACHE_SHARDS).max(16);
-                for s in &mut shard_maps {
-                    s.entries.reserve(per_shard_hint);
-                }
-                let rec_tail = if version >= 2 { 61usize } else { 60usize };
-                let mut pos = header_len;
-                for _ in 0..count {
-                    let Some(len_end) = pos.checked_add(4) else {
-                        break;
-                    };
-                    if len_end > bytes.len() {
-                        break;
-                    }
-                    let plen = u32::from_le_bytes(bytes[pos..len_end].try_into().unwrap()) as usize;
-                    pos = len_end;
-                    let Some(path_end) = pos.checked_add(plen) else {
-                        break;
-                    };
-                    let Some(rec_end) = path_end.checked_add(rec_tail) else {
-                        break;
-                    };
-                    if rec_end > bytes.len() {
-                        break;
-                    }
-                    let pbytes = &bytes[pos..path_end];
-                    pos = path_end;
-                    let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-                    let mtime_sec =
-                        i64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
-                    let mtime_nsec =
-                        u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
-                    let ino = u64::from_le_bytes(bytes[pos + 20..pos + 28].try_into().unwrap());
-                    let mut sha256 = [0u8; 32];
-                    sha256.copy_from_slice(&bytes[pos + 28..pos + 60]);
-                    let appintents = if keep_appintents { bytes[pos + 60] } else { 0 };
-                    pos = rec_end;
-                    if let Ok(pstr) = std::str::from_utf8(pbytes) {
-                        let pb = PathBuf::from(pstr);
-                        let sidx = shard_index_for_path(&pb);
-                        shard_maps[sidx].entries.insert(
-                            pb,
-                            StatHashEntry {
-                                len,
-                                mtime_sec,
-                                mtime_nsec,
-                                ino,
-                                dev: 0,
-                                sha256,
-                                appintents,
-                                testing_imports: 0,
-                                in_session: false,
-                                touched_in_session: false,
-                            },
-                        );
-                    }
-                }
+                let plen = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+                let Some(path_bytes) = data.split_off(..plen) else {
+                    break;
+                };
+                let Some(stamp) = LocalStamp::read(&mut data) else {
+                    break;
+                };
+                let Some(hash) = data.split_off(..32) else {
+                    break;
+                };
+                let Some(flag) = data.split_off_first() else {
+                    break;
+                };
+                let Ok(path) = std::str::from_utf8(path_bytes) else {
+                    continue;
+                };
+                let path = PathBuf::from(path);
+                shard_maps[shard_index_for_path(&path)].entries.insert(
+                    path,
+                    StatHashEntry {
+                        stamp,
+                        sha256: hash.try_into().unwrap(),
+                        appintents: if keep_appintents { *flag } else { 0 },
+                        testing_imports: 0,
+                        in_session: false,
+                        touched_in_session: false,
+                    },
+                );
             }
         }
         let shards = shard_maps.map(RwLock::new);
@@ -572,62 +547,60 @@ impl StatHashCache {
         }
     }
 
+    fn record_shard_hit_touched(
+        shard: &RwLock<StatShard>,
+        path: &Path,
+        stamp: LocalStamp,
+        sha256: [u8; 32],
+    ) {
+        let mut wg = shard.write().unwrap();
+        wg.touched
+            .entry(path.to_path_buf())
+            .or_insert(TouchedFileRecord { stamp, sha256 });
+        if let Some(entry) = wg.entries.get_mut(path) {
+            entry.touched_in_session = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_count(&self, path: &Path) -> usize {
+        self.shards[shard_index_for_path(path)]
+            .read()
+            .unwrap()
+            .reads
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn read_input(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        #[cfg(test)]
+        {
+            let mut shard = self.shards[shard_index_for_path(path)].write().unwrap();
+            *shard.reads.entry(path.to_path_buf()).or_default() += 1;
+        }
+        fs::read(path)
+    }
+
     pub fn hash_file(&self, path: &Path) -> Result<(u64, [u8; 32])> {
         let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-        let (len, mtime_sec, mtime_nsec, ino, dev) = extract_stat_stamp(&meta);
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        // Disk-loaded entries keep the 2-second mtime guard against external same-second edits
-        // between builds; entries computed during the current immutable build pass (`in_session`)
-        // match unconditionally on `(len, mtime_sec, mtime_nsec, ino, dev)`.
-        let mtime_aged = mtime_sec < now_sec.saturating_sub(2);
+        let stamp = LocalStamp::new(&meta);
         let shard = &self.shards[shard_index_for_path(path)];
         {
             let guard = shard.read().unwrap();
-            if let Some(e) = guard.entries.get(path) {
-                let matched = if e.in_session {
-                    e.len == len
-                        && e.mtime_sec == mtime_sec
-                        && e.mtime_nsec == mtime_nsec
-                        && e.ino == ino
-                        && e.dev == dev
-                } else {
-                    mtime_aged
-                        && e.len == len
-                        && e.mtime_sec == mtime_sec
-                        && e.mtime_nsec == mtime_nsec
-                        && e.ino == ino
-                };
-                if matched {
-                    let sha256 = e.sha256;
-                    if e.touched_in_session {
-                        return Ok((len, sha256));
-                    }
+            if let Some(e) = guard.entries.get(path).filter(|e| e.matches(stamp, true)) {
+                let sha256 = e.sha256;
+                if !e.touched_in_session {
                     drop(guard);
-                    let mut wg = shard.write().unwrap();
-                    wg.touched
-                        .entry(path.to_path_buf())
-                        .or_insert(TouchedFileRecord {
-                            len,
-                            mtime_sec,
-                            mtime_nsec,
-                            ino,
-                            sha256,
-                        });
-                    if let Some(entry) = wg.entries.get_mut(path) {
-                        entry.touched_in_session = true;
-                        if !entry.in_session {
-                            entry.dev = dev;
-                        }
-                    }
-                    return Ok((len, sha256));
+                    Self::record_shard_hit_touched(shard, path, stamp, sha256);
                 }
+                return Ok((stamp.len, sha256));
             }
         }
-        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(self.record_hashed_bytes(path, (len, mtime_sec, mtime_nsec, ino, dev), &bytes))
+        let bytes = self
+            .read_input(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(self.record_hashed_bytes(path, stamp, &bytes, None))
     }
 
     /// Record a file already read from `meta`'s open descriptor into both `entries` and `touched`
@@ -638,46 +611,48 @@ impl StatHashCache {
         meta: &fs::Metadata,
         bytes: &[u8],
     ) -> [u8; 32] {
-        let stamp = extract_stat_stamp(meta);
-        self.record_hashed_bytes(path, stamp, bytes).1
+        self.record_hashed_bytes(path, LocalStamp::new(meta), bytes, None)
+            .1
     }
 
     fn record_hashed_bytes(
         &self,
         path: &Path,
-        (len, mtime_sec, mtime_nsec, ino, dev): (u64, i64, u32, u64, u64),
+        stamp: LocalStamp,
         bytes: &[u8],
+        probe: Option<ImportProbe>,
     ) -> (u64, [u8; 32]) {
         let sha256: [u8; 32] = Sha256::digest(bytes).into();
         let actual_len = bytes.len() as u64;
-        if actual_len == len {
-            let rec = TouchedFileRecord {
-                len,
-                mtime_sec,
-                mtime_nsec,
-                ino,
-                sha256,
-            };
+        if actual_len == stamp.len {
             let shard = &self.shards[shard_index_for_path(path)];
             let mut wg = shard.write().unwrap();
-            wg.touched.entry(path.to_path_buf()).or_insert(rec);
-            let (prev_ai, prev_ti) = wg
+            wg.touched
+                .entry(path.to_path_buf())
+                .or_insert(TouchedFileRecord { stamp, sha256 });
+            let (mut appintents, mut testing_imports) = wg
                 .entries
                 .get(path)
                 .filter(|e| e.sha256 == sha256)
                 .map(|e| (e.appintents, e.testing_imports))
                 .unwrap_or((0, 0));
+            match probe {
+                Some(ImportProbe::AppIntents(value)) => appintents = 1 + u8::from(value),
+                Some(ImportProbe::Testing(value, intents)) => {
+                    testing_imports = 1 + u8::from(value);
+                    if let Some(found) = intents {
+                        appintents = 1 + u8::from(found);
+                    }
+                }
+                None => {}
+            }
             wg.entries.insert(
                 path.to_path_buf(),
                 StatHashEntry {
-                    len,
-                    mtime_sec,
-                    mtime_nsec,
-                    ino,
-                    dev,
+                    stamp,
                     sha256,
-                    appintents: prev_ai,
-                    testing_imports: prev_ti,
+                    appintents,
+                    testing_imports,
                     in_session: true,
                     touched_in_session: true,
                 },
@@ -689,192 +664,74 @@ impl StatHashCache {
         (actual_len, sha256)
     }
 
+    fn file_cached_bool_probe<F: FnOnce(&[u8]) -> bool>(
+        &self,
+        path: &Path,
+        is_appintents: bool,
+        detector: F,
+        scan_intents: Option<fn(&[u8]) -> bool>,
+    ) -> bool {
+        let Some(stamp) = LocalStamp::file(path) else {
+            return false;
+        };
+        let shard = &self.shards[shard_index_for_path(path)];
+        {
+            let guard = shard.read().unwrap();
+            if let Some(e) = guard
+                .entries
+                .get(path)
+                .filter(|e| e.matches(stamp, is_appintents))
+            {
+                let flag = if is_appintents {
+                    e.appintents
+                } else {
+                    e.testing_imports
+                };
+                if flag != 0 {
+                    let sha256 = e.sha256;
+                    if !e.touched_in_session {
+                        drop(guard);
+                        Self::record_shard_hit_touched(shard, path, stamp, sha256);
+                    }
+                    return flag == 2;
+                }
+            }
+        }
+        let Ok(bytes) = self.read_input(path) else {
+            return false;
+        };
+        let uses = detector(&bytes);
+        let probe = if is_appintents {
+            ImportProbe::AppIntents(uses)
+        } else {
+            ImportProbe::Testing(uses, scan_intents.map(|scan| scan(&bytes)))
+        };
+        self.record_hashed_bytes(path, stamp, &bytes, Some(probe));
+        uses
+    }
+
     /// Stat-validated AppIntents import/conformance check backed by `StatHashCache`.
     /// Eliminates redundant disk reads of thousands of unchanged `.swift` files on warm/incremental
     /// builds while honoring the same 2-second mtime guard for disk entries and in-session caching.
     pub fn file_uses_appintents<F: FnOnce(&[u8]) -> bool>(&self, path: &Path, detector: F) -> bool {
-        let Ok(meta) = fs::metadata(path) else {
-            return false;
-        };
-        let (len, mtime_sec, mtime_nsec, ino, dev) = extract_stat_stamp(&meta);
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let mtime_aged = mtime_sec < now_sec.saturating_sub(2);
-        let shard = &self.shards[shard_index_for_path(path)];
-        {
-            let guard = shard.read().unwrap();
-            if let Some(e) = guard.entries.get(path) {
-                let matched = e.appintents != 0
-                    && if e.in_session {
-                        e.len == len
-                            && e.mtime_sec == mtime_sec
-                            && e.mtime_nsec == mtime_nsec
-                            && e.ino == ino
-                            && e.dev == dev
-                    } else {
-                        mtime_aged
-                            && e.len == len
-                            && e.mtime_sec == mtime_sec
-                            && e.mtime_nsec == mtime_nsec
-                            && e.ino == ino
-                    };
-                if matched {
-                    let uses = e.appintents == 2;
-                    let sha256 = e.sha256;
-                    if e.touched_in_session {
-                        return uses;
-                    }
-                    drop(guard);
-                    let mut wg = shard.write().unwrap();
-                    wg.touched
-                        .entry(path.to_path_buf())
-                        .or_insert(TouchedFileRecord {
-                            len,
-                            mtime_sec,
-                            mtime_nsec,
-                            ino,
-                            sha256,
-                        });
-                    if let Some(entry) = wg.entries.get_mut(path) {
-                        entry.touched_in_session = true;
-                        if !entry.in_session {
-                            entry.dev = dev;
-                        }
-                    }
-                    return uses;
-                }
-            }
-        }
-        let Ok(bytes) = fs::read(path) else {
-            return false;
-        };
-        let uses = detector(&bytes);
-        let actual_len = bytes.len() as u64;
-        if actual_len == len {
-            let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-            let rec = TouchedFileRecord {
-                len,
-                mtime_sec,
-                mtime_nsec,
-                ino,
-                sha256,
-            };
-            let mut wg = shard.write().unwrap();
-            wg.touched.entry(path.to_path_buf()).or_insert(rec);
-            let prev_ti = wg
-                .entries
-                .get(path)
-                .filter(|e| e.sha256 == sha256)
-                .map(|e| e.testing_imports)
-                .unwrap_or(0);
-            wg.entries.insert(
-                path.to_path_buf(),
-                StatHashEntry {
-                    len,
-                    mtime_sec,
-                    mtime_nsec,
-                    ino,
-                    dev,
-                    sha256,
-                    appintents: if uses { 2 } else { 1 },
-                    testing_imports: prev_ti,
-                    in_session: true,
-                    touched_in_session: true,
-                },
-            );
-            self.dirty.store(true, Ordering::Relaxed);
-        } else {
-            self.toctou_detected.store(true, Ordering::Relaxed);
-        }
-        uses
+        self.file_cached_bool_probe(path, true, detector, None)
     }
 
     /// Sharded stat-validated check for whether a source file imports `Testing` / `XCTest`.
     /// On miss, hashes the file in the same single `fs::read` so subsequent `hash_file` calls
     /// hit the in-session cache with zero redundant disk reads.
     pub fn file_imports_testing<F: FnOnce(&[u8]) -> bool>(&self, path: &Path, detector: F) -> bool {
-        let Ok(meta) = fs::metadata(path) else {
-            return false;
-        };
-        let (len, mtime_sec, mtime_nsec, ino, dev) = extract_stat_stamp(&meta);
-        let shard = &self.shards[shard_index_for_path(path)];
-        {
-            let guard = shard.read().unwrap();
-            if let Some(e) = guard.entries.get(path)
-                && e.in_session
-                && e.testing_imports != 0
-                && e.len == len
-                && e.mtime_sec == mtime_sec
-                && e.mtime_nsec == mtime_nsec
-                && e.ino == ino
-                && e.dev == dev
-            {
-                let uses = e.testing_imports == 2;
-                let sha256 = e.sha256;
-                if e.touched_in_session {
-                    return uses;
-                }
-                drop(guard);
-                let mut wg = shard.write().unwrap();
-                wg.touched
-                    .entry(path.to_path_buf())
-                    .or_insert(TouchedFileRecord {
-                        len,
-                        mtime_sec,
-                        mtime_nsec,
-                        ino,
-                        sha256,
-                    });
-                if let Some(entry) = wg.entries.get_mut(path) {
-                    entry.touched_in_session = true;
-                }
-                return uses;
-            }
-        }
-        let Ok(bytes) = fs::read(path) else {
-            return false;
-        };
-        let uses = detector(&bytes);
-        let actual_len = bytes.len() as u64;
-        if actual_len == len {
-            let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-            let rec = TouchedFileRecord {
-                len,
-                mtime_sec,
-                mtime_nsec,
-                ino,
-                sha256,
-            };
-            let mut wg = shard.write().unwrap();
-            wg.touched.entry(path.to_path_buf()).or_insert(rec);
-            let prev_ai = wg
-                .entries
-                .get(path)
-                .filter(|e| e.sha256 == sha256)
-                .map(|e| e.appintents)
-                .unwrap_or(0);
-            wg.entries.insert(
-                path.to_path_buf(),
-                StatHashEntry {
-                    len,
-                    mtime_sec,
-                    mtime_nsec,
-                    ino,
-                    dev,
-                    sha256,
-                    appintents: prev_ai,
-                    testing_imports: if uses { 2 } else { 1 },
-                    in_session: true,
-                    touched_in_session: true,
-                },
-            );
-            self.dirty.store(true, Ordering::Relaxed);
-        } else {
-            self.toctou_detected.store(true, Ordering::Relaxed);
-        }
-        uses
+        self.file_cached_bool_probe(path, false, detector, None)
+    }
+
+    /// SwiftPM consults both imports before hashing its target. Share the same source bytes.
+    pub(crate) fn swift_imports_testing(
+        &self,
+        path: &Path,
+        detector: impl FnOnce(&[u8]) -> bool,
+        scan_intents: fn(&[u8]) -> bool,
+    ) -> bool {
+        self.file_cached_bool_probe(path, false, detector, Some(scan_intents))
     }
 
     /// Return all cached file paths that sit beneath any of `roots` (used to include transitive
@@ -910,34 +767,18 @@ impl StatHashCache {
             && let Some(entry) = g.get(key)
         {
             let dirs_ok = !entry.watched_dirs.is_empty()
-                && entry.watched_dirs.iter().all(|(d, ms, mns, ino)| {
-                    fs::metadata(d).ok().is_some_and(|m| {
-                        if !m.is_dir() {
-                            return false;
-                        }
-                        let (_, cms, cmns, cino, _) = extract_stat_stamp(&m);
-                        cms == *ms && cmns == *mns && cino == *ino
-                    })
-                });
+                && entry
+                    .watched_dirs
+                    .iter()
+                    .all(|(d, stamp)| stamp.reusable() && LocalStamp::dir(d) == Some(*stamp));
             if dirs_ok {
+                let unchanged = |(p, stamp): &(PathBuf, LocalStamp)| {
+                    stamp.reusable() && LocalStamp::file(p) == Some(*stamp)
+                };
                 let files_ok = if entry.watched_files.len() >= 64 {
-                    entry
-                        .watched_files
-                        .par_iter()
-                        .all(|(p, len, ms, mns, ino, dev)| {
-                            fs::metadata(p).ok().is_some_and(|m| {
-                                extract_stat_stamp(&m) == (*len, *ms, *mns, *ino, *dev)
-                            })
-                        })
+                    entry.watched_files.par_iter().all(unchanged)
                 } else {
-                    entry
-                        .watched_files
-                        .iter()
-                        .all(|(p, len, ms, mns, ino, dev)| {
-                            fs::metadata(p).ok().is_some_and(|m| {
-                                extract_stat_stamp(&m) == (*len, *ms, *mns, *ino, *dev)
-                            })
-                        })
+                    entry.watched_files.iter().all(unchanged)
                 };
                 if files_ok {
                     return entry.digest;
@@ -945,23 +786,22 @@ impl StatHashCache {
             }
         }
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        let mut watched_dirs: Vec<(PathBuf, i64, u32, u64)> = Vec::new();
+        let mut watched_dirs: Vec<(PathBuf, LocalStamp)> = Vec::new();
         collect_header_files_for_hash(dir, dir, &mut entries, &mut watched_dirs);
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut watched_files: Vec<(PathBuf, u64, i64, u32, u64, u64)> =
-            Vec::with_capacity(entries.len());
+        let mut watched_files: Vec<(PathBuf, LocalStamp)> = Vec::with_capacity(entries.len());
         let mut all_tracked = true;
         let mut h = Sha256::new();
         for (rel, p) in entries {
             h.update(rel.as_bytes());
             h.update(b"\0");
             if let Ok(meta) = fs::metadata(&p) {
-                let (slen, ms, mns, ino, dev) = extract_stat_stamp(&meta);
+                let stamp = LocalStamp::new(&meta);
                 if let Ok((len, d)) = self.hash_file(&p) {
                     h.update(len.to_le_bytes());
                     h.update(d);
-                    if len == slen {
-                        watched_files.push((p, len, ms, mns, ino, dev));
+                    if len == stamp.len {
+                        watched_files.push((p, stamp));
                     } else {
                         all_tracked = false;
                     }
@@ -998,35 +838,29 @@ impl StatHashCache {
         if self.path.as_os_str().is_empty() || !self.dirty.swap(false, Ordering::AcqRel) {
             return;
         }
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let age_cutoff = now_sec.saturating_sub(2);
+        let age_cutoff = age_cutoff();
         let mut valid_entries: Vec<(String, StatHashEntry)> = Vec::new();
         for shard in &self.shards {
             let guard = shard.read().unwrap();
             for (p, e) in &guard.entries {
                 // Only persist entries whose mtime is aged past the 2-second safety window.
-                if e.mtime_sec < age_cutoff
+                if e.stamp.reusable()
+                    && e.stamp.mtime_sec < age_cutoff
                     && let Some(s) = p.to_str()
                 {
                     valid_entries.push((s.to_string(), *e));
                 }
             }
         }
-        let mut buf = Vec::with_capacity(13 + valid_entries.len() * 141);
-        buf.extend_from_slice(STAT_HASH_MAGIC_V3);
+        let mut buf = Vec::with_capacity(13 + valid_entries.len() * 165);
+        buf.extend_from_slice(STAT_HASH_MAGIC_V4);
         buf.push(APPINTENTS_DETECTOR_VERSION);
         buf.extend_from_slice(&(valid_entries.len() as u32).to_le_bytes());
         for (pstr, e) in &valid_entries {
             let pb = pstr.as_bytes();
             buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
             buf.extend_from_slice(pb);
-            buf.extend_from_slice(&e.len.to_le_bytes());
-            buf.extend_from_slice(&e.mtime_sec.to_le_bytes());
-            buf.extend_from_slice(&e.mtime_nsec.to_le_bytes());
-            buf.extend_from_slice(&e.ino.to_le_bytes());
+            buf.extend_from_slice(&e.stamp.bytes());
             buf.extend_from_slice(&e.sha256);
             buf.push(e.appintents);
         }
@@ -1044,7 +878,7 @@ impl StatHashCache {
     }
 
     #[cfg(test)]
-    fn entry_count(&self) -> usize {
+    pub(crate) fn entry_count(&self) -> usize {
         self.shards
             .iter()
             .map(|s| s.read().unwrap().entries.len())
@@ -1064,108 +898,17 @@ impl StatHashCache {
 }
 
 #[cfg(test)]
-mod stat_hash_v2_tests {
-    use super::*;
-    use std::time::{Duration, SystemTime};
-
-    fn backdate_mtime(p: &Path, secs_ago: u64) {
-        let ts = SystemTime::now()
-            .checked_sub(Duration::from_secs(secs_ago))
-            .unwrap();
-        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
-        f.set_modified(ts).unwrap();
-    }
-
-    #[test]
-    fn stat_hash_cache_v2_persists_appintents_and_invalidates_on_edit() {
-        let td = tempfile::tempdir().unwrap();
-        let cache_dir = td.path().join("cache");
-        fs::create_dir_all(&cache_dir).unwrap();
-        let a = td.path().join("A.swift");
-        let b = td.path().join("B.swift");
-        fs::write(&a, "import Foundation\nstruct Plain {}\n").unwrap();
-        fs::write(&b, "import AppIntents\nstruct MyIntent: AppIntent {}\n").unwrap();
-        backdate_mtime(&a, 10);
-        backdate_mtime(&b, 10);
-
-        let detector = |bytes: &[u8]| {
-            std::str::from_utf8(bytes)
-                .map(|s| s.contains("AppIntents"))
-                .unwrap_or(false)
-        };
-
-        let sc1 = StatHashCache::load(&cache_dir);
-        assert!(!sc1.file_uses_appintents(&a, detector));
-        assert!(sc1.file_uses_appintents(&b, detector));
-        sc1.hash_file(&a).unwrap();
-        assert!(sc1.snapshot_touched_paths().contains(&a));
-        sc1.save_if_dirty();
-
-        let raw = fs::read(cache_dir.join("stat-hash-v1.bin")).unwrap();
-        assert!(raw.starts_with(STAT_HASH_MAGIC_V3));
-        assert_eq!(raw[8], APPINTENTS_DETECTOR_VERSION);
-
-        let sc2 = StatHashCache::load(&cache_dir);
-        assert_eq!(sc2.entry_count(), 2);
-        assert!(sc2.file_uses_appintents(&b, detector));
-        // Overwrite A.swift in the same second with AppIntents -> must invalidate immediately!
-        fs::write(&a, "import AppIntents\nstruct NowIntent {}\n").unwrap();
-        assert!(sc2.file_uses_appintents(&a, detector));
-
-        // Mismatched detector version must reset appintents flags to 0 while keeping SHA-256.
-        let mut stale_det = raw.clone();
-        stale_det[8] = APPINTENTS_DETECTOR_VERSION.wrapping_add(1);
-        fs::write(cache_dir.join("stat-hash-v1.bin"), &stale_det).unwrap();
-        let sc3 = StatHashCache::load(&cache_dir);
-        assert_eq!(sc3.entry_count(), 2);
-        assert!(sc3.all_entries_appintents_zero());
-
-        // Corrupt entry with `plen = u32::MAX` must bail safely without integer overflow.
-        let mut corrupt = Vec::new();
-        corrupt.extend_from_slice(STAT_HASH_MAGIC_V3);
-        corrupt.push(APPINTENTS_DETECTOR_VERSION);
-        corrupt.extend_from_slice(&1u32.to_le_bytes());
-        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
-        fs::write(cache_dir.join("stat-hash-v1.bin"), &corrupt).unwrap();
-        let sc4 = StatHashCache::load(&cache_dir);
-        assert_eq!(sc4.entry_count(), 0);
-    }
-}
-
-fn extract_stat_stamp(meta: &fs::Metadata) -> (u64, i64, u32, u64, u64) {
-    let len = meta.len();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (
-            len,
-            meta.mtime(),
-            meta.mtime_nsec() as u32,
-            meta.ino(),
-            meta.dev(),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        (len, sec, nsec, 0, 0)
-    }
-}
+#[path = "stat_hash_v2_tests.rs"]
+mod stat_hash_v2_tests;
 
 fn collect_header_files_for_hash(
     root: &Path,
     cur: &Path,
     out: &mut Vec<(String, PathBuf)>,
-    watched_dirs: &mut Vec<(PathBuf, i64, u32, u64)>,
+    watched_dirs: &mut Vec<(PathBuf, LocalStamp)>,
 ) {
     if let Ok(meta) = fs::metadata(cur) {
-        let (_, ms, mns, ino, _) = extract_stat_stamp(&meta);
-        watched_dirs.push((cur.to_path_buf(), ms, mns, ino));
+        watched_dirs.push((cur.to_path_buf(), LocalStamp::new(&meta)));
     }
     let Ok(rd) = fs::read_dir(cur) else {
         return;
@@ -1323,6 +1066,10 @@ pub struct FullSpmGraph {
     /// Per-target product dependencies that resolve to explicit `type: .dynamic` library products:
     /// `target_key -> [(pkg_identity_lower, product_name)]`.
     pub target_dynamic_product_deps: BTreeMap<String, Vec<(String, String)>>,
+    /// All resolved per-target library product dependencies (regardless of `.automatic`,
+    /// `.static`, or `.dynamic`): `target_key -> [(pkg_identity_lower, product_name)]`.
+    /// Used by diamond promotion planning and dynamic framework boundary cutting.
+    pub target_product_deps: BTreeMap<String, Vec<(String, String)>>,
     /// Target keys whose manifest declared a non-empty `resources: [...]` array (even when every
     /// declared entry is a `.docc` catalog skipped at runtime), matching SwiftPM/Xcode emitting an
     /// empty `<Package>_<Target>.bundle`.

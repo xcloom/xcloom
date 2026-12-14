@@ -3,9 +3,9 @@
 //! and MCP `xcloom_sim` `ui`.
 
 use crate::boot::resolve_target_device;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use xcloom_core::simctl_runner::SimctlCommand;
 
 /// Text sizes `simctl ui content_size` accepts, smallest first.
 pub const CONTENT_SIZES: [&str; 12] = [
@@ -91,42 +91,43 @@ pub fn parse_content_size(raw: &str) -> Result<&'static str> {
         })
 }
 
-/// `simctl ui` argument lists (after `xcrun`) needed to apply `settings` to `udid`.
-pub fn build_simctl_ui_args(udid: &str, settings: &SimUiSettings) -> Result<Vec<Vec<String>>> {
-    let cmd = |opt: &str, val: &str| {
-        vec![
-            "simctl".to_string(),
-            "ui".to_string(),
-            udid.to_string(),
-            opt.to_string(),
-            val.to_string(),
-        ]
-    };
+fn build_simctl_ui_commands(udid: &str, settings: &SimUiSettings) -> Result<Vec<SimctlCommand>> {
     let mut out = Vec::new();
     if let Some(a) = settings.appearance.as_deref() {
-        out.push(cmd("appearance", parse_appearance(a)?));
+        out.push(SimctlCommand::ui(
+            udid,
+            &["appearance", parse_appearance(a)?],
+        ));
     }
     if let Some(c) = settings.content_size.as_deref() {
-        out.push(cmd("content_size", parse_content_size(c)?));
+        out.push(SimctlCommand::ui(
+            udid,
+            &["content_size", parse_content_size(c)?],
+        ));
     }
     if let Some(on) = settings.increase_contrast {
-        out.push(cmd(
-            "increase_contrast",
-            if on { "enabled" } else { "disabled" },
+        out.push(SimctlCommand::ui(
+            udid,
+            &["increase_contrast", if on { "enabled" } else { "disabled" }],
         ));
     }
     Ok(out)
 }
 
-fn run_simctl(args: &[String]) -> Result<String> {
-    let out = Command::new("/usr/bin/xcrun")
-        .args(args)
-        .output()
-        .with_context(|| format!("running xcrun {}", args.join(" ")))?;
+/// `simctl ui` argument lists (after `xcrun`) needed to apply `settings` to `udid`.
+pub fn build_simctl_ui_args(udid: &str, settings: &SimUiSettings) -> Result<Vec<Vec<String>>> {
+    Ok(build_simctl_ui_commands(udid, settings)?
+        .into_iter()
+        .map(|cmd| cmd.argv_strings())
+        .collect())
+}
+
+fn run_simctl(cmd: &SimctlCommand) -> Result<String> {
+    let out = cmd.output()?;
     if !out.status.success() {
         bail!(
             "xcrun {} failed: {}",
-            args.join(" "),
+            cmd.argv_strings().join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -146,18 +147,11 @@ pub fn sim_set_ui(udid_or_name: &str, settings: &SimUiSettings) -> Result<SimUiR
         .iter()
         .any(|v| crate::device_state::ledger::needs_original(&dev.udid, v.field()))
         .then(|| sim_read_ui_best_effort(&dev.udid));
-    let args = build_simctl_ui_args(&dev.udid, settings)?;
-    for args in &args {
-        run_simctl(args)?;
+    let cmds = build_simctl_ui_commands(&dev.udid, settings)?;
+    for cmd in &cmds {
+        run_simctl(cmd)?;
     }
-    let get = |opt: &str| {
-        run_simctl(&[
-            "simctl".to_string(),
-            "ui".to_string(),
-            dev.udid.clone(),
-            opt.to_string(),
-        ])
-    };
+    let get = |opt: &str| run_simctl(&SimctlCommand::ui(&dev.udid, &[opt]));
     let report = SimUiReport {
         appearance: get("appearance")?,
         content_size: get("content_size")?,

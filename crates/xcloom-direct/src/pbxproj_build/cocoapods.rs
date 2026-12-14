@@ -64,7 +64,7 @@ fn parse_pod_name_and_version(raw: &str) -> (String, String) {
 /// `COCOAPODS:`.
 pub fn parse_podfile_lock_str(raw: &str) -> Result<ParsedPodfileLock> {
     let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let doc: serde_json::Value = xcloom_sim::yaml::from_yaml_str(clean)
+    let doc: serde_json::Value = xcloom_core::yaml::from_yaml_str(clean)
         .context("parsing Podfile.lock / Manifest.lock YAML")?;
     let Some(map) = doc.as_object() else {
         bail!("Podfile.lock root must be a YAML mapping");
@@ -371,21 +371,25 @@ impl VendoredPodsXcFrameworkIndex {
         }
     }
 
-    fn register(&mut self, pods_root: &Path, xcf_dir: &Path) {
-        if let Some(stem) = xcf_dir.file_stem().and_then(|s| s.to_str()) {
-            let low = stem.to_ascii_lowercase();
+    fn register_stem(&mut self, stem: &str, xcf_dir: &Path) {
+        let low = stem.to_ascii_lowercase();
+        self.by_name
+            .entry(low.clone())
+            .or_default()
+            .push(xcf_dir.to_path_buf());
+        if let Some(stripped) = low.strip_prefix("lib")
+            && !stripped.is_empty()
+        {
             self.by_name
-                .entry(low.clone())
+                .entry(stripped.to_string())
                 .or_default()
                 .push(xcf_dir.to_path_buf());
-            if let Some(stripped) = low.strip_prefix("lib")
-                && !stripped.is_empty()
-            {
-                self.by_name
-                    .entry(stripped.to_string())
-                    .or_default()
-                    .push(xcf_dir.to_path_buf());
-            }
+        }
+    }
+
+    fn register(&mut self, pods_root: &Path, xcf_dir: &Path) {
+        if let Some(stem) = xcf_dir.file_stem().and_then(|s| s.to_str()) {
+            self.register_stem(stem, xcf_dir);
         }
         if let Ok(rel) = xcf_dir.strip_prefix(pods_root)
             && let Some(first) = rel.components().next()
@@ -408,19 +412,7 @@ impl VendoredPodsXcFrameworkIndex {
                     .and_then(|v| v.as_string())
                     && let Some(stem) = Path::new(lib_path).file_stem().and_then(|s| s.to_str())
                 {
-                    let low = stem.to_ascii_lowercase();
-                    self.by_name
-                        .entry(low.clone())
-                        .or_default()
-                        .push(xcf_dir.to_path_buf());
-                    if let Some(stripped) = low.strip_prefix("lib")
-                        && !stripped.is_empty()
-                    {
-                        self.by_name
-                            .entry(stripped.to_string())
-                            .or_default()
-                            .push(xcf_dir.to_path_buf());
-                    }
+                    self.register_stem(stem, xcf_dir);
                 }
             }
         }

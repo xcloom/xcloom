@@ -1384,9 +1384,9 @@ pub fn complete_and_check_wwdr_chain(
 }
 
 #[cfg(test)]
-#[path = "der_cms_test.rs"]
+#[path = "der_cms_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "der_cms_legacy_test.rs"]
+#[path = "der_cms_legacy_tests.rs"]
 mod legacy_tests;

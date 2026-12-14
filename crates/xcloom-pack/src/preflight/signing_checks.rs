@@ -7,18 +7,14 @@ use std::path::Path;
 use xcloom_core::config::ExportMethod;
 use xcloom_core::macho::{
     decode_der_entitlements_to_plist, extract_macho_superblob_metadata, macho_file_build_versions,
-    verify_xml_and_der_entitlements_consistency, PLATFORM_IOSSIMULATOR, PLATFORM_TVOSSIMULATOR,
-    PLATFORM_WATCHOSSIMULATOR, PLATFORM_XROSSIMULATOR,
+    parse_macho_load_commands, verify_xml_and_der_entitlements_consistency,
+    CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE,
+    CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, FAT_CIGAM, FAT_CIGAM_64, FAT_MAGIC, FAT_MAGIC_64,
+    LC_CODE_SIGNATURE, MH_CIGAM, MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64, PLATFORM_IOSSIMULATOR,
+    PLATFORM_TVOSSIMULATOR, PLATFORM_WATCHOSSIMULATOR, PLATFORM_XROSSIMULATOR,
 };
 use xcloom_core::plist_ext::extract_cms_plist;
-use xcloom_sign::verify_signature_pure;
-
-const LC_CODE_SIGNATURE: u32 = 0x1d;
-const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
-const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
-const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade_7172;
-const CSSLOT_ENTITLEMENTS: u32 = 5;
-const CSSLOT_DER_ENTITLEMENTS: u32 = 7;
+use xcloom_sign::{verify_error_kind, verify_signature_pure};
 
 /// Returns `true` strictly when `bin_path` has one or more `LC_BUILD_VERSION` slices and EVERY
 /// slice targets a Simulator platform (`IOSSIMULATOR`, `TVOSSIMULATOR`, `WATCHOSSIMULATOR`, or
@@ -40,20 +36,6 @@ pub(crate) fn is_pure_simulator_macho(bin_path: Option<&Path>) -> bool {
                     | PLATFORM_XROSSIMULATOR
             )
         })
-}
-
-/// True when `verify_signature_pure` failed solely because a simulator binary produced by
-/// `xcodebuild CODE_SIGNING_ALLOWED=NO` carries a linker-signed ad-hoc CodeDirectory (or lacks a
-/// bundle seal) without `Info.plist` special slot `-1` or `_CodeSignature/CodeResources` slot `-3`.
-/// Tampered code pages or digest mismatches still return `false` and remain hard `error`s.
-fn is_simulator_linker_seal_omission(err_msg: &str) -> bool {
-    let low = err_msg.to_ascii_lowercase();
-    low.contains("missing non-zero special slot -1")
-        || low.contains("missing non-zero special slot -3")
-        || low.contains("missing _codesignature/coderesources")
-        || low.contains("missing lc_code_signature")
-        || low.contains("lacks lc_code_signature")
-        || low.contains("no lc_code_signature")
 }
 
 /// Message phrases of `ITMS-90035` findings that mean the bundle carries no certificate signature
@@ -453,7 +435,7 @@ pub(crate) fn check_bundle_signing_and_profile(
             let sim_dev_warning = method == ExportMethod::Development
                 && !is_macos_bundle
                 && is_pure_simulator_macho(resolved_main_bin)
-                && is_simulator_linker_seal_omission(&err_msg);
+                && verify_error_kind(&e).is_some_and(|k| k.is_simulator_linker_seal_omission());
             if sim_dev_warning {
                 issues.push(PreflightIssue {
                     code: "ITMS-90035".into(),
@@ -694,7 +676,7 @@ pub(crate) fn check_appex_signing(
             let sim_dev_warning = method == ExportMethod::Development
                 && !is_macos_bundle
                 && is_pure_simulator_macho(resolved_ext_bin)
-                && is_simulator_linker_seal_omission(&err_msg);
+                && verify_error_kind(&e).is_some_and(|k| k.is_simulator_linker_seal_omission());
             if sim_dev_warning {
                 issues.push(PreflightIssue {
                     code: "ITMS-90035".into(),
@@ -759,11 +741,11 @@ pub(crate) fn verify_macho_entitlements_blobs_strict(path: &Path) -> Result<()> 
     let magic_be = u32::from_be_bytes([hdr0[0], hdr0[1], hdr0[2], hdr0[3]]);
     let mut slices: Vec<(u64, u64)> = Vec::new();
     match magic_be {
-        0xFEED_FACE | 0xCEFA_EDFE | 0xFEED_FACF | 0xCFFA_EDFE => {
+        MH_MAGIC | MH_CIGAM | MH_MAGIC_64 | MH_CIGAM_64 => {
             slices.push((0, file_len));
         }
-        0xCAFE_BABE | 0xBEBA_FECA => {
-            let be = magic_be == 0xCAFE_BABE;
+        FAT_MAGIC | FAT_CIGAM => {
+            let be = magic_be == FAT_MAGIC;
             let nfat = if be {
                 u32::from_be_bytes([hdr0[4], hdr0[5], hdr0[6], hdr0[7]])
             } else {
@@ -800,8 +782,8 @@ pub(crate) fn verify_macho_entitlements_blobs_strict(path: &Path) -> Result<()> 
                 slices.push((off, sz));
             }
         }
-        0xCAFE_BABF | 0xBFBA_FECA => {
-            let be = magic_be == 0xCAFE_BABF;
+        FAT_MAGIC_64 | FAT_CIGAM_64 => {
+            let be = magic_be == FAT_MAGIC_64;
             let nfat = if be {
                 u32::from_be_bytes([hdr0[4], hdr0[5], hdr0[6], hdr0[7]])
             } else {
@@ -847,57 +829,47 @@ pub(crate) fn verify_macho_entitlements_blobs_strict(path: &Path) -> Result<()> 
         f.read_exact(&mut shdr[..28])?;
         let sm = u32::from_be_bytes([shdr[0], shdr[1], shdr[2], shdr[3]]);
         let (is_64, be) = match sm {
-            0xFEED_FACF => (true, true),
-            0xCFFA_EDFE => (true, false),
-            0xFEED_FACE => (false, true),
-            0xCEFA_EDFE => (false, false),
+            MH_MAGIC_64 => (true, true),
+            MH_CIGAM_64 => (true, false),
+            MH_MAGIC => (false, true),
+            MH_CIGAM => (false, false),
             other => bail!("invalid slice magic {other:#x}"),
         };
         let hdr_sz = if is_64 {
             f.read_exact(&mut shdr[28..32])?;
-            32u64
+            32usize
         } else {
-            28u64
+            28usize
         };
-        let rd32 = |b: &[u8], o: usize| -> u32 {
+        let rd32 = |b: &[u8], o: usize, big_endian: bool| -> u32 {
             let arr: [u8; 4] = b[o..o + 4].try_into().unwrap();
-            if be {
+            if big_endian {
                 u32::from_be_bytes(arr)
             } else {
                 u32::from_le_bytes(arr)
             }
         };
-        let ncmds = rd32(&shdr, 16) as usize;
-        let sizeofcmds = rd32(&shdr, 20) as usize;
+        let sizeofcmds = rd32(&shdr, 20, be) as usize;
         if sizeofcmds > 16 * 1024 * 1024
-            || hdr_sz
+            || (hdr_sz as u64)
                 .checked_add(sizeofcmds as u64)
                 .is_none_or(|e| e > slice_sz)
         {
             bail!("invalid sizeofcmds {sizeofcmds}");
         }
-        let mut cmds = vec![0u8; sizeofcmds];
-        f.read_exact(&mut cmds)?;
-        let mut off = 0usize;
-        let mut cs_loc: Option<(u64, u64)> = None;
-        for _ in 0..ncmds {
-            if off.checked_add(8).is_none_or(|e| e > cmds.len()) {
-                bail!("truncated load command");
-            }
-            let cmd = rd32(&cmds, off);
-            let cmdsize = rd32(&cmds, off + 4) as usize;
-            let cmd_end = off
-                .checked_add(cmdsize)
-                .ok_or_else(|| anyhow::anyhow!("load command size overflow"))?;
-            if cmdsize < 8 || cmd_end > cmds.len() {
-                bail!("invalid load command size {cmdsize}");
-            }
-            if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
-                cs_loc = Some((rd32(&cmds, off + 8) as u64, rd32(&cmds, off + 12) as u64));
-                break;
-            }
-            off = cmd_end;
-        }
+        let mut hdr_and_cmds = vec![0u8; hdr_sz + sizeofcmds];
+        hdr_and_cmds[..hdr_sz].copy_from_slice(&shdr[..hdr_sz]);
+        f.read_exact(&mut hdr_and_cmds[hdr_sz..])?;
+        let (hdr, cmds) = parse_macho_load_commands(&hdr_and_cmds)?;
+        let cs_loc = cmds
+            .into_iter()
+            .find(|lc| lc.cmd == LC_CODE_SIGNATURE && lc.cmdsize >= 16)
+            .map(|lc| {
+                (
+                    rd32(lc.data, 8, hdr.big_endian) as u64,
+                    rd32(lc.data, 12, hdr.big_endian) as u64,
+                )
+            });
         let Some((cs_off, cs_sz)) = cs_loc else {
             continue;
         };

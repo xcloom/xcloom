@@ -1008,7 +1008,9 @@ targets:
         ("  findCarthageFrameworks: true", "findCarthageFrameworks"),
         ("  findCarthageFrameworks: null", "findCarthageFrameworks"),
         ("  carthageBuildPath: Carthage/Build", "carthageBuildPath"),
-        ("  settingPresets: none", "settingPresets"),
+        ("  settingPresets: bogus", "settingPresets"),
+        ("  settingPresets: product", "settingPresets"),
+        ("  settingPresets: true", "settingPresets"),
         ("  developmentLanguage: fr", "developmentLanguage"),
         (
             "  useBaseInternationalization: false",
@@ -1155,5 +1157,43 @@ fn minimum_xcodegen_version_guard_uses_injected_installed_version_ceiling() {
     assert_eq!(
         spec_guard::effective_xcodegen_version_ceiling_for(None),
         (2, 46, 0)
+    );
+}
+
+#[test]
+fn empty_xcodegen_test_list_does_not_authorize_implicit_tests() {
+    let sole = minimal_app_yml("schemes:\n  Suite:\n    test:\n      targets: []\n", "");
+    let issues = xcodegen_scheme_unsupported_inputs_from_str(&sole, "", &["Demo"], SchemeUse::Test);
+    assert!(issues.iter().any(|i| i.category == "test-selection"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_minimal_app(
+        dir.path(),
+        &sole.replace("targets: []", "targets: [ChosenTests]"),
+    );
+    assert_eq!(
+        xcodegen_resolve_scheme_testable_names(&path, dir.path(), ""),
+        ["ChosenTests"]
+    );
+    for yml in [
+        minimal_app_yml("schemes:\n  Demo:\n    test:\n      targets: []\n", ""),
+        minimal_app_yml("", "    scheme:\n      testTargets: []\n"),
+    ] {
+        let issues =
+            |mode| xcodegen_scheme_unsupported_inputs_from_str(&yml, "Demo", &["Demo"], mode);
+        assert!(issues(SchemeUse::Build).is_empty());
+        assert!(issues(SchemeUse::Test)
+            .iter()
+            .any(|i| i.category == "test-selection"));
+    }
+}
+
+#[test]
+fn xcodegen_implicit_shorthand_keeps_only_the_declared_test_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let yml = minimal_app_yml("", "    scheme:\n      testTargets: [FastTests]\n  FastTests:\n    type: bundle.unit-test\n    platform: iOS\n  SlowTests:\n    type: bundle.unit-test\n    platform: iOS\n");
+    let file = write_minimal_app(dir.path(), &yml);
+    assert_eq!(
+        xcodegen_resolve_scheme_testable_names(&file, dir.path(), ""),
+        ["FastTests"]
     );
 }

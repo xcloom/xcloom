@@ -2,7 +2,10 @@ use super::*;
 use crate::display::SimDisplayTarget;
 use crate::png_diff::{encode_png_rgba, RgbaImage};
 use crate::tree::UiElementNode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 fn solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
     let mut pixels = Vec::with_capacity(8 * 8 * 4);
@@ -755,6 +758,10 @@ fn explore_fails_honestly_on_restore_tap_capture_and_replay_divergence_errors() 
     assert_eq!(
         g1.summary.dead_taps, 0,
         "capture failure must never be misclassified as DEAD_TAP"
+    );
+    assert!(
+        g1.edges.iter().all(|e| e.visual_mismatch_pct.is_none()),
+        "failed capture edges must record visual_mismatch_pct=None, not fabricated 0.0/100.0"
     );
     assert!(g1.summary.capture_failures >= 1);
     assert!(g1.findings.iter().any(|f| f.code == "CAPTURE_FAILED"));
@@ -1813,4 +1820,216 @@ fn rejects_ios27_and_localized_springboard_and_blank_frames_as_root_n0() {
         format!("{err:#}").contains("blank/uniform"),
         "expected blank/uniform error, got {err:#}"
     );
+}
+
+fn png_with_changed_pixels(
+    width: u32,
+    height: u32,
+    base: [u8; 4],
+    changed_pixels: usize,
+) -> Vec<u8> {
+    let total = (width as usize) * (height as usize);
+    let mut pixels = Vec::with_capacity(total * 4);
+    for idx in 0..total {
+        if idx < changed_pixels {
+            pixels.extend_from_slice(&[
+                base[0].wrapping_add(120),
+                base[1].wrapping_add(120),
+                base[2].wrapping_add(120),
+                255,
+            ]);
+        } else {
+            pixels.extend_from_slice(&base);
+        }
+    }
+    encode_png_rgba(&RgbaImage {
+        width,
+        height,
+        pixels,
+    })
+    .unwrap()
+}
+
+#[test]
+fn explore_png_diff_error_records_none_without_dead_tap_and_subthreshold_emits_dead_tap() {
+    struct CustomShotBackend {
+        inner: MockExploreBackend,
+        before_png: Vec<u8>,
+        after_png: Vec<u8>,
+    }
+
+    impl UxExploreBackend for CustomShotBackend {
+        fn udid(&self) -> &str {
+            self.inner.udid()
+        }
+        fn device_name(&self) -> &str {
+            self.inner.device_name()
+        }
+        fn is_iphone_duo(&self) -> bool {
+            self.inner.is_iphone_duo()
+        }
+        fn read_app_groups(&self, b: &str) -> AppGroupsInspection {
+            self.inner.read_app_groups(b)
+        }
+        fn launch_app(&mut self, b: &str, a: &[String]) -> Result<()> {
+            self.inner.launch_app(b, a)
+        }
+        fn capture_tree(&mut self, d: Option<SimDisplayTarget>) -> Result<UiTreeSnapshot> {
+            self.inner.capture_tree(d)
+        }
+        fn capture_screenshot(&mut self, _d: Option<SimDisplayTarget>) -> Result<Vec<u8>> {
+            if self.inner.taps_executed == 0 {
+                Ok(self.before_png.clone())
+            } else {
+                Ok(self.after_png.clone())
+            }
+        }
+        fn tap_element(
+            &mut self,
+            s: &str,
+            p: (f64, f64),
+            d: Option<SimDisplayTarget>,
+            ms: u64,
+        ) -> Result<UxBackendTapReceipt> {
+            self.inner.tap_element(s, p, d, ms)
+        }
+        fn save_cow_snapshot(&mut self, n: &str, b: &str) -> Result<bool> {
+            self.inner.save_cow_snapshot(n, b)
+        }
+        fn restore_cow_snapshot(&mut self, n: &str, b: &str) -> Result<Vec<String>> {
+            self.inner.restore_cow_snapshot(n, b)
+        }
+        fn recent_crashes(
+            &mut self,
+            b: &str,
+            d: Option<&Path>,
+        ) -> Result<Vec<SymbolicatedCrashSummary>> {
+            self.inner.recent_crashes(b, d)
+        }
+        fn recent_error_logs(&mut self, b: &str, w: u64) -> Result<Vec<String>> {
+            self.inner.recent_error_logs(b, w)
+        }
+        fn apply_variant(&mut self, v: UxVariantKind) -> Result<Option<SimDisplayTarget>> {
+            self.inner.apply_variant(v)
+        }
+        fn restore_baseline_ui(&mut self) -> Result<()> {
+            self.inner.restore_baseline_ui()
+        }
+    }
+
+    let make_single_button_backend = |before_png: Vec<u8>, after_png: Vec<u8>| {
+        let mut inner = MockExploreBackend::new_demo();
+        inner.screens.clear();
+        inner.transitions.clear();
+        inner.crash_triggers.clear();
+        inner.screens.insert(
+            "home".to_string(),
+            MockScreen {
+                tree: mk_tree(
+                    393.0,
+                    852.0,
+                    vec![
+                        mk_el("e1", "Heading", "hdr", "Home", 20.0, 60.0, 200.0, 32.0),
+                        mk_el(
+                            "e2",
+                            "Button",
+                            "btn_probe",
+                            "Probe Button",
+                            20.0,
+                            160.0,
+                            140.0,
+                            48.0,
+                        ),
+                    ],
+                ),
+                png: before_png.clone(),
+            },
+        );
+        CustomShotBackend {
+            inner,
+            before_png,
+            after_png,
+        }
+    };
+
+    // 1. Dimension mismatch on fold/rotation makes compare_png_bytes return Err ->
+    // visual_mismatch_pct must be None and NO DEAD_TAP finding may be emitted.
+    let td1 = tempfile::tempdir().unwrap();
+    let mut b_dim_err = make_single_button_backend(
+        png_with_changed_pixels(100, 100, [240, 240, 240, 255], 0),
+        png_with_changed_pixels(200, 100, [240, 240, 240, 255], 0),
+    );
+    let opts1 = UxExploreOptions {
+        out_dir: td1.path().to_path_buf(),
+        max_depth: 1,
+        max_edges: 2,
+        use_cow_snapshots: false,
+        ..Default::default()
+    };
+    let g_err =
+        run_ux_explore_with_backend(&mut b_dim_err, "com.example.DemoApp", &opts1, false).unwrap();
+    assert_eq!(g_err.edges.len(), 1);
+    let e_err = &g_err.edges[0];
+    assert_eq!(e_err.visual_mismatch_pct, None);
+    assert!(!e_err.dead_tap);
+    assert_eq!(g_err.summary.dead_taps, 0);
+    assert!(
+        !g_err.findings.iter().any(|f| f.code == "DEAD_TAP"),
+        "PNG diff error must not emit DEAD_TAP: {:?}",
+        g_err.findings
+    );
+    let serialized_err = serde_json::to_value(e_err).unwrap();
+    assert!(
+        serialized_err.get("visual_mismatch_pct").is_none(),
+        "None visual_mismatch_pct must omit bogus numeric values: {serialized_err}"
+    );
+
+    // 2. Sub-threshold diff (5 of 10,000 pixels = 0.05% < UX_DEAD_TAP_MAX_MISMATCH_PCT=0.08%) ->
+    // visual_mismatch_pct == Some(0.05) and DEAD_TAP IS emitted.
+    let td2 = tempfile::tempdir().unwrap();
+    let mut b_dead = make_single_button_backend(
+        png_with_changed_pixels(100, 100, [240, 240, 240, 255], 0),
+        png_with_changed_pixels(100, 100, [240, 240, 240, 255], 5),
+    );
+    let opts2 = UxExploreOptions {
+        out_dir: td2.path().to_path_buf(),
+        max_depth: 1,
+        max_edges: 2,
+        use_cow_snapshots: false,
+        ..Default::default()
+    };
+    let g_dead =
+        run_ux_explore_with_backend(&mut b_dead, "com.example.DemoApp", &opts2, false).unwrap();
+    assert_eq!(g_dead.edges.len(), 1);
+    let e_dead = &g_dead.edges[0];
+    assert_eq!(e_dead.visual_mismatch_pct, Some(0.05));
+    assert!(e_dead.dead_tap);
+    assert_eq!(g_dead.summary.dead_taps, 1);
+    let dead_finding = e_dead
+        .findings
+        .iter()
+        .find(|f| f.code == "DEAD_TAP")
+        .expect("sub-threshold visual diff must emit DEAD_TAP");
+    assert!(
+        dead_finding.message.contains("0.050%"),
+        "expected formatted mismatch pct in DEAD_TAP message: {}",
+        dead_finding.message
+    );
+
+    // 3. Old JSON reports with numeric, null, or omitted visual_mismatch_pct deserialize cleanly.
+    let mut legacy_val = serde_json::to_value(e_dead).unwrap();
+    legacy_val["visual_mismatch_pct"] = serde_json::json!(12.34);
+    let parsed_num: UxExploreEdge = serde_json::from_value(legacy_val.clone()).unwrap();
+    assert_eq!(parsed_num.visual_mismatch_pct, Some(12.34));
+
+    legacy_val["visual_mismatch_pct"] = serde_json::Value::Null;
+    let parsed_null: UxExploreEdge = serde_json::from_value(legacy_val.clone()).unwrap();
+    assert_eq!(parsed_null.visual_mismatch_pct, None);
+
+    legacy_val
+        .as_object_mut()
+        .unwrap()
+        .remove("visual_mismatch_pct");
+    let parsed_missing: UxExploreEdge = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(parsed_missing.visual_mismatch_pct, None);
 }

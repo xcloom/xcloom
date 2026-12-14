@@ -2,15 +2,13 @@
 
 #[cfg(target_os = "macos")]
 use super::launch_env::validate_bundle_id;
-#[cfg(target_os = "macos")]
-use super::XCRUN_BIN;
 use crate::udid::validate_explicit_sim_udid as validate_udid;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "macos")]
-use std::process::Command;
+use xcloom_core::simctl_runner::{SimctlCommand, DEFAULT_CONTROL_TIMEOUT};
 
 /// Validate that a CoreSimulator app data container path is strictly confined inside
 /// `.../CoreSimulator/Devices/<udid>/data/Containers/Data/Application/<app_uuid>` with zero
@@ -293,16 +291,16 @@ pub fn clear_app_data_container_contents(
 
 #[cfg(target_os = "macos")]
 fn run_simctl_defaults_delete_lenient(udid: &str, domain_arg: &std::ffi::OsStr) -> Result<()> {
-    let out = Command::new(XCRUN_BIN)
-        .args(["simctl", "spawn", udid, "defaults", "delete"])
+    let mut cmd = SimctlCommand::spawn(udid, "defaults");
+    cmd.arg("delete")
         .arg(domain_arg)
-        .output()
-        .with_context(|| {
-            format!(
-                "running xcrun simctl spawn {udid} defaults delete {}",
-                Path::new(domain_arg).display()
-            )
-        })?;
+        .timeout(DEFAULT_CONTROL_TIMEOUT);
+    let out = cmd.output().with_context(|| {
+        format!(
+            "running xcrun simctl spawn {udid} defaults delete {}",
+            Path::new(domain_arg).display()
+        )
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let lower = stderr.to_ascii_lowercase();
@@ -567,8 +565,7 @@ pub fn resolve_sim_app_data_container(udid: &str, bundle_id: &str) -> Result<Pat
     let udid = validate_udid(udid)?;
     let bundle_id = validate_bundle_id(bundle_id)?;
 
-    let out = Command::new(XCRUN_BIN)
-        .args(["simctl", "get_app_container", udid, bundle_id, "data"])
+    let out = SimctlCommand::get_app_container(udid, bundle_id, "data")
         .output()
         .context("running xcrun simctl get_app_container")?;
     if !out.status.success() {

@@ -4,11 +4,25 @@
 //! sibling `../` packages via `workspace_confine_root` and shared `SourcePackages` snapshots)
 //! directly with `swiftc`/`clang`/`ar`/`ld` + cross-worktree CAS without `xcodebuild` or `swift build`.
 
+use super::bundle::{load_bundle_state, save_bundle_state};
+use super::keys::{
+    CasCounters, MacosDirectBuildOptions, MacosDirectBuildResult, MacosDirectPhaseTimingsMs,
+};
+use super::link::{link_target_cached_direct, BuiltDirectTarget, LinkTargetSpec};
+use super::pcm_seed::{
+    resolve_build_module_cache_dir, try_seed_prebaked_sdk_pcm_cache, PrebakedPcmSpec,
+};
 use super::preflight::{
     resolve_standalone_spm_confine_root, standalone_spm_effective_source_packages_dirs,
 };
+use super::spm_build::{compile_full_spm_graph_direct, BuiltDirectSpmTarget, SpmGraphCompileSpec};
 use super::spm_tests_build::resolve_standalone_spm_test_min_os;
-use super::*;
+use super::toolchain::{
+    macos_direct_target_arch, macos_direct_target_triple_for_arch,
+    normalize_xcode_swift_language_mode, resolve_direct_macos_sandbox_and_policy,
+    MacosDirectToolchain, SpmBuildTuning,
+};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     c99_ext_identifier, compute_object_cache_toolchain_digest, LinuxProjectKind, ResolvedPbxTarget,
 };
@@ -196,6 +210,175 @@ fn build_spm_executable_pbx_target(
     }
 }
 
+pub(super) struct StandaloneSpmWorkspaceReq<'a> {
+    pub(super) resolved_project_path: &'a Path,
+    pub(super) workspace_confine_root: Option<&'a Path>,
+    pub(super) cloned_source_packages_dirs: &'a [PathBuf],
+    pub(super) configuration: &'a str,
+    pub(super) work_dir: &'a Path,
+    pub(super) cache_dir: &'a Path,
+    pub(super) global_cache_dir: Option<&'a Path>,
+    pub(super) platform: ApplePlatform,
+    pub(super) allow_untrusted_plugins: bool,
+    pub(super) sandbox_mode: crate::sandbox::SandboxMode,
+    pub(super) include_root_tests: bool,
+}
+
+pub(super) struct StandaloneSpmWorkspace {
+    pub(super) pkg_root: PathBuf,
+    pub(super) confine_root: PathBuf,
+    pub(super) effective_source_packages_dirs: Vec<PathBuf>,
+    pub(super) is_debug: bool,
+    pub(super) shared_module_cache: PathBuf,
+    pub(super) session_file: PathBuf,
+    pub(super) mat_dir: PathBuf,
+    pub(super) sandbox: crate::sandbox::CommandSandbox,
+    pub(super) flag_policy: crate::flag_policy::FlagPathPolicy,
+    pub(super) spm_graph: FullSpmGraph,
+}
+
+pub(super) fn prepare_standalone_spm_workspace(
+    req: &StandaloneSpmWorkspaceReq<'_>,
+    tc: &MacosDirectToolchain,
+) -> Result<StandaloneSpmWorkspace> {
+    let pkg_root_raw = if req.resolved_project_path.is_file() {
+        req.resolved_project_path
+            .parent()
+            .unwrap_or(req.resolved_project_path)
+            .to_path_buf()
+    } else {
+        req.resolved_project_path.to_path_buf()
+    };
+    let pkg_root = fs::canonicalize(&pkg_root_raw).unwrap_or(pkg_root_raw);
+    let confine_root = resolve_standalone_spm_confine_root(
+        &pkg_root,
+        req.workspace_confine_root,
+        req.allow_untrusted_plugins,
+    )?;
+    let effective_source_packages_dirs =
+        standalone_spm_effective_source_packages_dirs(&pkg_root, req.cloned_source_packages_dirs);
+    let is_debug = req.configuration.eq_ignore_ascii_case("debug");
+
+    fs::create_dir_all(req.work_dir)?;
+    fs::create_dir_all(req.cache_dir)?;
+    let shared_module_cache = resolve_build_module_cache_dir(
+        req.cache_dir,
+        req.global_cache_dir,
+        req.allow_untrusted_plugins,
+        "module-cache",
+    );
+    fs::create_dir_all(&shared_module_cache)?;
+    let session_file = req.work_dir.join("Session.modulevalidation");
+    let _ = fs::write(&session_file, b"");
+
+    if !req.allow_untrusted_plugins {
+        crate::spm_macros::enforce_zero_trust_spm_tree(
+            &pkg_root,
+            &confine_root,
+            Some(req.work_dir),
+            true,
+        )?;
+    }
+
+    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
+        req.sandbox_mode,
+        req.allow_untrusted_plugins,
+        &confine_root,
+        req.work_dir,
+        req.cache_dir,
+        req.global_cache_dir,
+        &shared_module_cache,
+        &effective_source_packages_dirs,
+        tc,
+    )?;
+
+    let loader = if req.include_root_tests {
+        crate::spm_graph::load_full_spm_graph_with_root_tests
+    } else {
+        load_full_spm_graph
+    };
+    let spm_graph = loader(
+        &tc.swift_bin,
+        &tc.developer_dir,
+        &tc.swift_version,
+        req.cache_dir,
+        req.global_cache_dir,
+        &confine_root,
+        std::slice::from_ref(&pkg_root),
+        &[],
+        &[],
+        &effective_source_packages_dirs,
+        req.platform,
+        is_debug,
+        req.allow_untrusted_plugins,
+    )?;
+
+    Ok(StandaloneSpmWorkspace {
+        pkg_root,
+        confine_root,
+        effective_source_packages_dirs,
+        is_debug,
+        shared_module_cache,
+        session_file,
+        mat_dir: req.work_dir.join("cas-mat"),
+        sandbox,
+        flag_policy,
+        spm_graph,
+    })
+}
+
+pub(super) struct StandaloneSpmTargetToolchain {
+    pub(super) target_arch: String,
+    pub(super) triple: String,
+    pub(super) tc_domain: [u8; 32],
+    pub(super) host_plugin_flags: Vec<String>,
+}
+
+pub(super) fn prepare_standalone_spm_target_toolchain(
+    tc: &MacosDirectToolchain,
+    extra_build_settings: &BTreeMap<String, String>,
+    selected_targets: &[ResolvedSpmTarget],
+    min_os: &str,
+    is_debug: bool,
+    shared_module_cache: &Path,
+) -> StandaloneSpmTargetToolchain {
+    let target_arch = macos_direct_target_arch(tc.platform, extra_build_settings);
+    let primary_swift_ver = selected_targets
+        .first()
+        .map(|t| normalize_xcode_swift_language_mode(&t.swift_language_mode))
+        .unwrap_or_else(|| "6".to_string());
+    let _ = try_seed_prebaked_sdk_pcm_cache(
+        shared_module_cache,
+        &PrebakedPcmSpec::from_toolchain(
+            tc,
+            &target_arch,
+            min_os,
+            &primary_swift_ver,
+            is_debug,
+            is_debug,
+            &[],
+            shared_module_cache,
+        ),
+    );
+    let triple = macos_direct_target_triple_for_arch(tc.platform, &target_arch, min_os);
+    let tc_domain = compute_object_cache_toolchain_digest(
+        &tc.swift_version,
+        &tc.clang_version,
+        &tc.sdk_version,
+        &tc.sdk_build_version,
+        &triple,
+    );
+    let host_plugin_dirs =
+        discover_host_swift_plugin_dirs(Some(tc.swiftc_bin.as_path()), Some(&tc.sdk_path));
+    let host_plugin_flags = swiftc_host_plugin_args(&host_plugin_dirs);
+    StandaloneSpmTargetToolchain {
+        target_arch,
+        triple,
+        tc_domain,
+        host_plugin_flags,
+    }
+}
+
 /// Build a standalone SwiftPM `Package.swift` (libraries and/or executables) directly via Xcode's
 /// native `swiftc`/`clang`/`ar`/`ld` with cross-worktree CAS and zero `xcodebuild` / `swift build`.
 pub(super) fn build_standalone_spm_direct(
@@ -228,120 +411,49 @@ pub(super) fn build_standalone_spm_direct(
         );
     }
 
-    let pkg_root_raw = if resolved_project_path.is_file() {
-        resolved_project_path
-            .parent()
-            .unwrap_or(resolved_project_path)
-            .to_path_buf()
-    } else {
-        resolved_project_path.to_path_buf()
-    };
-    let pkg_root = fs::canonicalize(&pkg_root_raw).unwrap_or(pkg_root_raw);
-    let confine_root = resolve_standalone_spm_confine_root(
-        &pkg_root,
-        opts.workspace_confine_root.as_deref(),
-        opts.allow_untrusted_plugins,
-    )?;
-    let effective_source_packages_dirs =
-        standalone_spm_effective_source_packages_dirs(&pkg_root, &opts.cloned_source_packages_dirs);
-    let is_debug = opts.configuration.eq_ignore_ascii_case("debug");
-
     let quarantined_before = xcloom_core::cas_entry::quarantined_total();
     let recompute_before = xcloom_core::cas_entry::recompute_totals();
-    fs::create_dir_all(&opts.work_dir)?;
-    fs::create_dir_all(&opts.cache_dir)?;
-    let shared_module_cache = resolve_build_module_cache_dir(
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        opts.allow_untrusted_plugins,
-        "module-cache",
-    );
-    fs::create_dir_all(&shared_module_cache)?;
-    let session_file = opts.work_dir.join("Session.modulevalidation");
-    let _ = fs::write(&session_file, b"");
-
-    if !opts.allow_untrusted_plugins {
-        crate::spm_macros::enforce_zero_trust_spm_tree(
-            &pkg_root,
-            &confine_root,
-            Some(&opts.work_dir),
-            true,
-        )?;
-    }
-
-    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
-        opts.sandbox_mode,
-        opts.allow_untrusted_plugins,
-        &confine_root,
-        &opts.work_dir,
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        &shared_module_cache,
-        &effective_source_packages_dirs,
+    let ws = prepare_standalone_spm_workspace(
+        &StandaloneSpmWorkspaceReq {
+            resolved_project_path,
+            workspace_confine_root: opts.workspace_confine_root.as_deref(),
+            cloned_source_packages_dirs: &opts.cloned_source_packages_dirs,
+            configuration: &opts.configuration,
+            work_dir: &opts.work_dir,
+            cache_dir: &opts.cache_dir,
+            global_cache_dir: opts.global_cache_dir.as_deref(),
+            platform: opts.platform,
+            allow_untrusted_plugins: opts.allow_untrusted_plugins,
+            sandbox_mode: opts.sandbox_mode,
+            include_root_tests: false,
+        },
         tc,
     )?;
 
-    let spm_graph = load_full_spm_graph(
-        &tc.swift_bin,
-        &tc.developer_dir,
-        &tc.swift_version,
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        &confine_root,
-        std::slice::from_ref(&pkg_root),
-        &[],
-        &[],
-        &effective_source_packages_dirs,
-        opts.platform,
-        is_debug,
-        opts.allow_untrusted_plugins,
-    )?;
-
     let (target_label, selected_targets) = select_standalone_spm_build_targets(
-        &spm_graph,
-        &pkg_root,
+        &ws.spm_graph,
+        &ws.pkg_root,
         opts.scheme_or_target.as_deref(),
     )?;
     let selected_keys: Vec<String> = selected_targets.iter().map(|t| t.key.clone()).collect();
     let min_os = resolve_standalone_spm_test_min_os(
         &selected_targets,
-        &spm_graph,
+        &ws.spm_graph,
         tc.platform,
         &opts.extra_build_settings,
     );
-    let target_arch = macos_direct_target_arch(tc.platform, &opts.extra_build_settings);
-    let primary_swift_ver = selected_targets
-        .first()
-        .map(|t| normalize_xcode_swift_language_mode(&t.swift_language_mode))
-        .unwrap_or_else(|| "6".to_string());
-    let _ = try_seed_prebaked_sdk_pcm_cache(
-        &shared_module_cache,
-        &PrebakedPcmSpec::from_toolchain(
-            tc,
-            &target_arch,
-            &min_os,
-            &primary_swift_ver,
-            is_debug,
-            is_debug,
-            &[],
-            &shared_module_cache,
-        ),
+    let tc_prep = prepare_standalone_spm_target_toolchain(
+        tc,
+        &opts.extra_build_settings,
+        &selected_targets,
+        &min_os,
+        ws.is_debug,
+        &ws.shared_module_cache,
     );
-    let triple = macos_direct_target_triple_for_arch(tc.platform, &target_arch, &min_os);
-    let tc_domain = compute_object_cache_toolchain_digest(
-        &tc.swift_version,
-        &tc.clang_version,
-        &tc.sdk_version,
-        &tc.sdk_build_version,
-        &triple,
-    );
-    let host_plugin_dirs =
-        discover_host_swift_plugin_dirs(Some(tc.swiftc_bin.as_path()), Some(&tc.sdk_path));
-    let host_plugin_flags = swiftc_host_plugin_args(&host_plugin_dirs);
     let spm_tuning = resolve_standalone_spm_tuning(
         &opts.extra_build_settings,
-        is_debug,
-        &target_arch,
+        ws.is_debug,
+        &tc_prep.target_arch,
         opts.hot_ready,
     )
     .with_generate_dsyms(opts.generate_dsyms);
@@ -349,26 +461,30 @@ pub(super) fn build_standalone_spm_direct(
     let plan_ms = (t_total.elapsed().as_millis() as u64).saturating_sub(receipt_check_ms);
     let mut counters = CasCounters::default();
     counters.variant = opts.effective_variant();
-    let mat_dir = opts.work_dir.join("cas-mat");
     let build_ctx = DirectBuildCtx {
         tc,
-        tc_domain: Some(&tc_domain),
+        tc_domain: Some(&tc_prep.tc_domain),
         cache_dir: &opts.cache_dir,
         global_cache_dir: opts.global_cache_dir.as_deref(),
-        shared_module_cache: &shared_module_cache,
-        session_file: Some(&session_file),
-        sandbox: Some(&sandbox),
-        flag_policy: Some(&flag_policy),
+        shared_module_cache: &ws.shared_module_cache,
+        session_file: Some(&ws.session_file),
+        sandbox: Some(&ws.sandbox),
+        flag_policy: Some(&ws.flag_policy),
         stat_cache,
         hdr_dir_cache,
         budget: None,
         pcm_gate: None,
         counters: &counters,
         cocoapods_state_digest: None,
-        source_packages_dirs: &effective_source_packages_dirs,
+        source_packages_dirs: &ws.effective_source_packages_dirs,
         index_store_path: None,
-        mat_dir: Some(&mat_dir),
+        mat_dir: Some(&ws.mat_dir),
     };
+    let confine_root = ws.confine_root;
+    let is_debug = ws.is_debug;
+    let triple = tc_prep.triple;
+    let host_plugin_flags = tc_prep.host_plugin_flags;
+    let spm_graph = ws.spm_graph;
 
     let t_spm = Instant::now();
     let empty_delegated = BTreeSet::new();
@@ -625,6 +741,7 @@ pub(super) fn build_standalone_spm_direct(
         trace_spans,
         perf_audit: counters.perf_audit(),
         always_run_scripts: Vec::new(),
+        receipt_hit: false,
         receipt_skip_reason: None,
         receipt_skip_path: None,
         action_key_breakdowns: counters.take_action_breakdowns(),
@@ -649,32 +766,5 @@ pub(crate) fn resolve_standalone_spm_tuning(
 }
 
 #[cfg(test)]
-mod hot_ready_tests {
-    use super::*;
-
-    #[test]
-    fn standalone_spm_tuning_preserves_hot_ready_from_extra_build_settings_in_debug() {
-        let mut settings = BTreeMap::new();
-        settings.insert(
-            "OTHER_SWIFT_FLAGS".to_string(),
-            "$(inherited) -Xfrontend -enable-implicit-dynamic".to_string(),
-        );
-        let debug_tuning = resolve_standalone_spm_tuning(&settings, true, "arm64", false);
-        assert!(
-            debug_tuning.hot_ready,
-            "Debug build must preserve hot_ready=true parsed from OTHER_SWIFT_FLAGS even when opts.hot_ready=false"
-        );
-
-        let release_tuning = resolve_standalone_spm_tuning(&settings, false, "arm64", true);
-        assert!(
-            !release_tuning.hot_ready,
-            "Release build must keep hot_ready=false"
-        );
-
-        let opt_only_tuning = resolve_standalone_spm_tuning(&BTreeMap::new(), true, "arm64", true);
-        assert!(
-            opt_only_tuning.hot_ready,
-            "Explicit opts.hot_ready=true must enable hot_ready in Debug"
-        );
-    }
-}
+#[path = "spm_pkg_build_tests.rs"]
+mod hot_ready_tests;

@@ -6,7 +6,7 @@ use super::dylib_compile::host_simulator_arch;
 #[cfg(target_os = "macos")]
 use super::launch_env::validate_bundle_id;
 #[cfg(target_os = "macos")]
-use super::{CODESIGN_BIN, LIPO_BIN, OTOOL_BIN, XCRUN_BIN};
+use super::{CODESIGN_BIN, LIPO_BIN, OTOOL_BIN};
 #[cfg(target_os = "macos")]
 use crate::udid::validate_explicit_sim_udid as validate_udid;
 #[cfg(target_os = "macos")]
@@ -19,6 +19,10 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use xcloom_core::macho::{
+    checked_segment_nsects, parse_macho_load_commands, FAT_MAGIC, FAT_MAGIC_64, LC_SEGMENT,
+    LC_SEGMENT_64,
+};
 
 /// Mach-O `LC_BUILD_VERSION` platform identifier parsed from `otool -l`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,57 +350,27 @@ fn read_u64_endian(bytes: &[u8], offset: usize, le: bool) -> Result<u64> {
 }
 
 fn extract_thin_macho_text_entitlements(slice: &[u8]) -> Result<Option<Vec<u8>>> {
-    if slice.len() < 28 {
-        bail!("Mach-O slice too short ({} bytes)", slice.len());
-    }
-    let magic_be = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
-    let (is_64, le, hdr_len) = match magic_be {
-        0xCFFAEDFE => (true, true, 32usize), // MH_MAGIC_64 little-endian
-        0xFEEDFACF => (true, false, 32usize), // MH_MAGIC_64 big-endian
-        0xCEFAEDFE => (false, true, 28usize), // MH_MAGIC little-endian
-        0xFEEDFACE => (false, false, 28usize), // MH_MAGIC big-endian
-        other => bail!("unrecognized Mach-O magic 0x{other:08x}"),
-    };
-    if slice.len() < hdr_len {
-        bail!("truncated Mach-O header");
-    }
-    let ncmds = read_u32_endian(slice, 16, le)? as usize;
-    let sizeofcmds = read_u32_endian(slice, 20, le)? as usize;
-    let cmds_end = hdr_len
-        .checked_add(sizeofcmds)
-        .ok_or_else(|| anyhow::anyhow!("Mach-O load command size overflow"))?;
-    if cmds_end > slice.len() {
-        bail!("Mach-O load commands extend past end of file");
-    }
+    let (hdr, cmds) = parse_macho_load_commands(slice)?;
+    let le = !hdr.big_endian;
 
-    let mut pos = hdr_len;
-    for _ in 0..ncmds {
-        if pos + 8 > cmds_end {
-            bail!("truncated Mach-O load command header");
-        }
-        let cmd = read_u32_endian(slice, pos, le)?;
-        let cmdsize = read_u32_endian(slice, pos + 4, le)? as usize;
-        if cmdsize < 8 || pos + cmdsize > cmds_end {
-            bail!("invalid Mach-O load command size {cmdsize}");
-        }
-        // LC_SEGMENT_64 (0x19)
-        if is_64 && cmd == 0x19 {
-            if cmdsize < 72 {
+    for lc in cmds {
+        if hdr.is_64 && lc.cmd == LC_SEGMENT_64 {
+            if lc.cmdsize < 72 {
                 bail!("truncated LC_SEGMENT_64 command");
             }
-            let segname = cstr_fixed16(&slice[pos + 8..pos + 24]);
+            let segname = cstr_fixed16(&lc.data[8..24]);
             if segname == "__TEXT" {
-                let nsects = read_u32_endian(slice, pos + 64, le)? as usize;
-                let mut spos = pos + 72;
-                for _ in 0..nsects {
-                    if spos + 80 > pos + cmdsize {
-                        bail!("truncated section_64 header in __TEXT");
-                    }
-                    let sectname = cstr_fixed16(&slice[spos..spos + 16]);
-                    let s_segname = cstr_fixed16(&slice[spos + 16..spos + 32]);
+                let raw_nsects = read_u32_endian(lc.data, 64, le)?;
+                let Some(nsects) = checked_segment_nsects(raw_nsects, lc.cmdsize, true) else {
+                    bail!("truncated section_64 header in __TEXT");
+                };
+                for s in 0..nsects {
+                    let spos = 72 + s * 80;
+                    let sectname = cstr_fixed16(&lc.data[spos..spos + 16]);
+                    let s_segname = cstr_fixed16(&lc.data[spos + 16..spos + 32]);
                     if sectname == "__entitlements" && s_segname == "__TEXT" {
-                        let size = read_u64_endian(slice, spos + 40, le)? as usize;
-                        let offset = read_u32_endian(slice, spos + 48, le)? as usize;
+                        let size = read_u64_endian(lc.data, spos + 40, le)? as usize;
+                        let offset = read_u32_endian(lc.data, spos + 48, le)? as usize;
                         let end = offset
                             .checked_add(size)
                             .ok_or_else(|| anyhow::anyhow!("__TEXT,__entitlements overflow"))?;
@@ -405,27 +379,25 @@ fn extract_thin_macho_text_entitlements(slice: &[u8]) -> Result<Option<Vec<u8>>>
                         }
                         return Ok(Some(slice[offset..end].to_vec()));
                     }
-                    spos += 80;
                 }
             }
-        } else if !is_64 && cmd == 0x01 {
-            // LC_SEGMENT (0x01)
-            if cmdsize < 56 {
+        } else if !hdr.is_64 && lc.cmd == LC_SEGMENT {
+            if lc.cmdsize < 56 {
                 bail!("truncated LC_SEGMENT command");
             }
-            let segname = cstr_fixed16(&slice[pos + 8..pos + 24]);
+            let segname = cstr_fixed16(&lc.data[8..24]);
             if segname == "__TEXT" {
-                let nsects = read_u32_endian(slice, pos + 48, le)? as usize;
-                let mut spos = pos + 56;
-                for _ in 0..nsects {
-                    if spos + 68 > pos + cmdsize {
-                        bail!("truncated section header in __TEXT");
-                    }
-                    let sectname = cstr_fixed16(&slice[spos..spos + 16]);
-                    let s_segname = cstr_fixed16(&slice[spos + 16..spos + 32]);
+                let raw_nsects = read_u32_endian(lc.data, 48, le)?;
+                let Some(nsects) = checked_segment_nsects(raw_nsects, lc.cmdsize, false) else {
+                    bail!("truncated section header in __TEXT");
+                };
+                for s in 0..nsects {
+                    let spos = 56 + s * 68;
+                    let sectname = cstr_fixed16(&lc.data[spos..spos + 16]);
+                    let s_segname = cstr_fixed16(&lc.data[spos + 16..spos + 32]);
                     if sectname == "__entitlements" && s_segname == "__TEXT" {
-                        let size = read_u32_endian(slice, spos + 36, le)? as usize;
-                        let offset = read_u32_endian(slice, spos + 40, le)? as usize;
+                        let size = read_u32_endian(lc.data, spos + 36, le)? as usize;
+                        let offset = read_u32_endian(lc.data, spos + 40, le)? as usize;
                         let end = offset
                             .checked_add(size)
                             .ok_or_else(|| anyhow::anyhow!("__TEXT,__entitlements overflow"))?;
@@ -434,11 +406,9 @@ fn extract_thin_macho_text_entitlements(slice: &[u8]) -> Result<Option<Vec<u8>>>
                         }
                         return Ok(Some(slice[offset..end].to_vec()));
                     }
-                    spos += 68;
                 }
             }
         }
-        pos += cmdsize;
     }
     Ok(None)
 }
@@ -452,8 +422,7 @@ pub fn extract_macho_text_entitlements_section(bytes: &[u8]) -> Result<Option<Ve
     }
     let magic_be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     match magic_be {
-        // FAT_MAGIC (big-endian universal binary)
-        0xCAFEBABE => {
+        FAT_MAGIC => {
             let nfat = read_u32_endian(bytes, 4, false)? as usize;
             let table_end = 8usize
                 .checked_add(nfat.saturating_mul(20))
@@ -476,8 +445,7 @@ pub fn extract_macho_text_entitlements_section(bytes: &[u8]) -> Result<Option<Ve
             }
             Ok(None)
         }
-        // FAT_MAGIC_64 (big-endian universal 64-bit binary)
-        0xCAFEBABF => {
+        FAT_MAGIC_64 => {
             let nfat = read_u32_endian(bytes, 4, false)? as usize;
             let table_end = 8usize
                 .checked_add(nfat.saturating_mul(32))
@@ -651,17 +619,17 @@ pub fn read_sim_app_group_entitlements(udid: &str, bundle_id: &str) -> AppGroups
             };
         }
     };
-    let app_out = match Command::new(XCRUN_BIN)
-        .args(["simctl", "get_app_container", udid, bundle_id, "app"])
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) => {
-            return AppGroupsInspection::Unknown {
-                reason: format!("running xcrun simctl get_app_container app: {err}"),
-            };
-        }
-    };
+    let app_out =
+        match xcloom_core::simctl_runner::SimctlCommand::get_app_container(udid, bundle_id, "app")
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                return AppGroupsInspection::Unknown {
+                    reason: format!("running xcrun simctl get_app_container app: {err}"),
+                };
+            }
+        };
     if !app_out.status.success() {
         return AppGroupsInspection::Unknown {
             reason: format!(

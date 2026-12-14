@@ -4,6 +4,7 @@
 use super::{CaseFailure, CaseResult, Outcome, ResultSource, RunResults, TestFramework, TestId};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -23,32 +24,47 @@ impl XcresultSource<'_> {
         if !self.bundle.is_dir() {
             bail!("result bundle {} was not written", self.bundle.display());
         }
-        let summary = self.run_tool("summary", developer_dir)?;
-        let tests = self.run_tool("tests", developer_dir)?;
+        let summary = self.run_tool(&["test-results", "summary"], developer_dir)?;
+        let tests = self.run_tool(&["test-results", "tests"], developer_dir)?;
         decode(&summary, &tests)
     }
 
-    fn run_tool(&self, what: &str, developer_dir: Option<&Path>) -> Result<String> {
+    /// A failed test action can have a successful build. Only query the build
+    /// result for a failure with no test results, where the test summary is ambiguous.
+    pub fn confirms_build_failure(&self, developer_dir: Option<&Path>) -> bool {
+        self.bundle.is_dir()
+            && self
+                .run_tool(&["build-results"], developer_dir)
+                .is_ok_and(|json| build_failed(&json))
+    }
+
+    fn run_tool(&self, what: &[&str], developer_dir: Option<&Path>) -> Result<String> {
         let mut cmd = Command::new("/usr/bin/xcrun");
-        cmd.args(["xcresulttool", "get", "test-results", what, "--path"])
+        cmd.args(["xcresulttool", "get"])
+            .args(what)
+            .arg("--path")
             .arg(self.bundle);
+        let label = format!("`xcrun xcresulttool get {}`", what.join(" "));
         if let Some(dir) = developer_dir {
             cmd.env("DEVELOPER_DIR", dir);
         }
-        let out = crate::process_guard::output_within(
-            cmd,
-            XCRESULTTOOL_TIMEOUT,
-            false,
-            &format!("`xcrun xcresulttool get test-results {what}`"),
-        )?;
+        let out = crate::process_guard::output_within(cmd, XCRESULTTOOL_TIMEOUT, false, &label)?;
         if !out.status.success() {
             bail!(
-                "`xcrun xcresulttool get test-results {what}` failed: {}",
+                "{label} failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
         String::from_utf8(out.stdout).context("xcresulttool printed non-UTF-8 output")
     }
+}
+
+pub(super) fn build_failed(raw: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Build {
+        status: String,
+    }
+    serde_json::from_str::<Build>(raw).is_ok_and(|b| b.status == "failed")
 }
 
 #[derive(Deserialize)]
@@ -69,6 +85,15 @@ struct Summary {
 #[serde(rename_all = "camelCase")]
 struct TestsDoc {
     test_nodes: Vec<Node>,
+    #[serde(default)]
+    test_plan_configurations: Vec<PlanConfiguration>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanConfiguration {
+    #[serde(default)]
+    configuration_name: String,
 }
 
 #[derive(Deserialize)]
@@ -115,19 +140,92 @@ pub fn decode(summary_json: &str, tests_json: &str) -> Result<RunResults> {
             summary.total_test_count
         ));
     }
+    if let [only] = tests.test_plan_configurations.as_slice() {
+        results.single_configuration = Some(only.configuration_name.clone());
+    } else {
+        for config in tests.test_plan_configurations {
+            let name = config.configuration_name;
+            if name.is_empty() || results.configuration_results.contains_key(&name) {
+                results
+                    .inconsistencies
+                    .push(format!("ambiguous xcresult configuration {name:?}"));
+            }
+            results.configuration_results.entry(name).or_default();
+        }
+    }
     let mut leaves = 0usize;
     for node in &tests.test_nodes {
         walk(node, None, &mut Vec::new(), &mut results, &mut leaves);
     }
-    // The summary counts one result per test and test plan configuration, as the tree has
-    // one leaf for each; `cases` holds each test once.
+    // Count Test Case nodes. Xcode 27.2 groups plan configurations under
+    // a single case, even when multiple configurations failed.
     if leaves != summary.total_test_count {
         results.inconsistencies.push(format!(
             "xcresult summary states {} tests but its test tree holds {leaves}",
             summary.total_test_count
         ));
     }
+    // Only the native summary includes synthetic bundle load failures.
+    let methods = if results.run_failures.is_empty() {
+        leaves
+    } else {
+        results.cases.len()
+    };
+    for (name, counts) in &results.configuration_results {
+        if counts.total != methods {
+            results.inconsistencies.push(format!(
+                "configuration {name:?} has results for {} of {methods} test cases",
+                counts.total
+            ));
+        }
+    }
     Ok(results)
+}
+
+/// A result tree missing a whole configuration can agree with its own summary.
+pub fn check_configurations(run: &mut RunResults, planned: &[String]) {
+    if planned.is_empty() || run.cases.is_empty() {
+        return;
+    }
+    // A plan can be narrowed between a failed run and --only-failed. Use
+    // the name in this result bundle, never the requested name alone.
+    if let ([name], Some(actual)) = (planned, &run.single_configuration) {
+        if actual.trim().is_empty() || name != actual {
+            run.inconsistencies.push(format!(
+                "expected test plan configuration {name:?}, got {actual:?}"
+            ));
+        } else if run.configuration_results.is_empty() {
+            let counts = run.configuration_results.entry(actual.clone()).or_default();
+            for case in &run.cases {
+                counts.add(case.outcome);
+                if case.outcome != Outcome::Passed {
+                    run.configuration_exceptions
+                        .entry(case.id.match_key().to_owned())
+                        .or_default()
+                        .insert(actual.clone(), case.outcome);
+                }
+            }
+        }
+        return;
+    }
+    if run.configuration_results.is_empty() {
+        run.inconsistencies.push(format!(
+            "expected {} test plan configurations but xcresult has no per-configuration results",
+            planned.len()
+        ));
+        return;
+    }
+    let expected: BTreeSet<_> = planned.iter().collect();
+    if expected.len() != planned.len() || planned.iter().any(|n| n.trim().is_empty()) {
+        run.inconsistencies
+            .push("ambiguous names in the active test plan".into());
+    }
+    for name in expected {
+        if !run.configuration_results.contains_key(name) {
+            run.inconsistencies
+                .push(format!("missing test plan configuration {name:?}"));
+        }
+    }
 }
 
 fn walk<'a>(
@@ -152,12 +250,95 @@ fn walk<'a>(
         }
         "Test Case" => {
             *leaves += 1;
-            out.push(case_from_node(node, target, suites));
+            let case = case_from_node(node, target, suites);
+            // A bundle load error contributes to the native summary but
+            // its process name is not a test identifier that can be retried.
+            if suites.as_slice() == ["System Failures"]
+                && case.outcome == Outcome::Failed
+                && node
+                    .node_identifier
+                    .as_deref()
+                    .is_none_or(|id| !id.contains('/'))
+            {
+                out.inconsistencies
+                    .push(format!("Xcode runner failure: {}", case.id));
+                out.run_failures.extend(case.failures);
+                return;
+            }
+            let mut seen = BTreeSet::new();
+            for config in node
+                .children
+                .iter()
+                .filter(|c| c.node_type == "Test Plan Configuration")
+            {
+                if !seen.insert(&config.name) {
+                    out.inconsistencies.push(format!(
+                        "duplicate configuration {:?} for {}",
+                        config.name, case.id
+                    ));
+                    continue;
+                }
+                let counts = out
+                    .configuration_results
+                    .entry(config.name.clone())
+                    .or_default();
+                let outcome = config.outcome();
+                if outcome == Outcome::Failed && case.outcome != Outcome::Failed {
+                    out.inconsistencies.push(format!(
+                        "configuration {:?} failed for a non-failing test {}",
+                        config.name, case.id
+                    ));
+                }
+                counts.add(outcome);
+                if outcome != Outcome::Passed {
+                    out.configuration_exceptions
+                        .entry(case.id.match_key().to_owned())
+                        .or_default()
+                        .insert(config.name.clone(), outcome);
+                }
+            }
+            out.push(case);
         }
         _ => {
             for c in &node.children {
                 walk(c, target, suites, out, leaves);
             }
+        }
+    }
+}
+
+fn collect_failures(nodes: &[Node], context: &str, failures: &mut Vec<CaseFailure>) {
+    for node in nodes {
+        match node.node_type.as_str() {
+            "Test Plan Configuration" | "Arguments" if node.result.as_deref() == Some("Failed") => {
+                let label = if node.node_type == "Arguments" {
+                    "arguments: "
+                } else {
+                    ""
+                };
+                let nested = format!("{context}[{label}{}] ", node.name);
+                collect_failures(&node.children, &nested, failures);
+            }
+            "Failure Message" => failures.push(CaseFailure {
+                message: format!("{context}{}", node.name),
+                file: node
+                    .source_location
+                    .as_ref()
+                    .and_then(|l| l.file_path.clone()),
+                line: node.source_location.as_ref().and_then(|l| l.line_number),
+            }),
+            _ => {}
+        }
+    }
+}
+
+impl Node {
+    fn outcome(&self) -> Outcome {
+        match self.result.as_deref() {
+            Some("Passed") => Outcome::Passed,
+            Some("Skipped") => Outcome::Skipped,
+            Some("Expected Failure") => Outcome::ExpectedFailure,
+            _ => Outcome::Failed,
         }
     }
 }
@@ -175,24 +356,11 @@ fn case_from_node(node: &Node, target: Option<&str>, suites: &[&str]) -> CaseRes
         Some(t) => format!("{t}/{tail}"),
         None => tail,
     };
-    let result = node.result.as_deref().unwrap_or("");
-    let outcome = match result {
-        "Passed" => Outcome::Passed,
-        "Skipped" => Outcome::Skipped,
-        "Expected Failure" => Outcome::ExpectedFailure,
-        _ => Outcome::Failed,
-    };
-    let mut failures: Vec<CaseFailure> = node
-        .children
-        .iter()
-        .filter(|c| c.node_type == "Failure Message")
-        .map(|c| CaseFailure {
-            message: c.name.clone(),
-            file: c.source_location.as_ref().and_then(|l| l.file_path.clone()),
-            line: c.source_location.as_ref().and_then(|l| l.line_number),
-        })
-        .collect();
+    let outcome = node.outcome();
+    let mut failures = Vec::new();
+    collect_failures(&node.children, "", &mut failures);
     if outcome == Outcome::Failed && failures.is_empty() {
+        let result = node.result.as_deref().unwrap_or("");
         failures.push(CaseFailure {
             message: if result == "Failed" {
                 "failed (xcresult records no failure message)".to_string()
@@ -359,6 +527,41 @@ pub fn apply_xctestrun(ids: Vec<TestId>, configs: &[Vec<XctestrunTarget>]) -> Ve
     ids.into_iter()
         .filter(|id| configs.iter().any(|c| c.iter().any(|t| runs(id, t))))
         .collect()
+}
+
+/// Apply the current scheme or test plan to the sorted output of `decode_enumeration`
+/// before applying command-line filters.
+pub fn scheme_tests(tests: Vec<TestId>, configs: &[Vec<XctestrunTarget>]) -> Result<Vec<TestId>> {
+    // Xcode 27.2 can mark a method disabled but still run it when the scheme
+    // omits its parentheses. CLI -only-testing accepts either spelling.
+    for target in configs.iter().flatten() {
+        for id in target
+            .skip
+            .iter()
+            .chain(&target.only)
+            .filter(|s| !s.ends_with(')'))
+        {
+            let method = TestId::new(format!("{}/{id}()", target.name));
+            if tests.binary_search(&method).is_ok() {
+                bail!("ambiguous test selection for {method}: the scheme or plan omits ()");
+            }
+        }
+    }
+    Ok(apply_xctestrun(tests, configs))
+}
+
+/// On a zero-result run, suggest only a unique ID from the active plan that differs
+/// from the requested ID solely by the backticks Xcode preserved. Never run the suggestion.
+pub fn suggested_escaped_id(available: &[TestId], only: &[String]) -> Option<TestId> {
+    let [requested] = only else { return None };
+    let mut matches = available.iter().filter(|id| {
+        id.as_str()
+            .bytes()
+            .filter(|b| *b != b'`')
+            .eq(requested.bytes())
+    });
+    let id = matches.next()?;
+    (id.as_str() != requested && matches.next().is_none()).then(|| id.clone())
 }
 
 /// The `.xctestrun` file xcodebuild wrote last for `scheme` under `<derived data>/Build/Products`.

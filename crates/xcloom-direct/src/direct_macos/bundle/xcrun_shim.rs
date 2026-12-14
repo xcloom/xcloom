@@ -1,6 +1,6 @@
 //! `xcrun` host-tool accelerator shim materialized for trusted shell script phases.
 
-use super::*;
+use super::script_xcrun_shim_enabled;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};

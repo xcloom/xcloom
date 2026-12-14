@@ -1,6 +1,6 @@
-use super::{RunResults, TestFramework, TestId};
+use super::{RunResults, SummaryCounts, TestFramework, TestId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Expected tests compared with the results a run reported.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -118,14 +118,20 @@ pub fn reconcile(
     if !problems.is_empty() {
         out.summary_mismatch = Some(problems.join("; "));
     }
-    if let Some(console) = console_total
-        && console != out.reported
-    {
-        out.console_mismatch = Some(format!(
-            "console output shows {console} test results, {} reports {}",
-            authoritative.source_label(),
-            out.reported
-        ));
+    if let Some(console) = console_total {
+        // The console counts configuration runs. xcresult groups them by method.
+        let runs: usize = authoritative
+            .configuration_results
+            .values()
+            .map(|c| c.total)
+            .sum();
+        let observed = if runs == 0 { out.reported } else { runs };
+        if console != observed {
+            out.console_mismatch = Some(format!(
+                "console output shows {console} test results, {} reports {observed}",
+                authoritative.source_label(),
+            ));
+        }
     }
     out
 }
@@ -136,6 +142,14 @@ pub struct ReportCompleteness {
     /// Number of tests expected before the run, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<usize>,
+    /// Per-configuration counts for the initial selection, before flake retries.
+    #[serde(default, skip_serializing_if = "no_configuration_breakdown")]
+    pub configuration_results: BTreeMap<String, SummaryCounts>,
+    #[serde(skip)]
+    pub configuration_exceptions: BTreeMap<String, BTreeMap<String, super::Outcome>>,
+    /// Fingerprints of effective plan inputs, only needed when matching retries.
+    #[serde(skip)]
+    pub configuration_inputs: BTreeMap<String, String>,
     /// Expected tests that got no result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_tests: Vec<String>,
@@ -154,6 +168,12 @@ pub struct ReportCompleteness {
     pub artifacts: Option<super::TestRunArtifacts>,
 }
 
+// Single-configuration results are used for retries. The method counts
+// already describe them in the public report.
+fn no_configuration_breakdown(counts: &BTreeMap<String, SummaryCounts>) -> bool {
+    counts.len() < 2
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -162,6 +182,9 @@ impl ReportCompleteness {
     pub fn from_reconciliation(rec: &Reconciliation, results: &RunResults) -> Self {
         Self {
             expected: rec.expected,
+            configuration_results: results.configuration_results.clone(),
+            configuration_exceptions: results.configuration_exceptions.clone(),
+            configuration_inputs: BTreeMap::new(),
             missing_tests: rec.missing.iter().map(|t| t.to_string()).collect(),
             result_source: Some(results.source_label()),
             expected_failures: results.counts().expected_failures,

@@ -7,7 +7,7 @@ use crate::devux::{parse_test_output, StructuredTestReport, TestArgs};
 use crate::test_extras_cli::{
     build_xcodebuild_build_for_testing_args, build_xcodebuild_test_args,
     build_xcodebuild_test_without_building_args, format_xcodebuild_filter_args,
-    scheme_testable_names, swift_testing_index_for_repo, test_level_diagnostic,
+    swift_testing_index_for_repo, test_level_diagnostic,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,15 +23,15 @@ use xcloom_core::test_results::{TestId, TestRunDir, TEST_RUNS_KEEP};
 use xcloom_direct::{
     direct_no_cache_env_enabled, ensure_path_confined_to_source_root,
     ensure_spm_manifest_host_eval_allowed, parse_xcworkspace_project_for_platform,
-    resolve_scheme_blueprint_name, resolve_scheme_testable_names,
-    resolve_trusted_project_confine_root, substitute_build_variables, PbxProject,
-    ResolvedPbxTarget, XCLOOM_DIRECT_NO_CACHE_ENV,
+    resolve_scheme_blueprint_name, resolve_trusted_project_confine_root,
+    substitute_build_variables, PbxProject, ResolvedPbxTarget, XCLOOM_DIRECT_NO_CACHE_ENV,
 };
+use xcloom_worker::scheme_discovery::{discover_test_target, DiscoveredXcodeTarget};
 use xcloom_worker::{
     apply_clean_build_env, apply_framework_env, build_scrubbed_untrusted_build_env,
-    collect_framework_env_warnings, discover_xcode_target_with_env, select_developer_dir,
-    short_unix_socket_tempdir, validate_local_untrusted_pr_inputs, worktree_cache,
-    xcode_major_version, xcodebuild_plugin_validation_args,
+    collect_framework_env_warnings, select_developer_dir, short_unix_socket_tempdir,
+    validate_local_untrusted_pr_inputs, worktree_cache, xcode_major_version,
+    xcodebuild_plugin_validation_args,
 };
 
 const DEFAULT_UNTRUSTED_PATH: &str =
@@ -72,16 +72,15 @@ pub(crate) fn enforce_untrusted_swiftpm_test_policy(
     ensure_spm_manifest_host_eval_allowed(repo_real, allow_untrusted_plugins)
 }
 
-/// Configure a `swift test` subprocess environment, clearing host secrets under `--untrusted-pr`.
-pub(crate) fn configure_swift_test_env(
-    cmd: &mut Command,
-    untrusted_pr: bool,
-    developer_dir: Option<&Path>,
-) {
-    if untrusted_pr {
-        let env = build_untrusted_test_env(developer_dir);
-        apply_clean_build_env(cmd, &env);
+/// Use the same executable and scrubbed environment for capabilities and test execution.
+pub(super) fn swift_test_command(repo: &Path, args: &TestArgs) -> Command {
+    let mut cmd = Command::new("swift");
+    cmd.arg("test").current_dir(repo);
+    if args.untrusted_pr {
+        let env = build_untrusted_test_env(args.developer_dir.as_deref());
+        apply_clean_build_env(&mut cmd, &env);
     }
+    cmd
 }
 
 /// Build the `xcodebuild` argument slice passed to `run_and_audit_expanded_xcode_build_settings`
@@ -165,14 +164,20 @@ pub(crate) struct UiTestHostAppSpec {
     pub(crate) bundle_id_hint: Option<String>,
 }
 
-fn filter_target_segment(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+fn filter_target_segment<'a>(proj: &PbxProject, raw: &'a str) -> Option<&'a str> {
+    let prefix = raw.split('/').next()?.trim();
+    if proj
+        .targets
+        .iter()
+        .any(|t| t.name == prefix || t.product_name == prefix)
+    {
+        return Some(prefix);
     }
-    let first_slash = trimmed.split('/').next().unwrap_or(trimmed).trim();
-    let first_dot = first_slash.split('.').next().unwrap_or(first_slash).trim();
-    (!first_dot.is_empty()).then_some(first_dot)
+    prefix
+        .split('.')
+        .next()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
 }
 
 fn select_active_ui_test_targets<'a>(
@@ -181,23 +186,17 @@ fn select_active_ui_test_targets<'a>(
     testable_names: &[String],
     filters: &[String],
 ) -> Vec<&'a ResolvedPbxTarget> {
-    let all_ui_tests: Vec<&ResolvedPbxTarget> =
-        proj.targets.iter().filter(|t| t.is_ui_test()).collect();
-    if all_ui_tests.is_empty() {
-        return Vec::new();
-    }
     let scheme_ui_tests = proj.select_ui_test_targets(target_hint, testable_names);
-    if filters.is_empty() {
+    if filters.is_empty() || scheme_ui_tests.is_empty() {
         return scheme_ui_tests;
     }
-    let unit_tests = proj.select_unit_test_targets(target_hint, testable_names);
     let mut matched: Vec<&ResolvedPbxTarget> = Vec::new();
     let mut has_unscoped_filter = false;
     for raw in filters {
-        let Some(seg) = filter_target_segment(raw) else {
+        let Some(seg) = filter_target_segment(proj, raw) else {
             continue;
         };
-        if let Some(ui_t) = all_ui_tests
+        if let Some(ui_t) = scheme_ui_tests
             .iter()
             .copied()
             .find(|t| t.name == seg || t.product_name == seg)
@@ -207,10 +206,9 @@ fn select_active_ui_test_targets<'a>(
             }
             continue;
         }
-        let targets_known_unit = unit_tests
-            .iter()
-            .any(|t| t.name == seg || t.product_name == seg);
-        if !targets_known_unit {
+        if !proj.targets.iter().any(|t| {
+            (t.is_unit_test() || t.is_ui_test()) && (t.name == seg || t.product_name == seg)
+        }) {
             has_unscoped_filter = true;
         }
     }
@@ -379,11 +377,14 @@ pub(crate) fn resolve_selected_ui_test_selection(
             ) else {
                 return UiTestSelection::default();
             };
-            let testables = if !scheme.trim().is_empty() {
-                resolve_scheme_testable_names(&proj_dir, scheme.trim(), Some(&confine))
-            } else {
-                Vec::new()
-            };
+            let testables =
+                match xcloom_direct::xcscheme::container_test_config(&proj_dir, scheme, &confine) {
+                    Some(config) if config.testable_names.is_empty() => {
+                        return UiTestSelection::default()
+                    }
+                    Some(config) => config.testable_names,
+                    None => Vec::new(),
+                };
             let hint = (!scheme.trim().is_empty()).then(|| {
                 let s = scheme.trim();
                 if proj
@@ -413,6 +414,7 @@ pub(crate) fn resolve_selected_ui_test_selection(
                 Some("26.0"),
             )
             .ok()
+            .filter(|ws| ws.scheme_file.is_none() || !ws.testable_names.is_empty())
             .map(|ws| {
                 (
                     ws.merged_project,
@@ -907,11 +909,7 @@ pub(crate) fn execute_xcodebuild_test_pass(
     let repo_id = repo_id_for_dir(repo_real);
     let (cache_base, l1_dir, base_dd_dir, work_dir) = resolve_xcodebuild_test_dirs(args, &repo_id);
     let no_cache = args.no_cache || direct_no_cache_env_enabled();
-    let _no_cache_dd_tmp = if no_cache {
-        Some(tempfile::tempdir()?)
-    } else {
-        None
-    };
+    let _no_cache_dd_tmp = no_cache.then(tempfile::tempdir).transpose()?;
     let dd_dir = _no_cache_dd_tmp
         .as_ref()
         .map(|t| t.path().to_path_buf())
@@ -943,8 +941,12 @@ pub(crate) fn execute_xcodebuild_test_pass(
         }
     }
 
-    let (container_args, scheme) =
-        discover_xcode_target_with_env(repo_real, &args.scheme, Some(&build_env))?;
+    let hint = args.requested_scheme(vcfg).unwrap_or_default();
+    let DiscoveredXcodeTarget {
+        container_args,
+        scheme,
+        ..
+    } = discover_test_target(repo_real, vcfg, hint, test_platform, Some(&build_env))?;
 
     if args.untrusted_pr {
         validate_untrusted_container_and_scheme(repo_real, &container_args, &scheme)?;
@@ -1036,20 +1038,16 @@ pub(crate) fn execute_xcodebuild_test_pass(
         args.stock,
         vcfg,
     );
-    let ui_test_selection = if test_platform == ApplePlatform::IosSimulator {
-        resolve_selected_ui_test_selection(
-            repo_real,
-            &container_args,
-            &scheme,
-            ui_test_config,
-            test_platform,
-            effective_filters,
-            vcfg,
-            args.untrusted_pr,
-        )
-    } else {
-        UiTestSelection::default()
-    };
+    let ui_test_selection = resolve_selected_ui_test_selection(
+        repo_real,
+        &container_args,
+        &scheme,
+        ui_test_config,
+        test_platform,
+        effective_filters,
+        vcfg,
+        args.untrusted_pr,
+    );
     let auto_stock_note = if test_platform == ApplePlatform::IosSimulator {
         should_auto_stock_simulator_for_ui_tests(
             sim_defaults.stock,
@@ -1108,11 +1106,7 @@ pub(crate) fn execute_xcodebuild_test_pass(
     let allow_untrusted_plugins = !args.untrusted_pr;
     let unsigned_overrides = test_platform.xcodebuild_unsigned_overrides();
     let ui_test_host_apps = ui_test_selection.host_apps;
-    let explicit_xcodebuild_cfg = if !args.configuration.trim().is_empty() {
-        Some(args.configuration.trim().to_string())
-    } else {
-        super::run_helpers::explicit_repo_configuration_for_mode(vcfg, "test")
-    };
+    let explicit_xcodebuild_cfg = args.requested_configuration(vcfg);
 
     // Snapshot pre-existing DiagnosticReports BEFORE running tests so prior crashes within the
     // lookback window never falsely fail a passing test run.
@@ -1129,131 +1123,94 @@ pub(crate) fn execute_xcodebuild_test_pass(
     }
     let t_run = Instant::now();
 
-    let (exit_ok, combined) =
-        if let (Some(sess), false) = (&sim_session, ui_test_host_apps.is_empty()) {
-            let mut bft_args = build_xcodebuild_build_for_testing_args(
-                &container_args,
-                &scheme,
-                explicit_xcodebuild_cfg.as_deref(),
-                &dest,
-                &dd_dir,
-                true,
-                unsigned_overrides,
-                &xc_filter_plan.only_testing_args,
-                no_cache,
-                &[],
-                allow_untrusted_plugins,
-            );
-            bft_args.extend(cache_flags.iter().cloned());
-            append_xcodebuild_test_extra_args(
-                &mut bft_args,
-                args.cloned_source_packages_dir.as_deref(),
-                vcfg,
-                args.untrusted_pr,
-                true,
-            );
-            let bft_out = spawn_xcodebuild_cmd(
-                repo_real,
-                &bft_args,
-                no_cache,
-                args.developer_dir.as_deref(),
-                Some(&build_env),
-                "build-for-testing",
-            )?;
-            if !bft_out.status.success() {
-                (
-                    false,
-                    format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&bft_out.stdout),
-                        String::from_utf8_lossy(&bft_out.stderr)
-                    ),
-                )
-            } else {
-                ensure_ui_test_host_apps_installed(
-                    &sess.udid,
-                    &dd_dir,
-                    &ui_test_host_apps,
-                    args.json,
-                    args.developer_dir.as_deref(),
-                    args.untrusted_pr.then_some(&build_env),
-                )?;
-                let mut twb_args = build_xcodebuild_test_without_building_args(
-                    &container_args,
-                    &scheme,
-                    explicit_xcodebuild_cfg.as_deref(),
-                    &dest,
-                    &dd_dir,
-                    true,
-                    unsigned_overrides,
-                    &xc_filter_plan.only_testing_args,
-                    allow_untrusted_plugins,
-                );
-                append_xcodebuild_test_extra_args(
-                    &mut twb_args,
-                    args.cloned_source_packages_dir.as_deref(),
-                    vcfg,
-                    args.untrusted_pr,
-                    false,
-                );
-                twb_args.extend(result_bundle_args.iter().cloned());
-                let twb_out = spawn_xcodebuild_cmd(
-                    repo_real,
-                    &twb_args,
-                    no_cache,
-                    args.developer_dir.as_deref(),
-                    Some(&build_env),
-                    "test-without-building",
-                )?;
-                (
-                    twb_out.status.success(),
-                    format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&twb_out.stdout),
-                        String::from_utf8_lossy(&twb_out.stderr)
-                    ),
-                )
-            }
-        } else {
-            let mut test_args = build_xcodebuild_test_args(
-                &container_args,
-                &scheme,
-                explicit_xcodebuild_cfg.as_deref(),
-                &dest,
-                &dd_dir,
-                sim_session.is_some(),
-                unsigned_overrides,
-                &xc_filter_plan.only_testing_args,
-                no_cache,
-                &[],
-                allow_untrusted_plugins,
-            );
-            test_args.extend(cache_flags.iter().cloned());
-            append_xcodebuild_test_extra_args(
-                &mut test_args,
-                args.cloned_source_packages_dir.as_deref(),
-                vcfg,
-                args.untrusted_pr,
-                true,
-            );
-            test_args.extend(result_bundle_args.iter().cloned());
-            let out = spawn_xcodebuild_cmd(
-                repo_real,
-                &test_args,
-                no_cache,
-                args.developer_dir.as_deref(),
-                Some(&build_env),
-                "test",
-            )?;
-            (
-                out.status.success(),
-                format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-            )
-        };
+    let staged = sim_session
+        .as_ref()
+        .filter(|_| !ui_test_host_apps.is_empty());
+    let config = container_path
+        .as_deref()
+        .and_then(|container| {
+            xcloom_direct::xcscheme::container_test_config(container, &scheme, &confine_root)
+        })
+        .unwrap_or_default();
+    let run_action = |argv: &[String], action: &str| {
+        spawn_xcodebuild_cmd(
+            repo_real,
+            argv,
+            no_cache,
+            args.developer_dir.as_deref(),
+            Some(&build_env),
+            action,
+        )
+    };
+    let build_args = if staged.is_some() {
+        build_xcodebuild_build_for_testing_args
+    } else {
+        build_xcodebuild_test_args
+    };
+    let mut test_args = build_args(
+        &container_args,
+        &scheme,
+        explicit_xcodebuild_cfg.as_deref(),
+        &dest,
+        &dd_dir,
+        sim_session.is_some(),
+        unsigned_overrides,
+        &xc_filter_plan.only_testing_args,
+        no_cache,
+        &[],
+        allow_untrusted_plugins,
+    );
+    test_args.extend(cache_flags.iter().cloned());
+    append_xcodebuild_test_extra_args(
+        &mut test_args,
+        args.cloned_source_packages_dir.as_deref(),
+        vcfg,
+        args.untrusted_pr,
+        true,
+    );
+    if staged.is_none() {
+        test_args.extend(result_bundle_args.iter().cloned());
+    }
+    let mut output = run_action(&test_args, &test_args[0])?;
+    let staged_build_failed = staged.is_some() && !output.status.success();
+    if let Some(sess) = staged
+        && output.status.success()
+    {
+        ensure_ui_test_host_apps_installed(
+            &sess.udid,
+            &dd_dir,
+            &ui_test_host_apps,
+            args.json,
+            args.developer_dir.as_deref(),
+            args.untrusted_pr.then_some(&build_env),
+        )?;
+        let mut twb_args = build_xcodebuild_test_without_building_args(
+            &container_args,
+            &scheme,
+            explicit_xcodebuild_cfg.as_deref(),
+            &dest,
+            &dd_dir,
+            true,
+            unsigned_overrides,
+            &xc_filter_plan.only_testing_args,
+            allow_untrusted_plugins,
+        );
+        append_xcodebuild_test_extra_args(
+            &mut twb_args,
+            args.cloned_source_packages_dir.as_deref(),
+            vcfg,
+            args.untrusted_pr,
+            false,
+        );
+        twb_args.extend(result_bundle_args.iter().cloned());
+        output = run_action(&twb_args, "test-without-building")?;
+    }
+    let exit_ok = output.status.success();
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     if !no_cache {
         let _ = wt_cache.after_build(&work_dir, &combined, &build_env, exit_ok);
@@ -1267,8 +1224,8 @@ pub(crate) fn execute_xcodebuild_test_pass(
         t_run.elapsed().as_secs_f64(),
         &crash_baseline,
     );
-    let testables = scheme_testable_names(repo_real, &confine_root, &container_args, &scheme);
-    let st_index = swift_testing_index_for_repo(repo_real, args, &testables);
+    let st_index =
+        swift_testing_index_for_repo(repo_real, args, vcfg, test_platform, &config.testable_names);
     let mut rep = parse_test_output(
         "xcodebuild",
         exit_ok,
@@ -1277,12 +1234,7 @@ pub(crate) fn execute_xcodebuild_test_pass(
         crashes,
         Some(&st_index),
     );
-    if let Err(err) = run_dir.write_raw_log(&combined) {
-        rep.diagnostics.push(test_level_diagnostic(
-            "warning",
-            format!("could not keep the raw test log: {err:#}"),
-        ));
-    }
+    super::test_reporting::save_test_log(&mut rep, &mut run_dir, &combined);
     let mut enum_argv = build_xcodebuild_test_without_building_args(
         &container_args,
         &scheme,
@@ -1301,18 +1253,29 @@ pub(crate) fn execute_xcodebuild_test_pass(
         args.untrusted_pr,
         false,
     );
+    let retry_inputs =
+        (!exit_ok || args.only_failed || args.retry_flakes > 0).then(|| config.retry_inputs());
     let enumerate = EnumerateRequest {
         repo_real,
         argv: enum_argv,
         output: run_dir.path().join("enumerate-tests.json"),
-        products_dir: dd_dir.join("Build/Products"),
-        scheme: &scheme,
+        staged: staged.map(|_| (dd_dir.join("Build/Products"), scheme.as_str())),
+        config,
         only_testing: &xc_filter_plan.only_testing_args,
         no_cache,
         developer_dir: args.developer_dir.as_deref(),
         build_env: Some(&build_env),
     };
-    apply_result_bundle(&mut rep, exit_ok, &result_bundle, &run_dir, &enumerate);
+    if staged_build_failed {
+        rep.test_build_failed = true;
+        rep.completeness.artifacts = Some(run_dir.artifacts());
+    } else {
+        apply_result_bundle(&mut rep, exit_ok, &result_bundle, &run_dir, enumerate);
+    }
+    rep.retained_runs.push(run_dir);
+    if let Some(inputs) = retry_inputs {
+        rep.completeness.configuration_inputs = inputs;
+    }
     rep.engine = Some("xcodebuild".to_string());
     rep.engine_fallback_reason = fallback_reason;
     rep.slim_plan = sim_session.as_ref().and_then(|s| s.applied_slim_plan());
@@ -1335,10 +1298,9 @@ struct EnumerateRequest<'a> {
     repo_real: &'a Path,
     argv: Vec<String>,
     output: PathBuf,
-    /// Where the run's `.xctestrun` file is; its skip and selection lists apply on top of the
-    /// enumeration, which ignores them.
-    products_dir: PathBuf,
-    scheme: &'a str,
+    /// Only build-for-testing writes a manifest. Plain test may leave an old one in place.
+    staged: Option<(PathBuf, &'a str)>,
+    config: xcloom_direct::ResolvedSchemeTestConfig,
     /// The run's `-only-testing:` ids; xcodebuild ignores them while enumerating.
     only_testing: &'a [String],
     no_cache: bool,
@@ -1346,9 +1308,39 @@ struct EnumerateRequest<'a> {
     build_env: Option<&'a HashMap<String, String>>,
 }
 
+fn enumeration_targets(
+    staged: Option<(PathBuf, &str)>,
+    mut config: xcloom_direct::ResolvedSchemeTestConfig,
+) -> Result<Vec<Vec<xcresult::XctestrunTarget>>> {
+    if let Some((dir, scheme)) = staged {
+        let path = xcresult::newest_xctestrun(&dir, scheme)
+            .with_context(|| format!("no {scheme}_*.xctestrun under {}", dir.display()))?;
+        return xcresult::decode_xctestrun(
+            &fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+        );
+    }
+    if config.testable_names.is_empty() || !config.unsupported_issues.is_empty() {
+        bail!("cannot establish the current scheme's test selection");
+    }
+    let mut targets = Vec::with_capacity(config.testable_names.len());
+    for name in config.testable_names {
+        let rules = config
+            .per_target_selection
+            .remove(&name)
+            .unwrap_or_default();
+        targets.push(xcresult::XctestrunTarget {
+            name,
+            skip: rules.skipped_tests,
+            only: rules.selected_tests,
+        });
+    }
+    Ok(vec![targets])
+}
+
 impl EnumerateRequest<'_> {
-    fn run(&self) -> Result<Vec<TestId>> {
-        let mut argv = self.argv.clone();
+    fn run(self) -> Result<Vec<TestId>> {
+        let configs = enumeration_targets(self.staged, self.config)?;
+        let mut argv = self.argv;
         argv.extend([
             "-enumerate-tests".to_string(),
             "-test-enumeration-format".to_string(),
@@ -1375,23 +1367,8 @@ impl EnumerateRequest<'_> {
         }
         let json = fs::read_to_string(&self.output)
             .with_context(|| format!("reading {}", self.output.display()))?;
-        let xctestrun =
-            xcresult::newest_xctestrun(&self.products_dir, self.scheme).with_context(|| {
-                format!(
-                    "no {}_*.xctestrun under {} names the scheme's test selection",
-                    self.scheme,
-                    self.products_dir.display()
-                )
-            })?;
-        let configs = xcresult::decode_xctestrun(
-            &fs::read(&xctestrun).with_context(|| format!("reading {}", xctestrun.display()))?,
-        )?;
         let enumerated = xcresult::decode_enumeration(&json)?;
-        Ok(xcresult::select(
-            xcresult::apply_xctestrun(enumerated, &configs),
-            self.only_testing,
-            &[],
-        ))
+        xcresult::scheme_tests(enumerated, &configs)
     }
 }
 
@@ -1402,19 +1379,28 @@ fn apply_result_bundle(
     exit_ok: bool,
     result_bundle: &Path,
     run_dir: &TestRunDir,
-    enumerate: &EnumerateRequest<'_>,
+    enumerate: EnumerateRequest<'_>,
 ) {
-    let loaded = XcresultSource {
+    let source = XcresultSource {
         bundle: result_bundle,
-    }
-    .load(enumerate.developer_dir);
+    };
+    let developer_dir = enumerate.developer_dir;
+    let ran_build = enumerate.staged.is_none();
+    let loaded = source.load(developer_dir).map(|mut results| {
+        xcresult::check_configurations(&mut results, &enumerate.config.active_configurations);
+        results
+    });
     apply_loaded_result_bundle(
         rep,
         exit_ok,
         loaded,
+        enumerate.only_testing,
         || enumerate.run(),
         run_dir.artifacts(),
     );
+    if ran_build && !exit_ok && rep.executed == 0 && !rep.completeness.is_incomplete() {
+        rep.test_build_failed = source.confirms_build_failure(developer_dir);
+    }
 }
 
 /// [`apply_result_bundle`] once the bundle was read. A passing run fails as incomplete when its
@@ -1426,13 +1412,19 @@ fn apply_loaded_result_bundle(
     rep: &mut StructuredTestReport,
     exit_ok: bool,
     loaded: Result<xcloom_core::test_results::RunResults>,
+    only_testing: &[String],
     enumerate: impl FnOnce() -> Result<Vec<TestId>>,
     artifacts: xcloom_core::test_results::TestRunArtifacts,
 ) {
     match loaded {
         Ok(results) if exit_ok || !results.cases.is_empty() => {
             let expected = match enumerate() {
-                Ok(ids) => Some(ids),
+                Ok(ids) => {
+                    if results.cases.is_empty() {
+                        rep.suggested_test_id = xcresult::suggested_escaped_id(&ids, only_testing);
+                    }
+                    Some(xcresult::select(ids, only_testing, &[]))
+                }
                 Err(err) if results.cases.is_empty() => {
                     return mark_unverifiable(
                         rep,
@@ -1481,442 +1473,5 @@ fn apply_loaded_result_bundle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ONE_FAILED: &str = "Test Case '-[AuthTests testRefresh]' failed (0.042 seconds).\n";
-
-    fn loaded_report(
-        exit_ok: bool,
-        console: &str,
-        loaded: Result<xcloom_core::test_results::RunResults>,
-        enumerate: Result<Vec<TestId>>,
-    ) -> StructuredTestReport {
-        let mut rep = parse_test_output("xcodebuild", exit_ok, console, 1.0, Vec::new(), None);
-        apply_loaded_result_bundle(&mut rep, exit_ok, loaded, || enumerate, Default::default());
-        rep
-    }
-
-    #[test]
-    fn a_passing_run_without_results_or_expected_list_is_incomplete() {
-        let empty = xcloom_core::test_results::RunResults::empty(
-            xcloom_core::test_results::ResultSource::Xcresult,
-        );
-        let rep = loaded_report(
-            true,
-            "",
-            Ok(empty),
-            Err(anyhow::anyhow!("enumerate failed")),
-        );
-        assert!(!rep.ok);
-        assert!(rep.completeness.is_incomplete(), "{:?}", rep.completeness);
-    }
-
-    #[test]
-    fn a_failing_run_with_an_unreadable_bundle_is_incomplete_once_tests_reported() {
-        let rep = loaded_report(
-            false,
-            ONE_FAILED,
-            Err(anyhow::anyhow!("bundle unreadable")),
-            Ok(Vec::new()),
-        );
-        assert!(rep.completeness.is_incomplete(), "{:?}", rep.completeness);
-        // A build error: no test reported, the console explains the failure.
-        let rep = loaded_report(
-            false,
-            "error: build failed\n",
-            Err(anyhow::anyhow!("no bundle")),
-            Ok(Vec::new()),
-        );
-        assert!(!rep.completeness.is_incomplete());
-    }
-
-    fn write_sample_ui_test_xcodeproj(root: &Path, include_test_target_name: bool) -> PathBuf {
-        let xp = root.join("Scamp.xcodeproj");
-        fs::create_dir_all(&xp).unwrap();
-        let test_target_line = if include_test_target_name {
-            "\t\t\t\tTEST_TARGET_NAME = ScampApp;\n"
-        } else {
-            ""
-        };
-        let pbx = format!(
-            r#"// !$*UTF8*$!
-{{
-	archiveVersion = 1;
-	classes = {{}};
-	objectVersion = 56;
-	objects = {{
-		100000000000000000000001 /* ScampApp */ = {{
-			isa = PBXNativeTarget;
-			buildConfigurationList = 200000000000000000000001;
-			buildPhases = ();
-			dependencies = ();
-			name = ScampApp;
-			productName = Scamp;
-			productType = "com.apple.product-type.application";
-		}};
-		100000000000000000000002 /* ScampTests */ = {{
-			isa = PBXNativeTarget;
-			buildConfigurationList = 200000000000000000000002;
-			buildPhases = ();
-			dependencies = ();
-			name = ScampTests;
-			productName = ScampTests;
-			productType = "com.apple.product-type.bundle.unit-test";
-		}};
-		100000000000000000000003 /* ScampIntentTests */ = {{
-			isa = PBXNativeTarget;
-			buildConfigurationList = 200000000000000000000003;
-			buildPhases = ();
-			dependencies = (400000000000000000000001);
-			name = ScampIntentTests;
-			productName = ScampIntentTests;
-			productType = "com.apple.product-type.bundle.ui-testing";
-		}};
-		400000000000000000000001 = {{
-			isa = PBXTargetDependency;
-			target = 100000000000000000000001;
-		}};
-		200000000000000000000001 = {{
-			isa = XCConfigurationList;
-			buildConfigurations = (300000000000000000000001);
-			defaultConfigurationName = Debug;
-		}};
-		200000000000000000000002 = {{
-			isa = XCConfigurationList;
-			buildConfigurations = (300000000000000000000002);
-			defaultConfigurationName = Debug;
-		}};
-		200000000000000000000003 = {{
-			isa = XCConfigurationList;
-			buildConfigurations = (300000000000000000000003);
-			defaultConfigurationName = Debug;
-		}};
-		300000000000000000000001 = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-				PRODUCT_BUNDLE_IDENTIFIER = app.scamp.ios;
-				PRODUCT_NAME = Scamp;
-				SDKROOT = iphoneos;
-			}};
-			name = Debug;
-		}};
-		300000000000000000000002 = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-				PRODUCT_BUNDLE_IDENTIFIER = app.scamp.ios.tests;
-				PRODUCT_NAME = ScampTests;
-				SDKROOT = iphoneos;
-			}};
-			name = Debug;
-		}};
-		300000000000000000000003 = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-				PRODUCT_BUNDLE_IDENTIFIER = app.scamp.ios.intenttests;
-				PRODUCT_NAME = ScampIntentTests;
-				SDKROOT = iphoneos;
-{test_target_line}			}};
-			name = Debug;
-		}};
-		900000000000000000000001 = {{
-			isa = PBXProject;
-			buildConfigurationList = 200000000000000000000001;
-			targets = (
-				100000000000000000000001,
-				100000000000000000000002,
-				100000000000000000000003,
-			);
-		}};
-	}};
-	rootObject = 900000000000000000000001;
-}}
-"#
-        );
-        fs::write(xp.join("project.pbxproj"), pbx).unwrap();
-        xp
-    }
-
-    #[test]
-    fn extracts_ui_test_host_app_product_name_and_bundle_id_from_pbxproj() {
-        let td = tempfile::tempdir().unwrap();
-        let _xp = write_sample_ui_test_xcodeproj(td.path(), true);
-        let container = vec!["-project".to_string(), "Scamp.xcodeproj".to_string()];
-
-        // Selecting the UI-testing target extracts `Scamp` (PRODUCT_NAME of `ScampApp`).
-        let specs = resolve_selected_ui_test_host_apps(
-            td.path(),
-            &container,
-            "ScampApp",
-            ApplePlatform::IosSimulator,
-            &["ScampIntentTests".to_string()],
-            None,
-            false,
-        );
-        assert_eq!(
-            specs,
-            vec![UiTestHostAppSpec {
-                ui_test_target: "ScampIntentTests".to_string(),
-                host_target_name: "ScampApp".to_string(),
-                host_product_name: "Scamp".to_string(),
-                bundle_id_hint: Some("app.scamp.ios".to_string()),
-            }]
-        );
-
-        // Selecting ONLY the unit-test target does NOT activate the UI-test host pre-install path.
-        let unit_only = resolve_selected_ui_test_host_apps(
-            td.path(),
-            &container,
-            "ScampApp",
-            ApplePlatform::IosSimulator,
-            &["ScampTests".to_string()],
-            None,
-            false,
-        );
-        assert!(unit_only.is_empty());
-
-        // Selection still records the `bundle.ui-testing` target even when `TEST_TARGET_NAME` is absent,
-        // and auto-stock triggers on either selected UI-test targets or a `bundle.ui-testing` fallback reason.
-        let note_selected = should_auto_stock_simulator_for_ui_tests(
-            false,
-            &["ScampIntentTests".to_string()],
-            None,
-        );
-        assert!(note_selected
-            .as_deref()
-            .is_some_and(|n| n.contains("ScampIntentTests") && n.contains("stock mode")));
-        assert!(should_auto_stock_simulator_for_ui_tests(
-            true,
-            &["ScampIntentTests".to_string()],
-            Some("bundle.ui-testing target unsupported"),
-        )
-        .is_none());
-        let note_fallback = should_auto_stock_simulator_for_ui_tests(
-            false,
-            &[],
-            Some(
-                "target ScampIntentTests has product type com.apple.product-type.bundle.ui-testing",
-            ),
-        );
-        assert!(note_fallback
-            .as_deref()
-            .is_some_and(|n| n.contains("bundle.ui-testing") && n.contains("stock mode")));
-        assert!(should_auto_stock_simulator_for_ui_tests(false, &[], None).is_none());
-
-        // macOS platform never activates the iOS Simulator host pre-install path.
-        let mac_specs = resolve_selected_ui_test_host_apps(
-            td.path(),
-            &container,
-            "ScampApp",
-            ApplePlatform::MacOs,
-            &["ScampIntentTests".to_string()],
-            None,
-            false,
-        );
-        assert!(mac_specs.is_empty());
-    }
-
-    #[test]
-    fn skips_ui_test_host_install_when_test_target_name_is_absent() {
-        let td = tempfile::tempdir().unwrap();
-        let _xp = write_sample_ui_test_xcodeproj(td.path(), false);
-        let container = vec!["-project".to_string(), "Scamp.xcodeproj".to_string()];
-
-        let specs = resolve_selected_ui_test_host_apps(
-            td.path(),
-            &container,
-            "ScampApp",
-            ApplePlatform::IosSimulator,
-            &["ScampIntentTests".to_string()],
-            None,
-            false,
-        );
-        assert!(specs.is_empty());
-    }
-
-    #[test]
-    fn locates_built_simulator_host_app_via_xctestrun_and_confined_fallback() {
-        let td = tempfile::tempdir().unwrap();
-        let dd = td.path().join("dd");
-        let products = dd.join("Build/Products");
-        let staging_app = products.join("Staging-iphonesimulator/Scamp.app");
-        fs::create_dir_all(&staging_app).unwrap();
-        let canon_staging = fs::canonicalize(&staging_app).unwrap();
-        assert_eq!(
-            locate_built_simulator_host_app(&dd, "Scamp"),
-            Some(canon_staging.clone())
-        );
-
-        // Traversal names are rejected before filesystem lookup.
-        assert_eq!(locate_built_simulator_host_app(&dd, "../Scamp"), None);
-
-        // FormatVersion 1 `.xctestrun` with `__TESTROOT__` wins over fallback scanning.
-        let custom_app = products.join("Custom-iphonesimulator/Scamp.app");
-        fs::create_dir_all(&custom_app).unwrap();
-        let canon_custom = fs::canonicalize(&custom_app).unwrap();
-        fs::write(
-            products.join("Scamp_iphonesimulator-arm64.xctestrun"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>ScampIntentTests</key>
-  <dict>
-    <key>UITargetAppPath</key>
-    <string>__TESTROOT__/Custom-iphonesimulator/Scamp.app</string>
-  </dict>
-</dict></plist>
-"#,
-        )
-        .unwrap();
-        let spec = UiTestHostAppSpec {
-            ui_test_target: "ScampIntentTests".to_string(),
-            host_target_name: "ScampApp".to_string(),
-            host_product_name: "Scamp".to_string(),
-            bundle_id_hint: Some("app.scamp.ios".to_string()),
-        };
-        assert_eq!(
-            resolve_built_ui_test_host_app(&dd, &spec),
-            Some(canon_custom)
-        );
-
-        // `.xctestrun` pointing outside `Build/Products` is rejected (confine check),
-        // falling back to the confined simulator product.
-        let outside_app = td.path().join("Outside.app");
-        fs::create_dir_all(&outside_app).unwrap();
-        fs::write(
-            products.join("Scamp_iphonesimulator-arm64.xctestrun"),
-            format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>TestConfigurations</key>
-  <array><dict>
-    <key>TestTargets</key>
-    <array><dict>
-      <key>BlueprintName</key><string>ScampIntentTests</string>
-      <key>UITargetAppPath</key><string>{}</string>
-    </dict></array>
-  </dict></dict></array>
-</dict></plist>
-"#,
-                outside_app.display()
-            ),
-        )
-        .unwrap();
-        assert_eq!(locate_host_app_from_xctestrun(&dd, &spec), None);
-        assert!(resolve_built_ui_test_host_app(&dd, &spec)
-            .unwrap()
-            .starts_with(fs::canonicalize(&products).unwrap()));
-    }
-
-    #[test]
-    fn untrusted_test_env_scrubs_secrets_and_spm_policy_refuses_host_eval() {
-        let env = build_untrusted_test_env_from(
-            vec![
-                ("HOME".into(), "/Users/tester".into()),
-                ("ASC_PRIVATE_KEY".into(), "secret-asc".into()),
-                ("GH_TOKEN".into(), "dummy-gh-token-for-scrub-test".into()),
-                ("XCLOOM_TOKEN".into(), "xcl_secret".into()),
-                ("SWIFTPM_ENABLE_PLUGINS".into(), "1".into()),
-                ("AWS_SECRET_ACCESS_KEY".into(), "aws".into()),
-            ],
-            Some(Path::new("/Applications/Xcode.app/Contents/Developer")),
-        );
-        assert_eq!(env.get("HOME").map(String::as_str), Some("/Users/tester"));
-        assert_eq!(
-            env.get("DEVELOPER_DIR").map(String::as_str),
-            Some("/Applications/Xcode.app/Contents/Developer")
-        );
-        assert!(env.contains_key("PATH"));
-        assert!(!env.contains_key("ASC_PRIVATE_KEY"));
-        assert!(!env.contains_key("GH_TOKEN"));
-        assert!(!env.contains_key("XCLOOM_TOKEN"));
-        assert!(!env.contains_key("SWIFTPM_ENABLE_PLUGINS"));
-        assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
-
-        let td = tempfile::tempdir().unwrap();
-        fs::write(
-            td.path().join("Package.swift"),
-            "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Demo\")\n",
-        )
-        .unwrap();
-        let err = enforce_untrusted_swiftpm_test_policy(td.path(), None, false).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("--untrusted-pr"),
-            "unexpected error: {err:#}"
-        );
-
-        let audit = build_xcodebuild_test_audit_args(
-            &["-project".into(), "Demo.xcodeproj".into()],
-            "Demo",
-            Path::new("/tmp/untrusted-dd"),
-            Some("generic/platform=iOS Simulator"),
-            &["CODE_SIGNING_ALLOWED=NO"],
-        );
-        assert_eq!(audit[0], "test");
-        assert!(audit
-            .windows(2)
-            .any(|w| w == ["-derivedDataPath", "/tmp/untrusted-dd"]));
-        assert!(audit
-            .windows(2)
-            .any(|w| w == ["-destination", "generic/platform=iOS Simulator"]));
-        assert!(audit.contains(&"-disableAutomaticPackageResolution".to_string()));
-        assert!(audit.contains(&"-onlyUsePackageVersionsFromResolvedFile".to_string()));
-        assert!(audit.contains(&"-skipPackageUpdates".to_string()));
-        assert!(audit.contains(&"ENABLE_USER_SCRIPT_SANDBOXING=YES".to_string()));
-        assert!(!audit.contains(&"-skipPackagePluginValidation".to_string()));
-        assert!(!audit.contains(&"-skipMacroValidation".to_string()));
-    }
-
-    #[test]
-    fn host_app_preinstall_always_installs_fresh_build_and_errors_when_missing() {
-        let td = tempfile::tempdir().unwrap();
-        let dd = td.path().join("dd");
-        let app_dir = dd.join("Build/Products/Debug-iphonesimulator/Scamp.app");
-        fs::create_dir_all(&app_dir).unwrap();
-        let canon_app = fs::canonicalize(&app_dir).unwrap();
-
-        let specs = vec![UiTestHostAppSpec {
-            ui_test_target: "ScampIntentTests".to_string(),
-            host_target_name: "ScampApp".to_string(),
-            host_product_name: "Scamp".to_string(),
-            bundle_id_hint: None,
-        }];
-
-        // Always installs freshly built host app (never skips on reused simulators).
-        let mut installed = Vec::new();
-        let res = ensure_ui_test_host_apps_installed_with(
-            "SIM-REUSED",
-            &dd,
-            &specs,
-            true,
-            |udid, path| {
-                installed.push((udid.to_string(), path.to_path_buf()));
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            installed,
-            vec![("SIM-REUSED".to_string(), canon_app.clone())]
-        );
-        assert_eq!(res, vec![canon_app]);
-
-        // Missing host `.app` fails explicitly instead of silently continuing.
-        let empty_dd = td.path().join("empty-dd");
-        fs::create_dir_all(empty_dd.join("Build/Products")).unwrap();
-        let missing_err = ensure_ui_test_host_apps_installed_with(
-            "SIM-CLEAN",
-            &empty_dd,
-            &specs,
-            true,
-            |_udid, _path| Ok(()),
-        )
-        .unwrap_err();
-        let msg = format!("{missing_err:#}");
-        assert!(
-            msg.contains("Scamp.app") && msg.contains("ScampIntentTests"),
-            "expected clear missing-host-app error naming target and bundle, got: {msg}"
-        );
-    }
-}
+#[path = "test_xcodebuild_tests.rs"]
+mod tests;

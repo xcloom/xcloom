@@ -52,13 +52,15 @@ pub use settings::{
     build_resolved_app_info_plist, build_resolved_app_info_plist_with_manifest,
     build_resolved_appex_info_plist, build_resolved_appex_info_plist_with_manifest,
     build_resolved_xctest_info_plist_with_manifest, c99_ext_identifier, collect_config_list_names,
-    contains_compiler_plugin_or_macro_flag, debug_info_mode, resolve_config_list,
-    resolve_target_explicit_entitlements, rfc1034_identifier, split_shell_words,
-    substitute_build_variables, validate_compiler_flags,
+    contains_compiler_plugin_or_macro_flag, debug_info_mode, elide_empty_info_plist_keys,
+    resolve_config_list, resolve_target_explicit_entitlements, rfc1034_identifier,
+    split_shell_words, substitute_build_variables, validate_compiler_flags,
+    INFOPLIST_ELIDE_IF_EMPTY_KEYS,
 };
 pub(crate) use settings::{
     collect_config_list_names_ref, is_macho_dyld_rpath_token, resolve_config_list_ref,
 };
+pub(crate) use spm_manifest::SpmTargetPaths;
 pub use spm_manifest::{
     discover_local_spm_test_target_names, discover_spm_executable_product,
     discover_spm_xcassets_in_package, find_built_binary_in_scratch, hash_swiftmodule_dir,
@@ -69,11 +71,11 @@ pub use spm_manifest::{
 pub use support::{
     candidate_toolchain_bin_dirs, compile_xcstrings_json, compile_xcstrings_to_lproj,
     compute_object_cache_toolchain_digest, create_fs_symlink, detect_sdk_version,
-    ensure_path_confined_to_source_root, ensure_safe_bundle_leaf_name,
-    ensure_single_path_confined_to_source_root, env_file, find_executable,
-    find_toolchain_clang_resource_dir, fingerprint_header_dirs, fingerprint_header_dirs_rel,
-    finish_checked_output, finish_checked_output_captured, finish_checked_output_limited,
-    is_executable_file, load_or_synthesize_sdk_manifest,
+    ensure_bundle_resource_confined_to_source_root, ensure_path_confined_to_source_root,
+    ensure_safe_bundle_leaf_name, ensure_single_path_confined_to_source_root, env_file,
+    find_executable, find_toolchain_clang_resource_dir, fingerprint_header_dirs,
+    fingerprint_header_dirs_rel, finish_checked_output, finish_checked_output_captured,
+    finish_checked_output_limited, is_executable_file, load_or_synthesize_sdk_manifest,
     maybe_stage_host_darwin_swift_resource_dir, normalize_cache_key_arg,
     normalize_cache_key_arg_with_root_aliases, normalize_cache_key_arg_with_roots,
     normalize_worktree_external_arg_lexically, product_link_flags, query_first_line,
@@ -82,9 +84,9 @@ pub use support::{
     unique_cache_tmp_path, verify_host_swift_sdk_compatibility, CompiledStringCatalog,
     LinuxProjectKind, ProductLinkFlags,
 };
-pub(crate) use workspace::find_xcodeproj_in_dir;
 pub use workspace::{
     collect_plan_unsupported_inputs, detect_project_kind, parse_xcodeproj_with_subprojects_graph,
     parse_xcworkspace_project_for_platform, parse_xcworkspace_project_graph,
     ResolvedWorkspaceGraph,
 };
+pub(crate) use workspace::{find_xcodeproj_in_dir, JsonProjectManifest};

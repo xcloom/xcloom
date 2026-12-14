@@ -16,8 +16,9 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Version of the lease record layout. `0` means the record predates tokens.
-pub const LEASE_RECORD_SCHEMA: u32 = 2;
+/// Version of the lease record layout. `0` means the record predates tokens; `3` requires a
+/// captured `boot_token` on every committed `booted_by_xcloom` lease (failing closed otherwise).
+pub const LEASE_RECORD_SCHEMA: u32 = 3;
 
 /// Environment variable a lease holder can set instead of passing `--lease-token`.
 pub const ENV_SIM_LEASE_TOKEN: &str = "XCLOOM_SIM_LEASE_TOKEN";

@@ -329,6 +329,62 @@ fn hand_built_error_objects_are_completed_when_printed() {
 }
 
 #[test]
+fn zero_match_with_an_enumerated_spelling_guides_cli_and_mcp_to_the_exact_id() {
+    let id = "CoreTests/ArrayTests/`keeps first`()";
+    let doc = crate::output::json_status_document(
+        json!({"executed":0, "failed":0, "suggested_test_id":id}),
+        Some(("test_failed", "The selection matched 0 tests.")),
+    );
+    let cli = printed_error(doc.clone(), "test");
+    let result =
+        crate::mcp_server::tool_call_result("xcloom_test", &json!({}), Ok(doc.to_string()));
+    let mcp: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["isError"], true);
+    assert_eq!(mcp["suggested_test_id"], id);
+    assert_eq!(fields(&mcp["error"]), fields(&cli));
+    let next = cli["next_command"].as_str().unwrap();
+    assert!(next.contains("suggested_test_id") && next.contains("only_testing"));
+    assert!(!next.contains("--only-failed"));
+}
+
+#[test]
+fn retry_guidance_requires_a_failed_test_in_the_current_report() {
+    for (executed, failed) in [(0, 0), (3, 0), (3, 1)] {
+        let doc = crate::output::json_status_document(
+            json!({"executed": executed, "failed": failed}),
+            Some(("test_failed", "test command failed")),
+        );
+        let result =
+            crate::mcp_server::tool_call_result("xcloom_test", &json!({}), Ok(doc.to_string()));
+        assert_eq!(result["isError"], true);
+        let mcp: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let cli = printed_error(doc.clone(), "test");
+        assert_eq!(fields(&mcp["error"]), fields(&cli));
+        assert_eq!(cli["code"], "test_failed");
+        if failed > 0 {
+            assert_eq!(cli["next_command"], "xcloom test --only-failed");
+            continue;
+        }
+        let next = cli["next_command"].as_str().unwrap();
+        assert!(!next.contains("--only-failed"));
+        assert!(next.contains("original test request"));
+        if executed == 0 {
+            assert!(cli["likely_cause"]
+                .as_str()
+                .unwrap()
+                .contains("earlier run"));
+        }
+        let mut specific = doc;
+        specific["error"]["next_command"] = json!("Fix the selected destination.");
+        assert_eq!(
+            printed_error(specific, "test")["next_command"],
+            "Fix the selected destination."
+        );
+    }
+}
+
+#[test]
 fn mcp_error_results_carry_the_same_fields_as_cli_json() {
     let scheme = || -> anyhow::Error {
         xcloom_direct::DirectInvalidInputError::unknown_scheme(RECORDED_SCHEME_MESSAGE).into()
@@ -669,6 +725,31 @@ fn long_summaries_end_at_a_clause_or_a_word_never_inside_one() {
 /// A build that failed on compile errors points at the first error and at building again, not
 /// at `xcloom doctor` (recorded from the audit's `fail1.json`).
 #[test]
+fn unreadable_bundle_resource_points_to_project_setup_for_cli_and_mcp() {
+    for (code, command, prefix) in [
+        ("build_failed", "build", ""),
+        ("runtime_error", "test", "executing initial test pass: "),
+    ] {
+        let msg = format!("{prefix}reading bundle resource 'Assets/Required.plist' for target 'Sample': No such file or directory (os error 2)");
+        let cli = cli_error(&CliError::err(code, &msg), command);
+        let mcp = mcp_error(&format!("xcloom_{command}"), CliError::err(code, &msg));
+        for error in [&cli, &mcp] {
+            assert_eq!(error["code"], code);
+            assert!(error["summary"]
+                .as_str()
+                .unwrap()
+                .contains("Required.plist"));
+            let next = error["next_command"].as_str().unwrap();
+            assert!(
+                next.contains("setup") && !next.contains("--engine"),
+                "{next}"
+            );
+        }
+        assert_eq!(fields(&cli), fields(&mcp));
+    }
+}
+
+#[test]
 fn compile_errors_point_at_the_first_error_and_xcloom_build() {
     let doc = json!({
         "ok": false,
@@ -924,4 +1005,96 @@ fn preview_quota_exceeded_suggests_cloudflare_tunnel_and_insufficient_scope_sugg
         "{scope_json:#}"
     );
     assert_parses(scope_json["next_command"].as_str().unwrap());
+}
+
+#[test]
+fn incomplete_retry_points_to_the_pending_configuration_for_cli_and_mcp() {
+    let doc = crate::output::json_status_document(
+        json!({
+            "executed": 3, "passed": 3, "failed": 0,
+            "report_incomplete": "Plan inputs changed.",
+            "flake_report": {"failed_configurations": {"Tests/Counts/testDisplay": ["Users"]}}
+        }),
+        Some(("test_report_incomplete", "Plan inputs changed.")),
+    );
+    let result =
+        crate::mcp_server::tool_call_result("xcloom_test", &json!({}), Ok(doc.to_string()));
+    let mcp: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let cli = printed_error(doc, "test");
+    assert_eq!(result["isError"], true);
+    assert_eq!(fields(&mcp["error"]), fields(&cli));
+    assert!(cli["next_command"]
+        .as_str()
+        .unwrap()
+        .contains("original test plan"));
+    assert!(!cli.to_string().contains("TIMEOUT"));
+    let missing = printed_error(
+        crate::output::json_status_document(
+            json!({"report_incomplete": "Result bundle unavailable"}),
+            Some(("test_report_incomplete", "Result bundle unavailable")),
+        ),
+        "test",
+    );
+    assert!(!missing.to_string().contains("TIMEOUT"));
+}
+
+#[test]
+fn stale_history_cannot_direct_cli_or_mcp_to_another_jobs_failures() {
+    for (code, warning) in [
+        ("test_failed", "write_failed"),
+        ("test_report_incomplete", "superseded"),
+    ] {
+        let doc = crate::output::json_status_document(
+            json!({
+                "executed":1,"failed":1,"flake_report":{"history_warning":warning,"failed_configurations":{"AppTests/testCost":["Gold"]}}
+            }),
+            Some((code, "test failed")),
+        );
+        let result =
+            crate::mcp_server::tool_call_result("xcloom_test", &json!({}), Ok(doc.to_string()));
+        let mcp: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["isError"], true);
+        let error = printed_error(doc, "test");
+        assert_eq!(fields(&mcp["error"]), fields(&error));
+        let next = error["next_command"].as_str().unwrap();
+        assert!(next.contains("--only-testing") && !next.contains("--only-failed"));
+    }
+}
+
+#[test]
+fn test_build_failure_preserves_selection_and_never_suggests_stale_failures() {
+    // Xcode 27.2, xcresulttool get build-results reports status failed in both cases.
+    for message in [
+        "cannot find 'invoiceMissingValue' in scope",
+        "Undefined symbol: _XCLoomMissingPrice",
+    ] {
+        let mut doc = crate::output::json_status_document(
+            json!({"runner":"xcodebuild","executed":0,"failed":0}),
+            Some(("test_failed", message)),
+        );
+        doc["error"]["stage"] = json!("build");
+        let reply =
+            crate::mcp_server::tool_call_result("xcloom_test", &json!({}), Ok(doc.to_string()));
+        assert_eq!(reply["isError"], true);
+        let mcp: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        let cli = printed_error(doc, "test");
+        assert_eq!(fields(&mcp["error"]), fields(&cli));
+        for err in [&cli, &mcp["error"]] {
+            assert_eq!(err["stage"], "build");
+            assert_eq!(err["code"], "test_failed");
+            assert_eq!(err["message"], message);
+            let cause = err["likely_cause"].as_str().unwrap();
+            assert!(
+                cause.contains("build failed") && cause.contains("earlier run"),
+                "{cause}"
+            );
+            let next = err["next_command"].as_str().unwrap();
+            assert!(
+                !next.contains("--only-failed") && next.contains("original test request"),
+                "{next}"
+            );
+        }
+    }
 }

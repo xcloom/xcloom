@@ -1,6 +1,7 @@
+use super::context::hmac_sha256;
 use super::*;
 use proptest::prelude::*;
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 
 #[test]
 fn hmac_sha256_matches_rfc4231_test_vector_3() {

@@ -1,6 +1,14 @@
 //! Execution of trusted `PBXShellScriptBuildPhase` entries with stamp and memo reuse.
 
-use super::*;
+use super::{
+    build_script_memo_root_delta, dir_tree_content_digest_excluding, discover_invoked_repo_scripts,
+    ensure_script_xcrun_shim, execute_native_cocoapods_script_phase,
+    git_worktree_state_and_fingerprint, hash_path_for_script_stamp,
+    is_standard_cocoapods_script_phase, read_xcfilelist_paths, replay_script_memo_root_delta,
+    resolve_script_path, script_memo_enabled, script_text_is_memoizable, snapshot_dir_tree,
+    write_resolved_xcfilelist, CachedScriptStamp, DirectAlwaysRunScriptPhase, DirectBuildCtx,
+    MacosDirectToolchain, ScriptMemoEntry, ScriptMemoRootDelta, ScriptPhaseEnv, ScriptRunSummary,
+};
 use crate::direct_profile_enabled;
 use crate::pbxproj_build::{
     finish_checked_output, substitute_build_variables, PbxScriptStage, PbxShellScriptPhase,
@@ -17,6 +25,28 @@ use std::time::Instant;
 use xcloom_core::config::ApplePlatform;
 
 static SOURCE_PACKAGES_LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_macos_contents_bundle(
+    platform: ApplePlatform,
+    bundle_rel_name: &str,
+    product_type: &str,
+) -> bool {
+    platform == ApplePlatform::MacOs
+        && !bundle_rel_name.is_empty()
+        && matches!(
+            product_type,
+            "com.apple.product-type.application"
+                | "com.apple.product-type.application.on-demand-install-capable"
+                | "com.apple.product-type.application.messages"
+                | "com.apple.product-type.app-extension"
+                | "com.apple.product-type.app-extension.messages-sticker-pack"
+                | "com.apple.product-type.extensionkit-extension"
+                | "com.apple.product-type.xpc-service"
+                | "com.apple.product-type.bundle"
+                | "com.apple.product-type.bundle.unit-test"
+                | "com.apple.product-type.bundle.ui-testing"
+        )
+}
 
 /// Inputs for populating the shared Xcode script environment variables common to both
 /// `PBXShellScriptBuildPhase` and scheme `BuildAction` `<PreActions>`/`<PostActions>`.
@@ -63,21 +93,8 @@ pub(super) fn populate_common_xcode_script_env(
             "com.apple.product-type.library.dynamic" => format!("lib{}.dylib", target.product_name),
             _ => target.product_name.clone(),
         });
-    let is_macos_bundle = tc.platform == ApplePlatform::MacOs
-        && !bundle_rel_name.is_empty()
-        && matches!(
-            target.product_type.as_str(),
-            "com.apple.product-type.application"
-                | "com.apple.product-type.application.on-demand-install-capable"
-                | "com.apple.product-type.application.messages"
-                | "com.apple.product-type.app-extension"
-                | "com.apple.product-type.app-extension.messages-sticker-pack"
-                | "com.apple.product-type.extensionkit-extension"
-                | "com.apple.product-type.xpc-service"
-                | "com.apple.product-type.bundle"
-                | "com.apple.product-type.bundle.unit-test"
-                | "com.apple.product-type.bundle.ui-testing"
-        );
+    let is_macos_bundle =
+        is_macos_contents_bundle(tc.platform, bundle_rel_name, &target.product_type);
     let (
         contents_folder_path,
         executable_folder_path,
@@ -467,21 +484,8 @@ pub(in crate::direct_macos) fn run_trusted_shell_script_phases(
         .filter(|s| !s.is_empty())
         .unwrap_or(if is_archive { "install" } else { "build" });
 
-    let is_macos_bundle = tc.platform == ApplePlatform::MacOs
-        && !bundle_rel_name.is_empty()
-        && matches!(
-            target.product_type.as_str(),
-            "com.apple.product-type.application"
-                | "com.apple.product-type.application.on-demand-install-capable"
-                | "com.apple.product-type.application.messages"
-                | "com.apple.product-type.app-extension"
-                | "com.apple.product-type.app-extension.messages-sticker-pack"
-                | "com.apple.product-type.extensionkit-extension"
-                | "com.apple.product-type.xpc-service"
-                | "com.apple.product-type.bundle"
-                | "com.apple.product-type.bundle.unit-test"
-                | "com.apple.product-type.bundle.ui-testing"
-        );
+    let is_macos_bundle =
+        is_macos_contents_bundle(tc.platform, bundle_rel_name, &target.product_type);
 
     let target_src_root = target
         .build_settings

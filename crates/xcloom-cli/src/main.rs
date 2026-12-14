@@ -1,3 +1,6 @@
+//! Command-line entrypoint and subcommand wiring for `xcloom`, driving Apple builds,
+//! simulator/device workflows, hot reload, verification, signing, and the MCP server.
+
 #![recursion_limit = "512"]
 
 mod agent_hook_cli;

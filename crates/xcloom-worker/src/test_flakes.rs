@@ -7,13 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use xcloom_core::fs_safe::{atomic_write_bytes, LockedFile};
+use xcloom_core::test_results::{Outcome, ReportCompleteness};
 
 /// Current schema version for `<cache_base>/test-history/<repo_id>.json`.
 pub const TEST_HISTORY_SCHEMA_VERSION: u32 = 1;
-
-static HISTORY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Final per-test classification after the initial pass and any `--retry-flakes` reruns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,16 +55,23 @@ pub struct TestRollingStats {
     pub last_seen_unix: u64,
 }
 
-/// Durable per-repo test run history persisted under `<cache_base>/test-history/<repo_id>.json`.
+/// Durable per-selection test run history persisted under `<cache_base>/test-history/<repo_id>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TestRunHistory {
     pub schema_version: u32,
     pub repo_id: String,
+    /// Changes only when a run replaces the selection for --only-failed.
+    #[serde(default)]
+    pub selection_revision: u64,
     pub last_run_unix: u64,
     #[serde(default)]
     pub passed_tests: Vec<String>,
     #[serde(default)]
     pub failed_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_configurations: FailedConfigurations,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_configuration_inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub flaky_tests: Vec<String>,
     #[serde(default)]
@@ -101,9 +107,12 @@ impl TestRunHistory {
         Self {
             schema_version: TEST_HISTORY_SCHEMA_VERSION,
             repo_id: repo_id.into(),
+            selection_revision: 0,
             last_run_unix: now_unix,
             passed_tests: Vec::new(),
             failed_tests: Vec::new(),
+            failed_configurations: FailedConfigurations::new(),
+            failed_configuration_inputs: BTreeMap::new(),
             flaky_tests: Vec::new(),
             durations_ms: BTreeMap::new(),
             rolling_stats: BTreeMap::new(),
@@ -130,6 +139,32 @@ pub struct TestPassResult {
     pub failure_messages: BTreeMap<String, String>,
     #[serde(default)]
     pub duration_ms: f64,
+}
+
+impl TestPassResult {
+    // A case can print "passed" before the host exits during teardown.
+    fn unconfirmed(&self) -> bool {
+        !self.ok && self.failed_tests.iter().all(|id| id.trim().is_empty())
+    }
+
+    /// A runner without a test inventory can still provide individual failures.
+    pub fn from_failures(
+        ok: bool,
+        duration_ms: f64,
+        failures: impl Iterator<Item = (String, String)>,
+    ) -> Self {
+        let mut pass = Self {
+            ok,
+            duration_ms,
+            ..Default::default()
+        };
+        for (id, message) in failures {
+            if pass.failure_messages.insert(id.clone(), message).is_none() {
+                pass.failed_tests.push(id);
+            }
+        }
+        pass
+    }
 }
 
 /// Configuration for [`run_with_flake_retries`].
@@ -164,6 +199,30 @@ pub struct FlakeRunReport {
     pub skipped_tests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattributed_failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_configurations: FailedConfigurations,
+    #[serde(skip)]
+    pub failed_configuration_inputs: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub retry_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_warning: Option<HistoryWarning>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryWarning {
+    Superseded,
+    WriteFailed,
+}
+
+impl HistoryWarning {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Superseded => "Test history changed during this retry. The newer selection was preserved. Use --only-testing with exact IDs from this report or a separate --work-dir for parallel jobs.",
+            Self::WriteFailed => "Could not save the test history. Use --only-testing with exact IDs from this report instead of --only-failed.",
+        }
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -201,6 +260,46 @@ fn sanitize_repo_id(repo_id: &str) -> String {
     }
 }
 
+/// Scope both retries and filter suggestions to the same test request. Keep
+/// source edits, filters, engine changes and simulator leases out of the key.
+/// The caller supplies the canonical project directory and normalized options.
+/// Parallel jobs can use separate work directories in one checkout. Only
+/// explicit directories count, so temporary runner directories never affect retries.
+/// Automatic scheme/configuration selection stays distinct from a named request.
+pub fn test_history_id(
+    repo: &Path,
+    platform: xcloom_core::config::ApplePlatform,
+    config: Option<&xcloom_core::config::XCLoomRepoConfig>,
+    scheme: Option<&str>,
+    configuration: Option<&str>,
+    work_dir: Option<&Path>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let work_dir = work_dir
+        .map(xcloom_core::fs_safe::resolve_canonical_prefix)
+        .transpose()?;
+    let mut hash = Sha256::new();
+    for field in [
+        repo.as_os_str().as_encoded_bytes(),
+        config.map_or("", |c| c.workspace.trim()).as_bytes(),
+        config.map_or("", |c| c.project.trim()).as_bytes(),
+        scheme.unwrap_or_default().as_bytes(),
+        configuration.unwrap_or_default().as_bytes(),
+        work_dir
+            .as_deref()
+            .map_or(&[][..], |p| p.as_os_str().as_encoded_bytes()),
+    ] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    Ok(format!(
+        "{}-{}",
+        platform.as_str(),
+        hex::encode(hash.finalize())
+    ))
+}
+
 /// Return `<cache_base>/test-history/<repo_id>.json`.
 pub fn test_history_path(cache_base: &Path, repo_id: &str) -> PathBuf {
     cache_base
@@ -230,36 +329,47 @@ pub fn load_test_run_history(cache_base: &Path, repo_id: &str) -> Result<Option<
     Ok(Some(history))
 }
 
-/// Atomically persist `history` to `<cache_base>/test-history/<repo_id>.json` via a sibling temp
-/// file and `fs::rename` (refusing symlinks at the target path).
+// Lock a stable sibling. The JSON inode changes on every publish. Readers
+// need only the atomic rename and test execution never holds this lock.
+fn lock_history(dest: &Path) -> Result<LockedFile> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(dest.with_extension("lock"))?;
+    if !file.metadata()?.is_file() {
+        bail!("test history lock is not a regular file");
+    }
+    Ok(LockedFile::lock_exclusive(file)?)
+}
+
+fn replace_history(dest: &Path, history: &TestRunHistory) -> Result<()> {
+    atomic_write_bytes(dest, &serde_json::to_vec(history)?)
+}
+
+fn next_revision(previous: u64) -> u64 {
+    // An evicted and re-created history can have the same run count.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_nanos() as u64).max(previous.saturating_add(1))
+}
+
+/// Replace a complete snapshot. Normal test runs merge under the same lock below.
 pub fn save_test_run_history(cache_base: &Path, history: &TestRunHistory) -> Result<PathBuf> {
     let dest = test_history_path(cache_base, &history.repo_id);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating test history directory {}", parent.display()))?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&dest)
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to overwrite symlinked test history file {}",
-            dest.display()
-        );
-    }
-    let seq = HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(history).context("serializing test run history")?;
-    fs::write(&tmp, bytes).with_context(|| format!("writing temp history {}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| {
-            format!(
-                "atomically replacing test history {} -> {}",
-                tmp.display(),
-                dest.display()
-            )
-        });
-    }
+    let _guard = lock_history(&dest)?;
+    let mut snapshot = history.clone();
+    snapshot.selection_revision = next_revision(snapshot.selection_revision);
+    replace_history(&dest, &snapshot)?;
     Ok(dest)
 }
 
@@ -270,7 +380,11 @@ pub fn save_test_run_history(cache_base: &Path, history: &TestRunHistory) -> Res
 pub fn select_only_failed_tests(history: &TestRunHistory) -> Result<Vec<String>> {
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
-    for raw in &history.failed_tests {
+    for raw in history
+        .failed_tests
+        .iter()
+        .chain(history.failed_configurations.keys())
+    {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
             selected.push(trimmed.to_string());
@@ -290,14 +404,220 @@ pub fn select_only_failed_tests(history: &TestRunHistory) -> Result<Vec<String>>
 /// Convenience helper loading `<cache_base>/test-history/<repo_id>.json` and returning its failing
 /// test identifiers for `--only-failed`.
 pub fn select_only_failed_from_store(cache_base: &Path, repo_id: &str) -> Result<Vec<String>> {
+    Ok(select_failed_with_configurations(cache_base, repo_id)?.0)
+}
+
+/// Read method IDs and the configurations that failed from the same history snapshot.
+pub fn select_failed_with_configurations(
+    cache_base: &Path,
+    repo_id: &str,
+) -> Result<(Vec<String>, ConfigurationRetries)> {
     let Some(history) = load_test_run_history(cache_base, repo_id)? else {
         bail!(
-            "no test history found for '{}' under {}; run `xcloom test` at least once before using `--only-failed`",
-            repo_id,
-            test_history_path(cache_base, repo_id).display()
+            "no test history found for this selection. Use the same project, platform, scheme, configuration and --work-dir as the failed run or run without `--only-failed` first."
         );
     };
-    select_only_failed_tests(&history)
+    Ok((
+        select_only_failed_tests(&history)?,
+        ConfigurationRetries {
+            revision: Some(history.selection_revision),
+            required: history.failed_configurations,
+            inputs: history.failed_configuration_inputs,
+            unresolved: BTreeMap::new(),
+        },
+    ))
+}
+
+/// Each method stays pending until its failing configurations pass together.
+pub type FailedConfigurations = BTreeMap<String, BTreeSet<String>>;
+
+/// Preserve the original input of each failing configuration across attempts.
+/// Only configuration names are part of the public failure report.
+#[derive(Default)]
+pub struct ConfigurationRetries {
+    revision: Option<u64>,
+    pub required: FailedConfigurations,
+    inputs: BTreeMap<String, String>,
+    unresolved: BTreeMap<String, String>,
+}
+
+impl ConfigurationRetries {
+    /// Combined unresolved configuration retry diagnostics accumulated across passes,
+    /// excluding any methods whose required configurations later resolved or failed explicitly.
+    pub fn unresolved_reason(&self) -> Option<String> {
+        if self.unresolved.is_empty() {
+            None
+        } else {
+            Some(
+                self.unresolved
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+    }
+
+    pub fn finish(mut self, report: &mut FlakeRunReport) {
+        self.inputs
+            .retain(|name, _| self.required.values().any(|names| names.contains(name)));
+        report.retry_revision = self.revision;
+        report.failed_configurations = self.required;
+        report.failed_configuration_inputs = self.inputs;
+    }
+}
+
+fn normalize_test_id_key(id: &str) -> &str {
+    let trimmed = id.trim();
+    trimmed.strip_suffix("()").unwrap_or(trimmed)
+}
+
+fn pending_id_requested(id: &str, attempt: u32, pass_filters: &[String]) -> bool {
+    if pass_filters.is_empty() {
+        return attempt == 1;
+    }
+    let norm_id = normalize_test_id_key(id);
+    pass_filters.iter().any(|filter| {
+        let norm_filter = normalize_test_id_key(filter);
+        !norm_filter.is_empty()
+            && (norm_filter == norm_id
+                || norm_id
+                    .strip_prefix(norm_filter)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
+/// Return exact requested test identifiers that reported no outcome (neither passed, failed,
+/// nor skipped) during `pass`.
+pub fn missing_requested_test_ids(requested: &[String], pass: &TestPassResult) -> Vec<String> {
+    let reported: BTreeSet<&str> = pass
+        .passed_tests
+        .iter()
+        .chain(&pass.failed_tests)
+        .chain(&pass.skipped_tests)
+        .map(|id| normalize_test_id_key(id))
+        .filter(|id| !id.is_empty())
+        .collect();
+    requested
+        .iter()
+        .filter(|id| {
+            let norm = normalize_test_id_key(id);
+            !norm.is_empty() && !reported.contains(norm)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Xcode can mark a method passed when one configuration passes and the other
+/// is skipped. Keep such a retry pending if the skipped configuration failed.
+pub fn check_configuration_retries(
+    retry: &mut ConfigurationRetries,
+    pass: &mut TestPassResult,
+    results: &ReportCompleteness,
+    attempt: u32,
+    pass_filters: &[String],
+) -> Option<String> {
+    let ConfigurationRetries {
+        required: pending,
+        inputs,
+        unresolved: tracked_unresolved,
+        ..
+    } = retry;
+    for id in &pass.failed_tests {
+        tracked_unresolved.remove(id);
+        let key = id.strip_suffix("()").unwrap_or(id);
+        if let Some(outcomes) = results.configuration_exceptions.get(key) {
+            for (name, outcome) in outcomes {
+                if *outcome == Outcome::Failed
+                    && pending.entry(id.clone()).or_default().insert(name.clone())
+                    && let Some(input) = results.configuration_inputs.get(name)
+                {
+                    inputs.entry(name.clone()).or_insert_with(|| input.clone());
+                }
+            }
+        }
+    }
+    // An incomplete inventory with named missing tests can still confirm
+    // the other configurations. An unexplained runner exit cannot.
+    if pending.is_empty() || (pass.unconfirmed() && results.missing_tests.is_empty()) {
+        if pending.is_empty() {
+            tracked_unresolved.clear();
+        }
+        return None;
+    }
+    let mut unresolved = Vec::new();
+    for ids in [&mut pass.passed_tests, &mut pass.skipped_tests] {
+        ids.retain(|id| {
+            let key = id.strip_suffix("()").unwrap_or(id);
+            let Some(required) = pending.get(id) else {
+                return true;
+            };
+            let exceptions = results.configuration_exceptions.get(key);
+            let mut inputs_changed = false;
+            let missing: Vec<_> = required
+                .iter()
+                .filter(|name| {
+                    if !results.configuration_results.contains_key(*name) {
+                        return true;
+                    }
+                    if inputs.get(*name) != results.configuration_inputs.get(*name) {
+                        inputs_changed = true;
+                        return true;
+                    }
+                    matches!(
+                            exceptions.and_then(|m| m.get(*name)),
+                            Some(Outcome::Skipped | Outcome::Failed)
+                        )
+                        || (results.is_incomplete() && results.missing_tests.is_empty())
+                })
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                pending.remove(id);
+                tracked_unresolved.remove(id);
+                return true;
+            }
+            let mut message = format!(
+                "{id} did not pass in previously failing configurations: {}",
+                missing.join(", ")
+            );
+            if inputs_changed {
+                message.push_str(". Plan inputs changed or could not be matched. Restore the original settings or run the full selection without --only-failed.");
+            }
+            tracked_unresolved.insert(id.clone(), message.clone());
+            // A new invocation reports the methods Xcode actually ran. Only
+            // an automatic retry can reclassify a failure in this invocation.
+            if attempt == 1 {
+                unresolved.push(message);
+                return true;
+            }
+            pass.failure_messages.insert(id.clone(), message.clone());
+            pass.failed_tests.push(id.clone());
+            unresolved.push(message);
+            false
+        });
+    }
+    // A missing method has no outcome to count. Keep its exact retry ID
+    // in the history even when other methods were reported successfully.
+    // On retry or filtered passes, only check pending methods that were
+    // requested in this pass so an unrelated pending method does not turn
+    // a passing retry of another test into an unconfirmed failure.
+    for id in pending.keys() {
+        if pending_id_requested(id, attempt, pass_filters)
+            && !pass.failed_tests.contains(id)
+            && !pass.passed_tests.contains(id)
+            && !pass.skipped_tests.contains(id)
+        {
+            let message = format!("{id} has no result for a previously failing configuration");
+            tracked_unresolved.insert(id.clone(), message.clone());
+            unresolved.push(message);
+        }
+    }
+    if unresolved.is_empty() {
+        return None;
+    }
+    pass.ok = false;
+    Some(unresolved.join("\n"))
 }
 
 fn normalize_unique_ids(ids: &[String]) -> Vec<String> {
@@ -368,13 +688,12 @@ where
     }
     let mut flaky_map: BTreeMap<String, (u32, u32)> = BTreeMap::new();
 
-    let mut unattributed_failure_reason: Option<String> = None;
-    if !pass1.ok && pending_failed.is_empty() {
-        unattributed_failure_reason = Some(
-            "test runner exited non-zero without reporting individual failing test identifiers"
-                .to_string(),
-        );
-    }
+    let runner_error = |pass: &TestPassResult, attempt| {
+        pass.unconfirmed().then(|| {
+            format!("test run failed on attempt {attempt} without identifying a failing test")
+        })
+    };
+    let mut unattributed_failure_reason = runner_error(&pass1, 1);
 
     // Retry ONLY the failing test identifiers up to `opts.max_retries` times.
     for retry_idx in 1..=opts.max_retries {
@@ -382,8 +701,15 @@ where
             break;
         }
         let attempt_num = retry_idx + 1;
-        let retry_res = run_pass(&pending_failed)
-            .with_context(|| format!("executing flake retry attempt {attempt_num}"))?;
+        let retry_res = match run_pass(&pending_failed) {
+            Ok(res) => res,
+            Err(err) => {
+                unattributed_failure_reason = Some(format!(
+                    "executing flake retry attempt {attempt_num}: {err:#}"
+                ));
+                break;
+            }
+        };
         attempts_executed = attempt_num;
         total_duration_ms = round_ms(total_duration_ms + round_ms(retry_res.duration_ms));
 
@@ -394,6 +720,12 @@ where
             failure_messages.insert(k.trim().to_string(), v.clone());
         }
 
+        unattributed_failure_reason = runner_error(&retry_res, attempt_num);
+        if unattributed_failure_reason.is_some() {
+            // No confirmed outcome. Keep the previous failures and try the
+            // same selection if there is another attempt left.
+            continue;
+        }
         let retry_failed_set: BTreeSet<String> = normalize_unique_ids(&retry_res.failed_tests)
             .into_iter()
             .collect();
@@ -489,6 +821,10 @@ where
         failed_tests,
         skipped_tests,
         unattributed_failure_reason,
+        failed_configurations: FailedConfigurations::new(),
+        failed_configuration_inputs: BTreeMap::new(),
+        retry_revision: None,
+        history_warning: None,
     })
 }
 
@@ -502,34 +838,134 @@ pub fn record_flake_run_into_history(
     now_unix: Option<u64>,
     full_run: bool,
 ) -> Result<TestRunHistory> {
-    let ts = now_unix.unwrap_or_else(now_unix_secs);
-    let mut history = load_test_run_history(cache_base, repo_id)?
-        .unwrap_or_else(|| TestRunHistory::empty(repo_id, ts));
+    Ok(commit_history(cache_base, repo_id, report, now_unix, full_run)?.0)
+}
 
+impl FlakeRunReport {
+    /// A history conflict does not change the result of the methods that actually ran.
+    pub fn persist_history(
+        &mut self,
+        cache_base: &Path,
+        repo_id: &str,
+        full_run: bool,
+    ) -> Option<HistoryWarning> {
+        self.history_warning = match commit_history(cache_base, repo_id, self, None, full_run) {
+            Ok((_, warning)) => warning,
+            Err(_) => Some(HistoryWarning::WriteFailed),
+        };
+        self.history_warning
+    }
+}
+
+fn commit_history(
+    cache_base: &Path,
+    repo_id: &str,
+    report: &FlakeRunReport,
+    now_unix: Option<u64>,
+    full_run: bool,
+) -> Result<(TestRunHistory, Option<HistoryWarning>)> {
+    let dest = test_history_path(cache_base, repo_id);
+    let _guard = if report.outcomes.is_empty() {
+        None
+    } else {
+        Some(lock_history(&dest)?)
+    };
+    let ts = now_unix.unwrap_or_else(now_unix_secs);
+    let previous = load_test_run_history(cache_base, repo_id)?;
+    let stale = report
+        .retry_revision
+        .is_some_and(|rev| previous.as_ref().map(|h| h.selection_revision) != Some(rev));
+    let cleared = stale && previous.is_none();
+    let mut history = previous.unwrap_or_else(|| TestRunHistory::empty(repo_id, ts));
+    let warning = stale.then_some(HistoryWarning::Superseded);
+    if report.outcomes.is_empty() || cleared {
+        return Ok((history, warning));
+    }
     history.schema_version = TEST_HISTORY_SCHEMA_VERSION;
     history.repo_id = repo_id.to_string();
-    history.last_run_unix = ts;
     history.total_runs = history.total_runs.saturating_add(1);
-    // A selection-free run only proves which tests exist when it ran tests and the runner did
-    // not stop early (a build error or crash leaves tests unreported).
-    if full_run && !report.outcomes.is_empty() && report.unattributed_failure_reason.is_none() {
-        history.last_full_run_unix = Some(ts);
+    // Preserve observations from late or interrupted runs without replacing
+    // the selection. A partial configuration retry may still narrow it.
+    let update_selection = !stale
+        && (report.unattributed_failure_reason.is_none()
+            || !report.failed_tests.is_empty()
+            || (!report.failed_configurations.is_empty()
+                && report.failed_configurations != history.failed_configurations));
+    if update_selection {
+        history.selection_revision = next_revision(history.selection_revision);
+        history.last_run_unix = ts;
+        if full_run && report.unattributed_failure_reason.is_none() {
+            history.last_full_run_unix = Some(ts);
+        }
+        history.passed_tests.clone_from(&report.passed_tests);
+        if report.retry_revision.is_some() {
+            let reported_ids: BTreeSet<&str> = report
+                .passed_tests
+                .iter()
+                .chain(&report.flaky_tests)
+                .chain(&report.failed_tests)
+                .chain(&report.skipped_tests)
+                .map(|id| normalize_test_id_key(id))
+                .filter(|id| !id.is_empty())
+                .collect();
+            let mut merged_failed: BTreeSet<String> = report.failed_tests.iter().cloned().collect();
+            for prior_id in &history.failed_tests {
+                let norm = normalize_test_id_key(prior_id);
+                if !norm.is_empty() && !reported_ids.contains(norm) {
+                    merged_failed.insert(prior_id.clone());
+                }
+            }
+            history.failed_tests = merged_failed.into_iter().collect();
+
+            let mut merged_configs = report.failed_configurations.clone();
+            let mut merged_inputs = report.failed_configuration_inputs.clone();
+            for (prior_id, prior_cfgs) in &history.failed_configurations {
+                let norm = normalize_test_id_key(prior_id);
+                if !norm.is_empty() && !reported_ids.contains(norm) {
+                    merged_configs
+                        .entry(prior_id.clone())
+                        .or_default()
+                        .extend(prior_cfgs.iter().cloned());
+                    for cfg in prior_cfgs {
+                        if !merged_inputs.contains_key(cfg)
+                            && let Some(input) = history.failed_configuration_inputs.get(cfg)
+                        {
+                            merged_inputs.insert(cfg.clone(), input.clone());
+                        }
+                    }
+                }
+            }
+            merged_inputs
+                .retain(|name, _| merged_configs.values().any(|names| names.contains(name)));
+            history.failed_configurations = merged_configs;
+            history.failed_configuration_inputs = merged_inputs;
+        } else {
+            history.failed_tests.clone_from(&report.failed_tests);
+            history
+                .failed_configurations
+                .clone_from(&report.failed_configurations);
+            history
+                .failed_configuration_inputs
+                .clone_from(&report.failed_configuration_inputs);
+        }
+        history.flaky_tests.clone_from(&report.flaky_tests);
     }
-    history.passed_tests = report.passed_tests.clone();
-    history.failed_tests = report.failed_tests.clone();
-    history.flaky_tests = report.flaky_tests.clone();
 
     for outcome in &report.outcomes {
-        history
-            .durations_ms
-            .insert(outcome.test_id.clone(), round_ms(outcome.duration_ms));
         let stats = history
             .rolling_stats
             .entry(outcome.test_id.clone())
             .or_default();
         stats.total_runs = stats.total_runs.saturating_add(1);
-        stats.last_duration_ms = round_ms(outcome.duration_ms);
-        stats.last_seen_unix = ts;
+        // Last-seen times drive short-name expansion. An old result cannot
+        // bring back a test that disappeared from a newer full run.
+        if update_selection {
+            stats.last_duration_ms = round_ms(outcome.duration_ms);
+            stats.last_seen_unix = ts;
+            history
+                .durations_ms
+                .insert(outcome.test_id.clone(), stats.last_duration_ms);
+        }
         match outcome.classification {
             FlakeClassification::Passed => {
                 stats.pass_count = stats.pass_count.saturating_add(1);
@@ -544,8 +980,8 @@ pub fn record_flake_run_into_history(
         }
     }
 
-    save_test_run_history(cache_base, &history)?;
-    Ok(history)
+    replace_history(&dest, &history)?;
+    Ok((history, warning))
 }
 
 /// Execute tests with [`run_with_flake_retries`] and atomically persist the updated history.
@@ -649,400 +1085,5 @@ pub fn render_flake_summary_human(report: &FlakeRunReport) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retry_flakes_reruns_only_failed_and_classifies_flaky_honestly() {
-        let mut seen_filters: Vec<Vec<String>> = Vec::new();
-        let mut attempt = 0u32;
-
-        let report = run_with_flake_retries(
-            &FlakeRetryOptions {
-                max_retries: 2,
-                initial_tests: Vec::new(),
-            },
-            |filter| {
-                attempt += 1;
-                seen_filters.push(filter.to_vec());
-                match attempt {
-                    1 => Ok(TestPassResult {
-                        ok: false,
-                        passed_tests: vec!["Suite/testStable".into()],
-                        failed_tests: vec![
-                            "Suite/testFlakyOnce".into(),
-                            "Suite/testFlakyTwice".into(),
-                        ],
-                        skipped_tests: vec!["Suite/testSkipped".into()],
-                        durations_ms: BTreeMap::from([
-                            ("Suite/testStable".into(), 12.0),
-                            ("Suite/testFlakyOnce".into(), 45.0),
-                            ("Suite/testFlakyTwice".into(), 80.0),
-                        ]),
-                        failure_messages: BTreeMap::from([
-                            ("Suite/testFlakyOnce".into(), "transient timeout".into()),
-                            ("Suite/testFlakyTwice".into(), "race condition".into()),
-                        ]),
-                        duration_ms: 150.0,
-                    }),
-                    2 => Ok(TestPassResult {
-                        ok: false,
-                        passed_tests: vec!["Suite/testFlakyOnce".into()],
-                        failed_tests: vec!["Suite/testFlakyTwice".into()],
-                        durations_ms: BTreeMap::from([
-                            ("Suite/testFlakyOnce".into(), 38.0),
-                            ("Suite/testFlakyTwice".into(), 92.0),
-                        ]),
-                        failure_messages: BTreeMap::from([(
-                            "Suite/testFlakyTwice".into(),
-                            "still racing".into(),
-                        )]),
-                        duration_ms: 130.0,
-                        ..Default::default()
-                    }),
-                    3 => Ok(TestPassResult {
-                        ok: true,
-                        passed_tests: vec!["Suite/testFlakyTwice".into()],
-                        durations_ms: BTreeMap::from([("Suite/testFlakyTwice".into(), 77.0)]),
-                        duration_ms: 80.0,
-                        ..Default::default()
-                    }),
-                    _ => panic!("unexpected extra retry attempt"),
-                }
-            },
-        )
-        .unwrap();
-
-        assert_eq!(seen_filters.len(), 3);
-        assert!(seen_filters[0].is_empty());
-        assert_eq!(
-            seen_filters[1],
-            vec!["Suite/testFlakyOnce", "Suite/testFlakyTwice"]
-        );
-        assert_eq!(seen_filters[2], vec!["Suite/testFlakyTwice"]);
-
-        assert!(report.overall_ok);
-        assert!(
-            !report.clean_pass,
-            "flaky tests must never be disguised as a clean pass"
-        );
-        assert_eq!(report.attempts_executed, 3);
-        assert_eq!(report.passed_count, 1);
-        assert_eq!(report.flaky_count, 2);
-        assert_eq!(report.failed_count, 0);
-        assert_eq!(report.skipped_count, 1);
-        assert_eq!(report.passed_tests, vec!["Suite/testStable"]);
-        assert_eq!(
-            report.flaky_tests,
-            vec!["Suite/testFlakyOnce", "Suite/testFlakyTwice"]
-        );
-
-        let once = report
-            .outcomes
-            .iter()
-            .find(|o| o.test_id == "Suite/testFlakyOnce")
-            .unwrap();
-        assert_eq!(
-            once.classification,
-            FlakeClassification::Flaky {
-                failed_attempts: 1,
-                passed_on_attempt: 2,
-            }
-        );
-
-        let twice = report
-            .outcomes
-            .iter()
-            .find(|o| o.test_id == "Suite/testFlakyTwice")
-            .unwrap();
-        assert_eq!(
-            twice.classification,
-            FlakeClassification::Flaky {
-                failed_attempts: 2,
-                passed_on_attempt: 3,
-            }
-        );
-
-        let human = render_flake_summary_human(&report);
-        assert!(human.contains("status: PASS (FLAKY)"));
-        assert!(human.contains("Suite/testFlakyOnce"));
-        assert!(human.contains("failed 2x, passed on attempt 3"));
-    }
-
-    #[test]
-    fn persistent_failure_stays_failed_and_sets_overall_ok_false() {
-        let mut attempts = 0u32;
-        let report = run_with_flake_retries(
-            &FlakeRetryOptions {
-                max_retries: 2,
-                initial_tests: Vec::new(),
-            },
-            |_filter| {
-                attempts += 1;
-                Ok(TestPassResult {
-                    ok: false,
-                    passed_tests: if attempts == 1 {
-                        vec!["Suite/testOk".into()]
-                    } else {
-                        Vec::new()
-                    },
-                    failed_tests: vec!["Suite/testBroken".into()],
-                    failure_messages: BTreeMap::from([(
-                        "Suite/testBroken".into(),
-                        "XCTAssertEqual failed: 1 != 2".into(),
-                    )]),
-                    duration_ms: 40.0,
-                    ..Default::default()
-                })
-            },
-        )
-        .unwrap();
-
-        assert!(!report.overall_ok);
-        assert!(!report.clean_pass);
-        assert_eq!(report.attempts_executed, 3);
-        assert_eq!(report.failed_tests, vec!["Suite/testBroken"]);
-        let broken = report
-            .outcomes
-            .iter()
-            .find(|o| o.test_id == "Suite/testBroken")
-            .unwrap();
-        assert_eq!(
-            broken.classification,
-            FlakeClassification::Failed { failed_attempts: 3 }
-        );
-        let human = render_flake_summary_human(&report);
-        assert!(human.contains("status: FAIL"));
-        assert!(human.contains("XCTAssertEqual failed"));
-    }
-
-    #[test]
-    fn retry_pass_omitting_test_outcome_does_not_mark_it_passed() {
-        let mut attempt = 0u32;
-        let report = run_with_flake_retries(
-            &FlakeRetryOptions {
-                max_retries: 1,
-                initial_tests: Vec::new(),
-            },
-            |_filter| {
-                attempt += 1;
-                if attempt == 1 {
-                    Ok(TestPassResult {
-                        ok: false,
-                        failed_tests: vec!["Suite/testCrashy".into()],
-                        duration_ms: 20.0,
-                        ..Default::default()
-                    })
-                } else {
-                    // Crashed mid-retry before reporting pass or fail for testCrashy
-                    Ok(TestPassResult {
-                        ok: false,
-                        duration_ms: 10.0,
-                        ..Default::default()
-                    })
-                }
-            },
-        )
-        .unwrap();
-
-        assert!(!report.overall_ok);
-        assert_eq!(report.failed_tests, vec!["Suite/testCrashy"]);
-    }
-
-    #[test]
-    fn unattributed_runner_failure_never_reports_green() {
-        let mut calls = 0u32;
-        let report = run_with_flake_retries(
-            &FlakeRetryOptions {
-                max_retries: 3,
-                initial_tests: Vec::new(),
-            },
-            |_filter| {
-                calls += 1;
-                Ok(TestPassResult {
-                    ok: false,
-                    duration_ms: 50.0,
-                    ..Default::default()
-                })
-            },
-        )
-        .unwrap();
-
-        assert_eq!(calls, 1, "must not retry an empty failure list");
-        assert!(!report.overall_ok);
-        assert!(report.unattributed_failure_reason.is_some());
-    }
-
-    #[test]
-    fn tests_missing_from_the_last_full_run_are_no_longer_listed() {
-        let td = tempfile::tempdir().unwrap();
-        let cache_base = td.path();
-        let repo_id = "history-prune";
-        let run = |passed: &[&str], filter: &[&str]| {
-            run_with_flake_retries(
-                &FlakeRetryOptions {
-                    max_retries: 0,
-                    initial_tests: filter.iter().map(|s| s.to_string()).collect(),
-                },
-                |_| {
-                    Ok(TestPassResult {
-                        ok: true,
-                        passed_tests: passed.iter().map(|s| s.to_string()).collect(),
-                        ..Default::default()
-                    })
-                },
-            )
-            .unwrap()
-        };
-        let full = run(&["AppTests/testKept", "AppTests/testDeleted"], &[]);
-        record_flake_run_into_history(cache_base, repo_id, &full, Some(100), true).unwrap();
-        // A filtered run does not say anything about the tests it did not select.
-        let filtered = run(&["AppTests/testKept"], &["AppTests/testKept"]);
-        let hist = record_flake_run_into_history(cache_base, repo_id, &filtered, Some(200), false)
-            .unwrap();
-        assert_eq!(hist.current_test_ids().len(), 2);
-        // A full run that ran nothing (build error) does not either.
-        let empty = run(&[], &[]);
-        let hist =
-            record_flake_run_into_history(cache_base, repo_id, &empty, Some(250), true).unwrap();
-        assert_eq!(hist.last_full_run_unix, Some(100));
-        // The next full run no longer sees the deleted test.
-        let full2 = run(&["AppTests/testKept"], &[]);
-        let hist =
-            record_flake_run_into_history(cache_base, repo_id, &full2, Some(300), true).unwrap();
-        assert_eq!(
-            hist.current_test_ids(),
-            vec!["AppTests/testKept".to_string()]
-        );
-        assert!(hist.rolling_stats.contains_key("AppTests/testDeleted"));
-    }
-
-    #[test]
-    fn durable_history_roundtrip_and_only_failed_selection() {
-        let td = tempfile::tempdir().unwrap();
-        let cache_base = td.path();
-        let repo_id = "demo-app-12345678";
-
-        // No history yet -> clear error on `--only-failed`
-        let missing_err = select_only_failed_from_store(cache_base, repo_id).unwrap_err();
-        assert!(missing_err.to_string().contains("no test history found"));
-
-        // Run 1: 1 pass, 1 flake, 1 hard fail
-        let (rep1, hist1) = run_with_flake_retries_and_persist(
-            cache_base,
-            repo_id,
-            &FlakeRetryOptions {
-                max_retries: 1,
-                initial_tests: Vec::new(),
-            },
-            |filter| {
-                if filter.is_empty() {
-                    Ok(TestPassResult {
-                        ok: false,
-                        passed_tests: vec!["AppTests/testFast".into()],
-                        failed_tests: vec![
-                            "AppTests/testFlaky".into(),
-                            "AppTests/testHardFail".into(),
-                        ],
-                        durations_ms: BTreeMap::from([
-                            ("AppTests/testFast".into(), 10.0),
-                            ("AppTests/testFlaky".into(), 25.0),
-                            ("AppTests/testHardFail".into(), 30.0),
-                        ]),
-                        duration_ms: 65.0,
-                        ..Default::default()
-                    })
-                } else {
-                    Ok(TestPassResult {
-                        ok: false,
-                        passed_tests: vec!["AppTests/testFlaky".into()],
-                        failed_tests: vec!["AppTests/testHardFail".into()],
-                        duration_ms: 40.0,
-                        ..Default::default()
-                    })
-                }
-            },
-        )
-        .unwrap();
-        assert!(!rep1.overall_ok);
-        assert_eq!(hist1.total_runs, 1);
-        assert_eq!(hist1.rolling_stats["AppTests/testFlaky"].flake_count, 1);
-        assert_eq!(hist1.rolling_stats["AppTests/testHardFail"].fail_count, 1);
-
-        // `--only-failed` selects exact failing test from Run 1
-        let selected = select_only_failed_from_store(cache_base, repo_id).unwrap();
-        assert_eq!(selected, vec!["AppTests/testHardFail"]);
-
-        // Run 2 (`--only-failed`): now testHardFail passes!
-        let (rep2, hist2) = run_with_flake_retries_and_persist(
-            cache_base,
-            repo_id,
-            &FlakeRetryOptions {
-                max_retries: 0,
-                initial_tests: selected,
-            },
-            |filter| {
-                assert_eq!(filter, &["AppTests/testHardFail"]);
-                Ok(TestPassResult {
-                    ok: true,
-                    passed_tests: vec!["AppTests/testHardFail".into()],
-                    durations_ms: BTreeMap::from([("AppTests/testHardFail".into(), 22.0)]),
-                    duration_ms: 22.0,
-                    ..Default::default()
-                })
-            },
-        )
-        .unwrap();
-        assert!(rep2.overall_ok);
-        assert!(rep2.clean_pass);
-        assert_eq!(hist2.total_runs, 2);
-        assert_eq!(hist2.rolling_stats["AppTests/testHardFail"].fail_count, 1);
-        assert_eq!(hist2.rolling_stats["AppTests/testHardFail"].pass_count, 1);
-
-        // Subsequent `--only-failed` must refuse to run 0 tests and report clear error
-        let no_failed_err = select_only_failed_from_store(cache_base, repo_id).unwrap_err();
-        assert!(no_failed_err.to_string().contains("no failed tests"));
-    }
-
-    #[test]
-    fn failure_precedence_zero_retries_and_symlink_safety() {
-        // When a parameterized test reports both a pass and a failure in the same pass, failure wins.
-        let mut calls = 0u32;
-        let report = run_with_flake_retries(
-            &FlakeRetryOptions {
-                max_retries: 0,
-                initial_tests: Vec::new(),
-            },
-            |_| {
-                calls += 1;
-                Ok(TestPassResult {
-                    ok: false,
-                    passed_tests: vec!["Suite/testParam".into()],
-                    failed_tests: vec!["Suite/testParam".into()],
-                    duration_ms: 15.0,
-                    ..Default::default()
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert!(!report.overall_ok);
-        assert!(report.passed_tests.is_empty());
-        assert_eq!(report.failed_tests, vec!["Suite/testParam"]);
-
-        #[cfg(unix)]
-        {
-            let td = tempfile::tempdir().unwrap();
-            let cache_base = td.path().join("cache");
-            fs::create_dir_all(cache_base.join("test-history")).unwrap();
-            let outside = td.path().join("outside.json");
-            fs::write(&outside, b"{}").unwrap();
-            let link = test_history_path(&cache_base, "symlinked-repo");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
-
-            assert!(load_test_run_history(&cache_base, "symlinked-repo").is_err());
-            let hist = TestRunHistory::empty("symlinked-repo", 1_700_000_000);
-            assert!(save_test_run_history(&cache_base, &hist).is_err());
-        }
-    }
-}
+#[path = "test_flakes_tests.rs"]
+mod tests;

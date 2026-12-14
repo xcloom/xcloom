@@ -52,22 +52,21 @@ pub trait CommandRunner {
     }
 }
 
-/// [`CommandRunner`] that spawns real processes.
+/// Default upper bound for commands run through [`SystemCommandRunner`] so a wedged
+/// CoreSimulator (`simctl`, `bootstatus`, or device-state query) never hangs indefinitely.
+pub const DEFAULT_SYSTEM_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// [`CommandRunner`] that spawns real processes with a bounded default timeout
+/// ([`DEFAULT_SYSTEM_COMMAND_TIMEOUT`]).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&mut self, program: &str, args: &[String]) -> Result<CmdOutput> {
-        let out = Command::new(program)
-            .args(args)
-            .output()
-            .with_context(|| format!("running {program}"))?;
-        Ok(CmdOutput {
-            success: out.status.success(),
-            code: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        })
+        BoundedCommandRunner {
+            timeout: DEFAULT_SYSTEM_COMMAND_TIMEOUT,
+        }
+        .run(program, args)
     }
 
     fn sim_boot_instance_info(&mut self, udid: &str) -> Option<super::SimBootInstanceInfo> {

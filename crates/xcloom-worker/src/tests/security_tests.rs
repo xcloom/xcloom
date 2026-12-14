@@ -2099,3 +2099,19 @@ let package = Package(
         );
     }
 }
+
+#[test]
+fn json_project_requires_review_in_both_restricted_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("Subproject/Tiny.xcodeproj");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("Project.XCPROJ"), "{}").unwrap();
+    for mode in [
+        RepoScanMode::StrictZeroTrust,
+        RepoScanMode::HostedEphemeralVm,
+    ] {
+        let err = enforce_repo_policy_with_mode(dir.path(), mode, "restricted build").unwrap_err();
+        assert!(err.to_string().contains("project.xcproj"), "{err}");
+    }
+    enforce_repo_policy_with_mode(dir.path(), RepoScanMode::Trusted, "local").unwrap();
+}

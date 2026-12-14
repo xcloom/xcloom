@@ -53,6 +53,7 @@ fn base_direct_result() -> MacosDirectBuildResult {
         trace_spans: Vec::new(),
         perf_audit: Default::default(),
         always_run_scripts: Vec::new(),
+        receipt_hit: false,
         receipt_skip_reason: None,
         receipt_skip_path: None,
         action_key_breakdowns: Vec::new(),
@@ -388,6 +389,7 @@ fn direct_reports_surface_compiler_warnings_and_accurate_cache_counts() {
     // Both reports carry the reuse count and the sealed-cost hit count next to the saving
     // they bound (here 4 of 6 reused entries were measured, so the saving is a lower bound).
     for doc in [&build_doc, &arch_doc] {
+        assert_eq!(doc["receipt_hit"], json!(false));
         assert_eq!(doc["cas_hits"], json!(9));
         assert_eq!(doc["cas_entries_reused"], json!(6));
         assert_eq!(doc["cas_hits_with_cost"], json!(4));
@@ -851,7 +853,10 @@ fn direct_report_surfaces_always_run_scripts_receipt_skip_and_additive_timings()
     assert_eq!(doc["phase_timings_ms"]["unattributed_ms"], json!(5));
 
     // When no always-run scripts ran and no receipt skip occurred, keys are omitted for backward compatibility.
-    let clean = base_direct_result();
+    let mut clean = base_direct_result();
+    clean.receipt_hit = true;
+    clean.cas_hits = 0;
+    clean.cas_misses = 0;
     let clean_doc = assemble_direct_build_report(&DirectBuildReportInput {
         engine_requested: LocalBuildEngine::Direct,
         mode: "build",
@@ -862,6 +867,12 @@ fn direct_report_surfaces_always_run_scripts_receipt_skip_and_additive_timings()
         pull_stats: &pull,
         push_stats: &push,
     });
+    assert_eq!(clean_doc["receipt_hit"], json!(true));
+    assert_eq!(clean_doc.get("cache_hit_rate"), Some(&Value::Null));
+    let (_, report) = build_direct_cache_setup_and_report(&clean, Path::new("."), &pull, &push);
+    assert_eq!(report["receipt_hit"], json!(true));
+    assert_eq!(report.get("hit_rate"), Some(&Value::Null));
+    assert!(build_direct_cache_explain(&clean).is_none());
     assert!(clean_doc.get("always_run_scripts").is_none());
     assert!(clean_doc.get("receipt_skip_reason").is_none());
     assert!(clean_doc.get("receipt_skip_path").is_none());

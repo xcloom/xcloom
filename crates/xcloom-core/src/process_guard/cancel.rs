@@ -74,3 +74,12 @@ impl Canceled {
         err.chain().find_map(|e| e.downcast_ref::<Self>())
     }
 }
+
+/// RAII drop guard that sets a shared cancellation flag (`true`) when dropped.
+pub struct CancelOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}

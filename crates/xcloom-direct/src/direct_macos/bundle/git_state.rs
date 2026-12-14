@@ -1,6 +1,6 @@
 //! Git branch/HEAD and worktree fingerprints read for script phase memoization.
 
-use super::*;
+use super::{snapshot_dir_tree, SnapshotEntry, StatHashCache, SCRIPT_MEMO_MAX_GIT_DIRTY};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;

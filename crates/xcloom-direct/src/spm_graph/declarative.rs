@@ -1,9 +1,10 @@
+use super::normalize_spm_identity;
 use super::sources::{extract_swift_tools_version, parse_swift_tools_major_minor};
-use super::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use xcloom_core::swift_syntax::strip_swift_comments;
 
 /// Fast pure-Rust parser for declarative `Package.swift` manifests (including host `#if` blocks,
 /// simple top-level `let`/`var` constant bindings, simple `\(ident)` string interpolation,
@@ -257,171 +258,12 @@ pub(super) fn try_parse_declarative_package_swift_inner(
     if let Some(tgts_raw) = find_top_level_named_arg(pkg_body, "targets") {
         let tgts_arr = resolve_expr_to_array_inner(tgts_raw, &vars)?;
         for (kind, body) in parse_dot_calls_strict(&tgts_arr, &vars)? {
-            let ttype = match kind.as_str() {
-                "target" => "regular",
-                "executableTarget" => "executable",
-                "testTarget" => "test",
-                "binaryTarget" => "binary",
-                "systemLibrary" => "system",
-                "macro" => "macro",
-                _ => return None,
-            };
-            if find_top_level_named_arg(&body, "plugins").is_some() {
-                return None;
-            }
-            let tname = resolve_named_string_arg(&body, "name", &vars)?;
-            let path_opt = resolve_optional_named_string_arg(&body, "path", &vars)?;
-            let url_opt = resolve_optional_named_string_arg(&body, "url", &vars)?;
-            let pub_hdr_opt = resolve_optional_named_string_arg(&body, "publicHeadersPath", &vars)?;
-            let excludes: Vec<Value> = match find_top_level_named_arg(&body, "exclude") {
-                Some(raw_ex) => {
-                    let resolved = resolve_expr_to_array_inner(raw_ex, &vars)?;
-                    extract_string_literals_strict(&resolved, &vars)?
-                        .into_iter()
-                        .map(Value::String)
-                        .collect()
-                }
-                None => Vec::new(),
-            };
-            let sources: Option<Vec<Value>> = match find_top_level_named_arg(&body, "sources") {
-                Some(raw_srcs) => {
-                    if raw_srcs.trim() == "nil" {
-                        None
-                    } else {
-                        let resolved = resolve_expr_to_array_inner(raw_srcs, &vars)?;
-                        Some(
-                            extract_string_literals_strict(&resolved, &vars)?
-                                .into_iter()
-                                .map(Value::String)
-                                .collect(),
-                        )
-                    }
-                }
-                None => None,
-            };
-
-            let mut tdeps: Vec<Value> = Vec::new();
-            if let Some(da_raw) = find_top_level_named_arg(&body, "dependencies") {
-                let da = resolve_expr_to_array_inner(da_raw, &vars)?;
-                for item in split_top_level_commas(&da) {
-                    let raw_it = item.trim();
-                    if raw_it.is_empty() {
-                        continue;
-                    }
-                    let expanded = resolve_single_expr(raw_it, &vars)?;
-                    let it = expanded.trim();
-                    if it.starts_with('"') {
-                        let s = resolve_string_expr(it, &vars)?;
-                        tdeps.push(serde_json::json!({ "byName": [s, null] }));
-                    } else if let Some(rest) = it.strip_prefix(".target(") {
-                        let b = extract_balanced_parens(rest)?;
-                        if !rest[b.len() + 1..].trim().is_empty() {
-                            return None;
-                        }
-                        let dn = resolve_named_string_arg(b, "name", &vars)?;
-                        let cond = parse_optional_condition_arg(b, &vars)?;
-                        tdeps.push(serde_json::json!({ "target": [dn, cond] }));
-                    } else if let Some(rest) = it.strip_prefix(".byName(") {
-                        let b = extract_balanced_parens(rest)?;
-                        if !rest[b.len() + 1..].trim().is_empty() {
-                            return None;
-                        }
-                        let dn = resolve_named_string_arg(b, "name", &vars)?;
-                        let cond = parse_optional_condition_arg(b, &vars)?;
-                        tdeps.push(serde_json::json!({ "byName": [dn, cond] }));
-                    } else {
-                        let rest = it.strip_prefix(".product(")?;
-                        let b = extract_balanced_parens(rest)?;
-                        if !rest[b.len() + 1..].trim().is_empty() {
-                            return None;
-                        }
-                        if find_top_level_named_arg(b, "moduleAliases").is_some() {
-                            return None;
-                        }
-                        let pn = resolve_named_string_arg(b, "name", &vars)?;
-                        let pk = resolve_named_string_arg(b, "package", &vars)?;
-                        let cond = parse_optional_condition_arg(b, &vars)?;
-                        tdeps.push(serde_json::json!({ "product": [pn, pk, null, cond] }));
-                    }
-                }
-            }
-
-            let mut resources: Vec<Value> = Vec::new();
-            if let Some(ra_raw) = find_top_level_named_arg(&body, "resources") {
-                let ra = resolve_expr_to_array_inner(ra_raw, &vars)?;
-                for (rkind, rbody) in parse_dot_calls_strict(&ra, &vars)? {
-                    let raw_rpath = extract_first_string_arg(&rbody, &vars)?;
-                    let rpath = normalize_spm_resource_path(&raw_rpath);
-                    if rkind == "process" {
-                        let mut proc_obj = serde_json::Map::new();
-                        if let Some(loc_raw) = find_top_level_named_arg(&rbody, "localization") {
-                            let loc_resolved = resolve_single_expr(loc_raw.trim(), &vars)?;
-                            let loc_t = loc_resolved.trim();
-                            if loc_t != "nil" {
-                                let loc_val = match loc_t.trim_start_matches('.') {
-                                    "default" => "default",
-                                    "base" => "base",
-                                    _ => return None,
-                                };
-                                proc_obj
-                                    .insert("localization".into(), Value::String(loc_val.into()));
-                            }
-                        }
-                        resources.push(serde_json::json!({
-                            "path": rpath,
-                            "rule": { "process": Value::Object(proc_obj) }
-                        }));
-                    } else if rkind == "copy" {
-                        resources
-                            .push(serde_json::json!({ "path": rpath, "rule": { "copy": {} } }));
-                    } else {
-                        return None;
-                    }
-                }
-            }
-
-            // Emit settings in SwiftPM's canonical tool order: c, cxx, swift, linker.
-            let mut settings: Vec<Value> = Vec::new();
-            for (arg_name, tool_name) in [
-                ("cSettings", "c"),
-                ("cxxSettings", "cxx"),
-                ("swiftSettings", "swift"),
-                ("linkerSettings", "linker"),
-            ] {
-                if let Some(sa_raw) = find_top_level_named_arg(&body, arg_name) {
-                    if sa_raw.trim() == "nil" {
-                        continue;
-                    }
-                    let sa = resolve_expr_to_array_inner(sa_raw, &vars)?;
-                    parse_declarative_settings_array(&sa, tool_name, &vars, &mut settings)?;
-                }
-            }
-
-            // SwiftPM sets `packageAccess = false` on binary and system library targets.
-            let target_package_access =
-                pkg_tools_allows_package_access && !matches!(ttype, "binary" | "system");
-
-            let mut tobj = serde_json::Map::new();
-            tobj.insert("name".into(), Value::String(tname));
-            tobj.insert("type".into(), Value::String(ttype.into()));
-            tobj.insert("dependencies".into(), Value::Array(tdeps));
-            tobj.insert("exclude".into(), Value::Array(excludes));
-            tobj.insert("resources".into(), Value::Array(resources));
-            tobj.insert("settings".into(), Value::Array(settings));
-            tobj.insert("packageAccess".into(), Value::Bool(target_package_access));
-            if let Some(p) = path_opt {
-                tobj.insert("path".into(), Value::String(p));
-            }
-            if let Some(u) = url_opt {
-                tobj.insert("url".into(), Value::String(u));
-            }
-            if let Some(ph) = pub_hdr_opt {
-                tobj.insert("publicHeadersPath".into(), Value::String(ph));
-            }
-            if let Some(srcs) = sources {
-                tobj.insert("sources".into(), Value::Array(srcs));
-            }
-            targets.push(Value::Object(tobj));
+            targets.push(parse_declarative_target_entry(
+                &kind,
+                &body,
+                &vars,
+                pkg_tools_allows_package_access,
+            )?);
         }
     }
 
@@ -449,6 +291,166 @@ pub(super) fn try_parse_declarative_package_swift_inner(
         root.insert("toolsVersion".into(), serde_json::json!({ "_version": tv }));
     }
     Some(Value::Object(root))
+}
+
+fn parse_declarative_target_entry(
+    kind: &str,
+    body: &str,
+    vars: &BTreeMap<String, String>,
+    pkg_tools_allows_package_access: bool,
+) -> Option<Value> {
+    let ttype = match kind {
+        "target" => "regular",
+        "executableTarget" => "executable",
+        "testTarget" => "test",
+        "binaryTarget" => "binary",
+        "systemLibrary" => "system",
+        "macro" => "macro",
+        _ => return None,
+    };
+    if find_top_level_named_arg(body, "plugins").is_some() {
+        return None;
+    }
+    let tname = resolve_named_string_arg(body, "name", vars)?;
+    let path_opt = resolve_optional_named_string_arg(body, "path", vars)?;
+    let url_opt = resolve_optional_named_string_arg(body, "url", vars)?;
+    let pub_hdr_opt = resolve_optional_named_string_arg(body, "publicHeadersPath", vars)?;
+    let excludes: Vec<Value> = match find_top_level_named_arg(body, "exclude") {
+        Some(raw_ex) => {
+            let resolved = resolve_expr_to_array_inner(raw_ex, vars)?;
+            extract_string_literals_strict(&resolved, vars)?
+                .into_iter()
+                .map(Value::String)
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let sources: Option<Vec<Value>> = match find_top_level_named_arg(body, "sources") {
+        Some(raw_srcs) if raw_srcs.trim() != "nil" => {
+            let resolved = resolve_expr_to_array_inner(raw_srcs, vars)?;
+            Some(
+                extract_string_literals_strict(&resolved, vars)?
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
+
+    let mut tdeps: Vec<Value> = Vec::new();
+    if let Some(da_raw) = find_top_level_named_arg(body, "dependencies") {
+        let da = resolve_expr_to_array_inner(da_raw, vars)?;
+        for item in split_top_level_commas(&da) {
+            let raw_it = item.trim();
+            if raw_it.is_empty() {
+                continue;
+            }
+            let expanded = resolve_single_expr(raw_it, vars)?;
+            let it = expanded.trim();
+            if it.starts_with('"') {
+                let s = resolve_string_expr(it, vars)?;
+                tdeps.push(serde_json::json!({ "byName": [s, null] }));
+            } else if let Some((tag, rest)) = it
+                .strip_prefix(".target(")
+                .map(|r| ("target", r))
+                .or_else(|| it.strip_prefix(".byName(").map(|r| ("byName", r)))
+            {
+                let b = extract_balanced_parens(rest)?;
+                if !rest[b.len() + 1..].trim().is_empty() {
+                    return None;
+                }
+                let dn = resolve_named_string_arg(b, "name", vars)?;
+                let cond = parse_optional_condition_arg(b, vars)?;
+                tdeps.push(serde_json::json!({ tag: [dn, cond] }));
+            } else {
+                let rest = it.strip_prefix(".product(")?;
+                let b = extract_balanced_parens(rest)?;
+                if !rest[b.len() + 1..].trim().is_empty()
+                    || find_top_level_named_arg(b, "moduleAliases").is_some()
+                {
+                    return None;
+                }
+                let pn = resolve_named_string_arg(b, "name", vars)?;
+                let pk = resolve_named_string_arg(b, "package", vars)?;
+                let cond = parse_optional_condition_arg(b, vars)?;
+                tdeps.push(serde_json::json!({ "product": [pn, pk, null, cond] }));
+            }
+        }
+    }
+
+    let mut resources: Vec<Value> = Vec::new();
+    if let Some(ra_raw) = find_top_level_named_arg(body, "resources") {
+        let ra = resolve_expr_to_array_inner(ra_raw, vars)?;
+        for (rkind, rbody) in parse_dot_calls_strict(&ra, vars)? {
+            let raw_rpath = extract_first_string_arg(&rbody, vars)?;
+            let rpath = normalize_spm_resource_path(&raw_rpath);
+            if rkind == "process" {
+                let mut proc_obj = serde_json::Map::new();
+                if let Some(loc_raw) = find_top_level_named_arg(&rbody, "localization") {
+                    let loc_resolved = resolve_single_expr(loc_raw.trim(), vars)?;
+                    let loc_t = loc_resolved.trim();
+                    if loc_t != "nil" {
+                        let loc_val = match loc_t.trim_start_matches('.') {
+                            "default" => "default",
+                            "base" => "base",
+                            _ => return None,
+                        };
+                        proc_obj.insert("localization".into(), Value::String(loc_val.into()));
+                    }
+                }
+                resources.push(serde_json::json!({
+                    "path": rpath,
+                    "rule": { "process": Value::Object(proc_obj) }
+                }));
+            } else if rkind == "copy" {
+                resources.push(serde_json::json!({ "path": rpath, "rule": { "copy": {} } }));
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // Emit settings in SwiftPM's canonical tool order: c, cxx, swift, linker.
+    let mut settings: Vec<Value> = Vec::new();
+    for (arg_name, tool_name) in [
+        ("cSettings", "c"),
+        ("cxxSettings", "cxx"),
+        ("swiftSettings", "swift"),
+        ("linkerSettings", "linker"),
+    ] {
+        if let Some(sa_raw) = find_top_level_named_arg(body, arg_name) {
+            if sa_raw.trim() == "nil" {
+                continue;
+            }
+            let sa = resolve_expr_to_array_inner(sa_raw, vars)?;
+            parse_declarative_settings_array(&sa, tool_name, vars, &mut settings)?;
+        }
+    }
+
+    let target_package_access =
+        pkg_tools_allows_package_access && !matches!(ttype, "binary" | "system");
+    let mut tobj = serde_json::Map::new();
+    tobj.insert("name".into(), Value::String(tname));
+    tobj.insert("type".into(), Value::String(ttype.into()));
+    tobj.insert("dependencies".into(), Value::Array(tdeps));
+    tobj.insert("exclude".into(), Value::Array(excludes));
+    tobj.insert("resources".into(), Value::Array(resources));
+    tobj.insert("settings".into(), Value::Array(settings));
+    tobj.insert("packageAccess".into(), Value::Bool(target_package_access));
+    if let Some(p) = path_opt {
+        tobj.insert("path".into(), Value::String(p));
+    }
+    if let Some(u) = url_opt {
+        tobj.insert("url".into(), Value::String(u));
+    }
+    if let Some(ph) = pub_hdr_opt {
+        tobj.insert("publicHeadersPath".into(), Value::String(ph));
+    }
+    if let Some(srcs) = sources {
+        tobj.insert("sources".into(), Value::Array(srcs));
+    }
+    Some(Value::Object(tobj))
 }
 
 fn lexically_clean_path(path: &Path) -> PathBuf {
@@ -906,13 +908,15 @@ fn parse_declarative_preamble(preamble: &str) -> Option<BTreeMap<String, String>
     Some(vars)
 }
 
-fn scan_balanced_stmt_end(s: &str, start: usize) -> usize {
+pub(super) fn for_each_top_level_byte(
+    s: &str,
+    start: usize,
+    mut f: impl FnMut(usize, u8) -> Option<usize>,
+) {
     let bytes = s.as_bytes();
     let n = bytes.len();
     let mut i = start;
-    let mut p = 0usize;
-    let mut b = 0usize;
-    let mut c = 0usize;
+    let (mut p, mut b, mut c) = (0usize, 0usize, 0usize);
     let mut in_str = false;
     while i < n {
         if in_str {
@@ -934,23 +938,40 @@ fn scan_balanced_stmt_end(s: &str, start: usize) -> usize {
             b']' => b = b.saturating_sub(1),
             b'{' => c += 1,
             b'}' => c = c.saturating_sub(1),
-            b'\n' if p == 0 && b == 0 && c == 0 => {
-                // Continue across line break only if next non-ws token starts with `+` or `?` or `:`
-                let mut j = i + 1;
-                while j < n && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < n && matches!(bytes[j], b'+' | b'?' | b':') {
-                    i = j;
+            ch if p == 0 && b == 0 && c == 0 => {
+                if let Some(next) = f(i, ch) {
+                    if next == usize::MAX {
+                        return;
+                    }
+                    i = next;
                     continue;
                 }
-                return i;
             }
             _ => {}
         }
         i += 1;
     }
-    n
+}
+
+fn scan_balanced_stmt_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut end = n;
+    for_each_top_level_byte(s, start, |i, ch| {
+        if ch != b'\n' {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < n && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < n && matches!(bytes[j], b'+' | b'?' | b':') {
+            return Some(j);
+        }
+        end = i;
+        Some(usize::MAX)
+    });
+    end
 }
 
 fn eval_preamble_expr(expr: &str, vars: &BTreeMap<String, String>) -> Option<String> {
@@ -1008,40 +1029,15 @@ fn quote_swift_string(s: &str) -> String {
 }
 
 fn split_top_level_plus(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut p = 0usize;
-    let mut b = 0usize;
-    let mut c = 0usize;
-    let mut in_str = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if in_str {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
+    let mut split_at = None;
+    for_each_top_level_byte(s, 0, |i, ch| {
+        if ch == b'+' {
+            split_at = Some(i);
+            return Some(usize::MAX);
         }
-        match bytes[i] {
-            b'"' => in_str = true,
-            b'(' => p += 1,
-            b')' => p = p.saturating_sub(1),
-            b'[' => b += 1,
-            b']' => b = b.saturating_sub(1),
-            b'{' => c += 1,
-            b'}' => c = c.saturating_sub(1),
-            b'+' if p == 0 && b == 0 && c == 0 => {
-                return Some((s[..i].trim(), s[i + 1..].trim()));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
+        None
+    });
+    split_at.map(|i| (s[..i].trim(), s[i + 1..].trim()))
 }
 
 fn concat_array_exprs(lhs: &str, rhs: &str) -> Option<String> {
@@ -1286,92 +1282,6 @@ fn parse_declarative_settings_array(
     Some(())
 }
 
-pub(super) fn strip_swift_comments(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let mut in_str = false;
-    while i < bytes.len() {
-        if in_str {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                i += 1;
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = false;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if bytes[i] == b'"' {
-            if s[i..].starts_with("\"\"\"") {
-                out.push_str("\"\"\"");
-                i += 3;
-                while i < bytes.len() && !s[i..].starts_with("\"\"\"") {
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if s[i..].starts_with("\"\"\"") {
-                    out.push_str("\"\"\"");
-                    i += 3;
-                }
-                continue;
-            }
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            let mut saw_newline = false;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                        saw_newline = true;
-                    }
-                    i += 1;
-                }
-            }
-            if depth > 0 {
-                i = bytes.len();
-            }
-            if !saw_newline {
-                out.push(' ');
-            }
-            continue;
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 pub(super) fn extract_balanced_parens(s: &str) -> Option<&str> {
     extract_balanced(s, b'(', b')')
 }
@@ -1409,42 +1319,15 @@ pub(super) fn extract_balanced(s: &str, open: u8, close: u8) -> Option<&str> {
 }
 
 pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut p = 0usize;
-    let mut b = 0usize;
-    let mut c = 0usize;
-    let mut in_str = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if in_str {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
+    for_each_top_level_byte(s, 0, |i, ch| {
+        if ch == b',' {
+            out.push(&s[start..i]);
+            start = i + 1;
         }
-        match bytes[i] {
-            b'"' => in_str = true,
-            b'(' => p += 1,
-            b')' => p = p.saturating_sub(1),
-            b'[' => b += 1,
-            b']' => b = b.saturating_sub(1),
-            b'{' => c += 1,
-            b'}' => c = c.saturating_sub(1),
-            b',' if p == 0 && b == 0 && c == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+        None
+    });
     if start < s.len() {
         out.push(&s[start..]);
     }

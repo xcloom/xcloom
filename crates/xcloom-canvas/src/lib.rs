@@ -1,3 +1,10 @@
+//! Multi-variant UI preview workspace, visual diffing, and interactive canvas server.
+//!
+//! Owns the variant DAG workspace, `diff-ui` baseline and PR comment pipelines,
+//! layout/feel audits, live frame streaming, and hot-reload host coordination.
+//! Does not own low-level simulator primitives or App Store packaging.
+//! Depends on `xcloom-branches`, `xcloom-core`, `xcloom-direct`, `xcloom-feel`, `xcloom-repro`, `xcloom-sandbox`, `xcloom-sign`, `xcloom-sim`, and `xcloom-xray`.
+
 pub mod agent_dylib;
 pub mod dag;
 pub mod diff_ui;
@@ -117,8 +124,8 @@ pub use motion_video::{
     parse_single_byte_range, read_motion_video_slice, read_node_record_lock_warning,
     read_regular_file_nofollow_bounded, record_sim_motion_clip, record_sim_motion_clip_with_cancel,
     validate_explicit_simulator_udid, validate_mp4_bytes, validate_record_duration_secs,
-    validate_recorded_clip_completeness, CancelOnDrop, MotionRecordCancel, MotionVideoError,
-    MotionVideoSlice, NodeMotionVideo, ParsedMp4Metadata, RecordLockWarning,
+    validate_recorded_clip_completeness, CancelOnDrop, MotionCancelGuard, MotionRecordCancel,
+    MotionVideoError, MotionVideoSlice, NodeMotionVideo, ParsedMp4Metadata, RecordLockWarning,
     MAX_MOTION_VIDEO_BYTES, MAX_MOTION_VIDEO_HTTP_BODY_BYTES, MAX_RECORD_DURATION_SECS,
     MIN_RECORD_DURATION_SECS, MOTION_VIDEO_FILENAME, RECORD_LOCK_WARNING_FILENAME,
 };

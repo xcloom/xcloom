@@ -710,3 +710,14 @@ fn discover_shared_scheme_candidates_uses_bounded_confined_reader() {
         );
     }
 }
+
+#[test]
+fn json_project_is_discoverable_without_a_legacy_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("Tiny.xcodeproj");
+    fs::create_dir(&proj).unwrap();
+    assert!(!has_local_project(dir.path(), None));
+    fs::write(proj.join("project.xcproj"), "{}").unwrap();
+    assert!(has_local_project(dir.path(), None));
+    assert!(find_container_detailed(dir.path()).partial_hints.is_empty());
+}

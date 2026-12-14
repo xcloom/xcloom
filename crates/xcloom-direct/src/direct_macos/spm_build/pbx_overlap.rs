@@ -4,8 +4,33 @@
 //! pre-warming at t=0, waits only on upstream Stage-1 interfaces, and compiles Swift and
 //! C/ObjC sources concurrently with tail SwiftPM codegen.
 
-use super::*;
-use crate::pbxproj_build::{split_shell_words, validate_compiler_flags};
+use super::super::pbx_compile::{
+    compile_pbx_c_family_sources, extract_validated_c_flags, generate_pbx_asset_and_model_sources,
+    make_direct_trace_span, CCompilePermitMode, PbxCFamilyCompileSpec, PbxSourceCodegenOut,
+    PbxSourceCodegenSpec, ValidatedCFlags,
+};
+use super::super::phase_timing::{PhaseBucket, WallInterval};
+use super::{
+    apply_pbx_resource_hot_routing, compile_ibtool_to_cas, compile_momc_to_cas,
+    compile_swift_target_direct_with_callback, compile_xcstrings_to_cas_entry,
+    compute_object_cache_toolchain_digest, direct_profile_enabled, effective_jobs, fs,
+    is_pbx_test_product_type, module_cache_bucket_names, resolve_swift_objc_header_name,
+    resolve_target_devices, resolve_target_min_os, resolve_xcframework_slice_for_target,
+    resource_hot_disabled_from_process_env, run_trusted_shell_script_phases,
+    stage_framework_export, stage_framework_underlying, stage_own_project_headers,
+    stage_static_library_module, swift_version_at_least, target_asset_catalogs,
+    target_generates_string_catalog_symbols, target_needs_framework_module_staging,
+    target_needs_static_module_staging, AtomicBool, BTreeMap, BTreeSet, CompiledHostMacroPlugin,
+    Condvar, CoreBudget, DirectBuildCtx, FullSpmGraph, Instant, Mutex, Ordering, PathBuf,
+    PbxResourceItem, PbxSourceFile, PrecompiledPbxTarget, ResolvedPbxTarget,
+    ResolvedXcFrameworkSlice, ResourceHotGateInputs, ScriptPhaseEnv, SourceLanguage,
+    SpmGraphCompileSpec, SpmInterfaceInfo, SpmTargetType, StagedFrameworkStage,
+    SwiftStage1Interface, SwiftTargetCompileSpec,
+};
+use crate::pbxproj_build::PbxScriptStage;
+use anyhow::Result;
+use rayon::prelude::*;
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -32,120 +57,102 @@ pub(super) struct OverlappedPbxShared<'a> {
     pub(super) failed: &'a AtomicBool,
     pub(super) budget: &'a CoreBudget,
     pub(super) extra_trace_spans: &'a Mutex<Vec<xcloom_core::trace::BuildTraceSpan>>,
-    pub(super) phase2_intervals: &'a Mutex<Vec<super::super::phase_timing::WallInterval>>,
+    pub(super) phase2_intervals: &'a Mutex<Vec<WallInterval>>,
     pub(super) phase2_origin: Instant,
     pub(super) spm_phase_start: Instant,
 }
 
-pub(super) fn compile_overlapped_pbx_target(
-    shared: &OverlappedPbxShared<'_>,
-    pt: &ResolvedPbxTarget,
-) -> Result<PrecompiledPbxTarget> {
-    let SpmGraphCompileSpec {
-        pbx_targets,
-        app_target_id,
-        project_path,
-        source_root,
-        work_root,
-        repo_min_dt,
-        is_debug,
-        tuning,
-        trusted_scripts,
-        configuration,
-        generate_dsyms,
-        script_env,
-        host_plugin_flags,
-        ..
-    } = *shared.spec;
-    let ctx = shared.ctx;
-    let cache_dir = ctx.cache_dir;
-    let global_cache_dir = ctx.global_cache_dir;
-    let shared_module_cache = ctx.shared_module_cache;
-    let session_file = ctx.session_file;
-    let sandbox = ctx.sandbox;
-    let flag_policy = ctx.flag_policy;
-    let pcm_gate = ctx.pcm_gate;
-    let hdr_dir_cache = ctx.hdr_dir_cache;
-    let stat_cache = ctx.stat_cache;
-    let tc = ctx.tc;
-    let counters = ctx.counters;
-    let graph_ref = shared.graph;
-    let needed_ref = shared.needed;
-    let interfaces_ref = shared.interfaces;
-    let iface_cv_ref = shared.iface_cv;
-    let pbx_smods_ref = shared.pbx_swiftmods;
-    let failed_ref = shared.failed;
-    let budget_ref = shared.budget;
-    let non_appex_ids_ref = shared.pbx_non_appex_ids;
-    let extra_spans_ref = shared.extra_trace_spans;
-    let phase2_intervals_ref = shared.phase2_intervals;
-    let phase2_origin = shared.phase2_origin;
-    let spm_phase_start = shared.spm_phase_start;
+struct OverlapTargetEnv<'a> {
+    shared: &'a OverlappedPbxShared<'a>,
+    pt: &'a ResolvedPbxTarget,
+    is_app_main: bool,
+    is_appex: bool,
+    is_lib: bool,
+    target_min_os: String,
+    target_triple: String,
+    target_work_dir: PathBuf,
+    products_dir: PathBuf,
+    script_bundle_rel: String,
+    script_bundle_dir: PathBuf,
+    script_bundle_id: String,
+}
 
-    let is_app_main = pt.id == app_target_id;
-    let is_appex = !is_app_main && pt.is_app_extension();
-    let is_lib = !is_app_main && !is_appex;
+type ScriptStageOut = (Option<(f64, u64)>, Vec<PathBuf>);
 
-    let target_min_os = resolve_target_min_os(pt, tc, repo_min_dt)?;
-    let target_triple = tc.sdk_target().target_triple(&tuning.arch, &target_min_os);
-    let target_tc_domain = compute_object_cache_toolchain_digest(
-        &tc.swift_version,
-        &tc.clang_version,
-        &tc.sdk_version,
-        &tc.sdk_build_version,
-        &target_triple,
-    );
-    let target_work_dir = work_root
-        .join("targets")
-        .join(tc.platform.products_dir_name(configuration))
-        .join(&pt.module_name);
-    fs::create_dir_all(&target_work_dir)?;
+impl<'a> OverlapTargetEnv<'a> {
+    fn push_interval(&self, start_us: u64, bucket: PhaseBucket) {
+        let end_us = self.shared.phase2_origin.elapsed().as_micros() as u64;
+        if end_us > start_us {
+            self.shared
+                .phase2_intervals
+                .lock()
+                .unwrap()
+                .push(WallInterval {
+                    start_us,
+                    end_us,
+                    bucket,
+                });
+        }
+    }
 
-    // Step A (t=0, zero SPM wait!): run PreCompile shell scripts (when trusted),
-    // `actool`, and Core Data `momc --action generate` immediately in parallel with SPM!
-    let mut extra_generated_swift: Vec<PathBuf> = Vec::new();
-    let mut extra_generated_objc: Vec<PbxSourceFile> = Vec::new();
-    let mut extra_generated_hdr_dirs: Vec<PathBuf> = Vec::new();
-    let products_dir = work_root
-        .join("Products")
-        .join(tc.platform.products_dir_name(configuration));
-    let script_bundle_rel = if is_app_main {
-        format!("{}.app", pt.product_name)
-    } else if is_appex {
-        format!("{}.appex", pt.product_name)
-    } else if pt.product_type == "com.apple.product-type.framework" {
-        format!("{}.framework", pt.product_name)
-    } else {
-        String::new()
-    };
-    let script_bundle_dir = if is_app_main {
-        products_dir.join(&script_bundle_rel)
-    } else if script_bundle_rel.is_empty() {
-        target_work_dir.clone()
-    } else {
-        target_work_dir.join(&script_bundle_rel)
-    };
-    let script_bundle_id = pt.bundle_id.trim().to_string();
-    let pbx_actool_ctx = DirectBuildCtx {
-        tc,
-        tc_domain: Some(&target_tc_domain),
-        cache_dir: global_cache_dir.unwrap_or(cache_dir),
-        global_cache_dir,
-        shared_module_cache,
-        session_file,
-        sandbox,
-        flag_policy,
-        stat_cache,
-        hdr_dir_cache,
-        budget: Some(budget_ref),
-        pcm_gate,
-        counters,
-        cocoapods_state_digest: ctx.cocoapods_state_digest,
-        source_packages_dirs: ctx.source_packages_dirs,
-        index_store_path: ctx.index_store_path,
-        mat_dir: ctx.mat_dir,
-    };
-    let assets_start_ms = spm_phase_start.elapsed().as_secs_f64() * 1000.0;
+    fn run_script_stage(
+        &self,
+        stage: PbxScriptStage,
+        actool_ctx: &DirectBuildCtx<'_>,
+    ) -> Result<ScriptStageOut> {
+        let spec = self.shared.spec;
+        if !spec.trusted_scripts || !self.pt.shell_script_phases.iter().any(|p| p.stage == stage) {
+            return Ok((None, Vec::new()));
+        }
+        let iv_start_us = self.shared.phase2_origin.elapsed().as_micros() as u64;
+        fs::create_dir_all(&self.products_dir)?;
+        fs::create_dir_all(&self.script_bundle_dir)?;
+        let s_start_ms = self.shared.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
+        let t_sc = Instant::now();
+        let out = run_trusted_shell_script_phases(
+            &self.pt.shell_script_phases,
+            stage,
+            &ScriptPhaseEnv {
+                target: self.pt,
+                source_root: spec.source_root,
+                project_path: spec.project_path,
+                target_work_dir: &self.target_work_dir,
+                products_dir: &self.products_dir,
+                bundle_dir: &self.script_bundle_dir,
+                bundle_rel_name: &self.script_bundle_rel,
+                bundle_id: &self.script_bundle_id,
+                configuration: spec.configuration,
+                is_archive: spec.generate_dsyms,
+                tc: self.shared.ctx.tc,
+                script_env: spec.script_env,
+            },
+            actool_ctx,
+        )?;
+        self.push_interval(iv_start_us, PhaseBucket::Scripts);
+        let s_ms = t_sc.elapsed().as_millis() as u64;
+        let span = (out.any_executed && s_ms > 5).then_some((s_start_ms, s_ms));
+        Ok((span, out.output_swift_files))
+    }
+}
+
+struct OverlapStepAOut {
+    pre_script_span: Option<(f64, u64)>,
+    extra_generated_swift: Vec<PathBuf>,
+    extra_generated_objc: Vec<PbxSourceFile>,
+    extra_generated_hdr_dirs: Vec<PathBuf>,
+    assets_start_ms: f64,
+    assets_ms: u64,
+}
+
+fn run_overlap_step_a(
+    env: &OverlapTargetEnv<'_>,
+    actool_ctx: &DirectBuildCtx<'_>,
+) -> Result<OverlapStepAOut> {
+    let pt = env.pt;
+    let source_root = env.shared.spec.source_root;
+    let tc = env.shared.ctx.tc;
+    let cache_dir = env.shared.ctx.cache_dir;
+    let assets_start_ms = env.shared.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
     let catalogs = target_asset_catalogs(pt);
     let dev_lang = pt
         .build_settings
@@ -158,11 +165,6 @@ pub(super) fn compile_overlapped_pbx_target(
             .get("TARGETED_DEVICE_FAMILY")
             .map(String::as_str),
     );
-    let has_pre_scripts = trusted_scripts
-        && pt
-            .shell_script_phases
-            .iter()
-            .any(|p| p.stage == crate::pbxproj_build::PbxScriptStage::PreCompile);
     let xcstrings_paths: Vec<PathBuf> = pt
         .resources
         .iter()
@@ -181,66 +183,26 @@ pub(super) fn compile_overlapped_pbx_target(
     type ActoolStepOut = (Vec<PathBuf>, Vec<PbxSourceFile>, Vec<PathBuf>, u64);
     let (pre_res, act_res, prewarm_res_ms): (Result<PreScriptOut>, Result<ActoolStepOut>, u64) =
         std::thread::scope(|step_a| {
-            let h_pre = step_a.spawn(|| -> Result<PreScriptOut> {
-                if !has_pre_scripts {
-                    return Ok((None, Vec::new()));
-                }
-                let iv_start_us = phase2_origin.elapsed().as_micros() as u64;
-                fs::create_dir_all(&products_dir)?;
-                fs::create_dir_all(&script_bundle_dir)?;
-                let s_start_ms = spm_phase_start.elapsed().as_secs_f64() * 1000.0;
-                let t_sc = Instant::now();
-                let pre_out = run_trusted_shell_script_phases(
-                    &pt.shell_script_phases,
-                    crate::pbxproj_build::PbxScriptStage::PreCompile,
-                    &ScriptPhaseEnv {
-                        target: pt,
-                        source_root,
-                        project_path,
-                        target_work_dir: &target_work_dir,
-                        products_dir: &products_dir,
-                        bundle_dir: &script_bundle_dir,
-                        bundle_rel_name: &script_bundle_rel,
-                        bundle_id: &script_bundle_id,
-                        configuration,
-                        is_archive: generate_dsyms,
-                        tc,
-                        script_env,
-                    },
-                    &pbx_actool_ctx,
-                )?;
-                let iv_end_us = phase2_origin.elapsed().as_micros() as u64;
-                if iv_end_us > iv_start_us {
-                    phase2_intervals_ref.lock().unwrap().push(
-                        super::super::phase_timing::WallInterval {
-                            start_us: iv_start_us,
-                            end_us: iv_end_us,
-                            bucket: super::super::phase_timing::PhaseBucket::Scripts,
-                        },
-                    );
-                }
-                let s_ms = t_sc.elapsed().as_millis() as u64;
-                let span = (pre_out.any_executed && s_ms > 5).then_some((s_start_ms, s_ms));
-                Ok((span, pre_out.output_swift_files))
-            });
+            let h_pre =
+                step_a.spawn(|| env.run_script_stage(PbxScriptStage::PreCompile, actool_ctx));
 
             let h_res_prewarm = step_a.spawn(|| -> u64 {
                 if !has_bundle_res_prewarm {
                     return 0;
                 }
-                let iv_start_us = phase2_origin.elapsed().as_micros() as u64;
+                let iv_start_us = env.shared.phase2_origin.elapsed().as_micros() as u64;
                 let t_pw = Instant::now();
-                let res_ctx = if is_lib {
-                    pbx_actool_ctx.with_cache_dir(cache_dir)
+                let res_ctx = if env.is_lib {
+                    actool_ctx.with_cache_dir(cache_dir)
                 } else {
-                    pbx_actool_ctx
+                    *actool_ctx
                 };
                 if !pt.interface_builder_files.is_empty() {
                     let _ = compile_ibtool_to_cas(
                         &pt.interface_builder_files,
                         source_root,
                         &pt.module_name,
-                        &target_min_os,
+                        &env.target_min_os,
                         &device_families,
                         &res_ctx,
                     );
@@ -250,7 +212,7 @@ pub(super) fn compile_overlapped_pbx_target(
                         &pt.core_data_models,
                         source_root,
                         &pt.module_name,
-                        &target_min_os,
+                        &env.target_min_os,
                         &res_ctx,
                     );
                 }
@@ -259,142 +221,96 @@ pub(super) fn compile_overlapped_pbx_target(
                         let _ = compile_xcstrings_to_cas_entry(xs, source_root, &res_ctx);
                     });
                 }
-                let iv_end_us = phase2_origin.elapsed().as_micros() as u64;
-                if iv_end_us > iv_start_us {
-                    phase2_intervals_ref.lock().unwrap().push(
-                        super::super::phase_timing::WallInterval {
-                            start_us: iv_start_us,
-                            end_us: iv_end_us,
-                            bucket: super::super::phase_timing::PhaseBucket::Assets,
-                        },
-                    );
-                }
+                env.push_interval(iv_start_us, PhaseBucket::Assets);
                 t_pw.elapsed().as_millis() as u64
             });
 
-            let mut gen_sw = Vec::new();
-            let mut gen_ob = Vec::new();
-            let mut gen_hd = Vec::new();
-            let mut a_ms = 0u64;
             let has_actool_work = !catalogs.is_empty()
                 || (target_generates_string_catalog_symbols(pt) && !xcstrings_paths.is_empty())
                 || !pt.core_data_models.is_empty();
             let act_iv_start_us =
-                has_actool_work.then(|| phase2_origin.elapsed().as_micros() as u64);
-            let act_r = (|| -> Result<()> {
-                if !catalogs.is_empty() {
-                    let t_assets = Instant::now();
-                    let app_icon = resolve_target_app_icon_name(pt, &catalogs);
-                    let accent = pt
-                        .build_settings
-                        .get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty());
-                    let widget_bg = pt
-                        .build_settings
-                        .get("ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty());
-                    let asset_optimization = resolve_asset_catalog_optimization(&pt.build_settings);
-                    let act = compile_target_xcassets_actool_cached(
-                        pt,
-                        &ActoolRequest {
-                            catalogs: &catalogs,
-                            source_root,
-                            dest_bundle_dir: None,
-                            min_os: &target_min_os,
-                            app_icon_name: app_icon.as_deref(),
-                            accent_color_name: accent,
-                            widget_bg_color_name: widget_bg,
-                            device_families: &device_families,
-                            dev_lang: &dev_lang,
-                            generate_swift_asset_symbols: target_generates_swift_asset_symbols(pt),
-                            generate_swift_asset_symbol_extensions:
-                                target_generates_swift_asset_symbol_extensions(pt),
-                            asset_optimization,
-                        },
-                        &pbx_actool_ctx,
-                    )?;
-                    if let Some(sym) = act.generated_symbols_swift {
-                        gen_sw.push(sym);
-                    }
-                    a_ms = t_assets.elapsed().as_millis() as u64;
-                }
-                if target_generates_string_catalog_symbols(pt) && !xcstrings_paths.is_empty() {
-                    let t_xs = Instant::now();
-                    for sym in generate_xcstrings_swift_symbols_cached(
-                        &xcstrings_paths,
-                        source_root,
-                        &pbx_actool_ctx,
-                    )? {
-                        if !gen_sw.contains(&sym) {
-                            gen_sw.push(sym);
-                        }
-                    }
-                    a_ms += t_xs.elapsed().as_millis() as u64;
-                }
-                if !pt.core_data_models.is_empty() {
-                    let t_cd = Instant::now();
-                    let sw_ver = target_effective_swift_version_for_codegen(pt);
-                    let cd_gen = generate_momc_sources_cached(
-                        &pt.core_data_models,
-                        source_root,
-                        &pt.module_name,
-                        &target_min_os,
-                        sw_ver.as_deref(),
-                        &pbx_actool_ctx,
-                    )?;
-                    let objc_srcs = cd_gen.objc_pbx_sources();
-                    for sf in cd_gen.swift_files {
-                        if !gen_sw.contains(&sf) {
-                            gen_sw.push(sf);
-                        }
-                    }
-                    gen_hd.extend(cd_gen.objc_header_dirs);
-                    gen_ob.extend(objc_srcs);
-                    a_ms += t_cd.elapsed().as_millis() as u64;
-                }
-                Ok(())
-            })();
+                has_actool_work.then(|| env.shared.phase2_origin.elapsed().as_micros() as u64);
+            let act_r = generate_pbx_asset_and_model_sources(
+                &PbxSourceCodegenSpec {
+                    target: pt,
+                    source_root,
+                    min_os: &env.target_min_os,
+                    device_families: &device_families,
+                    dev_lang: &dev_lang,
+                    include_asset_branding: true,
+                    include_intents_and_ml: false,
+                },
+                None,
+                actool_ctx,
+            )
+            .map(|out: PbxSourceCodegenOut| {
+                (
+                    out.swift_files,
+                    out.objc_sources,
+                    out.objc_header_dirs,
+                    out.assets_ms,
+                )
+            });
             if let Some(iv_start_us) = act_iv_start_us {
-                let iv_end_us = phase2_origin.elapsed().as_micros() as u64;
-                if iv_end_us > iv_start_us {
-                    phase2_intervals_ref.lock().unwrap().push(
-                        super::super::phase_timing::WallInterval {
-                            start_us: iv_start_us,
-                            end_us: iv_end_us,
-                            bucket: super::super::phase_timing::PhaseBucket::Assets,
-                        },
-                    );
-                }
+                env.push_interval(iv_start_us, PhaseBucket::Assets);
             }
             let pre_r = h_pre
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("PreCompile script panicked")));
             let pw_ms = h_res_prewarm.join().unwrap_or(0);
-            (pre_r, act_r.map(|()| (gen_sw, gen_ob, gen_hd, a_ms)), pw_ms)
+            (pre_r, act_r, pw_ms)
         });
+
     let (pre_script_span, pre_swifts) = pre_res?;
+    let mut extra_generated_swift: Vec<PathBuf> = Vec::new();
     for gen_sf in pre_swifts {
         if !pt.sources.iter().any(|s| s.path == gen_sf) && !extra_generated_swift.contains(&gen_sf)
         {
             extra_generated_swift.push(gen_sf);
         }
     }
-    let (act_sw, act_ob, act_hd, act_ms) = act_res?;
+    let (act_sw, extra_generated_objc, extra_generated_hdr_dirs, act_ms) = act_res?;
     for sf in act_sw {
         if !extra_generated_swift.contains(&sf) {
             extra_generated_swift.push(sf);
         }
     }
-    extra_generated_objc.extend(act_ob);
-    extra_generated_hdr_dirs.extend(act_hd);
-    let assets_ms = act_ms.max(prewarm_res_ms);
+    Ok(OverlapStepAOut {
+        pre_script_span,
+        extra_generated_swift,
+        extra_generated_objc,
+        extra_generated_hdr_dirs,
+        assets_start_ms,
+        assets_ms: act_ms.max(prewarm_res_ms),
+    })
+}
 
-    // Collect transitive non-appex Xcode dependency target IDs (mirroring
-    // `collect_target_compile_inputs` in `non_app.rs`) so frameworks, static libs,
-    // extensions, and the main app see transitive SwiftPM products, headers,
-    // `.swiftmodule`s, modulemaps, and framework search dirs.
+struct OverlapCompileInputs {
+    wait_ms: u64,
+    compile_iv_start_us: u64,
+    resolved_xcframeworks: Vec<ResolvedXcFrameworkSlice>,
+    target_macro_plugins: Vec<CompiledHostMacroPlugin>,
+    effective_header_dirs: Vec<PathBuf>,
+    dep_swiftmodules: Vec<(String, PathBuf, Option<[u8; 32]>)>,
+    dep_modulemaps: Vec<PathBuf>,
+    dep_framework_dirs: Vec<PathBuf>,
+    has_recompiled_abi_pruned_dep: bool,
+    c_flags: ValidatedCFlags,
+    emit_debug_info: bool,
+    objc_header_name: Option<String>,
+    needs_fw_staging: bool,
+    staged_underlying: Option<StagedFrameworkStage>,
+}
+
+fn wait_and_assemble_overlap_inputs(
+    env: &OverlapTargetEnv<'_>,
+    step_a: &OverlapStepAOut,
+) -> Result<OverlapCompileInputs> {
+    let shared = env.shared;
+    let spec = shared.spec;
+    let pt = env.pt;
+    let tc = shared.ctx.tc;
+
     let mut req_xcode_lib_deps: Vec<&str> = Vec::new();
     {
         let mut x_seen: BTreeSet<&str> = BTreeSet::new();
@@ -407,13 +323,13 @@ pub(super) fn compile_overlapped_pbx_target(
             if !x_seen.insert(did) {
                 continue;
             }
-            if let Some(dep_pt) = pbx_targets.iter().find(|x| x.id == did) {
+            if let Some(dep_pt) = spec.pbx_targets.iter().find(|x| x.id == did) {
                 if dep_pt.is_app_extension()
                     || dep_pt.product_type == "com.apple.product-type.application"
                 {
                     continue;
                 }
-                if non_appex_ids_ref.contains(did) {
+                if shared.pbx_non_appex_ids.contains(did) {
                     req_xcode_lib_deps.push(did);
                 }
                 for next_id in &dep_pt.dependency_target_ids {
@@ -423,8 +339,6 @@ pub(super) fn compile_overlapped_pbx_target(
         }
     }
 
-    // Compute transitive SPM target keys needed by this target AND its transitive
-    // non-appex Xcode dependencies.
     let mut req_spm_order: Vec<String> = Vec::new();
     let mut req_spm_seen: BTreeSet<String> = BTreeSet::new();
     fn visit_spm_req(
@@ -449,7 +363,7 @@ pub(super) fn compile_overlapped_pbx_target(
     let mut all_spm_prods: Vec<&crate::pbxproj_build::PbxSwiftPackageProductDep> =
         pt.swift_package_products.iter().collect();
     for did in &req_xcode_lib_deps {
-        if let Some(dep_pt) = pbx_targets.iter().find(|x| x.id == *did) {
+        if let Some(dep_pt) = spec.pbx_targets.iter().find(|x| x.id == *did) {
             for req in &dep_pt.swift_package_products {
                 if !all_spm_prods.contains(&req) {
                     all_spm_prods.push(req);
@@ -458,25 +372,16 @@ pub(super) fn compile_overlapped_pbx_target(
         }
     }
     for req in all_spm_prods {
-        let pkg_hint = req
-            .package_identity
-            .as_deref()
-            .or_else(|| {
-                req.package_dir
-                    .as_ref()
-                    .and_then(|d| d.file_name())
-                    .and_then(|s| s.to_str())
-            })
-            .or(req.remote_url.as_deref())
-            .map(normalize_spm_identity);
-        if let Some(tkeys) =
-            graph_ref.resolve_product_targets(&req.product_name, pkg_hint.as_deref())
+        let pkg_hint = crate::spm_graph::pbx_spm_dep_pkg_hint(req);
+        if let Some(tkeys) = shared
+            .graph
+            .resolve_product_targets(&req.product_name, pkg_hint.as_deref())
         {
             for tk in tkeys {
                 visit_spm_req(
                     tk,
-                    graph_ref,
-                    needed_ref,
+                    shared.graph,
+                    shared.needed,
                     &mut req_spm_seen,
                     &mut req_spm_order,
                 );
@@ -485,36 +390,34 @@ pub(super) fn compile_overlapped_pbx_target(
     }
     for tk in super::plan::discover_shared_spm_import_keys_for_xcode_target(
         &pt.sources,
-        source_root,
-        graph_ref,
-        needed_ref,
+        spec.source_root,
+        shared.graph,
+        shared.needed,
         &req_spm_seen,
         tc.platform,
     ) {
         visit_spm_req(
             &tk,
-            graph_ref,
-            needed_ref,
+            shared.graph,
+            shared.needed,
             &mut req_spm_seen,
             &mut req_spm_order,
         );
     }
 
-    // Step B: wait ONLY on upstream SPM `SpmInterfaceInfo` + non-appex Xcode
-    // Stage-1 interfaces (published immediately after `-emit-module`, BEFORE
-    // upstream Stage-2 `.o` codegen or linking!).
+    // Step B: wait ONLY on upstream SPM `SpmInterfaceInfo` + non-appex Xcode Stage-1 interfaces.
     let t_wait = Instant::now();
     let (spm_ifaces, xcode_dep_ifaces): (Vec<SpmInterfaceInfo>, Vec<PbxCompileInterface>) = {
-        let mut guard = interfaces_ref.lock().unwrap();
+        let mut guard = shared.interfaces.lock().unwrap();
         loop {
-            if failed_ref.load(Ordering::Acquire) {
+            if shared.failed.load(Ordering::Acquire) {
                 return Err(anyhow::anyhow!("upstream build failed"));
             }
             let spm_ok = req_spm_order.iter().all(|k| guard.contains_key(k));
             let x_ok = if req_xcode_lib_deps.is_empty() {
                 true
             } else {
-                let xg = pbx_smods_ref.lock().unwrap();
+                let xg = shared.pbx_swiftmods.lock().unwrap();
                 req_xcode_lib_deps.iter().all(|did| xg.contains_key(*did))
             };
             if spm_ok && x_ok {
@@ -524,7 +427,7 @@ pub(super) fn compile_overlapped_pbx_target(
                     .collect();
                 let mut xs = Vec::new();
                 if !req_xcode_lib_deps.is_empty() {
-                    let xg = pbx_smods_ref.lock().unwrap();
+                    let xg = shared.pbx_swiftmods.lock().unwrap();
                     for did in &req_xcode_lib_deps {
                         if let Some(xi) = xg.get(*did) {
                             xs.push(xi.clone());
@@ -533,18 +436,18 @@ pub(super) fn compile_overlapped_pbx_target(
                 }
                 break (ifaces, xs);
             }
-            guard = iface_cv_ref.wait(guard).unwrap();
+            guard = shared.iface_cv.wait(guard).unwrap();
         }
     };
     let wait_ms = t_wait.elapsed().as_millis() as u64;
-    let compile_iv_start_us = phase2_origin.elapsed().as_micros() as u64;
+    let compile_iv_start_us = shared.phase2_origin.elapsed().as_micros() as u64;
 
     let mut resolved_xcframeworks: Vec<ResolvedXcFrameworkSlice> = Vec::new();
     for xcf_path in &pt.xcframeworks {
         resolved_xcframeworks.push(resolve_xcframework_slice_for_target(
             xcf_path,
             tc.sdk_target(),
-            &tuning.arch,
+            &spec.tuning.arch,
         )?);
     }
     for si in &spm_ifaces {
@@ -577,12 +480,12 @@ pub(super) fn compile_overlapped_pbx_target(
             crate::pbxproj_build::remap_header_search_dir(
                 hd,
                 &tc.sdk_path,
-                source_root,
-                ctx.source_packages_dirs,
+                spec.source_root,
+                shared.ctx.source_packages_dirs,
             )
         })
         .collect();
-    for hd in &extra_generated_hdr_dirs {
+    for hd in &step_a.extra_generated_hdr_dirs {
         if !effective_header_dirs.contains(hd) {
             effective_header_dirs.push(hd.clone());
         }
@@ -633,6 +536,11 @@ pub(super) fn compile_overlapped_pbx_target(
             }
             dep_swiftmodules.push((si.module_name.clone(), sm.clone(), si.swiftmodule_digest));
         }
+        if let Some(ref fwd) = si.compile_framework_dir
+            && !dep_framework_dirs.contains(fwd)
+        {
+            dep_framework_dirs.push(fwd.clone());
+        }
         if let Some(ref mm) = si.modulemap_path
             && !dep_modulemaps.contains(mm)
         {
@@ -641,76 +549,178 @@ pub(super) fn compile_overlapped_pbx_target(
     }
 
     if let Some(own_proj_hdr_dir) =
-        stage_own_project_headers(pt, &target_work_dir, &extra_generated_hdr_dirs)?
+        stage_own_project_headers(pt, &env.target_work_dir, &step_a.extra_generated_hdr_dirs)?
         && !effective_header_dirs.contains(&own_proj_hdr_dir)
     {
         effective_header_dirs.insert(0, own_proj_hdr_dir);
     }
 
-    let extra_c_defs: Vec<String> = pt
-        .build_settings
-        .get("GCC_PREPROCESSOR_DEFINITIONS")
-        .map(|s| split_shell_words(s))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| !t.is_empty() && t != "$(inherited)")
-        .map(|d| {
-            if d.starts_with("-D") {
-                d
-            } else {
-                format!("-D{d}")
-            }
-        })
-        .collect();
-    let extra_cflags: Vec<String> = pt
-        .build_settings
-        .get("OTHER_CFLAGS")
-        .map(|s| split_shell_words(s))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| !t.is_empty() && t != "$(inherited)")
-        .collect();
-    validate_compiler_flags(&extra_cflags)?;
-    validate_direct_flags_with_policy(
-        &extra_cflags,
-        crate::flag_policy::FlagDialect::Clang,
-        source_root,
-        ctx.flag_policy,
-        "OTHER_CFLAGS",
-    )?;
-    let extra_cxxflags: Vec<String> = pt
-        .build_settings
-        .get("OTHER_CPLUSPLUSFLAGS")
-        .map(|s| split_shell_words(s))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| !t.is_empty() && t != "$(inherited)")
-        .collect();
-    validate_compiler_flags(&extra_cxxflags)?;
-    validate_direct_flags_with_policy(
-        &extra_cxxflags,
-        crate::flag_policy::FlagDialect::Clang,
-        source_root,
-        ctx.flag_policy,
-        "OTHER_CPLUSPLUSFLAGS",
-    )?;
-
-    let (emit_debug_info, _want_dsym) = crate::pbxproj_build::debug_info_mode(pt, is_debug);
+    let c_flags = extract_validated_c_flags(pt, spec.source_root, shared.ctx.flag_policy, true)?;
+    let (emit_debug_info, _want_dsym) = crate::pbxproj_build::debug_info_mode(pt, spec.is_debug);
     let objc_header_name =
         resolve_swift_objc_header_name(pt, pt.product_type == "com.apple.product-type.framework")?;
     let needs_fw_staging = target_needs_framework_module_staging(pt);
     let staged_underlying = if needs_fw_staging {
-        Some(stage_framework_underlying(pt, &target_work_dir)?)
+        Some(stage_framework_underlying(pt, &env.target_work_dir)?)
     } else {
         None
     };
-    let underlying_fw_dir = staged_underlying
+
+    Ok(OverlapCompileInputs {
+        wait_ms,
+        compile_iv_start_us,
+        resolved_xcframeworks,
+        target_macro_plugins,
+        effective_header_dirs,
+        dep_swiftmodules,
+        dep_modulemaps,
+        dep_framework_dirs,
+        has_recompiled_abi_pruned_dep,
+        c_flags,
+        emit_debug_info,
+        objc_header_name,
+        needs_fw_staging,
+        staged_underlying,
+    })
+}
+
+type Stage1ExportPack = (
+    Option<StagedFrameworkStage>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
+
+fn stage_and_publish_pbx_interface(
+    env: &OverlapTargetEnv<'_>,
+    inputs: &OverlapCompileInputs,
+    s1: SwiftStage1Interface,
+    pbx_iface_published: &AtomicBool,
+    ignore_stage_errors: bool,
+) -> Result<Option<Stage1ExportPack>> {
+    if !env.is_lib || pbx_iface_published.swap(true, Ordering::AcqRel) {
+        return Ok(None);
+    }
+    let pt = env.pt;
+    let mut cf_dir: Option<PathBuf> = None;
+    let mut mm_path: Option<PathBuf> = None;
+    let mut st_opt: Option<StagedFrameworkStage> = None;
+    if inputs.needs_fw_staging {
+        let res = stage_framework_export(
+            pt,
+            &env.target_work_dir,
+            s1.generated_header_dir.as_deref(),
+            inputs.objc_header_name.as_deref(),
+        );
+        match res {
+            Ok(st) => {
+                cf_dir = Some(st.fw_parent_dir.clone());
+                st_opt = Some(st);
+            }
+            Err(_) if ignore_stage_errors => {}
+            Err(e) => return Err(e),
+        }
+    } else if target_needs_static_module_staging(pt) {
+        let res = stage_static_library_module(
+            pt,
+            &env.target_work_dir,
+            s1.generated_header_dir.as_deref(),
+            inputs.objc_header_name.as_deref(),
+        );
+        match res {
+            Ok(mm) => mm_path = mm,
+            Err(_) if ignore_stage_errors => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut pub_hdrs = inputs.effective_header_dirs.clone();
+    if let Some(ref gh) = s1.generated_header_dir
+        && !pub_hdrs.contains(gh)
+    {
+        pub_hdrs.push(gh.clone());
+    }
+    let _ig = env.shared.interfaces.lock().unwrap();
+    env.shared.pbx_swiftmods.lock().unwrap().insert(
+        pt.id.clone(),
+        PbxCompileInterface {
+            module_name: pt.module_name.clone(),
+            swiftmodule_dir: s1.swiftmodule_dir,
+            swiftmodule_abi_digest: s1.swiftmodule_abi_digest,
+            swiftmodule_abi_pruned: s1.swiftmodule_abi_pruned,
+            recompiled_this_build: s1.recompiled_this_build,
+            compile_framework_dir: cf_dir.clone(),
+            modulemap_path: mm_path.clone(),
+            public_header_dirs: pub_hdrs,
+        },
+    );
+    env.shared.iface_cv.notify_all();
+    Ok(Some((st_opt, cf_dir, mm_path)))
+}
+
+fn compile_overlap_c_family_sources(
+    env: &OverlapTargetEnv<'_>,
+    actool_ctx: &DirectBuildCtx<'_>,
+    inputs: &OverlapCompileInputs,
+    c_family: &[&PbxSourceFile],
+    c_gen_hdr: Option<&Path>,
+    c_cf_dir: Option<&Path>,
+    c_own_fw_mod: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    let spec = env.shared.spec;
+    let pbx_c_ctx = actool_ctx
+        .with_cache_dir(env.shared.ctx.cache_dir)
+        .with_global_cache_dir(None);
+    compile_pbx_c_family_sources(
+        &PbxCFamilyCompileSpec {
+            target: env.pt,
+            c_family,
+            triple: &env.target_triple,
+            is_debug: spec.is_debug,
+            is_appex: env.is_appex,
+            emit_debug_info: inputs.emit_debug_info,
+            source_root: spec.source_root,
+            work_root: spec.work_root,
+            generated_hdr_dir: c_gen_hdr,
+            effective_header_dirs: &inputs.effective_header_dirs,
+            own_framework_export_dir: c_cf_dir,
+            dep_framework_dirs: &inputs.dep_framework_dirs,
+            dep_modulemaps: &inputs.dep_modulemaps,
+            own_framework_module_name: c_own_fw_mod,
+            resolved_xcframeworks: &inputs.resolved_xcframeworks,
+            extra_c_defs: &inputs.c_flags.extra_c_defs,
+            extra_cflags: &inputs.c_flags.extra_cflags,
+            extra_cxxflags: &inputs.c_flags.extra_cxxflags,
+            extra_pre_flags: &[],
+            validate_per_file_compiler_flags: false,
+            validate_per_file_flag_policy: true,
+            permit_mode: if env.is_app_main {
+                CCompilePermitMode::BudgetTier1
+            } else {
+                CCompilePermitMode::BudgetCSlot
+            },
+        },
+        &pbx_c_ctx,
+    )
+}
+
+fn compile_overlap_swift_and_c(
+    env: &OverlapTargetEnv<'_>,
+    actool_ctx: &DirectBuildCtx<'_>,
+    step_a: &mut OverlapStepAOut,
+    inputs: &OverlapCompileInputs,
+) -> Result<PrecompiledPbxTarget> {
+    let shared = env.shared;
+    let spec = shared.spec;
+    let pt = env.pt;
+    let tc = shared.ctx.tc;
+    let underlying_fw_dir = inputs
+        .staged_underlying
         .as_ref()
         .filter(|s| s.has_modulemap)
         .map(|s| s.fw_parent_dir.as_path());
 
-    // Step C: Compile Swift + C/ObjC `.o` files overlapped with SPM & sibling targets!
-    let buckets_before_app = is_app_main.then(|| module_cache_bucket_names(shared_module_cache));
+    let buckets_before_app = env
+        .is_app_main
+        .then(|| module_cache_bucket_names(shared.ctx.shared_module_cache));
     let t_compile = Instant::now();
     let mut object_files: Vec<PathBuf> = Vec::new();
     let mut const_values_files: Vec<PathBuf> = Vec::new();
@@ -729,107 +739,46 @@ pub(super) fn compile_overlapped_pbx_target(
     let mut swift_dep_search_args: Vec<String> = Vec::new();
     let mut swift_header_and_bridge_args: Vec<String> = Vec::new();
 
-    type Stage1ExportPack = (
-        Option<StagedFrameworkStage>,
-        Option<PathBuf>,
-        Option<PathBuf>,
-    );
     let pbx_iface_published = Arc::new(AtomicBool::new(false));
-    let stage_and_publish_pbx_iface =
-        |s1: SwiftStage1Interface, export_slot: &Mutex<Option<Stage1ExportPack>>| {
-            if !is_lib || pbx_iface_published.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let mut cf_dir: Option<PathBuf> = None;
-            let mut mm_path: Option<PathBuf> = None;
-            let mut st_opt: Option<StagedFrameworkStage> = None;
-            if needs_fw_staging {
-                if let Ok(st) = stage_framework_export(
-                    pt,
-                    &target_work_dir,
-                    s1.generated_header_dir.as_deref(),
-                    objc_header_name.as_deref(),
-                ) {
-                    cf_dir = Some(st.fw_parent_dir.clone());
-                    st_opt = Some(st);
-                }
-            } else if target_needs_static_module_staging(pt)
-                && let Ok(mm) = stage_static_library_module(
-                    pt,
-                    &target_work_dir,
-                    s1.generated_header_dir.as_deref(),
-                    objc_header_name.as_deref(),
-                )
-            {
-                mm_path = mm;
-            }
-            let mut pub_hdrs = effective_header_dirs.clone();
-            if let Some(ref gh) = s1.generated_header_dir
-                && !pub_hdrs.contains(gh)
-            {
-                pub_hdrs.push(gh.clone());
-            }
-            *export_slot.lock().unwrap() = Some((st_opt, cf_dir.clone(), mm_path.clone()));
-            let _ig = interfaces_ref.lock().unwrap();
-            pbx_smods_ref.lock().unwrap().insert(
-                pt.id.clone(),
-                PbxCompileInterface {
-                    module_name: pt.module_name.clone(),
-                    swiftmodule_dir: s1.swiftmodule_dir,
-                    swiftmodule_abi_digest: s1.swiftmodule_abi_digest,
-                    swiftmodule_abi_pruned: s1.swiftmodule_abi_pruned,
-                    recompiled_this_build: s1.recompiled_this_build,
-                    compile_framework_dir: cf_dir,
-                    modulemap_path: mm_path,
-                    public_header_dirs: pub_hdrs,
-                },
-            );
-            iface_cv_ref.notify_all();
-        };
-
     let stage1_export_slot: Mutex<Option<Stage1ExportPack>> = Mutex::new(None);
     let mut c_family: Vec<&PbxSourceFile> = pt
         .sources
         .iter()
         .filter(|s| s.language != SourceLanguage::Swift)
         .collect();
-    c_family.extend(extra_generated_objc.iter());
+    c_family.extend(step_a.extra_generated_objc.iter());
 
     let swift_files: Vec<&PbxSourceFile> = pt
         .sources
         .iter()
         .filter(|s| s.language == SourceLanguage::Swift)
         .collect();
-    if !swift_files.is_empty() || !extra_generated_swift.is_empty() {
+    if !swift_files.is_empty() || !step_a.extra_generated_swift.is_empty() {
         apply_pbx_resource_hot_routing(
             ResourceHotGateInputs {
-                is_debug,
-                explicit_hot_ready: tuning.explicit_hot_ready,
-                generate_dsyms,
-                is_appex,
+                is_debug: spec.is_debug,
+                explicit_hot_ready: spec.tuning.explicit_hot_ready,
+                generate_dsyms: spec.generate_dsyms,
+                is_appex: env.is_appex,
                 is_test_bundle: is_pbx_test_product_type(&pt.product_type),
                 is_external_pkg: false,
                 disabled_by_env: resource_hot_disabled_from_process_env(),
                 swift_at_least_6_2: swift_version_at_least(&tc.swift_version, 6, 2),
                 platform: tc.platform,
             },
-            &target_min_os,
-            &script_bundle_id,
-            cache_dir,
+            &env.target_min_os,
+            &env.script_bundle_id,
+            shared.ctx.cache_dir,
             &swift_files,
-            &mut extra_generated_swift,
+            &mut step_a.extra_generated_swift,
         )?;
     }
-    let has_swift_work = !swift_files.is_empty() || !extra_generated_swift.is_empty();
+    let has_swift_work = !swift_files.is_empty() || !step_a.extra_generated_swift.is_empty();
     let overlap_c_with_swift = has_swift_work && !c_family.is_empty();
 
-    // When a target has both Swift and ObjC/C/C++ sources (e.g. `SignalServiceKit`,
-    // `WMF`, `Wikipedia`), start `c_family` on E-cores + spare P-cores the instant
-    // Swift Stage 1 publishes `<Target>-Swift.h` (or immediately at t=0 if no
-    // generated Swift header / framework export is needed) instead of waiting for
-    // all of Swift Stage 2 to finish.
     type CStage1Gate = (Option<PathBuf>, Option<PathBuf>, Option<String>);
-    let initial_c_gate = if overlap_c_with_swift && !is_lib && objc_header_name.is_none() {
+    let initial_c_gate = if overlap_c_with_swift && !env.is_lib && inputs.objc_header_name.is_none()
+    {
         Some(Some((None, None, None)))
     } else {
         None
@@ -848,94 +797,15 @@ pub(super) fn compile_overlapped_pbx_target(
                                     c_cf_dir: Option<PathBuf>,
                                     c_own_fw_mod: Option<String>|
      -> Result<Vec<PathBuf>> {
-        if c_family.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut c_framework_dirs = Vec::new();
-        if let Some(own_fw_export) = c_cf_dir {
-            c_framework_dirs.push(own_fw_export);
-        }
-        for fw_dir in &dep_framework_dirs {
-            if !c_framework_dirs.contains(fw_dir) {
-                c_framework_dirs.push(fw_dir.clone());
-            }
-        }
-        let hdr_fps = compute_c_target_hdr_fingerprints(
-            &effective_header_dirs,
+        compile_overlap_c_family_sources(
+            env,
+            actool_ctx,
+            inputs,
+            &c_family,
             c_gen_hdr.as_deref(),
-            &c_framework_dirs,
-            &dep_modulemaps,
-            &resolved_xcframeworks,
-            pt.prefix_header.as_deref(),
-            source_root,
-            hdr_dir_cache,
-            stat_cache,
-        )?;
-        let mut xcf_clang_flags = Vec::new();
-        for xcf in &resolved_xcframeworks {
-            xcf_clang_flags.extend(xcf.compiler_flags_clang());
-        }
-        let pbx_c_ctx = pbx_actool_ctx
-            .with_cache_dir(cache_dir)
-            .with_global_cache_dir(None);
-        let shared_c_norm = build_shared_c_dep_normalizer(source_root, Some(work_root), &pbx_c_ctx);
-        c_family
-            .par_iter()
-            .map(|src| -> Result<PathBuf> {
-                if !src.compiler_flags.is_empty() {
-                    validate_direct_flags_with_policy(
-                        &src.compiler_flags,
-                        crate::flag_policy::FlagDialect::Clang,
-                        source_root,
-                        pbx_c_ctx.flag_policy,
-                        "COMPILER_FLAGS",
-                    )?;
-                }
-                let (flags, unhashed, hdr_fp) =
-                    build_c_source_compile_args(&CSourceCompileArgsSpec {
-                        target: pt,
-                        src,
-                        triple: &target_triple,
-                        sdk_path: &tc.sdk_path,
-                        developer_dir: Some(tc.developer_dir.as_path()),
-                        is_debug,
-                        is_appex,
-                        emit_debug_info,
-                        source_root,
-                        shared_module_cache,
-                        generated_hdr_dir: c_gen_hdr.as_deref(),
-                        effective_header_dirs: &effective_header_dirs,
-                        framework_dirs: &c_framework_dirs,
-                        dep_modulemaps: &dep_modulemaps,
-                        own_framework_module_name: c_own_fw_mod.as_deref(),
-                        extra_c_defs: &extra_c_defs,
-                        extra_cflags: &extra_cflags,
-                        extra_cxxflags: &extra_cxxflags,
-                        xcf_clang_flags: &xcf_clang_flags,
-                        extra_pre_flags: &[],
-                        hdr_fps: &hdr_fps,
-                    });
-                let _permit = if is_app_main {
-                    budget_ref.acquire_tier(1, 1)
-                } else {
-                    budget_ref.acquire_c_slot()
-                };
-                compile_c_file_cached_direct_for_target(
-                    &pt.name,
-                    &CCompileSpec {
-                        src: &src.path,
-                        source_root,
-                        work_root: Some(work_root),
-                        flags: &flags,
-                        unhashed_flags: &unhashed,
-                        hdr_fingerprint: &hdr_fp,
-                        use_global_cache: false,
-                        normalizer: shared_c_norm.clone(),
-                    },
-                    &pbx_c_ctx,
-                )
-            })
-            .collect::<Result<Vec<_>>>()
+            c_cf_dir.as_deref(),
+            c_own_fw_mod.as_deref(),
+        )
     };
 
     let c_objs_overlapped: Result<Vec<PathBuf>> = std::thread::scope(|c_scope| {
@@ -959,40 +829,46 @@ pub(super) fn compile_overlapped_pbx_target(
 
         let swift_phase_res: Result<()> = (|| -> Result<()> {
             if has_swift_work {
-                let btier = if is_app_main { 0usize } else { 1usize };
+                let btier = if env.is_app_main { 0usize } else { 1usize };
                 let max_j = effective_jobs();
-                let need_s1_cb = is_lib || overlap_c_with_swift;
+                let need_s1_cb = env.is_lib || overlap_c_with_swift;
                 let swift_out = compile_swift_target_direct_with_callback(
                     &SwiftTargetCompileSpec {
                         target: pt,
                         swift_files: &swift_files,
-                        extra_generated_swift: &extra_generated_swift,
-                        source_root,
-                        target_work_dir: &target_work_dir,
-                        triple: &target_triple,
-                        is_debug,
-                        is_appex,
-                        emit_debug_info,
-                        emit_module: is_lib,
-                        objc_header_name: objc_header_name.as_deref(),
-                        effective_header_dirs: &effective_header_dirs,
-                        dep_swiftmodules: &dep_swiftmodules,
-                        dep_modulemaps: &dep_modulemaps,
-                        dep_framework_dirs: &dep_framework_dirs,
+                        extra_generated_swift: &step_a.extra_generated_swift,
+                        source_root: spec.source_root,
+                        target_work_dir: &env.target_work_dir,
+                        triple: &env.target_triple,
+                        is_debug: spec.is_debug,
+                        is_appex: env.is_appex,
+                        emit_debug_info: inputs.emit_debug_info,
+                        emit_module: env.is_lib,
+                        objc_header_name: inputs.objc_header_name.as_deref(),
+                        effective_header_dirs: &inputs.effective_header_dirs,
+                        dep_swiftmodules: &inputs.dep_swiftmodules,
+                        dep_modulemaps: &inputs.dep_modulemaps,
+                        dep_framework_dirs: &inputs.dep_framework_dirs,
                         underlying_framework_dir: underlying_fw_dir,
-                        resolved_xcframeworks: &resolved_xcframeworks,
-                        host_plugin_flags,
-                        target_macro_plugins: &target_macro_plugins,
-                        extra_c_defs: &extra_c_defs,
+                        resolved_xcframeworks: &inputs.resolved_xcframeworks,
+                        host_plugin_flags: spec.host_plugin_flags,
+                        target_macro_plugins: &inputs.target_macro_plugins,
+                        extra_c_defs: &inputs.c_flags.extra_c_defs,
                         jobs_override: Some(max_j),
                         budget_tier: btier,
-                        has_recompiled_abi_pruned_dep,
+                        has_recompiled_abi_pruned_dep: inputs.has_recompiled_abi_pruned_dep,
                     },
-                    &pbx_actool_ctx,
+                    actool_ctx,
                     need_s1_cb.then_some(|s1: SwiftStage1Interface| {
                         let gen_hdr_for_c = s1.generated_header_dir.clone();
-                        if is_lib {
-                            stage_and_publish_pbx_iface(s1, &stage1_export_slot);
+                        if let Ok(Some(pack)) = stage_and_publish_pbx_interface(
+                            env,
+                            inputs,
+                            s1,
+                            &pbx_iface_published,
+                            true,
+                        ) {
+                            *stage1_export_slot.lock().unwrap() = Some(pack);
                         }
                         if overlap_c_with_swift {
                             let (cf_for_c, own_mod_for_c) = {
@@ -1030,45 +906,22 @@ pub(super) fn compile_overlapped_pbx_target(
                 staged_export = st_opt;
                 compile_framework_dir = cf_dir;
                 modulemap_path = mm_path;
-            } else if is_lib && !pbx_iface_published.swap(true, Ordering::AcqRel) {
-                if needs_fw_staging {
-                    let st = stage_framework_export(
-                        pt,
-                        &target_work_dir,
-                        generated_header_dir.as_deref(),
-                        objc_header_name.as_deref(),
-                    )?;
-                    compile_framework_dir = Some(st.fw_parent_dir.clone());
-                    staged_export = Some(st);
-                } else if target_needs_static_module_staging(pt) {
-                    modulemap_path = stage_static_library_module(
-                        pt,
-                        &target_work_dir,
-                        generated_header_dir.as_deref(),
-                        objc_header_name.as_deref(),
-                    )?;
-                }
-                let mut pub_hdrs = effective_header_dirs.clone();
-                if let Some(ref gh) = generated_header_dir
-                    && !pub_hdrs.contains(gh)
-                {
-                    pub_hdrs.push(gh.clone());
-                }
-                let _ig = interfaces_ref.lock().unwrap();
-                pbx_smods_ref.lock().unwrap().insert(
-                    pt.id.clone(),
-                    PbxCompileInterface {
-                        module_name: pt.module_name.clone(),
-                        swiftmodule_dir: swiftmodule_dir.clone(),
-                        swiftmodule_abi_digest,
-                        swiftmodule_abi_pruned,
-                        recompiled_this_build: swift_recompiled_this_build,
-                        compile_framework_dir: compile_framework_dir.clone(),
-                        modulemap_path: modulemap_path.clone(),
-                        public_header_dirs: pub_hdrs,
-                    },
-                );
-                iface_cv_ref.notify_all();
+            } else if let Some((st_opt, cf_dir, mm_path)) = stage_and_publish_pbx_interface(
+                env,
+                inputs,
+                SwiftStage1Interface {
+                    swiftmodule_dir: swiftmodule_dir.clone(),
+                    swiftmodule_abi_digest,
+                    swiftmodule_abi_pruned,
+                    recompiled_this_build: swift_recompiled_this_build,
+                    generated_header_dir: generated_header_dir.clone(),
+                },
+                &pbx_iface_published,
+                false,
+            )? {
+                staged_export = st_opt;
+                compile_framework_dir = cf_dir;
+                modulemap_path = mm_path;
             }
             Ok(())
         })();
@@ -1110,152 +963,27 @@ pub(super) fn compile_overlapped_pbx_target(
     });
     object_files.extend(c_objs_overlapped?);
     if !has_swift_work {
-        counters.record_target_completed(Some(&pt.name));
+        shared.ctx.counters.record_target_completed(Some(&pt.name));
     }
     let compile_ms = t_compile.elapsed().as_millis() as u64;
-    let compile_iv_end_us = phase2_origin.elapsed().as_micros() as u64;
-    if compile_iv_end_us > compile_iv_start_us {
-        phase2_intervals_ref
-            .lock()
-            .unwrap()
-            .push(super::super::phase_timing::WallInterval {
-                start_us: compile_iv_start_us,
-                end_us: compile_iv_end_us,
-                bucket: super::super::phase_timing::PhaseBucket::Compile,
-            });
-    }
+    env.push_interval(inputs.compile_iv_start_us, PhaseBucket::Compile);
     let module_cache_buckets_built = buckets_before_app.map(|before| {
-        module_cache_bucket_names(shared_module_cache)
+        module_cache_bucket_names(shared.ctx.shared_module_cache)
             .difference(&before)
             .count()
     });
-    let compile_end_ms = spm_phase_start.elapsed().as_secs_f64() * 1000.0;
+    let compile_end_ms = shared.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
     let compile_start_ms = (compile_end_ms - compile_ms as f64).max(0.0);
-    let mut post_script_span: Option<(f64, u64)> = None;
-    if trusted_scripts
-        && pt
-            .shell_script_phases
-            .iter()
-            .any(|p| p.stage == crate::pbxproj_build::PbxScriptStage::PostCompile)
-    {
-        let iv_start_us = phase2_origin.elapsed().as_micros() as u64;
-        fs::create_dir_all(&products_dir)?;
-        fs::create_dir_all(&script_bundle_dir)?;
-        let s_start_ms = spm_phase_start.elapsed().as_secs_f64() * 1000.0;
-        let t_sc = Instant::now();
-        let post_out = run_trusted_shell_script_phases(
-            &pt.shell_script_phases,
-            crate::pbxproj_build::PbxScriptStage::PostCompile,
-            &ScriptPhaseEnv {
-                target: pt,
-                source_root,
-                project_path,
-                target_work_dir: &target_work_dir,
-                products_dir: &products_dir,
-                bundle_dir: &script_bundle_dir,
-                bundle_rel_name: &script_bundle_rel,
-                bundle_id: &script_bundle_id,
-                configuration,
-                is_archive: generate_dsyms,
-                tc,
-                script_env,
-            },
-            &pbx_actool_ctx,
-        )?;
-        let iv_end_us = phase2_origin.elapsed().as_micros() as u64;
-        if iv_end_us > iv_start_us {
-            phase2_intervals_ref
-                .lock()
-                .unwrap()
-                .push(super::super::phase_timing::WallInterval {
-                    start_us: iv_start_us,
-                    end_us: iv_end_us,
-                    bucket: super::super::phase_timing::PhaseBucket::Scripts,
-                });
-        }
-        let s_ms = t_sc.elapsed().as_millis() as u64;
-        if post_out.any_executed && s_ms > 5 {
-            post_script_span = Some((s_start_ms, s_ms));
-        }
-    }
-    {
-        let mut spans_g = extra_spans_ref.lock().unwrap();
-        if let Some((s_start, s_ms)) = pre_script_span {
-            spans_g.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Script (pre-compile) {}", pt.module_name),
-                category: "other".to_string(),
-                target: pt.module_name.clone(),
-                file: None,
-                start_ms: s_start,
-                duration_ms: s_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
-        }
-        if assets_ms > 0 {
-            spans_g.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Compile assets {}", pt.module_name),
-                category: "resource".to_string(),
-                target: pt.module_name.clone(),
-                file: None,
-                start_ms: assets_start_ms,
-                duration_ms: assets_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
-        }
-        let is_cached_compile = !swift_recompiled_this_build && !swift_source_files.is_empty();
-        if compile_ms > 0 || is_cached_compile {
-            spans_g.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: if is_cached_compile {
-                    format!("Cached {}", pt.module_name)
-                } else {
-                    format!("Compile {}", pt.module_name)
-                },
-                category: "compile-swift".to_string(),
-                target: pt.module_name.clone(),
-                file: None,
-                start_ms: compile_start_ms,
-                duration_ms: (compile_ms as f64).max(0.1),
-                cached: is_cached_compile,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
-        }
-        if let Some((s_start, s_ms)) = post_script_span {
-            spans_g.push(xcloom_core::trace::BuildTraceSpan {
-                id: String::new(),
-                name: format!("Script (post-compile) {}", pt.module_name),
-                category: "other".to_string(),
-                target: pt.module_name.clone(),
-                file: None,
-                start_ms: s_start,
-                duration_ms: s_ms as f64,
-                cached: false,
-                lane: 0,
-                max_rss_bytes: None,
-                cpu_time_ms: None,
-            });
-        }
-    }
-    if direct_profile_enabled() {
-        eprintln!(
-                            "[direct-profile] xcode_overlapped target={} wait_iface={}ms assets={}ms compile={}ms end={}ms",
-                            pt.module_name,
-                            wait_ms,
-                            assets_ms,
-                            compile_ms,
-                            spm_phase_start.elapsed().as_millis()
-                        );
-    }
+    let (post_script_span, _) = env.run_script_stage(PbxScriptStage::PostCompile, actool_ctx)?;
+    record_overlap_trace_spans(
+        env,
+        step_a,
+        inputs.wait_ms,
+        compile_start_ms,
+        compile_ms,
+        !swift_recompiled_this_build && !swift_source_files.is_empty(),
+        post_script_span,
+    );
 
     Ok(PrecompiledPbxTarget {
         object_files,
@@ -1273,9 +1001,167 @@ pub(super) fn compile_overlapped_pbx_target(
         swift_inc_dir,
         swift_dep_search_args,
         swift_header_and_bridge_args,
-        extra_generated_swift,
+        extra_generated_swift: std::mem::take(&mut step_a.extra_generated_swift),
         compile_ms,
-        assets_ms,
+        assets_ms: step_a.assets_ms,
         module_cache_buckets_built,
     })
+}
+
+fn record_overlap_trace_spans(
+    env: &OverlapTargetEnv<'_>,
+    step_a: &OverlapStepAOut,
+    wait_ms: u64,
+    compile_start_ms: f64,
+    compile_ms: u64,
+    is_cached_compile: bool,
+    post_script_span: Option<(f64, u64)>,
+) {
+    let pt = env.pt;
+    {
+        let mut spans_g = env.shared.extra_trace_spans.lock().unwrap();
+        if let Some((s_start, s_ms)) = step_a.pre_script_span {
+            spans_g.push(make_direct_trace_span(
+                format!("Script (pre-compile) {}", pt.module_name),
+                "other",
+                &pt.module_name,
+                s_start,
+                s_ms as f64,
+                false,
+            ));
+        }
+        if step_a.assets_ms > 0 {
+            spans_g.push(make_direct_trace_span(
+                format!("Compile assets {}", pt.module_name),
+                "resource",
+                &pt.module_name,
+                step_a.assets_start_ms,
+                step_a.assets_ms as f64,
+                false,
+            ));
+        }
+        if compile_ms > 0 || is_cached_compile {
+            let name = if is_cached_compile {
+                format!("Cached {}", pt.module_name)
+            } else {
+                format!("Compile {}", pt.module_name)
+            };
+            spans_g.push(make_direct_trace_span(
+                name,
+                "compile-swift",
+                &pt.module_name,
+                compile_start_ms,
+                (compile_ms as f64).max(0.1),
+                is_cached_compile,
+            ));
+        }
+        if let Some((s_start, s_ms)) = post_script_span {
+            spans_g.push(make_direct_trace_span(
+                format!("Script (post-compile) {}", pt.module_name),
+                "other",
+                &pt.module_name,
+                s_start,
+                s_ms as f64,
+                false,
+            ));
+        }
+    }
+    if direct_profile_enabled() {
+        eprintln!(
+            "[direct-profile] xcode_overlapped target={} wait_iface={}ms assets={}ms compile={}ms end={}ms",
+            pt.module_name,
+            wait_ms,
+            step_a.assets_ms,
+            compile_ms,
+            env.shared.spm_phase_start.elapsed().as_millis()
+        );
+    }
+}
+
+pub(super) fn compile_overlapped_pbx_target(
+    shared: &OverlappedPbxShared<'_>,
+    pt: &ResolvedPbxTarget,
+) -> Result<PrecompiledPbxTarget> {
+    let spec = shared.spec;
+    let ctx = shared.ctx;
+    let tc = ctx.tc;
+    let is_app_main = pt.id == spec.app_target_id;
+    let is_appex = !is_app_main && pt.is_app_extension();
+    let is_lib = !is_app_main && !is_appex;
+
+    let target_min_os = resolve_target_min_os(pt, tc, spec.repo_min_dt)?;
+    let target_triple = tc
+        .sdk_target()
+        .target_triple(&spec.tuning.arch, &target_min_os);
+    let target_tc_domain = compute_object_cache_toolchain_digest(
+        &tc.swift_version,
+        &tc.clang_version,
+        &tc.sdk_version,
+        &tc.sdk_build_version,
+        &target_triple,
+    );
+    let target_work_dir = spec
+        .work_root
+        .join("targets")
+        .join(tc.platform.products_dir_name(spec.configuration))
+        .join(&pt.module_name);
+    fs::create_dir_all(&target_work_dir)?;
+
+    let products_dir = spec
+        .work_root
+        .join("Products")
+        .join(tc.platform.products_dir_name(spec.configuration));
+    let script_bundle_rel = if is_app_main {
+        format!("{}.app", pt.product_name)
+    } else if is_appex {
+        format!("{}.appex", pt.product_name)
+    } else if pt.product_type == "com.apple.product-type.framework" {
+        format!("{}.framework", pt.product_name)
+    } else {
+        String::new()
+    };
+    let script_bundle_dir = if is_app_main {
+        products_dir.join(&script_bundle_rel)
+    } else if script_bundle_rel.is_empty() {
+        target_work_dir.clone()
+    } else {
+        target_work_dir.join(&script_bundle_rel)
+    };
+    let env = OverlapTargetEnv {
+        shared,
+        pt,
+        is_app_main,
+        is_appex,
+        is_lib,
+        target_min_os,
+        target_triple,
+        target_work_dir,
+        products_dir,
+        script_bundle_rel,
+        script_bundle_dir,
+        script_bundle_id: pt.bundle_id.trim().to_string(),
+    };
+    let pbx_actool_ctx = DirectBuildCtx {
+        tc,
+        tc_domain: Some(&target_tc_domain),
+        cache_dir: ctx.global_cache_dir.unwrap_or(ctx.cache_dir),
+        global_cache_dir: ctx.global_cache_dir,
+        shared_module_cache: ctx.shared_module_cache,
+        session_file: ctx.session_file,
+        sandbox: ctx.sandbox,
+        flag_policy: ctx.flag_policy,
+        stat_cache: ctx.stat_cache,
+        hdr_dir_cache: ctx.hdr_dir_cache,
+        budget: Some(shared.budget),
+        pcm_gate: ctx.pcm_gate,
+        counters: ctx.counters,
+        cocoapods_state_digest: ctx.cocoapods_state_digest,
+        source_packages_dirs: ctx.source_packages_dirs,
+        index_store_path: ctx.index_store_path,
+        mat_dir: ctx.mat_dir,
+    };
+
+    let mut step_a = run_overlap_step_a(&env, &pbx_actool_ctx)?;
+    let inputs = wait_and_assemble_overlap_inputs(&env, &step_a)?;
+    compile_overlap_swift_and_c(&env, &pbx_actool_ctx, &mut step_a, &inputs)
 }

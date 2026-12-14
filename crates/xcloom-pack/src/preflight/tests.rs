@@ -1747,9 +1747,13 @@ fn preflight_streaming_unpacker_enforces_bomb_guards_without_buffering_members()
         b"hello"
     );
 
-    // Total budget is enforced on declared and actual sizes.
+    // Total budget is enforced on declared and actual sizes, with Apple's 4 GB limit hint.
     let err = unpack("budget", &ok, 128 * 1024).unwrap_err().to_string();
     assert!(err.contains("extraction budget"), "{err}");
+    assert!(
+        err.contains("Apple's maximum uncompressed build size is 4 GB"),
+        "preflight budget error must restore Apple's 4 GB hint: {err}"
+    );
 
     // Overlapped-file bomb: many entries sharing one compressed stream.
     let overlap = build_test_zip(
@@ -2523,6 +2527,117 @@ fn preflight_development_downgrades_linker_signed_simulator_itms_90035_but_keeps
             .any(|i| i.code == "ITMS-90035" && i.severity == "error"),
         "expected ITMS-90035 error for physical device slice, got: {:?}",
         rep_device_dev.issues
+    );
+}
+
+#[test]
+fn preflight_development_simulator_tampered_code_page_remains_hard_error() {
+    let td = tempfile::tempdir().unwrap();
+    let write_min_plist = |dir: &Path, bid: &str, exe: &str| {
+        let mut pl = plist::Dictionary::new();
+        pl.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(bid.into()),
+        );
+        pl.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String(exe.into()),
+        );
+        pl.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String("1.0".into()),
+        );
+        pl.insert("CFBundleVersion".into(), plist::Value::String("1".into()));
+        pl.insert(
+            "MinimumOSVersion".into(),
+            plist::Value::String("18.0".into()),
+        );
+        plist::Value::Dictionary(pl)
+            .write_xml_nosync(dir.join("Info.plist"))
+            .unwrap();
+    };
+
+    let sim_bin = build_macho_64_with_bv(
+        0x0100_000C,
+        2,
+        Some(PLATFORM_IOSSIMULATOR),
+        pack_apple_ver(18, 0, 0),
+        pack_apple_ver(18, 5, 0),
+    );
+
+    // 1. Untampered linker-signed pure iOS Simulator app + nested .appex -> downgrades to warning.
+    let sim_app = td.path().join("SimTamperApp.app");
+    fs::create_dir_all(&sim_app).unwrap();
+    write_min_plist(&sim_app, "com.example.simtamper", "SimTamperApp");
+    let sim_exec = sim_app.join("SimTamperApp");
+    write_exec_file(&sim_exec, &sim_bin);
+    sign_single_item_pure(&sim_exec, "", None, &SigningMaterial::AdHoc).unwrap();
+
+    let sim_ext = sim_app.join("PlugIns/SimExt.appex");
+    fs::create_dir_all(&sim_ext).unwrap();
+    write_min_plist(&sim_ext, "com.example.simtamper.ext", "SimExt");
+    let sim_ext_exec = sim_ext.join("SimExt");
+    write_exec_file(&sim_ext_exec, &sim_bin);
+    sign_single_item_pure(&sim_ext_exec, "", None, &SigningMaterial::AdHoc).unwrap();
+
+    let clean_rep = preflight_artifact(&sim_app, "development").unwrap();
+    assert!(
+        clean_rep.ok,
+        "untampered linker-signed simulator bundle must pass development preflight: {:?}",
+        clean_rep.issues
+    );
+    assert!(
+        clean_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "ITMS-90035" && i.severity == "warning"),
+        "expected linker-seal omission warning: {:?}",
+        clean_rep.issues
+    );
+
+    // 2. Flip a code-page byte in the nested .appex (leaving Mach-O header & LC_BUILD_VERSION intact)
+    //    -> MUST NOT downgrade to warning; must emit hard ITMS-90035 error!
+    let mut ext_bytes = fs::read(&sim_ext_exec).unwrap();
+    ext_bytes[0x1000] ^= 0xA5;
+    write_exec_file(&sim_ext_exec, &ext_bytes);
+
+    let ext_tampered = preflight_artifact(&sim_app, "development").unwrap();
+    assert!(
+        !ext_tampered.ok,
+        "tampered simulator .appex code page must fail development preflight: {:?}",
+        ext_tampered.issues
+    );
+    assert!(
+        ext_tampered.issues.iter().any(|i| {
+            i.code == "ITMS-90035"
+                && i.severity == "error"
+                && i.message.contains("SimExt.appex")
+                && i.message.contains("code page")
+        }),
+        "expected hard ITMS-90035 code-page error for tampered .appex, got: {:?}",
+        ext_tampered.issues
+    );
+
+    // 3. Flip a code-page byte in the main simulator executable -> MUST emit hard ITMS-90035 error!
+    let mut main_bytes = fs::read(&sim_exec).unwrap();
+    main_bytes[0x1000] ^= 0x5A;
+    write_exec_file(&sim_exec, &main_bytes);
+
+    let main_tampered = preflight_artifact(&sim_app, "development").unwrap();
+    assert!(
+        !main_tampered.ok,
+        "tampered simulator main executable code page must fail development preflight: {:?}",
+        main_tampered.issues
+    );
+    assert!(
+        main_tampered.issues.iter().any(|i| {
+            i.code == "ITMS-90035"
+                && i.severity == "error"
+                && !i.message.contains("SimExt.appex")
+                && i.message.contains("code page")
+        }),
+        "expected hard ITMS-90035 code-page error for tampered main binary, got: {:?}",
+        main_tampered.issues
     );
 }
 
@@ -3409,5 +3524,164 @@ fn preflight_inspects_extensionkit_appex_inside_extensions_dir() {
         }),
         "device-slice Extensions/*.appex must not trigger simulator-slice error: {:?}",
         fixed_rep.issues
+    );
+}
+
+#[test]
+fn preflight_development_simulator_unsigned_or_linker_signed_nested_framework_stays_hard_error() {
+    let td = tempfile::tempdir().unwrap();
+    let write_min_plist = |dir: &Path, bid: &str, exe: &str, pkg_type: &str| {
+        let mut pl = plist::Dictionary::new();
+        pl.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(bid.into()),
+        );
+        pl.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String(exe.into()),
+        );
+        pl.insert(
+            "CFBundlePackageType".into(),
+            plist::Value::String(pkg_type.into()),
+        );
+        pl.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String("1.0".into()),
+        );
+        pl.insert("CFBundleVersion".into(), plist::Value::String("1".into()));
+        pl.insert(
+            "MinimumOSVersion".into(),
+            plist::Value::String("18.0".into()),
+        );
+        plist::Value::Dictionary(pl)
+            .write_xml_nosync(dir.join("Info.plist"))
+            .unwrap();
+    };
+
+    let sim_exec_bytes = build_macho_64_with_bv(
+        0x0100_000C,
+        2, // MH_EXECUTE
+        Some(PLATFORM_IOSSIMULATOR),
+        pack_apple_ver(18, 0, 0),
+        pack_apple_ver(18, 5, 0),
+    );
+    let sim_dylib_bytes = build_macho_64_with_bv(
+        0x0100_000C,
+        6, // MH_DYLIB
+        Some(PLATFORM_IOSSIMULATOR),
+        pack_apple_ver(18, 0, 0),
+        pack_apple_ver(18, 5, 0),
+    );
+
+    let sim_app = td.path().join("SealedSimHost.app");
+    let fw_dir = sim_app.join("Frameworks/Sub.framework");
+    fs::create_dir_all(&fw_dir).unwrap();
+    write_min_plist(&sim_app, "com.example.sealedsim", "SealedSimHost", "APPL");
+    write_exec_file(&sim_app.join("SealedSimHost"), &sim_exec_bytes);
+    write_min_plist(&fw_dir, "com.example.sealedsim.sub", "Sub", "FMWK");
+    let fw_bin = fw_dir.join("Sub");
+    write_exec_file(&fw_bin, &sim_dylib_bytes);
+
+    // Baseline: properly sealed top-level simulator .app whose CodeResources seals the nested
+    // `Frameworks/Sub.framework` by `cdhash` (matching Apple `codesign`), so verification descends
+    // into the nested code item via `verify_signature_pure_with_enclosing_root`.
+    sign_single_item_pure(&fw_dir, "", None, &SigningMaterial::AdHoc).unwrap();
+    let fw_rep = xcloom_sign::verify_signature_pure(&fw_dir).unwrap();
+    let fw_cdhash_20 = hex::decode(&fw_rep.cdhash_sha256[..40]).unwrap();
+    let mut nested_entry = plist::Dictionary::new();
+    nested_entry.insert("cdhash".into(), plist::Value::Data(fw_cdhash_20));
+    let mut files2 = plist::Dictionary::new();
+    files2.insert(
+        "Frameworks/Sub.framework".into(),
+        plist::Value::Dictionary(nested_entry),
+    );
+    let mut cr_root = plist::Dictionary::new();
+    cr_root.insert(
+        "files".into(),
+        plist::Value::Dictionary(plist::Dictionary::new()),
+    );
+    cr_root.insert("files2".into(), plist::Value::Dictionary(files2));
+    cr_root.insert(
+        "rules".into(),
+        plist::Value::Dictionary(plist::Dictionary::new()),
+    );
+    cr_root.insert(
+        "rules2".into(),
+        plist::Value::Dictionary(plist::Dictionary::new()),
+    );
+    fs::create_dir_all(sim_app.join("_CodeSignature")).unwrap();
+    plist::Value::Dictionary(cr_root)
+        .write_xml_nosync(sim_app.join("_CodeSignature/CodeResources"))
+        .unwrap();
+    xcloom_sign::sign_single_item_reusing_code_resources_pure(
+        &sim_app,
+        "",
+        None,
+        &SigningMaterial::AdHoc,
+    )
+    .unwrap();
+    let baseline = preflight_artifact(&sim_app, "development").unwrap();
+    assert!(
+        baseline.ok,
+        "properly sealed simulator app + nested framework must pass: {:?}",
+        baseline.issues
+    );
+
+    // 1. Overwrite the nested framework binary with an unsigned simulator Mach-O
+    //    (MissingCodeSignature inside nested code item). Must stay a hard ITMS-90035 error!
+    write_exec_file(&fw_bin, &sim_dylib_bytes);
+    let unsigned_rep = preflight_artifact(&sim_app, "development").unwrap();
+    assert!(
+        !unsigned_rep.ok,
+        "sealed simulator app with unsigned nested framework must fail development preflight: {:?}",
+        unsigned_rep.issues
+    );
+    assert!(
+        unsigned_rep.issues.iter().any(|i| {
+            i.code == "ITMS-90035"
+                && i.severity == "error"
+                && i.message
+                    .contains("verifying nested code item Frameworks/Sub.framework")
+        }),
+        "expected hard ITMS-90035 error from nested code item verifier, got: {:?}",
+        unsigned_rep.issues
+    );
+    assert!(
+        !unsigned_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "ITMS-90035" && i.severity == "warning"),
+        "nested framework signature failure must NOT be downgraded to a warning: {:?}",
+        unsigned_rep.issues
+    );
+
+    // 2. Replace nested framework binary with a standalone linker-signed Mach-O (missing bundle
+    //    Info.plist slot -1 & CodeResources). Must ALSO remain a hard ITMS-90035 error!
+    let _ = fs::remove_dir_all(fw_dir.join("_CodeSignature"));
+    write_exec_file(&fw_bin, &sim_dylib_bytes);
+    sign_single_item_pure(&fw_bin, "", None, &SigningMaterial::AdHoc).unwrap();
+    let linker_signed_rep = preflight_artifact(&sim_app, "development").unwrap();
+    assert!(
+        !linker_signed_rep.ok,
+        "sealed simulator app with linker-signed nested framework must fail development preflight: {:?}",
+        linker_signed_rep.issues
+    );
+    assert!(
+        linker_signed_rep.issues.iter().any(|i| {
+            i.code == "ITMS-90035"
+                && i.severity == "error"
+                && i.message
+                    .contains("verifying nested code item Frameworks/Sub.framework")
+        }),
+        "expected hard ITMS-90035 error for linker-signed nested framework, got: {:?}",
+        linker_signed_rep.issues
+    );
+    assert!(
+        !linker_signed_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "ITMS-90035" && i.severity == "warning"),
+        "linker-signed nested framework must NOT be downgraded to a warning: {:?}",
+        linker_signed_rep.issues
     );
 }

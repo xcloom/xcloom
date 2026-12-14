@@ -16,6 +16,7 @@ use xcloom_core::process_guard::{
 };
 #[cfg(not(unix))]
 use xcloom_core::process_guard::{ParentDeathWatchdogSpec, WatchdogAction};
+use xcloom_core::simctl_runner::SimctlCommand;
 
 /// Resolve the host-side dirty-location state directory (`XCLOOM_SIM_STATE_DIR` or
 /// `~/.cache/xcloom/sim-dirty-location`).
@@ -378,13 +379,7 @@ pub fn build_location_watchdog_spec(
     ParentDeathWatchdogSpec {
         target_pgid: 0,
         on_death: vec![WatchdogAction::Exec {
-            argv: vec![
-                "/usr/bin/xcrun".to_string(),
-                "simctl".to_string(),
-                "location".to_string(),
-                udid.to_string(),
-                "clear".to_string(),
-            ],
+            argv: SimctlCommand::location_clear(udid).exec_argv(),
             remove_file_on_success: Some(dirty_marker_path.to_path_buf()),
             timeout_ms: None,
         }],

@@ -3,7 +3,12 @@
 //! `ProjectIndex::resolve_target` call per target.
 
 use super::target::ProjectIndex;
-use super::*;
+use super::{
+    collect_config_list_names_ref, collect_pbx_file_tree, discover_local_spm_packages_in_sync_root,
+    ensure_path_confined_to_source_root, find_enclosing_git_root, resolve_config_list_ref,
+    resolve_pbx_node_path, resolve_relative_to_root, PbxDictRef, PbxFileTree, PbxProject,
+    PbxRemoteSwiftPackageRef, PbxValueRef,
+};
 use crate::spm_macros::{dir_has_any_spm_manifest, spm_package_identity_from_url};
 use crate::unsupported::UnsupportedInput;
 use crate::xcconfig::{SettingsStack, XcconfigContext};
@@ -41,40 +46,11 @@ impl PbxProject {
             .ok_or_else(|| anyhow::anyhow!("rootObject '{root_object_id}' not found in objects"))?;
 
         // 1. Walk PBXGroup / PBXVariantGroup / PBXFileSystemSynchronizedRootGroup hierarchy to resolve paths.
-        let mut file_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let mut variant_groups: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
-        let mut sync_group_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
-
-        if let Some(main_group_id) = project_obj.get_str("mainGroup") {
-            let mut visited = BTreeSet::new();
-            walk_pbx_group(
-                objects,
-                main_group_id,
-                source_root,
-                source_root,
-                &mut visited,
-                &mut file_paths,
-                &mut variant_groups,
-                &mut sync_group_dirs,
-            );
-        }
-
-        // Fallback pass for any ungrouped PBXFileReference / XCVersionGroup entries referenced directly.
-        for (id, obj) in objects {
-            if file_paths.contains_key(id) {
-                continue;
-            }
-            if matches!(
-                obj.get_str("isa"),
-                Some("PBXFileReference" | "XCVersionGroup")
-            ) && let Some(p) = obj.get_str("path")
-            {
-                file_paths.insert(
-                    id.to_string(),
-                    resolve_pbx_node_path(source_root, source_root, obj, p),
-                );
-            }
-        }
+        let PbxFileTree {
+            file_paths,
+            variant_groups,
+            sync_group_dirs,
+        } = collect_pbx_file_tree(objects, project_obj, source_root, true);
 
         // Collect all directories containing `.h` / `.hpp` headers in the project for C/ObjC `-I` search paths.
         let mut project_header_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -296,10 +272,18 @@ impl PbxProject {
             }
         }
 
-        // Pre-index Xcode 16+ `PBXFileSystemSynchronizedBuildFileExceptionSet` entries by target id
-        // across all `PBXFileSystemSynchronizedRootGroup` objects so both owning targets (exclusions)
-        // and non-owning targets (inverse inclusions via `membershipExceptions`) are handled cleanly.
+        // Pre-index Xcode 16+ synchronized root group exception sets across all
+        // `PBXFileSystemSynchronizedRootGroup` objects:
+        // - `PBXFileSystemSynchronizedBuildFileExceptionSet` by `target` id (exclusions on owned
+        //   groups and inverse inclusions on non-owned groups)
+        // - `PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet` by `buildPhase` id
+        //   (explicit inclusions into a specific build phase, overriding target-level exclusions
+        //   on owned groups and including from non-owned groups as well).
         let mut sync_exceptions_by_target: BTreeMap<
+            String,
+            Vec<(String, PathBuf, &'a PbxValueRef<'a>)>,
+        > = BTreeMap::new();
+        let mut sync_phase_exceptions_by_phase: BTreeMap<
             String,
             Vec<(String, PathBuf, &'a PbxValueRef<'a>)>,
         > = BTreeMap::new();
@@ -322,15 +306,24 @@ impl PbxProject {
                     let Some(eobj) = objects.get(eid) else {
                         continue;
                     };
-                    if eobj.get_str("isa") != Some("PBXFileSystemSynchronizedBuildFileExceptionSet")
-                    {
-                        continue;
-                    }
-                    if let Some(target_id) = eobj.get_str("target") {
-                        sync_exceptions_by_target
-                            .entry(target_id.to_string())
-                            .or_default()
-                            .push((sid.to_string(), dir.clone(), eobj));
+                    match eobj.get_str("isa") {
+                        Some("PBXFileSystemSynchronizedBuildFileExceptionSet") => {
+                            if let Some(target_id) = eobj.get_str("target") {
+                                sync_exceptions_by_target
+                                    .entry(target_id.to_string())
+                                    .or_default()
+                                    .push((sid.to_string(), dir.clone(), eobj));
+                            }
+                        }
+                        Some("PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet") => {
+                            if let Some(phase_id) = eobj.get_str("buildPhase") {
+                                sync_phase_exceptions_by_phase
+                                    .entry(phase_id.to_string())
+                                    .or_default()
+                                    .push((sid.to_string(), dir.clone(), eobj));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -375,6 +368,7 @@ impl PbxProject {
             proj_stack: &proj_stack,
             product_ref_to_target: &product_ref_to_target,
             sync_exceptions_by_target: &sync_exceptions_by_target,
+            sync_phase_exceptions_by_phase: &sync_phase_exceptions_by_phase,
             target_attributes,
         };
         let mut targets = Vec::new();

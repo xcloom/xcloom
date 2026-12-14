@@ -104,6 +104,24 @@ fn write_two_file_macos_app_pbxproj(repo: &Path) {
     fs::write(proj_dir.join("project.pbxproj"), pbx).unwrap();
 }
 
+fn direct_build_options(
+    repo: &Path,
+    work_dir: &Path,
+    cache_dir: &Path,
+    platform: ApplePlatform,
+    scheme: &str,
+    configuration: &str,
+) -> MacosDirectBuildOptions {
+    let mut opts = MacosDirectBuildOptions::new(repo, work_dir, cache_dir);
+    opts.project_kind = LinuxProjectKind::XcodeProj;
+    opts.platform = platform;
+    opts.scheme_or_target = Some(scheme.into());
+    opts.configuration = configuration.into();
+    opts.global_cache_dir = None;
+    opts.code_sign = true;
+    opts
+}
+
 fn run_direct_build(
     repo: &Path,
     work_dir: &Path,
@@ -112,13 +130,7 @@ fn run_direct_build(
     scheme: &str,
     configuration: &str,
 ) -> MacosDirectBuildResult {
-    let mut opts = MacosDirectBuildOptions::new(repo, work_dir, cache_dir);
-    opts.project_kind = LinuxProjectKind::XcodeProj;
-    opts.platform = platform;
-    opts.scheme_or_target = Some(scheme.into());
-    opts.configuration = configuration.into();
-    opts.global_cache_dir = None;
-    opts.code_sign = true;
+    let opts = direct_build_options(repo, work_dir, cache_dir, platform, scheme, configuration);
     build_macos_direct(&opts)
         .unwrap_or_else(|e| panic!("direct {configuration} build for '{scheme}' failed: {e:#}"))
 }
@@ -871,6 +883,59 @@ struct WidgetExtBundle: WidgetBundle {
         "repaired signed-app CAS must restore complete PlugIns/WidgetExt.appex/WidgetExt"
     );
     verify_codesign_strict(&r3.app_path);
+
+    // The staged copy can lose its execute bits while the extension product stays intact.
+    use std::os::unix::fs::PermissionsExt;
+    let widget = embedded_appex_3.join("WidgetExt");
+    fs::set_permissions(&widget, fs::Permissions::from_mode(0o644)).unwrap();
+    let repaired = run_direct_build(
+        &repo,
+        &fresh_work,
+        &cas,
+        ApplePlatform::IosSimulator,
+        "WidgetHostApp",
+        "Release",
+    );
+    assert!(!repaired.receipt_hit);
+    assert_eq!(
+        fs::metadata(&widget).unwrap().permissions().mode() & 0o111,
+        0o111
+    );
+    verify_codesign_strict(&embedded_appex_3);
+    verify_codesign_strict(&repaired.app_path);
+
+    // Only the nested target changes. A warm host receipt must not bypass its signing check.
+    let opts = direct_build_options(
+        &repo,
+        &fresh_work,
+        &cas,
+        ApplePlatform::IosSimulator,
+        "WidgetHostApp",
+        "Release",
+    );
+    assert!(build_macos_direct(&opts).unwrap().receipt_hit);
+    let file = repo.join("WidgetExt/WidgetExt.entitlements");
+    fs::remove_file(&file).unwrap();
+    let missing = build_macos_direct(&opts).expect_err("missing widget signing input");
+    let message = format!("{missing:#}");
+    assert!(
+        message.contains("WidgetExt") && message.contains("missing CODE_SIGN_ENTITLEMENTS"),
+        "{message}"
+    );
+    let key = "com.apple.security.hardened-process.checked-allocations";
+    fs::write(
+        file,
+        entitlements.replace("</dict>", &format!("<key>{key}</key><false/></dict>")),
+    )
+    .unwrap();
+    let failure = build_macos_direct(&opts).expect_err("unsupported widget signature");
+    let text = format!("{failure:#}");
+    assert!(
+        text.contains("[simulator-signature-entitlement]")
+            && text.contains("WidgetExt")
+            && text.contains(key),
+        "{text}"
+    );
 }
 
 #[test]

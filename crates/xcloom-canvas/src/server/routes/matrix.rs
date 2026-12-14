@@ -359,6 +359,210 @@ pub(crate) async fn handle_get_node_matrix_png(
     Ok(bytes_response("image/png", png))
 }
 
+#[derive(Clone)]
+struct BroadcastNodeTarget {
+    node_id: String,
+    node_label: String,
+    width_pt: u32,
+    height_pt: u32,
+    simulator_udid: Option<String>,
+    control_port: Option<u16>,
+    tree_json_path: Option<std::path::PathBuf>,
+}
+
+struct PreparedBroadcastTarget {
+    ctx: BroadcastNodeTarget,
+    mapped: crate::live_stream::MappedSimulatorGesture,
+    resolved_by: String,
+    hit_element: Option<BroadcastHitElement>,
+}
+
+async fn pre_resolve_broadcast_target(
+    http: reqwest::Client,
+    ctx: BroadcastNodeTarget,
+    gesture: crate::live_stream::NodeGestureRequest,
+    target_accessibility_id: Option<String>,
+) -> anyhow::Result<PreparedBroadcastTarget> {
+    let mut tree_val: Option<Value> = None;
+    if let Some(port) = ctx.control_port.filter(|&p| p > 0)
+        && let Some(raw) = PreviewHostClient::new(&http, port).fetch_tree().await
+    {
+        tree_val = serde_json::from_slice::<Value>(&raw).ok();
+    }
+    if tree_val.is_none()
+        && let Some(ref udid) = ctx.simulator_udid
+        && let Ok(ep) = discover_sim_matrix_probe_endpoint(udid, None)
+    {
+        tree_val = MatrixProbeClient::new(ep).fetch_tree().await.ok();
+    }
+    if tree_val.is_none()
+        && let Some(ref tp) = ctx.tree_json_path
+        && is_regular_non_symlink(tp)
+    {
+        tree_val = fs::read(tp)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    }
+    let (mapped, resolved_by, hit_element) = resolve_node_broadcast_target(
+        &gesture,
+        target_accessibility_id.as_deref(),
+        tree_val.as_ref(),
+        ctx.width_pt,
+        ctx.height_pt,
+    )?;
+    Ok(PreparedBroadcastTarget {
+        ctx,
+        mapped,
+        resolved_by,
+        hit_element,
+    })
+}
+
+async fn dispatch_broadcast_to_preview_host(
+    st: &CanvasServerState,
+    port: u16,
+    target: PreparedBroadcastTarget,
+    dispatch_skew_ms: u64,
+) -> ApiResult<(BroadcastNodeReceipt, Option<Vec<u8>>)> {
+    let PreparedBroadcastTarget {
+        ctx,
+        mapped,
+        resolved_by,
+        mut hit_element,
+    } = target;
+    let sx = mapped.start_x_pt.round() as i64;
+    let sy = mapped.start_y_pt.round() as i64;
+    let payload = json!({
+        "target": format!("@({sx},{sy})"),
+        "op": mapped.kind.as_str(),
+        "start_x": mapped.start_x_pt,
+        "start_y": mapped.start_y_pt,
+        "end_x": mapped.end_x_pt,
+        "end_y": mapped.end_y_pt,
+        "duration_ms": mapped.duration_ms,
+    });
+    let t_act = Instant::now();
+    let url = format!("http://127.0.0.1:{port}/act");
+    let mut req_builder = st.http_client.post(url).json(&payload);
+    if let Some(tok) = crate::hot_reload::resolve_hot_agent_token(port) {
+        req_builder = req_builder.bearer_auth(tok);
+    }
+    let resp = req_builder.send().await.map_err(|e| {
+        json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("preview host on port {port} unreachable: {e}"),
+        )
+    })?;
+    let http_status = resp.status();
+    let body_val = resp.json::<Value>().await.ok();
+    if !http_status.is_success() {
+        return Err(json_error(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "node '{}' preview host rejected broadcast gesture (HTTP {http_status})",
+                ctx.node_id
+            ),
+        ));
+    }
+    if let Some(ref bv) = body_val
+        && let Some(he) = bv.get("hit_element")
+        && let Ok(parsed_hit) = serde_json::from_value::<BroadcastHitElement>(he.clone())
+    {
+        hit_element = Some(parsed_hit);
+    }
+
+    let png = PreviewHostClient::new(&st.http_client, port)
+        .fetch_png()
+        .await;
+    let settle_ms = t_act.elapsed().as_millis() as u64;
+    if let Some(ref p) = png {
+        st.record_live_frame(&ctx.node_id, p).await;
+    }
+    let frame_sha256 = png.as_ref().map(|p| hex::encode(Sha256::digest(p)));
+
+    Ok((
+        BroadcastNodeReceipt {
+            node_id: ctx.node_id,
+            node_label: ctx.node_label,
+            driver: "live_preview_host".to_string(),
+            resolved_by,
+            mapped_gesture: mapped,
+            hit_element,
+            hit_mismatch: false,
+            dispatch_skew_ms,
+            settle_ms,
+            frame_sha256,
+        },
+        png,
+    ))
+}
+
+async fn dispatch_broadcast_to_simulator(
+    st: &CanvasServerState,
+    udid: &str,
+    target: PreparedBroadcastTarget,
+    settle_mode: SettleMode,
+    dispatch_skew_ms: u64,
+) -> ApiResult<(BroadcastNodeReceipt, Option<Vec<u8>>)> {
+    let PreparedBroadcastTarget {
+        ctx,
+        mapped,
+        resolved_by,
+        hit_element,
+    } = target;
+    let sess = st
+        .sim_sessions
+        .get_or_connect(udid)
+        .await
+        .map_err(|e| json_error(StatusCode::CONFLICT, format!("{e:#}")))?;
+    let (_g_rec, s_rec) = sess
+        .dispatch_gesture(mapped.to_sim_session_gesture(), settle_mode)
+        .await
+        .map_err(|e| json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+
+    let (settle_ms, png) = match s_rec {
+        Some(sr) => {
+            let png_b = sess
+                .frame_to_png_bytes(&sr.frame)
+                .await
+                .ok()
+                .map(|b| b.to_vec());
+            (sr.waited_ms, png_b)
+        }
+        None => {
+            let png_b = sess
+                .latest_or_capture_frame(Duration::from_millis(250))
+                .await
+                .ok()
+                .and_then(|f| {
+                    if f.content_type == "image/png" {
+                        Some(f.bytes.to_vec())
+                    } else {
+                        None
+                    }
+                });
+            (0, png_b)
+        }
+    };
+    let frame_sha256 = png.as_ref().map(|p| hex::encode(Sha256::digest(p)));
+
+    Ok((
+        BroadcastNodeReceipt {
+            node_id: ctx.node_id,
+            node_label: ctx.node_label,
+            driver: "simulator_session_axe".to_string(),
+            resolved_by,
+            mapped_gesture: mapped,
+            hit_element,
+            hit_mismatch: false,
+            dispatch_skew_ms,
+            settle_ms,
+            frame_sha256,
+        },
+        png,
+    ))
+}
+
 pub(crate) async fn handle_post_gestures_broadcast(
     State(state): State<CanvasServerState>,
     body: Bytes,
@@ -384,17 +588,6 @@ pub(crate) async fn handle_post_gestures_broadcast(
         }
     }
 
-    #[derive(Clone)]
-    struct NodeTargetCtx {
-        node_id: String,
-        node_label: String,
-        width_pt: u32,
-        height_pt: u32,
-        simulator_udid: Option<String>,
-        control_port: Option<u16>,
-        tree_json_path: Option<std::path::PathBuf>,
-    }
-
     let (canvas_dir, mut targets) = {
         let ws = state.workspace.lock().await;
         let mut list = Vec::with_capacity(req.node_ids.len());
@@ -402,7 +595,7 @@ pub(crate) async fn handle_post_gestures_broadcast(
             let n = ws.get_node(nid).ok_or_else(|| {
                 json_error(StatusCode::NOT_FOUND, format!("node '{nid}' not found"))
             })?;
-            list.push(NodeTargetCtx {
+            list.push(BroadcastNodeTarget {
                 node_id: n.id.clone(),
                 node_label: n.label.clone(),
                 width_pt: n.env.width_pt,
@@ -424,39 +617,12 @@ pub(crate) async fn handle_post_gestures_broadcast(
     // 1. Pre-resolve view trees & mapped coordinates across all target nodes concurrently BEFORE
     // setting the common-start barrier so network/tree lookup jitter never skews gesture start!
     let pre_futs = targets.into_iter().map(|ctx| {
-        let http = state.http_client.clone();
-        let base_g = req.gesture.clone();
-        let tid = req.target_accessibility_id.clone();
-        async move {
-            let mut tree_val: Option<Value> = None;
-            if let Some(port) = ctx.control_port.filter(|&p| p > 0)
-                && let Some(raw) = PreviewHostClient::new(&http, port).fetch_tree().await
-            {
-                tree_val = serde_json::from_slice::<Value>(&raw).ok();
-            }
-            if tree_val.is_none()
-                && let Some(ref udid) = ctx.simulator_udid
-                && let Ok(ep) = discover_sim_matrix_probe_endpoint(udid, None)
-            {
-                tree_val = MatrixProbeClient::new(ep).fetch_tree().await.ok();
-            }
-            if tree_val.is_none()
-                && let Some(ref tp) = ctx.tree_json_path
-                && is_regular_non_symlink(tp)
-            {
-                tree_val = fs::read(tp)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            }
-            let (mapped, resolved_by, tree_hit) = resolve_node_broadcast_target(
-                &base_g,
-                tid.as_deref(),
-                tree_val.as_ref(),
-                ctx.width_pt,
-                ctx.height_pt,
-            )?;
-            Ok::<_, anyhow::Error>((ctx, mapped, resolved_by, tree_hit))
-        }
+        pre_resolve_broadcast_target(
+            state.http_client.clone(),
+            ctx,
+            req.gesture.clone(),
+            req.target_accessibility_id.clone(),
+        )
     });
 
     let prepared = futures_util::future::join_all(pre_futs)
@@ -474,151 +640,38 @@ pub(crate) async fn handle_post_gestures_broadcast(
     let barrier_tokio = tokio::time::Instant::from_std(barrier_instant);
 
     // 2. Dispatch across all nodes synchronized to `barrier_tokio` (`now + 25ms`).
-    let exec_futs = prepared
-        .into_iter()
-        .map(|(ctx, mapped, resolved_by, mut hit_element)| {
-            let st = state.clone();
-            async move {
-                tokio::time::sleep_until(barrier_tokio).await;
-                let dispatch_skew_ms = Instant::now()
-                    .saturating_duration_since(barrier_instant)
-                    .as_millis() as u64;
+    let exec_futs = prepared.into_iter().map(|target| {
+        let st = state.clone();
+        async move {
+            tokio::time::sleep_until(barrier_tokio).await;
+            let dispatch_skew_ms = Instant::now()
+                .saturating_duration_since(barrier_instant)
+                .as_millis() as u64;
 
-                if let Some(port) = ctx.control_port.filter(|&p| p > 0) {
-                    let sx = mapped.start_x_pt.round() as i64;
-                    let sy = mapped.start_y_pt.round() as i64;
-                    let payload = json!({
-                        "target": format!("@({sx},{sy})"),
-                        "op": mapped.kind.as_str(),
-                        "start_x": mapped.start_x_pt,
-                        "start_y": mapped.start_y_pt,
-                        "end_x": mapped.end_x_pt,
-                        "end_y": mapped.end_y_pt,
-                        "duration_ms": mapped.duration_ms,
-                    });
-                    let t_act = Instant::now();
-                    let url = format!("http://127.0.0.1:{port}/act");
-                    let mut req_builder = st.http_client.post(url).json(&payload);
-                    if let Some(tok) = crate::hot_reload::resolve_hot_agent_token(port) {
-                        req_builder = req_builder.bearer_auth(tok);
-                    }
-                    let resp = req_builder
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            json_error(
-                                StatusCode::BAD_GATEWAY,
-                                format!("preview host on port {port} unreachable: {e}"),
-                            )
-                        })?;
-                    let http_status = resp.status();
-                    let body_val = resp.json::<Value>().await.ok();
-                    if !http_status.is_success() {
-                        return Err(json_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!(
-                                "node '{}' preview host rejected broadcast gesture (HTTP {http_status})",
-                                ctx.node_id
-                            ),
-                        ));
-                    }
-                    if let Some(ref bv) = body_val
-                        && let Some(he) = bv.get("hit_element")
-                            && let Ok(parsed_hit) =
-                                serde_json::from_value::<BroadcastHitElement>(he.clone())
-                            {
-                                hit_element = Some(parsed_hit);
-                            }
-
-                    let png = PreviewHostClient::new(&st.http_client, port)
-                        .fetch_png()
-                        .await;
-                    let settle_ms = t_act.elapsed().as_millis() as u64;
-                    if let Some(ref p) = png {
-                        st.record_live_frame(&ctx.node_id, p).await;
-                    }
-                    let frame_sha256 = png.as_ref().map(|p| hex::encode(Sha256::digest(p)));
-
-                    return Ok::<_, (StatusCode, Json<Value>)>((
-                        BroadcastNodeReceipt {
-                            node_id: ctx.node_id,
-                            node_label: ctx.node_label,
-                            driver: "live_preview_host".to_string(),
-                            resolved_by,
-                            mapped_gesture: mapped,
-                            hit_element,
-                            hit_mismatch: false,
-                            dispatch_skew_ms,
-                            settle_ms,
-                            frame_sha256,
-                        },
-                        png,
-                    ));
-                }
-
-                if let Some(ref udid) = ctx.simulator_udid {
-                    let sess = st
-                        .sim_sessions
-                        .get_or_connect(udid)
-                        .await
-                        .map_err(|e| json_error(StatusCode::CONFLICT, format!("{e:#}")))?;
-                    let (_g_rec, s_rec) = sess
-                        .dispatch_gesture(mapped.to_sim_session_gesture(), settle_mode)
-                        .await
-                        .map_err(|e| json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-
-                    let (settle_ms, png) = match s_rec {
-                        Some(sr) => {
-                            let png_b = sess
-                                .frame_to_png_bytes(&sr.frame)
-                                .await
-                                .ok()
-                                .map(|b| b.to_vec());
-                            (sr.waited_ms, png_b)
-                        }
-                        None => {
-                            let png_b = sess
-                                .latest_or_capture_frame(Duration::from_millis(250))
-                                .await
-                                .ok()
-                                .and_then(|f| {
-                                    if f.content_type == "image/png" {
-                                        Some(f.bytes.to_vec())
-                                    } else {
-                                        None
-                                    }
-                                });
-                            (0, png_b)
-                        }
-                    };
-                    let frame_sha256 = png.as_ref().map(|p| hex::encode(Sha256::digest(p)));
-
-                    return Ok((
-                        BroadcastNodeReceipt {
-                            node_id: ctx.node_id,
-                            node_label: ctx.node_label,
-                            driver: "simulator_session_axe".to_string(),
-                            resolved_by,
-                            mapped_gesture: mapped,
-                            hit_element,
-                            hit_mismatch: false,
-                            dispatch_skew_ms,
-                            settle_ms,
-                            frame_sha256,
-                        },
-                        png,
-                    ));
-                }
-
-                Err(json_error(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "node '{}' has neither a running preview host nor a bound simulator_udid",
-                        ctx.node_id
-                    ),
-                ))
+            if let Some(port) = target.ctx.control_port.filter(|&p| p > 0) {
+                return dispatch_broadcast_to_preview_host(&st, port, target, dispatch_skew_ms)
+                    .await;
             }
-        });
+            if let Some(udid) = target.ctx.simulator_udid.clone() {
+                return dispatch_broadcast_to_simulator(
+                    &st,
+                    &udid,
+                    target,
+                    settle_mode,
+                    dispatch_skew_ms,
+                )
+                .await;
+            }
+
+            Err(json_error(
+                StatusCode::CONFLICT,
+                format!(
+                    "node '{}' has neither a running preview host nor a bound simulator_udid",
+                    target.ctx.node_id
+                ),
+            ))
+        }
+    });
 
     let raw_results = futures_util::future::join_all(exec_futs)
         .await
@@ -677,97 +730,5 @@ pub(crate) async fn handle_get_broadcast_strip_png(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn resolve_matrix_probe_client_probe_token_overrides_env_and_redacts_debug() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("bind loopback listener");
-        let port = listener.local_addr().unwrap().port();
-
-        let server = tokio::spawn(async move {
-            let mut captured_headers = Vec::new();
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                captured_headers.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let body = br#"{"ok":true,"has_window":true}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-                sock.write_all(body).await.unwrap();
-            }
-            captured_headers
-        });
-
-        let (override_client, fallback_client) = {
-            let mut env = xcloom_test_support::EnvGuard::new();
-            env.set("XCLOOM_RUNNER_TOKEN", "env-fallback-token-999");
-
-            let req_override: MatrixActRequest = serde_json::from_value(json!({
-                "probe_port": port,
-                "probe_token": "per-launch-override-secret-42"
-            }))
-            .expect("deserialize MatrixActRequest with probe_token");
-            let dbg = format!("{req_override:?}");
-            assert!(
-                !dbg.contains("per-launch-override-secret-42"),
-                "Debug output must redact probe_token: {dbg}"
-            );
-            assert!(
-                dbg.contains("[REDACTED]"),
-                "Debug output should indicate redacted probe_token: {dbg}"
-            );
-
-            let c1 = resolve_matrix_probe_client(&req_override, None, None)
-                .expect("resolve with explicit probe_token");
-
-            let req_blank: MatrixActRequest = serde_json::from_value(json!({
-                "probe_port": port,
-                "probe_token": "   \r\n "
-            }))
-            .expect("deserialize MatrixActRequest with blank probe_token");
-            let c2 = resolve_matrix_probe_client(&req_blank, None, None)
-                .expect("resolve with blank probe_token falls back to env");
-            (c1, c2)
-        };
-
-        override_client
-            .health()
-            .await
-            .expect("override client health");
-        fallback_client
-            .health()
-            .await
-            .expect("fallback client health");
-
-        let headers = server.await.unwrap();
-        assert_eq!(headers.len(), 2);
-        assert!(
-            headers[0].contains("Authorization: Bearer per-launch-override-secret-42\r\n"),
-            "explicit probe_token must override XCLOOM_RUNNER_TOKEN on wire, got:\n{}",
-            headers[0]
-        );
-        assert!(
-            headers[0].contains("X-XCLoom-Token: per-launch-override-secret-42\r\n"),
-            "explicit probe_token must reach X-XCLoom-Token header, got:\n{}",
-            headers[0]
-        );
-        assert!(
-            !headers[0].contains("env-fallback-token-999"),
-            "env token must not leak when probe_token is provided, got:\n{}",
-            headers[0]
-        );
-        assert!(
-            headers[1].contains("Authorization: Bearer env-fallback-token-999\r\n"),
-            "blank probe_token must preserve XCLOOM_RUNNER_TOKEN env fallback, got:\n{}",
-            headers[1]
-        );
-    }
-}
+#[path = "matrix_tests.rs"]
+mod tests;

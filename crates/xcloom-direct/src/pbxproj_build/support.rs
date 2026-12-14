@@ -445,9 +445,33 @@ pub fn ensure_path_confined_to_source_root(
 ) -> Result<()> {
     let canon_root = ensure_single_path_confined_to_source_root(path, source_root, label)?;
     if let Some(cr) = canon_root {
-        verify_tree_symlinks_confined(path, &cr, label)?;
+        verify_tree_symlinks_confined_with(path, &cr, label, is_skipped_scratch_or_vcs_dir_name)?;
     }
     Ok(())
+}
+
+/// Ensure a bundle resource path copied into `.app` (and any non-VCS symlink inside it) stays
+/// strictly inside `source_root`. Only skips [`XCODE_BUILTIN_COPY_EXCLUDES`] so escaping symlinks
+/// inside copied directories such as `node_modules`, `.build`, `.swiftpm`, or `DerivedData` fail closed.
+pub fn ensure_bundle_resource_confined_to_source_root(
+    path: &Path,
+    source_root: &Path,
+    label: &str,
+) -> Result<()> {
+    let canon_root = ensure_single_path_confined_to_source_root(path, source_root, label)?;
+    if let Some(cr) = canon_root {
+        verify_tree_symlinks_confined_with(path, &cr, label, is_xcode_builtin_copy_excluded_name)?;
+    }
+    Ok(())
+}
+
+/// Exact VCS and Finder entries excluded by Xcode `CpResource` (`builtin-copy -exclude ...`).
+pub(crate) const XCODE_BUILTIN_COPY_EXCLUDES: &[&str] =
+    &[".DS_Store", "CVS", ".svn", ".git", ".hg"];
+
+/// True iff `name` is one of Xcode's 5 `builtin-copy` VCS/Finder exclusions.
+pub(crate) fn is_xcode_builtin_copy_excluded_name(name: &str) -> bool {
+    XCODE_BUILTIN_COPY_EXCLUDES.contains(&name)
 }
 
 /// Scratch, VCS, and package-manager directories that must never be walked as
@@ -461,10 +485,11 @@ pub(crate) fn is_skipped_scratch_or_vcs_dir_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("node_modules")
 }
 
-pub(super) fn verify_tree_symlinks_confined(
+pub(super) fn verify_tree_symlinks_confined_with(
     path: &Path,
     canon_root: &Path,
     label: &str,
+    skip_entry: fn(&str) -> bool,
 ) -> Result<()> {
     let Ok(smeta) = fs::symlink_metadata(path) else {
         return Ok(());
@@ -489,11 +514,11 @@ pub(super) fn verify_tree_symlinks_confined(
             if child
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(is_skipped_scratch_or_vcs_dir_name)
+                .is_some_and(skip_entry)
             {
                 continue;
             }
-            verify_tree_symlinks_confined(&child, canon_root, label)?;
+            verify_tree_symlinks_confined_with(&child, canon_root, label, skip_entry)?;
         }
     }
     Ok(())
@@ -516,9 +541,10 @@ pub(super) fn escape_strings_literal(s: &str) -> String {
 
 // --- Headless Linux iOS Build Driver (Mode A: SwiftPM + Mode B: `.xcodeproj` + Mode C: `project.yml`) ---
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxProjectKind {
+    #[default]
     Auto,
     SwiftPackage,
     XcodeProj,
@@ -1159,27 +1185,30 @@ pub fn replace_path_prefix_lexically(input: &str, prefix: &str, token: &str) -> 
     Some(out)
 }
 
+fn normalize_managed_vfsoverlay_arg(arg: &str) -> Option<String> {
+    for (prefix, replacement) in [
+        ("-vfsoverlay=", "-vfsoverlay=@vfsoverlay"),
+        ("-ivfsoverlay=", "-ivfsoverlay=@vfsoverlay"),
+        ("-ivfsoverlay", "-ivfsoverlay@vfsoverlay"),
+    ] {
+        if let Some(val) = arg.strip_prefix(prefix)
+            && !val.is_empty()
+            && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
+        {
+            return Some(replacement.to_string());
+        }
+    }
+    None
+}
+
 /// Pure zero-I/O cache-key argument normalizer using precomputed root alias lists (longest-first).
 pub fn normalize_cache_key_arg_with_root_aliases(
     arg: &str,
     primary_aliases: &[String],
     secondary_aliases: &[String],
 ) -> String {
-    if let Some(val) = arg.strip_prefix("-vfsoverlay=")
-        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
-    {
-        return "-vfsoverlay=@vfsoverlay".to_string();
-    }
-    if let Some(val) = arg.strip_prefix("-ivfsoverlay=")
-        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
-    {
-        return "-ivfsoverlay=@vfsoverlay".to_string();
-    }
-    if let Some(rest) = arg.strip_prefix("-ivfsoverlay")
-        && !rest.is_empty()
-        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(rest)
-    {
-        return "-ivfsoverlay@vfsoverlay".to_string();
+    if let Some(norm) = normalize_managed_vfsoverlay_arg(arg) {
+        return norm;
     }
     for alias in primary_aliases {
         if let Some(norm) = replace_path_prefix_lexically(arg, alias, "/^src") {
@@ -1204,21 +1233,8 @@ pub fn normalize_cache_key_arg_with_roots(
     primary_root: &Path,
     secondary_root: Option<&Path>,
 ) -> String {
-    if let Some(val) = arg.strip_prefix("-vfsoverlay=")
-        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
-    {
-        return "-vfsoverlay=@vfsoverlay".to_string();
-    }
-    if let Some(val) = arg.strip_prefix("-ivfsoverlay=")
-        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(val)
-    {
-        return "-ivfsoverlay=@vfsoverlay".to_string();
-    }
-    if let Some(rest) = arg.strip_prefix("-ivfsoverlay")
-        && !rest.is_empty()
-        && crate::direct_macos::is_xcloom_managed_vfsoverlay_path(rest)
-    {
-        return "-ivfsoverlay@vfsoverlay".to_string();
+    if let Some(norm) = normalize_managed_vfsoverlay_arg(arg) {
+        return norm;
     }
     let try_replace_root = |input: &str, root: &Path, token: &str| -> Option<String> {
         let root_str = root.display().to_string();

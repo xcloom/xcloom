@@ -91,7 +91,7 @@ fn each_event_reaches_the_agent_once() {
 }
 
 #[test]
-fn many_unread_show_the_newest_and_count_the_rest() {
+fn each_page_advances_only_through_displayed_feedback() {
     let dir = Path::new("/art");
     let events: Vec<_> = (1..=8)
         .map(|n| ev(n, &format!("pin {n}"), None, None))
@@ -99,10 +99,14 @@ fn many_unread_show_the_newest_and_count_the_rest() {
     let u = unread_after(dir, events.clone(), 1).unwrap();
     assert_eq!(
         u.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        [4, 5, 6, 7, 8]
+        [2, 3, 4, 5, 6]
     );
     assert_eq!(u.not_shown, 2);
-    assert!(unread_after(dir, events, 8).is_none());
+    assert_eq!(u.seen_through, 6);
+    let rest = unread_after(dir, events.clone(), u.seen_through).unwrap();
+    assert_eq!(rest.events, events[6..]);
+    assert_eq!(rest.not_shown, 0);
+    assert!(unread_after(dir, events, rest.seen_through).is_none());
 }
 
 #[test]
@@ -146,7 +150,7 @@ fn the_context_names_the_note_the_screenshot_and_the_next_command() {
         !text.contains("note: \"same\""),
         "a note already in the summary is not repeated: {text}"
     );
-    assert!(text.contains("(1 older unread not shown)"));
+    assert!(text.contains("(1 more queued for the next read)"));
     assert!(text.contains(
         "xcloom tunnel wait --artifacts-dir /cache/preview-artifacts/repos/proj-1a2b3c4d --for feedback --since-seq 5 --json"
     ));
@@ -180,7 +184,7 @@ fn concurrent_takers_each_get_distinct_events_and_the_cursor_never_goes_back() {
             let (dir, start) = (dir.clone(), start.clone());
             std::thread::spawn(move || {
                 start.wait();
-                take_unread(&dir)
+                read_page(&dir, true)
                     .map(|u| u.events.into_iter().map(|e| e.seq).collect::<Vec<_>>())
                     .unwrap_or_default()
             })
@@ -190,8 +194,8 @@ fn concurrent_takers_each_get_distinct_events_and_the_cursor_never_goes_back() {
     got.sort_unstable();
     assert_eq!(
         got,
-        [2, 3, 4, 5, 6],
-        "the newest five once, the oldest counted not shown"
+        [1, 2, 3, 4, 5, 6],
+        "all events across both pages exactly once"
     );
     assert_eq!(read_seen(&dir), 6);
     let leftovers: Vec<_> = fs::read_dir(&dir)

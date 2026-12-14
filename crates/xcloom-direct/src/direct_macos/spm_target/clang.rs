@@ -1,6 +1,15 @@
 //! SwiftPM C/ObjC/C++/Assembly compilation flags and ObjC resource bundle accessor generation.
 
-use super::*;
+use super::{
+    c99_ext_identifier, clang_unhashed_debug_prefix_flags, compile_c_files_batched_direct,
+    fingerprint_xcframework_slice, fs, hash_modulemap_normalized, normalize_c_std,
+    spm_objc_arc_disabled, spm_objc_modules_disabled, test_framework_search_dirs, wait_pcm_ready,
+    BTreeMap, BTreeSet, BatchedClangSpec, CoreBudget, DirectBuildCtx, LlvmLtoMode, Path, PathBuf,
+    PbxSourceFile, ResolvedSpmTarget, ResolvedXcFrameworkSlice, Sha256, SourceLanguage,
+    SpmSingleTargetSpec,
+};
+use anyhow::Result;
+use sha2::Digest;
 
 /// Build `(hashed_flags, unhashed_flags)` for a C/ObjC/C++/ObjC++/Assembly file in a SwiftPM
 /// target. SwiftPM compiles Objective-C / Objective-C++ files with Clang modules (`-fmodules`,
@@ -37,38 +46,33 @@ pub(in crate::direct_macos) fn build_spm_c_source_compile_args(
         }
     }
     let is_objc = matches!(src.language, SourceLanguage::ObjC | SourceLanguage::ObjCpp);
+    let cxx = matches!(src.language, SourceLanguage::Cpp | SourceLanguage::ObjCpp);
+    let extra = if cxx { &spec.cxx_flags[..] } else { &[] };
+    let options = spec.c_flags.iter().chain(extra);
     let enable_modules = is_objc && !spm_objc_modules_disabled(spec, src.language.clone());
     if is_objc && !spm_objc_arc_disabled(spec, src.language.clone()) {
         flags.push("-fobjc-arc".into());
     }
     if enable_modules {
         flags.push("-fmodules".into());
-        let has_explicit_module_name = spec.c_flags.iter().any(|f| f.starts_with("-fmodule-name="))
-            || (src.language == SourceLanguage::ObjCpp
-                && spec
-                    .cxx_flags
-                    .iter()
-                    .any(|f| f.starts_with("-fmodule-name=")));
+        let has_explicit_module_name = options.clone().any(|f| f.starts_with("-fmodule-name="));
         if !has_explicit_module_name && !spec.module_name.is_empty() {
             flags.push(format!("-fmodule-name={}", spec.module_name));
         }
     }
-    if matches!(src.language, SourceLanguage::C | SourceLanguage::ObjC) {
-        if let Some(ref cstd) = spec.c_language_standard {
-            flags.push(format!("-std={}", normalize_c_std(cstd)));
-        }
-        flags.extend(spec.c_flags.iter().cloned());
-    } else if matches!(src.language, SourceLanguage::Cpp | SourceLanguage::ObjCpp) {
+    if cxx {
         let std_cxx = spec
             .cxx_language_standard
             .as_deref()
             .map(normalize_c_std)
             .unwrap_or_else(|| "gnu++17".to_string());
         flags.push(format!("-std={std_cxx}"));
-        flags.extend(spec.cxx_flags.iter().cloned());
-    } else if src.language == SourceLanguage::Assembly {
-        flags.extend(spec.c_flags.iter().cloned());
+    } else if src.language != SourceLanguage::Assembly
+        && let Some(cstd) = &spec.c_language_standard
+    {
+        flags.push(format!("-std={}", normalize_c_std(cstd)));
     }
+    flags.extend(options.cloned());
     for hd in hdr_dirs {
         flags.push("-I".into());
         flags.push(hd.display().to_string());

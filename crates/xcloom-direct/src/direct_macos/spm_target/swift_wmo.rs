@@ -1,6 +1,23 @@
 //! SwiftPM Swift response-file, arg preparation, and WMO/single-frontend compilation helpers.
 
-use super::*;
+use super::{
+    append_vfsoverlay_args, build_spm_swift_common_args_pure,
+    build_swift_frontend_emit_module_args_pure, compute_swift_module_abi_digest,
+    emit_stable_vfsoverlay, explicit_modules_enabled, fs, hash_swiftmodule_dir,
+    lower_swiftc_to_frontend_common, parse_direct_compiler_warnings, perf_core_jobs,
+    plan_dynamic_swift_argv_for_prepared, prepare_explicit_modules,
+    record_explicit_module_fallback, render_swift6_sendable_bundle_module_accessor,
+    run_direct_tool_ctx_capture, run_swift_frontend_lpt_batches, spm_resource_bundle_stem,
+    swiftc_load_plugin_executable_args, testing_swift_flags, wait_pcm_ready,
+    write_swift_spm_objc_modulemap, BTreeMap, CompiledHostMacroPlugin, Condvar, DirectBuildCtx,
+    ExplicitModulesRequest, Instant, Mutex, Path, PathBuf, PbxSourceFile, PreparedExplicitModules,
+    ResolvedTargetSwiftSources, ResolvedXcFrameworkSlice, Sha256, SourceLanguage,
+    SpmDepSearchInput, SpmInterfaceInfo, SpmSingleTargetSpec, SpmSwiftCommonFlagsSpec,
+    SpmSwiftCompileResult, SpmSwiftStageCtx, SpmTargetProfile, SwiftEmitModuleArgSpec,
+    SwiftFrontendBatchResult, SwiftFrontendBatchSpec, ToolKind, VfsOverlayMapping,
+};
+use anyhow::Result;
+use sha2::Digest;
 
 pub(super) fn single_fe_wmo_enabled() -> bool {
     !std::env::var("XCLOOM_DIRECT_SINGLE_FE_WMO")
@@ -274,6 +291,377 @@ pub(super) fn prepare_spm_swift_stage(
     }))
 }
 
+fn build_fe_emit_module_args(
+    stage: &SpmSwiftStageCtx<'_>,
+    fe_common_args: &[String],
+    io_args: &[String],
+) -> Result<Vec<String>> {
+    let s1_input_args = if stage.swift_paths.len() > 64 {
+        let s1_rsp = stage.out_dir.join("fe_s1.rsp");
+        write_swift_rsp_file(&s1_rsp, io_args)?;
+        vec![format!("@{}", s1_rsp.display())]
+    } else {
+        io_args.to_vec()
+    };
+    let objc_hdr_str = stage.objc_hdr_dst.display().to_string();
+    let mut args = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
+        mod_dst: stage.mod_dst,
+        abi_dst: Some(stage.abi_dst),
+        objc_header_arg: Some(&objc_hdr_str),
+        force_enable_testing: false,
+        objc_header_before_skip_bodies: true,
+        fe_common: fe_common_args,
+        input_args: &s1_input_args,
+    });
+    append_module_doc_args(stage, &mut args, false, false);
+    Ok(args)
+}
+
+fn append_module_doc_args(
+    stage: &SpmSwiftStageCtx<'_>,
+    args: &mut Vec<String>,
+    via_xfrontend: bool,
+    include_abi: bool,
+) {
+    if !stage.req.emit_module_doc_and_source_info {
+        return;
+    }
+    let m = &stage.req.spec.module_name;
+    let mut push_pair = |flag: &str, val: String| {
+        if via_xfrontend {
+            args.push("-Xfrontend".to_string());
+            args.push(flag.to_string());
+            args.push("-Xfrontend".to_string());
+            args.push(val);
+        } else {
+            args.push(flag.to_string());
+            args.push(val);
+        }
+    };
+    push_pair(
+        "-emit-module-doc-path",
+        stage
+            .mod_stage
+            .join(format!("{m}.swiftdoc"))
+            .display()
+            .to_string(),
+    );
+    push_pair(
+        "-emit-module-source-info-path",
+        stage
+            .mod_stage
+            .join(format!("{m}.swiftsourceinfo"))
+            .display()
+            .to_string(),
+    );
+    if include_abi {
+        push_pair(
+            "-emit-abi-descriptor-path",
+            stage.abi_dst.display().to_string(),
+        );
+    }
+}
+
+fn spm_swift_compile_result(
+    obj_files: Vec<PathBuf>,
+    published: ([u8; 32], bool, Option<String>),
+    diagnostics: Vec<xcloom_core::diagnostics::CompilerDiagnostic>,
+) -> SpmSwiftCompileResult {
+    let (digest, swiftmodule_abi_pruned, swift_objc_modulemap_rel) = published;
+    SpmSwiftCompileResult {
+        obj_files,
+        const_values_files: Vec::new(),
+        compiled_swift_sources: Vec::new(),
+        has_swiftmodule: true,
+        swiftmodule_digest: Some(digest),
+        swiftmodule_abi_pruned,
+        swift_objc_modulemap_rel,
+        diagnostics,
+    }
+}
+
+fn append_fe_wmo_obj_and_rsp_args(
+    stage: &SpmSwiftStageCtx<'_>,
+    fe_args: &mut Vec<String>,
+    io_args: &mut Vec<String>,
+    objs_dir: &Path,
+    threads: usize,
+) -> Result<Vec<PathBuf>> {
+    let mut swift_objs = Vec::new();
+    if threads > 1 {
+        for (idx, sp) in stage.swift_paths.iter().enumerate() {
+            let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let obj_p = objs_dir.join(format!("{idx:04}_{stem}.o"));
+            io_args.push("-o".to_string());
+            io_args.push(obj_p.display().to_string());
+            swift_objs.push(obj_p);
+        }
+    } else {
+        let single_obj = objs_dir.join(format!("{}.swift.o", stage.req.spec.module_name));
+        io_args.push("-o".to_string());
+        io_args.push(single_obj.display().to_string());
+        swift_objs.push(single_obj);
+    }
+    if stage.swift_paths.len() > 64 {
+        let rsp_path = stage.out_dir.join("fe_wmo.rsp");
+        write_swift_rsp_file(&rsp_path, io_args)?;
+        fe_args.push(format!("@{}", rsp_path.display()));
+    } else {
+        fe_args.extend(std::mem::take(io_args));
+    }
+    Ok(swift_objs)
+}
+
+fn publish_spm_interface_info<F>(
+    stage: &SpmSwiftStageCtx<'_>,
+    digest: [u8; 32],
+    abi_pruned: bool,
+    modulemap_path: Option<PathBuf>,
+    publish_opt: &mut Option<F>,
+) where
+    F: FnOnce(SpmInterfaceInfo) + Send,
+{
+    if let Some(f) = publish_opt.take() {
+        f(SpmInterfaceInfo {
+            module_name: stage.req.spec.module_name.clone(),
+            swiftmodule_dir: Some(stage.mod_stage.clone()),
+            swiftmodule_digest: Some(digest),
+            abi_pruned,
+            recompiled_this_build: true,
+            public_headers_dir: stage.req.spec.public_headers_dir.clone(),
+            modulemap_path,
+            macro_plugins: stage.published_macros.to_vec(),
+            xcframeworks: stage.published_xcframeworks.to_vec(),
+            linker_frameworks: stage.linker_frameworks.to_vec(),
+            linker_libraries: stage.linker_libraries.to_vec(),
+            has_cxx: stage.has_cxx,
+            compile_framework_dir: None,
+        });
+    }
+}
+
+fn finalize_spm_swiftmodule_and_publish<F>(
+    stage: &SpmSwiftStageCtx<'_>,
+    use_abi_digest: bool,
+    publish_opt: &mut Option<F>,
+) -> Result<([u8; 32], bool, Option<String>)>
+where
+    F: FnOnce(SpmInterfaceInfo) + Send,
+{
+    let swift_objc_mm = write_swift_spm_objc_modulemap(
+        &stage.req.spec.module_name,
+        &stage.objc_dir,
+        stage.objc_hdr_dst,
+    )?;
+    let objc_mm_rel = swift_objc_mm
+        .is_some()
+        .then(|| "objc/module.modulemap".to_string());
+    let (digest, abi_pruned) = if use_abi_digest {
+        let (abi_res, _, _) = compute_swift_module_abi_digest(
+            &stage.req.spec.module_name,
+            &stage.mod_stage,
+            stage.swift_paths,
+            stage.is_debug_onone,
+            stage.enable_spm_testing,
+            stage.objc_hdr_dst.is_file().then_some(stage.objc_hdr_dst),
+        );
+        (abi_res.digest, abi_res.is_abi_pruned)
+    } else {
+        let mut sh = Sha256::new();
+        hash_swiftmodule_dir(&mut sh, &stage.req.spec.module_name, &stage.mod_stage);
+        (sh.finalize().into(), false)
+    };
+    publish_spm_interface_info(stage, digest, abi_pruned, swift_objc_mm, publish_opt);
+    Ok((digest, abi_pruned, objc_mm_rel))
+}
+
+fn record_spm_tool_diags(
+    stage: &SpmSwiftStageCtx<'_>,
+    raw_out: &str,
+    target_diagnostics: &mut Vec<xcloom_core::diagnostics::CompilerDiagnostic>,
+) {
+    let diags = parse_direct_compiler_warnings(
+        raw_out,
+        stage.req.source_root,
+        Some(&stage.req.spec.package_root),
+    );
+    stage.ctx.counters.record_diagnostics(&diags);
+    target_diagnostics.extend(diags);
+}
+
+fn finalize_swiftc_wmo_args(stage: &SpmSwiftStageCtx<'_>, mut args: Vec<String>) -> Vec<String> {
+    if stage.req.is_debug {
+        args.push("-Xfrontend".into());
+        args.push("-dwarf-version=5".into());
+    }
+    args.extend(stage.common_args.iter().cloned());
+    for sp in stage.swift_paths {
+        args.push(sp.display().to_string());
+    }
+    let mut final_args = if let Some(prep) = stage.prepared_explicit {
+        plan_dynamic_swift_argv_for_prepared(ToolKind::Swiftc, args, prep)
+    } else {
+        args
+    };
+    if let Some(isp) = stage.ctx.index_store_path
+        && !final_args.iter().any(|a| a == "-index-store-path")
+    {
+        final_args.push("-index-store-path".into());
+        final_args.push(isp.display().to_string());
+    }
+    append_vfsoverlay_args(&mut final_args, stage.vfs_overlay_path);
+    final_args
+}
+
+fn compile_spm_swift_lean_lpt<F>(
+    stage: &SpmSwiftStageCtx<'_>,
+    objs_dir: &Path,
+    fe_common_args: &[String],
+    io_args: &[String],
+    prof: &mut SpmTargetProfile,
+    publish_opt: &mut Option<F>,
+) -> Result<SpmSwiftCompileResult>
+where
+    F: FnOnce(SpmInterfaceInfo) + Send,
+{
+    let sf_bin = stage
+        .ctx
+        .tc
+        .swift_frontend_bin
+        .as_ref()
+        .expect("use_single_fe_wmo requires swift-frontend");
+    let p_cores = perf_core_jobs();
+    let n = stage.swift_paths.len();
+    let spec = stage.req.spec;
+    let file_sizes_by_idx: Vec<u64> = stage
+        .swift_paths
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let mut obj_args: Vec<String> = Vec::with_capacity(n);
+    let mut swift_objs: Vec<PathBuf> = Vec::with_capacity(n);
+    for (idx, sp) in stage.swift_paths.iter().enumerate() {
+        let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let obj_p = objs_dir.join(format!("{idx:04}_{stem}.o"));
+        obj_args.push(obj_p.display().to_string());
+        swift_objs.push(obj_p);
+    }
+    let all_idx: Vec<usize> = (0..n).collect();
+    let s1_args = build_fe_emit_module_args(stage, fe_common_args, io_args)?;
+    let s1_done_gate = (Mutex::new(false), Condvar::new());
+    let throttle_s2 = !stage.req.is_spm_leaf && n >= 200;
+    let s1_cap = (p_cores / 2).clamp(6, 12);
+    let pub_slot = Mutex::new(publish_opt.take());
+    let cg_tier = if stage.req.priority_boost {
+        0usize
+    } else if !stage.req.is_spm_leaf {
+        1usize
+    } else {
+        2usize
+    };
+    let label = format!("swift-frontend -c (spm {})", spec.module_name);
+    type LeanStage1Out = (
+        u64,
+        u64,
+        [u8; 32],
+        bool,
+        Option<String>,
+        Vec<xcloom_core::diagnostics::CompilerDiagnostic>,
+    );
+    let mut s1_out: Option<Result<LeanStage1Out>> = None;
+    let mut s2_out: Option<(SwiftFrontendBatchResult, u64)> = None;
+    std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let tw1 = Instant::now();
+            let s1_permit = stage.budget.acquire_high(1);
+            let ew_ms = tw1.elapsed().as_millis() as u64;
+            let te1 = Instant::now();
+            let r = run_direct_tool_ctx_capture(
+                sf_bin,
+                &s1_args,
+                Some(stage.req.source_root),
+                stage.ctx,
+                &format!("swift-frontend -emit-module (spm {})", spec.module_name),
+            );
+            drop(s1_permit);
+            let em_ms = te1.elapsed().as_millis() as u64;
+            let res = r.and_then(|out_txt| {
+                let mut s1_diags = Vec::new();
+                record_spm_tool_diags(stage, &out_txt, &mut s1_diags);
+                let mut local_pub = pub_slot.lock().unwrap().take();
+                let (digest, abi_pruned, objc_mm_rel) =
+                    finalize_spm_swiftmodule_and_publish(stage, true, &mut local_pub)?;
+                Ok((ew_ms, em_ms, digest, abi_pruned, objc_mm_rel, s1_diags))
+            });
+            {
+                let mut done = s1_done_gate.0.lock().unwrap();
+                *done = true;
+                s1_done_gate.1.notify_all();
+            }
+            res
+        });
+        let tcg = Instant::now();
+        let bres = run_swift_frontend_lpt_batches(
+            &SwiftFrontendBatchSpec {
+                sf_bin,
+                tool_label: &label,
+                source_root: stage.req.source_root,
+                compile_cwd: stage.req.source_root,
+                all_inputs: io_args,
+                miss_indices: &all_idx,
+                file_sizes: &file_sizes_by_idx,
+                obj_args: &obj_args,
+                obj_abs_paths: &swift_objs,
+                rel_paths: &[],
+                file_hashes: &[],
+                d_args: &[],
+                d_abs_paths: &[],
+                sd_args: &[],
+                sd_abs_paths: &[],
+                appintents_protocols_arg: None,
+                const_args: &[],
+                const_abs_paths: &[],
+                fe_common_args,
+                max_workers: p_cores,
+                default_tier: cg_tier,
+                boost_large_singletons: true,
+                emit_perfile_deps: false,
+                pf_env: None,
+                count_perfile_misses: false,
+                s1_throttle: throttle_s2.then_some((&s1_done_gate, s1_cap)),
+            },
+            stage.ctx,
+        );
+        s2_out = Some((bres, tcg.elapsed().as_millis() as u64));
+        s1_out = Some(h1.join().unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "swift-frontend -emit-module worker panicked (spm {})",
+                spec.module_name
+            ))
+        }));
+    });
+    let (ew_ms, em_ms, digest, abi_pruned, swift_objc_modulemap_rel, mut target_diagnostics) =
+        s1_out.unwrap()?;
+    let (bres, cg_ms) = s2_out.unwrap();
+    if !bres.ok {
+        return Err(bres.first_error.unwrap_or_else(|| {
+            anyhow::anyhow!("lean LPT swift-frontend -c failed for {}", spec.module_name)
+        }));
+    }
+    target_diagnostics.extend(bres.diagnostics);
+    prof.emit_wait_ms = ew_ms;
+    prof.emit_ms = em_ms;
+    prof.codegen_wait_ms = bres.avg_wait_ms;
+    prof.codegen_ms = cg_ms;
+    prof.slots = bres.worker_n;
+    prof.mode = "lean-lpt-fe";
+    Ok(spm_swift_compile_result(
+        swift_objs,
+        (digest, abi_pruned, swift_objc_modulemap_rel),
+        target_diagnostics,
+    ))
+}
+
 pub(super) fn compile_spm_swift_single_fe_wmo<F>(
     stage: SpmSwiftStageCtx<'_>,
     prof: &mut SpmTargetProfile,
@@ -282,64 +670,28 @@ pub(super) fn compile_spm_swift_single_fe_wmo<F>(
 where
     F: FnOnce(SpmInterfaceInfo) + Send,
 {
-    let SpmSwiftStageCtx {
-        req,
-        ctx,
-        budget,
-        out_dir,
-        mod_stage,
-        objc_dir,
-        mod_dst,
-        abi_dst,
-        objc_hdr_dst,
-        enable_spm_testing,
-        has_cxx,
-        is_debug_onone,
-        published_macros,
-        published_xcframeworks,
-        linker_frameworks,
-        linker_libraries,
-        swift_paths,
-        base_fe_common_args,
-        prepared_explicit,
-        ..
-    } = stage;
-    let SpmSingleTargetSpec {
-        spec,
-        source_root,
-        is_spm_leaf,
-        priority_boost,
-        ..
-    } = *req;
-    let tc = ctx.tc;
-    let counters = ctx.counters;
-    let parse_spm_warns =
-        |raw: &str| parse_direct_compiler_warnings(raw, source_root, Some(&spec.package_root));
-    let mut obj_files: Vec<PathBuf> = Vec::new();
-    let has_swiftmodule;
-    let swiftmodule_digest;
-    let swiftmodule_abi_pruned;
-    let mut swift_objc_modulemap_rel: Option<String> = None;
-    let mut target_diagnostics: Vec<xcloom_core::diagnostics::CompilerDiagnostic> = Vec::new();
-
-    let sf_bin = tc
+    let spec = stage.req.spec;
+    let sf_bin = stage
+        .ctx
+        .tc
         .swift_frontend_bin
         .as_ref()
         .expect("use_single_fe_wmo requires swift-frontend");
-    let objs_dir = out_dir.join("objs");
+    let objs_dir = stage.out_dir.join("objs");
     fs::create_dir_all(&objs_dir)?;
-    let fe_common_args = if let Some(prep) = prepared_explicit {
+    let fe_common_args = if let Some(prep) = stage.prepared_explicit {
         plan_dynamic_swift_argv_for_prepared(
             ToolKind::SwiftFrontend,
-            base_fe_common_args.to_vec(),
+            stage.base_fe_common_args.to_vec(),
             prep,
         )
     } else {
-        base_fe_common_args.to_vec()
+        stage.base_fe_common_args.to_vec()
     };
-    let n = swift_paths.len();
+    let n = stage.swift_paths.len();
     let p_cores = perf_core_jobs();
-    let total_swift_bytes: u64 = swift_paths
+    let total_swift_bytes: u64 = stage
+        .swift_paths
         .iter()
         .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
         .sum();
@@ -362,7 +714,7 @@ where
             3usize.min(n).min(p_cores),
             (eff_weight / 7).clamp(6, 12).min(n).min(p_cores),
         )
-    } else if priority_boost {
+    } else if stage.req.priority_boost {
         (
             (p_cores / 2).clamp(6, 10).min(n).min(p_cores),
             p_cores.min(n),
@@ -374,420 +726,121 @@ where
         )
     };
 
-    // Large or high-byte external targets (`n >= 60 || total_swift_bytes >= 600 KiB`,
-    // e.g. `SwiftSyntax` 71 files / 4.0 MiB, `SwiftParser`, `JellyfinAPI`,
-    // `RevenueCat`, `Lottie`, `MobileCoin`, `LibSignalClient`, `Engine`, `GRDB`,
-    // `SwiftProtobuf`): at `-Onone`, `swift-frontend -c -num-threads K` still runs
-    // AST parsing, Sema, and SILGen 100% single-threaded (~85% of wall time!).
-    // Running lean multi-process LPT `swift-frontend -c -primary-file` (zero `.d`,
-    // zero `.swiftdeps`, zero per-file CAS) overlapped with Tier-0 `-emit-module`
-    // parallelizes Sema+SILGen+IRGen across cores (measured 14.92s -> 2.91s, 5.1x
-    // faster on `SwiftSyntax`!) while unlocking downstream targets immediately.
-    let use_lean_lpt = n >= 60 || total_swift_bytes >= 600_000;
-    let pipeline_stage1 = !is_spm_leaf && n >= 12;
-    let mut swift_objs: Vec<PathBuf> = Vec::new();
+    // Large or high-byte external targets (`n >= 60 || total_swift_bytes >= 600 KiB`):
+    // run lean multi-process LPT `swift-frontend -c -primary-file` overlapped with Tier-0
+    // `-emit-module` to parallelize Sema+SILGen+IRGen across cores.
     let mut io_args: Vec<String> = Vec::with_capacity(n * 3);
-    for sp in swift_paths {
+    for sp in stage.swift_paths {
         io_args.push(sp.display().to_string());
     }
-
-    if use_lean_lpt {
-        let file_sizes_by_idx: Vec<u64> = swift_paths
-            .iter()
-            .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .collect();
-        let mut obj_args: Vec<String> = Vec::with_capacity(n);
-        for (idx, sp) in swift_paths.iter().enumerate() {
-            let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-            let obj_p = objs_dir.join(format!("{idx:04}_{stem}.o"));
-            obj_args.push(obj_p.display().to_string());
-            swift_objs.push(obj_p);
-        }
-        let all_idx: Vec<usize> = (0..n).collect();
-        let s1_input_args = if n > 64 {
-            let s1_rsp = out_dir.join("fe_s1.rsp");
-            write_swift_rsp_file(&s1_rsp, &io_args)?;
-            vec![format!("@{}", s1_rsp.display())]
-        } else {
-            io_args.clone()
-        };
-        let objc_hdr_str = objc_hdr_dst.display().to_string();
-        let s1_args = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
-            mod_dst,
-            abi_dst: Some(abi_dst),
-            objc_header_arg: Some(&objc_hdr_str),
-            force_enable_testing: false,
-            objc_header_before_skip_bodies: true,
-            fe_common: &fe_common_args,
-            input_args: &s1_input_args,
-        });
-        let s1_done_gate = (Mutex::new(false), Condvar::new());
-        let throttle_s2 = !is_spm_leaf && n >= 200;
-        let s1_cap = (p_cores / 2).clamp(6, 12);
-        let pub_slot = Mutex::new(publish_opt.take());
-        let cg_tier = if priority_boost {
-            0usize
-        } else if !is_spm_leaf {
-            1usize
-        } else {
-            2usize
-        };
-        let label = format!("swift-frontend -c (spm {})", spec.module_name);
-        type LeanStage1Out = (
-            u64,
-            u64,
-            SwiftAbiDigestResult,
-            Option<PathBuf>,
-            Vec<xcloom_core::diagnostics::CompilerDiagnostic>,
+    if n >= 60 || total_swift_bytes >= 600_000 {
+        return compile_spm_swift_lean_lpt(
+            &stage,
+            &objs_dir,
+            &fe_common_args,
+            &io_args,
+            prof,
+            publish_opt,
         );
-        let mut s1_out: Option<Result<LeanStage1Out>> = None;
-        let mut s2_out: Option<(SwiftFrontendBatchResult, u64)> = None;
-        std::thread::scope(|s| {
-            let h1 = s.spawn(|| {
-                let tw1 = Instant::now();
-                let s1_permit = budget.acquire_high(1);
-                let ew_ms = tw1.elapsed().as_millis() as u64;
-                let te1 = Instant::now();
-                let r = run_direct_tool_ctx_capture(
-                    sf_bin,
-                    &s1_args,
-                    Some(source_root),
-                    ctx,
-                    &format!("swift-frontend -emit-module (spm {})", spec.module_name),
-                );
-                drop(s1_permit);
-                let em_ms = te1.elapsed().as_millis() as u64;
-                let res = r.and_then(|out_txt| {
-                    let s1_diags = parse_spm_warns(&out_txt);
-                    counters.record_diagnostics(&s1_diags);
-                    let swift_objc_mm =
-                        write_swift_spm_objc_modulemap(&spec.module_name, &objc_dir, objc_hdr_dst)?;
-                    let (abi_res, _, _) = compute_swift_module_abi_digest(
-                        &spec.module_name,
-                        &mod_stage,
-                        swift_paths,
-                        is_debug_onone,
-                        enable_spm_testing,
-                        objc_hdr_dst.is_file().then_some(objc_hdr_dst),
-                    );
-                    if let Some(f) = pub_slot.lock().unwrap().take() {
-                        f(SpmInterfaceInfo {
-                            module_name: spec.module_name.clone(),
-                            swiftmodule_dir: Some(mod_stage.clone()),
-                            swiftmodule_digest: Some(abi_res.digest),
-                            abi_pruned: abi_res.is_abi_pruned,
-                            recompiled_this_build: true,
-                            public_headers_dir: spec.public_headers_dir.clone(),
-                            modulemap_path: swift_objc_mm.clone(),
-                            macro_plugins: published_macros.to_vec(),
-                            xcframeworks: published_xcframeworks.to_vec(),
-                            linker_frameworks: linker_frameworks.to_vec(),
-                            linker_libraries: linker_libraries.to_vec(),
-                            has_cxx,
-                        });
-                    }
-                    Ok((ew_ms, em_ms, abi_res, swift_objc_mm, s1_diags))
-                });
-                {
-                    let mut done = s1_done_gate.0.lock().unwrap();
-                    *done = true;
-                    s1_done_gate.1.notify_all();
-                }
-                res
-            });
-            let tcg = Instant::now();
-            let bres = run_swift_frontend_lpt_batches(
-                &SwiftFrontendBatchSpec {
-                    sf_bin,
-                    tool_label: &label,
-                    source_root,
-                    compile_cwd: source_root,
-                    all_inputs: &io_args,
-                    miss_indices: &all_idx,
-                    file_sizes: &file_sizes_by_idx,
-                    obj_args: &obj_args,
-                    obj_abs_paths: &swift_objs,
-                    rel_paths: &[],
-                    file_hashes: &[],
-                    d_args: &[],
-                    d_abs_paths: &[],
-                    sd_args: &[],
-                    sd_abs_paths: &[],
-                    appintents_protocols_arg: None,
-                    const_args: &[],
-                    const_abs_paths: &[],
-                    fe_common_args: &fe_common_args,
-                    max_workers: p_cores,
-                    default_tier: cg_tier,
-                    boost_large_singletons: true,
-                    emit_perfile_deps: false,
-                    pf_env: None,
-                    count_perfile_misses: false,
-                    s1_throttle: throttle_s2.then_some((&s1_done_gate, s1_cap)),
-                },
-                ctx,
-            );
-            s2_out = Some((bres, tcg.elapsed().as_millis() as u64));
-            s1_out = Some(h1.join().unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "swift-frontend -emit-module worker panicked (spm {})",
-                    spec.module_name
-                ))
-            }));
-        });
-        let (ew_ms, em_ms, abi_res, swift_objc_mm, s1_diags) = s1_out.unwrap()?;
-        let (bres, cg_ms) = s2_out.unwrap();
-        if !bres.ok {
-            return Err(bres.first_error.unwrap_or_else(|| {
-                anyhow::anyhow!("lean LPT swift-frontend -c failed for {}", spec.module_name)
-            }));
-        }
-        target_diagnostics.extend(s1_diags);
-        target_diagnostics.extend(bres.diagnostics);
-        if swift_objc_mm.is_some() {
-            swift_objc_modulemap_rel = Some("objc/module.modulemap".to_string());
-        }
-        has_swiftmodule = true;
-        swiftmodule_digest = Some(abi_res.digest);
-        swiftmodule_abi_pruned = abi_res.is_abi_pruned;
-        prof.emit_wait_ms = ew_ms;
-        prof.emit_ms = em_ms;
-        prof.codegen_wait_ms = bres.avg_wait_ms;
-        prof.codegen_ms = cg_ms;
-        prof.slots = bres.worker_n;
-        prof.mode = "lean-lpt-fe";
-    } else if pipeline_stage1 {
+    }
+
+    let pipeline_stage1 = !stage.req.is_spm_leaf && n >= 12;
+    let mut target_diagnostics: Vec<xcloom_core::diagnostics::CompilerDiagnostic> = Vec::new();
+    let published = if pipeline_stage1 {
         let tw1 = Instant::now();
-        let s1_permit = budget.acquire_high(1);
+        let s1_permit = stage.budget.acquire_high(1);
         prof.emit_wait_ms = tw1.elapsed().as_millis() as u64;
         let te1 = Instant::now();
-        let s1_input_args = if n > 64 {
-            let s1_rsp = out_dir.join("fe_s1.rsp");
-            write_swift_rsp_file(&s1_rsp, &io_args)?;
-            vec![format!("@{}", s1_rsp.display())]
-        } else {
-            io_args.clone()
-        };
-        let objc_hdr_str = objc_hdr_dst.display().to_string();
-        let s1_args = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
-            mod_dst,
-            abi_dst: Some(abi_dst),
-            objc_header_arg: Some(&objc_hdr_str),
-            force_enable_testing: false,
-            objc_header_before_skip_bodies: true,
-            fe_common: &fe_common_args,
-            input_args: &s1_input_args,
-        });
+        let s1_args = build_fe_emit_module_args(&stage, &fe_common_args, &io_args)?;
         let s1_res = run_direct_tool_ctx_capture(
             sf_bin,
             &s1_args,
-            Some(source_root),
-            ctx,
+            Some(stage.req.source_root),
+            stage.ctx,
             &format!("swift-frontend -emit-module (spm {})", spec.module_name),
         );
         drop(s1_permit);
         prof.emit_ms = te1.elapsed().as_millis() as u64;
-        let s1_out = s1_res?;
-        let s1_diags = parse_spm_warns(&s1_out);
-        counters.record_diagnostics(&s1_diags);
-        target_diagnostics.extend(s1_diags);
-
-        let swift_objc_mm =
-            write_swift_spm_objc_modulemap(&spec.module_name, &objc_dir, objc_hdr_dst)?;
-        if swift_objc_mm.is_some() {
-            swift_objc_modulemap_rel = Some("objc/module.modulemap".to_string());
-        }
-        let (abi_res, _, _) = compute_swift_module_abi_digest(
-            &spec.module_name,
-            &mod_stage,
-            swift_paths,
-            is_debug_onone,
-            enable_spm_testing,
-            objc_hdr_dst.is_file().then_some(objc_hdr_dst),
-        );
-        has_swiftmodule = true;
-        swiftmodule_digest = Some(abi_res.digest);
-        swiftmodule_abi_pruned = abi_res.is_abi_pruned;
-        if let Some(f) = publish_opt.take() {
-            f(SpmInterfaceInfo {
-                module_name: spec.module_name.clone(),
-                swiftmodule_dir: Some(mod_stage),
-                swiftmodule_digest: Some(abi_res.digest),
-                abi_pruned: abi_res.is_abi_pruned,
-                recompiled_this_build: true,
-                public_headers_dir: spec.public_headers_dir.clone(),
-                modulemap_path: swift_objc_mm,
-                macro_plugins: published_macros.to_vec(),
-                xcframeworks: published_xcframeworks.to_vec(),
-                linker_frameworks: linker_frameworks.to_vec(),
-                linker_libraries: linker_libraries.to_vec(),
-                has_cxx,
-            });
-        }
-
-        // Stage 2: single-frontend multi-threaded WMO `.o` codegen. Keep
-        // `priority_boost` targets (such as host-macro `swift-syntax` deps) at
-        // Tier 0 so macro archives never starve behind iOS leaf work.
-        let cg_tier = if priority_boost { 0usize } else { 2usize };
-        let tw = Instant::now();
-        let permit = budget.acquire_tier_up_to(cg_tier, min_slots, max_slots);
-        prof.codegen_wait_ms = tw.elapsed().as_millis() as u64;
-        let threads = permit.slots.min(n).max(1);
-        prof.slots = threads;
-        prof.mode = "fe-wmo-pipe";
-
-        let mut fe_args = vec!["-frontend".to_string(), "-c".to_string()];
-        if threads > 1 {
-            fe_args.push("-num-threads".to_string());
-            fe_args.push(threads.to_string());
-        }
-        fe_args.extend(fe_common_args);
-        if threads > 1 {
-            for (idx, sp) in swift_paths.iter().enumerate() {
-                let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-                let obj_p = objs_dir.join(format!("{idx:04}_{stem}.o"));
-                io_args.push("-o".to_string());
-                io_args.push(obj_p.display().to_string());
-                swift_objs.push(obj_p);
-            }
-        } else {
-            let single_obj = objs_dir.join(format!("{}.swift.o", spec.module_name));
-            io_args.push("-o".to_string());
-            io_args.push(single_obj.display().to_string());
-            swift_objs.push(single_obj);
-        }
-        if n > 64 {
-            let rsp_path = out_dir.join("fe_wmo.rsp");
-            write_swift_rsp_file(&rsp_path, &io_args)?;
-            fe_args.push(format!("@{}", rsp_path.display()));
-        } else {
-            fe_args.extend(io_args);
-        }
-
-        let tcg = Instant::now();
-        let res = run_direct_tool_ctx_capture(
-            sf_bin,
-            &fe_args,
-            Some(source_root),
-            ctx,
-            &format!("swift-frontend -c (spm {})", spec.module_name),
-        );
-        drop(permit);
-        prof.codegen_ms = tcg.elapsed().as_millis() as u64;
-        let fe_out = res?;
-        let fe_diags = parse_spm_warns(&fe_out);
-        counters.record_diagnostics(&fe_diags);
-        target_diagnostics.extend(fe_diags);
+        record_spm_tool_diags(&stage, &s1_res?, &mut target_diagnostics);
+        Some(finalize_spm_swiftmodule_and_publish(
+            &stage,
+            true,
+            publish_opt,
+        )?)
     } else {
-        let tier = if priority_boost || !is_spm_leaf {
+        None
+    };
+
+    let cg_tier = if pipeline_stage1 {
+        if stage.req.priority_boost {
             0usize
-        } else if n >= 48 {
-            1usize
         } else {
             2usize
-        };
-        let tw = Instant::now();
-        let permit = budget.acquire_tier_up_to(tier, min_slots, max_slots);
-        prof.codegen_wait_ms = tw.elapsed().as_millis() as u64;
-        let threads = permit.slots.min(n).max(1);
-        prof.slots = threads;
-        prof.mode = if threads > 1 { "fe-wmo-mt" } else { "fe-wmo" };
+        }
+    } else if stage.req.priority_boost || !stage.req.is_spm_leaf {
+        0usize
+    } else if n >= 48 {
+        1usize
+    } else {
+        2usize
+    };
+    let tw = Instant::now();
+    let permit = stage
+        .budget
+        .acquire_tier_up_to(cg_tier, min_slots, max_slots);
+    prof.codegen_wait_ms = tw.elapsed().as_millis() as u64;
+    let threads = permit.slots.min(n).max(1);
+    prof.slots = threads;
+    prof.mode = if pipeline_stage1 {
+        "fe-wmo-pipe"
+    } else if threads > 1 {
+        "fe-wmo-mt"
+    } else {
+        "fe-wmo"
+    };
 
-        let mut fe_args = vec![
-            "-frontend".to_string(),
-            "-c".to_string(),
+    let mut fe_args = vec!["-frontend".to_string(), "-c".to_string()];
+    if !pipeline_stage1 {
+        fe_args.extend([
             "-emit-module-path".to_string(),
-            mod_dst.display().to_string(),
+            stage.mod_dst.display().to_string(),
             "-emit-objc-header-path".to_string(),
-            objc_hdr_dst.display().to_string(),
+            stage.objc_hdr_dst.display().to_string(),
             "-emit-abi-descriptor-path".to_string(),
-            abi_dst.display().to_string(),
-        ];
-        if threads > 1 {
-            fe_args.push("-num-threads".to_string());
-            fe_args.push(threads.to_string());
-        }
-        fe_args.extend(fe_common_args);
-        if threads > 1 {
-            for (idx, sp) in swift_paths.iter().enumerate() {
-                let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-                let obj_p = objs_dir.join(format!("{idx:04}_{stem}.o"));
-                io_args.push("-o".to_string());
-                io_args.push(obj_p.display().to_string());
-                swift_objs.push(obj_p);
-            }
-        } else {
-            let single_obj = objs_dir.join(format!("{}.swift.o", spec.module_name));
-            io_args.push("-o".to_string());
-            io_args.push(single_obj.display().to_string());
-            swift_objs.push(single_obj);
-        }
-        if n > 64 {
-            let rsp_path = out_dir.join("fe_wmo.rsp");
-            write_swift_rsp_file(&rsp_path, &io_args)?;
-            fe_args.push(format!("@{}", rsp_path.display()));
-        } else {
-            fe_args.extend(io_args);
-        }
-
-        let tcg = Instant::now();
-        let res = run_direct_tool_ctx_capture(
-            sf_bin,
-            &fe_args,
-            Some(source_root),
-            ctx,
-            &format!("swift-frontend -c (spm {})", spec.module_name),
-        );
-        drop(permit);
-        prof.codegen_ms = tcg.elapsed().as_millis() as u64;
-        let fe_out = res?;
-        let fe_diags = parse_spm_warns(&fe_out);
-        counters.record_diagnostics(&fe_diags);
-        target_diagnostics.extend(fe_diags);
-
-        let swift_objc_mm =
-            write_swift_spm_objc_modulemap(&spec.module_name, &objc_dir, objc_hdr_dst)?;
-        if swift_objc_mm.is_some() {
-            swift_objc_modulemap_rel = Some("objc/module.modulemap".to_string());
-        }
-        let (abi_res, _, _) = compute_swift_module_abi_digest(
-            &spec.module_name,
-            &mod_stage,
-            swift_paths,
-            is_debug_onone,
-            enable_spm_testing,
-            objc_hdr_dst.is_file().then_some(objc_hdr_dst),
-        );
-        has_swiftmodule = true;
-        swiftmodule_digest = Some(abi_res.digest);
-        swiftmodule_abi_pruned = abi_res.is_abi_pruned;
-        if let Some(f) = publish_opt.take() {
-            f(SpmInterfaceInfo {
-                module_name: spec.module_name.clone(),
-                swiftmodule_dir: Some(mod_stage),
-                swiftmodule_digest: Some(abi_res.digest),
-                abi_pruned: abi_res.is_abi_pruned,
-                recompiled_this_build: true,
-                public_headers_dir: spec.public_headers_dir.clone(),
-                modulemap_path: swift_objc_mm,
-                macro_plugins: published_macros.to_vec(),
-                xcframeworks: published_xcframeworks.to_vec(),
-                linker_frameworks: linker_frameworks.to_vec(),
-                linker_libraries: linker_libraries.to_vec(),
-                has_cxx,
-            });
-        }
+            stage.abi_dst.display().to_string(),
+        ]);
+        append_module_doc_args(&stage, &mut fe_args, false, false);
     }
-    obj_files.extend(swift_objs);
+    if threads > 1 {
+        fe_args.push("-num-threads".to_string());
+        fe_args.push(threads.to_string());
+    }
+    fe_args.extend(fe_common_args);
+    let swift_objs =
+        append_fe_wmo_obj_and_rsp_args(&stage, &mut fe_args, &mut io_args, &objs_dir, threads)?;
 
-    Ok(SpmSwiftCompileResult {
-        obj_files,
-        has_swiftmodule,
-        swiftmodule_digest,
-        swiftmodule_abi_pruned,
-        swift_objc_modulemap_rel,
-        diagnostics: target_diagnostics,
-    })
+    let tcg = Instant::now();
+    let res = run_direct_tool_ctx_capture(
+        sf_bin,
+        &fe_args,
+        Some(stage.req.source_root),
+        stage.ctx,
+        &format!("swift-frontend -c (spm {})", spec.module_name),
+    );
+    drop(permit);
+    prof.codegen_ms = tcg.elapsed().as_millis() as u64;
+    record_spm_tool_diags(&stage, &res?, &mut target_diagnostics);
+
+    let published = match published {
+        Some(p) => p,
+        None => finalize_spm_swiftmodule_and_publish(&stage, true, publish_opt)?,
+    };
+
+    Ok(spm_swift_compile_result(
+        swift_objs,
+        published,
+        target_diagnostics,
+    ))
 }
 
 pub(super) fn compile_spm_swift_multi_file_wmo<F>(
@@ -798,52 +851,25 @@ pub(super) fn compile_spm_swift_multi_file_wmo<F>(
 where
     F: FnOnce(SpmInterfaceInfo) + Send,
 {
-    let SpmSwiftStageCtx {
-        req,
-        ctx,
-        budget,
-        out_dir,
-        mod_stage,
-        objc_dir,
-        mod_dst,
-        objc_hdr_dst,
-        has_cxx,
-        published_macros,
-        published_xcframeworks,
-        linker_frameworks,
-        linker_libraries,
-        swift_paths,
-        vfs_overlay_path,
-        common_args,
-        prepared_explicit,
-        ..
-    } = stage;
-    let SpmSingleTargetSpec {
-        spec,
-        source_root,
-        is_debug,
-        tuning,
-        is_spm_leaf,
-        ..
-    } = *req;
-    let tc = ctx.tc;
-    let counters = ctx.counters;
-    let parse_spm_warns =
-        |raw: &str| parse_direct_compiler_warnings(raw, source_root, Some(&spec.package_root));
-    let mut obj_files: Vec<PathBuf> = Vec::new();
-    let swiftmodule_abi_pruned = false;
-    let mut swift_objc_modulemap_rel: Option<String> = None;
-    let mut target_diagnostics: Vec<xcloom_core::diagnostics::CompilerDiagnostic> = Vec::new();
-
-    // Multi-file WMO (2+ Swift inputs): emit per-file `.o` objects via
-    // `-whole-module-optimization -num-threads <N> -output-file-map` so
-    // `swift-driver` emits one `-o` per input (required when `-index-store-path`
-    // is set) and parallelizes LLVM codegen across `CoreBudget` threads.
-    let objs_dir = out_dir.join("objs");
+    let spec = stage.req.spec;
+    let objs_dir = stage.out_dir.join("objs");
     fs::create_dir_all(&objs_dir)?;
-    let mut swift_objs = Vec::with_capacity(swift_paths.len());
+    let mut swift_objs = Vec::with_capacity(stage.swift_paths.len());
+    let mut const_values_files: Vec<PathBuf> = Vec::new();
     let mut ofm = serde_json::Map::new();
-    for (idx, sp) in swift_paths.iter().enumerate() {
+    if stage.appintents_protocols_path.is_some() {
+        let consts_dir = stage.out_dir.join("consts");
+        fs::create_dir_all(&consts_dir)?;
+        let cv_path = consts_dir.join(format!("{}-primary.swiftconstvalues", spec.module_name));
+        let mut root_entry = serde_json::Map::new();
+        root_entry.insert(
+            "const-values".into(),
+            serde_json::Value::String(cv_path.display().to_string()),
+        );
+        ofm.insert(String::new(), serde_json::Value::Object(root_entry));
+        const_values_files.push(cv_path);
+    }
+    for (idx, sp) in stage.swift_paths.iter().enumerate() {
         let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
         let obj_p = objs_dir.join(format!("{idx:04}_{stem}.o"));
         let mut entry = serde_json::Map::new();
@@ -851,7 +877,7 @@ where
             "object".into(),
             serde_json::Value::String(obj_p.display().to_string()),
         );
-        if tuning.swift_lto.is_enabled() {
+        if stage.req.tuning.swift_lto.is_enabled() {
             entry.insert(
                 "llvm-bc".into(),
                 serde_json::Value::String(obj_p.display().to_string()),
@@ -860,12 +886,12 @@ where
         ofm.insert(sp.display().to_string(), serde_json::Value::Object(entry));
         swift_objs.push(obj_p);
     }
-    let ofm_path = out_dir.join("ofm.json");
+    let ofm_path = stage.out_dir.join("ofm.json");
     fs::write(
         &ofm_path,
         serde_json::to_string(&serde_json::Value::Object(ofm))?,
     )?;
-    let n = swift_paths.len();
+    let n = stage.swift_paths.len();
     let p_cores = perf_core_jobs();
     let (min_slots, max_slots) = if n >= 60 {
         ((p_cores / 2).clamp(4, 12), p_cores.min(n))
@@ -875,98 +901,62 @@ where
         (1, 4usize.min(p_cores).min(n))
     };
     let tw = Instant::now();
-    let permit = if !is_spm_leaf {
-        budget.acquire_tier_up_to(0, min_slots, max_slots)
+    let permit = if !stage.req.is_spm_leaf {
+        stage.budget.acquire_tier_up_to(0, min_slots, max_slots)
     } else if n >= 60 {
-        budget.acquire_medium_up_to(min_slots, max_slots)
+        stage.budget.acquire_medium_up_to(min_slots, max_slots)
     } else {
-        budget.acquire_tier_up_to(2, min_slots, max_slots)
+        stage.budget.acquire_tier_up_to(2, min_slots, max_slots)
     };
     prof.codegen_wait_ms = tw.elapsed().as_millis() as u64;
     prof.slots = permit.slots;
     prof.mode = "mt-wmo";
-    let mut args = vec![
+    let mut wmo_args = vec![
         "-c".to_string(),
         "-whole-module-optimization".to_string(),
         "-num-threads".to_string(),
         permit.slots.max(1).to_string(),
         "-emit-module".to_string(),
         "-emit-module-path".to_string(),
-        mod_dst.display().to_string(),
+        stage.mod_dst.display().to_string(),
         "-emit-objc-header".to_string(),
         "-emit-objc-header-path".to_string(),
-        objc_hdr_dst.display().to_string(),
+        stage.objc_hdr_dst.display().to_string(),
         "-output-file-map".to_string(),
         ofm_path.display().to_string(),
     ];
-    if is_debug {
-        args.push("-Xfrontend".into());
-        args.push("-dwarf-version=5".into());
+    if let Some(ref proto_path) = stage.appintents_protocols_path {
+        wmo_args.push("-emit-const-values".to_string());
+        wmo_args.push("-Xfrontend".to_string());
+        wmo_args.push("-const-gather-protocols-file".to_string());
+        wmo_args.push("-Xfrontend".to_string());
+        wmo_args.push(proto_path.display().to_string());
     }
-    args.extend(common_args);
-    for sp in swift_paths {
-        args.push(sp.display().to_string());
-    }
-    let mut final_args = if let Some(prep) = prepared_explicit {
-        plan_dynamic_swift_argv_for_prepared(ToolKind::Swiftc, args, prep)
-    } else {
-        args
-    };
-    if let Some(isp) = ctx.index_store_path
-        && !final_args.iter().any(|a| a == "-index-store-path")
-    {
-        final_args.push("-index-store-path".into());
-        final_args.push(isp.display().to_string());
-    }
-    append_vfsoverlay_args(&mut final_args, vfs_overlay_path);
+    append_module_doc_args(&stage, &mut wmo_args, true, true);
+    let final_args = finalize_swiftc_wmo_args(&stage, wmo_args);
     let tcg = Instant::now();
     let res = run_direct_tool_ctx_capture(
-        &tc.swiftc_bin,
+        &stage.ctx.tc.swiftc_bin,
         &final_args,
-        Some(source_root),
-        ctx,
+        Some(stage.req.source_root),
+        stage.ctx,
         &format!("swiftc -wmo (spm {})", spec.module_name),
     );
     drop(permit);
     prof.codegen_ms = tcg.elapsed().as_millis() as u64;
-    let wmo_out = res?;
-    let wmo_diags = parse_spm_warns(&wmo_out);
-    counters.record_diagnostics(&wmo_diags);
-    target_diagnostics.extend(wmo_diags);
-    let swift_objc_mm = write_swift_spm_objc_modulemap(&spec.module_name, &objc_dir, objc_hdr_dst)?;
-    if swift_objc_mm.is_some() {
-        swift_objc_modulemap_rel = Some("objc/module.modulemap".to_string());
-    }
-    let has_swiftmodule = true;
-    let mut sh = Sha256::new();
-    hash_swiftmodule_dir(&mut sh, &spec.module_name, &mod_stage);
-    let sm_dig: [u8; 32] = sh.finalize().into();
-    let swiftmodule_digest = Some(sm_dig);
-    if let Some(f) = publish_opt.take() {
-        f(SpmInterfaceInfo {
-            module_name: spec.module_name.clone(),
-            swiftmodule_dir: Some(mod_stage),
-            swiftmodule_digest: Some(sm_dig),
-            abi_pruned: false,
-            recompiled_this_build: true,
-            public_headers_dir: spec.public_headers_dir.clone(),
-            modulemap_path: swift_objc_mm,
-            macro_plugins: published_macros.to_vec(),
-            xcframeworks: published_xcframeworks.to_vec(),
-            linker_frameworks: linker_frameworks.to_vec(),
-            linker_libraries: linker_libraries.to_vec(),
-            has_cxx,
-        });
-    }
-    obj_files.extend(swift_objs);
+    let mut target_diagnostics = Vec::new();
+    record_spm_tool_diags(&stage, &res?, &mut target_diagnostics);
+    let published = finalize_spm_swiftmodule_and_publish(&stage, false, publish_opt)?;
 
+    let compiled_swift_sources = if const_values_files.is_empty() {
+        Vec::new()
+    } else {
+        stage.swift_paths.to_vec()
+    };
     Ok(SpmSwiftCompileResult {
-        obj_files,
-        has_swiftmodule,
-        swiftmodule_digest,
-        swiftmodule_abi_pruned,
-        swift_objc_modulemap_rel,
-        diagnostics: target_diagnostics,
+        const_values_files,
+        compiled_swift_sources,
+        ..spm_swift_compile_result(swift_objs, published, target_diagnostics)
     })
 }
 
@@ -978,129 +968,45 @@ pub(super) fn compile_spm_swift_single_file_wmo<F>(
 where
     F: FnOnce(SpmInterfaceInfo) + Send,
 {
-    let SpmSwiftStageCtx {
-        req,
-        ctx,
-        budget,
-        out_dir,
-        mod_stage,
-        objc_dir,
-        mod_dst,
-        objc_hdr_dst,
-        has_cxx,
-        published_macros,
-        published_xcframeworks,
-        linker_frameworks,
-        linker_libraries,
-        swift_paths,
-        vfs_overlay_path,
-        common_args,
-        prepared_explicit,
-        ..
-    } = stage;
-    let SpmSingleTargetSpec {
-        spec,
-        source_root,
-        is_debug,
-        ..
-    } = *req;
-    let tc = ctx.tc;
-    let counters = ctx.counters;
-    let parse_spm_warns =
-        |raw: &str| parse_direct_compiler_warnings(raw, source_root, Some(&spec.package_root));
-    let mut obj_files: Vec<PathBuf> = Vec::new();
-    let swiftmodule_abi_pruned = false;
-    let mut swift_objc_modulemap_rel: Option<String> = None;
-    let mut target_diagnostics: Vec<xcloom_core::diagnostics::CompilerDiagnostic> = Vec::new();
-
-    // Single-file SwiftPM targets: fast single-shot `-c -emit-module -wmo -o`.
-    debug_assert!(swift_paths.len() <= 1);
+    debug_assert!(stage.swift_paths.len() <= 1);
+    let spec = stage.req.spec;
     prof.mode = "small-wmo";
     prof.slots = 1;
-    let swift_obj = out_dir.join(format!("{}.swift.o", spec.module_name));
-    let mut args = vec![
+    let swift_obj = stage.out_dir.join(format!("{}.swift.o", spec.module_name));
+    let mut base_args = vec![
         "-c".to_string(),
         "-whole-module-optimization".to_string(),
         "-emit-module".to_string(),
         "-emit-module-path".to_string(),
-        mod_dst.display().to_string(),
+        stage.mod_dst.display().to_string(),
         "-emit-objc-header".to_string(),
         "-emit-objc-header-path".to_string(),
-        objc_hdr_dst.display().to_string(),
+        stage.objc_hdr_dst.display().to_string(),
         "-o".to_string(),
         swift_obj.display().to_string(),
     ];
-    if is_debug {
-        args.push("-Xfrontend".into());
-        args.push("-dwarf-version=5".into());
-    }
-    args.extend(common_args);
-    for sp in swift_paths {
-        args.push(sp.display().to_string());
-    }
-    let mut final_args = if let Some(prep) = prepared_explicit {
-        plan_dynamic_swift_argv_for_prepared(ToolKind::Swiftc, args, prep)
-    } else {
-        args
-    };
-    if let Some(isp) = ctx.index_store_path
-        && !final_args.iter().any(|a| a == "-index-store-path")
-    {
-        final_args.push("-index-store-path".into());
-        final_args.push(isp.display().to_string());
-    }
-    append_vfsoverlay_args(&mut final_args, vfs_overlay_path);
-    let small_out = {
-        let tw = Instant::now();
-        let _permit = budget.acquire_high(1);
-        prof.codegen_wait_ms = tw.elapsed().as_millis() as u64;
-        let tcg = Instant::now();
-        let out = run_direct_tool_ctx_capture(
-            &tc.swiftc_bin,
-            &final_args,
-            Some(source_root),
-            ctx,
-            &format!("swiftc (spm {})", spec.module_name),
-        )?;
-        prof.codegen_ms = tcg.elapsed().as_millis() as u64;
-        out
-    };
-    let small_diags = parse_spm_warns(&small_out);
-    counters.record_diagnostics(&small_diags);
-    target_diagnostics.extend(small_diags);
-    let swift_objc_mm = write_swift_spm_objc_modulemap(&spec.module_name, &objc_dir, objc_hdr_dst)?;
-    if swift_objc_mm.is_some() {
-        swift_objc_modulemap_rel = Some("objc/module.modulemap".to_string());
-    }
-    let has_swiftmodule = true;
-    let mut sh = Sha256::new();
-    hash_swiftmodule_dir(&mut sh, &spec.module_name, &mod_stage);
-    let sm_dig: [u8; 32] = sh.finalize().into();
-    let swiftmodule_digest = Some(sm_dig);
-    if let Some(f) = publish_opt.take() {
-        f(SpmInterfaceInfo {
-            module_name: spec.module_name.clone(),
-            swiftmodule_dir: Some(mod_stage),
-            swiftmodule_digest: Some(sm_dig),
-            abi_pruned: false,
-            recompiled_this_build: true,
-            public_headers_dir: spec.public_headers_dir.clone(),
-            modulemap_path: swift_objc_mm,
-            macro_plugins: published_macros.to_vec(),
-            xcframeworks: published_xcframeworks.to_vec(),
-            linker_frameworks: linker_frameworks.to_vec(),
-            linker_libraries: linker_libraries.to_vec(),
-            has_cxx,
-        });
-    }
-    obj_files.push(swift_obj);
+    append_module_doc_args(&stage, &mut base_args, true, true);
+    let final_args = finalize_swiftc_wmo_args(&stage, base_args);
+    let tw = Instant::now();
+    let permit = stage.budget.acquire_high(1);
+    prof.codegen_wait_ms = tw.elapsed().as_millis() as u64;
+    let tcg = Instant::now();
+    let res = run_direct_tool_ctx_capture(
+        &stage.ctx.tc.swiftc_bin,
+        &final_args,
+        Some(stage.req.source_root),
+        stage.ctx,
+        &format!("swiftc (spm {})", spec.module_name),
+    );
+    drop(permit);
+    prof.codegen_ms = tcg.elapsed().as_millis() as u64;
+    let mut target_diagnostics = Vec::new();
+    record_spm_tool_diags(&stage, &res?, &mut target_diagnostics);
+    let published = finalize_spm_swiftmodule_and_publish(&stage, false, publish_opt)?;
 
-    Ok(SpmSwiftCompileResult {
-        obj_files,
-        has_swiftmodule,
-        swiftmodule_digest,
-        swiftmodule_abi_pruned,
-        swift_objc_modulemap_rel,
-        diagnostics: target_diagnostics,
-    })
+    Ok(spm_swift_compile_result(
+        vec![swift_obj],
+        published,
+        target_diagnostics,
+    ))
 }

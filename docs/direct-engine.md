@@ -34,6 +34,12 @@ content-addressed store backed by APFS `clonefile(2)`.
   XCLoom, an `xcodebuild` fallback attaches local XCLoom CAS when enabled, and future engine work
   minimizes fallback scope to the smallest unsupported boundary.
 
+### Xcode JSON projects
+
+Xcode 27 can store a project in `project.xcproj` inside the usual `.xcodeproj` directory. For a trusted local build on macOS, use `--engine auto` and an Xcode version that can read the project. XCLoom delegates the build to `xcodebuild` when the project graph includes a JSON manifest. Forced Direct cannot read this format. Warm slots cannot check its paths for relocation.
+
+Both the strict source scanner and the hosted ephemeral VM scanner reject `project.xcproj` anywhere in a scanned tree. They require path confinement checks that currently cover legacy projects only. A discovery or dry-run result does not grant permission to execute a build.
+
 ## Usage
 
 On macOS, `--engine` (or `XCLOOM_BUILD_ENGINE`) defaults to `auto` for local Debug `build`, `run`,
@@ -143,7 +149,7 @@ Layer 1 handles standard and advanced Apple build inputs natively inside `crates
   standard `Debug` builds on library schemes.
 - **SwiftPM manifest resolution, dynamic libraries, resources, and module visibility
   (`spm_graph/dump_package.rs`, `spm_graph/sources.rs`, `spm_graph/plugins.rs`,
-  `spm_graph/resolve.rs`, `spm_build/dynamic_fw.rs`, `spm_target/mod.rs`,
+  `spm_graph/resolve/`, `spm_build/dynamic_fw.rs`, `spm_target/mod.rs`,
   `direct_macos/spm_build/plan.rs`)**: versioned `Package@swift-<ver>.swift` manifest selection
   follows SwiftPM precedence (exact `<M>.<m>.<p>`, `<M>.<m>`, or `<M>` first, then the highest
   versioned manifest with filename tag `<= current` whose declared `swift-tools-version` exceeds
@@ -162,7 +168,8 @@ Layer 1 handles standard and advanced Apple build inputs natively inside `crates
   frameworks into host iOS and watchOS container apps (lipoed across slices on multi-arch watchOS
   device builds), embed only `Embed Frameworks`-listed products into `.appex` extensions (adding
   `@executable_path/../../Frameworks` when `LD_RUNPATH_SEARCH_PATHS` is unset), and fail closed
-  with `DirectUnsupportedError` on macOS pending `Versions/A/` versioned framework layout. Legacy
+  with `DirectUnsupportedError` on macOS pending `Versions/A/` versioned framework layout. Preflight checks reachable
+  explicit and promoted products before compilation. Legacy
   SwiftPM `nameForTargetDependencyResolutionOnly` package aliases map to their URL checkout
   identities during both preflight and graph loading. Binary targets reached only from a SwiftPM
   build-tool plugin resolve host macOS executables from confined, non-symlink
@@ -192,6 +199,14 @@ Layer 1 handles standard and advanced Apple build inputs natively inside `crates
   extensions build against `WatchSimulator.sdk` on `ios-simulator` builds (in addition to
   `WatchOS.sdk` on device builds), embed under `Watch/<WatchApp>.app`, and compile watchOS app
   icons into `Assets.car` without emitting loose iOS `AppIcon*.png` files.
+- Direct checks declared files and folders in Copy Bundle Resources before reusing a staged
+  product. Removing an input fails the build even when the old output still exists. Restore
+  the input or remove its build phase entry. A setup script that creates a required file
+  must run before the resource phase. The main app's incremental state records the destinations
+  of copied resources. When a file leaves the target, the next build removes its previous
+  copy before linking and running resource scripts. It keeps destinations still in use and
+  does not recursively remove folders. Older build state has no list of copied files, so
+  use a fresh build directory if a resource was removed before the first build that records it.
 - **CocoaPods workspaces (`direct_macos/cocoapods.rs`, `xcloom-core/src/pbxproj_cocoapods.rs`)**:
   parses `Pods/Pods.xcodeproj` and hashes `Pods/Manifest.lock` plus `Pods/**/*.xcconfig` into a
   worktree-independent state digest, executes standard `[CP]` boilerplate script phases natively,
@@ -211,7 +226,7 @@ Layer 1 handles standard and advanced Apple build inputs natively inside `crates
 - **Custom build rules and legacy targets (`extra_compilers.rs`, `pbxproj_build/rules.rs`)**: runs
   custom `PBXBuildRule` scripts matching source file patterns and `PBXLegacyTarget` external build
   dependencies on trusted builds (`allow_run_scripts == true`), with outputs cached by input digest.
-- **Dependency product types (`direct_macos/non_app.rs`, `direct_macos/bundle.rs`)**: supports
+- **Dependency product types (`direct_macos/non_app/`, `direct_macos/bundle/`)**: supports
   frameworks, static/dynamic libraries, classic and ExtensionKit `.appex` extensions,
   `messages-sticker-pack`, `com.apple.product-type.application.watchapp2`,
   `com.apple.product-type.watchkit2-extension`, App Clips
@@ -421,7 +436,7 @@ that carries it is delegated, and an explicit `--engine direct` fails naming it.
   `/Localized: ` `membershipExceptions` resolve matching `<lang>.lproj/<leaf>` entries for both
   owned exclusions and inverse inclusions.
 
-- **SwiftPM Interface Builder compilation (`direct_macos/resources.rs`,
+- **SwiftPM Interface Builder compilation (`direct_macos/resources/`,
   `direct_macos/spm_target/resources.rs`, `direct_macos/spm_tests_build.rs`,
   `spm_graph/sources.rs`)**: processed `.xib` and `.storyboard` files inside SwiftPM library,
   executable, and standalone `.testTarget` targets (both unlocalized and `.lproj` localized,
@@ -450,6 +465,19 @@ that carries it is delegated, and an explicit `--engine direct` fails naming it.
   `SchemeUse` fail closed to `xcodebuild`. Zero-trust PR auditing also rejects deprecated
   `prebuildScripts`/`postbuildScripts` aliases, `legacy` targets, and
   `aggregateTargets.<name>.buildScripts`.
+
+- **Simulator signing** (`[simulator-signature-entitlement]`). Xcode places
+  `com.apple.security.hardened-process` and
+  `com.apple.security.hardened-process.checked-allocations` in the simulator
+  code signature even when their value is false. A Mach-O entitlement section
+  alone cannot preserve that signature. If an iOS app or extension declares
+  either key, `auto` uses xcodebuild for the whole build. Forced Direct fails.
+  The same rule applies when the declared file is missing or fails to parse.
+  XcodeGen can supply the properties inline before generating the file.
+  The simulator uses the resolved `DEVELOPMENT_TEAM` build setting for
+  `$(TeamIdentifierPrefix)`. If the setting is empty, this prefix stays
+  empty even when the project records a team in `TargetAttributes`.
+  The application identifier still uses the simulator signing team.
 
 - **Xcode specification drift (`[xcode-spec-drift]`, `product_spec/live.rs`)**: which compiler,
   linker, asset-catalog and Metal settings a target may set comes from a table generated from one
@@ -532,7 +560,7 @@ that carries it is delegated, and an explicit `--engine direct` fails naming it.
   (`xcworkspace`, `xcconfig`, `xcodegen`, `xcscheme`, `bsp`, `pbxproj_build`) and `xcloom-worker`
   (`zero_trust`, `scheme_discovery`) enforce the same `read_bounded_regular_bytes` contract (no
   leaf symlinks; non-regular files and FIFOs fail closed).
-- **Incompatible `.xcframework` slices (`xcframework.rs`, `preflight.rs`, `spm_graph/resolve.rs`)**:
+- **Incompatible `.xcframework` slices (`xcframework.rs`, `direct_macos/preflight/`, `spm_graph/resolve/`)**:
   every `.xcframework` linked directly by a reachable target or by a reachable SwiftPM binary
   target has its `Info.plist` read through `read_bounded_regular_bytes` (2 MiB cap, confined to
   the `.xcframework` root; symlinks, FIFOs, and non-regular files fail closed) and checked for a
@@ -556,7 +584,13 @@ that carries it is delegated, and an explicit `--engine direct` fails naming it.
   (both `.xcscheme` inline lists and `.xctestplan` array or `{"suites": [...]}` forms), and
   `TestAction`/`LaunchAction` environment variables and launch arguments (with safe build-setting
   macro expansion from `targetForVariableExpansion` or `<MacroExpansion>`, never reading ambient
-  host environment variables) are executed natively by the Direct engine. Features outside that
+  host environment variables) are executed natively by the Direct engine. When a shared scheme
+  enables no tests or names a test target that Direct cannot resolve, `--engine auto` lets Xcode
+  interpret the scheme. A product name alone cannot identify a test target after the original
+  target was deleted. Xcode resolves those aliases. A shared scheme with all tests disabled
+  also suppresses UI host preinstallation. Projects without a shared scheme retain implicit
+  target discovery. An explicit empty XcodeGen test target list cannot authorize a Direct run.
+  Features outside that
   modeled subset fail closed: multi-configuration `.xctestplan` fan-out, missing/malformed/escaping
   or oversized (`MAX_XCTESTPLAN_BYTES`) `.xctestplan` files, non-`.xcodeproj` SwiftPM targets referenced inside an
   `.xctestplan`, unresolved `$(VAR)`/`${VAR}` macros, unbalanced quoting or NUL bytes in launch
@@ -592,6 +626,13 @@ A direct build receipt (the record that lets an unchanged rebuild skip all work)
 file the guard read, or the shared scheme path that did not exist, so editing or adding the scheme
 runs the guard again. Its key includes whether the run was a build or an archive.
 
+Direct checks local file identity, size, modification time, Unix change time and mode before
+reusing a receipt or a stored digest. An in-place edit that restores the old modification time
+can still change the change time. Recent files retain the two-second content check across
+builds. The local digest index is rebuilt when its format changes. Worktree-specific metadata
+stays out of portable content keys. When a linked executable loses its execute bits, Direct
+restores it from the link cache or links it again.
+
 ### Phase Timings, Always-Run Scripts, and Build Receipt Skip Reasons
 
 Local Direct Engine JSON reports (`build --local --json`, `archive --local --engine direct`)
@@ -615,6 +656,12 @@ break wall-clock build time (`total_seconds`) into non-overlapping additive mill
   `export_seconds`) stay in their top-level report fields rather than `phase_timings_ms`; only the
   non-overlapped portions executed within the build wall clock are subtracted when computing
   `pipeline_ms` and `unattributed_ms`.
+
+Direct build and archive reports set `receipt_hit` to `true` when validation reuses the
+existing product. The report keeps its compiler diagnostics. No action cache lookup occurs, so
+`cas_hits`, `cas_misses`, cached target counts and saved compile time are zero, and
+`cache_hit_rate` is `null`. Count receipt hits separately when aggregating builds. A missing
+`receipt_hit` in an older report means the result is unknown.
 
 When one or more uncacheable or `alwaysOutOfDate` `PBXShellScriptBuildPhase` entries run during a
 build, the report includes `always_run_scripts` (`count`, `total_ms`, `names`, and per-phase
@@ -716,6 +763,16 @@ For `xcloom test --local --engine direct` (and `--engine auto` for eligible `.xc
   `-lXCTestSwiftSupport`, `-framework Testing`, `-external-plugin-path` for `libTestingMacros.dylib`,
   and optional `-bundle_loader <HostAppBinary>` when `TEST_HOST` is set), supporting both
   `XCTestCase` and Swift Testing `@Test` / `#expect` on `macosx` and `iphonesimulator`.
+- For iOS Simulator tests, `auto` delegates to `xcodebuild` when a dynamic SwiftPM
+  framework or a target folded into it imports `XCTest` or `Testing`. The framework
+  link needs developer libraries that Direct supplies only to the test bundle.
+  This includes imports guarded by `canImport`. Static libraries linked into the test
+  bundle do not require this fallback.
+- For test dependencies, `-enable-testing` also applies to checked-out Swift packages so
+  `@testable import` works across package boundaries. The default is on in Debug and off
+  in Release. Explicit `SWIFT_ENABLE_TESTABILITY` takes precedence over `ENABLE_TESTABILITY`.
+  A test host applies the same setting to its embedded frameworks as the test bundle.
+  Ordinary app builds keep this flag local to the project's own packages.
 - Resolves `TEST_HOST` host apps in multiplatform projects with shared `PRODUCT_NAME` values
   (such as macOS and iOS apps that both emit `<App>.app`) in four steps: `TargetAttributes`
   `TestTargetID` (namespaced across `.xcworkspace` and subproject merges, dropping stale IDs),
@@ -740,6 +797,8 @@ For `xcloom test --local --engine direct` (and `--engine auto` for eligible `.xc
   `DYLD_INSERT_LIBRARIES` and structured status-file capture (`host_launch: "launch"`), returns
   structured JSON (`passed`, `failed`, `executed`, `duration_seconds`, `engine: "direct"`,
   `host_launch`, `failures`), and shuts down any simulator it booted before exiting.
+  Hosted XCTest starts on the main run loop after the launch callback returns.
+  This leaves the main dispatch queue free to deliver callbacks while XCTest waits.
 
 For physical `--platform ios` (`iphoneos` `arm64`) direct builds:
 - Resolves credentials from explicit `--p12` / `--cert` + `--key` flags or from the team-partitioned
@@ -781,7 +840,7 @@ For physical `--platform ios` (`iphoneos` `arm64`) direct builds:
   file SHA-256 and converted into the same `PbxValue` AST.
 - **Mature parsing crates (`xcloom-core`, `xcloom-direct`, `xcloom-sign`, `xcloom-pack`, `xcloom-cas`)**: Swift source inspection (imports, `#if` conditionals, and ABI-erased surface extraction) uses `tree-sitter-swift` CST parsing via `xcloom_core::swift_syntax`; thin/FAT Mach-O, static archive, and load-command parsing uses `object` via `xcloom_core::macho`; XcodeGen `project.yml` parsing uses pure-Rust `serde-saphyr` (`forbid(unsafe)` with depth/alias budgets); ZIP I/O uses `zip`; S3 SigV4 signing and retries use `aws-sigv4` and `backon`; and ASN.1 DER / X.509 / CMS / RFC 3161 signing and verification use `der`, `x509-cert`, and `cms`.
 
-### 2. Explicit Module Builds and Scan-Graph Cache (`explicit_modules.rs`, `explicit_scan_cache.rs`)
+### 2. Explicit Module Builds and Scan-Graph Cache (`explicit_modules/`, `explicit_scan_cache.rs`)
 
 Explicit modules are experimental and off by default: builds use the shared implicit module cache
 with async SDK `.pcm` prewarming, because per-target `-scan-dependencies` and per-module
@@ -810,15 +869,15 @@ with explicit content-addressed module graphs:
 Build JSON reports `explicit_module_hits`, `explicit_module_misses`, `explicit_scan_cache_hits`,
 and `explicit_module_fallback`.
 
-### 3. Per-File `.o` CAS, Swift ABI Boundary Pruning, and Mergeable Linking (`perfile_cas.rs`, `swift_abi.rs`, `link.rs`)
+### 3. Per-File `.o` CAS, Swift ABI Boundary Pruning, and Mergeable Linking (`perfile_cas/`, `swift_abi.rs`, `link.rs`)
 
-- **C / ObjC / C++ per-file `.o` CAS (`perfile_cas.rs`, `depcache.rs`)**: consumes `clang -MD -MF`
+- **C / ObjC / C++ per-file `.o` CAS (`perfile_cas/`, `depcache.rs`)**: consumes `clang -MD -MF`
   dependency files normalized with worktree-independent tokens (`@src/`, `@repo/`, `@direct-build/`,
   `@cas/`, `@spm-checkouts/`, `@spm-artifacts/`), including Swift-generated `<Module>-Swift.h`
   headers and normalized search-dir order. Editing an unrelated header leaves unaffected translation
   units cached across worktrees, while editing an included header or referenced Swift API forces a
   recompile.
-- **Two-tier Swift per-file `.o` CAS (`perfile_cas.rs`, `spm_target/swift_two_pass.rs`)**: enabled
+- **Two-tier Swift per-file `.o` CAS (`perfile_cas/`, `spm_target/swift_two_pass.rs`)**: enabled
   by default (opt out via `XCLOOM_DIRECT_PERFILE_CAS=off`) and keyed on normalized flags, source
   digest, `.d` external header/modulemap deps, and intra-module declarations. Local SwiftPM
   per-file `.o` keys (`xcloom-spm-pf-env-v5`) also hash `enable_spm_hot_ready`,
@@ -858,7 +917,10 @@ Build JSON reports `abi_pruned_targets`, `perfile_o_hits`, and `perfile_o_misses
    link key hashes repo-relative paths (`display_rel`), sorted file digests, normalized compiler
    flags, dependency `.swiftmodule` or ABI digests, and the toolchain domain. Worktree roots are
    remapped with `-fdebug-prefix-map` for Clang inputs and normalized repo-relative key paths for
-   Swift inputs.
+   Swift inputs. A cached Swift object can still carry the source directory of the
+   worktree that compiled it. In a Debug executable, `xcrun nm -ap` shows these
+   directories in the `SO` records. When checking a source location in LLDB, verify
+   that it belongs to the revision under test. Match a dSYM to the executable by UUID.
 2. **Full-action CAS with APFS `clonefile(2)`**:
    - Resource compilers (`actool`, `ibtool`, `metal`, `momc`, `mapc`, `intentbuilderc`, `coremlc`,
      `scntool`, `xcstringstool`), `lipo -create`, and parallel `dsymutil` are cached per input
@@ -892,8 +954,9 @@ Build JSON reports `abi_pruned_targets`, `perfile_o_hits`, and `perfile_o_misses
      `SWIFT_UPCOMING_FEATURE_*` build settings directly into `swiftc` flags.
    - Multi-file Debug targets maintain `<derived-data>/<repo_id>/direct-build/targets/<platform>/<Module>/swift-inc/`
      with `<8-hex-path-sha256>_<stem>.o` and `.swiftdeps` filenames, stale artifact pruning,
-     `-file-prefix-map` / `-debug-prefix-map` remapping, and a two-second `mtime` re-hash guard in
-     `StatHashCache`. Imported `.swiftmodule` files and C modulemaps are materialized into
+     and a two-second `mtime` re-hash guard in `StatHashCache`. Direct uses
+     `-file-compilation-dir` for Swift to keep the Clang importer's module cache reusable.
+     Imported `.swiftmodule` files and C modulemaps are materialized into
      content-addressed `inc-deps/<hash>/` and `inc-mm/<hash>/` directories so `master.priors`
      replays across CAS-cloned worktrees.
 4. **Incremental `.app` assembly, global CAS, and fast signing**:
@@ -940,7 +1003,7 @@ Build JSON reports `abi_pruned_targets`, `perfile_o_hits`, and `perfile_o_misses
      single engine switch via `MacosDirectBuildOptions::dev_layout = DevLayout::TwoLayer`, with
      `preview` wiring `resolve_dev_layout_from_env` for `XCLOOM_TWO_LAYER_DEV=1` and forwarding
      `--no-runtime`) splits eligible Debug `iphoneos` apps into a thin C launcher stub
-     (`crates/xcloom-sim/runtime/xcloom_two_layer_stub.c`, linking only `libobjc` and
+     (`crates/xcloom-core/runtime/xcloom_two_layer_stub.c`, linking only `libobjc` and
      `CoreFoundation` with zero Gen-0 `LC_LOAD_DYLIB`) and `<App>.xcloom.dylib` at the `.app/`
      bundle root beside the thin stub (matching `<Exec>.debug.dylib` placement so
      `-rpath @loader_path/Frameworks` resolves embedded frameworks cleanly), linked with
@@ -1024,12 +1087,25 @@ Build JSON reports `abi_pruned_targets`, `perfile_o_hits`, and `perfile_o_misses
      `inline_delta_fallback_ms`, `upload_ms`, `create_ms`, `queue_wait_ms`, `stream_ms`,
      `explain_ms`, `download_ms`, `cli_total_ms`).
 
-### 5. Affected Test Graph (`crates/xcloom-direct/src/affected_tests.rs`)
+### 5. Affected Test Graph (`crates/xcloom-direct/src/affected.rs`)
+
+When a changed project or a workspace member uses `project.xcproj`, the affected graph cannot enumerate the test targets. With changes in scope, `affected_tests.mode` is `all_tests` and `fallback_reason` identifies the format. Xcode uses the scheme and any explicit test filters. Without changes in scope, selection remains empty. Other graph errors still fail the request.
+
+Use `xcloom test --affected-worktree` after editing. Git status supplies staged, unstaged and non-ignored untracked paths, including both ends of a rename. Entries marked assume-unchanged or skip-worktree are conservatively included. Adding a Git range takes the union before graph selection. An empty selection or disjoint filter produces no planned commands and fails an execution request. Use `--dry-run` to inspect a plan without running tests.
 
 `xcloom test --affected <git-range>` maps repo-relative changed files through `.xcodeproj`,
 `.xcworkspace`, `project.yml`, and local SwiftPM package dependency graphs (`compute_affected_test_targets`)
 to select the minimal set of unit-test, UI-test (`com.apple.product-type.bundle.ui-testing`), and
 SwiftPM `.testTarget` targets (`AffectedTestsMode::Selected`).
+
+An explicit workspace or project scheme takes precedence. If neither defines the requested
+scheme, selection checks the shared schemes of Swift packages listed in the workspace. A unique
+match uses its default test plan or inline testables. Package plan paths are relative to the
+package root. With duplicate package scheme names or no overlap with the graph, selection keeps
+the graph candidates. In `all_tests` mode Xcode applies the scheme and any explicit filters.
+The graph's candidate list does not establish which tests ran. For a workspace member's
+shared Swift package scheme, automatic test execution goes to `xcodebuild`. Forced Direct
+reports the unsupported input. A missing scheme still produces an input error.
 
 Safety is fail-closed: modifying any global build definition (`project.pbxproj`, `Package.swift`,
 `Package@swift-*.swift`, `Package.resolved`, `Podfile`, `Podfile.lock`, `Manifest.lock`,
@@ -1126,7 +1202,7 @@ families share pure zero-I/O flag, argv, cache-key, and breakdown builders under
   `case-sensitive: false`, `use-external-names: false`) under
   `<cache>/vfs-overlays/<scope16>-<variant16>.yaml` so incremental `xcodebuild` / `swift-driver`
   compiles do not re-trigger untouched targets on every source edit. Cache key and stat-hash
-  lookups (`keys.rs`, `spm_target/mod.rs`, `spm_target/cache_key.rs`, `perfile_cas.rs`,
+  lookups (`keys.rs`, `spm_target/mod.rs`, `spm_target/cache_key.rs`, `perfile_cas/`,
   `swift_abi.rs`, `explicit_scan_cache.rs`) resolve the virtual shadow path before calling
   `StatHashCache::hash_file` and normalize or strip only XCLoom-managed `-vfsoverlay` flags
   (preserving user-supplied `-vfsoverlay` flags in cache keys), while
@@ -1182,7 +1258,7 @@ families share pure zero-I/O flag, argv, cache-key, and breakdown builders under
     setting into `Modeled`, `Indirect`, `NoProductEffect`, `Guarded`, or `Unmodeled` via
     `crates/xcloom-direct/src/direct_macos/parity_inspect.rs`, attaches structured `fallbacks[]`,
     and opportunistically parses the newest matching local `.xcactivitylog` through the SLF0 parser
-    in `crates/xcloom-core/src/trace.rs` while reporting explicit target coverage
+    in `crates/xcloom-core/src/trace/` while reporting explicit target coverage
     (`"N of M targets had driver lines"`) and any `parse_error`.
   - `--full` (`parity_level: "full_4d"`): builds the same commit under both Direct Engine and two
     consecutive native `xcodebuild` runs (using separate DerivedData directories to derive an exact
@@ -1192,7 +1268,7 @@ families share pure zero-I/O flag, argv, cache-key, and breakdown builders under
     reference builds emit a single executable matching Direct Engine layout instead of
     `<Exec>.debug.dylib` and `__preview.dylib`) and emits a 4-dimensional report
     covering compiler/setting plan ownership, recursive artifact parity via
-    `crates/xcloom-pack/src/diff_oracle.rs`, post-strip symbolication parity (`dwarfdump --uuid`,
+    `crates/xcloom-pack/src/diff_oracle/`, post-strip symbolication parity (`dwarfdump --uuid`,
     `strip -x`, `atos -i` `file:line` plus inline frame stacks, and `.dSYM` path-leak checks via
     `crates/xcloom-pack/src/archive_parity.rs`), and structured `fallbacks[]`.
     `claims_full_equivalence` is set to `true` only when all four dimensions executed with non-zero
@@ -1367,7 +1443,7 @@ live hot-reload loops, and the device-side `XCLoomResourceRouter` compiled into
     per-locale `.lproj` existence check, and delegates through
     `String(localized:options:table:bundle:locale:comment:)` so explicit `locale:` arguments format
     interpolations without overriding lookup language.
-  - `build_incremental_resource_patch_for_direct_target` reuses `resources.rs`'s existing
+  - `build_incremental_resource_patch_for_direct_target` reuses `direct_macos/resources/`'s existing
     `compile_xcassets_actool_cached` and `compile_xcstrings_cached` helpers using the staged subset
     parent as `source_root` so `actool` CAS keys stay deterministic across runs.
 - **4-group real iOS Simulator referee (`crates/xcloom-direct/tests/resource_hot_referee_oracle.rs`)**:
@@ -1457,9 +1533,9 @@ live hot-reload loops, and the device-side `XCLoomResourceRouter` compiled into
     `kind == "resources_reloaded"`), performs a single UI invalidation pass, and posts
     `XCLoomDidHotReloadResources`.
 - **Host Direct build gating and live loop integration (`crates/xcloom-direct/src/direct_macos/resource_hot/`,
-  `crates/xcloom-worker/src/local_pipeline/direct.rs`,
+  `crates/xcloom-worker/src/local_pipeline/direct/`,
   `crates/xcloom-cli/src/hot_resource_reload.rs`, `crates/xcloom-cli/src/devux/`,
-  `crates/xcloom-cli/src/hot_reload_cli.rs`, `crates/xcloom-cli/src/preview_live.rs`)**:
+  `crates/xcloom-cli/src/hot_reload_cli/`, `crates/xcloom-cli/src/preview_live.rs`)**:
   - One canonical pure gate (`resource_hot_routing_gate`) controls all four build call sites
     (app, non-app, SwiftPM PBX overlap, and SwiftPM target):
     `is_debug && explicit_hot_ready && !generate_dsyms && !is_appex && !is_test_bundle && !is_external_pkg && !disabled_by_env && swift_at_least_6_2 && is_supported_ios_or_macos_platform`.
@@ -1542,7 +1618,7 @@ live hot-reload loops, and the device-side `XCLoomResourceRouter` compiled into
 ## Bundle Invariants, Duplicate Static SwiftPM Guard, and Platform Compatibility
 
 - **Single-sided bundle invariant gate (`crates/xcloom-pack/src/bundle_invariants.rs`,
-  `crates/xcloom-worker/src/local_pipeline/direct.rs`, `xcloom verify bundle-invariants`)**:
+  `crates/xcloom-worker/src/local_pipeline/direct/`, `xcloom verify bundle-invariants`)**:
   - Runs ten structural checks (`INV-001` through `INV-010`) on every Direct `.app` bundle without
     requiring an `xcodebuild` reference: `CFBundleExecutable` Mach-O architecture/platform validity
     (allowing macOS `Contents/MacOS/` shebang launchers while rejecting flat iOS scripts), required
@@ -1553,7 +1629,7 @@ live hot-reload loops, and the device-side `XCLoomResourceRouter` compiled into
   - Any violation fails Direct builds with `XCLOOM-BUNDLE-INVARIANT` (`bundle-invariant-failed`).
     Under `--engine auto`, the worker removes stale `--out` / `.ipa` outputs and falls back to
     `xcodebuild`; under `--engine direct`, it fails closed.
-- **Same-process duplicate static SwiftPM guard (`crates/xcloom-direct/src/spm_graph/resolve.rs`,
+- **Same-process duplicate static SwiftPM guard (`crates/xcloom-direct/src/spm_graph/resolve/`,
   `crates/xcloom-direct/src/direct_macos/spm_build/mod.rs`)**:
   - Builds a `SpmProductStaticImageMap` per dynamic consumer, treating both Xcode dynamic targets
     (app, `.framework`, `.dylib`) and reached explicit `type: .dynamic` SwiftPM products

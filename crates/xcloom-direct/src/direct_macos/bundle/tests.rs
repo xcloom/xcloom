@@ -1,9 +1,16 @@
 use super::*;
+use crate::direct_macos::core_budget::CoreBudget;
+use crate::direct_macos::keys::CasCounters;
+use crate::direct_macos::parse_os_version_strict;
+#[cfg(feature = "oracle-tests")]
+use crate::direct_macos::toolchain::probe_macos_direct_toolchain;
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::Mutex;
 
 #[test]
 fn dir_tree_content_digest_ignores_mtime_and_detects_byte_changes() {
@@ -1489,6 +1496,17 @@ fn copied_png_resource_strips_execute_bits_matching_copy_png_file() {
         settings_diagnostics: Vec::new(),
     };
     let tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
+    // Provide a hermetic `copypng` stub under the synthetic `DEVELOPER_DIR/usr/bin` that preserves
+    // the input's `0o755` mode so `populate_direct_bundle_resources` exercises both CopyPNGFile
+    // tool dispatch and `normalize_copied_resource_mode`'s execute-bit stripping.
+    let fake_copypng = tc.developer_dir.join("usr/bin/copypng");
+    fs::create_dir_all(fake_copypng.parent().unwrap()).unwrap();
+    fs::write(
+        &fake_copypng,
+        "#!/bin/sh\nset -eu\nwhile [ $# -gt 2 ]; do shift; done\ncp -p \"$1\" \"$2\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_copypng, fs::Permissions::from_mode(0o755)).unwrap();
     let cache_dir = td.path().join("cas");
     let mod_cache = td.path().join("modcache");
     let stat_cache = StatHashCache::load(&cache_dir);
@@ -2080,4 +2098,392 @@ fn codeless_framework_stub_real_clang_oracle_emits_deterministic_mh_dylib() {
             .any(|l| l.trim() == "@rpath/CodelessDemo.framework/CodelessDemo"),
         "expected @rpath/CodelessDemo.framework/CodelessDemo install name, got:\n{otool_txt}"
     );
+}
+
+#[test]
+fn app_resource_membership_only_retires_previously_copied_files() {
+    use crate::pbxproj_build::{PbxResourceItem, ResolvedPbxTarget};
+    let td = tempfile::tempdir().unwrap();
+    let app = td.path().join("Demo.app");
+    let root = app.join("Contents/Resources");
+    let localized = root.join("fr.lproj/Banner.txt");
+    fs::create_dir_all(localized.parent().unwrap()).unwrap();
+    fs::write(&localized, "old").unwrap();
+    fs::write(root.join("Required.plist"), "same output").unwrap();
+    fs::write(root.join("Script.txt"), "unrelated").unwrap();
+    let mut target = ResolvedPbxTarget {
+        resources: vec![
+            PbxResourceItem::BundleFile("A/Required.plist".into()),
+            PbxResourceItem::LocalizedFile {
+                lang: "fr".into(),
+                path: "Source/Banner.txt".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let mut state = BundleIncrementalState::default();
+    state.copied_app_resources = state.reconcile_app_resources(&app, &root, &target).unwrap();
+    let record = td.path().join("state.json");
+    save_bundle_state(&record, &state).unwrap();
+    let mut prev = load_bundle_state(&record);
+    target.resources = vec![PbxResourceItem::BundleFile("B/Required.plist".into())];
+    prev.reconcile_app_resources(&app, &root, &target).unwrap();
+    assert!(!localized.exists());
+    assert_eq!(
+        fs::read(root.join("Required.plist")).unwrap(),
+        b"same output"
+    );
+    assert_eq!(fs::read(root.join("Script.txt")).unwrap(), b"unrelated");
+    prev.copied_app_resources.insert("../state.json".into());
+    assert!(prev.reconcile_app_resources(&app, &root, &target).is_err());
+    assert!(record.is_file());
+}
+
+#[test]
+fn missing_bundle_inputs_cannot_reuse_staged_resources() {
+    use crate::pbxproj_build::PbxResourceItem;
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let tc = crate::direct_macos::tests::synthetic_test_toolchain(root, None);
+    let output = root.join("App.app");
+    let fams = vec!["iphone".to_string()];
+    for (name, resource) in [
+        (
+            "Required.plist",
+            PbxResourceItem::BundleFile(root.join("Required.plist")),
+        ),
+        (
+            "fr.lproj/Banner.txt",
+            PbxResourceItem::LocalizedFile {
+                lang: "fr".into(),
+                path: root.join("fr.lproj/Banner.txt"),
+            },
+        ),
+    ] {
+        let mut target = crate::pbxproj_build::ResolvedPbxTarget {
+            name: "App".into(),
+            resources: vec![resource],
+            ..Default::default()
+        };
+        let src = root.join(name);
+        let dst = output.join(name);
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, "original").unwrap();
+        fs::copy(&src, &dst).unwrap();
+        let digest = |t: &crate::pbxproj_build::ResolvedPbxTarget,
+                      cache: Option<&StatHashCache>| {
+            compute_bundle_resources_digest_with_stat_cache(
+                t, root, "17.0", &tc, &fams, "en", cache,
+            )
+        };
+        let cache = StatHashCache::in_memory();
+        let original = digest(&target, Some(&cache)).unwrap();
+        assert!(bundle_resource_outputs_present(&target, &output, false));
+        fs::remove_file(&src).unwrap();
+        for cached in [None, Some(&cache)] {
+            let err = digest(&target, cached).unwrap_err();
+            assert!(format!("{err:#}").contains(name), "{err:#}");
+        }
+        assert!(!bundle_resource_outputs_present(&target, &output, false));
+        fs::write(&src, "replacement").unwrap();
+        assert_ne!(original, digest(&target, Some(&cache)).unwrap());
+        fs::remove_file(src).unwrap();
+        target.resources.clear();
+        assert!(digest(&target, None).is_ok());
+    }
+}
+
+#[test]
+fn bundle_resources_digest_aligns_with_xcode_vcs_excludes_and_uses_effective_target_platform() {
+    let td = tempfile::tempdir().unwrap();
+    let src_root = td.path().join("repo");
+    let pkg_dir = src_root.join("App/Packages/MiniKit");
+    fs::create_dir_all(pkg_dir.join("Sources/MiniKit")).unwrap();
+    fs::write(
+        pkg_dir.join("Package.swift"),
+        "// swift-tools-version: 5.9\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("Sources/MiniKit/Lib.swift"),
+        "public let v = 1\n",
+    )
+    .unwrap();
+
+    let mut target = crate::pbxproj_build::ResolvedPbxTarget {
+        id: "APP".into(),
+        name: "App".into(),
+        product_name: "App".into(),
+        module_name: "App".into(),
+        product_type: "com.apple.product-type.application".into(),
+        resources: vec![crate::pbxproj_build::PbxResourceItem::BundleFile(
+            pkg_dir.clone(),
+        )],
+        ..Default::default()
+    };
+
+    let tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
+    let fams = vec!["iphone".to_string()];
+
+    let dig_clean_nocache =
+        compute_bundle_resources_digest(&target, &src_root, "17.0", &tc, &fams, "en").unwrap();
+    let sc1 = StatHashCache::in_memory();
+    let dig_clean_cache = compute_bundle_resources_digest_with_stat_cache(
+        &target,
+        &src_root,
+        "17.0",
+        &tc,
+        &fams,
+        "en",
+        Some(&sc1),
+    )
+    .unwrap();
+    assert_eq!(
+        dig_clean_nocache, dig_clean_cache,
+        "stat_cache and non-stat_cache bundle resource digests must match"
+    );
+
+    // Add Xcode's 5 `builtin-copy` VCS/Finder exclusions inside the nested package folder: BOTH
+    // digest modes must ignore them identically to `copy_dir_excluding_xcode_vcs`.
+    fs::write(pkg_dir.join(".DS_Store"), b"finder").unwrap();
+    for excluded in [".git", ".svn", "CVS", ".hg"] {
+        let d = pkg_dir.join(excluded);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("artifact.bin"), b"ignored").unwrap();
+    }
+    let dig_vcs_nocache =
+        compute_bundle_resources_digest(&target, &src_root, "17.0", &tc, &fams, "en").unwrap();
+    let sc2 = StatHashCache::in_memory();
+    let dig_vcs_cache = compute_bundle_resources_digest_with_stat_cache(
+        &target,
+        &src_root,
+        "17.0",
+        &tc,
+        &fams,
+        "en",
+        Some(&sc2),
+    )
+    .unwrap();
+    assert_eq!(
+        dig_vcs_nocache, dig_clean_nocache,
+        "Xcode VCS/Finder excludes must not perturb non-stat_cache resource digest"
+    );
+    assert_eq!(
+        dig_vcs_cache, dig_clean_cache,
+        "Xcode VCS/Finder excludes must not perturb stat_cache resource digest"
+    );
+
+    // Non-VCS subdirectories (`node_modules`, `.swiftpm`) ARE copied by Xcode `builtin-copy`, so
+    // BOTH digest modes MUST include them identically.
+    for included in ["node_modules", ".swiftpm"] {
+        let d = pkg_dir.join(included);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("payload.bin"), b"copied-into-app").unwrap();
+    }
+    let dig_copied_nocache =
+        compute_bundle_resources_digest(&target, &src_root, "17.0", &tc, &fams, "en").unwrap();
+    let sc3 = StatHashCache::in_memory();
+    let dig_copied_cache = compute_bundle_resources_digest_with_stat_cache(
+        &target,
+        &src_root,
+        "17.0",
+        &tc,
+        &fams,
+        "en",
+        Some(&sc3),
+    )
+    .unwrap();
+    assert_eq!(
+        dig_copied_nocache, dig_copied_cache,
+        "stat_cache and non-stat_cache digests must match with node_modules/.swiftpm"
+    );
+    assert_ne!(
+        dig_copied_nocache, dig_clean_nocache,
+        "copied node_modules/.swiftpm entries must be hashed into the bundle resource digest"
+    );
+
+    // Mutating a real file inside the package MUST change both digests.
+    fs::write(
+        pkg_dir.join("Sources/MiniKit/Lib.swift"),
+        "public let v = 2\n",
+    )
+    .unwrap();
+    let dig_mutated =
+        compute_bundle_resources_digest(&target, &src_root, "17.0", &tc, &fams, "en").unwrap();
+    assert_ne!(dig_mutated, dig_clean_nocache);
+
+    // `SDKROOT = macosx` on a target flips `effective_target_platform` to macOS, which changes
+    // `CopyPngPolicy` defaults (`COMPRESS_PNG_FILES`/`STRIP_PNG_TEXT` default NO on macOS).
+    target
+        .build_settings
+        .insert("SDKROOT".into(), "macosx".into());
+    let dig_mac_eff =
+        compute_bundle_resources_digest(&target, &src_root, "17.0", &tc, &fams, "en").unwrap();
+    assert_ne!(
+        dig_mac_eff, dig_mutated,
+        "CopyPngPolicy must resolve via effective_target_platform"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_app_resources_unlinks_stale_symlink_leaves_without_touching_external_targets() {
+    use crate::pbxproj_build::{PbxResourceItem, ResolvedPbxTarget};
+    use std::os::unix::fs::symlink;
+
+    let td = tempfile::tempdir().unwrap();
+    let outside = td.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, b"do-not-delete").unwrap();
+
+    // 1. Nested macOS-style resources (`Contents/Resources/`) + flat iOS-style root (`app == res`).
+    for (bundle_name, res_rel) in [("MacDemo.app", "Contents/Resources"), ("IosDemo.app", "")] {
+        let app = td.path().join(bundle_name);
+        let root = if res_rel.is_empty() {
+            app.clone()
+        } else {
+            app.join(res_rel)
+        };
+        fs::create_dir_all(&root).unwrap();
+
+        let live_link = root.join("StaleLink.txt");
+        let dangling_link = root.join("DanglingLink.txt");
+        let kept_file = root.join("Keep.txt");
+        symlink(&secret, &live_link).unwrap();
+        symlink(outside.join("nonexistent.txt"), &dangling_link).unwrap();
+        fs::write(&kept_file, b"keep").unwrap();
+
+        let mut prev = BundleIncrementalState::default();
+        let prefix = Path::new(res_rel);
+        prev.copied_app_resources
+            .insert(prefix.join("StaleLink.txt"));
+        prev.copied_app_resources
+            .insert(prefix.join("DanglingLink.txt"));
+        prev.copied_app_resources
+            .insert(prefix.join("AlreadyGone.txt"));
+        prev.copied_app_resources.insert(prefix.join("Keep.txt"));
+
+        let target = ResolvedPbxTarget {
+            resources: vec![PbxResourceItem::BundleFile("Src/Keep.txt".into())],
+            ..Default::default()
+        };
+        let next = prev.reconcile_app_resources(&app, &root, &target).unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(
+            fs::symlink_metadata(&live_link).is_err(),
+            "{bundle_name}: stale symlink leaf must be removed"
+        );
+        assert!(
+            fs::symlink_metadata(&dangling_link).is_err(),
+            "{bundle_name}: dangling stale symlink leaf must be removed"
+        );
+        assert_eq!(
+            fs::read(&secret).unwrap(),
+            b"do-not-delete",
+            "{bundle_name}: symlink target outside bundle must remain untouched"
+        );
+        assert_eq!(fs::read(&kept_file).unwrap(), b"keep");
+
+        // 2. A symlinked parent directory inside the bundle MUST still fail closed without
+        //    deleting files in the outside target directory.
+        let escaped_dir = root.join("EscapedSub");
+        symlink(&outside, &escaped_dir).unwrap();
+        let mut hostile = BundleIncrementalState::default();
+        hostile
+            .copied_app_resources
+            .insert(prefix.join("EscapedSub/secret.txt"));
+        assert!(
+            hostile
+                .reconcile_app_resources(&app, &root, &target)
+                .is_err(),
+            "{bundle_name}: symlinked parent directory must fail closed"
+        );
+        assert_eq!(fs::read(&secret).unwrap(), b"do-not-delete");
+    }
+}
+
+#[test]
+fn sibling_resource_bundle_in_app_resources_phase_passes_resource_digest() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let xp = repo.join("Demo.xcodeproj");
+    fs::create_dir_all(&xp).unwrap();
+    fs::write(repo.join("App.swift"), "struct App {}\n").unwrap();
+    fs::write(repo.join("Local.txt"), "local-res\n").unwrap();
+
+    let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		ROOT = { isa = PBXProject; buildConfigurationList = P_CL; mainGroup = GRP; targets = ( T_APP, T_BUNDLE ); };
+		GRP = { isa = PBXGroup; children = ( F_APP, F_LOCAL, F_BUNDLE_PROD ); sourceTree = "<group>"; };
+		F_APP = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		F_LOCAL = { isa = PBXFileReference; lastKnownFileType = text; path = Local.txt; sourceTree = "<group>"; };
+		F_BUNDLE_PROD = { isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = Sibling.bundle; sourceTree = BUILT_PRODUCTS_DIR; };
+		BF_APP = { isa = PBXBuildFile; fileRef = F_APP; };
+		BF_LOCAL = { isa = PBXBuildFile; fileRef = F_LOCAL; };
+		BF_BUNDLE_PROD = { isa = PBXBuildFile; fileRef = F_BUNDLE_PROD; };
+		PH_APP_SRC = { isa = PBXSourcesBuildPhase; files = ( BF_APP ); };
+		PH_APP_RES = { isa = PBXResourcesBuildPhase; files = ( BF_LOCAL, BF_BUNDLE_PROD ); };
+		PH_BUNDLE_RES = { isa = PBXResourcesBuildPhase; files = ( BF_LOCAL ); };
+		T_APP = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_APP;
+			buildPhases = ( PH_APP_SRC, PH_APP_RES );
+			dependencies = ();
+			name = Demo;
+			productName = Demo;
+			productType = "com.apple.product-type.application";
+		};
+		T_BUNDLE = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_BUNDLE;
+			buildPhases = ( PH_BUNDLE_RES );
+			dependencies = ();
+			name = SiblingResources;
+			productName = Sibling;
+			productReference = F_BUNDLE_PROD;
+			productType = "com.apple.product-type.bundle";
+		};
+		P_CFG = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; }; name = Debug; };
+		P_CL = { isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; };
+		CFG_APP = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = Demo; PRODUCT_BUNDLE_IDENTIFIER = "com.example.demo"; }; name = Debug; };
+		CL_APP = { isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; };
+		CFG_BUNDLE = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_NAME = Sibling; PRODUCT_BUNDLE_IDENTIFIER = "com.example.sibling"; }; name = Debug; };
+		CL_BUNDLE = { isa = XCConfigurationList; buildConfigurations = ( CFG_BUNDLE ); defaultConfigurationName = Debug; };
+	};
+	rootObject = ROOT;
+}
+"#;
+    fs::write(xp.join("project.pbxproj"), pbx).unwrap();
+
+    let proj = crate::pbxproj_build::PbxProject::parse_xcodeproj_for_platform(
+        &xp,
+        "Debug",
+        xcloom_core::config::ApplePlatform::IosSimulator,
+        Some("27.0"),
+    )
+    .unwrap();
+    let app = proj.targets.iter().find(|t| t.name == "Demo").unwrap();
+    assert!(app.dependency_target_ids.contains(&"T_BUNDLE".to_string()));
+
+    let tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
+    let fams = vec!["iphone".to_string()];
+    let sc = StatHashCache::in_memory();
+    let digest = compute_bundle_resources_digest_with_stat_cache(
+        app,
+        &proj.source_root,
+        "17.0",
+        &tc,
+        &fams,
+        "en",
+        Some(&sc),
+    )
+    .expect(
+        "app referencing sibling BUILT_PRODUCTS_DIR resource bundle must not fail fingerprinting",
+    );
+    assert!(!digest.is_empty());
 }

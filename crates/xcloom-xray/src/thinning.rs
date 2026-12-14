@@ -137,5 +137,5 @@ pub(crate) fn estimate_iphone_thinning(
 }
 
 #[cfg(test)]
-#[path = "thinning_test.rs"]
+#[path = "thinning_tests.rs"]
 mod tests;

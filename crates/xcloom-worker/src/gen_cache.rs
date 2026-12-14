@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
-use xcloom_core::config::{is_ignored_workspace_dir, WorkerRole, XCLoomRepoConfig};
+use xcloom_core::config::{is_ignored_workspace_dir_opts, WorkerRole, XCLoomRepoConfig};
 
 use crate::{
     can_run_repo_shell_hook, is_dangerous_build_env_key, validate_repo_xcode_setting,
@@ -173,11 +173,7 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<()> {
@@ -201,7 +197,8 @@ fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn is_skipped_stamp_walk_entry(name: &str) -> bool {
-    is_ignored_workspace_dir(name)
+    is_ignored_workspace_dir_opts(name, false)
+        || name == "project.xcworkspace"
         || name == GEN_STAMP_FILENAME
         || name.starts_with(".xcloom-gen-stamp.")
         || name == TREE_STATE_FILENAME
@@ -209,13 +206,9 @@ fn is_skipped_stamp_walk_entry(name: &str) -> bool {
         || name.starts_with(".xcloom-sync-tmp-")
 }
 
-fn is_structural_config_path(rel_path: &str) -> bool {
-    let fname = Path::new(rel_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+fn is_structural_config_path(rel_path: &str, fname: &str) -> bool {
     let lower = fname.to_ascii_lowercase();
-    if matches!(
+    matches!(
         fname,
         ".xcloom.json"
             | ".velox.json"
@@ -224,7 +217,6 @@ fn is_structural_config_path(rel_path: &str) -> bool {
             | "Project.swift"
             | "Workspace.swift"
             | "Tuist.swift"
-            | "Package.swift"
             | "Package.resolved"
             | ".xcode-version"
             | "Podfile"
@@ -235,18 +227,10 @@ fn is_structural_config_path(rel_path: &str) -> bool {
             | "Gemfile.lock"
             | "Mintfile"
             | ".tuist-version"
-    ) {
-        return true;
-    }
-    if lower == "package.swift"
+    ) || lower == "package.swift"
         || (lower.starts_with("package@swift-") && lower.ends_with(".swift"))
-    {
-        return true;
-    }
-    if lower.ends_with(".xcconfig") {
-        return true;
-    }
-    rel_path.starts_with("Tuist/ProjectDescriptionHelpers/")
+        || lower.ends_with(".xcconfig")
+        || rel_path.starts_with("Tuist/ProjectDescriptionHelpers/")
         || rel_path.contains("/Tuist/ProjectDescriptionHelpers/")
 }
 
@@ -808,7 +792,7 @@ fn metadata_mtime_pair(meta: &fs::Metadata) -> (i64, i64) {
 ///    `.velox.json`, `project.yml`, `Project.swift`, `Tuist/ProjectDescriptionHelpers/**`,
 ///    `Package.swift`, `Package.resolved`, `*.xcconfig`, `.xcode-version`, plus any relative
 ///    script/config path referenced inside `generator_cmd`, e.g. `scripts/gen.sh`).
-/// 3. Sorted `(rel_path, posix_mode & 0o111)` of all non-build / non-xcodeproj files in `src_dir`.
+/// 3. Source paths and execute bits, plus generated project manifests and shared schemes.
 ///
 /// 4. Contents of the transitive XcodeGen `include:` closure of `project.yml` / `project.yaml`
 ///    (and any `.yml` referenced by `generator_cmd`), path-confined to `src_dir`.
@@ -840,15 +824,29 @@ pub fn compute_project_generator_stamp_with_env(
     let mut config_hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
 
     if src_dir.is_dir() {
-        let mut stack = vec![src_dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
+        let mut stack = vec![(src_dir.to_path_buf(), false)];
+        while let Some((cur, in_project)) = stack.pop() {
             let entries = fs::read_dir(&cur)
                 .with_context(|| format!("reading directory {} for gen stamp", cur.display()))?;
             for ent in entries {
                 let ent = ent?;
                 let fname_os = ent.file_name();
                 let fname = fname_os.to_string_lossy();
-                if is_skipped_stamp_walk_entry(&fname) {
+                // A restored project or scheme can silently move a test to a different target.
+                // Only traverse shared graph inputs, never user data or SwiftPM resolution state.
+                if in_project {
+                    if !matches!(
+                        fname.as_ref(),
+                        "project.pbxproj"
+                            | "project.xcproj"
+                            | "contents.xcworkspacedata"
+                            | "xcshareddata"
+                            | "xcschemes"
+                    ) && !fname.ends_with(".xcscheme")
+                    {
+                        continue;
+                    }
+                } else if is_skipped_stamp_walk_entry(&fname) {
                     continue;
                 }
                 let p = ent.path();
@@ -868,10 +866,14 @@ pub fn compute_project_generator_stamp_with_env(
                         .unwrap_or_default();
                     symlink_entries.insert(rel_s, target);
                 } else if smeta.is_dir() {
-                    stack.push(p);
+                    let bundle = fname.ends_with(".xcodeproj") || fname.ends_with(".xcworkspace");
+                    stack.push((p, in_project || bundle));
                 } else if smeta.is_file() {
                     let exec_bits = metadata_mode_bits(&smeta) & 0o111;
-                    if is_structural_config_path(&rel_s) || referenced_files.contains(&rel_s) {
+                    if in_project
+                        || is_structural_config_path(&rel_s, &fname)
+                        || referenced_files.contains(&rel_s)
+                    {
                         let bytes = fs::read(&p)
                             .with_context(|| format!("reading config file {}", p.display()))?;
                         let digest: [u8; 32] = Sha256::digest(&bytes).into();
@@ -972,68 +974,51 @@ pub fn compute_project_generator_stamp_with_env(
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Check whether the target `.xcodeproj/project.pbxproj` or `.xcworkspace/contents.xcworkspacedata`
+/// Container discovery only. The Direct parser and restricted workers decide
+/// independently which formats they can read.
+pub fn is_complete_xcodeproj(path: &Path) -> bool {
+    path.join("project.pbxproj").is_file() || path.join("project.xcproj").is_file()
+}
+
+/// Check whether the target Xcode project or workspace manifest
 /// already exists on disk inside `src_dir`.
 pub fn has_generated_xcode_container(src_dir: &Path, workspace: &str, project: &str) -> bool {
     let ws = workspace.trim();
     let pj = project.trim();
 
     if !ws.is_empty() || !pj.is_empty() {
-        let ws_ok = if !ws.is_empty() {
-            is_safe_rel_path(ws) && src_dir.join(ws).join("contents.xcworkspacedata").is_file()
-        } else {
-            true
-        };
-        let pj_ok = if !pj.is_empty() {
-            is_safe_rel_path(pj) && src_dir.join(pj).join("project.pbxproj").is_file()
-        } else {
-            true
-        };
+        let ws_ok = ws.is_empty()
+            || (is_safe_rel_path(ws)
+                && src_dir.join(ws).join("contents.xcworkspacedata").is_file());
+        let pj_ok =
+            pj.is_empty() || (is_safe_rel_path(pj) && is_complete_xcodeproj(&src_dir.join(pj)));
         return ws_ok && pj_ok;
     }
 
-    let mut search_dirs = vec![src_dir.to_path_buf()];
-    for sub in ["ios", "iosApp", "apple", "macos"] {
-        let cand = src_dir.join(sub);
-        if cand.is_dir() {
-            search_dirs.push(cand);
-        }
-    }
-
-    for dir in search_dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            match p.extension().and_then(|s| s.to_str()) {
-                Some("xcworkspace")
-                    if stem != "project" && p.join("contents.xcworkspacedata").is_file() =>
-                {
-                    return true;
+    ["", "ios", "iosApp", "apple", "macos"]
+        .into_iter()
+        .filter_map(|dir| fs::read_dir(src_dir.join(dir)).ok())
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let path = entry.path();
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("xcworkspace") => {
+                    !path.ends_with("project.xcworkspace")
+                        && path.join("contents.xcworkspacedata").is_file()
                 }
-                Some("xcodeproj") if stem != "Pods" && p.join("project.pbxproj").is_file() => {
-                    return true;
+                Some("xcodeproj") => {
+                    !path.ends_with("Pods.xcodeproj") && is_complete_xcodeproj(&path)
                 }
-                _ => {}
+                _ => false,
             }
-        }
-    }
-    false
+        })
 }
 
 pub fn read_project_generator_stamp(src_dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(src_dir.join(GEN_STAMP_FILENAME)).ok()?;
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn write_project_generator_stamp(src_dir: &Path, stamp: &str) -> Result<()> {
@@ -1058,6 +1043,52 @@ where
     run_or_skip_project_generator_with_env(src_dir, generator_cmd, workspace, project, &env, runner)
 }
 
+/// The read-only preview and the generator lock holder use the same freshness test.
+pub(crate) fn generated_project_is_current(
+    src_dir: &Path,
+    command: &str,
+    workspace: &str,
+    project: &str,
+    env: &HashMap<String, String>,
+) -> Result<bool> {
+    let stamp = compute_project_generator_stamp_with_env(src_dir, command.trim(), env)?;
+    Ok(
+        read_project_generator_stamp(src_dir).as_deref() == Some(stamp.as_str())
+            && has_generated_xcode_container(src_dir, workspace, project),
+    )
+}
+
+fn acquire_project_generator_lock(src_dir: &Path) -> Option<crate::worktree_cache::ActivityLock> {
+    let lock_key_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    let repo_id = xcloom_core::config::repo_id_for_dir(&lock_key_dir);
+    let lock_path = xcloom_core::cache_root::cache_root()
+        .join("gen-locks")
+        .join(format!("{repo_id}.lock"));
+    crate::worktree_cache::ActivityLock::exclusive_blocking(&lock_path)
+}
+
+/// Recompute and rewrite `.xcloom-gen-stamp` under the generator lock when a stamp exists
+/// (e.g. after `pod install` updates the generated project), returning `Ok(true)` if refreshed.
+pub fn refresh_project_generator_stamp_if_present(
+    src_dir: &Path,
+    generator_cmd: &str,
+    env: &HashMap<String, String>,
+) -> Result<bool> {
+    let trimmed_cmd = generator_cmd.trim();
+    let stamp_path = src_dir.join(GEN_STAMP_FILENAME);
+    let has_stamp = || fs::symlink_metadata(&stamp_path).is_ok_and(|m| m.is_file());
+    if trimmed_cmd.is_empty() || !has_stamp() {
+        return Ok(false);
+    }
+    let _gen_lock = acquire_project_generator_lock(src_dir);
+    if !has_stamp() {
+        return Ok(false);
+    }
+    let post_stamp = compute_project_generator_stamp_with_env(src_dir, trimmed_cmd, env)?;
+    write_project_generator_stamp(src_dir, &post_stamp)?;
+    Ok(true)
+}
+
 /// [`run_or_skip_project_generator_with`] whose stamp is computed against `env` (the
 /// environment the generator runs with).
 pub fn run_or_skip_project_generator_with_env<F>(
@@ -1075,19 +1106,9 @@ where
     if trimmed_cmd.is_empty() {
         return Ok(false);
     }
-    let lock_key_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
-    let lock_path = xcloom_core::cache_root::cache_root()
-        .join("gen-locks")
-        .join(format!(
-            "{}.lock",
-            xcloom_core::config::repo_id_for_dir(&lock_key_dir)
-        ));
-    let _gen_lock = crate::worktree_cache::ActivityLock::exclusive_blocking(&lock_path);
+    let _gen_lock = acquire_project_generator_lock(src_dir);
 
-    let pre_stamp = compute_project_generator_stamp_with_env(src_dir, trimmed_cmd, env)?;
-    if read_project_generator_stamp(src_dir).as_deref() == Some(pre_stamp.as_str())
-        && has_generated_xcode_container(src_dir, workspace, project)
-    {
+    if generated_project_is_current(src_dir, trimmed_cmd, workspace, project, env)? {
         return Ok(false);
     }
 
@@ -1934,47 +1955,27 @@ pub fn resolve_xcode_extra_settings_for_job(
             smap.insert("DEVELOPMENT_TEAM".into(), team_id.into());
             smap.insert("CODE_SIGN_STYLE".into(), "Automatic".into());
         }
-        for (k, v) in &cfg.build_settings {
-            validate_repo_xcode_setting(
-                has_asc_signing,
-                role,
-                trusted_slots,
-                allow_generator_on_signer,
-                slot_id,
-                "build_settings",
-                k,
-                v,
-            )?;
-            smap.insert(k.clone(), v.clone());
-        }
+        let mut add_settings = |section: &str, entries: &BTreeMap<String, String>| -> Result<()> {
+            for (k, v) in entries {
+                validate_repo_xcode_setting(
+                    has_asc_signing,
+                    role,
+                    trusted_slots,
+                    allow_generator_on_signer,
+                    slot_id,
+                    section,
+                    k,
+                    v,
+                )?;
+                smap.insert(k.clone(), v.clone());
+            }
+            Ok(())
+        };
+        add_settings("build_settings", &cfg.build_settings)?;
         if mode == "build" {
-            for (k, v) in &cfg.build_only_settings {
-                validate_repo_xcode_setting(
-                    has_asc_signing,
-                    role,
-                    trusted_slots,
-                    allow_generator_on_signer,
-                    slot_id,
-                    "build_only_settings",
-                    k,
-                    v,
-                )?;
-                smap.insert(k.clone(), v.clone());
-            }
+            add_settings("build_only_settings", &cfg.build_only_settings)?;
         } else {
-            for (k, v) in &cfg.version_placeholders {
-                validate_repo_xcode_setting(
-                    has_asc_signing,
-                    role,
-                    trusted_slots,
-                    allow_generator_on_signer,
-                    slot_id,
-                    "version_placeholders",
-                    k,
-                    v,
-                )?;
-                smap.insert(k.clone(), v.clone());
-            }
+            add_settings("version_placeholders", &cfg.version_placeholders)?;
         }
         Ok(smap.into_iter().map(|(k, v)| format!("{k}={v}")).collect())
     } else {

@@ -1,3 +1,10 @@
+//! Pure-Rust Apple asset catalog (`.xcassets`) compiler to `Assets.car`.
+//!
+//! Owns asset catalog discovery, PNG/SVG/color/data asset encoding, and BOM/`Assets.car`
+//! binary generation without invoking `actool`.
+//! Does not own app bundle assembly or code signing.
+//! Depends on `xcloom-core`.
+
 pub mod badge;
 pub mod bom;
 pub mod compile;

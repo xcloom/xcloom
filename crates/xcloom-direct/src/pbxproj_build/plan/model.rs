@@ -1,7 +1,7 @@
 //! Plan data model: source languages, script phases, resources, Swift package references,
 //! resolved targets, and the parsed `PbxProject`.
 
-use super::*;
+use super::{PbxBuildRule, PbxLegacyTargetSpec, PRODUCT_TYPE_LEGACY};
 use crate::unsupported::{UnsupportedInput, PRODUCT_TYPE_AGGREGATE};
 use anyhow::{bail, Result};
 use plist::Dictionary;

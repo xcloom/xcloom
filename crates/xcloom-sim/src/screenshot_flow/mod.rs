@@ -31,8 +31,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
+use xcloom_core::simctl_runner::{SimctlCommand, DEFAULT_CONTROL_TIMEOUT};
 
 /// Maximum number of adaptive retries when a launched app is verified alive but `content_drawn`
 /// returned `false` on the initial settle window.
@@ -925,9 +925,7 @@ fn best_effort_simctl_terminate(udid: &str, bundle_id: &str) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    let _ = Command::new("/usr/bin/xcrun")
-        .args(["simctl", "terminate", udid, bundle_id])
-        .output();
+    let _ = SimctlCommand::terminate(udid, bundle_id).output();
 }
 
 pub fn is_uninstall_not_installed_error(stderr: &str) -> bool {
@@ -943,8 +941,7 @@ fn simctl_uninstall_for_clean_install(udid: &str, bundle_id: &str) -> Result<()>
     if !cfg!(target_os = "macos") {
         bail!("xcrun simctl uninstall requires macOS");
     }
-    let out = Command::new("/usr/bin/xcrun")
-        .args(["simctl", "uninstall", udid, bundle_id])
+    let out = SimctlCommand::uninstall(udid, bundle_id)
         .output()
         .with_context(|| format!("running `xcrun simctl uninstall {udid} {bundle_id}`"))?;
     if !out.status.success() {
@@ -1029,8 +1026,9 @@ fn query_sim_launchctl_state(udid: &str, bundle_id: &str) -> Result<LaunchctlApp
     if !cfg!(target_os = "macos") {
         bail!("launchctl inspection requires macOS");
     }
-    let out = Command::new("/usr/bin/xcrun")
-        .args(["simctl", "spawn", udid, "launchctl", "list"])
+    let mut cmd = SimctlCommand::spawn(udid, "launchctl");
+    cmd.arg("list").timeout(DEFAULT_CONTROL_TIMEOUT);
+    let out = cmd
         .output()
         .with_context(|| format!("running `xcrun simctl spawn {udid} launchctl list`"))?;
     if !out.status.success() {

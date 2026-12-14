@@ -21,14 +21,15 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use xcloom_sim::boot::{
-    expand_boot_cmd_template, resolve_boot_backend, BootBackend, SimPlatformFamily,
-    SimulatorDevice, SIM_BOOT_CMD_ENV,
+    expand_boot_cmd_template, resolve_boot_backend, BootBackend, SimBootInstanceInfo,
+    SimPlatformFamily, SimulatorDevice, SIM_BOOT_CMD_ENV,
 };
 use xcloom_sim::lease::{
     lease_simulator_with_budget_and_clock, list_active_boot_slots_in_dir, list_lease_views_in_dir,
-    list_leases_in_dir, now_epoch_secs, reap_dead_boot_slots_in_dir, reap_expired_leases_in_dir,
-    release_lease_with, try_acquire_boot_slot_in_dir, LeaseRequest, LeaseState, SimHost, SimLease,
-    SimPoolBudget, SimPoolBudgetSource, SystemLeaseClock,
+    list_leases_in_dir, now_epoch_secs, reap_dead_boot_slots_in_dir,
+    reap_expired_leases_in_dir_with_probes, release_lease_with, try_acquire_boot_slot_in_dir,
+    DeviceStateProbe, LeaseRequest, LeaseState, SimHost, SimLease, SimPoolBudget,
+    SimPoolBudgetSource, SystemLeaseClock,
 };
 use xcloom_test_support::write_cached_stub_script;
 
@@ -216,6 +217,14 @@ impl SimHost for ChaosSimHost {
     fn reset_to_clean_baseline(&mut self, _udid: &str) -> xcloom_sim::device_state::ResetReport {
         xcloom_sim::device_state::ResetReport::default()
     }
+
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<SimBootInstanceInfo> {
+        if !self.read_state(udid).eq_ignore_ascii_case("Booted") {
+            return None;
+        }
+        let raw = fs::read_to_string(self.state_dir.join(format!("{udid}.token"))).ok()?;
+        xcloom_sim::boot::parse_sim_boot_instance_token_line(raw.trim())
+    }
 }
 
 #[test]
@@ -299,6 +308,11 @@ fn six_competing_processes_sigkill_mid_hold_reaps_exact_killed_leases_and_never_
     }
     for udid in FOREIGN_UDIDS {
         fs::write(state_dir.join(format!("{udid}.state")), "Booted\n").unwrap();
+        fs::write(
+            state_dir.join(format!("{udid}.token")),
+            format!("99001:{}\n", now_epoch_secs()),
+        )
+        .unwrap();
     }
 
     let boot_log = td.path().join("boot.log");
@@ -325,6 +339,9 @@ COUNT=$(ls -1 '{}' 2>/dev/null | wc -l | tr -d ' ')
 echo "$COUNT" >> '{}'
 echo "BOOT:$UDID:$$" >> '{}'
 /bin/sleep 0.08
+TOK_TMP="{}/${{UDID}}.token.tmp.$$"
+echo "$$:$(date +%s)" > "$TOK_TMP"
+mv "$TOK_TMP" "{}/${{UDID}}.token"
 TMP="{}/${{UDID}}.state.tmp.$$"
 echo "Booted" > "$TMP"
 mv "$TMP" "{}/${{UDID}}.state"
@@ -335,6 +352,8 @@ rm -f "$MARKER"
             inflight_dir.display(),
             peak_log.display(),
             boot_log.display(),
+            state_dir.display(),
+            state_dir.display(),
             state_dir.display(),
             state_dir.display(),
         ),
@@ -354,12 +373,14 @@ case "$UDID" in
     ;;
 esac
 echo "SHUTDOWN:$UDID" >> '{}'
+rm -f "{}/${{UDID}}.token"
 TMP="{}/${{UDID}}.state.tmp.$$"
 echo "Shutdown" > "$TMP"
 mv "$TMP" "{}/${{UDID}}.state"
 "#,
             foreign_violation.display(),
             shutdown_log.display(),
+            state_dir.display(),
             state_dir.display(),
             state_dir.display(),
         ),
@@ -545,15 +566,33 @@ mv "$TMP" "{}/${{UDID}}.state"
 
     // 4. Reap expired/orphaned leases -> exact 3 killed XCLoom-booted devices shut down!
     let mut shut_down_by_reaper = Vec::new();
-    let reaped = reap_expired_leases_in_dir(&lease_dir, now_epoch_secs(), |udid| {
-        shut_down_by_reaper.push(udid.to_string());
-        let st = Command::new(&shutdown_script)
-            .arg(udid)
-            .status()
-            .expect("run fake shutdown script");
-        assert!(st.success(), "fake shutdown script failed for {udid}");
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        &lease_dir,
+        now_epoch_secs(),
+        |udid| {
+            let st = fs::read_to_string(state_dir.join(format!("{udid}.state"))).ok()?;
+            if !st.trim().eq_ignore_ascii_case("Booted") {
+                return None;
+            }
+            fs::read_to_string(state_dir.join(format!("{udid}.token")))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        },
+        |udid| match fs::read_to_string(state_dir.join(format!("{udid}.state"))) {
+            Ok(st) if !st.trim().is_empty() => DeviceStateProbe::State(st.trim().to_string()),
+            _ => DeviceStateProbe::Absent,
+        },
+        |udid| {
+            shut_down_by_reaper.push(udid.to_string());
+            let st = Command::new(&shutdown_script)
+                .arg(udid)
+                .status()
+                .expect("run fake shutdown script");
+            assert!(st.success(), "fake shutdown script failed for {udid}");
+            Ok(())
+        },
+    )
     .unwrap();
     shut_down_by_reaper.sort();
     assert_eq!(reaped, expected_killed_udids);

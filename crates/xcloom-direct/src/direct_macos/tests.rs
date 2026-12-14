@@ -1,4 +1,78 @@
+use super::action_plan::lower_swiftc_args_to_frontend_args;
+use super::appintents::{
+    format_strip_tag, resolve_strip_style, should_strip_installed_product,
+    should_strip_swift_symbols, swift_source_uses_appintents, StripStyle,
+};
+use super::bundle::{
+    appex_embed_subdir, appex_embed_subdir_for_platform, bundle_resource_outputs_present,
+    compute_bundle_resources_digest, replay_script_memo_root_delta,
+    run_trusted_shell_script_phases, target_asset_catalogs, BundleIncrementalState,
+    ScriptMemoRootDelta, ScriptPhaseEnv,
+};
+use super::clang_compile::{
+    clang_group_batch_threshold, compile_c_file_cached_direct_for_target, compute_c_file_cache_key,
+    compute_c_file_cache_key_with_cas_roots_and_pods, compute_c_file_cache_key_with_pods,
+    CCompileSpec,
+};
+use super::cocoapods::is_direct_macos_supported_dep_product_type;
+use super::core_budget::pack_lpt_swift_batches;
+use super::extra_compilers::{build_legacy_target_direct, run_custom_pbx_build_rules_cached};
+use super::hot::{persist_app_hot_index, PersistAppHotIndexSpec};
 use super::keys::resolve_global_direct_cas_dir_from_env;
+use super::keys::{
+    atomic_commit_dir_to_cas, atomic_commit_dir_to_cas_excluding, atomic_commit_file_to_cas,
+    compute_actool_cache_key_with_backend_and_stat_cache, compute_actool_cache_key_with_symbols,
+    compute_link_cache_key_with_precomputed, compute_swift_target_cache_key_fast,
+    fingerprint_xcframework_slice, hash_bytes_hex, hash_file_len_prefixed, LinkKeyInput,
+    LinkKeyInputs, SwiftKeyInputs,
+};
+use super::link::BuiltDirectTarget;
+use super::non_app::{
+    build_aggregate_target_direct, dir_tree_stat_signature_excluding, TargetCompileInputs,
+};
+use super::objc_fw::{
+    build_c_source_compile_args, compute_c_target_hdr_fingerprints, stage_framework_export,
+    stage_framework_underlying, CSourceCompileArgsSpec, CTargetHeaderFingerprints,
+};
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+use super::pcm_seed::resolve_build_module_cache_dir;
+use super::perfile_cas::{
+    compute_c_perfile_base_key, mark_perfile_swift_env_seen, perfile_swift_env_seen,
+    record_swift_fastpath_artifact, DepPathNormalizer, SwiftPerFileEnv, SwiftPerFileMemo,
+};
+use super::preflight::{filter_direct_plan_unsupported_inputs, load_or_parse_xcodeproj_cached};
+use super::resources::{
+    compile_mapc_cached, compile_xcstrings_to_cas_entry, compute_xcstrings_symbols_cache_key,
+    generate_xcstrings_swift_symbols_cached, resolve_asset_catalog_optimization,
+    resolve_target_app_icon_name, target_generates_string_catalog_symbols, target_xcstrings_files,
+};
+use super::signing::{
+    collect_candidate_profiles, filter_entitlements_for_platform,
+    resolve_bundle_entitlements_for_platform, resolve_simulator_embedded_entitlements,
+    select_simulator_keychain_team_from_report,
+};
+use super::spm_build::{
+    fingerprint_header_dirs_memoized, spm_artifact_from_dir, BuiltDirectSpmTarget,
+    CachedSpmTargetMeta, CompiledSpmGraphOut, SpmArtifactExtras, SpmInterfaceInfo,
+};
+use super::spm_target::{
+    build_spm_c_source_compile_args, compute_spm_target_cache_key, write_swift_rsp_file,
+    SpmTargetKeyInputs,
+};
+use super::swift_compile::{
+    compile_swift_target_direct, finalize_2pass_local_env_hex, local_obj_stamp_matches,
+    swift_state_covers_request, sync_shadow_file_clone_if_changed, sync_shadow_file_if_changed,
+    unit_test_key_tag, LocalObjStamp, SwiftIncState, SwiftTargetCompileSpec,
+};
+use super::toolchain::{
+    append_dedup_plugin_args, apply_extra_build_settings_to_targets, cached_diag_sidecar_path,
+    diagnostic_matches_source_rel, parse_direct_compiler_warnings, read_cached_sidecar_diagnostics,
+    resolve_clang_opt_flag, resolve_effective_link_lto_mode, resolve_linker_opt_flag,
+    resolve_llvm_lto_mode, resolve_local_index_store_path, resolve_swift_lto_mode,
+    resolve_swift_opt_flag, set_path_mtime, target_application_extension_api_only,
+    target_supports_platform, validate_direct_flags_with_policy, write_cached_sidecar_diagnostics,
+    LlvmLtoMode, SpmBuildTuning,
+};
 use super::*;
 use crate::pbxproj_build::{
     build_resolved_appex_info_plist_with_manifest, compute_object_cache_toolchain_digest,
@@ -12,6 +86,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "oracle-tests")]
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 use xcloom_core::toolchain::SdkManifest;
@@ -998,8 +1073,8 @@ fn local_obj_stamp_reuse_never_reuses_stale_obj_across_layout_edit_and_revert() 
     // Step 1: Baseline `S_Q` writes A.o + B.o with exact `obj_key` and `intra_q`.
     fs::write(&obj_a, b"OBJ_A_SQ").unwrap();
     fs::write(&obj_b, b"OBJ_B_SQ").unwrap();
-    let (len_a, ms_a, mns_a, ino_a) = stat_obj_file_stamp(&obj_a).unwrap();
-    let (len_b, ms_b, mns_b, ino_b) = stat_obj_file_stamp(&obj_b).unwrap();
+    let stamp_a = crate::local_stamp::LocalStamp::file(&obj_a).unwrap();
+    let stamp_b = crate::local_stamp::LocalStamp::file(&obj_b).unwrap();
     let mut state = SwiftIncState {
         frontend_2pass_env_hex: Some(env_sq.clone()),
         ..Default::default()
@@ -1009,10 +1084,7 @@ fn local_obj_stamp_reuse_never_reuses_stale_obj_across_layout_edit_and_revert() 
         LocalObjStamp {
             file_hash: hash_a.into(),
             obj_key: obj_key_a_sq.into(),
-            len: len_a,
-            mtime_sec: ms_a,
-            mtime_nsec: mns_a,
-            ino: ino_a,
+            stamp: stamp_a,
         },
     );
     state.obj_stamps.insert(
@@ -1020,10 +1092,7 @@ fn local_obj_stamp_reuse_never_reuses_stale_obj_across_layout_edit_and_revert() 
         LocalObjStamp {
             file_hash: hash_b_v1.into(),
             obj_key: obj_key_b_sq.into(),
-            len: len_b,
-            mtime_sec: ms_b,
-            mtime_nsec: mns_b,
-            ino: ino_b,
+            stamp: stamp_b,
         },
     );
     assert!(local_obj_stamp_matches(
@@ -1041,7 +1110,7 @@ fn local_obj_stamp_reuse_never_reuses_stale_obj_across_layout_edit_and_revert() 
     // hypothetically under the same `env_sq`), Step 3 reverting B + body-editing B against baseline
     // `S_Q` (requiring `obj_key_a_sq`) MUST NEVER reuse the stale local A.o!
     fs::write(&obj_a, b"OBJ_A_Q2").unwrap();
-    let (len_a2, ms_a2, mns_a2, ino_a2) = stat_obj_file_stamp(&obj_a).unwrap();
+    let stamp_a2 = crate::local_stamp::LocalStamp::file(&obj_a).unwrap();
 
     // Case 2a: Partial-miss cleared stamps (standard behavior).
     let state_cleared = SwiftIncState::default();
@@ -1064,10 +1133,7 @@ fn local_obj_stamp_reuse_never_reuses_stale_obj_across_layout_edit_and_revert() 
         LocalObjStamp {
             file_hash: hash_a.into(),
             obj_key: obj_key_a_sq2.into(),
-            len: len_a2,
-            mtime_sec: ms_a2,
-            mtime_nsec: mns_a2,
-            ino: ino_a2,
+            stamp: stamp_a2,
         },
     );
     assert!(!local_obj_stamp_matches(
@@ -2686,7 +2752,7 @@ let package = Package(
     assert_eq!(tuning.arch, "arm64_32");
     assert_eq!(tuning.swift_opt_flag, "-Osize");
     assert_eq!(tuning.clang_opt_flag, "-Os");
-    assert!(!tuning.enable_testing_local);
+    assert!(!tuning.testability.enabled(false));
     assert!(!tuning.use_wholemodule);
 
     assert_eq!(
@@ -2956,8 +3022,11 @@ final class CalcXCTests: XCTestCase {
     opts.platform = ApplePlatform::MacOs;
 
     // Cold build + execute (XCTestCase + Swift Testing @Test + @testable + Bundle.module!)
-    let cold = run_direct_macos_xctest(&opts, None, None)
-        .expect("cold standalone Package.swift direct xctest must succeed");
+    let cold = crate::direct_test_run::run_direct_test_suite(
+        &opts,
+        &crate::direct_test_run::DirectTestRunOptions::default(),
+    )
+    .expect("cold standalone Package.swift direct xctest must succeed");
     assert!(
         cold.ok,
         "expected passing standalone SPM tests:\n{}",
@@ -2973,8 +3042,11 @@ final class CalcXCTests: XCTestCase {
     assert_eq!(cold.project_kind, LinuxProjectKind::SwiftPackage);
 
     // Warm re-run: load-independent proof of 0 CAS misses (0 compiler/linker invocations)
-    let warm = run_direct_macos_xctest(&opts, None, None)
-        .expect("warm standalone Package.swift direct xctest must succeed");
+    let warm = crate::direct_test_run::run_direct_test_suite(
+        &opts,
+        &crate::direct_test_run::DirectTestRunOptions::default(),
+    )
+    .expect("warm standalone Package.swift direct xctest must succeed");
     assert!(warm.ok, "warm run failed:\n{}", warm.output);
     assert_eq!(
         warm.cas_misses, 0,
@@ -2997,8 +3069,11 @@ final class CalcXCTests: XCTestCase {
 "#,
     )
     .unwrap();
-    let failed = run_direct_macos_xctest(&opts, None, None)
-        .expect("failing test run should return structured result");
+    let failed = crate::direct_test_run::run_direct_test_suite(
+        &opts,
+        &crate::direct_test_run::DirectTestRunOptions::default(),
+    )
+    .expect("failing test run should return structured result");
     assert!(!failed.ok, "expected failing test run to report ok=false");
     assert!(
         failed.failed >= 1,
@@ -3166,26 +3241,23 @@ fn stat_hash_cache_rehashes_same_size_file_within_two_second_mtime_window() {
         "fresh (<2s) entry must not be persisted and must be re-hashed on next load"
     );
 
-    // Explicitly write a V3 stat-hash-v1.bin record carrying `orig_mtime` (within 2s of now)
+    // Explicitly write a V4 stat-hash-v1.bin record carrying `orig_mtime` (within 2s of now)
     // and stale `h1` to prove disk-loaded entries enforce the 2-second mtime window guard.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let pstr = f.to_str().unwrap().as_bytes();
         let mut raw = Vec::new();
-        raw.extend_from_slice(b"XLSH0003");
+        raw.extend_from_slice(b"XLSH0004");
         raw.push(1u8);
         raw.extend_from_slice(&1u32.to_le_bytes());
         raw.extend_from_slice(&(pstr.len() as u32).to_le_bytes());
         raw.extend_from_slice(pstr);
-        raw.extend_from_slice(&orig_meta.len().to_le_bytes());
-        raw.extend_from_slice(&orig_meta.mtime().to_le_bytes());
-        raw.extend_from_slice(&(orig_meta.mtime_nsec() as u32).to_le_bytes());
-        raw.extend_from_slice(&orig_meta.ino().to_le_bytes());
+        raw.extend_from_slice(&crate::local_stamp::LocalStamp::file(&f).unwrap().bytes());
         raw.extend_from_slice(&h1);
         raw.push(0u8);
         fs::write(td.path().join("stat-hash-v1.bin"), &raw).unwrap();
         let disk_cache = crate::spm_graph::StatHashCache::load(td.path());
+        assert_eq!(disk_cache.entry_count(), 1);
         let (len_disk, h_disk) = disk_cache.hash_file(&f).unwrap();
         assert_eq!(len1, len_disk);
         assert_ne!(
@@ -6219,6 +6291,9 @@ let package = Package(
             name: "CTrans",
             cSettings: [
                 .define("TRANS_HAS_CODEC"),
+            ],
+            cxxSettings: [
+                .define("TRANS_FROM_CXX"),
             ]
         ),
         .target(
@@ -6254,6 +6329,14 @@ let package = Package(
         "#include \"ctrans.h\"\n#ifdef TRANS_HAS_CODEC\nint trans_codec_fn(void) { return 7; }\n#endif\n",
     )
     .unwrap();
+    // Xcode 27.2 (27B52) shares both typed defines across all four languages.
+    for ext in ["c", "m", "cpp", "mm"] {
+        fs::write(
+            pkg.join(format!("Sources/CTrans/check_{ext}.{ext}")),
+            "#if !defined(TRANS_HAS_CODEC) || !defined(TRANS_FROM_CXX)\n#error Missing SwiftPM define\n#endif\n",
+        )
+        .unwrap();
+    }
     fs::write(
         pkg.join("Sources/CFoo/include/cfoo.h"),
         "#pragma once\n#ifdef FOO_HAS_CODEC\nint foo_codec_fn(void);\n#endif\n",
@@ -9957,6 +10040,7 @@ fn synthesized_c_modulemap_downstream_cas_keys_match_across_worktrees() {
         linker_frameworks: Vec::new(),
         linker_libraries: Vec::new(),
         has_cxx: false,
+        compile_framework_dir: None,
     };
     let dep_a = vec![make_dep(&hdr_a, &mm_a)];
     let dep_b = vec![make_dep(&hdr_b, &mm_b)];
@@ -11341,6 +11425,26 @@ fn spm_objc_compile_args_enable_fmodules_and_arc_and_reflect_in_cas_key() {
     assert_ne!(k_default, k_no_arc);
     assert_ne!(k_default, k_no_mods);
     assert_ne!(k_no_arc, k_no_mods);
+    let shared = make_spec(vec!["-DSHARED".into(), "-DSECOND".into()]);
+    let mut split = make_spec(vec!["-DSHARED".into()]);
+    split.cxx_flags.push("-DSECOND".into());
+    assert_ne!(key_for(&shared), key_for(&split));
+    for (src, cxx) in [(&m_src, false), (&mm_src, true), (&c_src, false)] {
+        let (flags, _) = build_spm_c_source_compile_args(
+            &split,
+            src,
+            "arm64-apple-ios17.0-simulator",
+            sdk,
+            "-O0",
+            LlvmLtoMode::Off,
+            &hdr_dirs,
+            &dep_mms,
+            &[],
+            &mc_dir,
+        );
+        assert!(flags.iter().any(|f| f == "-DSHARED"));
+        assert_eq!(flags.iter().any(|f| f == "-DSECOND"), cxx);
+    }
 }
 
 #[test]
@@ -11786,23 +11890,47 @@ fn dynamic_xcframework_incremental_staging_digest_and_signing_skip_guard() {
     assert_ne!(d1, d_info);
 
     // Signing skip guard must never skip when any bundle component changed.
-    assert!(app_bundle::should_skip_host_app_signing(
-        "abc", "abc", true, false, false, false, false, false
+    let base_skip = app_bundle::HostAppSignSkipInput {
+        prev_signed_digest: "abc",
+        bundle_digest: "abc",
+        code_resources_exists: true,
+        pre_res_mutated_non_exec: false,
+        nested_changed: false,
+        resources_changed: false,
+        info_changed: false,
+        binary_changed: false,
+    };
+    assert!(app_bundle::should_skip_host_app_signing(&base_skip));
+    assert!(!app_bundle::should_skip_host_app_signing(
+        &app_bundle::HostAppSignSkipInput {
+            nested_changed: true,
+            ..base_skip
+        }
     ));
     assert!(!app_bundle::should_skip_host_app_signing(
-        "abc", "abc", true, false, true, false, false, false
+        &app_bundle::HostAppSignSkipInput {
+            resources_changed: true,
+            ..base_skip
+        }
     ));
     assert!(!app_bundle::should_skip_host_app_signing(
-        "abc", "abc", true, false, false, true, false, false
+        &app_bundle::HostAppSignSkipInput {
+            info_changed: true,
+            ..base_skip
+        }
     ));
     assert!(!app_bundle::should_skip_host_app_signing(
-        "abc", "abc", true, false, false, false, true, false
+        &app_bundle::HostAppSignSkipInput {
+            binary_changed: true,
+            ..base_skip
+        }
     ));
     assert!(!app_bundle::should_skip_host_app_signing(
-        "abc", "abc", true, false, false, false, false, true
-    ));
-    assert!(!app_bundle::should_skip_host_app_signing(
-        "", "", true, false, false, false, false, false
+        &app_bundle::HostAppSignSkipInput {
+            prev_signed_digest: "",
+            bundle_digest: "",
+            ..base_skip
+        }
     ));
 }
 
@@ -13786,6 +13914,128 @@ fn app_info_plist_ls_requires_iphoneos_follows_xcode_27_generated_plists() {
 }
 
 #[test]
+fn info_plist_preserves_infoplist_key_whitespace_and_elides_xcode_27_empty_keys() {
+    let td = tempfile::tempdir().unwrap();
+    let src_plist = td.path().join("Info.plist");
+    fs::write(
+        &src_plist,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+  <key>CFBundleGetInfoString</key><string></string>
+  <key>NSHumanReadableCopyright</key><string></string>
+  <key>NSPrincipalClass</key><string></string>
+  <key>CustomEmptyKey</key><string></string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Note</string>
+      <key>CFBundleTypeIconFile</key><string></string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+    </dict>
+  </array>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let mut target = ResolvedPbxTarget {
+        id: "T_FSNOTES".into(),
+        name: "FSNotesApp".into(),
+        product_name: "FSNotesApp".into(),
+        module_name: "FSNotesApp".into(),
+        product_type: "com.apple.product-type.application".into(),
+        bundle_id: "com.example.fsnotes".into(),
+        marketing_version: "1.0".into(),
+        current_project_version: "1".into(),
+        deployment_target: "16.0".into(),
+        infoplist_file: Some(src_plist),
+        generate_infoplist: true,
+        ..Default::default()
+    };
+    target.build_settings.insert(
+        "INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription".into(),
+        "Save posters and Anime Sharing Cards into Photos. ".into(),
+    );
+    target.build_settings.insert(
+        "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption".into(),
+        " NO ".into(),
+    );
+    target.build_settings.insert(
+        "INFOPLIST_KEY_NSCameraUsageDescription".into(),
+        String::new(),
+    );
+    target.build_settings.insert(
+        "INFOPLIST_KEY_NSHumanReadableCopyright".into(),
+        String::new(),
+    );
+
+    let plist = crate::build_resolved_app_info_plist_with_manifest(
+        &target,
+        "com.example.fsnotes",
+        "1.0",
+        "1",
+        "16.0",
+        "27.2",
+        None,
+    )
+    .unwrap();
+
+    // Exact trailing whitespace from INFOPLIST_KEY_* survives verbatim, and explicitly empty
+    // non-elided INFOPLIST_KEY_* values (like Mlem's `INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = ""`)
+    // are emitted as `""` while elided keys (`NSHumanReadableCopyright`) are dropped.
+    assert_eq!(
+        plist
+            .get("NSPhotoLibraryAddUsageDescription")
+            .and_then(|v| v.as_string()),
+        Some("Save posters and Anime Sharing Cards into Photos. ")
+    );
+    assert_eq!(
+        plist
+            .get("NSCameraUsageDescription")
+            .and_then(|v| v.as_string()),
+        Some("")
+    );
+    assert_eq!(
+        plist
+            .get("ITSAppUsesNonExemptEncryption")
+            .and_then(|v| v.as_boolean()),
+        Some(false)
+    );
+    // Xcode 27.2 empty-key elision drops empty CFBundleGetInfoString, NSHumanReadableCopyright,
+    // NSPrincipalClass, and nested CFBundleTypeIconFile, while keeping non-empty and non-listed keys.
+    assert!(!plist.contains_key("CFBundleGetInfoString"));
+    assert!(!plist.contains_key("NSHumanReadableCopyright"));
+    assert!(!plist.contains_key("NSPrincipalClass"));
+    assert_eq!(
+        plist.get("CustomEmptyKey").and_then(|v| v.as_string()),
+        Some(""),
+        "non-listed empty string key must not be elided"
+    );
+    let doc_types = plist
+        .get("CFBundleDocumentTypes")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    let doc0 = doc_types[0].as_dictionary().unwrap();
+    assert!(
+        !doc0.contains_key("CFBundleTypeIconFile"),
+        "nested empty CFBundleTypeIconFile must be elided recursively"
+    );
+    assert_eq!(
+        doc0.get("CFBundleTypeRole").and_then(|v| v.as_string()),
+        Some("Editor"),
+        "non-empty CFBundleTypeRole must be preserved"
+    );
+    assert_eq!(
+        crate::pbxproj_build::INFOPLIST_ELIDE_IF_EMPTY_KEYS.len(),
+        24,
+        "Xcode 27.2 elision table has exactly 24 keys"
+    );
+}
+
+#[test]
 fn asset_optimization_icon_resolution_and_bundle_resource_presence_checks() {
     let mut bs = BTreeMap::new();
     assert_eq!(resolve_asset_catalog_optimization(&bs), None);
@@ -14051,14 +14301,70 @@ fn simulator_embedded_entitlements_uses_faketeamid_when_team_unset_and_reads_tar
         .collect();
     assert_eq!(
         groups,
+        vec!["FAKETEAMID.com.example.shared", "com.example.team"]
+    );
+
+    // 1b. Even when a login Keychain fallback team is supplied via `effective_team`,
+    //     `$(TeamIdentifierPrefix)` stays empty unless `DEVELOPMENT_TEAM` is explicitly set.
+    let sim_kc = resolve_simulator_embedded_entitlements(
+        &target,
+        "TEAM123456",
+        "com.example.demo",
+        ApplePlatform::IosSimulator,
+    )
+    .unwrap()
+    .expect("simulator entitlements with keychain fallback team");
+    let kc_parsed: plist::Dictionary = plist::from_bytes(&sim_kc.xml_bytes).unwrap();
+    assert_eq!(
+        kc_parsed
+            .get("application-identifier")
+            .and_then(|v| v.as_string()),
+        Some("TEAM123456.com.example.demo")
+    );
+    let kc_groups: Vec<&str> = kc_parsed
+        .get("keychain-access-groups")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_string())
+        .collect();
+    assert_eq!(
+        kc_groups,
+        vec!["TEAM123456.com.example.shared", "com.example.team"]
+    );
+
+    // 1c. When `DEVELOPMENT_TEAM` IS explicitly configured on the target, `$(TeamIdentifierPrefix)`
+    //     expands to `<DEVELOPMENT_TEAM>.`.
+    let mut explicit_team_target = target.clone();
+    explicit_team_target
+        .build_settings
+        .insert("DEVELOPMENT_TEAM".into(), "ABCD123456".into());
+    let sim_explicit = resolve_simulator_embedded_entitlements(
+        &explicit_team_target,
+        "ABCD123456",
+        "com.example.demo",
+        ApplePlatform::IosSimulator,
+    )
+    .unwrap()
+    .expect("simulator entitlements with explicit DEVELOPMENT_TEAM");
+    let exp_parsed: plist::Dictionary = plist::from_bytes(&sim_explicit.xml_bytes).unwrap();
+    let exp_groups: Vec<&str> = exp_parsed
+        .get("keychain-access-groups")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_string())
+        .collect();
+    assert_eq!(
+        exp_groups,
         vec![
-            "FAKETEAMID.com.example.shared",
-            "FAKETEAMID.com.example.team"
+            "ABCD123456.com.example.shared",
+            "ABCD123456.com.example.team"
         ]
     );
 
-    // 2. PBXProject.attributes.TargetAttributes.<tid>.DevelopmentTeam populates DEVELOPMENT_TEAM
-    //    when buildSettings omits it.
+    // 2. An omitted team may use the device target attribute. Xcode ignores that
+    //    attribute when evaluating simulator entitlements.
     let proj_dir = td.path().join("AttrTeam.xcodeproj");
     fs::create_dir_all(&proj_dir).unwrap();
     fs::write(
@@ -14088,21 +14394,28 @@ fn simulator_embedded_entitlements_uses_faketeamid_when_team_unset_and_reads_tar
 }"#,
     )
     .unwrap();
-    let parsed_pbx = crate::pbxproj_build::PbxProject::parse_xcodeproj_for_platform(
-        &proj_dir,
-        "Debug",
-        ApplePlatform::IosSimulator,
-        Some("26.0"),
-    )
-    .unwrap();
-    let pbx_target = parsed_pbx.select_application_target(None).unwrap();
-    assert_eq!(
-        pbx_target
-            .build_settings
-            .get("DEVELOPMENT_TEAM")
-            .map(String::as_str),
-        Some("ATTR987654")
-    );
+    for (platform, expected) in [
+        (ApplePlatform::Ios, Some("ATTR987654")),
+        (ApplePlatform::IosSimulator, None),
+    ] {
+        let parsed_pbx = crate::pbxproj_build::PbxProject::parse_xcodeproj_for_platform(
+            &proj_dir,
+            "Debug",
+            platform,
+            Some("26.0"),
+        )
+        .unwrap();
+        let pbx_target = parsed_pbx.select_application_target(None).unwrap();
+        assert_eq!(
+            pbx_target
+                .build_settings
+                .get("DEVELOPMENT_TEAM")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty()),
+            expected,
+            "{platform:?}"
+        );
+    }
 
     // 3. XcodeGen `options.developmentTeam` populates DEVELOPMENT_TEAM for both app and widget.
     let yml_dir = td.path().join("yml_app");
@@ -14661,6 +14974,7 @@ fn extract_appintents_metadata_fails_loudly_when_const_values_missing() {
             compile_cwd: td.path(),
             swift_sources: &[],
             const_values_files: &[missing],
+            static_metadata_files: &[],
             binary_file: &bin,
             dest_resources_dir: td.path(),
         },
@@ -15934,6 +16248,9 @@ printf 'OBJ' > "$out"
             dynamic_framework_bundle: None,
             dynamic_framework_product_name: None,
             dynamic_framework_digest: None,
+            dynamic_framework_transitive_only: false,
+            dynamic_framework_is_promoted: false,
+            compile_framework_dir: None,
         },
     );
     persist_app_hot_index(PersistAppHotIndexSpec {
@@ -16791,6 +17108,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(file), bytes).unwrap();
     }
+    super::link::set_exec_permissions(&ext_src.join("ShareExt")).unwrap();
     fs::create_dir_all(app_dir.join("Frameworks/Obsolete.framework")).unwrap();
     fs::write(
         app_dir.join("Frameworks/Obsolete.framework/Obsolete"),
@@ -16879,6 +17197,9 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
         dynamic_framework_bundle: None,
         dynamic_framework_product_name: None,
         dynamic_framework_digest: None,
+        dynamic_framework_transitive_only: false,
+        dynamic_framework_is_promoted: false,
+        compile_framework_dir: None,
     };
     let target = ResolvedPbxTarget {
         id: "APP".into(),
@@ -16958,6 +17279,7 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
             mk_spm("PkgB::UI", spm2_src, "spm-dig-2"),
         ],
         transitive_dep_spm_deps: Vec::new(),
+        appex_promoted_spm_deps: Vec::new(),
         resolved_xcframeworks: Vec::new(),
         target_macro_plugins: Vec::new(),
         extra_c_defs: Vec::new(),
@@ -17078,6 +17400,16 @@ fn embed_app_nested_bundles_parallel_stages_frameworks_appex_and_spm_bundles_det
     let out2 = embed_app_nested_bundles(&spec2, &layout, &layout.exec_path).unwrap();
     assert!(!out2.nested_changed);
     assert_eq!(out2.embedded_digests, out.embedded_digests);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ext = app_dir.join("PlugIns/ShareExt.appex/ShareExt");
+        fs::set_permissions(&ext, fs::Permissions::from_mode(0o644)).unwrap();
+        let repaired = embed_app_nested_bundles(&spec2, &layout, &layout.exec_path).unwrap();
+        assert!(repaired.nested_changed);
+        assert!(super::link::linked_output_is_executable(&ext));
+        assert_eq!(fs::read(ext).unwrap(), b"ext-macho");
+    }
 }
 
 #[test]
@@ -17207,6 +17539,7 @@ fn embed_app_nested_bundles_routes_explicit_extensions_copy_files_and_cleans_sta
         has_recompiled_abi_pruned_dep: false,
         target_spm_deps: Vec::new(),
         transitive_dep_spm_deps: Vec::new(),
+        appex_promoted_spm_deps: Vec::new(),
         resolved_xcframeworks: Vec::new(),
         target_macro_plugins: Vec::new(),
         extra_c_defs: Vec::new(),
@@ -17430,6 +17763,7 @@ fn embed_conflicts_with_target_resources_catches_prev_bstate_pruning_and_flat_ne
         has_recompiled_abi_pruned_dep: false,
         target_spm_deps: Vec::new(),
         transitive_dep_spm_deps: Vec::new(),
+        appex_promoted_spm_deps: Vec::new(),
         resolved_xcframeworks: Vec::new(),
         target_macro_plugins: Vec::new(),
         extra_c_defs: Vec::new(),
@@ -18660,4 +18994,28 @@ fn resolve_direct_signing_plan_adhoc_inspect_skips_profile_search_dirs_and_expli
             .expect("code_sign=false signing plan must succeed");
     assert_eq!(plan_no_sign.candidate_profiles.len(), 2);
     assert!(plan_no_sign.explicit_main_profile.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_outputs_must_be_executable_and_independent_of_aliases() {
+    use super::link::linked_output_is_executable;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("Example");
+    fs::write(&binary, b"linked output").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(linked_output_is_executable(&binary));
+    let before = dir_tree_stat_signature_excluding(root.path(), &[]);
+    for mode in [0o644, 0o655] {
+        fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(!linked_output_is_executable(&binary));
+        assert_ne!(dir_tree_stat_signature_excluding(root.path(), &[]), before);
+    }
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let alias = root.path().join("alias");
+    symlink(&binary, &alias).unwrap();
+    assert!(!linked_output_is_executable(&alias));
+    fs::write(&binary, []).unwrap();
+    assert!(!linked_output_is_executable(&binary));
 }

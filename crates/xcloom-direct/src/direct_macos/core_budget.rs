@@ -148,7 +148,7 @@ pub(super) fn pack_lpt_swift_batches(file_sizes: &[(usize, u64)]) -> Vec<Vec<usi
         // SDK module imports across ~6–8 files (medium) or ~24–48 files (monolithic) instead of
         // spawning 20–24 separate frontend processes per 40–76 file target. Because LPT assigns the
         // largest files first into the lightest bin, giant outlier files naturally stay isolated.
-        let workers = super::perf_core_jobs().max(8);
+        let workers = super::toolchain::perf_core_jobs().max(8);
         let total_bytes: u64 = sorted.iter().map(|(_, sz)| *sz).sum();
         let num_bins = if n >= 120 {
             n.div_ceil(48).max(workers).min(n)

@@ -1,6 +1,10 @@
 //! Safe cleanup of XCLoom-marked branch container stores.
 
-use super::switch_sim::*;
+use super::runtime_build::validate_sim_bundle_id;
+use super::sim_store::{
+    default_branch_sim_lock_dir, read_branch_store_state, validate_runtime_cache_marker,
+    validate_snapshot_marker, validate_store_root_marker, BranchSimProcessLock, BranchStoreState,
+};
 use super::{SNAPSHOT_MARKER_FILENAME, STORE_MARKER_FILENAME};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};

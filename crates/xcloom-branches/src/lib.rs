@@ -1,3 +1,10 @@
+//! On-device branch bundle packaging, hot-switch safety, and reversible runtime sandboxes.
+//!
+//! Owns the `.xcbr` content-addressed branch bundle format, switch-gear classification,
+//! SwiftUI opaque-body/source-tag staging, and per-branch sandbox runtime compilation.
+//! Does not own build orchestration, code signing, or simulator leasing.
+//! Depends on `xcloom-core`.
+
 pub mod bundle_store;
 pub mod device_switch;
 pub mod opaque_thunk;

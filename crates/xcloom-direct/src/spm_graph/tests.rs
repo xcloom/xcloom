@@ -2109,7 +2109,7 @@ fn stat_hash_cache_fresh_file_in_session_hit_and_aged_only_persistence() {
         std::str::from_utf8(bytes).is_ok_and(|s| s.contains("AppIntents"))
     };
 
-    // 1. Fresh (<2s old) file hits in-session unconditionally on repeat lookups!
+    // 1. A fresh (<2s old) file hits within a session while its stamp matches.
     assert!(sc.file_uses_appintents(&fresh, detector));
     assert_eq!(detector_calls.load(Ordering::Relaxed), 1);
     assert!(sc.file_uses_appintents(&fresh, detector));
@@ -2119,21 +2119,12 @@ fn stat_hash_cache_fresh_file_in_session_hit_and_aged_only_persistence() {
         "repeat lookup on fresh file within the same build session must hit in-memory cache"
     );
 
-    let (len1, h1) = sc.hash_file(&fresh).unwrap();
-    let (_, _) = sc.hash_file(&aged).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Strip read permission without altering (len, mtime, ino, dev): an in-session hit MUST
-        // succeed without opening the file!
-        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o000)).unwrap();
-        let res = sc.hash_file(&fresh);
-        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            res.expect("fresh in-session hash_file must not re-read disk"),
-            (len1, h1)
-        );
-    }
+    // Observe reads directly. Removing permission also changes ctime and invalidates the stamp.
+    let expected_fresh = sc.hash_file(&fresh).unwrap();
+    let expected_aged = sc.hash_file(&aged).unwrap();
+    assert_eq!(sc.hash_file(&fresh).unwrap(), expected_fresh);
+    assert_eq!(sc.read_count(&fresh), 1);
+    assert_eq!(sc.read_count(&aged), 1);
 
     // 2. save_if_dirty() persists ONLY aged entries (never un-aged <2s files).
     sc.save_if_dirty();
@@ -2148,18 +2139,20 @@ fn stat_hash_cache_fresh_file_in_session_hit_and_aged_only_persistence() {
         "fresh (<2s) entry must NOT be persisted to disk: {persisted:?}"
     );
 
-    // 3. Disk-loaded aged entry hits without re-reading disk.
+    // 3. The persisted digest is usable without reading bytes, until the file changes.
+    assert_eq!(sc2.hash_file(&aged).unwrap(), expected_aged);
+    assert_eq!(sc2.read_count(&aged), 0);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let expected_aged = sc.hash_file(&aged).unwrap();
-        fs::set_permissions(&aged, fs::Permissions::from_mode(0o000)).unwrap();
-        let hit_res = sc2.hash_file(&aged);
-        fs::set_permissions(&aged, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            hit_res.expect("aged disk-loaded entry must hit without re-reading disk"),
-            expected_aged
-        );
+        for (cache, path, expected) in [(&sc, &fresh, expected_fresh), (&sc2, &aged, expected_aged)]
+        {
+            let before = cache.read_count(path);
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+            assert_eq!(cache.hash_file(path).unwrap(), expected);
+            assert_eq!(cache.read_count(path), before + 1);
+        }
     }
 }
 
@@ -3047,6 +3040,7 @@ let package = Package(
     let res_err = collect_processed_spm_resources(
         &esc_pkg.join("Sources/Foo/link"),
         &esc_pkg,
+        &[],
         &mut res,
         &mut cd,
         &mut cdm,
@@ -3058,6 +3052,61 @@ let package = Package(
             .to_string()
             .contains("resolves outside package root"),
         "unexpected resource error: {res_err}"
+    );
+
+    // `.process("Resources")` must honor SwiftPM `exclude:` paths (both nested directories
+    // like Stripe3DS2's `Resources/CertificateFiles` and individual files inside `.lproj`).
+    let ex_pkg = repo.join("ExcludedResPkg");
+    let res_dir = ex_pkg.join("Sources/Lib/Resources");
+    fs::create_dir_all(res_dir.join("CertificateFiles")).unwrap();
+    fs::create_dir_all(res_dir.join("en.lproj")).unwrap();
+    fs::write(res_dir.join("Keep.txt"), "ok").unwrap();
+    fs::write(res_dir.join("CertificateFiles/root.der"), b"\x30\x82").unwrap();
+    fs::write(
+        res_dir.join("en.lproj/Localizable.strings"),
+        "\"a\" = \"b\";",
+    )
+    .unwrap();
+    fs::write(res_dir.join("en.lproj/Skip.strings"), "\"x\" = \"y\";").unwrap();
+    let excludes = vec![
+        res_dir.join("CertificateFiles"),
+        res_dir.join("en.lproj/Skip.strings"),
+    ];
+    let mut kept_res = Vec::new();
+    let mut kept_cd = Vec::new();
+    let mut kept_cdm = Vec::new();
+    collect_processed_spm_resources(
+        &res_dir,
+        &ex_pkg,
+        &excludes,
+        &mut kept_res,
+        &mut kept_cd,
+        &mut kept_cdm,
+        None,
+    )
+    .unwrap();
+    assert!(
+        kept_res.contains(&crate::pbxproj_build::PbxResourceItem::BundleFile(
+            res_dir.join("Keep.txt")
+        )),
+        "non-excluded resource must be collected: {kept_res:?}"
+    );
+    assert!(
+        kept_res.contains(&crate::pbxproj_build::PbxResourceItem::LocalizedFile {
+            lang: "en".into(),
+            path: res_dir.join("en.lproj/Localizable.strings"),
+        }),
+        "non-excluded localized resource must be collected: {kept_res:?}"
+    );
+    assert!(
+        !kept_res.iter().any(|item| match item {
+            crate::pbxproj_build::PbxResourceItem::BundleFile(p)
+            | crate::pbxproj_build::PbxResourceItem::LocalizedFile { path: p, .. } => {
+                p.ends_with("root.der") || p.ends_with("Skip.strings")
+            }
+            _ => false,
+        }),
+        "excluded paths under `.process(...)` must be skipped: {kept_res:?}"
     );
 
     // 3. Confinement root parity: `parse_local_spm_package_manifest` confines `sources:` and
@@ -5030,10 +5079,11 @@ let package = Package(
 }
 
 #[test]
-fn detect_same_process_duplicate_static_spm_product_guards_shared_process_only() {
+fn plan_spm_dynamic_promotions_promotes_automatic_and_guards_explicit_static_diamonds() {
     use crate::pbxproj_build::{PbxSwiftPackageProductDep, ResolvedPbxTarget};
     use crate::spm_graph::{
-        detect_same_process_duplicate_static_spm_product, SpmProductStaticImageMap,
+        plan_spm_dynamic_promotions, DynamicSpmUnitKey, FullSpmGraph, ResolvedSpmTarget,
+        SpmProductKind, SpmPromotionPlan, SpmScopedProduct, SpmTargetType,
     };
 
     let mk_target =
@@ -5054,12 +5104,61 @@ fn detect_same_process_duplicate_static_spm_product_guards_shared_process_only()
                 .collect(),
             ..Default::default()
         };
-    let static_one = |req: &PbxSwiftPackageProductDep| SpmProductStaticImageMap {
-        direct_static_targets: BTreeSet::from([req.product_name.clone()]),
-        dynamic_product_images: BTreeMap::new(),
+    let mk_graph = |kind: SpmProductKind| {
+        let mut g = FullSpmGraph::default();
+        for pname in ["Alamofire", "BonMot"] {
+            let key = format!("alamofire::{pname}");
+            g.targets.insert(
+                key.clone(),
+                ResolvedSpmTarget {
+                    key: key.clone(),
+                    package_identity: "alamofire".into(),
+                    package_name: "Alamofire".into(),
+                    package_root: PathBuf::from("/virtual/alamofire"),
+                    name: pname.into(),
+                    module_name: pname.into(),
+                    target_type: SpmTargetType::Regular,
+                    target_dir: PathBuf::from("/virtual/alamofire/Sources"),
+                    public_headers_dir: None,
+                    sources: Vec::new(),
+                    resources: Vec::new(),
+                    copy_resources: Vec::new(),
+                    core_data_models: Vec::new(),
+                    core_data_mapping_models: Vec::new(),
+                    dependency_keys: Vec::new(),
+                    has_unrepresented_host_deps: false,
+                    plugin_usages: Vec::new(),
+                    swift_language_mode: "5".into(),
+                    deployment_target: Some("16.0".into()),
+                    package_access: false,
+                    swift_flags: Vec::new(),
+                    c_flags: Vec::new(),
+                    cxx_flags: Vec::new(),
+                    c_language_standard: None,
+                    cxx_language_standard: None,
+                    linker_frameworks: Vec::new(),
+                    linker_libraries: Vec::new(),
+                    binary_xcframework_path: None,
+                    system_modulemap_path: None,
+                    header_search_dirs: Vec::new(),
+                },
+            );
+            g.scoped_products.insert(
+                ("alamofire".into(), pname.into()),
+                SpmScopedProduct {
+                    package_identity: "alamofire".into(),
+                    name: pname.into(),
+                    kind,
+                    target_keys: vec![key],
+                },
+            );
+        }
+        g
     };
 
-    // 1. App + embedded dynamic Framework both statically linking `Alamofire` -> SAME process -> CAUGHT!
+    // 1. App + embedded dynamic Framework sharing `Alamofire`:
+    //    - `.automatic` -> promoted to `Alamofire_-213FC01918BCE467_PackageProduct.framework`!
+    //    - explicit `.static` -> fails closed with canonical `spm-duplicate-static-product` code!
     let fw = mk_target(
         "FW",
         "AmperfyKit",
@@ -5074,10 +5173,30 @@ fn detect_same_process_duplicate_static_spm_product_guards_shared_process_only()
         &["FW"],
         &["Alamofire"],
     );
-    let reason = detect_same_process_duplicate_static_spm_product(&[&fw, &app], static_one)
-        .expect("App + dynamic Framework sharing a static SPM target must fall back");
+    let auto_graph = mk_graph(SpmProductKind::Automatic);
+    match plan_spm_dynamic_promotions(&auto_graph, &[&fw, &app], Some(ApplePlatform::IosSimulator))
+    {
+        SpmPromotionPlan::Planned { promoted } => {
+            assert_eq!(promoted.len(), 1);
+            assert_eq!(
+                promoted[&DynamicSpmUnitKey::Product("alamofire".into(), "Alamofire".into())]
+                    .framework_name,
+                "Alamofire_-213FC01918BCE467_PackageProduct"
+            );
+        }
+        other => panic!("automatic Alamofire diamond must promote cleanly, got {other:?}"),
+    }
+
+    let static_graph = mk_graph(SpmProductKind::Static);
+    let SpmPromotionPlan::Unsupported(reason) = plan_spm_dynamic_promotions(
+        &static_graph,
+        &[&fw, &app],
+        Some(ApplePlatform::IosSimulator),
+    ) else {
+        panic!("explicit .static Alamofire diamond must fail closed");
+    };
     assert!(
-        reason.contains("same-process duplicate static SwiftPM target 'Alamofire'")
+        reason.contains("same-process duplicate static SwiftPM product 'Alamofire'")
             && reason.contains("Amperfy")
             && reason.contains("AmperfyKit"),
         "unexpected reason: {reason}"
@@ -5086,26 +5205,16 @@ fn detect_same_process_duplicate_static_spm_product_guards_shared_process_only()
     assert_eq!(fb.len(), 1);
     assert_eq!(fb[0].code, "spm-duplicate-static-product");
 
-    // 2. Explicit `type: .dynamic` SPM product shared by App + dynamic Framework -> single shared
-    //    `Alamofire.framework` image -> SAFE!
+    // 2. Explicit `type: .dynamic` SPM product shared by App + dynamic Framework -> 0 promotions.
+    let dyn_graph = mk_graph(SpmProductKind::Dynamic);
     assert_eq!(
-        detect_same_process_duplicate_static_spm_product(&[&fw, &app], |req| {
-            if req.product_name == "Alamofire" {
-                SpmProductStaticImageMap {
-                    direct_static_targets: BTreeSet::new(),
-                    dynamic_product_images: BTreeMap::from([(
-                        "Alamofire.framework".into(),
-                        BTreeSet::from(["alamofire::Alamofire".into()]),
-                    )]),
-                }
-            } else {
-                static_one(req)
-            }
-        }),
-        None
+        plan_spm_dynamic_promotions(&dyn_graph, &[&fw, &app], Some(ApplePlatform::IosSimulator)),
+        SpmPromotionPlan::Planned {
+            promoted: BTreeMap::new(),
+        }
     );
 
-    // 3. App + AppEx both statically linking `Alamofire` (SEPARATE processes!) -> SAFE!
+    // 3. App + AppEx both linking static/automatic `Alamofire` (SEPARATE processes!) -> 0 promotions, no fallback!
     let appex = mk_target(
         "EXT",
         "WidgetsExtension",
@@ -5121,11 +5230,17 @@ fn detect_same_process_duplicate_static_spm_product_guards_shared_process_only()
         &["Alamofire"],
     );
     assert_eq!(
-        detect_same_process_duplicate_static_spm_product(&[&appex, &app_with_ext], static_one),
-        None
+        plan_spm_dynamic_promotions(
+            &static_graph,
+            &[&appex, &app_with_ext],
+            Some(ApplePlatform::IosSimulator)
+        ),
+        SpmPromotionPlan::Planned {
+            promoted: BTreeMap::new(),
+        }
     );
 
-    // 4. Two dynamic Frameworks linked by the same App both statically linking `BonMot` -> CAUGHT!
+    // 4. Two dynamic Frameworks linked by the same App sharing explicit `.static` `BonMot` -> CAUGHT!
     let fw_a = mk_target(
         "FWA",
         "SignalServiceKit",
@@ -5147,14 +5262,17 @@ fn detect_same_process_duplicate_static_spm_product_guards_shared_process_only()
         &["FWA", "FWB"],
         &[],
     );
-    let sig_reason =
-        detect_same_process_duplicate_static_spm_product(&[&fw_a, &fw_b, &signal_app], static_one)
-            .expect("two dynamic frameworks in same App sharing static SPM target must fall back");
+    let SpmPromotionPlan::Unsupported(sig_reason) = plan_spm_dynamic_promotions(
+        &static_graph,
+        &[&fw_a, &fw_b, &signal_app],
+        Some(ApplePlatform::IosSimulator),
+    ) else {
+        panic!("two dynamic frameworks sharing explicit .static BonMot must fail closed");
+    };
     assert!(sig_reason.contains("BonMot"), "unexpected: {sig_reason}");
 
-    // 5. Transitive shared static SwiftPM target via DIFFERENT product names AND explicit
-    //    `type: .dynamic` product images absorbing static targets -> CAUGHT at preflight via real
-    //    on-disk Package.swift manifests!
+    // 5. Real on-disk Package.swift preflight parity: automatic diamonds promote (Ok) while
+    //    explicit `type: .static` diamonds fail closed (`Fallback`).
     let td = tempfile::tempdir().unwrap();
     let pkg_dir = td.path().join("SharedPkg");
     fs::create_dir_all(pkg_dir.join("Sources/Core")).unwrap();
@@ -5177,6 +5295,7 @@ let package = Package(
     name: "SharedPkg",
     products: [
         .library(name: "Core", targets: ["Core"]),
+        .library(name: "CoreStatic", type: .static, targets: ["Core"]),
         .library(name: "CoreDyn", type: .dynamic, targets: ["Core"]),
         .library(name: "Extra", targets: ["Extra"]),
         .library(name: "ExtraDyn", type: .dynamic, targets: ["Extra"]),
@@ -5231,6 +5350,8 @@ let package = Package(
         package_dir: Some(dir.to_path_buf()),
         remote_url: None,
     };
+
+    // 5a. Automatic `App -> Extra (-> Core)` + `Kit -> Core` promotes `Core.framework` -> Ok!
     let kit_core = ResolvedPbxTarget {
         id: "KIT".into(),
         name: "Kit".into(),
@@ -5248,69 +5369,67 @@ let package = Package(
         swift_package_products: vec![mk_dep("Extra", "sharedpkg", &pkg_dir)],
         ..Default::default()
     };
-    match crate::spm_graph::verify_pbx_spm_products_for_platform(
-        &proj,
-        &[&kit_core, &app_extra],
-        &[],
-        false,
-        verify_opts(),
-    ) {
-        crate::spm_graph::SpmProductCheckOutcome::Fallback(msg) => {
-            assert!(
-                msg.contains("same-process duplicate static SwiftPM target 'sharedpkg::Core'")
-                    && msg.contains("DemoApp")
-                    && msg.contains("Kit"),
-                "unexpected fallback msg: {msg}"
-            );
-        }
-        other => panic!("expected transitive duplicate static target Fallback, got {other:?}"),
-    }
+    assert_eq!(
+        crate::spm_graph::verify_pbx_spm_products_for_platform(
+            &proj,
+            &[&kit_core, &app_extra],
+            &[],
+            false,
+            verify_opts(),
+        ),
+        crate::spm_graph::SpmProductCheckOutcome::Ok
+    );
 
-    // 5b. Single-target App linking `.dynamic` `ExtraDyn` (absorbs static `Core`) AND static `Core`
-    //     -> `DemoApp` + `ExtraDyn.framework` both define `sharedpkg::Core` -> CAUGHT!
-    let app_dyn_and_static = ResolvedPbxTarget {
-        id: "HOST_DS".into(),
+    // 5b. Explicit `type: .static` `CoreStatic` in App + Kit -> FAILS CLOSED at preflight!
+    let kit_static = ResolvedPbxTarget {
+        id: "KIT_ST".into(),
+        name: "Kit".into(),
+        product_name: "Kit".into(),
+        product_type: "com.apple.product-type.framework".into(),
+        swift_package_products: vec![mk_dep("CoreStatic", "sharedpkg", &pkg_dir)],
+        ..Default::default()
+    };
+    let app_static = ResolvedPbxTarget {
+        id: "HOST_ST".into(),
         name: "DemoApp".into(),
         product_name: "DemoApp".into(),
         product_type: "com.apple.product-type.application".into(),
-        swift_package_products: vec![
-            mk_dep("ExtraDyn", "sharedpkg", &pkg_dir),
-            mk_dep("Core", "sharedpkg", &pkg_dir),
-        ],
+        dependency_target_ids: vec!["KIT_ST".into()],
+        swift_package_products: vec![mk_dep("CoreStatic", "sharedpkg", &pkg_dir)],
         ..Default::default()
     };
     match crate::spm_graph::verify_pbx_spm_products_for_platform(
         &proj,
-        &[&app_dyn_and_static],
+        &[&kit_static, &app_static],
         &[],
         false,
         verify_opts(),
     ) {
         crate::spm_graph::SpmProductCheckOutcome::Fallback(msg) => {
             assert!(
-                msg.contains("sharedpkg::Core")
+                msg.contains("same-process duplicate static SwiftPM product 'CoreStatic'")
                     && msg.contains("DemoApp")
-                    && msg.contains("ExtraDyn.framework"),
-                "unexpected ExtraDyn+Core fallback msg: {msg}"
+                    && msg.contains("Kit"),
+                "unexpected explicit static fallback msg: {msg}"
             );
         }
-        other => panic!("expected ExtraDyn + Core in App Fallback, got {other:?}"),
+        other => panic!("expected explicit .static CoreStatic Fallback, got {other:?}"),
     }
 
-    // 5c. App links `.dynamic` `ExtraDyn` (absorbs `Core`), `Kit.framework` links static `Core`
-    //     -> `ExtraDyn.framework` + `Kit` both define `sharedpkg::Core` -> CAUGHT!
-    let app_extradyn = ResolvedPbxTarget {
-        id: "HOST_ED".into(),
+    // 5c. Explicit `type: .dynamic` `ExtraDyn` (absorbs `Core`) + explicit `.static` `CoreStatic`
+    //     -> FAILS CLOSED!
+    let app_extradyn_static = ResolvedPbxTarget {
+        id: "HOST_EDS".into(),
         name: "DemoApp".into(),
         product_name: "DemoApp".into(),
         product_type: "com.apple.product-type.application".into(),
-        dependency_target_ids: vec!["KIT".into()],
+        dependency_target_ids: vec!["KIT_ST".into()],
         swift_package_products: vec![mk_dep("ExtraDyn", "sharedpkg", &pkg_dir)],
         ..Default::default()
     };
     match crate::spm_graph::verify_pbx_spm_products_for_platform(
         &proj,
-        &[&kit_core, &app_extradyn],
+        &[&kit_static, &app_extradyn_static],
         &[],
         false,
         verify_opts(),
@@ -5320,14 +5439,14 @@ let package = Package(
                 msg.contains("sharedpkg::Core")
                     && msg.contains("ExtraDyn.framework")
                     && msg.contains("Kit"),
-                "unexpected ExtraDyn + Kit fallback msg: {msg}"
+                "unexpected ExtraDyn + CoreStatic fallback msg: {msg}"
             );
         }
-        other => panic!("expected ExtraDyn + Kit->Core Fallback, got {other:?}"),
+        other => panic!("expected ExtraDyn + Kit->CoreStatic Fallback, got {other:?}"),
     }
 
-    // 5d. Cross-package: App links `.dynamic` `TopDyn` (depends on `SharedPkg.Core`), `Kit` links
-    //     static `SharedPkg.Core` -> `TopDyn.framework` + `Kit` both define `sharedpkg::Core` -> CAUGHT!
+    // 5d. Cross-package: App links `.dynamic` `TopDyn` (depends on automatic `SharedPkg.Core`),
+    //     `Kit` links automatic `SharedPkg.Core` -> promotes `Core_*_PackageProduct` -> Ok!
     let app_topdyn = ResolvedPbxTarget {
         id: "HOST_TD".into(),
         name: "DemoApp".into(),
@@ -5337,23 +5456,16 @@ let package = Package(
         swift_package_products: vec![mk_dep("TopDyn", "toppkg", &top_pkg)],
         ..Default::default()
     };
-    match crate::spm_graph::verify_pbx_spm_products_for_platform(
-        &proj,
-        &[&kit_core, &app_topdyn],
-        &[],
-        false,
-        verify_opts(),
-    ) {
-        crate::spm_graph::SpmProductCheckOutcome::Fallback(msg) => {
-            assert!(
-                msg.contains("sharedpkg::Core")
-                    && msg.contains("TopDyn.framework")
-                    && msg.contains("Kit"),
-                "unexpected TopDyn + Kit fallback msg: {msg}"
-            );
-        }
-        other => panic!("expected cross-package TopDyn + Kit->Core Fallback, got {other:?}"),
-    }
+    assert_eq!(
+        crate::spm_graph::verify_pbx_spm_products_for_platform(
+            &proj,
+            &[&kit_core, &app_topdyn],
+            &[],
+            false,
+            verify_opts(),
+        ),
+        crate::spm_graph::SpmProductCheckOutcome::Ok
+    );
 
     // 5e. Both App and Kit link the SAME `.dynamic` `CoreDyn` -> 1 shared `CoreDyn.framework` -> SAFE!
     let kit_coredyn = ResolvedPbxTarget {
@@ -5384,13 +5496,13 @@ let package = Package(
         crate::spm_graph::SpmProductCheckOutcome::Ok
     );
 
-    // 5f. Separate processes (App -> ExtraDyn, AppEx -> static Core) -> SAFE!
+    // 5f. Separate processes (App -> ExtraDyn, AppEx -> CoreStatic) -> SAFE!
     let ext_t = ResolvedPbxTarget {
         id: "EXT_TR".into(),
         name: "DemoExt".into(),
         product_name: "DemoExt".into(),
         product_type: "com.apple.product-type.app-extension".into(),
-        swift_package_products: vec![mk_dep("Core", "sharedpkg", &pkg_dir)],
+        swift_package_products: vec![mk_dep("CoreStatic", "sharedpkg", &pkg_dir)],
         ..Default::default()
     };
     let app_ext_t = ResolvedPbxTarget {

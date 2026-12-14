@@ -276,7 +276,7 @@ pub(crate) fn format_local_build_summary(
     if let Some(line) = always_run_scripts_line(build) {
         lines.push(line);
     }
-    if let Some(line) = receipt_skip_line(build) {
+    if let Some(line) = receipt_line(build) {
         lines.push(line);
     }
     if ok {
@@ -333,8 +333,11 @@ fn always_run_scripts_line(build: &Value) -> Option<String> {
     }
 }
 
-/// Concise summary line when the direct build receipt was skipped for a structured reason.
-fn receipt_skip_line(build: &Value) -> Option<String> {
+/// Identify whole-product reuse separately from individual cache lookups.
+fn receipt_line(build: &Value) -> Option<String> {
+    if build["receipt_hit"] == true {
+        return Some("  receipt  reused existing product".into());
+    }
     let reason = build
         .get("receipt_skip_reason")
         .and_then(Value::as_str)

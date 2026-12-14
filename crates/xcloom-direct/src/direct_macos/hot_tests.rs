@@ -1,4 +1,6 @@
 use super::*;
+use crate::direct_macos::link::BuiltDirectTarget;
+use crate::direct_macos::spm_build::{BuiltDirectSpmTarget, CompiledSpmGraphOut};
 use sha2::{Digest, Sha256};
 
 #[test]
@@ -586,6 +588,9 @@ fn static_and_spm_host_attribution_follows_link_graph_and_preserves_target_sort_
         dynamic_framework_bundle: None,
         dynamic_framework_product_name: None,
         dynamic_framework_digest: None,
+        dynamic_framework_transitive_only: false,
+        dynamic_framework_is_promoted: false,
+        compile_framework_dir: None,
     };
     let mut spm_compiled = CompiledSpmGraphOut {
         graph,
@@ -637,7 +642,7 @@ fn static_and_spm_host_attribution_follows_link_graph_and_preserves_target_sort_
 
 #[test]
 fn accepted_patch_abi_overlay_commits_via_apply_index_additions_and_roundtrips_json() {
-    use super::hot_layout_binary::{
+    use crate::direct_macos::hot_layout_binary::{
         AcceptedPatchAbiOverlay, DescriptorKind, SwiftFieldRecordAbi, SwiftTypeAbi,
     };
 

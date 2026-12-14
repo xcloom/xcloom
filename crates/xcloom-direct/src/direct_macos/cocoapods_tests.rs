@@ -1,6 +1,20 @@
 //! Unit tests and Real-Xcode macOS T1 Oracle for pre-generated CocoaPods
 //! (`Pods/Pods.xcodeproj` + `Pods/Manifest.lock`) support in Direct Engine.
 
+use super::clang_compile::compute_c_file_cache_key_with_pods;
+use super::cocoapods::{
+    check_cocoapods_preflight_readiness, check_cocoapods_resources_scripts_for_uncompiled,
+    compute_cocoapods_state_digest, execute_native_cocoapods_script_phase,
+    expand_cocoapods_shell_vars, filter_redundant_pod_linker_flags,
+    parse_cocoapods_resources_script_entries,
+};
+use super::keys::{
+    compute_link_cache_key_with_precomputed, compute_swift_target_cache_key_fast, LinkKeyInputs,
+    SwiftKeyInputs,
+};
+use super::link::BuiltDirectTarget;
+use super::preflight::load_or_parse_xcworkspace_cached;
+use super::toolchain::LlvmLtoMode;
 use super::*;
 use crate::pbxproj_build::{
     parse_xcworkspace_project_for_platform, LinuxProjectKind, PRODUCT_TYPE_RESOURCE_BUNDLE,

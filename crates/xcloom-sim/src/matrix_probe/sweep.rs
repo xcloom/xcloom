@@ -239,8 +239,7 @@ impl Drop for SimContentSizeGuard {
 
 #[cfg(target_os = "macos")]
 fn read_sim_content_size(udid: &str) -> Option<String> {
-    let out = std::process::Command::new("/usr/bin/xcrun")
-        .args(["simctl", "ui", udid, "content_size"])
+    let out = xcloom_core::simctl_runner::SimctlCommand::ui(udid, &["content_size"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -259,8 +258,7 @@ fn read_sim_content_size(_udid: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn apply_sim_content_size(udid: &str, simctl_size: &str) -> Result<()> {
-    let out = std::process::Command::new("/usr/bin/xcrun")
-        .args(["simctl", "ui", udid, "content_size", simctl_size])
+    let out = xcloom_core::simctl_runner::SimctlCommand::ui(udid, &["content_size", simctl_size])
         .output()
         .with_context(|| format!("running xcrun simctl ui {udid} content_size {simctl_size}"))?;
     if !out.status.success() {

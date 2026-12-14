@@ -11,12 +11,14 @@
 //!    `-Wl,-alias,<entry_sym>,_xcloom_app_main`, preserving per-file `.o` CAS sharing across
 //!    single-binary and two-layer variants.
 
+use super::keys::{atomic_commit_file_to_cas, MacosDirectBuildOptions};
+use super::link::set_exec_permissions;
 use super::link::{collect_other_ldflags_input_files, link_setting_args};
+use super::tests_build::direct_no_cache_env_enabled;
 use super::toolchain::is_xcode_bool_no;
-use super::{
-    atomic_commit_file_to_cas, direct_no_cache_env_enabled, run_direct_tool_ctx,
-    set_exec_permissions, DevLayout, DirectBuildCtx, MacosDirectBuildOptions, PublishMeta,
-};
+use super::toolchain::run_direct_tool_ctx;
+use super::variant::DevLayout;
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     product_link_flags, split_shell_words, unique_cache_tmp_path, PbxProject, ResolvedPbxTarget,
 };
@@ -25,12 +27,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 use xcloom_core::macho::{
     parse_macho_uuids, scan_macho_archive_or_object_symbols_file, select_primary_macho_uuid,
+    XCLOOM_TWO_LAYER_STUB_C,
 };
-use xcloom_sim::device_agent_sources::XCLOOM_TWO_LAYER_STUB_C;
 
 /// Explicit environment opt-in switch for callers constructing [`DevLayout`] (default-off).
 pub const XCLOOM_TWO_LAYER_DEV_ENV: &str = "XCLOOM_TWO_LAYER_DEV";

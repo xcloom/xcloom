@@ -457,9 +457,13 @@ fn parses_scheme_actions_test_plans_selection_and_args_env() {
         p.launch_args_env.environment_entries,
         [("OS_ACTIVITY_MODE".to_string(), "disable".to_string())]
     );
-    // Names the existing callers rely on are unchanged.
+    // Without a plan the inline testables supply the target names.
+    let mut inline = p.clone();
+    inline.has_test_plans_element = false;
+    inline.test_plan_refs.clear();
+    inline.test_plans.clear();
     assert_eq!(
-        collect_non_skipped_testables(&p),
+        testables_for_file(Path::new("App.xcscheme"), &inline, None),
         ["AppTests".to_string(), "MoreTests".to_string()]
     );
 

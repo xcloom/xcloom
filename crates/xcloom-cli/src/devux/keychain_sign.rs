@@ -18,7 +18,7 @@ use xcloom_sign::{
     discover_local_keychain_signing_plan_for_channel, format_keychain_fallback_notice,
     is_keychain_fallback_disabled_by_env, is_macos_default_keychain_locked,
     load_profiles_with_paths, probe_macos_keychain_codesigning_identities,
-    probe_macos_keychain_dev_identities, read_bundle_embedded_entitlements, sign_app_tree_pure,
+    probe_macos_keychain_dev_identities, read_bundle_embedded_entitlements, resign_app_tree_pure,
     sign_app_tree_with_macos_codesign_with_extensions, sign_macho_file_with_macos_codesign,
     signed_entitlements_for, verify_signature_pure, BundleEntitlementsInput, EntitlementsPolicy,
     LocalKeychainIdentity, LocalKeychainMatch, ProfileChannel, ProvisioningProfileMeta,
@@ -449,7 +449,7 @@ pub(crate) fn sign_physical_app_if_needed(
                 });
                 ent_map.insert(bpath.clone(), decided.signed);
             }
-            sign_app_tree_pure(app_path, &res.team_id, &ent_map, &mat)?;
+            resign_app_tree_pure(app_path, &res.team_id, &ent_map, &mat)?;
             return Ok(None);
         }
     }
@@ -521,21 +521,5 @@ pub(crate) fn sign_physical_app_if_needed(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn annotate_keychain_codesign_error_surfaces_locked_keychain_remediation() {
-        let raw = anyhow::anyhow!(
-            "/usr/bin/codesign failed on MyApp.app: errSecInternalComponent / User interaction is not allowed."
-        );
-        let annotated = annotate_keychain_codesign_error(raw);
-        let msg = format!("{annotated:#}");
-        assert!(msg.contains("security unlock-keychain"), "{msg}");
-        assert!(msg.contains("xcloom sign import-keychain"), "{msg}");
-
-        let unrelated = anyhow::anyhow!("missing bundle executable");
-        let unchanged = format!("{:#}", annotate_keychain_codesign_error(unrelated));
-        assert_eq!(unchanged, "missing bundle executable");
-    }
-}
+#[path = "keychain_sign_tests.rs"]
+mod tests;

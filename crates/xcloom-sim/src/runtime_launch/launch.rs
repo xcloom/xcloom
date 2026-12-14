@@ -6,8 +6,6 @@ use super::launch_env::{build_simctl_launch_env, validate_bundle_id};
 #[cfg(target_os = "macos")]
 use super::parse_simctl_launched_pid;
 #[cfg(target_os = "macos")]
-use super::XCRUN_BIN;
-#[cfg(target_os = "macos")]
 use crate::udid::validate_explicit_sim_udid as validate_udid;
 #[cfg(target_os = "macos")]
 use anyhow::Context;
@@ -35,6 +33,8 @@ use xcloom_core::process_guard::{
     is_process_alive, signal_process_group_and_pid, unix_signal_name, ParentDeathWatchdog,
     ParentDeathWatchdogSpec, TerminationSignalGuard, WatchdogAction,
 };
+#[cfg(target_os = "macos")]
+use xcloom_core::simctl_runner::{SimctlCommand, DEFAULT_CONTROL_TIMEOUT};
 
 /// Output captured from an instrumented `xcrun simctl launch --console` invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +107,9 @@ pub fn parse_sim_launchctl_running_pid(launchctl_stdout: &str, bundle_id: &str) 
 
 #[cfg(target_os = "macos")]
 pub(super) fn query_sim_app_running_pid(udid: &str, bundle_id: &str) -> Option<u32> {
-    let out = Command::new(XCRUN_BIN)
-        .args(["simctl", "spawn", udid, "launchctl", "list"])
-        .output()
-        .ok()?;
+    let mut cmd = SimctlCommand::spawn(udid, "launchctl");
+    cmd.arg("list").timeout(DEFAULT_CONTROL_TIMEOUT);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -119,9 +118,7 @@ pub(super) fn query_sim_app_running_pid(udid: &str, bundle_id: &str) -> Option<u
 
 #[cfg(target_os = "macos")]
 pub(super) fn terminate_sim_app_best_effort(udid: &str, bundle_id: &str) {
-    let _out = Command::new(XCRUN_BIN)
-        .args(["simctl", "terminate", udid, bundle_id])
-        .output();
+    let _out = SimctlCommand::terminate(udid, bundle_id).output();
 }
 
 /// Launch an installed iOS Simulator app via `xcrun simctl launch --console` with validated
@@ -239,13 +236,7 @@ where
     let mut on_death = Vec::new();
     if let Some((u, b)) = terminate_target {
         on_death.push(WatchdogAction::Exec {
-            argv: vec![
-                XCRUN_BIN.to_string(),
-                "simctl".to_string(),
-                "terminate".to_string(),
-                u.to_string(),
-                b.to_string(),
-            ],
+            argv: SimctlCommand::terminate(u, b).exec_argv(),
             remove_file_on_success: None,
             timeout_ms: None,
         });
@@ -573,10 +564,9 @@ where
         terminate_sim_app_best_effort(udid, bundle_id);
     }
 
-    let mut cmd = Command::new(XCRUN_BIN);
-    cmd.args(["simctl", "launch", "--console", udid, bundle_id])
-        .args(args)
-        .envs(&simctl_env);
+    let mut simctl = SimctlCommand::launch_console(udid, bundle_id);
+    simctl.args(args).envs(&simctl_env);
+    let cmd = simctl.to_command();
 
     let out = run_cancellable_pgid_command(
         cmd,

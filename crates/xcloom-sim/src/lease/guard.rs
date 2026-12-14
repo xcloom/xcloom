@@ -1,21 +1,28 @@
 //! Exclusive per-UDID `flock` + `launchd_sim` boot-token verified RAII [`SimLeaseGuard`].
 
+use super::admission::check_pool_admission;
+use super::boot_gate::{
+    create_boot_slot_locked, scan_boot_slots_inner, BootGateFileLock, BootSlotGuard,
+};
+use super::budget::resolve_sim_pool_budget;
 use super::helper_cli::LeaseWatchdogHandle;
-use super::pool::{
-    check_pool_admission, create_boot_slot_locked, resolve_sim_pool_budget, scan_boot_slots_inner,
-    BootGateFileLock, BootSlotGuard, LeaseWaitClock, SystemLeaseClock,
+use super::host::{LeaseWaitClock, SimHost, SystemLeaseClock};
+use super::reaper::{
+    decide_boot_token_shutdown, decide_unavailable_token_record_action, finish_marked_shutdown,
+    BootTokenShutdownDecision, DeviceStateProbe, UnavailableTokenRecordAction,
 };
 pub use super::store::sim_lease_lock_dir;
 use super::store::{
     is_lease_record_filename, lease_file_path, list_leases_in_dir,
-    migrate_legacy_guard_records_locked, read_lease_file, remove_lease_if_token, SimLeaseFileLock,
-    SimLeaseLockAttempt,
+    migrate_legacy_guard_records_locked, read_lease_file, remove_lease_if_token,
+    write_lease_atomic, SimLeaseFileLock, SimLeaseLockAttempt,
 };
 use super::{
     is_pgid_alive, is_pid_running, is_recorded_process_dead, may_use, now_epoch_secs,
-    query_boot_instance_info_with_override, query_device_state_with_override,
-    run_lease_shutdown_cmd, validate_lease_udid, wait_briefly, write_atomic_regular_file, Caller,
-    Decision, GuardedLease, LeaseToken, SimLease, SimLeaseStatePhase, LEASE_RECORD_SCHEMA,
+    query_boot_instance_info_with_override, query_device_state_probe_with_override,
+    query_device_state_with_override, run_lease_shutdown_cmd, validate_lease_udid, wait_briefly,
+    write_atomic_regular_file, Caller, Decision, GuardedLease, LeaseToken, SimLease,
+    SimLeaseStatePhase, LEASE_RECORD_SCHEMA,
 };
 use crate::boot::{
     boot_device_with, list_sim_devicetypes_map, list_simulators,
@@ -60,6 +67,201 @@ fn guard_state(rec: &SimLease) -> &GuardedLease {
         .expect("guard records are filtered by read_guard_record")
 }
 
+/// Outcome of marking a stale guard lease `shutting_down` under `.boot-gate.lock` and running
+/// `simctl shutdown` outside the lock after re-verifying its live `boot_token`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardMarkedShutdown {
+    /// Shutdown ran and succeeded, and the matching record was unlinked.
+    ShutDown,
+    /// Record changed, gate was busy (non-blocking), or shutdown is already in progress; untouched.
+    SkippedChanged,
+    /// Live boot token no longer matched after acquiring `.boot-gate.lock`; skipped shutdown and
+    /// removed the stale record.
+    TokenChanged,
+    /// Live boot token was unavailable after marking and the simulator was confirmed `Shutdown` or
+    /// absent; skipped shutdown and removed the stale record.
+    AlreadyShutdown,
+    /// Live boot token was unavailable after marking while the simulator is still running or its
+    /// state could not be determined; cleared `shutting_down` and preserved the record for retry.
+    TokenUnavailablePreserved,
+}
+
+trait ReclaimBackend {
+    fn token_probe(&mut self, udid: &str) -> Option<String>;
+    fn state_probe(&mut self, udid: &str) -> DeviceStateProbe;
+    fn shutdown(&mut self, udid: &str) -> Result<()>;
+    fn restore_slim_plist(&mut self, udid: &str);
+}
+
+struct CliOverrideReclaimBackend<'a> {
+    state_probe_bin: Option<&'a Path>,
+    token_probe_bin: Option<&'a Path>,
+    shutdown_override_bin: Option<&'a Path>,
+}
+
+impl ReclaimBackend for CliOverrideReclaimBackend<'_> {
+    fn token_probe(&mut self, udid: &str) -> Option<String> {
+        query_boot_instance_info_with_override(udid, self.token_probe_bin).map(|info| info.token)
+    }
+
+    fn state_probe(&mut self, udid: &str) -> DeviceStateProbe {
+        query_device_state_probe_with_override(udid, self.state_probe_bin)
+    }
+
+    fn shutdown(&mut self, udid: &str) -> Result<()> {
+        run_lease_shutdown_cmd(udid, self.shutdown_override_bin)
+    }
+
+    fn restore_slim_plist(&mut self, udid: &str) {
+        if self.shutdown_override_bin.is_none() {
+            let _ = crate::boot::restore_default_preboot_slim_plist(udid);
+        }
+    }
+}
+
+struct HostReclaimBackend<'a> {
+    host: &'a mut dyn SimHost,
+}
+
+impl ReclaimBackend for HostReclaimBackend<'_> {
+    fn token_probe(&mut self, udid: &str) -> Option<String> {
+        self.host
+            .sim_boot_instance_info(udid)
+            .map(|info| info.token)
+    }
+
+    fn state_probe(&mut self, udid: &str) -> DeviceStateProbe {
+        match self.host.list_devices() {
+            Ok(devs) => devs
+                .into_iter()
+                .find(|d| d.udid.eq_ignore_ascii_case(udid))
+                .map_or(DeviceStateProbe::Absent, |d| {
+                    DeviceStateProbe::State(d.state)
+                }),
+            Err(_) => DeviceStateProbe::Unknown,
+        }
+    }
+
+    fn shutdown(&mut self, udid: &str) -> Result<()> {
+        self.host.shutdown(udid)
+    }
+
+    fn restore_slim_plist(&mut self, udid: &str) {
+        self.host.restore_preboot_slim_plist(udid);
+    }
+}
+
+fn shutdown_guard_record_marked_with(
+    lock_dir: &Path,
+    path: &Path,
+    expected: &SimLease,
+    nonblocking_gate: bool,
+    backend: &mut dyn ReclaimBackend,
+) -> Result<GuardMarkedShutdown> {
+    let marked = {
+        let _gate = if nonblocking_gate {
+            let Some(gate) = BootGateFileLock::try_acquire(lock_dir)? else {
+                return Ok(GuardMarkedShutdown::SkippedChanged);
+            };
+            gate
+        } else {
+            BootGateFileLock::acquire(lock_dir)?
+        };
+        let Some(cur) = read_guard_record(path) else {
+            return Ok(GuardMarkedShutdown::SkippedChanged);
+        };
+        if !cur.matches_identity(expected) || cur.shutdown_in_progress() {
+            return Ok(GuardMarkedShutdown::SkippedChanged);
+        }
+        let marked = cur.marked_shutting_down(now_epoch_secs());
+        write_lease_atomic(lock_dir, &marked)?;
+        marked
+    };
+    let live_tok = backend.token_probe(&marked.udid);
+    match decide_boot_token_shutdown(
+        marked.booted_by_xcloom,
+        marked.boot_token.as_deref(),
+        live_tok.as_deref(),
+        false,
+    ) {
+        BootTokenShutdownDecision::Shutdown => {}
+        BootTokenShutdownDecision::SkipMismatchOrForeign => {
+            let _ = finish_marked_shutdown(lock_dir, path, &marked, &Ok(()));
+            return Ok(GuardMarkedShutdown::TokenChanged);
+        }
+        BootTokenShutdownDecision::SkipTokenUnavailable => {
+            let probe = backend.state_probe(&marked.udid);
+            return match decide_unavailable_token_record_action(&probe) {
+                UnavailableTokenRecordAction::RemoveRecord => {
+                    backend.restore_slim_plist(&marked.udid);
+                    let _ = finish_marked_shutdown(lock_dir, path, &marked, &Ok(()));
+                    Ok(GuardMarkedShutdown::AlreadyShutdown)
+                }
+                UnavailableTokenRecordAction::PreserveRecord => {
+                    let preserve_err = Err(anyhow::anyhow!(
+                        "live boot_token unavailable while device state is {:?}",
+                        probe
+                    ));
+                    let _ = finish_marked_shutdown(lock_dir, path, &marked, &preserve_err);
+                    Ok(GuardMarkedShutdown::TokenUnavailablePreserved)
+                }
+            };
+        }
+    }
+    let shut = backend.shutdown(&marked.udid);
+    let removed = finish_marked_shutdown(lock_dir, path, &marked, &shut)?;
+    shut?;
+    Ok(if removed {
+        GuardMarkedShutdown::ShutDown
+    } else {
+        GuardMarkedShutdown::SkippedChanged
+    })
+}
+
+pub(crate) fn shutdown_guard_record_marked(
+    lock_dir: &Path,
+    path: &Path,
+    expected: &SimLease,
+    state_probe_bin: Option<&Path>,
+    token_probe_bin: Option<&Path>,
+    shutdown_override_bin: Option<&Path>,
+) -> Result<GuardMarkedShutdown> {
+    let mut backend = CliOverrideReclaimBackend {
+        state_probe_bin,
+        token_probe_bin,
+        shutdown_override_bin,
+    };
+    shutdown_guard_record_marked_with(lock_dir, path, expected, false, &mut backend)
+}
+
+/// Fast read-only pre-check for `try_lease_once`: returns `true` only when `dir` currently holds
+/// at least one guard record whose owner and watchdog are both dead and not already shutting down.
+fn has_reclaimable_dead_guard_lease(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(leases) = list_leases_in_dir(dir) else {
+        return false;
+    };
+    leases.iter().any(|rec| {
+        rec.guard.as_ref().is_some_and(|g| {
+            is_recorded_process_dead(rec.owner_pid, rec.owner_start_time)
+                && !g.watchdog_alive()
+                && !rec.shutdown_in_progress()
+        })
+    })
+}
+
+/// Non-blocking dead-guard reclaim invoked by pool lease acquisition before acquiring
+/// `.boot-gate.lock` so a SIGKILLed guard + watchdog never stalls pool callers until `wait_secs`.
+pub(super) fn reclaim_stale_leases_with_host(host: &mut dyn SimHost, dir: &Path) -> usize {
+    if !has_reclaimable_dead_guard_lease(dir) {
+        return 0;
+    }
+    let mut backend = HostReclaimBackend { host };
+    reclaim_stale_leases_in_dir_with(dir, true, &mut backend)
+}
+
 /// Scan `lock_dir` for stale guard records left behind when BOTH the lease owner AND its
 /// watchdog died abruptly (e.g. `kill -9` on both). Legacy `<UDID>.state.json` records are moved
 /// into the store first.
@@ -69,10 +271,27 @@ pub fn reclaim_stale_leases_in_dir(
     token_probe_bin: Option<&Path>,
     shutdown_override_bin: Option<&Path>,
 ) -> usize {
+    let mut backend = CliOverrideReclaimBackend {
+        state_probe_bin,
+        token_probe_bin,
+        shutdown_override_bin,
+    };
+    reclaim_stale_leases_in_dir_with(lock_dir, false, &mut backend)
+}
+
+fn reclaim_stale_leases_in_dir_with(
+    lock_dir: &Path,
+    nonblocking_gate: bool,
+    backend: &mut dyn ReclaimBackend,
+) -> usize {
     if !lock_dir.is_dir() {
         return 0;
     }
-    if let Ok(_gate) = BootGateFileLock::acquire(lock_dir) {
+    if nonblocking_gate {
+        if let Ok(Some(_gate)) = BootGateFileLock::try_acquire(lock_dir) {
+            migrate_legacy_guard_records_locked(lock_dir);
+        }
+    } else if let Ok(_gate) = BootGateFileLock::acquire(lock_dir) {
         migrate_legacy_guard_records_locked(lock_dir);
     }
     let Ok(canon_lock_dir) = fs::canonicalize(lock_dir) else {
@@ -197,15 +416,21 @@ pub fn reclaim_stale_leases_in_dir(
             );
             continue;
         }
+        if fresh.shutdown_in_progress() {
+            eprintln!(
+                "xcloom sim-lease: skipped_lease udid={canonical_udid} lease_id={lease_id} reason=shutdown_in_progress"
+            );
+            continue;
+        }
 
         match g.phase {
             SimLeaseStatePhase::Booted => {
-                let Some(expected) = fresh
+                let has_expected_token = fresh
                     .boot_token
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                    .is_some_and(|s| !s.is_empty());
+                if !fresh.booted_by_xcloom || !has_expected_token {
                     if remove_guard_record_if_matching(&path, &lease_id) {
                         eprintln!(
                             "xcloom sim-lease: cleaned_stale_lease udid={} lease_id={} action=kept reason=no_token",
@@ -213,32 +438,61 @@ pub fn reclaim_stale_leases_in_dir(
                         );
                     }
                     continue;
-                };
-                let live_tok =
-                    query_boot_instance_info_with_override(&canonical_udid, token_probe_bin)
-                        .map(|info| info.token);
-                if live_tok.as_deref() == Some(expected) {
-                    match run_lease_shutdown_cmd(&canonical_udid, shutdown_override_bin) {
-                        Ok(()) => {
-                            if remove_guard_record_if_matching(&path, &lease_id) {
+                }
+                let live_tok = backend.token_probe(&canonical_udid);
+                match decide_boot_token_shutdown(
+                    fresh.booted_by_xcloom,
+                    fresh.boot_token.as_deref(),
+                    live_tok.as_deref(),
+                    false,
+                ) {
+                    BootTokenShutdownDecision::Shutdown => {
+                        match shutdown_guard_record_marked_with(
+                            lock_dir,
+                            &path,
+                            &fresh,
+                            nonblocking_gate,
+                            backend,
+                        ) {
+                            Ok(GuardMarkedShutdown::ShutDown) => {
                                 reclaimed += 1;
                                 eprintln!(
                                     "xcloom sim-lease: reclaimed_stale_lease udid={} lease_id={} owner_pid={} watchdog_pid={:?} action=shutdown reason=token_match",
                                     canonical_udid, lease_id, fresh.owner_pid, g.watchdog_pid
                                 );
                             }
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "xcloom sim-lease: stale_lease_shutdown_failed udid={} lease_id={} err={:#}",
-                                canonical_udid, lease_id, err
-                            );
+                            Ok(GuardMarkedShutdown::TokenChanged) => {
+                                eprintln!(
+                                    "xcloom sim-lease: cleaned_stale_lease udid={} lease_id={} action=kept reason=token_mismatch",
+                                    canonical_udid, lease_id
+                                );
+                            }
+                            Ok(GuardMarkedShutdown::AlreadyShutdown) => {
+                                eprintln!(
+                                    "xcloom sim-lease: cleaned_stale_lease udid={} lease_id={} action=cleaned reason=already_shutdown",
+                                    canonical_udid, lease_id
+                                );
+                            }
+                            Ok(GuardMarkedShutdown::TokenUnavailablePreserved) => {
+                                eprintln!(
+                                    "xcloom sim-lease: skipped_lease udid={} lease_id={} action=kept reason=token_unavailable",
+                                    canonical_udid, lease_id
+                                );
+                            }
+                            Ok(GuardMarkedShutdown::SkippedChanged) => {
+                                eprintln!(
+                                    "xcloom sim-lease: skipped_lease udid={canonical_udid} lease_id={lease_id} reason=record_changed"
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "xcloom sim-lease: stale_lease_shutdown_failed udid={} lease_id={} err={:#}",
+                                    canonical_udid, lease_id, err
+                                );
+                            }
                         }
                     }
-                    continue;
-                }
-                match live_tok {
-                    Some(_) => {
+                    BootTokenShutdownDecision::SkipMismatchOrForeign => {
                         if remove_guard_record_if_matching(&path, &lease_id) {
                             eprintln!(
                                 "xcloom sim-lease: cleaned_stale_lease udid={} lease_id={} action=kept reason=token_mismatch",
@@ -246,27 +500,24 @@ pub fn reclaim_stale_leases_in_dir(
                             );
                         }
                     }
-                    None => {
-                        let state =
-                            query_device_state_with_override(&canonical_udid, state_probe_bin)
-                                .unwrap_or_default();
-                        if state.eq_ignore_ascii_case("shutdown") {
-                            if shutdown_override_bin.is_none() {
-                                let _ = crate::boot::restore_default_preboot_slim_plist(
-                                    &canonical_udid,
-                                );
+                    BootTokenShutdownDecision::SkipTokenUnavailable => {
+                        let probe = backend.state_probe(&canonical_udid);
+                        match decide_unavailable_token_record_action(&probe) {
+                            UnavailableTokenRecordAction::RemoveRecord => {
+                                backend.restore_slim_plist(&canonical_udid);
+                                if remove_guard_record_if_matching(&path, &lease_id) {
+                                    eprintln!(
+                                        "xcloom sim-lease: cleaned_stale_lease udid={} lease_id={} action=cleaned reason=already_shutdown",
+                                        canonical_udid, lease_id
+                                    );
+                                }
                             }
-                            if remove_guard_record_if_matching(&path, &lease_id) {
+                            UnavailableTokenRecordAction::PreserveRecord => {
                                 eprintln!(
-                                    "xcloom sim-lease: cleaned_stale_lease udid={} lease_id={} action=cleaned reason=already_shutdown",
+                                    "xcloom sim-lease: skipped_lease udid={} lease_id={} action=kept reason=token_unavailable",
                                     canonical_udid, lease_id
                                 );
                             }
-                        } else {
-                            eprintln!(
-                                "xcloom sim-lease: skipped_lease udid={} lease_id={} action=kept reason=token_unavailable",
-                                canonical_udid, lease_id
-                            );
                         }
                     }
                 }
@@ -281,26 +532,27 @@ pub fn reclaim_stale_leases_in_dir(
                         );
                     continue;
                 }
-                let state = query_device_state_with_override(&canonical_udid, state_probe_bin)
-                    .unwrap_or_default();
-                if state.eq_ignore_ascii_case("shutdown") {
-                    if shutdown_override_bin.is_none() {
-                        let _ = crate::boot::restore_default_preboot_slim_plist(&canonical_udid);
+                let probe = backend.state_probe(&canonical_udid);
+                match decide_unavailable_token_record_action(&probe) {
+                    UnavailableTokenRecordAction::RemoveRecord => {
+                        backend.restore_slim_plist(&canonical_udid);
+                        if remove_guard_record_if_matching(&path, &lease_id) {
+                            eprintln!(
+                                "xcloom sim-lease: cleaned_shutdown_booting_lease udid={} lease_id={} action=cleaned reason=already_shutdown",
+                                canonical_udid, lease_id
+                            );
+                        }
                     }
-                    if remove_guard_record_if_matching(&path, &lease_id) {
+                    UnavailableTokenRecordAction::PreserveRecord => {
+                        let state_desc = match &probe {
+                            DeviceStateProbe::State(s) if !s.is_empty() => s.as_str(),
+                            _ => "unknown",
+                        };
                         eprintln!(
-                            "xcloom sim-lease: cleaned_shutdown_booting_lease udid={} lease_id={} action=cleaned reason=already_shutdown",
-                            canonical_udid, lease_id
+                            "xcloom sim-lease: stale_booting_lease udid={} lease_id={} state={} reason=booting_phase manual_recovery=\"xcrun simctl shutdown {}\"",
+                            canonical_udid, lease_id, state_desc, canonical_udid
                         );
                     }
-                } else {
-                    eprintln!(
-                        "xcloom sim-lease: stale_booting_lease udid={} lease_id={} state={} reason=booting_phase manual_recovery=\"xcrun simctl shutdown {}\"",
-                        canonical_udid,
-                        lease_id,
-                        if state.is_empty() { "unknown" } else { state.as_str() },
-                        canonical_udid
-                    );
                 }
             }
             SimLeaseStatePhase::Released => {
@@ -439,26 +691,74 @@ pub fn run_sim_lease_cleanup(args: &SimLeaseCleanupArgs) -> Result<i32> {
             remove_guard_record_if_matching(&args.state_file, &args.lease_id);
         }
         SimLeaseStatePhase::Booted => {
-            let expected_token = record
+            let has_expected_token = record
                 .boot_token
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(expected) = expected_token {
-                let live = query_boot_instance_info_with_override(
+                .is_some_and(|s| !s.is_empty());
+            let live_tok = if has_expected_token {
+                query_boot_instance_info_with_override(
                     &canonical_udid,
                     args.token_probe_bin.as_deref(),
-                );
-                if live.as_ref().map(|i| i.token.as_str()) == Some(expected) {
-                    let _ = run_lease_shutdown_cmd(
+                )
+                .map(|info| info.token)
+            } else {
+                None
+            };
+            match decide_boot_token_shutdown(
+                record.booted_by_xcloom,
+                record.boot_token.as_deref(),
+                live_tok.as_deref(),
+                false,
+            ) {
+                BootTokenShutdownDecision::Shutdown => {
+                    if let Some(lock_dir) = args
+                        .state_file
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        let _ = shutdown_guard_record_marked(
+                            lock_dir,
+                            &args.state_file,
+                            &record,
+                            args.state_probe_bin.as_deref(),
+                            args.token_probe_bin.as_deref(),
+                            args.shutdown_override_bin.as_deref(),
+                        );
+                    } else {
+                        let _ = run_lease_shutdown_cmd(
+                            &canonical_udid,
+                            args.shutdown_override_bin.as_deref(),
+                        );
+                        remove_guard_record_if_matching(&args.state_file, &args.lease_id);
+                    }
+                }
+                BootTokenShutdownDecision::SkipTokenUnavailable => {
+                    let probe = query_device_state_probe_with_override(
                         &canonical_udid,
-                        args.shutdown_override_bin.as_deref(),
+                        args.state_probe_bin.as_deref(),
                     );
-                } else if live.is_none() && args.shutdown_override_bin.is_none() {
-                    let _ = crate::boot::restore_default_preboot_slim_plist(&canonical_udid);
+                    match decide_unavailable_token_record_action(&probe) {
+                        UnavailableTokenRecordAction::RemoveRecord => {
+                            if args.shutdown_override_bin.is_none() {
+                                let _ = crate::boot::restore_default_preboot_slim_plist(
+                                    &canonical_udid,
+                                );
+                            }
+                            remove_guard_record_if_matching(&args.state_file, &args.lease_id);
+                        }
+                        UnavailableTokenRecordAction::PreserveRecord => {
+                            eprintln!(
+                                "xcloom sim-lease: watchdog skipped cleanup udid={} lease_id={} action=kept reason=token_unavailable",
+                                canonical_udid, args.lease_id
+                            );
+                        }
+                    }
+                }
+                BootTokenShutdownDecision::SkipMismatchOrForeign => {
+                    remove_guard_record_if_matching(&args.state_file, &args.lease_id);
                 }
             }
-            remove_guard_record_if_matching(&args.state_file, &args.lease_id);
         }
     }
 
@@ -557,11 +857,21 @@ pub(crate) fn shutdown_only_if_token_matches(
     token_probe_bin: Option<&Path>,
     shutdown_override_bin: Option<&Path>,
 ) -> Result<bool> {
-    let Some(expected) = expected_boot_token.map(str::trim).filter(|s| !s.is_empty()) else {
+    if expected_boot_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
         return Ok(false);
-    };
+    }
     let live = query_boot_instance_info_with_override(udid, token_probe_bin);
-    if live.as_ref().map(|i| i.token.as_str()) == Some(expected) {
+    if decide_boot_token_shutdown(
+        true,
+        expected_boot_token,
+        live.as_ref().map(|i| i.token.as_str()),
+        false,
+    ) == BootTokenShutdownDecision::Shutdown
+    {
         run_lease_shutdown_cmd(udid, shutdown_override_bin)?;
         return Ok(true);
     }
@@ -827,7 +1137,7 @@ impl SimLeaseGuard {
 
         let query = dt_trimmed.or(udid_trimmed).unwrap_or("iPhone");
         let devices = list_simulators(false)?;
-        let candidates = super::pool::select_shutdown_candidates_for_query(
+        let candidates = super::select::select_shutdown_candidates_for_query(
             &devices,
             query,
             target.runtime.as_deref(),
@@ -842,7 +1152,7 @@ impl SimLeaseGuard {
             };
             match Self::try_lease_candidate(owner_pid, false, &udid, &opts, &lock_dir) {
                 Ok(Some(mut guard)) => {
-                    guard.matched_by = super::pool::matched_by_for_query(&cand, query);
+                    guard.matched_by = super::admission::matched_by_for_query(&cand, query);
                     return Ok(guard);
                 }
                 Ok(None) => skipped.push(format!("{udid} (flock busy)")),

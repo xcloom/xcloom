@@ -389,6 +389,34 @@ fn dirty_paths(
     scope: SourceScope,
     skip_gen_proj: bool,
 ) -> Result<(Vec<DirtyPath>, Vec<u8>)> {
+    let (mut out, hidden) = git_changes(repo_real, &wt.top, &wt.prefix, scope)?;
+    let prefix = wt.prefix.as_str();
+    out.retain(|(_, path)| !is_excluded_dirty_path(path, prefix, skip_gen_proj));
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out.dedup_by(|a, b| a.1 == b.1);
+    Ok((out, hidden))
+}
+
+/// Paths as seen by a local build. Upload exclusions would hide tracked inputs
+/// such as vendored dependencies, so only the dirty guard applies them.
+pub(crate) fn worktree_changed_paths(top: &Path, project: &Path) -> Result<Vec<String>> {
+    let (paths, _) = git_changes(top, top, "", SourceScope::WorkTree)?;
+    // An XcodeGen run writes this even without init. Keep tracked changes
+    // and same-named files outside the project root in the graph.
+    let stamp = project.join(xcloom_worker::GEN_STAMP_FILENAME);
+    Ok(paths
+        .into_iter()
+        .filter(|(kind, path)| *kind != "untracked" || top.join(path) != stamp)
+        .map(|(_, path)| path)
+        .collect())
+}
+
+fn git_changes(
+    repo_real: &Path,
+    top: &Path,
+    prefix: &str,
+    scope: SourceScope,
+) -> Result<(Vec<DirtyPath>, Vec<u8>)> {
     // An upload never carries submodule content (the scanner skips gitlinks), so only a local
     // build, which compiles whatever the submodules hold, checks them.
     let (pathspec, submodules) = match scope {
@@ -423,7 +451,6 @@ fn dirty_paths(
             repo_real.display()
         )
     })?;
-    let prefix = wt.prefix.as_str();
     let mut out = parse_porcelain_status(&status);
     // A sparse checkout marks every file outside its cone skip-worktree and leaves it off disk.
     // Outside `--repo` such an absent file cannot be read by any build, so only skip-worktree
@@ -435,12 +462,9 @@ fn dirty_paths(
             .filter(|(label, path)| {
                 *label != "skip-worktree"
                     || path.starts_with(prefix)
-                    || fs::symlink_metadata(wt.top.join(path)).is_ok()
+                    || fs::symlink_metadata(top.join(path)).is_ok()
             }),
     );
-    out.retain(|(_, path)| !is_excluded_dirty_path(path, prefix, skip_gen_proj));
-    out.sort_by(|a, b| a.1.cmp(&b.1));
-    out.dedup_by(|a, b| a.1 == b.1);
     Ok((out, hidden))
 }
 

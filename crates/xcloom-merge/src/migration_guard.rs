@@ -292,7 +292,7 @@ pub fn detect_migration_collisions_in_memory(files: &[MigrationFileInput]) -> Mi
     let mut swiftdata_versions: Vec<SwiftDataVersionEntry> = Vec::new();
 
     for file in files {
-        let sha = sha256_hex(file.content.as_bytes());
+        let sha = hex::encode(Sha256::digest(file.content.as_bytes()));
         let file_name = file
             .relative_path
             .rsplit('/')
@@ -440,12 +440,6 @@ pub fn detect_migration_collisions_in_memory(files: &[MigrationFileInput]) -> Mi
         swiftdata_versions,
         collisions,
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
 }
 
 // ---------------------------------------------------------------------------

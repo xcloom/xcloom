@@ -420,8 +420,11 @@ fn standalone_spm_monorepo_sibling_packages_share_cross_worktree_cas_and_enforce
     // check are independent of each other, so they run concurrently.
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let run_a = run_direct_macos_xctest(&opts_a, None, None)
-                .expect("worktree A test execution must succeed");
+            let run_a = crate::direct_test_run::run_direct_test_suite(
+                &opts_a,
+                &crate::direct_test_run::DirectTestRunOptions::default(),
+            )
+            .expect("worktree A test execution must succeed");
             assert!(run_a.ok, "worktree A tests failed:\n{}", run_a.output);
             assert!(run_a.passed >= 2, "expected >= 2 tests: {}", run_a.output);
             assert_eq!(run_a.failed, 0);
@@ -444,8 +447,11 @@ fn standalone_spm_monorepo_sibling_packages_share_cross_worktree_cas_and_enforce
                 built_b.cached_spm_targets, 2,
                 "expected both SiblingLib + MainLib to hit CAS in worktree B: {built_b:?}"
             );
-            let run_b = run_direct_macos_xctest(&opts_b, None, None)
-                .expect("worktree B test execution must succeed");
+            let run_b = crate::direct_test_run::run_direct_test_suite(
+                &opts_b,
+                &crate::direct_test_run::DirectTestRunOptions::default(),
+            )
+            .expect("worktree B test execution must succeed");
             assert!(run_b.ok, "worktree B tests failed:\n{}", run_b.output);
             assert!(run_b.passed >= 2, "expected >= 2 tests: {}", run_b.output);
             assert_eq!(run_b.failed, 0);
@@ -903,8 +909,11 @@ func harnessWorks() {
         .expect("SPM library importing Swift Testing + transitive library + testTarget must build");
     assert_eq!(built.bundles.len(), 1);
     assert!(built.bundles[0].uses_swift_testing);
-    let run = run_direct_macos_xctest(&opts, None, None)
-        .expect("Swift Testing test bundle using TestSupportLib must execute");
+    let run = crate::direct_test_run::run_direct_test_suite(
+        &opts,
+        &crate::direct_test_run::DirectTestRunOptions::default(),
+    )
+    .expect("Swift Testing test bundle using TestSupportLib must execute");
     assert!(
         run.ok && run.passed >= 1 && run.failed == 0,
         "expected passing Swift Testing run, got:\n{}",

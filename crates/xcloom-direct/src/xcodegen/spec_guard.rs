@@ -259,6 +259,23 @@ pub(super) fn guard_xcodegen_options(
             ));
         }
     }
+    if let Some(sp) = options.setting_presets.as_ref() {
+        let valid = match sp {
+            YamlValue::Null => true,
+            YamlValue::String(s) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "all" | "project" | "targets" | "none"
+            ),
+            _ => false,
+        };
+        if !valid {
+            out.push(UnsupportedInput::new(
+                "xcodegen-spec",
+                None,
+                format!("project.yml sets invalid `options.settingPresets` = {sp}"),
+            ));
+        }
+    }
     for (key, val) in &options.extra {
         match key.as_str() {
             // Pure Xcode IDE / project-file group layout & editor formatting options.
@@ -595,6 +612,31 @@ pub fn xcodegen_resolve_scheme_target_hint(
         .map(str::to_string)
 }
 
+fn test_scheme_name<'a>(spec: &'a RawXcodeGenSpec, requested: &'a str) -> &'a str {
+    if !requested.is_empty() {
+        return requested;
+    }
+    let top = spec.schemes.as_ref().and_then(YamlValue::as_object);
+    let has_app = spec
+        .targets
+        .values()
+        .any(|t| is_application_type(&t.target_type));
+    let mut names = top
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .chain(spec.targets.iter().filter_map(|(name, t)| {
+            let tests = t.scheme.as_ref()?.as_object()?.contains_key("testTargets");
+            (tests
+                && (!has_app || is_application_type(&t.target_type))
+                && !top.is_some_and(|m| m.contains_key(name)))
+            .then_some(name)
+        }));
+    match (names.next(), names.next()) {
+        (Some(name), None) => name,
+        _ => requested,
+    }
+}
+
 /// Testable target names listed in `schemes.<scheme_name>.test.targets` or
 /// `targets.<scheme_name>.scheme.testTargets`.
 pub fn xcodegen_resolve_scheme_testable_names(
@@ -602,13 +644,10 @@ pub fn xcodegen_resolve_scheme_testable_names(
     confine_root: &Path,
     scheme_name: &str,
 ) -> Vec<String> {
-    let s = scheme_name.trim();
-    if s.is_empty() {
-        return Vec::new();
-    }
     let Ok(spec) = read_raw_xcodegen_spec(yml_path, confine_root) else {
         return Vec::new();
     };
+    let s = test_scheme_name(&spec, scheme_name.trim());
     let mut out = Vec::new();
     let push_from_arr = |val: Option<&YamlValue>, dst: &mut Vec<String>| {
         let Some(YamlValue::Array(arr)) = val else {
@@ -725,7 +764,11 @@ fn guard_active_xcodegen_schemes(
         use_,
     };
 
-    let req = scheme_name.trim();
+    let req = if use_ == SchemeUse::Test {
+        test_scheme_name(spec, scheme_name.trim())
+    } else {
+        scheme_name.trim()
+    };
     let root_target_name = ordered_active_targets.last().copied();
     let mut lookup_names: Vec<&str> = Vec::new();
     if !req.is_empty() {
@@ -754,7 +797,6 @@ fn guard_active_xcodegen_schemes(
 
     // 1. Check top-level `schemes:` ONLY for the active scheme (never unrelated sibling schemes).
     let mut matched_top_level_scheme = false;
-    let mut matched_top_level_names: BTreeSet<&str> = BTreeSet::new();
     if let Some(node) = spec.schemes.as_ref()
         && !yaml_is_empty(node)
     {
@@ -778,7 +820,6 @@ fn guard_active_xcodegen_schemes(
                 };
                 if let Some((sname, sval)) = selected {
                     matched_top_level_scheme = true;
-                    matched_top_level_names.insert(sname);
                     if !yaml_is_empty(sval) {
                         match sval.as_object() {
                             Some(smap) => {
@@ -800,9 +841,6 @@ fn guard_active_xcodegen_schemes(
     //    overridden by an explicit top-level `schemes.<name>` block.
     if !matched_top_level_scheme {
         for name in lookup_names {
-            if matched_top_level_names.contains(name) {
-                continue;
-            }
             if let Some(tspec) = spec.targets.get(name)
                 && let Some(node) = tspec.scheme.as_ref()
                 && !yaml_is_empty(node)
@@ -1191,6 +1229,27 @@ fn run_args_or_env_has_enabled_entry(key: &str, val: &YamlValue) -> bool {
     }
 }
 
+fn expect_scheme_yaml_map<'a>(
+    scheme_name: &str,
+    section: &str,
+    target: Option<&str>,
+    val: &'a YamlValue,
+    out: &mut Vec<UnsupportedInput>,
+) -> Option<&'a serde_json::Map<String, YamlValue>> {
+    if yaml_is_empty(val) {
+        return None;
+    }
+    let Some(map) = val.as_object() else {
+        out.push(UnsupportedInput::new(
+            "xcodegen-spec",
+            target,
+            format!("project.yml scheme '{scheme_name}' `{section}` must be a YAML mapping"),
+        ));
+        return None;
+    };
+    Some(map)
+}
+
 /// During `Test`, when `test:` inherits launch scheme args/env (`shouldUseLaunchSchemeArgsEnv =
 /// "YES"`), inspect `run:` for active `environmentVariables`, `commandLineArguments`, or
 /// `arguments`.
@@ -1200,15 +1259,7 @@ fn guard_run_section_for_test(
     val: &YamlValue,
     out: &mut Vec<UnsupportedInput>,
 ) {
-    if yaml_is_empty(val) {
-        return;
-    }
-    let Some(map) = val.as_object() else {
-        out.push(UnsupportedInput::new(
-            "xcodegen-spec",
-            target,
-            format!("project.yml scheme '{scheme_name}' `run` must be a YAML mapping"),
-        ));
+    let Some(map) = expect_scheme_yaml_map(scheme_name, "run", target, val, out) else {
         return;
     };
     for key in ["environmentVariables", "commandLineArguments", "arguments"] {
@@ -1235,15 +1286,7 @@ fn guard_run_section_for_build(
     val: &YamlValue,
     out: &mut Vec<UnsupportedInput>,
 ) {
-    if yaml_is_empty(val) {
-        return;
-    }
-    let Some(map) = val.as_object() else {
-        out.push(UnsupportedInput::new(
-            "xcodegen-spec",
-            target,
-            format!("project.yml scheme '{scheme_name}' `run` must be a YAML mapping"),
-        ));
+    let Some(map) = expect_scheme_yaml_map(scheme_name, "run", target, val, out) else {
         return;
     };
     for (k, v) in map {
@@ -1263,15 +1306,7 @@ fn guard_archive_section(
     val: &YamlValue,
     out: &mut Vec<UnsupportedInput>,
 ) {
-    if yaml_is_empty(val) {
-        return;
-    }
-    let Some(map) = val.as_object() else {
-        out.push(UnsupportedInput::new(
-            "xcodegen-spec",
-            target,
-            format!("project.yml scheme '{scheme_name}' `archive` must be a YAML mapping"),
-        ));
+    let Some(map) = expect_scheme_yaml_map(scheme_name, "archive", target, val, out) else {
         return;
     };
     for (k, v) in map {
@@ -1318,15 +1353,7 @@ fn guard_test_section(
     val: &YamlValue,
     out: &mut Vec<UnsupportedInput>,
 ) {
-    if yaml_is_empty(val) {
-        return;
-    }
-    let Some(map) = val.as_object() else {
-        out.push(UnsupportedInput::new(
-            "xcodegen-spec",
-            target,
-            format!("project.yml scheme '{scheme_name}' `test` must be a YAML mapping"),
-        ));
+    let Some(map) = expect_scheme_yaml_map(scheme_name, "test", target, val, out) else {
         return;
     };
     for (k, v) in map {
@@ -1343,6 +1370,11 @@ fn guard_test_targets_list(
     out: &mut Vec<UnsupportedInput>,
 ) {
     if yaml_is_empty(val) {
+        out.push(UnsupportedInput::new(
+            "test-selection",
+            target,
+            format!("project.yml scheme '{scheme_name}' has no enabled targets in {action}.{key}"),
+        ));
         return;
     }
     let Some(arr) = val.as_array() else {

@@ -206,6 +206,48 @@ fn fails_closed_on_unsupported_xctestplan_options_unknown_keys_and_multi_config(
         "expected multi-config fail-closed, got {:?}",
         resolved.unsupported_issues
     );
+    let plan = root.join("Multi.xctestplan");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    value["configurations"][0]["options"] = serde_json::json!({"language":"en","region":"GB"});
+    value["configurations"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name":"Inactive","id":"3","enabled":false,"options":{}}));
+    fs::write(&plan, value.to_string()).unwrap();
+    let selection = || {
+        crate::xcscheme::container_test_config(&root.join("App.xcodeproj"), "App", &root).unwrap()
+    };
+    let resolved = selection();
+    assert_eq!(resolved.active_configurations, ["Light", "Dark"]);
+    let initial = resolved.retry_inputs();
+    assert_eq!(initial.len(), 2);
+    assert_ne!(initial["Light"], initial["Dark"]);
+    assert!(!initial.contains_key("Inactive"));
+    assert_eq!(resolved.testable_names, ["AppTests"]);
+    assert!(resolved.unsupported_issues.is_empty());
+    let direct =
+        resolve_scheme_test_config_for_file(&scheme_file, &parsed_scheme, Some(&root), None);
+    assert!(direct
+        .unsupported_issues
+        .iter()
+        .any(|i| i.item.contains("localization override")));
+    assert!(direct
+        .unsupported_issues
+        .iter()
+        .any(|i| i.item.contains("2 active configurations")));
+    value["defaultOptions"]["codeCoverage"] = serde_json::json!(true);
+    fs::write(&plan, value.to_string()).unwrap();
+    assert!(selection().unsupported_issues.is_empty());
+    assert_eq!(selection().retry_inputs(), initial);
+    let direct =
+        resolve_scheme_test_config_for_file(&scheme_file, &parsed_scheme, Some(&root), None);
+    assert!(direct
+        .unsupported_issues
+        .iter()
+        .any(|i| i.item.contains("codeCoverage")));
+    value["testTargets"][0]["selectedTests"] = serde_json::json!({"future":"schema"});
+    fs::write(&plan, value.to_string()).unwrap();
+    assert!(!selection().unsupported_issues.is_empty());
 }
 
 #[test]
@@ -828,4 +870,137 @@ fn rejects_malformed_suites_reserved_env_invalid_keys_nul_bytes_and_bad_quoting(
             .any(|u| u.item.contains("unresolved macro 'SOURCE_ROOT'")),
         "macros without variable_expansion_target must fail closed (Xcode leaves them unexpanded), got {issues_bad:?}"
     );
+}
+
+#[test]
+fn retry_inputs_use_effective_settings_without_retaining_plaintext() {
+    let settings = |opts: serde_json::Value| {
+        let raw = serde_json::json!({
+            "version":1,
+            "defaultOptions": {
+                "language":"fr","region":"FR",
+                "environmentVariableEntries":[{"key":"MODE","value":"original"}],
+                "commandLineArgumentEntries":[{"argument":"--locale-test"}]
+            },
+            "configurations":[{"id":"1","name":"Gold","options":opts}]
+        });
+        let plan = parse_plan(&raw.to_string(), "Sample", PlanUse::XcodeSelection).unwrap();
+        assert!(plan.unsupported_issues.is_empty());
+        let resolved = ResolvedSchemeTestConfig {
+            plan_options: Some((plan.default_options, plan.configurations)),
+            ..Default::default()
+        };
+        resolved.retry_inputs()["Gold"].clone()
+    };
+    let base = settings(serde_json::json!({}));
+    assert_eq!(base.len(), 64);
+    assert!(!base.contains("original"));
+    assert_eq!(
+        settings(serde_json::json!({
+            "environmentVariableEntries":[{"key":"IGNORED","value":"1","enabled":false},{"key":"MODE","value":"original","enabled":true}],
+            "language":"fr","region":"FR","codeCoverage":true
+        })),
+        base
+    );
+    for changed in [
+        serde_json::json!({"environmentVariableEntries":[]}),
+        serde_json::json!({"environmentVariableEntries":[{"key":"MODE","value":"replacement"}]}),
+        serde_json::json!({"commandLineArgumentEntries":[]}),
+        serde_json::json!({"language":"en"}),
+        serde_json::json!({"region":"CA"}),
+    ] {
+        assert_ne!(settings(changed), base);
+    }
+}
+
+fn scheme_test_project() -> PbxProject {
+    let target = |name: &str, kind: &str| crate::pbxproj_build::ResolvedPbxTarget {
+        name: name.into(),
+        id: name.into(),
+        product_name: name.into(),
+        product_type: format!("com.apple.product-type.{kind}"),
+        ..Default::default()
+    };
+    PbxProject {
+        targets: vec![
+            target("Unit", "bundle.unit-test"),
+            target("UI", "bundle.ui-testing"),
+            target("App", "application"),
+        ],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn shared_scheme_cannot_substitute_tests_for_disabled_or_missing_targets() {
+    let mut project = scheme_test_project();
+    project.targets[0].product_name = "Retired".into();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("Demo.xcscheme");
+    let resolve = |path| {
+        resolve_scheme_test_execution_for_project(path, Some(tmp.path()), &project, "Debug", None)
+    };
+    assert!(resolve(None).unsupported_issues.is_empty());
+    let reference = |name: &str, skipped: &str| {
+        format!(
+            r#"<TestableReference skipped="{skipped}"><BuildableReference BlueprintIdentifier="{name}" BlueprintName="{name}"/></TestableReference>"#
+        )
+    };
+    let active = reference("Unit", "NO");
+    let absent = reference("Missing", "NO");
+    for (refs, allowed) in [
+        (String::new(), false),
+        (reference("Unit", "YES"), false),
+        (absent.clone(), false),
+        (format!("{active}{absent}"), false),
+        (reference("App", "NO"), false),
+        (reference("Retired", "NO"), false),
+        (format!("{active}{}", reference("Missing", "YES")), true),
+        (format!("{active}{}", reference("UI", "NO")), true),
+    ] {
+        fs::write(
+            &file,
+            format!("<Scheme><TestAction><Testables>{refs}</Testables></TestAction></Scheme>"),
+        )
+        .unwrap();
+        let issues = resolve(Some(&file)).unsupported_issues;
+        assert_eq!(
+            issues.is_empty(),
+            allowed,
+            "refs: {refs} issues: {issues:?}"
+        );
+    }
+}
+
+#[test]
+fn explicit_testables_never_expand_to_unrelated_unit_tests() {
+    let project = scheme_test_project();
+    for name in ["UI", "Missing", "App"] {
+        assert!(
+            project
+                .select_unit_test_targets(Some("Unit"), &[name.into()])
+                .is_empty(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        project.select_unit_test_targets(None, &["Unit".into()])[0].name,
+        "Unit"
+    );
+    assert_eq!(project.select_unit_test_targets(Some("Unit"), &[]).len(), 1);
+}
+
+#[test]
+fn explicit_target_name_excludes_bundles_with_the_same_product_name() {
+    let mut project = scheme_test_project();
+    let mut other = project.targets[0].clone();
+    other.name = "Other".into();
+    other.id = "Other".into();
+    project.targets[1].product_name = "Unit".into();
+    project.targets.push(other);
+    let names = ["Unit".to_owned()];
+    let selected = project.select_unit_test_targets(None, &names);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].name, "Unit");
+    assert!(project.select_ui_test_targets(None, &names).is_empty());
 }

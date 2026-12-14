@@ -1,15 +1,16 @@
 //! Put authoritative test results (`.xcresult`, Swift Testing event streams) into the
-//! `xcloom test` report. The console parse supplies failure messages; counts, per-test ids,
-//! and completeness come from the authoritative source.
+//! `xcloom test` report. Keep the test ID stable across retries even when
+//! several configurations or assertions fail for the same method.
 
 use super::{StructuredTestReport, TestFailureEntry};
+use crate::test_extras_cli::test_level_diagnostic as diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
-use xcloom_core::diagnostics::CompilerDiagnostic;
+use std::path::Path;
 use xcloom_core::test_results::console;
 use xcloom_core::test_results::event_stream::SwiftTestingEventStream;
 use xcloom_core::test_results::{
-    reconcile, CaseResult, Outcome, ReportCompleteness, RunResults, TestFramework, TestId,
-    TestRunArtifacts,
+    reconcile, CaseFailure, Outcome, ReportCompleteness, RunResults, TestFramework, TestId,
+    TestRunArtifacts, TestRunDir, TEST_RUNS_KEEP,
 };
 use xcloom_worker::test_flakes::TestPassResult;
 
@@ -17,7 +18,7 @@ use xcloom_worker::test_flakes::TestPassResult;
 pub(crate) const TEST_REPORT_INCOMPLETE: &str = "test_report_incomplete";
 
 /// Environment variable with the wall-clock limit, in seconds, of one test process
-/// (`xcodebuild build-for-testing` / `test-without-building`, one Direct test bundle); `0` turns
+/// (`swift test`, `xcodebuild`, or one Direct test bundle); `0` turns
 /// the limit off.
 pub(crate) const TEST_TIMEOUT_ENV: &str = "XCLOOM_TEST_TIMEOUT_SECS";
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 2 * 3600;
@@ -83,33 +84,37 @@ pub(crate) fn apply_authoritative(rep: &mut StructuredTestReport, run: Authorita
         .map(|f| (TestId::new(f.test_case.clone()).match_key().to_string(), f))
         .collect();
     let mut failures = Vec::new();
-    for case in run
-        .results
-        .cases
-        .iter()
-        .filter(|c| c.outcome == Outcome::Failed)
-    {
+    for case in &run.results.cases {
+        if case.outcome != Outcome::Failed {
+            continue;
+        }
         let id = &ids[&case.id];
-        let from_console = console_failures
-            .get(TestId::new(id.clone()).match_key())
-            .filter(|f| f.file.is_some() || case.failures.is_empty());
-        failures.push(match from_console {
-            Some(f) => TestFailureEntry {
+        // A console entry can preserve Swift Testing comments but represents
+        // only one assertion. Prefer complete xcresult and multi-issue records.
+        let console = console_failures.get(case.id.match_key()).filter(|entry| {
+            match case.failures.as_slice() {
+                [] => true,
+                [one] => {
+                    entry.file.is_some()
+                        && (one.file.is_none() || case.framework == TestFramework::SwiftTesting)
+                }
+                _ => false,
+            }
+        });
+        failures.push(match console {
+            Some(entry) => TestFailureEntry {
                 test_case: id.clone(),
-                ..f.clone()
+                ..entry.clone()
             },
-            None => failure_entry(id, case),
+            None => failure_entry(id, case.failure_summary()),
         });
     }
-    for f in &run.results.run_failures {
-        failures.push(TestFailureEntry {
-            test_case: "(run)".to_string(),
-            file: f.file.clone(),
-            line: f.line,
-            message: f.message.clone(),
-            label: None,
-        });
-    }
+    failures.extend(
+        run.results
+            .run_failures
+            .iter()
+            .map(|f| failure_entry("(run)", Some(f.clone()))),
+    );
 
     let complete = rec.is_complete();
     rep.passed = counts.passed + counts.expected_failures;
@@ -162,7 +167,7 @@ pub(crate) fn apply_authoritative(rep: &mut StructuredTestReport, run: Authorita
 /// Testing tests ran inside XCTest keep the console parse and its own totals check.
 pub(crate) fn apply_direct_results(
     rep: &mut StructuredTestReport,
-    run: &crate::test_extras_cli::DirectSuiteRun,
+    run: &xcloom_direct::DirectSuiteRun,
     artifacts: TestRunArtifacts,
 ) {
     rep.host_launch = run.host_launch.clone();
@@ -170,11 +175,30 @@ pub(crate) fn apply_direct_results(
         rep.completeness.artifacts = Some(artifacts);
         return;
     }
+    apply_event_streams(
+        rep,
+        run.event_streams
+            .iter()
+            .map(|(path, target)| (path.as_path(), Some(target.as_str()))),
+        &run.console,
+        run.all_ok,
+        artifacts,
+    );
+}
+
+/// SwiftPM preserves the module in each event. Direct supplies the owning target per bundle.
+pub(crate) fn apply_event_streams<'a>(
+    rep: &mut StructuredTestReport,
+    streams: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+    console: &str,
+    exit_ok: bool,
+    artifacts: TestRunArtifacts,
+) {
     let mut results =
         RunResults::empty(xcloom_core::test_results::ResultSource::SwiftTestingEventStream);
     let mut expected: Vec<TestId> = Vec::new();
-    for (path, target) in &run.event_streams {
-        match (SwiftTestingEventStream { jsonl: path }).load(Some(target)) {
+    for (path, target) in streams {
+        match (SwiftTestingEventStream { jsonl: path }).load(target) {
             Ok(decoded) => {
                 expected.extend(decoded.planned);
                 results.extend(decoded.results);
@@ -182,17 +206,19 @@ pub(crate) fn apply_direct_results(
             Err(err) => results.inconsistencies.push(format!("{err:#}")),
         }
     }
-    let xctest = console::console_results(&run.console, None);
+    let xctest = console::console_results(console, None);
     if !xctest.cases.is_empty() || xctest.stated_xctest.is_some_and(|n| n > 0) {
         expected.extend(xctest.cases.iter().map(|c| c.id.clone()));
         results.extend(xctest);
     }
+    // Concurrent suites can print the same name. Discard provisional console ids.
+    rep.swift_testing_ids.clear();
     apply_authoritative(
         rep,
         AuthoritativeRun {
             results: &results,
             expected: Some(&expected),
-            exit_ok: run.all_ok,
+            exit_ok,
             artifacts: Some(artifacts),
         },
     );
@@ -263,22 +289,17 @@ fn looks_like_xctest_method(id: &TestId) -> bool {
             .is_some_and(|m| m.starts_with("test") && m.ends_with("()") && !m.contains(':'))
 }
 
-fn failure_entry(id: &str, case: &CaseResult) -> TestFailureEntry {
-    match case.failures.first() {
-        Some(f) => TestFailureEntry {
-            test_case: id.to_string(),
-            file: f.file.clone(),
-            line: f.line,
-            message: f.message.clone(),
-            label: None,
-        },
-        None => TestFailureEntry {
-            test_case: id.to_string(),
-            file: None,
-            line: None,
-            message: "failed".to_string(),
-            label: None,
-        },
+fn failure_entry(id: &str, detail: Option<CaseFailure>) -> TestFailureEntry {
+    let detail = detail.unwrap_or_else(|| CaseFailure {
+        message: "failed".to_owned(),
+        ..Default::default()
+    });
+    TestFailureEntry {
+        test_case: id.to_owned(),
+        file: detail.file,
+        line: detail.line,
+        message: detail.message,
+        label: None,
     }
 }
 
@@ -323,14 +344,17 @@ fn pass_result(
     out
 }
 
-fn diagnostic(severity: &str, message: String) -> CompilerDiagnostic {
-    CompilerDiagnostic {
-        severity: severity.to_string(),
-        file: None,
-        line: None,
-        column: None,
-        message,
-        snippet: None,
+pub(super) fn test_run_directory() -> anyhow::Result<TestRunDir> {
+    let root = std::path::absolute(crate::test_extras_cli::resolve_test_cache_base())?;
+    TestRunDir::create(&root, TEST_RUNS_KEEP)
+}
+
+pub(super) fn save_test_log(rep: &mut StructuredTestReport, dir: &mut TestRunDir, console: &str) {
+    if let Err(err) = dir.write_raw_log(console) {
+        rep.diagnostics.push(diagnostic(
+            "warning",
+            format!("could not keep the raw test log: {err:#}"),
+        ));
     }
 }
 

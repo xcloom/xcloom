@@ -13,8 +13,6 @@ use super::parse_simctl_launched_pid;
 #[cfg(target_os = "macos")]
 use super::signal::{LaunchSignalGuard, LAUNCH_SIGNAL_CANCELLED, LAUNCH_SIGNAL_NUM};
 #[cfg(target_os = "macos")]
-use super::XCRUN_BIN;
-#[cfg(target_os = "macos")]
 use crate::udid::validate_explicit_sim_udid;
 #[cfg(target_os = "macos")]
 use anyhow::Context;
@@ -25,7 +23,7 @@ use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "macos")]
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
@@ -41,6 +39,8 @@ use std::time::Instant;
 use xcloom_core::process_guard::{
     signal_process_group_and_pid, ParentDeathWatchdog, ParentDeathWatchdogSpec, WatchdogAction,
 };
+#[cfg(target_os = "macos")]
+use xcloom_core::simctl_runner::SimctlCommand;
 
 /// Snapshot captured when a [`SimLiveLaunch`] reaches its live readiness condition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,11 +105,10 @@ impl SimLiveLaunch {
             terminate_sim_app_best_effort(udid, bundle_id);
         }
 
-        let mut cmd = Command::new(XCRUN_BIN);
-        cmd.args(["simctl", "launch", "--console", udid, bundle_id])
-            .args(args)
-            .envs(&simctl_env)
-            .stdin(Stdio::null())
+        let mut simctl = SimctlCommand::launch_console(udid, bundle_id);
+        simctl.args(args).envs(&simctl_env);
+        let mut cmd = simctl.to_command();
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         unsafe {
@@ -134,13 +133,7 @@ impl SimLiveLaunch {
                 (libc::SIGKILL, Duration::ZERO),
             ],
             on_death: vec![WatchdogAction::Exec {
-                argv: vec![
-                    XCRUN_BIN.to_string(),
-                    "simctl".to_string(),
-                    "terminate".to_string(),
-                    udid.to_string(),
-                    bundle_id.to_string(),
-                ],
+                argv: SimctlCommand::terminate(udid, bundle_id).exec_argv(),
                 remove_file_on_success: None,
                 timeout_ms: None,
             }],

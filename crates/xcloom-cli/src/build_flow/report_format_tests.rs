@@ -255,6 +255,15 @@ fn local_summary_lists_direct_fallbacks() {
 
 #[test]
 fn local_summary_renders_always_run_scripts_and_receipt_skip_reason() {
+    let hit = json!({"status":"succeeded", "engine":"direct", "receipt_hit":true,
+        "cache_hits":0, "cache_misses":0, "cache_hit_rate":null});
+    let summary = format_local_build_summary(&hit, PIPE, None, None);
+    assert!(
+        summary.contains("receipt  reused existing product"),
+        "{summary}"
+    );
+    assert!(!summary.contains("cache"), "{summary}");
+
     let mut b = direct_ok();
     b["always_run_scripts"] = json!({
         "count": 2,

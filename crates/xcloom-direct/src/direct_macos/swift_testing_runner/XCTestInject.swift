@@ -208,7 +208,12 @@ private func _xcloomFailClosedXCTest(_ msg: String) -> Never {
 
 private func _xcloomRunHostedXCTestOnce() {
     guard _XCLoomXCTestInjectGate.shared.claimOnce() else { return }
+    // A launch fallback runs on the main dispatch queue. XCTest spins the
+    // run loop while waiting for callbacks that need that same queue.
+    RunLoop.main.perform { _xcloomRunHostedXCTest() }
+}
 
+private func _xcloomRunHostedXCTest() {
     let cfgPathRaw = getenv("XCTestConfigurationFilePath").map { String(cString: $0) } ?? ""
     let hasExplicitConfigPath = !cfgPathRaw.isEmpty
 

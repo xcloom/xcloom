@@ -87,6 +87,10 @@ Every measurement below has a runnable script and recorded row in [docs/claims-l
 | Crash symbolication (`78 MB` `.dSYM`, 64 addrs) | `/usr/bin/atos`: `501 ms` per launch | `xcloom symbolicate`: `41 ms`, exact name match (macOS); verified on Linux `x86_64` |
 | Monorepo delta scan (`4,953` files, `78 MB`) | `git archive`: `295 ms` | `xcloom build --scan-only`: `85 ms` (warm git index) |
 
+## Test local changes
+
+Run `xcloom test --affected-worktree --json` after editing. Add `--affected main...HEAD` to include committed PR changes. Use `--dry-run` to inspect the plan. If selection yields no tests, execution reports `no_affected_tests` and exits 1. An empty plan exits 0. [Test selection details](skills/xcloom/references/canvas-and-hot-reload.md)
+
 ## Device & Release
 
 These commands use Apple signing material and run without any prior `xcloom init`:

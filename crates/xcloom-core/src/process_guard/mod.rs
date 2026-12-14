@@ -18,7 +18,7 @@ mod spec;
 #[cfg(unix)]
 mod watchdog;
 
-pub use cancel::{CancelToken, Canceled};
+pub use cancel::{CancelOnDrop, CancelToken, Canceled};
 #[cfg(unix)]
 pub use deadline::{
     output_limited, output_within, spawn_limited, status_within, wait_limited, CommandTimedOut,

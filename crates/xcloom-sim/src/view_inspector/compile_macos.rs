@@ -19,11 +19,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use xcloom_core::config::home_dir;
+use xcloom_core::simctl_runner::SimctlCommand;
 
 const VIEW_INSPECTOR_FRAMEWORKS: &[&str] = &["Foundation", "CoreGraphics", "UIKit"];
 
@@ -330,10 +330,9 @@ pub(super) fn launch_app_with_view_inspector(
     let launch_res = crate::retry_transient_simctl_launch(
         crate::TRANSIENT_LAUNCH_ESRCH_BACKOFF_MS,
         |_attempt| {
-            let out = Command::new("/usr/bin/xcrun")
-                .args(["simctl", "launch", udid.as_str(), bid])
-                .args(args)
-                .envs(&simctl_env)
+            let mut cmd = SimctlCommand::launch(udid.as_str(), bid);
+            cmd.args(args).envs(&simctl_env);
+            let out = cmd
                 .output()
                 .map_err(|e| format!("launching {bid} with view inspector on {udid}: {e}"))?;
             if out.status.success() {

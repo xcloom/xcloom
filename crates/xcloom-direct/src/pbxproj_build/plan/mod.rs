@@ -2,7 +2,15 @@
 //! the whole-project and per-target resolution passes, build phases, synchronized folders, and
 //! header search paths.
 
-use super::*;
+use super::{
+    c99_ext_identifier, collect_config_list_names_ref,
+    ensure_bundle_resource_confined_to_source_root, ensure_path_confined_to_source_root,
+    ensure_safe_bundle_leaf_name, ensure_single_path_confined_to_source_root,
+    parse_pbxproj_root_ref_with_plutil_fallback, pbx_build_rule_matches_path,
+    resolve_config_list_ref, split_shell_words, substitute_build_variables,
+    validate_compiler_flags, with_parsed_pbxproj_file_ref, PbxBuildRule, PbxDictRef,
+    PbxLegacyTargetSpec, PbxValueRef, PRODUCT_TYPE_LEGACY,
+};
 
 mod build_phases;
 mod copy_files;
@@ -34,8 +42,10 @@ pub use model::{
     PbxSwiftPackageProductDep, ResolvedPbxTarget, SourceLanguage,
 };
 pub(crate) use paths::find_enclosing_git_root;
+pub(super) use paths::{
+    collect_pbx_file_tree, resolve_pbx_node_path, resolve_relative_to_root, PbxFileTree,
+};
 pub use paths::{display_rel, is_mapc_model_path, is_momc_model_path, is_xcstickers_path};
-pub(super) use paths::{resolve_pbx_node_path, resolve_relative_to_root, walk_pbx_group};
 pub use source_filter::SourceFileFilter;
 pub use sync_folder::{collect_synchronized_folder, SyncFolder, SyncSkipFiles};
 pub use target_files::{classify_build_file, BuildFileKind, FileIssues, FilePhase, TargetFiles};

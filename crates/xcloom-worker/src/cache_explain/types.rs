@@ -1,7 +1,7 @@
 use super::decoder::KeyDecoder;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+pub use xcloom_core::sha256_hex;
 
 pub const CACHE_WHY_FILENAME: &str = "cache-why.json";
 pub const CACHE_WHY_PRIOR_LEDGER_FILENAME: &str = "cache-why-prior-ledger.json";
@@ -22,10 +22,6 @@ impl std::fmt::Display for CacheWhyUnavailable {
 }
 
 impl std::error::Error for CacheWhyUnavailable {}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
 
 pub const REASON_FIRST_SEEN: &str = "first_seen";
 pub const REASON_ABSOLUTE_PATH: &str = "absolute_path_in_key";

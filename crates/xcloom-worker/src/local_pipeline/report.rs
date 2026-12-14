@@ -121,8 +121,8 @@ pub fn merge_dedup_diagnostics(
     }
 }
 
-/// Errors for a test run that failed before any test reported a result (e.g. the host app
-/// crashed while bootstrapping): xcodebuild's `Testing failed:` block, else the last output line.
+/// A runner can fail even after individual tests have reported success.
+/// Prefer the runner's explanation over a trailing suite summary.
 pub fn runner_failure_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     let error = |message: String| CompilerDiagnostic {
         severity: "error".to_string(),
@@ -135,7 +135,9 @@ pub fn runner_failure_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     let mut out = Vec::new();
     let mut lines = raw.lines();
     while let Some(line) = lines.next() {
-        if line.trim() == "Testing failed:" {
+        if line.starts_with("xcloom: hosted ") {
+            out.push(error(line.to_owned()));
+        } else if line.trim() == "Testing failed:" {
             for detail in lines.by_ref() {
                 if !detail.starts_with(['\t', ' ']) || detail.trim().is_empty() {
                     break;
@@ -153,7 +155,7 @@ pub fn runner_failure_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             .map(|d| format!(" ({}: {}; run `xcloom explain \"{last}\"`)", d.id, d.title))
             .unwrap_or_default();
         out.push(error(format!(
-            "test runner failed without reporting any test result; last output: {last}{hint}"
+            "test runner failed, last output: {last}{hint}"
         )));
     }
     out
@@ -281,6 +283,7 @@ fn attach_direct_scripts_and_receipt_fields(out: &mut Value, res: &MacosDirectBu
     if !res.always_run_scripts.is_empty() {
         out["always_run_scripts"] = assemble_always_run_scripts_report(&res.always_run_scripts);
     }
+    out["receipt_hit"] = json!(res.receipt_hit);
     if let Some(reason) = res.receipt_skip_reason {
         out["receipt_skip_reason"] = json!(reason);
     }
@@ -685,6 +688,7 @@ pub(super) fn build_direct_cache_setup_and_report(
         "engine": "direct",
         "hits": hits,
         "misses": misses,
+        "receipt_hit": res.receipt_hit,
         "cacheable_tasks": total,
         "tasks_total": total,
         "tasks_cached": hits,

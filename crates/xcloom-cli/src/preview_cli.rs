@@ -55,81 +55,7 @@ pub(crate) use signing::resolve_preview_signing_with_overrides;
 mod install_gate;
 mod live_handoff;
 mod relay_pair;
-pub(crate) mod room_reuse {
-    use xcloom_pack::live_preview::full_ota::FullOtaState;
-    pub(crate) use xcloom_sim::tunnel_room::reuse::{
-        app_baseline_uuid, record_room_baseline, RoomBuild,
-    };
-
-    /// The build to record on the room after a full OTA: the published build once the install
-    /// tracker reports exactly its baseline installed. Pure.
-    pub(crate) fn installed_room_build<'a>(
-        published: Option<&'a RoomBuild>,
-        ota: &FullOtaState,
-    ) -> Option<&'a RoomBuild> {
-        let FullOtaState::Installed { baseline_uuid, .. } = ota else {
-            return None;
-        };
-        published.filter(|b| b.baseline_uuid == *baseline_uuid)
-    }
-
-    /// Save `build` on `room_id`; a failure is only a warning, because a later restart will simply
-    /// create a fresh room instead of reusing this one.
-    pub(crate) async fn record_for_live_preview(
-        paths: &crate::tunnel_cli::TunnelStatePaths,
-        room_id: Option<&str>,
-        build: Option<&RoomBuild>,
-        quiet: bool,
-    ) {
-        let (Some(room_id), Some(build)) = (room_id, build) else {
-            return;
-        };
-        if let Err(err) = record_room_baseline(paths, room_id, build).await
-            && !quiet
-        {
-            eprintln!(
-                "xcloom preview --live: could not record the build of relay room {room_id}: {err:#}"
-            );
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use xcloom_core::edge_tunnel::patch_chain::BaselineUuid;
-        use xcloom_pack::live_preview::full_ota::PendingInstall;
-
-        #[test]
-        fn a_full_ota_build_is_recorded_once_installed() {
-            const UUID_A: &str = "1A2B3C4D-0000-1111-2222-333344445555";
-            const UUID_B: &str = "9F8E7D6C-0000-1111-2222-333344445555";
-            let a = RoomBuild::new(
-                BaselineUuid::parse(UUID_A).unwrap(),
-                "com.example.app.dev",
-                None,
-            );
-            let installed = |uuid: &str| FullOtaState::Installed {
-                install_id: "install-1".into(),
-                baseline_uuid: BaselineUuid::parse(uuid).unwrap(),
-                bundle_build_id: None,
-            };
-            let published = FullOtaState::Published {
-                epoch: 1,
-                pending: PendingInstall {
-                    new_baseline_uuid: a.baseline_uuid.clone(),
-                    new_bundle_build_id: None,
-                    manifest_url: "https://relay.example/manifest.plist".into(),
-                },
-                since_ms: 0,
-            };
-            assert_eq!(installed_room_build(Some(&a), &installed(UUID_A)), Some(&a));
-            assert_eq!(installed_room_build(Some(&a), &installed(UUID_B)), None);
-            assert_eq!(installed_room_build(None, &installed(UUID_A)), None);
-            assert_eq!(installed_room_build(Some(&a), &published), None);
-            assert_eq!(installed_room_build(Some(&a), &FullOtaState::Idle), None);
-        }
-    }
-}
+pub(crate) mod room_reuse;
 mod session;
 use relay_auth::resolve_relay_upload_token;
 use session::check_live_preview_exit_status;
@@ -648,12 +574,6 @@ fn build_relay_ota_urls(
         percent_encode_url_param(&manifest_url)
     );
     Ok((install_url, manifest_url, ipa_url, itms_url))
-}
-
-/// `text` with every occurrence of the capability token `cap` replaced by `<capability>`. Pure.
-#[cfg(test)]
-pub(crate) fn redact_capability(text: &str, cap: &str) -> String {
-    crate::ota_cli::redact_ota_secrets(text, cap, None)
 }
 
 pub(crate) async fn publish_preview_bundle_to_relay(

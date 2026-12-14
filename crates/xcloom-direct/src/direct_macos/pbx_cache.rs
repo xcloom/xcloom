@@ -6,6 +6,7 @@
 //! `HEADER_SEARCH_PATHS` directory walks across warm builds (`B`, `D`) while failing closed on
 //! any directory or file mutation (including same-second overwrites).
 
+use crate::local_stamp::LocalStamp;
 use crate::pbxproj_build::{
     display_rel, unique_cache_tmp_path, PbxProject, PbxResourceItem, ResolvedPbxTarget,
 };
@@ -19,9 +20,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct WatchedDirStamp {
     pub(super) path: PathBuf,
-    pub(super) mtime_sec: i64,
-    pub(super) mtime_nsec: u32,
-    pub(super) ino: u64,
+    stamp: LocalStamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,43 +40,16 @@ pub(super) struct CachedDynamicTreeWalk {
     pub(super) absent_roots: Vec<PathBuf>,
 }
 
-const PBX_WALK_STAT_SCHEMA: u32 = 2;
-
-pub(super) fn meta_mtime_ino(meta: &fs::Metadata) -> (i64, u32, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (meta.mtime(), meta.mtime_nsec() as u32, meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        (sec, nsec, 0u64)
-    }
-}
+const PBX_WALK_STAT_SCHEMA: u32 = 3;
 
 pub(super) fn stat_dir_stamp(dir: &Path) -> Option<WatchedDirStamp> {
-    let meta = fs::metadata(dir).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
-    let (mtime_sec, mtime_nsec, ino) = meta_mtime_ino(&meta);
     Some(WatchedDirStamp {
         path: dir.to_path_buf(),
-        mtime_sec,
-        mtime_nsec,
-        ino,
+        stamp: LocalStamp::dir(dir)?,
     })
 }
 
-/// Validate that every watched directory still exists with the exact recorded `(mtime_sec,
-/// mtime_nsec, ino)` AND was last modified at least 2 seconds ago (guarding against same-second
-/// directory mutations). Returns `false` (fail-closed -> re-walk) on any mismatch.
+/// Re-walk if directory identity changed or mtime is within the two-second guard.
 pub(super) fn watched_dirs_still_fresh(dirs: &[WatchedDirStamp]) -> bool {
     if dirs.is_empty() {
         return true;
@@ -88,13 +60,9 @@ pub(super) fn watched_dirs_still_fresh(dirs: &[WatchedDirStamp]) -> bool {
         .as_secs() as i64;
     let cutoff = now_sec.saturating_sub(2);
     dirs.par_iter().all(|d| {
-        let Some(cur) = stat_dir_stamp(&d.path) else {
-            return false;
-        };
-        cur.mtime_sec < cutoff
-            && cur.mtime_sec == d.mtime_sec
-            && cur.mtime_nsec == d.mtime_nsec
-            && cur.ino == d.ino
+        d.stamp.reusable()
+            && d.stamp.mtime_sec < cutoff
+            && LocalStamp::dir(&d.path) == Some(d.stamp)
     })
 }
 
@@ -133,17 +101,19 @@ fn dynamic_tree_walk_cache_path(
         .join(format!("dt-{}.json", &key[..24]))
 }
 
-fn collect_xcconfig_files_recording_dirs(
+pub(super) fn collect_xcconfig_files_inner(
     dir: &Path,
     depth: usize,
     out_files: &mut Vec<PathBuf>,
-    out_dirs: &mut Vec<WatchedDirStamp>,
+    mut out_dirs: Option<&mut Vec<WatchedDirStamp>>,
 ) {
     if depth > 6 {
         return;
     }
-    if let Some(st) = stat_dir_stamp(dir) {
-        out_dirs.push(st);
+    if let Some(dirs) = out_dirs.as_deref_mut()
+        && let Some(st) = stat_dir_stamp(dir)
+    {
+        dirs.push(st);
     }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -163,7 +133,7 @@ fn collect_xcconfig_files_recording_dirs(
             continue;
         };
         if sm.file_type().is_dir() {
-            collect_xcconfig_files_recording_dirs(&p, depth + 1, out_files, out_dirs);
+            collect_xcconfig_files_inner(&p, depth + 1, out_files, out_dirs.as_deref_mut());
         } else if sm.file_type().is_file()
             && p.extension()
                 .and_then(|s| s.to_str())
@@ -175,7 +145,7 @@ fn collect_xcconfig_files_recording_dirs(
 }
 
 /// Stat-validated cached `.xcconfig` discovery under `root`. When every visited directory still
-/// has its exact recorded `(mtime_sec, mtime_nsec, ino)` (aged >= 2s), returns the cached file
+/// has its recorded local stamp (aged >= 2s), returns the cached file
 /// list in parallel `stat()` time (~2–5 ms) instead of walking the full repository tree to depth 6.
 pub(super) fn collect_xcconfig_files_cached(root: &Path, cache_dir: &Path) -> Vec<PathBuf> {
     let cache_path = xcconfig_walk_cache_path(cache_dir, root);
@@ -190,7 +160,7 @@ pub(super) fn collect_xcconfig_files_cached(root: &Path, cache_dir: &Path) -> Ve
     }
     let mut files = Vec::new();
     let mut watched_dirs = Vec::new();
-    collect_xcconfig_files_recording_dirs(root, 0, &mut files, &mut watched_dirs);
+    collect_xcconfig_files_inner(root, 0, &mut files, Some(&mut watched_dirs));
     files.sort();
     files.dedup();
     if let Some(parent) = cache_path.parent() {
@@ -212,14 +182,25 @@ pub(super) fn collect_xcconfig_files_cached(root: &Path, cache_dir: &Path) -> Ve
     files
 }
 
-fn walk_sync_root_entries_recording(
+#[derive(Clone, Copy)]
+enum DynamicWalkMode {
+    SyncRoot,
+    RecursiveHeaders,
+}
+
+fn walk_dynamic_tree_recording(
+    mode: DynamicWalkMode,
     dir: &Path,
     prefix: &str,
     depth: usize,
     hasher: &mut Sha256,
     watched_dirs: &mut Vec<WatchedDirStamp>,
 ) {
-    if depth > 32 || !dir.is_dir() {
+    let max_depth = match mode {
+        DynamicWalkMode::SyncRoot => 32,
+        DynamicWalkMode::RecursiveHeaders => 16,
+    };
+    if depth > max_depth || !dir.is_dir() {
         return;
     }
     if let Some(st) = stat_dir_stamp(dir) {
@@ -234,17 +215,31 @@ fn walk_sync_root_entries_recording(
         let Some(name) = child.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name == ".DS_Store"
-            || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
-            || name == "Pods"
-        {
+        let skip = match mode {
+            DynamicWalkMode::SyncRoot => {
+                name == ".DS_Store"
+                    || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
+                    || name == "Pods"
+            }
+            DynamicWalkMode::RecursiveHeaders => {
+                name.starts_with('.')
+                    || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
+                    || matches!(name, "Pods" | "build")
+                    || [
+                        ".xcassets",
+                        ".xcodeproj",
+                        ".xcworkspace",
+                        ".lproj",
+                        ".framework",
+                        ".xcframework",
+                    ]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+            }
+        };
+        if skip {
             continue;
         }
-        let rel = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
         let Ok(meta) = fs::symlink_metadata(&child) else {
             continue;
         };
@@ -255,53 +250,7 @@ fn walk_sync_root_entries_recording(
         } else {
             b'F'
         };
-        hasher.update([kind]);
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        if kind == b'D' {
-            walk_sync_root_entries_recording(&child, &rel, depth + 1, hasher, watched_dirs);
-        }
-    }
-}
-
-fn walk_recursive_header_subdirs_recording(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    hasher: &mut Sha256,
-    watched_dirs: &mut Vec<WatchedDirStamp>,
-) {
-    if depth > 16 || !dir.is_dir() {
-        return;
-    }
-    if let Some(st) = stat_dir_stamp(dir) {
-        watched_dirs.push(st);
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    children.sort();
-    for child in children {
-        let Some(name) = child.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.')
-            || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
-            || matches!(name, "Pods" | "build")
-            || name.ends_with(".xcassets")
-            || name.ends_with(".xcodeproj")
-            || name.ends_with(".xcworkspace")
-            || name.ends_with(".lproj")
-            || name.ends_with(".framework")
-            || name.ends_with(".xcframework")
-        {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&child) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if matches!(mode, DynamicWalkMode::RecursiveHeaders) && kind != b'D' {
             continue;
         }
         let rel = if prefix.is_empty() {
@@ -309,17 +258,19 @@ fn walk_recursive_header_subdirs_recording(
         } else {
             format!("{prefix}/{name}")
         };
-        hasher.update(b"D");
+        hasher.update([kind]);
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        walk_recursive_header_subdirs_recording(&child, &rel, depth + 1, hasher, watched_dirs);
+        if kind == b'D' {
+            walk_dynamic_tree_recording(mode, &child, &rel, depth + 1, hasher, watched_dirs);
+        }
     }
 }
 
 /// Stat-validated cached dynamic tree digest for `PBXFileSystemSynchronizedRootGroup` and
 /// recursive `HEADER_SEARCH_PATHS` (`/**`) roots. Returns the exact same SHA-256 digest as an
 /// uncached walk, short-circuiting via parallel directory `stat()` validation (~2–5 ms) whenever
-/// no watched directory's `(mtime_sec, mtime_nsec, ino)` has changed.
+/// no watched directory's local stamp has changed.
 pub(super) fn compute_pbx_dynamic_tree_digest_cached(
     sync_roots: &[PathBuf],
     recursive_header_roots: &[PathBuf],
@@ -347,24 +298,27 @@ pub(super) fn compute_pbx_dynamic_tree_digest_cached(
     hasher.update(b"xcloom-pbx-dynamic-tree-v1\0");
     let mut watched_dirs = Vec::new();
     let mut absent_roots = Vec::new();
-    for sr in &sorted_sync {
-        hasher.update(b"SYNC\0");
-        hasher.update(display_rel(sr, confine_root).as_bytes());
-        hasher.update(b"\0");
-        if sr.is_dir() {
-            walk_sync_root_entries_recording(sr, "", 0, &mut hasher, &mut watched_dirs);
-        } else {
-            absent_roots.push(sr.clone());
-        }
-    }
-    for hr in &sorted_hdr {
-        hasher.update(b"HDR_REC\0");
-        hasher.update(display_rel(hr, confine_root).as_bytes());
-        hasher.update(b"\0");
-        if hr.is_dir() {
-            walk_recursive_header_subdirs_recording(hr, "", 0, &mut hasher, &mut watched_dirs);
-        } else {
-            absent_roots.push(hr.clone());
+    for (tag, mode, roots) in [
+        (
+            b"SYNC\0".as_slice(),
+            DynamicWalkMode::SyncRoot,
+            &sorted_sync,
+        ),
+        (
+            b"HDR_REC\0".as_slice(),
+            DynamicWalkMode::RecursiveHeaders,
+            &sorted_hdr,
+        ),
+    ] {
+        for r in roots {
+            hasher.update(tag);
+            hasher.update(display_rel(r, confine_root).as_bytes());
+            hasher.update(b"\0");
+            if r.is_dir() {
+                walk_dynamic_tree_recording(mode, r, "", 0, &mut hasher, &mut watched_dirs);
+            } else {
+                absent_roots.push(r.clone());
+            }
         }
     }
     let digest = hex::encode(hasher.finalize());
@@ -677,203 +631,5 @@ pub(super) fn rebase_pbx_project_paths(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pbxproj_build::{PbxSourceFile, SourceLanguage};
-    use crate::unsupported::UnsupportedInput;
-
-    #[test]
-    fn rebase_pbx_project_paths_relocates_without_sibling_prefix_corruption() {
-        let old_root = PathBuf::from("/tmp/xcloom-wt1");
-        let new_root = PathBuf::from("/tmp/xcloom-wt2");
-        let mut build_settings = BTreeMap::new();
-        build_settings.insert(
-            "OTHER_CFLAGS".into(),
-            "-I/tmp/xcloom-wt1/Include -I/tmp/xcloom-wt10/Sibling".into(),
-        );
-        build_settings.insert("SRCROOT".into(), "/tmp/xcloom-wt1".into());
-        let mut proj = PbxProject {
-            source_root: old_root.clone(),
-            pbxproj_path: old_root.join("App.xcodeproj/project.pbxproj"),
-            local_spm_packages: vec![old_root.join("Packages/Core")],
-            remote_spm_packages: Vec::new(),
-            targets: vec![ResolvedPbxTarget {
-                id: "T1".into(),
-                name: "App".into(),
-                product_name: "App".into(),
-                module_name: "App".into(),
-                product_type: "com.apple.product-type.application".into(),
-                bundle_id: "com.example.app".into(),
-                marketing_version: "1.0".into(),
-                current_project_version: "1".into(),
-                deployment_target: "17.0".into(),
-                explicit_deployment_target: None,
-                infoplist_file: Some(old_root.join("App/Info.plist")),
-                info_plist_properties: plist::Dictionary::new(),
-                generate_infoplist: false,
-                code_sign_entitlements: None,
-                inline_entitlements: None,
-                bridging_header: Some(old_root.join("App/Bridge.h")),
-                public_headers: vec![old_root.join("App/Pub.h")],
-                private_headers: Vec::new(),
-                project_headers: Vec::new(),
-                prefix_header: None,
-                modulemap_file: None,
-                sources: vec![PbxSourceFile {
-                    path: old_root.join("App/Main.swift"),
-                    language: SourceLanguage::Swift,
-                    compiler_flags: vec!["-I/tmp/xcloom-wt1/Flags".into()],
-                }],
-                header_search_dirs: vec![
-                    old_root.join("App/Headers"),
-                    PathBuf::from("/tmp/xcloom-wt10/ExternalHeaders"),
-                ],
-                resources: vec![PbxResourceItem::XcAssets(
-                    old_root.join("App/Assets.xcassets"),
-                )],
-                interface_builder_files: Vec::new(),
-                metal_sources: Vec::new(),
-                icon_bundles: Vec::new(),
-                core_data_models: Vec::new(),
-                core_data_mapping_models: Vec::new(),
-                intent_definitions: Vec::new(),
-                ml_models: Vec::new(),
-                scn_assets: Vec::new(),
-                sprite_atlases: Vec::new(),
-                build_rules: Vec::new(),
-                extra_build_rule_inputs: Vec::new(),
-                copy_files: Vec::new(),
-                legacy_target: None,
-                shell_script_phases: Vec::new(),
-                xcframeworks: Vec::new(),
-                system_frameworks: Vec::new(),
-                weak_system_frameworks: Vec::new(),
-                system_libraries: Vec::new(),
-                dependency_target_ids: Vec::new(),
-                dep_embed_subdirs: Default::default(),
-                dep_keep_headers: Default::default(),
-                swift_package_products: Vec::new(),
-                embedded_spm_products: Vec::new(),
-                embedded_xcframeworks: Vec::new(),
-                build_settings,
-                settings_diagnostics: Vec::new(),
-            }],
-            unsupported_inputs: vec![UnsupportedInput {
-                category: "note".into(),
-                target: Some("App".into()),
-                item: "/tmp/xcloom-wt1/Item and /tmp/xcloom-wt10/Keep".into(),
-                path: None,
-            }],
-            sync_group_roots: vec![old_root.join("App/Sync")],
-            recursive_header_roots: vec![old_root.join("App/Headers")],
-            cocoapods_pods_root: Some(old_root.join("Pods")),
-            available_configurations: vec!["Debug".into()],
-            test_target_ids: BTreeMap::new(),
-        };
-
-        assert!(rebase_pbx_project_paths(&mut proj, &old_root, &new_root));
-        assert_eq!(proj.source_root, new_root);
-        assert_eq!(
-            proj.pbxproj_path,
-            new_root.join("App.xcodeproj/project.pbxproj")
-        );
-        assert_eq!(
-            proj.local_spm_packages,
-            vec![new_root.join("Packages/Core")]
-        );
-        assert_eq!(proj.cocoapods_pods_root, Some(new_root.join("Pods")));
-        let t = &proj.targets[0];
-        assert_eq!(t.sources[0].path, new_root.join("App/Main.swift"));
-        assert_eq!(
-            t.sources[0].compiler_flags,
-            vec!["-I/tmp/xcloom-wt2/Flags".to_string()]
-        );
-        assert_eq!(t.header_search_dirs[0], new_root.join("App/Headers"));
-        assert_eq!(
-            t.header_search_dirs[1],
-            PathBuf::from("/tmp/xcloom-wt10/ExternalHeaders")
-        );
-        assert_eq!(
-            t.build_settings["OTHER_CFLAGS"],
-            "-I/tmp/xcloom-wt2/Include -I/tmp/xcloom-wt10/Sibling"
-        );
-        assert_eq!(t.build_settings["SRCROOT"], "/tmp/xcloom-wt2");
-        assert_eq!(
-            proj.unsupported_inputs[0].item,
-            "/tmp/xcloom-wt2/Item and /tmp/xcloom-wt10/Keep"
-        );
-        // External header dir `/tmp/xcloom-wt10/ExternalHeaders` is outside `new_root`, so
-        // `project_paths_confined_to` MUST mark this plan non-relocatable!
-        assert!(!project_paths_confined_to(&proj, &new_root));
-        proj.targets[0].header_search_dirs.pop();
-        assert!(project_paths_confined_to(&proj, &new_root));
-    }
-
-    #[test]
-    fn rebase_string_prefix_enforces_left_and_right_boundaries() {
-        let mut s =
-            "/other/tmp/wt1/file -I/tmp/wt1/Inc \"-F/tmp/wt1/Fw\" {/tmp/wt1} [/tmp/wt1] //tmp/wt1"
-                .to_string();
-        rebase_string_prefix(&mut s, "/tmp/wt1", "/tmp/wt2");
-        assert_eq!(
-            s,
-            "/other/tmp/wt1/file -I/tmp/wt2/Inc \"-F/tmp/wt2/Fw\" {/tmp/wt2} [/tmp/wt2] //tmp/wt1"
-        );
-    }
-
-    #[test]
-    fn xcconfig_and_dynamic_tree_caches_invalidate_on_new_entries() {
-        let td = tempfile::tempdir().unwrap();
-        let repo = td.path().join("repo");
-        let cache = td.path().join("cache");
-        let cfg_dir = repo.join("Config");
-        let hdr_root = repo.join("Headers");
-        let absent_sync = repo.join("SyncNew");
-        fs::create_dir_all(&cfg_dir).unwrap();
-        fs::create_dir_all(&hdr_root).unwrap();
-        fs::write(cfg_dir.join("Base.xcconfig"), "A = 1\n").unwrap();
-
-        let xc1 = collect_xcconfig_files_cached(&repo, &cache);
-        assert_eq!(xc1, vec![cfg_dir.join("Base.xcconfig")]);
-        fs::write(cfg_dir.join("Extra.xcconfig"), "B = 2\n").unwrap();
-        let xc2 = collect_xcconfig_files_cached(&repo, &cache);
-        assert_eq!(
-            xc2,
-            vec![
-                cfg_dir.join("Base.xcconfig"),
-                cfg_dir.join("Extra.xcconfig")
-            ]
-        );
-
-        let d1 = compute_pbx_dynamic_tree_digest_cached(
-            std::slice::from_ref(&absent_sync),
-            std::slice::from_ref(&hdr_root),
-            &repo,
-            &cache,
-        );
-        fs::create_dir_all(hdr_root.join("Sub")).unwrap();
-        let d2 = compute_pbx_dynamic_tree_digest_cached(
-            std::slice::from_ref(&absent_sync),
-            std::slice::from_ref(&hdr_root),
-            &repo,
-            &cache,
-        );
-        assert_ne!(
-            d1, d2,
-            "adding a header subdir must invalidate dynamic tree digest"
-        );
-
-        fs::create_dir_all(&absent_sync).unwrap();
-        fs::write(absent_sync.join("Added.swift"), "let x = 1\n").unwrap();
-        let d3 = compute_pbx_dynamic_tree_digest_cached(
-            std::slice::from_ref(&absent_sync),
-            std::slice::from_ref(&hdr_root),
-            &repo,
-            &cache,
-        );
-        assert_ne!(
-            d2, d3,
-            "creating a previously absent sync root must invalidate digest"
-        );
-    }
-}
+#[path = "pbx_cache_tests.rs"]
+mod tests;

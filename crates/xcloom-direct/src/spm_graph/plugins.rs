@@ -1,4 +1,4 @@
-use super::*;
+use super::{normalize_spm_identity, FullSpmGraph, ResolvedSpmTarget, SpmTargetType};
 use crate::pbxproj_build::{
     display_rel, ensure_path_confined_to_source_root, ensure_single_path_confined_to_source_root,
     finish_checked_output, unique_cache_tmp_path, SourceLanguage,
@@ -907,7 +907,6 @@ fn compile_host_swift_executable_cached(
 
 /// Execute any SwiftPM `BuildToolPlugin`s declared on `target` (trusted builds only) and return
 /// all generated `.swift` files from CAS (`<cache_dir>/spm-plugin-out/<key>/`).
-#[allow(clippy::too_many_arguments)]
 pub fn run_spm_build_tool_plugins_cached(
     target: &ResolvedSpmTarget,
     graph: &FullSpmGraph,

@@ -3,7 +3,7 @@
 use std::fs;
 use xcloom_core::config::ApplePlatform;
 use xcloom_direct::{
-    build_macos_direct_tests, run_direct_macos_xctest, LinuxProjectKind,
+    build_macos_direct_tests, run_direct_test_suite, DirectTestRunOptions, LinuxProjectKind,
     MacosDirectTestBuildOptions,
 };
 
@@ -104,18 +104,22 @@ final class LegacyXCTests: XCTestCase {
     );
 
     // 2. Single Swift Testing `@Test` filter executes ONLY that test and passes.
-    let st_one = run_direct_macos_xctest(&opts, Some("MixedTests/MathSuite/addsCorrectly()"), None)
-        .expect("filtered Swift Testing single pass");
+    let st_one = run_direct_test_suite(
+        &opts,
+        &DirectTestRunOptions::default().with_filter_csv("MixedTests/MathSuite/addsCorrectly()"),
+    )
+    .expect("filtered Swift Testing single pass");
     assert!(st_one.ok, "output:\n{}", st_one.output);
     assert_eq!(st_one.passed, 1, "output:\n{}", st_one.output);
     assert_eq!(st_one.failed, 0, "output:\n{}", st_one.output);
     assert_eq!(st_one.skipped, 0, "output:\n{}", st_one.output);
 
     // 3. Multiple Swift Testing filters (`@Test("Display")` + top-level `@Test`).
-    let st_two = run_direct_macos_xctest(
+    let st_two = run_direct_test_suite(
         &opts,
-        Some("MixedTests/MathSuite/multipliesCorrectly(),MixedTests/topLevelSwiftTest()"),
-        None,
+        &DirectTestRunOptions::default().with_filter_csv(
+            "MixedTests/MathSuite/multipliesCorrectly(),MixedTests/topLevelSwiftTest()",
+        ),
     )
     .expect("filtered Swift Testing multi pass");
     assert!(st_two.ok, "output:\n{}", st_two.output);
@@ -123,17 +127,20 @@ final class LegacyXCTests: XCTestCase {
     assert_eq!(st_two.failed, 0, "output:\n{}", st_two.output);
 
     // 4. Skipped `@Test(.disabled(...))` is counted as skipped (`➜ Test ... skipped`).
-    let st_skip = run_direct_macos_xctest(&opts, Some("MixedTests/MathSuite/skippedCheck()"), None)
-        .expect("filtered Swift Testing skipped");
+    let st_skip = run_direct_test_suite(
+        &opts,
+        &DirectTestRunOptions::default().with_filter_csv("MixedTests/MathSuite/skippedCheck()"),
+    )
+    .expect("filtered Swift Testing skipped");
     assert!(st_skip.ok, "output:\n{}", st_skip.output);
     assert_eq!(st_skip.skipped, 1, "output:\n{}", st_skip.output);
     assert_eq!(st_skip.passed, 0, "output:\n{}", st_skip.output);
 
     // 5. Failing `@Test` reports `ok = false`, `failed = 1`, and prints symbolic `(aka ...)` / issue location.
-    let st_fail = run_direct_macos_xctest(
+    let st_fail = run_direct_test_suite(
         &opts,
-        Some("MixedTests/MathSuite/deliberateFailure()"),
-        None,
+        &DirectTestRunOptions::default()
+            .with_filter_csv("MixedTests/MathSuite/deliberateFailure()"),
     )
     .expect("filtered Swift Testing failure");
     assert!(!st_fail.ok, "failing Swift Testing case must fail run");
@@ -145,8 +152,11 @@ final class LegacyXCTests: XCTestCase {
     );
 
     // 6. XCTestCase filter executes ONLY that XCTestCase method and passes cleanly.
-    let xc_one = run_direct_macos_xctest(&opts, Some("LegacyXCTests/testLegacyAdd"), None)
-        .expect("filtered XCTestCase");
+    let xc_one = run_direct_test_suite(
+        &opts,
+        &DirectTestRunOptions::default().with_filter_csv("LegacyXCTests/testLegacyAdd"),
+    )
+    .expect("filtered XCTestCase");
     assert!(xc_one.ok, "output:\n{}", xc_one.output);
     assert_eq!(xc_one.passed, 1, "output:\n{}", xc_one.output);
     assert_eq!(xc_one.failed, 0, "output:\n{}", xc_one.output);

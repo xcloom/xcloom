@@ -18,11 +18,20 @@
 //!   toolchain version, `extra_build_settings`, `script_env`, or `.app` output immediately
 //!   invalidates the receipt.
 
-use super::*;
+use super::bundle::{
+    discover_invoked_repo_scripts, git_worktree_fingerprint_only, read_git_branch_and_head_fast,
+    script_text_is_memoizable,
+};
+use super::keys::{MacosDirectBuildOptions, MacosDirectBuildResult, MacosDirectPhaseTimingsMs};
+use super::non_app::{dir_tree_stat_signature, DirTreeStatSig};
+use super::tests_build::direct_no_cache_env_enabled;
+use super::toolchain::MacosDirectToolchain;
+use crate::local_stamp::LocalStamp;
 use crate::pbxproj_build::{
     collect_cocoapods_cache_input_files, unique_cache_tmp_path, PbxProject, PbxResourceItem,
     ResolvedPbxTarget,
 };
+use crate::spm_graph::StatHashCache;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -77,24 +86,13 @@ mod opt_hex32 {
     }
 }
 
-const DIRECT_BUILD_RECEIPT_SCHEMA: u32 = 3;
+const DIRECT_BUILD_RECEIPT_SCHEMA: u32 = 4;
 const RECEIPT_EPOCH_FILE: &str = ".receipt-epoch";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ReceiptFileStamp {
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: u32,
-    ino: u64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReceiptFileEntry {
     path: PathBuf,
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: u32,
-    ino: u64,
+    stamp: LocalStamp,
     #[serde(with = "hex32")]
     sha256: [u8; 32],
 }
@@ -102,9 +100,7 @@ struct ReceiptFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReceiptWatchedDir {
     path: PathBuf,
-    mtime_sec: i64,
-    mtime_nsec: u32,
-    ino: u64,
+    stamp: LocalStamp,
     #[serde(with = "hex32")]
     children_sha256: [u8; 32],
 }
@@ -117,7 +113,7 @@ struct ReceiptGitCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_index_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    git_index_stamp: Option<ReceiptFileStamp>,
+    git_index_stamp: Option<LocalStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dirty_fingerprint: Option<String>,
 }
@@ -127,7 +123,7 @@ struct DirectBuildReceipt {
     schema_version: u32,
     request_digest: String,
     cache_epoch_path: PathBuf,
-    cache_epoch_stamp: ReceiptFileStamp,
+    cache_epoch_stamp: LocalStamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_check: Option<ReceiptGitCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
@@ -181,25 +177,6 @@ pub(super) fn direct_build_receipt_enabled() -> bool {
     true
 }
 
-fn stat_file_stamp(path: &Path) -> Option<ReceiptFileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let (mtime_sec, mtime_nsec, ino) = meta_mtime_ino(&meta);
-    Some(ReceiptFileStamp {
-        len: meta.len(),
-        mtime_sec,
-        mtime_nsec,
-        ino,
-    })
-}
-
-fn stat_dir_meta(dir: &Path) -> Option<(i64, u32, u64)> {
-    let meta = fs::metadata(dir).ok()?;
-    meta.is_dir().then(|| meta_mtime_ino(&meta))
-}
-
 fn hash_dir_immediate_children(dir: &Path) -> Option<[u8; 32]> {
     let rd = fs::read_dir(dir).ok()?;
     let mut items: Vec<(String, u8)> = Vec::new();
@@ -228,7 +205,7 @@ fn hash_dir_immediate_children(dir: &Path) -> Option<[u8; 32]> {
 }
 
 fn record_file_entry(path: &Path, stat_cache: Option<&StatHashCache>) -> Option<ReceiptFileEntry> {
-    let st = stat_file_stamp(path)?;
+    let st = LocalStamp::file(path)?;
     let sha256 = if let Some(sc) = stat_cache {
         sc.hash_file(path).ok()?.1
     } else {
@@ -237,34 +214,20 @@ fn record_file_entry(path: &Path, stat_cache: Option<&StatHashCache>) -> Option<
     };
     Some(ReceiptFileEntry {
         path: path.to_path_buf(),
-        len: st.len,
-        mtime_sec: st.mtime_sec,
-        mtime_nsec: st.mtime_nsec,
-        ino: st.ino,
+        stamp: st,
         sha256,
     })
 }
 
 fn validate_file_entry(entry: &ReceiptFileEntry, cutoff_sec: i64) -> bool {
-    let Some(cur) = stat_file_stamp(&entry.path) else {
+    let Some(cur) = LocalStamp::file(&entry.path) else {
         return false;
     };
-    if cur.len != entry.len {
+    if cur != entry.stamp {
         return false;
     }
-    if cur.mtime_sec < cutoff_sec
-        && cur.mtime_sec == entry.mtime_sec
-        && cur.mtime_nsec == entry.mtime_nsec
-        && cur.ino == entry.ino
-    {
+    if cur.reusable() && cur.mtime_sec < cutoff_sec {
         return true;
-    }
-    // Same-second or touched file: verify exact content SHA-256 (fail closed).
-    if cur.mtime_sec != entry.mtime_sec
-        || cur.mtime_nsec != entry.mtime_nsec
-        || cur.ino != entry.ino
-    {
-        return false;
     }
     let Ok(bytes) = fs::read(&entry.path) else {
         return false;
@@ -274,13 +237,13 @@ fn validate_file_entry(entry: &ReceiptFileEntry, cutoff_sec: i64) -> bool {
 }
 
 fn validate_watched_dir(entry: &ReceiptWatchedDir, cutoff_sec: i64) -> bool {
-    let Some((mtime_sec, mtime_nsec, ino)) = stat_dir_meta(&entry.path) else {
+    let Some(stamp) = LocalStamp::dir(&entry.path) else {
         return false;
     };
-    if mtime_sec != entry.mtime_sec || mtime_nsec != entry.mtime_nsec || ino != entry.ino {
+    if stamp != entry.stamp {
         return false;
     }
-    if mtime_sec < cutoff_sec {
+    if stamp.reusable() && stamp.mtime_sec < cutoff_sec {
         return true;
     }
     hash_dir_immediate_children(&entry.path).is_some_and(|d| d == entry.children_sha256)
@@ -322,11 +285,8 @@ fn compute_direct_build_request_digest_with_env(
         h.update(b"EXE:");
         h.update(exe_canon.to_string_lossy().as_bytes());
         h.update(b"\0");
-        if let Some(st) = stat_file_stamp(&exe_canon) {
-            h.update(st.len.to_le_bytes());
-            h.update(st.mtime_sec.to_le_bytes());
-            h.update(st.mtime_nsec.to_le_bytes());
-            h.update(st.ino.to_le_bytes());
+        if let Some(st) = LocalStamp::file(&exe_canon) {
+            h.update(st.bytes());
         }
     }
     let proj_canon =
@@ -491,13 +451,13 @@ fn receipt_file_path(work_dir: &Path, request_digest: &str) -> PathBuf {
     ))
 }
 
-fn ensure_cache_epoch_file(cache_dir: &Path) -> Option<(PathBuf, ReceiptFileStamp)> {
+fn ensure_cache_epoch_file(cache_dir: &Path) -> Option<(PathBuf, LocalStamp)> {
     let p = cache_dir.join(RECEIPT_EPOCH_FILE);
     if !p.is_file() {
         let _ = fs::create_dir_all(cache_dir);
         let _ = fs::write(&p, b"v1\n");
     }
-    let st = stat_file_stamp(&p)?;
+    let st = LocalStamp::file(&p)?;
     Some((p, st))
 }
 
@@ -543,7 +503,7 @@ pub(super) fn try_validate_direct_build_receipt(
         return None;
     }
     // Verify cache_dir was not cleared since the receipt was written.
-    let cur_epoch = stat_file_stamp(&receipt.cache_epoch_path)?;
+    let cur_epoch = LocalStamp::file(&receipt.cache_epoch_path)?;
     if cur_epoch != receipt.cache_epoch_stamp {
         return None;
     }
@@ -560,7 +520,7 @@ pub(super) fn try_validate_direct_build_receipt(
             return None;
         }
         if let (Some(idx_p), Some(exp_st)) = (&gc.git_index_path, &gc.git_index_stamp) {
-            let cur_st = stat_file_stamp(idx_p)?;
+            let cur_st = LocalStamp::file(idx_p)?;
             if cur_st != *exp_st {
                 return None;
             }
@@ -654,57 +614,76 @@ pub(super) fn try_validate_direct_build_receipt(
         return None;
     }
 
-    let mut res = receipt.result;
+    // Copy only product metadata and diagnostics; every per-invocation counter starts empty even
+    // when the producer recorded CAS hits, misses, or saved compile time. Exhaustive destructuring
+    // below forces new fields on `MacosDirectBuildResult` to be classified explicitly.
+    let MacosDirectBuildResult {
+        engine,
+        project_kind,
+        target_name,
+        bundle_id,
+        short_version,
+        build_number,
+        minimum_os_version,
+        platform,
+        app_path,
+        products_dir,
+        dsym_paths,
+        app_swiftmodule_dir,
+        ipa_path,
+        ipa_bytes,
+        embedded_profile_bundle_ids,
+        warnings,
+        diagnostics,
+        delegated_targets,
+        used_global_cas_entries,
+        variant_id,
+        transformed_swift_files,
+        source_tagged_sites,
+        total_seconds: _,
+        phase_timings_ms: _,
+        cas_hits: _,
+        cas_misses: _,
+        cas_quarantined: _,
+        cas_entries_reused: _,
+        cas_hits_with_cost: _,
+        cas_saved_recompute_ms: _,
+        compiled_swift_targets: _,
+        cached_swift_targets: _,
+        compiled_spm_targets: _,
+        cached_spm_targets: _,
+        compiled_actool_catalogs: _,
+        cached_actool_catalogs: _,
+        compiled_clang_units: _,
+        compiled_resources: _,
+        compiled_delegated_targets: _,
+        linked_targets: _,
+        signed_bundles: _,
+        cas_miss_examples: _,
+        abi_pruned_targets: _,
+        perfile_o_hits: _,
+        perfile_o_misses: _,
+        explicit_module_hits: _,
+        explicit_module_misses: _,
+        explicit_scan_cache_hits: _,
+        explicit_module_fallback: _,
+        trace_spans: _,
+        perf_audit: _,
+        always_run_scripts: _,
+        receipt_hit: _,
+        receipt_skip_reason: _,
+        receipt_skip_path: _,
+        action_key_breakdowns: _,
+        action_breakdowns_truncated: _,
+    } = receipt.result;
     let elapsed = t_total.elapsed();
     let elapsed_ms = elapsed.as_millis() as u64;
     let plan_ms = pre_receipt_plan_ms.min(elapsed_ms);
-    let receipt_ms = elapsed_ms.saturating_sub(plan_ms);
-    res.total_seconds = elapsed.as_secs_f64();
-    res.phase_timings_ms = MacosDirectPhaseTimingsMs {
-        plan_ms,
-        receipt_ms,
-        ..Default::default()
-    };
-    res.always_run_scripts.clear();
-    res.receipt_skip_reason = None;
-    res.receipt_skip_path = None;
-    res.action_key_breakdowns.clear();
-    res.action_breakdowns_truncated = 0;
-    res.cas_hits = res.cas_hits.saturating_add(res.cas_misses);
-    res.cas_misses = 0;
-    res.cached_swift_targets = res
-        .cached_swift_targets
-        .saturating_add(res.compiled_swift_targets);
-    res.compiled_swift_targets = 0;
-    res.cached_spm_targets = res
-        .cached_spm_targets
-        .saturating_add(res.compiled_spm_targets);
-    res.compiled_spm_targets = 0;
-    res.cached_actool_catalogs = res
-        .cached_actool_catalogs
-        .saturating_add(res.compiled_actool_catalogs);
-    res.compiled_actool_catalogs = 0;
-    res.compiled_clang_units = 0;
-    res.compiled_resources = 0;
-    res.compiled_delegated_targets = 0;
-    res.linked_targets = 0;
-    res.signed_bundles = 0;
-    res.cas_miss_examples.clear();
-    res.abi_pruned_targets = 0;
-    res.perfile_o_hits = 0;
-    res.perfile_o_misses = 0;
-    res.explicit_module_hits = 0;
-    res.explicit_module_misses = 0;
-    res.explicit_scan_cache_hits = 0;
-    // The saved `perf_audit` describes the build that wrote the receipt (its `.pcm` seed outcome,
-    // prewarm time and per-file `.o` counts). This build seeded, prewarmed and compiled nothing,
-    // so it reports no section at all rather than the previous build's numbers.
-    res.perf_audit = crate::perf_audit::PerfAudit::default();
-    res.trace_spans = vec![xcloom_core::trace::BuildTraceSpan {
+    let trace_spans = vec![xcloom_core::trace::BuildTraceSpan {
         id: "direct-001".to_string(),
-        name: format!("Cached receipt {}", res.target_name),
+        name: format!("Cached receipt {target_name}"),
         category: "other".to_string(),
-        target: res.target_name.clone(),
+        target: target_name.clone(),
         file: None,
         start_ms: 0.0,
         duration_ms: elapsed.as_secs_f64() * 1000.0,
@@ -713,6 +692,39 @@ pub(super) fn try_validate_direct_build_receipt(
         max_rss_bytes: None,
         cpu_time_ms: None,
     }];
+    let res = MacosDirectBuildResult {
+        engine,
+        project_kind,
+        target_name,
+        bundle_id,
+        short_version,
+        build_number,
+        minimum_os_version,
+        platform,
+        app_path,
+        products_dir,
+        dsym_paths,
+        app_swiftmodule_dir,
+        ipa_path,
+        ipa_bytes,
+        embedded_profile_bundle_ids,
+        total_seconds: elapsed.as_secs_f64(),
+        phase_timings_ms: MacosDirectPhaseTimingsMs {
+            plan_ms,
+            receipt_ms: elapsed_ms - plan_ms,
+            ..Default::default()
+        },
+        warnings,
+        diagnostics,
+        delegated_targets,
+        used_global_cas_entries,
+        trace_spans,
+        receipt_hit: true,
+        variant_id,
+        transformed_swift_files,
+        source_tagged_sites,
+        ..Default::default()
+    };
     if crate::direct_profile_enabled() {
         eprintln!(
             "[direct-profile] build_receipt hit=true inputs={} dirs={} outputs={} check_ms={} total_ms={}",
@@ -1077,7 +1089,7 @@ fn stamp_receipt_input_file_with_reader<F>(
 where
     F: Fn(&Path) -> std::io::Result<Vec<u8>>,
 {
-    let Some(cur) = stat_file_stamp(p) else {
+    let Some(cur) = LocalStamp::file(p) else {
         return Err(InputStampFailureKind::Missing);
     };
     if cur.mtime_sec >= 0 {
@@ -1087,14 +1099,10 @@ where
         }
     }
     if let Some(first) = first_touched.get(p) {
-        if cur.len != first.len
-            || cur.mtime_sec != first.mtime_sec
-            || cur.mtime_nsec != first.mtime_nsec
-            || cur.ino != first.ino
-        {
+        if cur != first.stamp {
             return Err(InputStampFailureKind::ChangedSinceFirstTouch);
         }
-        if cur.mtime_sec >= recent_cutoff_sec {
+        if !cur.reusable() || cur.mtime_sec >= recent_cutoff_sec {
             let Ok(bytes) = read_bytes(p) else {
                 return Err(InputStampFailureKind::ReadError);
             };
@@ -1105,17 +1113,14 @@ where
         }
         return Ok(ReceiptFileEntry {
             path: p.to_path_buf(),
-            len: cur.len,
-            mtime_sec: cur.mtime_sec,
-            mtime_nsec: cur.mtime_nsec,
-            ino: cur.ino,
+            stamp: cur,
             sha256: first.sha256,
         });
     }
     match record_file_entry(p, Some(stat_cache)) {
         Some(entry) => Ok(entry),
         None => {
-            if stat_file_stamp(p).is_none() {
+            if LocalStamp::file(p).is_none() {
                 Err(InputStampFailureKind::Missing)
             } else {
                 Err(InputStampFailureKind::ReadError)
@@ -1212,7 +1217,7 @@ fn maybe_save_direct_build_receipt_inner(
             return log_skip(ReceiptSkipReason::GitDirtyFpUnavailable);
         };
         let git_index_path = resolve_git_index_path(&inp.proj.source_root);
-        let git_index_stamp = git_index_path.as_deref().and_then(stat_file_stamp);
+        let git_index_stamp = git_index_path.as_deref().and_then(LocalStamp::file);
         (
             Some(ReceiptGitCheck {
                 repo_root: inp.proj.source_root.clone(),
@@ -1722,13 +1727,11 @@ fn maybe_save_direct_build_receipt_inner(
     let watched_dirs: Vec<ReceiptWatchedDir> = sorted_dirs
         .par_iter()
         .filter_map(|d| {
-            let (mtime_sec, mtime_nsec, ino) = stat_dir_meta(d)?;
+            let stamp = LocalStamp::dir(d)?;
             let children_sha256 = hash_dir_immediate_children(d)?;
             Some(ReceiptWatchedDir {
                 path: d.clone(),
-                mtime_sec,
-                mtime_nsec,
-                ino,
+                stamp,
                 children_sha256,
             })
         })

@@ -399,7 +399,8 @@ pub struct UxExploreEdge {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_ms: Option<u64>,
-    pub visual_mismatch_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_mismatch_pct: Option<f64>,
     pub dead_tap: bool,
     pub before_screenshot_rel: String,
     pub after_screenshot_rel: String,

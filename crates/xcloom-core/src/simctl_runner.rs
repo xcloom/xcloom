@@ -26,11 +26,14 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for fast per-device control commands (`terminate`, `get_app_container`, `openurl`).
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Default timeout for app launch and screenshot capture (`launch`, `io screenshot`).
-pub const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default timeout for app launch (`launch`, `launch --console`).
+pub const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default timeout for simulator screenshot capture (`io screenshot`).
+pub const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default timeout for bundle installation and video recording (`install`, `io recordVideo`).
-pub const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Default timeout for `simctl spawn` invocations (covers full hosted XCTest / Swift Testing runs).
 pub const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -106,6 +109,122 @@ impl SimctlCommand {
             "xcrun simctl list runtimes -j",
             DEFAULT_PROBE_TIMEOUT,
             &["list", "runtimes", "-j"],
+        )
+    }
+
+    /// `xcrun simctl list devicetypes -j`
+    pub fn list_devicetypes() -> Self {
+        Self::new(
+            "xcrun simctl list devicetypes -j",
+            DEFAULT_PROBE_TIMEOUT,
+            &["list", "devicetypes", "-j"],
+        )
+    }
+
+    /// `xcrun simctl help`
+    pub fn help() -> Self {
+        Self::new("xcrun simctl help", DEFAULT_PROBE_TIMEOUT, &["help"])
+    }
+
+    /// `xcrun --find simctl`
+    pub fn find_simctl() -> Self {
+        Self {
+            program: OsString::from(XCRUN_BIN),
+            args: vec![OsString::from("--find"), OsString::from("simctl")],
+            env_clear: false,
+            envs: Vec::new(),
+            timeout: DEFAULT_PROBE_TIMEOUT,
+            op_label: "xcrun --find simctl",
+        }
+    }
+
+    /// `xcrun simctl uninstall <udid> <bundle_id>`
+    pub fn uninstall(udid: &str, bundle_id: &str) -> Self {
+        Self::new(
+            "xcrun simctl uninstall",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["uninstall", udid, bundle_id],
+        )
+    }
+
+    /// `xcrun simctl launch --console <udid> <bundle_id>`
+    pub fn launch_console(udid: &str, bundle_id: &str) -> Self {
+        Self::new(
+            "xcrun simctl launch --console",
+            DEFAULT_LAUNCH_TIMEOUT,
+            &["launch", "--console", udid, bundle_id],
+        )
+    }
+
+    /// `xcrun simctl io <udid> enumerate`
+    pub fn io_enumerate(udid: &str) -> Self {
+        Self::new(
+            "xcrun simctl io enumerate",
+            DEFAULT_PROBE_TIMEOUT,
+            &["io", udid, "enumerate"],
+        )
+    }
+
+    /// `xcrun simctl pbcopy <udid>`
+    pub fn pbcopy(udid: &str) -> Self {
+        Self::new(
+            "xcrun simctl pbcopy",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["pbcopy", udid],
+        )
+    }
+
+    /// `xcrun simctl ui <udid> <subargs...>`
+    pub fn ui(udid: &str, subargs: &[&str]) -> Self {
+        let mut cmd = Self::new("xcrun simctl ui", DEFAULT_CONTROL_TIMEOUT, &["ui", udid]);
+        cmd.args(subargs);
+        cmd
+    }
+
+    /// `xcrun simctl status_bar <udid> list`
+    pub fn status_bar_list(udid: &str) -> Self {
+        Self::new(
+            "xcrun simctl status_bar list",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["status_bar", udid, "list"],
+        )
+    }
+
+    /// `xcrun simctl push <udid> <bundle_id> <payload_path>`
+    pub fn push(udid: &str, bundle_id: &str, payload_path: &Path) -> Self {
+        let mut cmd = Self::new(
+            "xcrun simctl push",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["push", udid, bundle_id],
+        );
+        cmd.arg(payload_path);
+        cmd
+    }
+
+    /// `xcrun simctl location <udid> set <coords>`
+    pub fn location_set(udid: &str, coords: &str) -> Self {
+        Self::new(
+            "xcrun simctl location set",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["location", udid, "set", coords],
+        )
+    }
+
+    /// `xcrun simctl location <udid> clear`
+    pub fn location_clear(udid: &str) -> Self {
+        Self::new(
+            "xcrun simctl location clear",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["location", udid, "clear"],
+        )
+    }
+
+    /// `xcrun simctl privacy <udid> <action> <service>`
+    pub fn privacy(udid: &str, action: &str, service: &str) -> Self {
+        Self::new(
+            "xcrun simctl privacy",
+            DEFAULT_CONTROL_TIMEOUT,
+            &["privacy", udid, action, service],
         )
     }
 
@@ -190,7 +309,7 @@ impl SimctlCommand {
     pub fn io_screenshot(udid: &str, output_path: &Path) -> Self {
         let mut cmd = Self::new(
             "xcrun simctl io screenshot",
-            DEFAULT_LAUNCH_TIMEOUT,
+            DEFAULT_SCREENSHOT_TIMEOUT,
             &["io", udid, "screenshot"],
         );
         cmd.arg(output_path);
@@ -289,6 +408,24 @@ impl SimctlCommand {
         &self.args
     }
 
+    /// Argument vector (excluding the `xcrun` binary path) as owned `String`s, for callers
+    /// bridging into an injectable `CommandRunner` or CLI argv builders.
+    pub fn argv_strings(&self) -> Vec<String> {
+        self.args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Full executable argv (`[XCRUN_BIN, "simctl", ...]`) as owned `String`s, for callers
+    /// constructing `WatchdogAction::Exec` specifications.
+    pub fn exec_argv(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.args.len() + 1);
+        out.push(self.program.to_string_lossy().into_owned());
+        out.extend(self.args.iter().map(|a| a.to_string_lossy().into_owned()));
+        out
+    }
+
     /// Materialize a `std::process::Command` for callers managing their own streaming or
     /// signal-cancellable child lifecycle (such as `io recordVideo` or cancellable replay loops).
     pub fn to_command(&self) -> Command {
@@ -334,188 +471,5 @@ impl SimctlCommand {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn argv_strs(cmd: &SimctlCommand) -> Vec<String> {
-        cmd.argv()
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn typed_constructors_build_exact_non_lifecycle_argv_and_timeouts() {
-        let list = SimctlCommand::list_devices();
-        assert_eq!(argv_strs(&list), ["simctl", "list", "devices", "-j"]);
-        assert_eq!(list.configured_timeout(), DEFAULT_PROBE_TIMEOUT);
-
-        let previews = SimctlCommand::list_devices_in_set("previews");
-        assert_eq!(
-            argv_strs(&previews),
-            ["simctl", "--set", "previews", "list", "devices", "-j"]
-        );
-        assert_eq!(previews.configured_timeout(), DEFAULT_PROBE_TIMEOUT);
-
-        let runtimes = SimctlCommand::list_runtimes();
-        assert_eq!(argv_strs(&runtimes), ["simctl", "list", "runtimes", "-j"]);
-
-        let inst = SimctlCommand::install("UDID-1", Path::new("/tmp/Demo.app"));
-        assert_eq!(
-            argv_strs(&inst),
-            ["simctl", "install", "UDID-1", "/tmp/Demo.app"]
-        );
-        assert_eq!(inst.configured_timeout(), DEFAULT_INSTALL_TIMEOUT);
-
-        let launch = SimctlCommand::launch("UDID-1", "com.example.demo");
-        assert_eq!(
-            argv_strs(&launch),
-            ["simctl", "launch", "UDID-1", "com.example.demo"]
-        );
-        assert_eq!(launch.configured_timeout(), DEFAULT_LAUNCH_TIMEOUT);
-
-        let relaunch = SimctlCommand::launch_terminating("UDID-1", "com.example.demo");
-        assert_eq!(
-            argv_strs(&relaunch),
-            [
-                "simctl",
-                "launch",
-                "--terminate-running-process",
-                "UDID-1",
-                "com.example.demo"
-            ]
-        );
-
-        let console_launch =
-            SimctlCommand::launch_console_terminating("UDID-1", "com.example.demo");
-        assert_eq!(
-            argv_strs(&console_launch),
-            [
-                "simctl",
-                "launch",
-                "--console",
-                "--terminate-running-process",
-                "UDID-1",
-                "com.example.demo"
-            ]
-        );
-        assert_eq!(console_launch.configured_timeout(), DEFAULT_SPAWN_TIMEOUT);
-
-        let term = SimctlCommand::terminate("UDID-1", "com.example.demo");
-        assert_eq!(
-            argv_strs(&term),
-            ["simctl", "terminate", "UDID-1", "com.example.demo"]
-        );
-        assert_eq!(term.configured_timeout(), DEFAULT_CONTROL_TIMEOUT);
-
-        let cont = SimctlCommand::get_app_container("UDID-1", "com.example.demo", "app");
-        assert_eq!(
-            argv_strs(&cont),
-            [
-                "simctl",
-                "get_app_container",
-                "UDID-1",
-                "com.example.demo",
-                "app"
-            ]
-        );
-
-        let url = SimctlCommand::openurl("UDID-1", "demo://open");
-        assert_eq!(
-            argv_strs(&url),
-            ["simctl", "openurl", "UDID-1", "demo://open"]
-        );
-
-        let shot = SimctlCommand::io_screenshot("UDID-1", Path::new("/tmp/frame.png"));
-        assert_eq!(
-            argv_strs(&shot),
-            ["simctl", "io", "UDID-1", "screenshot", "/tmp/frame.png"]
-        );
-
-        let rec = SimctlCommand::io_record_video("UDID-1", "h264", true, Path::new("/tmp/a.mp4"));
-        assert_eq!(
-            argv_strs(&rec),
-            [
-                "simctl",
-                "io",
-                "UDID-1",
-                "recordVideo",
-                "--codec=h264",
-                "--force",
-                "/tmp/a.mp4"
-            ]
-        );
-
-        let mut sp = SimctlCommand::spawn("UDID-1", PathBuf::from("launchctl"));
-        sp.arg("list");
-        assert_eq!(
-            argv_strs(&sp),
-            ["simctl", "spawn", "UDID-1", "launchctl", "list"]
-        );
-        assert_eq!(sp.configured_timeout(), DEFAULT_SPAWN_TIMEOUT);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_enforces_monotonic_timeout_and_kills_hung_child() {
-        let mut cmd = SimctlCommand::with_program(
-            "/bin/sh",
-            "test hung simctl",
-            Duration::from_millis(120),
-            &["-c", "exec /bin/sleep 30"],
-        );
-        cmd.timeout(Duration::from_millis(120));
-        let err = cmd
-            .output()
-            .expect_err("hung child must fail with CommandTimedOut");
-        assert!(
-            crate::process_guard::CommandTimedOut::find(&err).is_some(),
-            "expected CommandTimedOut in chain, got: {err:#}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_drains_large_stdout_and_stderr_without_pipe_deadlock() {
-        // Produce >128 KiB on stdout and >128 KiB on stderr concurrently so a naive wait-before-read
-        // implementation would deadlock on the 64 KiB OS pipe buffer.
-        let script = concat!(
-            "yes 0123456789abcdef | head -n 9000; ",
-            "yes fedcba9876543210 | head -n 9000 >&2"
-        );
-        let cmd = SimctlCommand::with_program(
-            "/bin/sh",
-            "test large pipes",
-            Duration::from_secs(5),
-            &["-c", script],
-        );
-        let out = cmd.output().expect("pipe-drained command must complete");
-        assert!(out.status.success());
-        assert!(out.stdout.len() > 128 * 1024);
-        assert!(out.stderr.len() > 128 * 1024);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn clean_env_clears_inherited_vars_and_preserves_minimal_path() {
-        let mut env_map = HashMap::new();
-        env_map.insert("XCLOOM_TEST_MARK".to_string(), "present".to_string());
-        let mut cmd = SimctlCommand::with_program(
-            "/bin/sh",
-            "test clean_env",
-            Duration::from_secs(5),
-            &[
-                "-c",
-                "printf '%s|%s|%s' \"$PATH\" \"$XCLOOM_TEST_MARK\" \"${HOME:-}\"",
-            ],
-        );
-        cmd.clean_env(&env_map);
-        let out = cmd.output().expect("clean_env command succeeds");
-        assert!(out.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            format!("{MINIMAL_SYSTEM_PATH}|present|")
-        );
-    }
-}
+#[path = "simctl_runner_tests.rs"]
+mod tests;

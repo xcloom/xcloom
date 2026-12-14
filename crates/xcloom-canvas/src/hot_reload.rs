@@ -1,7 +1,7 @@
 mod agent_swift;
 mod layout_check;
 
-use crate::modifiers::{skip_nested_block_comment, skip_swift_string_literal, try_skip_raw_string};
+use crate::modifiers::skip_nested_block_comment;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -393,6 +393,207 @@ fn validate_system_xcode_plugin_spec(raw_spec: &str, opt_name: &str) -> Result<(
     Ok(())
 }
 
+fn validate_swift_search_dir(
+    dir_arg: &str,
+    opt_name: &str,
+    canon_root: Option<&Path>,
+) -> Result<()> {
+    let trimmed = dir_arg.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("unsafe extra_swift_flags: empty or NUL path for '{opt_name}'");
+    }
+    let p = Path::new(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("unsafe extra_swift_flags: '..' traversal in '{opt_name} {trimmed}'");
+    }
+    if let Some(root) = canon_root {
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        let mut probe = resolved.as_path();
+        let mut checked_canon = false;
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(probe) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "unsafe extra_swift_flags: symlink search path rejected in '{opt_name} {trimmed}'"
+                    );
+                }
+                if !checked_canon {
+                    let canon = fs::canonicalize(probe)?;
+                    if !canon.starts_with(root) {
+                        bail!(
+                            "unsafe extra_swift_flags: search path '{trimmed}' escapes repository root"
+                        );
+                    }
+                    checked_canon = true;
+                }
+            }
+            if probe == root {
+                break;
+            }
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            if parent == probe {
+                break;
+            }
+            probe = parent;
+        }
+        if !checked_canon && !resolved.starts_with(root) {
+            bail!("unsafe extra_swift_flags: search path '{trimmed}' escapes repository root");
+        }
+    } else if let Ok(meta) = fs::symlink_metadata(p)
+        && meta.file_type().is_symlink()
+    {
+        bail!("unsafe extra_swift_flags: symlink search path rejected in '{opt_name} {trimmed}'");
+    }
+    Ok(())
+}
+
+fn validate_swift_flag_ident(val: &str, opt_name: &str) -> Result<()> {
+    if val.is_empty()
+        || val.len() > 128
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        bail!("unsafe extra_swift_flags: invalid identifier '{val}' for '{opt_name}'");
+    }
+    Ok(())
+}
+
+fn is_safe_single_frontend_flag(arg: &str) -> Result<bool> {
+    if matches!(
+        arg,
+        "-enable-implicit-dynamic"
+            | "-enable-private-imports"
+            | "-enable-bare-slash-regex"
+            | "-enable-actor-data-race-checks"
+            | "-disable-availability-checking"
+            | "-enable-objc-interop"
+            | "-internalize-at-link"
+            | "-enable-library-evolution"
+            | "-enable-testing"
+            | "-parse-as-library"
+            | "-suppress-warnings"
+            | "-warnings-as-errors"
+    ) {
+        return Ok(true);
+    }
+    for prefix in [
+        "-default-isolation=",
+        "-strict-concurrency=",
+        "-cxx-interoperability-mode=",
+        "-enforce-exclusivity=",
+    ] {
+        if let Some(val) = arg.strip_prefix(prefix) {
+            validate_swift_flag_ident(val, prefix.trim_end_matches('='))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Validate one `-Xfrontend ...` flag sequence starting at `flags[i]` and return how many argv slots
+/// it consumes.
+fn validate_xfrontend_flag_sequence(flags: &[String], i: usize) -> Result<usize> {
+    let Some(next_arg) = flags.get(i + 1).map(String::as_str) else {
+        bail!("unsafe extra_swift_flags: missing argument after '-Xfrontend'");
+    };
+    if is_safe_single_frontend_flag(next_arg)? {
+        return Ok(2);
+    }
+    if matches!(
+        next_arg,
+        "-enable-upcoming-feature"
+            | "-enable-experimental-feature"
+            | "-package-name"
+            | "-module-alias"
+    ) {
+        let (val_idx, step) = if flags.get(i + 2).map(String::as_str) == Some("-Xfrontend") {
+            (i + 3, 4)
+        } else {
+            (i + 2, 3)
+        };
+        let Some(val) = flags.get(val_idx).map(String::as_str) else {
+            bail!("unsafe extra_swift_flags: missing value after '-Xfrontend {next_arg}'");
+        };
+        validate_swift_flag_ident(val, next_arg)?;
+        return Ok(step);
+    }
+    if matches!(
+        next_arg,
+        "-plugin-path" | "-external-plugin-path" | "-load-plugin-executable"
+    ) {
+        let (val_idx, step) = if flags.get(i + 2).map(String::as_str) == Some("-Xfrontend") {
+            (i + 3, 4)
+        } else {
+            (i + 2, 3)
+        };
+        let Some(val) = flags.get(val_idx).map(String::as_str) else {
+            bail!("unsafe extra_swift_flags: missing path after '-Xfrontend {next_arg}'");
+        };
+        if next_arg == "-plugin-path" {
+            validate_system_xcode_plugin_path(val)?;
+        } else {
+            validate_system_xcode_plugin_spec(val, next_arg)?;
+        }
+        return Ok(step);
+    }
+    bail!("unsafe extra_swift_flags: forbidden compiler flag '-Xfrontend {next_arg}'")
+}
+
+const FORBIDDEN_SWIFT_FLAG_PREFIXES: &[&str] = &[
+    "-load-plugin-library",
+    "-in-process-plugin-server-path",
+    "-external-plugin-server-path",
+    "-plugin-server-path",
+    "-fplugin",
+    "-load",
+    "-load-pass-plugin",
+    "-Xcc",
+    "-Xlinker",
+    "-Xllvm",
+    "-Xswiftc",
+    "-tools-directory",
+    "-resource-dir",
+    "-sdk",
+    "-sysroot",
+    "-isysroot",
+    "-visualc-tools-root",
+    "-o",
+    "-emit",
+    "-save-temps",
+    "-serialize",
+    "-index-store-path",
+    "-index-unit-output-path",
+    "-module-cache-path",
+    "-clang-scanner-module-cache-path",
+    "-pch-output-dir",
+    "-supplementary-output-file-map",
+    "-output-file-map",
+    "-parseable-output",
+    "-trace-stats-dir",
+    "-working-directory",
+    "-record-path",
+];
+
+fn is_forbidden_swift_flag(f: &str) -> bool {
+    FORBIDDEN_SWIFT_FLAG_PREFIXES.iter().any(|bad| {
+        f == *bad
+            || (*bad == "-emit" && f.starts_with("-emit"))
+            || (*bad == "-serialize" && f.starts_with("-serialize"))
+            || (*bad != "-o"
+                && f.strip_prefix(*bad)
+                    .is_some_and(|rest| rest.starts_with('=')))
+    })
+}
+
 /// Strictly validate `extra_swift_flags` before invoking `swiftc` so untrusted Canvas/HTTP/config
 /// callers cannot execute arbitrary Swift macro plugins (`-load-plugin-executable`, `-Xfrontend`, etc.),
 /// load response files (`@...`), redirect compiler outputs (`-o`, `-emit*`, `-save-temps`,
@@ -404,145 +605,6 @@ pub fn validate_extra_swift_flags(flags: &[String], repo_root: Option<&Path>) ->
                 .with_context(|| format!("canonicalizing repo root {}", r.display()))?,
         ),
         None => None,
-    };
-
-    let validate_search_dir = |dir_arg: &str, opt_name: &str| -> Result<()> {
-        let trimmed = dir_arg.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            bail!("unsafe extra_swift_flags: empty or NUL path for '{opt_name}'");
-        }
-        let p = Path::new(trimmed);
-        if p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            bail!("unsafe extra_swift_flags: '..' traversal in '{opt_name} {trimmed}'");
-        }
-        if let Some(ref root) = canon_root {
-            let resolved = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                root.join(p)
-            };
-            let mut probe = resolved.as_path();
-            let mut checked_canon = false;
-            loop {
-                if let Ok(meta) = fs::symlink_metadata(probe) {
-                    if meta.file_type().is_symlink() {
-                        bail!(
-                            "unsafe extra_swift_flags: symlink search path rejected in '{opt_name} {trimmed}'"
-                        );
-                    }
-                    if !checked_canon {
-                        let canon = fs::canonicalize(probe)?;
-                        if !canon.starts_with(root) {
-                            bail!(
-                                "unsafe extra_swift_flags: search path '{trimmed}' escapes repository root"
-                            );
-                        }
-                        checked_canon = true;
-                    }
-                }
-                if probe == root.as_path() {
-                    break;
-                }
-                let Some(parent) = probe.parent() else {
-                    break;
-                };
-                if parent == probe {
-                    break;
-                }
-                probe = parent;
-            }
-            if !checked_canon && !resolved.starts_with(root) {
-                bail!("unsafe extra_swift_flags: search path '{trimmed}' escapes repository root");
-            }
-        } else if let Ok(meta) = fs::symlink_metadata(p)
-            && meta.file_type().is_symlink()
-        {
-            bail!(
-                "unsafe extra_swift_flags: symlink search path rejected in '{opt_name} {trimmed}'"
-            );
-        }
-        Ok(())
-    };
-
-    let validate_ident = |val: &str, opt_name: &str| -> Result<()> {
-        if val.is_empty()
-            || val.len() > 128
-            || !val
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-        {
-            bail!("unsafe extra_swift_flags: invalid identifier '{val}' for '{opt_name}'");
-        }
-        Ok(())
-    };
-
-    const FORBIDDEN_PREFIXES: &[&str] = &[
-        "-load-plugin-library",
-        "-in-process-plugin-server-path",
-        "-external-plugin-server-path",
-        "-plugin-server-path",
-        "-fplugin",
-        "-load",
-        "-load-pass-plugin",
-        "-Xcc",
-        "-Xlinker",
-        "-Xllvm",
-        "-Xswiftc",
-        "-tools-directory",
-        "-resource-dir",
-        "-sdk",
-        "-sysroot",
-        "-isysroot",
-        "-visualc-tools-root",
-        "-o",
-        "-emit",
-        "-save-temps",
-        "-serialize",
-        "-index-store-path",
-        "-index-unit-output-path",
-        "-module-cache-path",
-        "-clang-scanner-module-cache-path",
-        "-pch-output-dir",
-        "-supplementary-output-file-map",
-        "-output-file-map",
-        "-parseable-output",
-        "-trace-stats-dir",
-        "-working-directory",
-        "-record-path",
-    ];
-
-    let is_safe_single_frontend_flag = |arg: &str| -> Result<bool> {
-        if matches!(
-            arg,
-            "-enable-implicit-dynamic"
-                | "-enable-private-imports"
-                | "-enable-bare-slash-regex"
-                | "-enable-actor-data-race-checks"
-                | "-disable-availability-checking"
-                | "-enable-objc-interop"
-                | "-internalize-at-link"
-                | "-enable-library-evolution"
-                | "-enable-testing"
-                | "-parse-as-library"
-                | "-suppress-warnings"
-                | "-warnings-as-errors"
-        ) {
-            return Ok(true);
-        }
-        for prefix in [
-            "-default-isolation=",
-            "-strict-concurrency=",
-            "-cxx-interoperability-mode=",
-            "-enforce-exclusivity=",
-        ] {
-            if let Some(val) = arg.strip_prefix(prefix) {
-                validate_ident(val, prefix.trim_end_matches('='))?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
     };
 
     let mut i = 0usize;
@@ -559,55 +621,8 @@ pub fn validate_extra_swift_flags(flags: &[String], repo_root: Option<&Path>) ->
         // (e.g. `-enable-implicit-dynamic`, `-enable-experimental-feature`, `-disable-availability-checking`,
         // or system Xcode macro plugins) while continuing to block arbitrary/RCE frontend flags.
         if f == "-Xfrontend" {
-            let Some(next_arg) = flags.get(i + 1).map(String::as_str) else {
-                bail!("unsafe extra_swift_flags: missing argument after '-Xfrontend'");
-            };
-            if is_safe_single_frontend_flag(next_arg)? {
-                i += 2;
-                continue;
-            }
-            if matches!(
-                next_arg,
-                "-enable-upcoming-feature"
-                    | "-enable-experimental-feature"
-                    | "-package-name"
-                    | "-module-alias"
-            ) {
-                let (val_idx, step) = if flags.get(i + 2).map(String::as_str) == Some("-Xfrontend")
-                {
-                    (i + 3, 4)
-                } else {
-                    (i + 2, 3)
-                };
-                let Some(val) = flags.get(val_idx).map(String::as_str) else {
-                    bail!("unsafe extra_swift_flags: missing value after '-Xfrontend {next_arg}'");
-                };
-                validate_ident(val, next_arg)?;
-                i += step;
-                continue;
-            }
-            if matches!(
-                next_arg,
-                "-plugin-path" | "-external-plugin-path" | "-load-plugin-executable"
-            ) {
-                let (val_idx, step) = if flags.get(i + 2).map(String::as_str) == Some("-Xfrontend")
-                {
-                    (i + 3, 4)
-                } else {
-                    (i + 2, 3)
-                };
-                let Some(val) = flags.get(val_idx).map(String::as_str) else {
-                    bail!("unsafe extra_swift_flags: missing path after '-Xfrontend {next_arg}'");
-                };
-                if next_arg == "-plugin-path" {
-                    validate_system_xcode_plugin_path(val)?;
-                } else {
-                    validate_system_xcode_plugin_spec(val, next_arg)?;
-                }
-                i += step;
-                continue;
-            }
-            bail!("unsafe extra_swift_flags: forbidden compiler flag '-Xfrontend {next_arg}'");
+            i += validate_xfrontend_flag_sequence(flags, i)?;
+            continue;
         }
 
         if matches!(f, "-external-plugin-path" | "-load-plugin-executable") {
@@ -621,17 +636,8 @@ pub fn validate_extra_swift_flags(flags: &[String], repo_root: Option<&Path>) ->
         if f.starts_with("-external-plugin-path=") || f.starts_with("-load-plugin-executable=") {
             bail!("unsafe extra_swift_flags: forbidden compiler flag '{f}'");
         }
-
-        for bad in FORBIDDEN_PREFIXES {
-            if f == *bad
-                || (*bad == "-emit" && f.starts_with("-emit"))
-                || (*bad == "-serialize" && f.starts_with("-serialize"))
-                || (*bad != "-o"
-                    && f.strip_prefix(*bad)
-                        .is_some_and(|rest| rest.starts_with('=')))
-            {
-                bail!("unsafe extra_swift_flags: forbidden compiler flag '{f}'");
-            }
+        if is_forbidden_swift_flag(f) {
+            bail!("unsafe extra_swift_flags: forbidden compiler flag '{f}'");
         }
 
         if f == "-plugin-path" {
@@ -650,7 +656,7 @@ pub fn validate_extra_swift_flags(flags: &[String], repo_root: Option<&Path>) ->
             let Some(next_val) = flags.get(i + 1) else {
                 bail!("unsafe extra_swift_flags: missing directory argument after '{f}'");
             };
-            validate_search_dir(next_val, f)?;
+            validate_swift_search_dir(next_val, f, canon_root.as_deref())?;
             i += 2;
             continue;
         }
@@ -660,7 +666,7 @@ pub fn validate_extra_swift_flags(flags: &[String], repo_root: Option<&Path>) ->
             .or_else(|| f.strip_prefix("-L"))
             && !rest.is_empty()
         {
-            validate_search_dir(rest, &f[..2])?;
+            validate_swift_search_dir(rest, &f[..2], canon_root.as_deref())?;
             i += 1;
             continue;
         }
@@ -680,37 +686,37 @@ pub fn validate_extra_swift_flags(flags: &[String], repo_root: Option<&Path>) ->
             let Some(next_val) = flags.get(i + 1) else {
                 bail!("unsafe extra_swift_flags: missing value after '{f}'");
             };
-            validate_ident(next_val, f)?;
+            validate_swift_flag_ident(next_val, f)?;
             i += 2;
             continue;
         }
         if let Some(sym) = f.strip_prefix("-D") {
-            validate_ident(sym, "-D")?;
+            validate_swift_flag_ident(sym, "-D")?;
             i += 1;
             continue;
         }
         if let Some(lib) = f.strip_prefix("-l") {
-            validate_ident(lib, "-l")?;
+            validate_swift_flag_ident(lib, "-l")?;
             i += 1;
             continue;
         }
         if let Some(iso) = f.strip_prefix("-default-isolation=") {
-            validate_ident(iso, "-default-isolation")?;
+            validate_swift_flag_ident(iso, "-default-isolation")?;
             i += 1;
             continue;
         }
         if let Some(lvl) = f.strip_prefix("-strict-concurrency=") {
-            validate_ident(lvl, "-strict-concurrency")?;
+            validate_swift_flag_ident(lvl, "-strict-concurrency")?;
             i += 1;
             continue;
         }
         if let Some(mode) = f.strip_prefix("-cxx-interoperability-mode=") {
-            validate_ident(mode, "-cxx-interoperability-mode")?;
+            validate_swift_flag_ident(mode, "-cxx-interoperability-mode")?;
             i += 1;
             continue;
         }
         if let Some(mode) = f.strip_prefix("-enforce-exclusivity=") {
-            validate_ident(mode, "-enforce-exclusivity")?;
+            validate_swift_flag_ident(mode, "-enforce-exclusivity")?;
             i += 1;
             continue;
         }
@@ -1140,16 +1146,11 @@ fn lex_swift_tokens(source: &str) -> Vec<String> {
             i = skip_nested_block_comment(bytes, i);
             continue;
         }
-        if b == b'#'
-            && let Some(next_i) = try_skip_raw_string(bytes, i)
+        if (b == b'"' || b == b'#')
+            && let Some((next_i, _)) = xcloom_core::swift_syntax::skip_swift_string_at(bytes, i)
         {
             tokens.push("\"STR\"".to_string());
             i = next_i;
-            continue;
-        }
-        if b == b'"' {
-            i = skip_swift_string_literal(bytes, i);
-            tokens.push("\"STR\"".to_string());
             continue;
         }
         if b == b'`' {
@@ -1349,6 +1350,233 @@ pub fn try_compile_hot_patch(
     try_compile_hot_patch_with_module_sources(req, repo_root, None)
 }
 
+const XCODE_DEFAULT_SWIFTC: &str =
+    "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc";
+
+fn merge_mirrored_and_extra_swift_flags(
+    req: &HotPatchCompileRequest,
+    repo_root: Option<&Path>,
+) -> (Option<String>, Vec<String>) {
+    let mirrored_flags = match repo_root {
+        Some(root) => extract_mirrored_swift_flags(root, &req.swift_file),
+        None => Vec::new(),
+    };
+    let mut effective_triple = req.target_triple.clone();
+    let mut merged_flags = Vec::new();
+    let mut m_idx = 0usize;
+    while m_idx < mirrored_flags.len() {
+        if mirrored_flags[m_idx] == "-target"
+            && let Some(tval) = mirrored_flags.get(m_idx + 1)
+        {
+            if effective_triple.is_none() {
+                effective_triple = Some(tval.clone());
+            }
+            m_idx += 2;
+            continue;
+        }
+        merged_flags.push(mirrored_flags[m_idx].clone());
+        m_idx += 1;
+    }
+    merged_flags.extend(req.extra_swift_flags.iter().cloned());
+    (effective_triple, merged_flags)
+}
+
+fn compute_hot_patch_cache_path(
+    req: &HotPatchCompileRequest,
+    effective_triple: Option<&str>,
+    ext: &str,
+    merged_flags: &[String],
+    module_secondaries: &[PathBuf],
+) -> Option<PathBuf> {
+    if ext != "dylib" || !merged_flags.is_empty() || !module_secondaries.is_empty() {
+        return None;
+    }
+    let src_bytes = fs::read(&req.swift_file).ok()?;
+    let mut ph = Sha256::new();
+    ph.update(b"xcloom-patch-dylib-v3\0");
+    ph.update(&src_bytes);
+    ph.update(b"\0");
+    ph.update(req.module_name.trim().as_bytes());
+    ph.update(b"\0");
+    if let Some(t) = effective_triple {
+        ph.update(t.as_bytes());
+    }
+    ph.update(b"\0");
+    if let Some(ref s) = req.sdk_path {
+        ph.update(s.to_string_lossy().as_bytes());
+    }
+    ph.update(b"\0");
+    ph.update(XCLOOM_HOT_REBIND_C.as_bytes());
+    let hex_key = &hex::encode(ph.finalize())[..16];
+    Some(
+        home_dir()
+            .join(".cache")
+            .join("xcloom")
+            .join("agent")
+            .join("patches")
+            .join(format!(
+                "patch_{}_{}.dylib",
+                std::env::consts::ARCH,
+                hex_key
+            )),
+    )
+}
+
+fn try_restore_cached_hot_patch(cache_path: &Path, dylib_path: &Path) -> Option<bool> {
+    if !cache_path.is_file() {
+        return None;
+    }
+    let _ = fs::remove_file(dylib_path);
+    if fs::hard_link(cache_path, dylib_path).is_ok() {
+        Some(true)
+    } else if fs::copy(cache_path, dylib_path).is_ok() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn persist_cached_hot_patch(cache_path: &Path, dylib_path: &Path) {
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_cp = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::copy(dylib_path, &tmp_cp).is_ok() && fs::rename(&tmp_cp, cache_path).is_ok() {
+        let linked_tmp = dylib_path.with_extension(format!("hl.{}", std::process::id()));
+        if fs::hard_link(cache_path, &linked_tmp).is_ok() {
+            let _ = fs::rename(&linked_tmp, dylib_path);
+        }
+    }
+}
+
+struct HotPatchSwiftcPlan<'a> {
+    req: &'a HotPatchCompileRequest,
+    repo_root: Option<&'a Path>,
+    effective_triple: Option<&'a str>,
+    merged_flags: &'a [String],
+    module_secondaries: &'a [PathBuf],
+    rebind_obj: &'a Path,
+    dylib_path: &'a Path,
+    ext: &'a str,
+}
+
+fn invoke_hot_patch_swiftc(plan: &HotPatchSwiftcPlan<'_>) -> Result<(std::process::Output, bool)> {
+    let xcode_swiftc = Path::new(XCODE_DEFAULT_SWIFTC);
+    let effective_sdk: Option<PathBuf> = if xcode_swiftc.is_file() {
+        plan.req
+            .sdk_path
+            .clone()
+            .or_else(|| default_sdk_path_for_triple(plan.effective_triple))
+    } else {
+        plan.req.sdk_path.clone()
+    };
+    let swiftc_cmd = || {
+        let mut c = if xcode_swiftc.is_file() {
+            Command::new(xcode_swiftc)
+        } else if cfg!(target_os = "macos") {
+            let mut x = Command::new("/usr/bin/xcrun");
+            x.arg("swiftc");
+            x
+        } else {
+            Command::new("swiftc")
+        };
+        if let Some(ref sdk) = effective_sdk {
+            c.arg("-sdk").arg(sdk);
+        }
+        if let Some(triple) = plan.effective_triple {
+            c.arg("-target").arg(triple);
+        }
+        c
+    };
+    let link_tail = |cmd: &mut Command| {
+        if plan.ext == "dylib" {
+            cmd.args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]);
+        }
+        cmd.arg("-o").arg(plan.dylib_path);
+    };
+    let compile_single_file = || -> Result<std::process::Output> {
+        let mut cmd = swiftc_cmd();
+        cmd.args([
+            "-emit-library",
+            "-module-name",
+            plan.req.module_name.trim(),
+            "-Onone",
+        ]);
+        if plan.req.swift_file.file_name().and_then(|s| s.to_str()) == Some("main.swift") {
+            cmd.arg("-parse-as-library");
+        }
+        for flag in plan.merged_flags {
+            cmd.arg(flag);
+        }
+        cmd.arg(&plan.req.swift_file).arg(plan.rebind_obj);
+        link_tail(&mut cmd);
+        cmd.output().context("invoking swiftc for hot patch")
+    };
+
+    if plan.module_secondaries.is_empty() {
+        return Ok((compile_single_file()?, false));
+    }
+
+    let (compile_flags, link_flags) =
+        xcloom_sim::split_swift_compile_and_link_flags(plan.merged_flags);
+    let obj_path = plan.dylib_path.with_extension("o");
+    let primary_abs = fs::canonicalize(&plan.req.swift_file)?;
+    let swiftc_bin: PathBuf = if xcode_swiftc.is_file() {
+        xcode_swiftc.to_path_buf()
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/bin/swiftc")
+    } else {
+        PathBuf::from("swiftc")
+    };
+    let fe = xcloom_sim::compile_swift_primary_object_in_module(
+        &xcloom_sim::SwiftPrimaryObjectCompile {
+            swiftc: &swiftc_bin,
+            primary: &primary_abs,
+            secondaries: plan.module_secondaries,
+            module_name: plan.req.module_name.trim(),
+            target: plan.effective_triple,
+            sdk: effective_sdk.as_deref(),
+            driver_flags: &compile_flags,
+            out_object: &obj_path,
+        },
+    )?;
+    if fe.status.success() {
+        let mut link = swiftc_cmd();
+        link.arg("-emit-library")
+            .args(&link_flags)
+            .arg(&obj_path)
+            .arg(plan.rebind_obj);
+        link_tail(&mut link);
+        let linked = link.output().context("linking hot patch dylib")?;
+        let _ = fs::remove_file(&obj_path);
+        return Ok((linked, false));
+    }
+
+    // A sibling may not type-check outside the full build (e.g. an import only the build
+    // can resolve): try the edited file alone before reporting the context errors.
+    let single = compile_single_file()?;
+    if single.status.success() {
+        return Ok((single, false));
+    }
+    // Both failed: report the edited file's errors from the context compile (free of
+    // bogus "cannot find <sibling type>" errors); if the context compile only
+    // complained about sibling files, the single-file errors are the relevant ones.
+    let fe_log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&fe.stderr),
+        String::from_utf8_lossy(&fe.stdout)
+    );
+    let fe_diags = parse_xcode_diagnostics(&fe_log, plan.repo_root, 30);
+    if fe_diags
+        .iter()
+        .any(|d| diagnostic_is_for_file(d, &plan.req.swift_file, plan.repo_root))
+    {
+        Ok((fe, true))
+    } else {
+        Ok((single, false))
+    }
+}
+
 /// [`try_compile_hot_patch`] with an explicit module source list (`Some`), used when the flag
 /// confinement root is unavailable but the module's files are still known.
 pub fn try_compile_hot_patch_with_module_sources(
@@ -1374,27 +1602,7 @@ pub fn try_compile_hot_patch_with_module_sources(
         bail!("invalid Swift module name '{}'", req.module_name);
     }
 
-    let mirrored_flags = match repo_root {
-        Some(root) => extract_mirrored_swift_flags(root, &req.swift_file),
-        None => Vec::new(),
-    };
-    let mut effective_triple = req.target_triple.clone();
-    let mut merged_flags = Vec::new();
-    let mut m_idx = 0usize;
-    while m_idx < mirrored_flags.len() {
-        if mirrored_flags[m_idx] == "-target"
-            && let Some(tval) = mirrored_flags.get(m_idx + 1)
-        {
-            if effective_triple.is_none() {
-                effective_triple = Some(tval.clone());
-            }
-            m_idx += 2;
-            continue;
-        }
-        merged_flags.push(mirrored_flags[m_idx].clone());
-        m_idx += 1;
-    }
-    merged_flags.extend(req.extra_swift_flags.iter().cloned());
+    let (effective_triple, merged_flags) = merge_mirrored_and_extra_swift_flags(req, repo_root);
 
     fs::create_dir_all(&req.output_dir)?;
     let rebind_obj = ensure_cached_rebind_object(
@@ -1429,179 +1637,35 @@ pub fn try_compile_hot_patch_with_module_sources(
 
     // Content-addressed hot-patch `.dylib` cache for self-contained patches (no external `-I`/`-F`,
     // no module context): skips redundant `swiftc` invocations and preserves CDHash warmth.
-    let cached_patch_path =
-        if ext == "dylib" && merged_flags.is_empty() && module_secondaries.is_empty() {
-            fs::read(&req.swift_file).ok().map(|src_bytes| {
-                let mut ph = Sha256::new();
-                ph.update(b"xcloom-patch-dylib-v3\0");
-                ph.update(&src_bytes);
-                ph.update(b"\0");
-                ph.update(req.module_name.trim().as_bytes());
-                ph.update(b"\0");
-                if let Some(ref t) = effective_triple {
-                    ph.update(t.as_bytes());
-                }
-                ph.update(b"\0");
-                if let Some(ref s) = req.sdk_path {
-                    ph.update(s.to_string_lossy().as_bytes());
-                }
-                ph.update(b"\0");
-                ph.update(XCLOOM_HOT_REBIND_C.as_bytes());
-                let hex_key = &hex::encode(ph.finalize())[..16];
-                home_dir()
-                    .join(".cache")
-                    .join("xcloom")
-                    .join("agent")
-                    .join("patches")
-                    .join(format!(
-                        "patch_{}_{}.dylib",
-                        std::env::consts::ARCH,
-                        hex_key
-                    ))
-            })
-        } else {
-            None
-        };
-
-    let xcode_swiftc = Path::new(
-        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+    let cached_patch_path = compute_hot_patch_cache_path(
+        req,
+        effective_triple.as_deref(),
+        ext,
+        &merged_flags,
+        &module_secondaries,
     );
+
     let t0 = Instant::now();
     let mut diagnostics: Vec<CompilerDiagnostic> = Vec::new();
     let mut vnode_already_warm = false;
-    let compile_ms =
-        if let Some(ref cp) = cached_patch_path.as_ref().filter(|p| p.is_file()).cloned() {
-            let _ = fs::remove_file(&dylib_path);
-            if fs::hard_link(cp, &dylib_path).is_ok() {
-                vnode_already_warm = true;
-                t0.elapsed().as_secs_f64() * 1000.0
-            } else if fs::copy(cp, &dylib_path).is_ok() {
-                t0.elapsed().as_secs_f64() * 1000.0
-            } else {
-                -1.0
-            }
-        } else {
-            -1.0
-        };
 
-    let compile_ms = if compile_ms >= 0.0 {
-        compile_ms
+    let compile_ms = if let Some(warm) = cached_patch_path
+        .as_deref()
+        .and_then(|cp| try_restore_cached_hot_patch(cp, &dylib_path))
+    {
+        vnode_already_warm = warm;
+        t0.elapsed().as_secs_f64() * 1000.0
     } else {
-        let effective_sdk: Option<PathBuf> = if xcode_swiftc.is_file() {
-            req.sdk_path
-                .clone()
-                .or_else(|| default_sdk_path_for_triple(effective_triple.as_deref()))
-        } else {
-            req.sdk_path.clone()
-        };
-        let swiftc_cmd = || {
-            let mut c = if xcode_swiftc.is_file() {
-                Command::new(xcode_swiftc)
-            } else if cfg!(target_os = "macos") {
-                let mut x = Command::new("/usr/bin/xcrun");
-                x.arg("swiftc");
-                x
-            } else {
-                Command::new("swiftc")
-            };
-            if let Some(ref sdk) = effective_sdk {
-                c.arg("-sdk").arg(sdk);
-            }
-            if let Some(ref triple) = effective_triple {
-                c.arg("-target").arg(triple);
-            }
-            c
-        };
-        let link_tail = |cmd: &mut Command| {
-            if ext == "dylib" {
-                cmd.args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]);
-            }
-            cmd.arg("-o").arg(&dylib_path);
-        };
-        let compile_single_file = || -> Result<std::process::Output> {
-            let mut cmd = swiftc_cmd();
-            cmd.args([
-                "-emit-library",
-                "-module-name",
-                req.module_name.trim(),
-                "-Onone",
-            ]);
-            if req.swift_file.file_name().and_then(|s| s.to_str()) == Some("main.swift") {
-                cmd.arg("-parse-as-library");
-            }
-            for flag in &merged_flags {
-                cmd.arg(flag);
-            }
-            cmd.arg(&req.swift_file).arg(&rebind_obj);
-            link_tail(&mut cmd);
-            cmd.output().context("invoking swiftc for hot patch")
-        };
-
-        let mut primary_diag_filter = false;
-        let out = if module_secondaries.is_empty() {
-            compile_single_file()?
-        } else {
-            let (compile_flags, link_flags) =
-                xcloom_sim::split_swift_compile_and_link_flags(&merged_flags);
-            let obj_path = dylib_path.with_extension("o");
-            let primary_abs = fs::canonicalize(&req.swift_file)?;
-            let swiftc_bin: PathBuf = if xcode_swiftc.is_file() {
-                xcode_swiftc.to_path_buf()
-            } else if cfg!(target_os = "macos") {
-                PathBuf::from("/usr/bin/swiftc")
-            } else {
-                PathBuf::from("swiftc")
-            };
-            let fe = xcloom_sim::compile_swift_primary_object_in_module(
-                &xcloom_sim::SwiftPrimaryObjectCompile {
-                    swiftc: &swiftc_bin,
-                    primary: &primary_abs,
-                    secondaries: &module_secondaries,
-                    module_name: req.module_name.trim(),
-                    target: effective_triple.as_deref(),
-                    sdk: effective_sdk.as_deref(),
-                    driver_flags: &compile_flags,
-                    out_object: &obj_path,
-                },
-            )?;
-            if fe.status.success() {
-                let mut link = swiftc_cmd();
-                link.arg("-emit-library")
-                    .args(&link_flags)
-                    .arg(&obj_path)
-                    .arg(&rebind_obj);
-                link_tail(&mut link);
-                let linked = link.output().context("linking hot patch dylib")?;
-                let _ = fs::remove_file(&obj_path);
-                linked
-            } else {
-                // A sibling may not type-check outside the full build (e.g. an import only the build
-                // can resolve): try the edited file alone before reporting the context errors.
-                let single = compile_single_file()?;
-                if single.status.success() {
-                    single
-                } else {
-                    // Both failed: report the edited file's errors from the context compile (free of
-                    // bogus "cannot find <sibling type>" errors); if the context compile only
-                    // complained about sibling files, the single-file errors are the relevant ones.
-                    let fe_log = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&fe.stderr),
-                        String::from_utf8_lossy(&fe.stdout)
-                    );
-                    let fe_diags = parse_xcode_diagnostics(&fe_log, repo_root, 30);
-                    if fe_diags
-                        .iter()
-                        .any(|d| diagnostic_is_for_file(d, &req.swift_file, repo_root))
-                    {
-                        primary_diag_filter = true;
-                        fe
-                    } else {
-                        single
-                    }
-                }
-            }
-        };
+        let (out, primary_diag_filter) = invoke_hot_patch_swiftc(&HotPatchSwiftcPlan {
+            req,
+            repo_root,
+            effective_triple: effective_triple.as_deref(),
+            merged_flags: &merged_flags,
+            module_secondaries: &module_secondaries,
+            rebind_obj: &rebind_obj,
+            dylib_path: &dylib_path,
+            ext,
+        })?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let combined_log = format!(
             "{}\n{}",
@@ -1646,16 +1710,7 @@ pub fn try_compile_hot_patch_with_module_sources(
         }
 
         if let Some(ref cp) = cached_patch_path {
-            if let Some(parent) = cp.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp_cp = cp.with_extension(format!("tmp.{}", std::process::id()));
-            if fs::copy(&dylib_path, &tmp_cp).is_ok() && fs::rename(&tmp_cp, cp).is_ok() {
-                let linked_tmp = dylib_path.with_extension(format!("hl.{}", std::process::id()));
-                if fs::hard_link(cp, &linked_tmp).is_ok() {
-                    let _ = fs::rename(&linked_tmp, &dylib_path);
-                }
-            }
+            persist_cached_hot_patch(cp, &dylib_path);
         }
         elapsed_ms
     };

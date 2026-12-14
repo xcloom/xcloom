@@ -13,7 +13,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 use xcloom_cas::{
     DirectCasManifestEntry, DirectCasPushHandle, DirectCasPushRequest, DirectCasScopePlan,
@@ -22,7 +21,7 @@ use xcloom_cas::{
 use xcloom_core::config::{repo_id_for_dir, ApplePlatform, XCLoomRepoConfig};
 use xcloom_core::diagnostics::{parse_xcode_diagnostics, CompilerDiagnostic};
 use xcloom_core::test_results::console::{self, ConsoleLine};
-use xcloom_core::test_results::Outcome;
+use xcloom_core::test_results::{Outcome, TestRunArtifacts, TestRunDir};
 use xcloom_direct::{
     build_macos_direct_tests, default_global_direct_cas_dir, direct_no_cache_env_enabled,
     preflight_direct_macos_test_eligibility_with_specs, DirectAutoPreflight, DirectTestFilterSpec,
@@ -99,7 +98,7 @@ pub struct TestArgs {
         default_value = "",
         hide_default_value = true,
         value_parser = crate::args::PlatformValueParser,
-        help = "Target platform for direct test runs: ios-simulator (default) or macos"
+        help = "Test on ios-simulator or macos. Defaults to the repository platform, then macos for standalone Swift packages and ios-simulator for Xcode projects"
     )]
     pub platform: String,
     #[arg(
@@ -172,7 +171,7 @@ pub struct TestArgs {
     #[arg(
         long = "work-dir",
         value_name = "DIR",
-        help = "Optional direct build working directory override"
+        help = "Direct build directory. Keep a separate path per parallel task to isolate test retries"
     )]
     pub work_dir: Option<PathBuf>,
     #[arg(
@@ -201,13 +200,24 @@ pub struct TestArgs {
         long = "affected",
         num_args = 0..=1,
         default_missing_value = "HEAD~1..HEAD",
-        value_name = "BASE..HEAD",
-        help = "Run only test targets affected by git changes in `<base>..HEAD` (defaults to `HEAD~1..HEAD`; fails closed to all tests on project/config or unmapped changes)"
+        value_name = "RANGE",
+        help = "Test committed changes (default HEAD~1..HEAD, PR main...HEAD). Add --affected-worktree for local edits. Conflicts with --only-failed"
     )]
     pub affected: Option<String>,
     #[arg(
+        long,
+        help = "Select tests for staged, unstaged and non-ignored untracked files. Combine with --affected for the union. Conflicts with --only-failed"
+    )]
+    pub affected_worktree: bool,
+    #[arg(
+        long = "allow-empty",
+        help = "Exit 0 with a warning when `--affected` or `--affected-worktree` selects no tests (e.g., docs-only PRs)"
+    )]
+    pub allow_empty: bool,
+    #[arg(
         long = "only-failed",
-        help = "Re-run only test identifiers recorded as failing in the previous test run (errors cleanly if no prior failures exist)"
+        conflicts_with_all = ["affected", "affected_worktree"],
+        help = "Retry failures with the same project, platform, scheme, configuration and --work-dir"
     )]
     pub only_failed: bool,
     #[arg(
@@ -255,6 +265,50 @@ pub struct TestArgs {
     pub(crate) skip_warm_caller_lease: bool,
 }
 
+impl TestArgs {
+    pub(crate) fn test_platform(
+        &self,
+        config: Option<&XCLoomRepoConfig>,
+        standalone_spm: bool,
+    ) -> Result<ApplePlatform> {
+        use ApplePlatform::{Ios, IosSimulator, MacOs};
+        let explicit = self.platform.trim();
+        let name = if explicit.is_empty() {
+            config.map_or("", |c| c.platform.trim())
+        } else {
+            explicit
+        };
+        if name.is_empty() {
+            return Ok(if standalone_spm { MacOs } else { IosSimulator });
+        }
+        match name.parse()? {
+            platform @ (MacOs | IosSimulator) => Ok(platform),
+            // An iOS app's build setting targets a device. Tests run on its simulator.
+            Ios if explicit.is_empty() => Ok(IosSimulator),
+            _ => Err(crate::output::CliError::err(
+                "usage_error",
+                format!("Cannot run tests on {name}. Choose --platform ios-simulator or macos."),
+            )),
+        }
+    }
+
+    pub(crate) fn requested_configuration(
+        &self,
+        config: Option<&XCLoomRepoConfig>,
+    ) -> Option<String> {
+        run_helpers::explicit_configuration_for_mode(&self.configuration, config, "test")
+    }
+
+    pub(crate) fn requested_scheme<'a>(
+        &'a self,
+        config: Option<&'a XCLoomRepoConfig>,
+    ) -> Option<&'a str> {
+        std::iter::once(self.scheme.trim())
+            .chain(config.map(|c| c.scheme.trim()))
+            .find(|name| !name.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestFailureEntry {
     pub test_case: String,
@@ -267,7 +321,7 @@ pub struct TestFailureEntry {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StructuredTestReport {
     pub ok: bool,
     pub runner: String,
@@ -275,6 +329,9 @@ pub struct StructuredTestReport {
     pub engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_fallback_reason: Option<String>,
+    /// A dry run can predict Direct before SwiftPM supplies the dependencies needed for preflight.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub engine_pending_resolution: bool,
     /// Hosted iOS Simulator launch path (`"launch"` via `simctl launch --console`) when Direct
     /// Engine executed one or more hosted iOS Simulator test bundles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +378,8 @@ pub struct StructuredTestReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_filters: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_test_id: Option<xcloom_core::test_results::TestId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affected_tests: Option<crate::test_extras_cli::AffectedSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flake_report: Option<xcloom_worker::test_flakes::FlakeRunReport>,
@@ -334,24 +393,20 @@ pub struct StructuredTestReport {
     #[serde(skip)]
     pub(crate) pass_result: Option<xcloom_worker::test_flakes::TestPassResult>,
     #[serde(skip)]
+    pub(crate) test_build_failed: bool,
+    #[serde(skip)]
     pub(crate) swift_testing_ids: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_upload: Option<Value>,
+    /// Earlier retry passes keyed by their one-based attempt number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) previous_attempt_artifacts: BTreeMap<u32, TestRunArtifacts>,
+    /// Keep the directory locks through subsequent attempts and serialization.
+    #[serde(skip)]
+    pub(crate) retained_runs: Vec<TestRunDir>,
     /// Expected and missing tests, where the results came from, and the run's artifacts.
     #[serde(flatten)]
     pub completeness: xcloom_core::test_results::ReportCompleteness,
-}
-
-fn resolve_direct_test_project_path(repo_real: &Path, vcfg: Option<&XCLoomRepoConfig>) -> PathBuf {
-    if let Some(cfg) = vcfg {
-        if !cfg.workspace.trim().is_empty() {
-            return repo_real.join(cfg.workspace.trim());
-        }
-        if !cfg.project.trim().is_empty() {
-            return repo_real.join(cfg.project.trim());
-        }
-    }
-    repo_real.to_path_buf()
 }
 
 pub(super) fn build_direct_test_options(
@@ -512,13 +567,8 @@ async fn execute_direct_test_suite(
                     .join("direct-test")
             }
         });
-    let project_path = resolve_direct_test_project_path(repo_real, vcfg);
-    let scheme_opt = if !args.scheme.trim().is_empty() {
-        Some(args.scheme.trim().to_string())
-    } else {
-        vcfg.map(|c| c.scheme.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
+    let project_path = test_direct_helpers::test_container_path(repo_real, vcfg);
+    let scheme_opt = args.requested_scheme(vcfg).map(String::from);
 
     let mut sp_dirs = test_source_packages_dirs(args, repo_real, vcfg);
     for d in extra_sp_dirs {
@@ -731,18 +781,6 @@ async fn execute_direct_test_suite(
         None
     };
 
-    let mut fw_paths = vec![built.platform_frameworks_dir.display().to_string()];
-    if built.platform_private_frameworks_dir.is_dir() {
-        fw_paths.push(built.platform_private_frameworks_dir.display().to_string());
-    }
-    fw_paths.push(built.products_dir.display().to_string());
-    let fw_path_val = fw_paths.join(":");
-    let lib_path_val = format!(
-        "{}:{}",
-        built.platform_usr_lib_dir.display(),
-        built.products_dir.display()
-    );
-
     let sim_udid = sim_session.as_ref().map(|s| s.udid.as_str());
     let untrusted_env = args
         .untrusted_pr
@@ -750,19 +788,21 @@ async fn execute_direct_test_suite(
     // Snapshot pre-existing DiagnosticReports BEFORE executing test bundles so prior crashes
     // within the lookback window never falsely fail a passing test run.
     let crash_baseline = test_crashes::TestCrashBaseline::capture();
-    let mut run_dir = xcloom_core::test_results::TestRunDir::create(
-        &xcloom_core::cache_root::cache_root(),
-        xcloom_core::test_results::TEST_RUNS_KEEP,
-    )
-    .context("creating the test run artifact directory")?;
-    let suite_run = crate::test_extras_cli::run_direct_bundles_for_test_suite(
-        &built,
-        args,
+    let mut run_dir = test_reporting::test_run_directory()?;
+    let direct_run_opts = xcloom_direct::DirectTestRunOptions {
+        filters: crate::test_extras_cli::effective_runner_filters(args),
+        filter_specs: crate::test_extras_cli::effective_direct_filter_specs(args),
+        swift_testing_filter_ids: args.swift_testing_filter_ids.clone(),
         sim_udid,
-        &fw_path_val,
-        &lib_path_val,
-        untrusted_env.as_ref(),
-        &mut run_dir,
+        untrusted_env: untrusted_env.as_ref(),
+        stage_storekit: Some(xcloom_sim::storekit::stage_storekit_configuration_required),
+        emit_notes_to_stderr: !args.json,
+    };
+    let suite_run = xcloom_direct::run_direct_bundles_for_test_suite(
+        &built,
+        &direct_run_opts,
+        Some(&mut run_dir),
+        test_reporting::run_test_process,
     )?;
 
     let run_seconds = t_run.elapsed().as_secs_f64();
@@ -772,7 +812,8 @@ async fn execute_direct_test_suite(
         run_seconds,
         &crash_baseline,
     );
-    let st_index = crate::test_extras_cli::swift_testing_index_for_repo(repo_real, args, &[]);
+    let st_index =
+        crate::test_extras_cli::swift_testing_index_for_repo(repo_real, args, vcfg, platform, &[]);
     let mut rep = parse_test_output(
         "direct",
         suite_run.all_ok,
@@ -781,14 +822,9 @@ async fn execute_direct_test_suite(
         crashes,
         Some(&st_index),
     );
-    if let Err(err) = run_dir.write_raw_log(&suite_run.console) {
-        rep.diagnostics
-            .push(crate::test_extras_cli::test_level_diagnostic(
-                "warning",
-                format!("could not keep the raw test log: {err:#}"),
-            ));
-    }
+    test_reporting::save_test_log(&mut rep, &mut run_dir, &suite_run.console);
     test_reporting::apply_direct_results(&mut rep, &suite_run, run_dir.artifacts());
+    rep.retained_runs.push(run_dir);
     xcloom_worker::merge_dedup_diagnostics(
         &mut rep.diagnostics,
         built.diagnostics.into_iter().chain(suite_run.diagnostics),
@@ -831,56 +867,44 @@ pub async fn execute_test_suite(args: &TestArgs) -> Result<StructuredTestReport>
 
 pub(crate) async fn execute_test_suite_single_pass(
     args: &TestArgs,
+    repo_real: &Path,
+    vcfg: Option<&XCLoomRepoConfig>,
+    layout: &mut test_direct_helpers::LocalTestProjectLayout,
 ) -> Result<StructuredTestReport> {
-    let t0 = Instant::now();
-    let repo_real = crate::project_detect::rebase_to_native_ios_subdir(
-        crate::project_detect::resolve_repo_dir(&args.repo)?,
-    );
-
-    let vcfg = XCLoomRepoConfig::with_workspace_root_override(
-        XCLoomRepoConfig::load_optional(&repo_real).ok().flatten(),
-        args.workspace_root.as_deref(),
-    )?;
-
-    if let Some(warning) = xcloom_worker::prepare_local_project_generator(
-        &repo_real,
-        vcfg.as_ref(),
-        "test",
-        args.developer_dir.as_deref(),
-        args.untrusted_pr,
-        args.dry_run,
-        // The unchanged-stamp note is build-cache detail; `xcloom test` never prints it.
-        true,
-    )?
-    .warning
-    {
-        eprintln!("xcloom test: warning: {warning}");
-    }
-
-    let _ = args.local; // Compatibility flag: `xcloom test` always executes locally.
-    let layout = test_direct_helpers::detect_local_test_project_layout(&repo_real, vcfg.as_ref());
-    let has_spm = layout.has_spm;
-    let explicit_xcode = layout.explicit_xcode;
+    // Charge generator preparation to the initial pass, never to its retries.
+    let t0 = Instant::now() - std::mem::take(&mut layout.preparation);
+    let _ = args.local; // Compatibility flag: tests always execute locally.
+    let test_platform = layout.platform;
 
     let requested_engine = resolve_local_build_engine(args.engine.as_deref())?;
 
-    if has_spm && (!explicit_xcode || std::env::consts::OS != "macos") {
+    if layout.has_spm && (!layout.explicit_xcode || std::env::consts::OS != "macos") {
         let run_swiftpm_test_fallback =
             |fallback_reason: Option<String>| -> Result<StructuredTestReport> {
                 if args.untrusted_pr {
-                    test_xcodebuild::enforce_untrusted_swiftpm_test_policy(
-                        &repo_real,
-                        vcfg.as_ref(),
-                        false,
-                    )?;
+                    test_xcodebuild::enforce_untrusted_swiftpm_test_policy(repo_real, vcfg, false)?;
                 }
-                let mut cmd = Command::new("swift");
-                cmd.arg("test").current_dir(&repo_real);
-                test_xcodebuild::configure_swift_test_env(
-                    &mut cmd,
-                    args.untrusted_pr,
-                    args.developer_dir.as_deref(),
-                );
+                let swift_test = || test_xcodebuild::swift_test_command(repo_real, args);
+                // Older SwiftPM versions reject the hidden flags. Probe before running any
+                // tests so a failing test command is never replayed to infer flag support.
+                let supported = *layout.swiftpm_event_stream.get_or_init(|| {
+                    let mut probe = swift_test();
+                    probe.arg("--help-hidden");
+                    test_reporting::run_test_process(probe, "`swift test --help-hidden`").is_ok_and(
+                        |out| {
+                            let help = String::from_utf8_lossy(&out.stdout);
+                            out.status.success()
+                                && help.contains("--event-stream-output-path")
+                                && help.contains("--event-stream-version")
+                        },
+                    )
+                });
+                let mut cmd = swift_test();
+                let mut run_dir = test_reporting::test_run_directory()?;
+                let stream = supported.then(|| run_dir.event_stream_path("swiftpm"));
+                if let Some(path) = &stream {
+                    cmd.args(xcloom_direct::swift_testing_event_stream_args(path));
+                }
                 let _spm_no_cache_tmp = if args.no_cache || direct_no_cache_env_enabled() {
                     let td = tempfile::tempdir()?;
                     cmd.args(["--scratch-path", &td.path().to_string_lossy()]);
@@ -894,22 +918,46 @@ pub(crate) async fn execute_test_suite_single_pass(
                 {
                     cmd.args(["--filter", &pat]);
                 }
-                let out = cmd.output().context("running `swift test`")?;
+                let out = test_reporting::run_test_process(cmd, "`swift test`")?;
                 let combined = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
-                let st_index =
-                    crate::test_extras_cli::swift_testing_index_for_repo(&repo_real, args, &[]);
+                let st_index = (!supported).then(|| {
+                    crate::test_extras_cli::swift_testing_index_for_repo(
+                        repo_real,
+                        args,
+                        vcfg,
+                        test_platform,
+                        &[],
+                    )
+                });
                 let mut rep = parse_test_output(
                     "swiftpm",
                     out.status.success(),
                     &combined,
                     t0.elapsed().as_secs_f64(),
                     Vec::new(),
-                    Some(&st_index),
+                    st_index.as_ref(),
                 );
+                test_reporting::save_test_log(&mut rep, &mut run_dir, &combined);
+                let artifacts = run_dir.artifacts();
+                // Compilation errors and XCTest-only runs can finish without starting Swift Testing.
+                if let Some(path) = stream.as_deref()
+                    && (!artifacts.event_streams.is_empty() || !rep.swift_testing_ids.is_empty())
+                {
+                    test_reporting::apply_event_streams(
+                        &mut rep,
+                        [(path, None)],
+                        &combined,
+                        out.status.success(),
+                        artifacts,
+                    );
+                } else {
+                    rep.completeness.artifacts = Some(artifacts);
+                }
+                rep.retained_runs.push(run_dir);
                 rep.engine = Some("swiftpm".to_string());
                 rep.engine_fallback_reason = fallback_reason;
                 Ok(rep)
@@ -922,14 +970,9 @@ pub(crate) async fn execute_test_suite_single_pass(
             return run_swiftpm_test_fallback(None);
         }
 
-        let spm_platform = if !args.platform.trim().is_empty() {
-            args.platform.parse::<ApplePlatform>()?
-        } else {
-            ApplePlatform::MacOs
-        };
         let effective_filters = crate::test_extras_cli::effective_runner_filters(args);
         let effective_filter_specs = crate::test_extras_cli::effective_direct_filter_specs(args);
-        let mut sp_dirs = test_source_packages_dirs(args, &repo_real, vcfg.as_ref());
+        let mut sp_dirs = test_source_packages_dirs(args, repo_real, vcfg);
 
         let resolve_spm_snapshot_for_test = |missing_identities: &[String]| -> Result<PathBuf> {
             if !args.json {
@@ -940,9 +983,9 @@ pub(crate) async fn execute_test_suite_single_pass(
                     );
             }
             let confine = xcloom_direct::resolve_trusted_project_confine_root(
-                &repo_real,
-                &repo_real,
-                vcfg.as_ref(),
+                repo_real,
+                repo_real,
+                vcfg,
                 args.untrusted_pr,
             );
             let cache_root = xcloom_core::cache_root::cache_root();
@@ -953,14 +996,11 @@ pub(crate) async fn execute_test_suite_single_pass(
                 .map(|d| vec![format!("DEVELOPER_DIR={}", d.display())])
                 .unwrap_or_default();
             let (dev_dir, xcode_build) = xcloom_worker::resolve_early_xcode_build_and_dev_dir(
-                &repo_real,
-                vcfg.as_ref(),
-                "build",
-                &extra_dev,
+                repo_real, vcfg, "build", &extra_dev,
             );
             let timeout = xcloom_worker::direct_spm_resolve_timeout();
             xcloom_worker::resolve_standalone_spm_to_shared_snapshot(
-                &repo_real,
+                repo_real,
                 &confine,
                 &cache_root,
                 dev_dir.as_deref().or(args.developer_dir.as_deref()),
@@ -973,20 +1013,20 @@ pub(crate) async fn execute_test_suite_single_pass(
             LocalBuildEngine::Direct => {
                 if args.untrusted_pr {
                     xcloom_worker::validate_local_untrusted_pr_inputs(
-                        &repo_real,
+                        repo_real,
                         "test",
-                        vcfg.as_ref(),
+                        vcfg,
                         &[],
                     )?;
                 } else if xcloom_worker::direct_auto_resolve_spm_enabled() {
                     let pf = preflight_direct_macos_test_eligibility_with_specs(
-                        &repo_real,
-                        vcfg.as_ref(),
+                        repo_real,
+                        vcfg,
                         &args.scheme,
-                        spm_platform,
+                        test_platform,
                         &sp_dirs,
                         true,
-                        Some(&repo_real),
+                        Some(repo_real),
                         &effective_filter_specs,
                         &args.swift_testing_filter_ids,
                         args.developer_dir.as_deref(),
@@ -1007,9 +1047,9 @@ pub(crate) async fn execute_test_suite_single_pass(
                 }
                 return execute_direct_test_suite(
                     args,
-                    &repo_real,
-                    vcfg.as_ref(),
-                    spm_platform,
+                    repo_real,
+                    vcfg,
+                    test_platform,
                     &sp_dirs,
                     t0,
                 )
@@ -1017,20 +1057,20 @@ pub(crate) async fn execute_test_suite_single_pass(
                 .map_err(unwrap_direct_test_fallback_err);
             }
             LocalBuildEngine::Xcodebuild => {
-                if spm_platform == ApplePlatform::IosSimulator {
+                if test_platform == ApplePlatform::IosSimulator {
                     if args.untrusted_pr {
                         xcloom_worker::validate_local_untrusted_pr_inputs(
-                            &repo_real,
+                            repo_real,
                             "test",
-                            vcfg.as_ref(),
+                            vcfg,
                             &[],
                         )?;
                     }
                     return test_xcodebuild::execute_xcodebuild_test_pass(
                         args,
-                        &repo_real,
-                        vcfg.as_ref(),
-                        spm_platform,
+                        repo_real,
+                        vcfg,
+                        test_platform,
                         &effective_filters,
                         None,
                         t0,
@@ -1040,13 +1080,13 @@ pub(crate) async fn execute_test_suite_single_pass(
             }
             LocalBuildEngine::Auto => {
                 let mut verdict = preflight_direct_macos_test_eligibility_with_specs(
-                    &repo_real,
-                    vcfg.as_ref(),
+                    repo_real,
+                    vcfg,
                     &args.scheme,
-                    spm_platform,
+                    test_platform,
                     &sp_dirs,
                     !args.untrusted_pr,
-                    Some(&repo_real),
+                    Some(repo_real),
                     &effective_filter_specs,
                     &args.swift_testing_filter_ids,
                     args.developer_dir.as_deref(),
@@ -1067,13 +1107,13 @@ pub(crate) async fn execute_test_suite_single_pass(
                                 sp_dirs.push(snap);
                             }
                             verdict = preflight_direct_macos_test_eligibility_with_specs(
-                                &repo_real,
-                                vcfg.as_ref(),
+                                repo_real,
+                                vcfg,
                                 &args.scheme,
-                                spm_platform,
+                                test_platform,
                                 &sp_dirs,
                                 true,
-                                Some(&repo_real),
+                                Some(repo_real),
                                 &effective_filter_specs,
                                 &args.swift_testing_filter_ids,
                                 args.developer_dir.as_deref(),
@@ -1091,9 +1131,9 @@ pub(crate) async fn execute_test_suite_single_pass(
                     DirectAutoPreflight::Eligible { .. } => {
                         match execute_direct_test_suite(
                             args,
-                            &repo_real,
-                            vcfg.as_ref(),
-                            spm_platform,
+                            repo_real,
+                            vcfg,
+                            test_platform,
                             &sp_dirs,
                             t0,
                         )
@@ -1104,7 +1144,7 @@ pub(crate) async fn execute_test_suite_single_pass(
                                 if !args.untrusted_pr {
                                     match err.downcast::<DirectTestAutoFallbackError>() {
                                         Ok(fb) => {
-                                            if spm_platform == ApplePlatform::IosSimulator {
+                                            if test_platform == ApplePlatform::IosSimulator {
                                                 if !args.json {
                                                     eprintln!(
                                                         "xcloom test (local): engine=auto falling back to xcodebuild: {}",
@@ -1113,9 +1153,9 @@ pub(crate) async fn execute_test_suite_single_pass(
                                                 }
                                                 return test_xcodebuild::execute_xcodebuild_test_pass(
                                                     args,
-                                                    &repo_real,
-                                                    vcfg.as_ref(),
-                                                    spm_platform,
+                                                    repo_real,
+                                                    vcfg,
+                                                    test_platform,
                                                     &effective_filters,
                                                     Some(fb.reason),
                                                     t0,
@@ -1143,7 +1183,7 @@ pub(crate) async fn execute_test_suite_single_pass(
                     }
                     other => {
                         let reason = other.fallback_reason().unwrap_or_default();
-                        if spm_platform == ApplePlatform::IosSimulator && !args.untrusted_pr {
+                        if test_platform == ApplePlatform::IosSimulator && !args.untrusted_pr {
                             if !args.json {
                                 eprintln!(
                                     "xcloom test (local): engine=auto falling back to xcodebuild: {reason}"
@@ -1151,9 +1191,9 @@ pub(crate) async fn execute_test_suite_single_pass(
                             }
                             return test_xcodebuild::execute_xcodebuild_test_pass(
                                 args,
-                                &repo_real,
-                                vcfg.as_ref(),
-                                spm_platform,
+                                repo_real,
+                                vcfg,
+                                test_platform,
                                 &effective_filters,
                                 Some(reason),
                                 t0,
@@ -1179,16 +1219,11 @@ pub(crate) async fn execute_test_suite_single_pass(
     }
 
     if args.untrusted_pr {
-        xcloom_worker::validate_local_untrusted_pr_inputs(&repo_real, "test", vcfg.as_ref(), &[])?;
+        xcloom_worker::validate_local_untrusted_pr_inputs(repo_real, "test", vcfg, &[])?;
     }
 
-    let test_platform = if !args.platform.trim().is_empty() {
-        args.platform.parse::<ApplePlatform>()?
-    } else {
-        ApplePlatform::IosSimulator
-    };
-    let mut sp_dirs = test_source_packages_dirs(args, &repo_real, vcfg.as_ref());
-    let resolved_test_project = resolve_direct_test_project_path(&repo_real, vcfg.as_ref());
+    let mut sp_dirs = test_source_packages_dirs(args, repo_real, vcfg);
+    let resolved_test_project = test_direct_helpers::test_container_path(repo_real, vcfg);
     let effective_filters = crate::test_extras_cli::effective_runner_filters(args);
     let effective_filter_specs = crate::test_extras_cli::effective_direct_filter_specs(args);
     let resolve_xcodeproj_spm = |missing_identities: &[String]| -> Result<PathBuf> {
@@ -1201,8 +1236,8 @@ pub(crate) async fn execute_test_suite_single_pass(
         }
         let cache_root = xcloom_core::cache_root::cache_root();
         test_direct_helpers::resolve_xcodeproj_remote_spm_for_test(
-            &repo_real,
-            vcfg.as_ref(),
+            repo_real,
+            vcfg,
             &args.scheme,
             args.developer_dir.as_deref(),
             args.work_dir.as_deref(),
@@ -1213,8 +1248,8 @@ pub(crate) async fn execute_test_suite_single_pass(
         LocalBuildEngine::Direct => {
             if !args.untrusted_pr && xcloom_worker::direct_auto_resolve_spm_enabled() {
                 let pf = preflight_direct_macos_test_eligibility_with_specs(
-                    &repo_real,
-                    vcfg.as_ref(),
+                    repo_real,
+                    vcfg,
                     &args.scheme,
                     test_platform,
                     &sp_dirs,
@@ -1242,8 +1277,8 @@ pub(crate) async fn execute_test_suite_single_pass(
         LocalBuildEngine::Xcodebuild => (LocalBuildEngine::Xcodebuild, None),
         LocalBuildEngine::Auto => {
             let mut verdict = preflight_direct_macos_test_eligibility_with_specs(
-                &repo_real,
-                vcfg.as_ref(),
+                repo_real,
+                vcfg,
                 &args.scheme,
                 test_platform,
                 &sp_dirs,
@@ -1259,8 +1294,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                 ..
             } = verdict
                 && test_direct_helpers::can_auto_resolve_xcodeproj_spm(
-                    &repo_real,
-                    vcfg.as_ref(),
+                    repo_real,
+                    vcfg,
                     &args.scheme,
                     args.untrusted_pr,
                 )
@@ -1271,8 +1306,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                             sp_dirs.push(sp_dir);
                         }
                         verdict = preflight_direct_macos_test_eligibility_with_specs(
-                            &repo_real,
-                            vcfg.as_ref(),
+                            repo_real,
+                            vcfg,
                             &args.scheme,
                             test_platform,
                             &sp_dirs,
@@ -1310,16 +1345,7 @@ pub(crate) async fn execute_test_suite_single_pass(
     };
 
     if effective_engine == LocalBuildEngine::Direct {
-        match execute_direct_test_suite(
-            args,
-            &repo_real,
-            vcfg.as_ref(),
-            test_platform,
-            &sp_dirs,
-            t0,
-        )
-        .await
-        {
+        match execute_direct_test_suite(args, repo_real, vcfg, test_platform, &sp_dirs, t0).await {
             Ok(rep) => return Ok(rep),
             Err(err) => {
                 if requested_engine == LocalBuildEngine::Auto && !args.untrusted_pr {
@@ -1333,8 +1359,8 @@ pub(crate) async fn execute_test_suite_single_pass(
                             }
                             return test_xcodebuild::execute_xcodebuild_test_pass(
                                 args,
-                                &repo_real,
-                                vcfg.as_ref(),
+                                repo_real,
+                                vcfg,
                                 test_platform,
                                 &effective_filters,
                                 Some(fb.reason),
@@ -1351,8 +1377,8 @@ pub(crate) async fn execute_test_suite_single_pass(
 
     test_xcodebuild::execute_xcodebuild_test_pass(
         args,
-        &repo_real,
-        vcfg.as_ref(),
+        repo_real,
+        vcfg,
         test_platform,
         &effective_filters,
         fallback_reason,
@@ -1463,6 +1489,15 @@ pub fn parse_test_output(
     if let Some(mismatch) = scraped.stated_mismatch() {
         console_only.inconsistencies.push(mismatch);
     }
+    // Old SwiftPM can print the same name for concurrent suites. An event stream, when
+    // available, replaces this provisional console report with the actual method ids.
+    if runner == "swiftpm" && scraped.swift_testing.total > swift_testing_ids.len() {
+        console_only.inconsistencies.push(format!(
+            "Swift Testing printed {} results with only {} distinct test identifiers",
+            scraped.swift_testing.total,
+            swift_testing_ids.len()
+        ));
+    }
     let rec = xcloom_core::test_results::reconcile(None, &console_only, None);
     let mut completeness =
         xcloom_core::test_results::ReportCompleteness::from_reconciliation(&rec, &console_only);
@@ -1472,42 +1507,19 @@ pub fn parse_test_output(
     StructuredTestReport {
         ok,
         runner: runner.to_string(),
-        engine: None,
-        engine_fallback_reason: None,
-        host_launch: None,
         passed,
         failed,
         skipped,
-        flaky: 0,
         executed,
         duration_secs,
         duration_seconds: duration_secs,
-        build_seconds: None,
-        run_seconds: None,
-        cas_hits: None,
-        cas_misses: None,
-        remote_cas_pulled: None,
-        remote_cas_pull_ms: None,
-        remote_cas_pushed: None,
-        remote_cas_push_ms: None,
-        slim_plan: None,
-        simulator: None,
-        dry_run: false,
-        platform: None,
-        project: None,
-        package: None,
-        would_run: Vec::new(),
-        selected_filters: Vec::new(),
-        affected_tests: None,
-        flake_report: None,
-        slim_suspect: None,
         failures,
         diagnostics,
         crashes,
         pass_result: Some(pass_result),
         swift_testing_ids,
-        cloud_upload: None,
         completeness,
+        ..Default::default()
     }
 }
 
@@ -1590,132 +1602,12 @@ pub async fn run_test_cmd(args: &TestArgs) -> Result<()> {
         );
     }
     if !rep.ok {
+        drop(rep); // Release retained run directories before process::exit skips destructors.
         std::process::exit(1);
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_test_auto_fallback_classifier_distinguishes_unsupported_from_compile_errors() {
-        // 1. Typed `DirectUnsupportedError::prefixed` (including wrapped in `.context(...)`)
-        //    routes cleanly to auto-fallback with the stripped reason.
-        let unsup = anyhow::Error::new(xcloom_direct::DirectUnsupportedError::prefixed(
-            "SwiftPM binary target 'SecretSDK' has no .xcframework",
-        ))
-        .context("building SwiftPM dependencies");
-        assert_eq!(
-            direct_test_auto_fallback_reason(&unsup).as_deref(),
-            Some("SwiftPM binary target 'SecretSDK' has no .xcframework")
-        );
-
-        // 2. Real `resolve_xcframework_slice` missing-slice error produced from an on-disk
-        //    macOS-only `.xcframework` fixture carries typed `DirectUnsupportedError`.
-        let td = tempfile::tempdir().unwrap();
-        let xcf = td.path().join("Sparkle.xcframework");
-        std::fs::create_dir_all(xcf.join("macos-arm64/Sparkle.framework")).unwrap();
-        std::fs::write(
-            xcf.join("macos-arm64/Sparkle.framework/Sparkle"),
-            b"\xCF\xFA\xED\xFE",
-        )
-        .unwrap();
-        std::fs::write(
-            xcf.join("Info.plist"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>AvailableLibraries</key>
-  <array><dict>
-    <key>BinaryPath</key><string>Sparkle.framework/Sparkle</string>
-    <key>LibraryIdentifier</key><string>macos-arm64</string>
-    <key>LibraryPath</key><string>Sparkle.framework</string>
-    <key>SupportedArchitectures</key><array><string>arm64</string></array>
-    <key>SupportedPlatform</key><string>macos</string>
-  </dict></array>
-</dict></plist>"#,
-        )
-        .unwrap();
-        let missing_slice =
-            xcloom_direct::resolve_xcframework_slice(&xcf, ApplePlatform::IosSimulator, "arm64")
-                .expect_err("macOS-only Sparkle.xcframework must fail on ios-simulator")
-                .context("resolving target xcframeworks");
-        let slice_reason = direct_test_auto_fallback_reason(&missing_slice)
-            .expect("real missing xcframework slice error must produce an auto-fallback reason");
-        assert!(slice_reason.contains("no compatible slice"));
-        assert!(slice_reason.contains("Sparkle.xcframework"));
-
-        // 3. Regular compiler errors MUST NEVER trigger xcodebuild fallback, even if Swift/Clang
-        //    diagnostics echo the `XCLOOM-DIRECT-UNSUPPORTED:` or `no compatible slice in '`
-        //    substrings (e.g. from user `#error(...)` or string literals).
-        let compile_err =
-            anyhow::anyhow!("swiftc (AppTests) failed (exit 1): error: cannot find 'foo' in scope");
-        assert!(
-            direct_test_auto_fallback_reason(&compile_err).is_none(),
-            "regular compiler errors must never trigger xcodebuild fallback"
-        );
-        let spoofed_unsup = anyhow::anyhow!(
-            "swiftc (AppTests) failed (exit 1): Tests.swift:4:1: error: XCLOOM-DIRECT-UNSUPPORTED: user #error"
-        );
-        assert!(
-            direct_test_auto_fallback_reason(&spoofed_unsup).is_none(),
-            "untyped compile diagnostic containing XCLOOM-DIRECT-UNSUPPORTED text must not trigger fallback"
-        );
-        let spoofed_slice = anyhow::anyhow!(
-            "swiftc (AppTests) failed (exit 1): Tests.swift:9:1: error: no compatible slice in 'Foo.xcframework'"
-        );
-        assert!(
-            direct_test_auto_fallback_reason(&spoofed_slice).is_none(),
-            "untyped compile diagnostic containing 'no compatible slice' text must not trigger fallback"
-        );
-
-        let wrapped = anyhow::Error::new(DirectTestAutoFallbackError {
-            reason: slice_reason,
-            source: missing_slice,
-        });
-        let unwrapped = unwrap_direct_test_fallback_err(wrapped);
-        assert!(format!("{unwrapped:#}").contains("no compatible slice"));
-    }
-
-    #[test]
-    fn structured_test_report_serializes_host_launch_only_when_present() {
-        let console = "Test Suite 'DemoTests.xctest' started at direct.\n\
-Test Case '-[DemoTests.SmokeTests testOk]' passed (0.001 seconds).\n\
-\t Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds\n\
-Test Suite 'DemoTests.xctest' passed at direct.\n";
-        let mut suite_run = crate::test_extras_cli::DirectSuiteRun {
-            all_ok: true,
-            console: console.to_string(),
-            diagnostics: Vec::new(),
-            event_streams: Vec::new(),
-            swift_testing_without_stream: false,
-            host_launch: None,
-        };
-        let mut rep = parse_test_output(
-            "direct",
-            suite_run.all_ok,
-            &suite_run.console,
-            0.5,
-            Vec::new(),
-            None,
-        );
-        test_reporting::apply_direct_results(&mut rep, &suite_run, Default::default());
-        let without = serde_json::to_value(&rep).unwrap();
-        assert!(
-            without.get("host_launch").is_none(),
-            "host_launch must be omitted for non-hosted direct runs: {without}"
-        );
-        assert_eq!(without.get("passed").and_then(|v| v.as_u64()), Some(1));
-
-        suite_run.host_launch = Some("launch".to_string());
-        test_reporting::apply_direct_results(&mut rep, &suite_run, Default::default());
-        let with = serde_json::to_value(&rep).unwrap();
-        assert_eq!(
-            with.get("host_launch").and_then(|v| v.as_str()),
-            Some("launch"),
-            "apply_direct_results must propagate host_launch=\"launch\" for hosted runs: {with}"
-        );
-    }
-}
+#[path = "test_cmd_tests.rs"]
+mod tests;

@@ -9,7 +9,8 @@ mod swift_wmo;
 use cache_key::{build_local_spm_hot_entry as build_local_spm_hot_entry_inner, SpmHotEntryInputs};
 pub(super) use cache_key::{
     collect_swift_spm_xcc_flags, compute_spm_target_cache_key, spm_objc_arc_disabled,
-    spm_objc_modules_disabled, spm_target_uses_testing_frameworks, SpmTargetKeyInputs,
+    spm_objc_modules_disabled, spm_target_uses_appintents, spm_target_uses_testing_frameworks,
+    SpmTargetKeyInputs,
 };
 pub(super) use clang::build_spm_c_source_compile_args;
 #[cfg(test)]
@@ -32,11 +33,76 @@ use swift_wmo::{
     SpmSwiftTargetInputs,
 };
 
-use super::*;
+use super::action_plan::{
+    build_spm_swift_common_args_pure, build_swift_action_breakdown,
+    build_swift_frontend_emit_module_args_pure, compute_explicit_args_pcm_hash,
+    format_tool_ver_from_tc, lower_swiftc_to_frontend_common, plan_dynamic_swift_argv_for_prepared,
+    ActionCacheOutcome, ActionKind, NormalizationRootPaths, NormalizationRoots, SpmDepSearchInput,
+    SpmSwiftCommonFlagsSpec, SwiftBreakdownSpec, SwiftEmitModuleArgSpec, ToolKind,
+};
+use super::appintents::{
+    ensure_appintents_protocols_file, extract_static_library_appintents_metadata,
+    StaticLibraryAppIntentsSpec,
+};
+use super::clang_compile::{compile_c_files_batched_direct, normalize_c_std, BatchedClangSpec};
+use super::core_budget::CoreBudget;
+use super::explicit_modules::{
+    explicit_modules_enabled, prepare_explicit_modules, record_explicit_module_fallback,
+    ExplicitModulesRequest, PreparedExplicitModules,
+};
+use super::hot::{
+    build_hot_target_entry, DirectHotTargetBuildSpec, DirectHotTargetEntry, HotTargetKind,
+};
+use super::keys::{
+    atomic_commit_dir_to_cas_excluding, cas_hit_dir, collect_dir_files_sorted,
+    fingerprint_xcframework_slice, hash_file_len_prefixed, hash_modulemap_normalized,
+    hash_swiftmodule_dir_stat_cached,
+};
+use super::perfile_cas::{
+    collect_own_swift_path_set, collect_tracked_swiftmodule_dirs, lookup_swift_perfile_cas,
+    mark_perfile_swift_env_seen, perfile_cas_enabled, perfile_swift_env_seen,
+    record_swift_perfile_cas, DepPathNormalizer, SwiftPerFileEnv, SwiftPerFileMemo,
+};
+use super::resource_hot::{
+    apply_target_resource_hot_routing, resource_hot_disabled_from_process_env,
+    swift_version_at_least, ResourceHotGateInputs, TargetResourceHotRoutingArgs,
+};
+use super::resources::{
+    build_spm_resource_bundle_info_plist_from_manifest, compile_ibtool_entries_to_cas,
+    compile_mapc_cached, compile_metal_to_cas, compile_momc_cached, compile_xcassets_actool_cached,
+    compile_xcstrings_cached, generate_momc_sources_cached, materialize_ibtool_cas,
+    materialize_metal_cas, spm_resource_bundle_id, write_bundle_info_plist_file, ActoolRequest,
+    GeneratedModelSources,
+};
+use super::source_transform::{
+    emit_stable_vfsoverlay, ResolvedTargetSwiftSources, VfsOverlayMapping,
+};
+use super::spm_build::{
+    fingerprint_header_dirs_memoized_with_repo_root, spm_artifact_from_dir, verify_spm_out_dir,
+    BuiltDirectSpmTarget, CachedSpmTargetMeta, SpmArtifactExtras, SpmInterfaceInfo,
+    SpmTargetProfile,
+};
+use super::swift_abi::{
+    abi_pruning_enabled, compute_swift_module_abi_digest, raw_swiftmodule_digest,
+    ParsedSwiftAbiDescriptor, SwiftAbiDigestResult,
+};
+use super::swift_batch::{
+    run_swift_frontend_lpt_batches, SwiftFrontendBatchResult, SwiftFrontendBatchSpec,
+};
+use super::toolchain::{
+    clang_unhashed_debug_prefix_flags, dedup_compiler_diagnostics, effective_jobs,
+    parse_direct_compiler_warnings, perf_core_jobs, read_cached_sidecar_diagnostics,
+    resolve_target_devices, run_direct_tool_ctx, run_direct_tool_ctx_capture,
+    test_framework_search_dirs, testing_swift_flags, validate_direct_flags_with_policy,
+    wait_pcm_ready, LlvmLtoMode, SpmBuildTuning,
+};
+use super::variant::{append_vfsoverlay_args, normalize_xcloom_vfsoverlay_argv, BuildVariant};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     c99_ext_identifier, display_rel, hash_swiftmodule_dir, normalize_cache_key_arg_with_roots,
     PbxResourceItem, PbxSourceFile, SourceLanguage,
 };
+use crate::spm_graph::StatHashCache;
 use crate::spm_graph::{
     run_spm_build_tool_plugins_cached, FullSpmGraph, ResolvedSpmTarget, SpmTargetType,
 };
@@ -46,14 +112,16 @@ use crate::spm_macros::{
 };
 use crate::xcframework::ResolvedXcFrameworkSlice;
 use anyhow::Result;
-use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::time::Instant;
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
 /// Synthesize `<objc_dir>/module.modulemap` when a Swift SwiftPM target emitted
@@ -82,6 +150,8 @@ pub(in crate::direct_macos) fn write_swift_spm_objc_modulemap(
 #[derive(Default)]
 struct SpmSwiftCompileResult {
     obj_files: Vec<PathBuf>,
+    const_values_files: Vec<PathBuf>,
+    compiled_swift_sources: Vec<PathBuf>,
     has_swiftmodule: bool,
     swiftmodule_digest: Option<[u8; 32]>,
     swiftmodule_abi_pruned: bool,
@@ -122,6 +192,7 @@ struct SpmSwiftStageCtx<'a> {
     common_args: Vec<String>,
     base_fe_common_args: &'a [String],
     prepared_explicit: Option<&'a PreparedExplicitModules>,
+    appintents_protocols_path: Option<PathBuf>,
 }
 
 pub(super) struct SpmSingleTargetSpec<'a> {
@@ -140,6 +211,7 @@ pub(super) struct SpmSingleTargetSpec<'a> {
     pub(super) allow_untrusted_plugins: bool,
     pub(super) host_plugin_flags: &'a [String],
     pub(super) priority_boost: bool,
+    pub(super) emit_module_doc_and_source_info: bool,
 }
 
 pub(super) fn compile_single_spm_target_pipelined<F>(
@@ -294,7 +366,7 @@ where
         Vec::new()
     };
     let package_c99 = c99_ext_identifier(&spec.package_identity);
-    let enable_spm_testing = tuning.enable_testing_local && !is_external_pkg;
+    let enable_spm_testing = tuning.testability.enabled(is_external_pkg);
     let enable_spm_hot_ready = tuning.hot_ready && !is_external_pkg;
     let uses_testing_frameworks =
         spm_target_uses_testing_frameworks(spec, graph, &plugin_generated_swift, ctx.stat_cache);
@@ -461,7 +533,7 @@ where
     };
 
     let has_declared_resources = graph.targets_with_declared_resources.contains(&spec.key);
-    let (spm_key, hdr_fp) = compute_spm_target_cache_key(
+    let (mut spm_key, hdr_fp) = compute_spm_target_cache_key(
         &SpmTargetKeyInputs {
             tc_domain,
             xcode_product_build: &tc.xcode_product_build,
@@ -487,6 +559,13 @@ where
         stat_cache,
         hdr_dir_cache,
     )?;
+    if req.emit_module_doc_and_source_info {
+        use sha2::Digest;
+        let mut h = Sha256::new();
+        h.update(spm_key.as_bytes());
+        h.update(b"\0emit-module-doc-srcinfo-v1");
+        spm_key = hex::encode(h.finalize());
+    }
     let cas_entry = cache_dir.join("spm-mod").join(&spm_key);
     let global_cas_entry = global_cache_dir.map(|g| g.join("spm-mod").join(&spm_key));
     let local_meta_path = out_dir.join("spm-meta.json");
@@ -541,6 +620,7 @@ where
                 linker_frameworks: art.linker_frameworks.clone(),
                 linker_libraries: art.linker_libraries.clone(),
                 has_cxx: art.has_cxx,
+                compile_framework_dir: None,
             });
         }
         art
@@ -687,87 +767,39 @@ where
             });
         };
 
-    if let Ok(raw) = fs::read_to_string(&local_meta_path)
-        && let Ok(meta) = serde_json::from_str::<CachedSpmTargetMeta>(&raw)
-        && meta.key == spm_key
-        && verify_spm_out_dir(&out_dir, &meta)
-    {
+    let cache_candidates: [Option<(&Path, bool, bool)>; 3] = [
+        Some((&out_dir, false, false)),
+        Some((&cas_entry, true, false)),
+        global_cas_entry.as_deref().map(|g| (g, true, true)),
+    ];
+    for (cand_dir, is_cas, is_global) in cache_candidates.into_iter().flatten() {
+        let meta_path = if is_cas {
+            cand_dir.join("spm-meta.json")
+        } else {
+            local_meta_path.clone()
+        };
+        let Ok(raw) = fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<CachedSpmTargetMeta>(&raw) else {
+            continue;
+        };
+        if meta.key != spm_key
+            || !verify_spm_out_dir(cand_dir, &meta)
+            || (is_cas && !cas_hit_dir(cand_dir))
+        {
+            continue;
+        }
+        if is_cas {
+            clone_or_copy_entry(cand_dir, &out_dir)?;
+        }
         counters.hit();
         counters.cached_spm.fetch_add(1, Ordering::Relaxed);
         counters.record_target_completed(Some(&spec.name));
         counters.record_diagnostics(&meta.diagnostics);
-        record_spm_swift_breakdown(
-            meta.resource_bundle_name.is_some(),
-            spm_swift_default_kind,
-            None,
-            ActionCacheOutcome::Hit,
-        );
-        let hot_entry = build_local_spm_hot_entry(meta.resource_bundle_name.is_some());
-        let art = spm_artifact_from_dir(
-            &out_dir,
-            cache_dir,
-            &meta,
-            spec,
-            SpmArtifactExtras {
-                macro_plugins: published_macros,
-                xcframeworks: published_xcframeworks,
-                linker_frameworks,
-                linker_libraries,
-                hot_entry,
-            },
-        )?;
-        return Ok(finish_hit(art, &mut publish_opt));
-    }
-
-    if cas_entry.join("spm-meta.json").is_file()
-        && let Ok(raw) = fs::read_to_string(cas_entry.join("spm-meta.json"))
-        && let Ok(meta) = serde_json::from_str::<CachedSpmTargetMeta>(&raw)
-        && meta.key == spm_key
-        && verify_spm_out_dir(&cas_entry, &meta)
-        && cas_hit_dir(&cas_entry)
-    {
-        clone_or_copy_entry(&cas_entry, &out_dir)?;
-        counters.hit();
-        counters.cached_spm.fetch_add(1, Ordering::Relaxed);
-        counters.record_target_completed(Some(&spec.name));
-        counters.record_diagnostics(&meta.diagnostics);
-        record_spm_swift_breakdown(
-            meta.resource_bundle_name.is_some(),
-            spm_swift_default_kind,
-            None,
-            ActionCacheOutcome::Hit,
-        );
-        let hot_entry = build_local_spm_hot_entry(meta.resource_bundle_name.is_some());
-        let art = spm_artifact_from_dir(
-            &out_dir,
-            cache_dir,
-            &meta,
-            spec,
-            SpmArtifactExtras {
-                macro_plugins: published_macros,
-                xcframeworks: published_xcframeworks,
-                linker_frameworks,
-                linker_libraries,
-                hot_entry,
-            },
-        )?;
-        return Ok(finish_hit(art, &mut publish_opt));
-    }
-
-    if let Some(ref g_entry) = global_cas_entry
-        && g_entry.join("spm-meta.json").is_file()
-        && let Ok(raw) = fs::read_to_string(g_entry.join("spm-meta.json"))
-        && let Ok(meta) = serde_json::from_str::<CachedSpmTargetMeta>(&raw)
-        && meta.key == spm_key
-        && verify_spm_out_dir(g_entry, &meta)
-        && cas_hit_dir(g_entry)
-    {
-        clone_or_copy_entry(g_entry, &out_dir)?;
-        counters.hit();
-        counters.cached_spm.fetch_add(1, Ordering::Relaxed);
-        counters.record_target_completed(Some(&spec.name));
-        counters.record_diagnostics(&meta.diagnostics);
-        counters.record_global_use("spm-mod", &spm_key);
+        if is_global {
+            counters.record_global_use("spm-mod", &spm_key);
+        }
         record_spm_swift_breakdown(
             meta.resource_bundle_name.is_some(),
             spm_swift_default_kind,
@@ -864,6 +896,7 @@ where
             linker_frameworks: linker_frameworks.clone(),
             linker_libraries: linker_libraries.clone(),
             has_cxx,
+            compile_framework_dir: None,
         });
     }
 
@@ -926,6 +959,29 @@ where
             prof.c_ms = tc_t.elapsed().as_millis() as u64;
             prof.c_files = c_files.len();
 
+            let mut swift_const_values_files: Vec<PathBuf> = Vec::new();
+            let mut swift_compiled_sources: Vec<PathBuf> = Vec::new();
+            let appintents_protocols_path = if spm_target_uses_appintents(
+                spec,
+                &sorted_sources,
+                &plugin_generated_swift,
+                (!swift_shadow_map.is_empty()).then_some(&swift_shadow_map),
+                stat_cache,
+            ) {
+                if tc.appintents_processor_bin.is_none() {
+                    return Err(crate::unsupported::DirectUnsupportedError::prefixed(format!(
+                        "SwiftPM target '{}' imports AppIntents, but 'appintentsmetadataprocessor' was not found under {}",
+                        spec.module_name,
+                        tc.developer_dir.display()
+                    ))
+                    .into());
+                }
+                let p = out_dir.join("appintents-protocols.json");
+                ensure_appintents_protocols_file(&tc.toolchain_usr_dir, &p)?;
+                Some(p)
+            } else {
+                None
+            };
             let swift_out = if let Some(prep) = prepare_spm_swift_stage(
                 &SpmSwiftTargetInputs {
                     req,
@@ -950,7 +1006,9 @@ where
                 },
                 prof,
             )? {
-                let exec_kind = if use_single_fe_wmo || prep.use_frontend_2pass {
+                let exec_kind = if appintents_protocols_path.is_some() {
+                    ActionKind::SwiftCompileDriver
+                } else if use_single_fe_wmo || prep.use_frontend_2pass {
                     ActionKind::SwiftFrontendEmitModule
                 } else {
                     ActionKind::SwiftCompileDriver
@@ -958,6 +1016,7 @@ where
                 let explicit_pcm_hash = prep.prepared_explicit.as_ref().map(|p| {
                     compute_explicit_args_pcm_hash(&p.frontend_args, p.bridging_pch_path.as_deref())
                 });
+                let uses_appintents_wmo = appintents_protocols_path.is_some();
                 let stage = SpmSwiftStageCtx {
                     req,
                     ctx,
@@ -991,8 +1050,11 @@ where
                     common_args: prep.common_args,
                     base_fe_common_args: &prep.base_fe_common_args,
                     prepared_explicit: prep.prepared_explicit.as_ref(),
+                    appintents_protocols_path,
                 };
-                let sw = if use_single_fe_wmo {
+                let sw = if uses_appintents_wmo {
+                    compile_spm_swift_multi_file_wmo(stage, prof, &mut publish_opt)?
+                } else if use_single_fe_wmo {
                     compile_spm_swift_single_fe_wmo(stage, prof, &mut publish_opt)?
                 } else if prep.use_frontend_2pass {
                     compile_spm_swift_two_pass(stage, prof, &mut publish_opt)?
@@ -1008,6 +1070,8 @@ where
             };
             if let Some(sw) = swift_out {
                 obj_files.extend(sw.obj_files);
+                swift_const_values_files = sw.const_values_files;
+                swift_compiled_sources = sw.compiled_swift_sources;
                 has_swiftmodule = sw.has_swiftmodule;
                 swiftmodule_digest = sw.swiftmodule_digest;
                 swiftmodule_abi_pruned = sw.swiftmodule_abi_pruned;
@@ -1027,6 +1091,7 @@ where
                     linker_frameworks: linker_frameworks.clone(),
                     linker_libraries: linker_libraries.clone(),
                     has_cxx,
+                    compile_framework_dir: None,
                 });
             }
 
@@ -1050,6 +1115,29 @@ where
                 false
             };
             prof.ar_ms = t_ar.elapsed().as_millis() as u64;
+            if has_archive && !swift_const_values_files.is_empty() {
+                extract_static_library_appintents_metadata(
+                    &StaticLibraryAppIntentsSpec {
+                        module_name: &spec.module_name,
+                        min_os,
+                        triple: req.triple,
+                        source_root: None,
+                        compile_cwd: source_root,
+                        swift_sources: &swift_compiled_sources,
+                        const_values_files: &swift_const_values_files,
+                        archive_file: &archive_path,
+                        out_dir: &out_dir,
+                    },
+                    ctx,
+                )?;
+            } else {
+                let stale_meta = out_dir.join("Metadata.appintents");
+                if stale_meta.exists() {
+                    let _ = fs::remove_dir_all(&stale_meta);
+                }
+            }
+            let _ = fs::remove_dir_all(out_dir.join("consts"));
+            let _ = fs::remove_file(out_dir.join("appintents-protocols.json"));
             Ok(())
         })();
 

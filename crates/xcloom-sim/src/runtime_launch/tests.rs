@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 #[cfg(target_os = "macos")]
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]

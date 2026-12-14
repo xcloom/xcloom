@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    ensure_path_confined_to_source_root, PbxDictRef, PbxValue, PbxValueRef, ResolvedPbxTarget,
+};
 use crate::xcconfig::{apply_setting_modifier, expand_with_values, SettingsStack};
 use anyhow::{bail, Result};
 use plist::{Dictionary, Value as PlistValue};
@@ -25,250 +27,157 @@ fn push_base_xcconfig_recording(
     stack.push_xcconfig_file_ignoring_external_optional_includes(xcconfig_path, confine_root)
 }
 
-/// Zero-copy counterpart to [`collect_config_list_names`] operating on a borrowed [`PbxDictRef`].
-pub(crate) fn collect_config_list_names_ref(
-    objects: &PbxDictRef<'_>,
-    config_list_id: &str,
-) -> Vec<String> {
-    let mut names = Vec::new();
-    let Some(clist) = objects.get(config_list_id) else {
-        return names;
-    };
-    let Some(configs) = clist.get_array("buildConfigurations") else {
-        return names;
-    };
-    for v in configs {
-        if let Some(name) = v
-            .as_str()
-            .and_then(|id| objects.get(id))
-            .and_then(|o| o.get_str("name"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !names.iter().any(|existing: &String| existing == name)
-        {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
-/// Zero-copy counterpart to [`resolve_config_list`] operating on a borrowed [`PbxDictRef`].
-pub(crate) fn resolve_config_list_ref(
-    objects: &PbxDictRef<'_>,
-    config_list_id: &str,
-    desired_config: &str,
-    file_paths: &BTreeMap<String, PathBuf>,
-    sync_group_dirs: &BTreeMap<String, PathBuf>,
-    confine_root: &Path,
-    stack: &mut SettingsStack,
-) -> Result<()> {
-    let Some(clist) = objects.get(config_list_id) else {
-        return Ok(());
-    };
-    let Some(configs) = clist.get_array("buildConfigurations") else {
-        return Ok(());
-    };
-    let default_name = clist
-        .get_str("defaultConfigurationName")
-        .unwrap_or("Release");
-
-    let chosen_obj = configs
-        .iter()
-        .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
-        .find(|o| {
-            o.get_str("name")
-                .map(|n| n.eq_ignore_ascii_case(desired_config))
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            configs
-                .iter()
-                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
-                .find(|o| o.get_str("name") == Some(default_name))
-        })
-        .or_else(|| {
-            configs
-                .iter()
-                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
-                .next()
-        });
-
-    let Some(cfg_obj) = chosen_obj else {
-        return Ok(());
-    };
-
-    let base_xcconfig_path = cfg_obj
-        .get_str("baseConfigurationReference")
-        .and_then(|base_ref| file_paths.get(base_ref).cloned())
-        .or_else(|| {
-            let anchor_id = cfg_obj.get_str("baseConfigurationReferenceAnchor")?;
-            let rel_path = cfg_obj
-                .get_str("baseConfigurationReferenceRelativePath")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            let anchor_dir = sync_group_dirs
-                .get(anchor_id)
-                .or_else(|| file_paths.get(anchor_id))?;
-            Some(anchor_dir.join(rel_path))
-        });
-    if let Some(xcconfig_path) = base_xcconfig_path {
-        let cfg_name = cfg_obj.get_str("name").unwrap_or(desired_config);
-        push_base_xcconfig_recording(&xcconfig_path, cfg_name, confine_root, stack)?;
-    }
-
-    let mut raw_bs = BTreeMap::new();
-    if let Some(bs) = cfg_obj
-        .as_dict()
-        .and_then(|d| d.get("buildSettings"))
-        .and_then(|v| v.as_dict())
-    {
-        for (k, v) in bs {
-            match v {
-                PbxValueRef::String(s) => {
-                    raw_bs.insert(k.to_string(), s.as_ref().to_string());
+macro_rules! impl_config_list_resolvers {
+    (
+        collect_vis: $cvis:vis,
+        collect_fn: $collect_fn:ident,
+        resolve_vis: $rvis:vis,
+        resolve_fn: $resolve_fn:ident,
+        objects_ty: $obj_ty:ty,
+        val_enum: $val_enum:ident,
+        bail_missing_xcconfig: $bail_missing:expr
+    ) => {
+        $cvis fn $collect_fn(objects: $obj_ty, config_list_id: &str) -> Vec<String> {
+            let mut names = Vec::new();
+            let Some(clist) = objects.get(config_list_id) else {
+                return names;
+            };
+            let Some(configs) = clist.get_array("buildConfigurations") else {
+                return names;
+            };
+            for v in configs {
+                if let Some(name) = v
+                    .as_str()
+                    .and_then(|id| objects.get(id))
+                    .and_then(|o| o.get_str("name"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !names.iter().any(|existing: &String| existing == name)
+                {
+                    names.push(name.to_string());
                 }
-                PbxValueRef::Array(items) => {
-                    let joined = items
-                        .iter()
-                        .filter_map(|i| i.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    raw_bs.insert(k.to_string(), joined);
-                }
-                _ => {}
             }
+            names
         }
-    }
-    stack.push_settings_map(&raw_bs);
-    Ok(())
-}
 
-/// Collect all declared `XCBuildConfiguration` names from an `XCConfigurationList`, preserving
-/// declaration order and deduplicating.
-pub fn collect_config_list_names(
-    objects: &BTreeMap<String, PbxValue>,
-    config_list_id: &str,
-) -> Vec<String> {
-    let mut names = Vec::new();
-    let Some(clist) = objects.get(config_list_id) else {
-        return names;
-    };
-    let Some(configs) = clist.get_array("buildConfigurations") else {
-        return names;
-    };
-    for v in configs {
-        if let Some(name) = v
-            .as_str()
-            .and_then(|id| objects.get(id))
-            .and_then(|o| o.get_str("name"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !names.iter().any(|existing: &String| existing == name)
-        {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
+        $rvis fn $resolve_fn(
+            objects: $obj_ty,
+            config_list_id: &str,
+            desired_config: &str,
+            file_paths: &BTreeMap<String, PathBuf>,
+            sync_group_dirs: &BTreeMap<String, PathBuf>,
+            confine_root: &Path,
+            stack: &mut SettingsStack,
+        ) -> Result<()> {
+            let Some(clist) = objects.get(config_list_id) else {
+                return Ok(());
+            };
+            let Some(configs) = clist.get_array("buildConfigurations") else {
+                return Ok(());
+            };
+            let default_name = clist
+                .get_str("defaultConfigurationName")
+                .unwrap_or("Release");
 
-pub fn resolve_config_list(
-    objects: &BTreeMap<String, PbxValue>,
-    config_list_id: &str,
-    desired_config: &str,
-    file_paths: &BTreeMap<String, PathBuf>,
-    sync_group_dirs: &BTreeMap<String, PathBuf>,
-    confine_root: &Path,
-    stack: &mut SettingsStack,
-) -> Result<()> {
-    let Some(clist) = objects.get(config_list_id) else {
-        return Ok(());
-    };
-    let Some(configs) = clist.get_array("buildConfigurations") else {
-        return Ok(());
-    };
-    let default_name = clist
-        .get_str("defaultConfigurationName")
-        .unwrap_or("Release");
-
-    let chosen_obj = configs
-        .iter()
-        .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
-        .find(|o| {
-            o.get_str("name")
-                .map(|n| n.eq_ignore_ascii_case(desired_config))
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            configs
+            let chosen_obj = configs
                 .iter()
                 .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
-                .find(|o| o.get_str("name") == Some(default_name))
-        })
-        .or_else(|| {
-            configs
-                .iter()
-                .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
-                .next()
-        });
-
-    let Some(cfg_obj) = chosen_obj else {
-        return Ok(());
-    };
-
-    // Pushes this configuration's assignments (unevaluated) onto `stack`.
-    // Layer A: Optional `baseConfigurationReference` or Xcode 16+ synchronized-group
-    // (`baseConfigurationReferenceAnchor` + `baseConfigurationReferenceRelativePath`) `.xcconfig`
-    // (with `#include`, conditionals, & `$(inherited)`).
-    let base_xcconfig_path = cfg_obj
-        .get_str("baseConfigurationReference")
-        .and_then(|base_ref| file_paths.get(base_ref).cloned())
-        .or_else(|| {
-            let anchor_id = cfg_obj.get_str("baseConfigurationReferenceAnchor")?;
-            let rel_path = cfg_obj
-                .get_str("baseConfigurationReferenceRelativePath")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            let anchor_dir = sync_group_dirs
-                .get(anchor_id)
-                .or_else(|| file_paths.get(anchor_id))?;
-            Some(anchor_dir.join(rel_path))
-        });
-    if let Some(xcconfig_path) = base_xcconfig_path {
-        let cfg_name = cfg_obj.get_str("name").unwrap_or(desired_config);
-        let before = stack.missing_base_xcconfigs().len();
-        push_base_xcconfig_recording(&xcconfig_path, cfg_name, confine_root, stack)?;
-        if let Some(m) = stack.missing_base_xcconfigs().get(before) {
-            bail!("{}", m.format_message());
-        }
-    }
-
-    // Layer B: `XCBuildConfiguration.buildSettings` (supporting conditionals & `$(inherited)` on top of `.xcconfig`)
-    let mut raw_bs = BTreeMap::new();
-    if let Some(bs) = cfg_obj
-        .as_dict()
-        .and_then(|d| d.get("buildSettings"))
-        .and_then(|v| v.as_dict())
-    {
-        for (k, v) in bs {
-            match v {
-                PbxValue::String(s) => {
-                    raw_bs.insert(k.clone(), s.clone());
-                }
-                PbxValue::Array(items) => {
-                    let joined = items
+                .find(|o| {
+                    o.get_str("name")
+                        .map(|n| n.eq_ignore_ascii_case(desired_config))
+                        .unwrap_or(false)
+                })
+                .or_else(|| {
+                    configs
                         .iter()
-                        .filter_map(|i| i.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    raw_bs.insert(k.clone(), joined);
+                        .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+                        .find(|o| o.get_str("name") == Some(default_name))
+                })
+                .or_else(|| {
+                    configs
+                        .iter()
+                        .filter_map(|v| v.as_str().and_then(|id| objects.get(id)))
+                        .next()
+                });
+
+            let Some(cfg_obj) = chosen_obj else {
+                return Ok(());
+            };
+
+            let base_xcconfig_path = cfg_obj
+                .get_str("baseConfigurationReference")
+                .and_then(|base_ref| file_paths.get(base_ref).cloned())
+                .or_else(|| {
+                    let anchor_id = cfg_obj.get_str("baseConfigurationReferenceAnchor")?;
+                    let rel_path = cfg_obj
+                        .get_str("baseConfigurationReferenceRelativePath")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let anchor_dir = sync_group_dirs
+                        .get(anchor_id)
+                        .or_else(|| file_paths.get(anchor_id))?;
+                    Some(anchor_dir.join(rel_path))
+                });
+            if let Some(xcconfig_path) = base_xcconfig_path {
+                let cfg_name = cfg_obj.get_str("name").unwrap_or(desired_config);
+                let before = stack.missing_base_xcconfigs().len();
+                push_base_xcconfig_recording(&xcconfig_path, cfg_name, confine_root, stack)?;
+                if $bail_missing
+                    && let Some(m) = stack.missing_base_xcconfigs().get(before)
+                {
+                    bail!("{}", m.format_message());
                 }
-                _ => {}
             }
+
+            let mut raw_bs = BTreeMap::new();
+            if let Some(bs) = cfg_obj
+                .as_dict()
+                .and_then(|d| d.get("buildSettings"))
+                .and_then(|v| v.as_dict())
+            {
+                for (k, v) in bs {
+                    match v {
+                        $val_enum::String(s) => {
+                            let s: &str = s.as_ref();
+                            raw_bs.insert(k.to_string(), s.to_string());
+                        }
+                        $val_enum::Array(items) => {
+                            let joined = items
+                                .iter()
+                                .filter_map(|i| i.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            raw_bs.insert(k.to_string(), joined);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            stack.push_settings_map(&raw_bs);
+            Ok(())
         }
-    }
-    stack.push_settings_map(&raw_bs);
-    Ok(())
+    };
 }
+
+impl_config_list_resolvers!(
+    collect_vis: pub(crate),
+    collect_fn: collect_config_list_names_ref,
+    resolve_vis: pub(crate),
+    resolve_fn: resolve_config_list_ref,
+    objects_ty: &PbxDictRef<'_>,
+    val_enum: PbxValueRef,
+    bail_missing_xcconfig: false
+);
+
+impl_config_list_resolvers!(
+    collect_vis: pub,
+    collect_fn: collect_config_list_names,
+    resolve_vis: pub,
+    resolve_fn: resolve_config_list,
+    objects_ty: &BTreeMap<String, PbxValue>,
+    val_enum: PbxValue,
+    bail_missing_xcconfig: true
+);
 
 pub(crate) fn is_macho_dyld_rpath_token(tok: &str) -> bool {
     let prefix_ok = matches!(tok, "@executable_path" | "@loader_path" | "@rpath")
@@ -577,6 +486,7 @@ pub fn build_resolved_appex_info_plist_with_manifest(
         dict.insert("NSExtension".into(), PlistValue::Dictionary(ns_ext));
     }
     merge_product_info_plist_additions(&mut dict, target, sdk_manifest);
+    elide_empty_info_plist_keys(&mut dict);
     Ok(dict)
 }
 
@@ -605,6 +515,7 @@ pub fn build_resolved_xctest_info_plist_with_manifest(
     dict.remove("UILaunchScreen");
     dict.remove("UIApplicationSceneManifest");
     merge_product_info_plist_additions(&mut dict, target, sdk_manifest);
+    elide_empty_info_plist_keys(&mut dict);
     Ok(dict)
 }
 
@@ -627,6 +538,40 @@ pub fn build_resolved_app_info_plist(
     )
 }
 
+/// Resolve the exact `MinimumOSVersion` / `LSMinimumSystemVersion` string Xcode 27.2 writes into
+/// `Info.plist`: when the target's `<PLATFORM>_DEPLOYMENT_TARGET` build setting evaluates to a
+/// valid semantic version equal to `min_ios` (e.g. `"18"` vs `"18.0"` or `"18.0.0"` vs `"18.0"`),
+/// Xcode preserves the author's string verbatim instead of re-formatting it to `major.minor`.
+fn resolve_info_plist_deployment_target<'a>(
+    target: &ResolvedPbxTarget,
+    platform_name: &str,
+    min_ios: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    let Some(platform) = xcloom_core::config::ApplePlatform::from_sdk_platform_name(platform_name)
+    else {
+        return std::borrow::Cow::Borrowed(min_ios);
+    };
+    let Some(raw) = target
+        .build_settings
+        .get(platform.deployment_target_setting())
+    else {
+        return std::borrow::Cow::Borrowed(min_ios);
+    };
+    let expanded = substitute_build_variables(raw, &target.build_settings);
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() || trimmed == min_ios {
+        return std::borrow::Cow::Borrowed(min_ios);
+    }
+    if let (Ok(raw_ver), Ok(norm_ver)) = (
+        xcloom_core::toolchain::SemanticVersion::parse(trimmed),
+        xcloom_core::toolchain::SemanticVersion::parse(min_ios),
+    ) && raw_ver == norm_ver
+    {
+        return std::borrow::Cow::Owned(trimmed.to_string());
+    }
+    std::borrow::Cow::Borrowed(min_ios)
+}
+
 pub fn build_resolved_app_info_plist_with_manifest(
     target: &ResolvedPbxTarget,
     bundle_id: &str,
@@ -636,6 +581,10 @@ pub fn build_resolved_app_info_plist_with_manifest(
     sdk_ver: &str,
     sdk_manifest: Option<&SdkManifest>,
 ) -> Result<Dictionary> {
+    let platform_name_for_dt = sdk_manifest
+        .map(|m| m.platform.as_str())
+        .unwrap_or("iphoneos");
+    let plist_min_os = resolve_info_plist_deployment_target(target, platform_name_for_dt, min_ios);
     let mut vars = target.build_settings.clone();
     vars.insert("PRODUCT_BUNDLE_IDENTIFIER".into(), bundle_id.to_string());
     vars.insert("MARKETING_VERSION".into(), short_version.to_string());
@@ -643,7 +592,10 @@ pub fn build_resolved_app_info_plist_with_manifest(
     vars.insert("EXECUTABLE_NAME".into(), target.product_name.clone());
     vars.insert("PRODUCT_NAME".into(), target.product_name.clone());
     vars.insert("PRODUCT_MODULE_NAME".into(), target.module_name.clone());
-    vars.insert("IPHONEOS_DEPLOYMENT_TARGET".into(), min_ios.to_string());
+    vars.insert(
+        "IPHONEOS_DEPLOYMENT_TARGET".into(),
+        plist_min_os.to_string(),
+    );
     if !vars.contains_key("AppIdentifierPrefix")
         && let Some(team) = vars
             .get("DEVELOPMENT_TEAM")
@@ -653,6 +605,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
         vars.insert("AppIdentifierPrefix".into(), format!("{team}."));
     }
 
+    let has_source_plist = target.infoplist_file.as_ref().is_some_and(|p| p.is_file());
     let mut dict = if let Some(ref plist_path) = target.infoplist_file {
         if plist_path.is_file() {
             let (raw_dict, _) = read_plist_preserving_format(plist_path)?;
@@ -681,7 +634,8 @@ pub fn build_resolved_app_info_plist_with_manifest(
                 continue;
             };
             let expanded = substitute_build_variables(v, &vars);
-            if rest == "UILaunchScreen_Generation" && expanded.eq_ignore_ascii_case("YES") {
+            let expanded_trimmed = expanded.trim();
+            if rest == "UILaunchScreen_Generation" && expanded_trimmed.eq_ignore_ascii_case("YES") {
                 if !dict.contains_key("UILaunchScreen") {
                     dict.insert(
                         "UILaunchScreen".into(),
@@ -689,7 +643,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
                     );
                 }
             } else if rest == "UIApplicationSceneManifest_Generation"
-                && expanded.eq_ignore_ascii_case("YES")
+                && expanded_trimmed.eq_ignore_ascii_case("YES")
             {
                 if !dict.contains_key("UIApplicationSceneManifest") {
                     // Xcode 27 (SDK 27) generates `{UIApplicationSupportsMultipleScenes = YES;
@@ -737,12 +691,14 @@ pub fn build_resolved_app_info_plist_with_manifest(
                 if !arr.is_empty() {
                     dict.insert(plist_key.to_string(), PlistValue::Array(arr));
                 }
-            } else if expanded.eq_ignore_ascii_case("YES") || expanded.eq_ignore_ascii_case("NO") {
+            } else if expanded_trimmed.eq_ignore_ascii_case("YES")
+                || expanded_trimmed.eq_ignore_ascii_case("NO")
+            {
                 dict.insert(
                     rest.to_string(),
-                    PlistValue::Boolean(expanded.eq_ignore_ascii_case("YES")),
+                    PlistValue::Boolean(expanded_trimmed.eq_ignore_ascii_case("YES")),
                 );
-            } else if !expanded.is_empty() {
+            } else if !rest.ends_with("_Generation") {
                 dict.insert(rest.to_string(), PlistValue::String(expanded));
             }
         }
@@ -784,17 +740,39 @@ pub fn build_resolved_app_info_plist_with_manifest(
         "CFBundlePackageType".into(),
         PlistValue::String("APPL".into()),
     );
-    // An unset MARKETING_VERSION keeps whatever the Info.plist itself says (Xcode adds none).
-    if !short_version.is_empty() {
+    // When `GENERATE_INFOPLIST_FILE = YES`, Xcode synthesizes `CFBundleShortVersionString =
+    // $(MARKETING_VERSION)` and `CFBundleVersion = $(CURRENT_PROJECT_VERSION)` on top of any
+    // source `INFOPLIST_FILE` (and subsequently elides them if empty). Otherwise (including XcodeGen
+    // `info.properties` synthesis where `GENERATE_INFOPLIST_FILE` is not `YES`), explicit version
+    // keys in a source `Info.plist` or `info.properties` are preserved verbatim, and defaults are
+    // only filled when no source plist exists and the key is not already present.
+    let explicit_generate_infoplist = target
+        .build_settings
+        .get("GENERATE_INFOPLIST_FILE")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("YES"));
+    if explicit_generate_infoplist {
         dict.insert(
             "CFBundleShortVersionString".into(),
             PlistValue::String(short_version.to_string()),
         );
+        dict.insert(
+            "CFBundleVersion".into(),
+            PlistValue::String(build_number.to_string()),
+        );
+    } else if !has_source_plist {
+        if !dict.contains_key("CFBundleShortVersionString") && !short_version.is_empty() {
+            dict.insert(
+                "CFBundleShortVersionString".into(),
+                PlistValue::String(short_version.to_string()),
+            );
+        }
+        if !dict.contains_key("CFBundleVersion") && !build_number.is_empty() {
+            dict.insert(
+                "CFBundleVersion".into(),
+                PlistValue::String(build_number.to_string()),
+            );
+        }
     }
-    dict.insert(
-        "CFBundleVersion".into(),
-        PlistValue::String(build_number.to_string()),
-    );
 
     // Inject canonical Apple `DT*` + `MinimumOSVersion` entries from `SdkManifest`!
     let fallback_manifest: SdkManifest;
@@ -812,7 +790,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
             &fallback_manifest
         }
     };
-    for (dt_key, dt_val) in effective_manifest.dt_info_plist_entries(min_ios) {
+    for (dt_key, dt_val) in effective_manifest.dt_info_plist_entries(&plist_min_os) {
         dict.insert(dt_key, PlistValue::String(dt_val));
     }
     // A generated Info.plist (`GENERATE_INFOPLIST_FILE = YES`) for an iOS or tvOS application
@@ -895,7 +873,7 @@ pub fn build_resolved_app_info_plist_with_manifest(
         dict.remove("LSRequiresIPhoneOS");
         dict.insert(
             "LSMinimumSystemVersion".into(),
-            PlistValue::String(min_ios.to_string()),
+            PlistValue::String(plist_min_os.to_string()),
         );
     }
 
@@ -963,7 +941,70 @@ pub fn build_resolved_app_info_plist_with_manifest(
     }
 
     merge_product_info_plist_additions(&mut dict, target, sdk_manifest);
+    elide_empty_info_plist_keys(&mut dict);
     Ok(dict)
+}
+
+/// Exact set of `Info.plist` keys that Xcode's `InfoPlistProcessorTaskAction` elides recursively
+/// whenever their value is an empty string (`""`), disassembled from Xcode 27.2's
+/// `SWBTaskExecution.InfoPlistProcessorTaskAction.performTaskAction` call to
+/// `PropertyListItem.byElidingRecursivelyEmptyStringValuesInDictionaries(_:)`.
+pub const INFOPLIST_ELIDE_IF_EMPTY_KEYS: &[&str] = &[
+    "CFBundleDevelopmentRegion",
+    "CFBundleExecutable",
+    "CFBundleGetInfoString",
+    "CFBundleIconFile",
+    "CFBundleIdentifier",
+    "CFBundleName",
+    "CFBundlePackageType",
+    "CFBundleResourceSpecification",
+    "CFBundleShortVersionString",
+    "CFBundleSignature",
+    "CFBundleTypeIconFile",
+    "CFBundleTypeRole",
+    "CFBundleVersion",
+    "NSDocumentClass",
+    "NSHelpFile",
+    "NSHumanReadableCopyright",
+    "NSMainNibFile",
+    "NSPrincipalClass",
+    "NSStickerSharingLevel",
+    "BuildMachineOSBuild",
+    "DTSwiftPlaygroundsBuild",
+    "DTSwiftPlaygroundsVersion",
+    "DTXcode",
+    "DTXcodeBuild",
+];
+
+fn elide_empty_info_plist_value(val: &mut PlistValue) {
+    match val {
+        PlistValue::Dictionary(dict) => elide_empty_info_plist_keys(dict),
+        PlistValue::Array(items) => {
+            for item in items {
+                elide_empty_info_plist_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively remove entries whose key is in [`INFOPLIST_ELIDE_IF_EMPTY_KEYS`] and whose value
+/// is an empty string (`""`), matching Xcode 27.2's `ProcessInfoPlistFile` behavior.
+pub fn elide_empty_info_plist_keys(dict: &mut Dictionary) {
+    let to_remove: Vec<String> = dict
+        .iter()
+        .filter(|(k, v)| {
+            INFOPLIST_ELIDE_IF_EMPTY_KEYS.contains(&k.as_str())
+                && matches!(v, PlistValue::String(s) if s.is_empty())
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in to_remove {
+        dict.remove(&k);
+    }
+    for (_, v) in dict.iter_mut() {
+        elide_empty_info_plist_value(v);
+    }
 }
 
 pub(super) fn render_and_load_entitlements(

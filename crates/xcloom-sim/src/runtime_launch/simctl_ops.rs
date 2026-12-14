@@ -3,18 +3,16 @@
 #[cfg(target_os = "macos")]
 use super::launch::run_cancellable_pgid_command;
 use super::launch_env::validate_bundle_id;
-#[cfg(target_os = "macos")]
-use super::XCRUN_BIN;
 use crate::udid::validate_explicit_sim_udid;
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{bail, Result};
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(target_os = "macos")]
+use xcloom_core::simctl_runner::SimctlCommand;
 
 /// Deliver a real APNs JSON payload to a running app on an explicit simulator UUID via
 /// `xcrun simctl push <udid> <bundle_id> <payload_path>` inside a cancellable process group.
@@ -35,9 +33,7 @@ pub fn simctl_push_apns_cancellable(
         bail!("APNs payload file not found: {}", payload_path.display());
     }
 
-    let mut cmd = Command::new(XCRUN_BIN);
-    cmd.args(["simctl", "push", udid, bundle_id])
-        .arg(payload_path);
+    let cmd = SimctlCommand::push(udid, bundle_id, payload_path).to_command();
 
     let out = run_cancellable_pgid_command(cmd, timeout, cancel, None, None, || {}, || {})?;
     if let Some(reason) = out.cancelled_reason {
@@ -95,8 +91,7 @@ pub fn simctl_location_set_cancellable(
     }
 
     let coords = format!("{lat:.6},{lon:.6}");
-    let mut cmd = Command::new(XCRUN_BIN);
-    cmd.args(["simctl", "location", udid, "set", &coords]);
+    let cmd = SimctlCommand::location_set(udid, &coords).to_command();
 
     let out = run_cancellable_pgid_command(cmd, timeout, cancel, None, None, || {}, || {})?;
     if let Some(reason) = out.cancelled_reason {
@@ -142,8 +137,7 @@ pub fn simctl_location_set_cancellable(
 #[cfg(target_os = "macos")]
 pub fn simctl_location_clear(udid: &str) -> Result<()> {
     let udid = validate_explicit_sim_udid(udid)?;
-    let out = Command::new(XCRUN_BIN)
-        .args(["simctl", "location", udid, "clear"])
+    let out = SimctlCommand::location_clear(udid)
         .output()
         .with_context(|| format!("running xcrun simctl location {udid} clear"))?;
     if !out.status.success() {
@@ -197,11 +191,11 @@ pub fn simctl_privacy_cancellable(
         bail!("simctl privacy timeout must be greater than zero");
     }
 
-    let mut cmd = Command::new(XCRUN_BIN);
-    cmd.args(["simctl", "privacy", udid, &action_norm, &service_norm]);
+    let mut simctl = SimctlCommand::privacy(udid, &action_norm, &service_norm);
     if let Some(bid) = validated_bundle {
-        cmd.arg(bid);
+        simctl.arg(bid);
     }
+    let cmd = simctl.to_command();
 
     let target_desc = validated_bundle.unwrap_or("<all>");
     let out = run_cancellable_pgid_command(cmd, timeout, cancel, None, None, || {}, || {})?;

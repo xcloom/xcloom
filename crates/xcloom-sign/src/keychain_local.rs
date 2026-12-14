@@ -22,14 +22,13 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 use xcloom_core::config::home_dir;
 use xcloom_core::macho::extract_macho_superblob_metadata;
 use xcloom_core::plist_ext::read_plist_preserving_format;
+use xcloom_core::process_guard::{output_within, CommandTimedOut};
 
 /// Default bounded timeout for read-only `/usr/bin/security` queries.
 pub const DEFAULT_SECURITY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -170,69 +169,14 @@ pub fn is_macos_default_keychain_locked() -> bool {
     }
 }
 
-/// Execute an external command with `stdin(Stdio::null())` and a bounded wall-clock timeout so
-/// locked Keychain prompts or hung Apple security tools never stall an agent or build indefinitely.
-pub fn run_command_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-    label: &str,
-) -> Result<Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| format!("spawning `{label}`"))?;
-
-    let mut child_stdout = child.stdout.take();
-    let mut child_stderr = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut out) = child_stdout {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut err) = child_stderr {
-            let _ = err.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    bail!(
-                        "`{label}` timed out after {}s (macOS Keychain may be locked or waiting for UI approval; unlock it or run `xcloom sign import-keychain`)",
-                        timeout.as_secs().max(1)
-                    );
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(err).with_context(|| format!("waiting for `{label}`"));
-            }
-        }
-    };
-
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+// Archive staging can seal an app ad hoc before applying its final signing material.
+// Only the explicit ad hoc identity avoids the login keychain preflight.
+fn is_adhoc_codesign(args: &[&OsStr]) -> bool {
+    args.starts_with(&[OsStr::new("--force"), OsStr::new("--sign"), OsStr::new("-")])
+        && !args[3..].iter().any(|arg| {
+            let bytes = arg.as_encoded_bytes();
+            bytes.starts_with(b"--sign") || bytes.starts_with(b"-s")
+        })
 }
 
 /// Run `/usr/bin/codesign` with a bounded timeout and locked-Keychain detection.
@@ -240,14 +184,22 @@ pub fn run_codesign_bounded(args: &[&OsStr], timeout: Duration) -> Result<Output
     if !Path::new("/usr/bin/codesign").is_file() {
         bail!("/usr/bin/codesign not found on this host");
     }
-    if is_macos_default_keychain_locked() {
+    if !is_adhoc_codesign(args) && is_macos_default_keychain_locked() {
         bail!(
             "macOS login Keychain is locked (errSecInteractionNotAllowed); unlock it with `security unlock-keychain ~/Library/Keychains/login.keychain-db` or cache signing credentials with `xcloom sign import-keychain`"
         );
     }
     let mut cmd = Command::new("/usr/bin/codesign");
     cmd.args(args);
-    let out = run_command_with_timeout(&mut cmd, timeout, "/usr/bin/codesign")?;
+    let out = output_within(cmd, timeout, true, "/usr/bin/codesign").map_err(|err| {
+        if CommandTimedOut::find(&err).is_some() {
+            err.context(
+                "macOS Keychain may be locked or waiting for UI approval; unlock it or run `xcloom sign import-keychain`",
+            )
+        } else {
+            err
+        }
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if let Some(kc_hint) = classify_codesign_keychain_error(&stderr) {
@@ -765,9 +717,10 @@ pub fn probe_macos_keychain_codesigning_identities() -> Vec<LocalKeychainIdentit
     {
         let mut find_cmd = Command::new("/usr/bin/security");
         find_cmd.args(["find-identity", "-v", "-p", "codesigning"]);
-        let Ok(out) = run_command_with_timeout(
-            &mut find_cmd,
+        let Ok(out) = output_within(
+            find_cmd,
             DEFAULT_SECURITY_TIMEOUT,
+            true,
             "security find-identity",
         ) else {
             return Vec::new();
@@ -782,9 +735,10 @@ pub fn probe_macos_keychain_codesigning_identities() -> Vec<LocalKeychainIdentit
         }
         let mut cert_cmd = Command::new("/usr/bin/security");
         cert_cmd.args(["find-certificate", "-a", "-p"]);
-        if let Ok(cert_out) = run_command_with_timeout(
-            &mut cert_cmd,
+        if let Ok(cert_out) = output_within(
+            cert_cmd,
             DEFAULT_SECURITY_TIMEOUT,
+            true,
             "security find-certificate",
         ) && cert_out.status.success()
             && !cert_out.stdout.is_empty()
@@ -1484,5 +1438,5 @@ pub fn sign_macho_file_with_macos_codesign(_binary_path: &Path, _identity_ref: &
 }
 
 #[cfg(test)]
-#[path = "keychain_local_test.rs"]
+#[path = "keychain_local_tests.rs"]
 mod tests;

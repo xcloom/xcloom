@@ -1,5 +1,5 @@
 use super::*;
-use crate::hot_reload::StoredLayoutCheck;
+use crate::hot_reload::{HotPatchCompileResult, StoredLayoutCheck};
 use tempfile::TempDir;
 
 #[test]
@@ -394,7 +394,7 @@ fn finish_hot_patch_preserves_direct_binary_layout_check_over_precompile_cst() {
         compile_engine: Some("direct_hot".into()),
     };
     let out = ws
-        .finish_hot_patch_locked(prepared_body, compile_res, DiffStat::default())
+        .finish_hot_patch(prepared_body, compile_res, DiffStat::default())
         .unwrap();
     let out_chk = out.layout_check.as_ref().expect("merged layout_check");
     assert!(out_chk.requires_full_rebuild);
@@ -433,7 +433,7 @@ fn finish_hot_patch_preserves_direct_binary_layout_check_over_precompile_cst() {
         compile_engine: Some("direct_hot".into()),
     };
     let out_ok = ws
-        .finish_hot_patch_locked(prepared_cst_flag, direct_ok, DiffStat::default())
+        .finish_hot_patch(prepared_cst_flag, direct_ok, DiffStat::default())
         .unwrap();
     assert!(!out_ok.layout_check.as_ref().unwrap().requires_full_rebuild);
     assert_eq!(ws.get_node("root").unwrap().status, "patched");
@@ -468,7 +468,7 @@ fn finish_hot_patch_preserves_direct_binary_layout_check_over_precompile_cst() {
         compile_engine: None,
     };
     let out_fb = ws
-        .finish_hot_patch_locked(prepared_fallback, standalone_res, DiffStat::default())
+        .finish_hot_patch(prepared_fallback, standalone_res, DiffStat::default())
         .unwrap();
     assert!(out_fb.layout_check.as_ref().unwrap().requires_full_rebuild);
     assert_eq!(ws.get_node("root").unwrap().status, "full_rebuild_required");

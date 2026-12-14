@@ -978,5 +978,5 @@ pub use install_page::{
 };
 
 #[cfg(test)]
-#[path = "ota_test.rs"]
+#[path = "ota_tests.rs"]
 mod tests;

@@ -1666,3 +1666,93 @@ pub fn extract_macho_entitlements_section(path: &Path) -> Result<Option<plist::D
 
     Ok(first.flatten())
 }
+
+/// Parsed Mach-O 32-bit or 64-bit thin slice header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachoHeaderInfo {
+    pub is_64: bool,
+    pub big_endian: bool,
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub filetype: u32,
+    pub ncmds: u32,
+    pub sizeofcmds: u32,
+    pub flags: u32,
+    pub header_size: usize,
+}
+
+/// One bounds-checked load command entry inside a thin Mach-O slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachoLoadCommand<'a> {
+    pub offset: usize,
+    pub cmd: u32,
+    pub cmdsize: usize,
+    pub data: &'a [u8],
+}
+
+/// Parse and bounds-check the header of a single thin Mach-O slice.
+pub fn parse_macho_header(slice: &[u8]) -> Result<MachoHeaderInfo> {
+    if slice.len() < 4 {
+        bail!("Mach-O slice truncated ({} bytes)", slice.len());
+    }
+    let magic_be = u32::from_be_bytes(slice[0..4].try_into().unwrap());
+    let Some((is_64, big_endian)) = is_thin_macho_magic(magic_be) else {
+        bail!("unsupported Mach-O magic {magic_be:#010x}");
+    };
+    let header_size = if is_64 { 32 } else { 28 };
+    if slice.len() < header_size {
+        bail!("Mach-O header truncated ({} < {header_size})", slice.len());
+    }
+    let cputype = read_u32(slice, 4, big_endian)?;
+    let cpusubtype = read_u32(slice, 8, big_endian)?;
+    let filetype = read_u32(slice, 12, big_endian)?;
+    let ncmds = read_u32(slice, 16, big_endian)?;
+    let sizeofcmds = read_u32(slice, 20, big_endian)?;
+    let flags = read_u32(slice, 24, big_endian)?;
+    let cmds_end = header_size
+        .checked_add(sizeofcmds as usize)
+        .filter(|&end| end <= slice.len())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Mach-O load commands truncated (sizeofcmds={sizeofcmds})")
+        })?;
+    let _ = cmds_end;
+    Ok(MachoHeaderInfo {
+        is_64,
+        big_endian,
+        cputype,
+        cpusubtype,
+        filetype,
+        ncmds,
+        sizeofcmds,
+        flags,
+        header_size,
+    })
+}
+
+/// Parse a thin Mach-O header and all bounds-checked load commands in one canonical pass.
+pub fn parse_macho_load_commands(
+    slice: &[u8],
+) -> Result<(MachoHeaderInfo, Vec<MachoLoadCommand<'_>>)> {
+    let hdr = parse_macho_header(slice)?;
+    let cmds_end = hdr.header_size + hdr.sizeofcmds as usize;
+    let mut cmds = Vec::with_capacity((hdr.ncmds as usize).min(256));
+    let mut off = hdr.header_size;
+    for _ in 0..hdr.ncmds {
+        if off + 8 > cmds_end {
+            bail!("Mach-O load command table truncated at offset {off}");
+        }
+        let cmd = read_u32(slice, off, hdr.big_endian)?;
+        let cmdsize = read_u32(slice, off + 4, hdr.big_endian)? as usize;
+        if cmdsize < 8 || off.checked_add(cmdsize).is_none_or(|end| end > cmds_end) {
+            bail!("invalid Mach-O load command size {cmdsize} at offset {off}");
+        }
+        cmds.push(MachoLoadCommand {
+            offset: off,
+            cmd,
+            cmdsize,
+            data: &slice[off..off + cmdsize],
+        });
+        off += cmdsize;
+    }
+    Ok((hdr, cmds))
+}

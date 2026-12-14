@@ -111,6 +111,28 @@ fn core_listing_is_a_shortened_subset_of_the_full_listing() {
     }
 }
 
+#[test]
+fn core_clients_can_discover_isolated_retries_and_still_send_flake_options() {
+    let core = mcp_tools_for_profile(McpProfile::Core);
+    let test = core
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "xcloom_test")
+        .unwrap();
+    let props = &test["inputSchema"]["properties"];
+    assert_eq!(props["work_dir"]["type"], "string");
+    assert_eq!(props["only_failed"]["type"], "boolean");
+
+    let args = json!({"work_dir": "job-a", "only_failed": true, "retry_flakes": 1});
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "xcloom_test", "arguments": args}});
+    match classify_message(&msg, &mcp_tools_schema(), McpProfile::Core) {
+        Incoming::Call { args: got, .. } => assert_eq!(got, args),
+        other => panic!("expected a test retry, got {other:?}"),
+    }
+}
+
 /// A value of the type `prop` declares, so argument validation accepts it.
 fn sample_value(prop: &Value) -> Value {
     if let Some(first) = prop["enum"].as_array().and_then(|e| e.first()) {

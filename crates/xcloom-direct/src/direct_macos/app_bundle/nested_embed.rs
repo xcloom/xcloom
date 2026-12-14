@@ -3,8 +3,22 @@
 //! digest keys and on-disk paths, pruning of entries a later build no longer embeds, and the
 //! conflict check against the target's own resources.
 
-use super::*;
+use super::super::link::linked_output_is_executable;
+use super::{
+    atomic_commit_file_to_cas, cas_hit_file, clone_or_copy_entry, collect_dir_files_sorted,
+    collect_transitive_built_dep_ids_for_embed, ensure_tree_owner_writable, fs,
+    macos_direct_target_arch, parse_os_version_strict, resolve_appex_embed_subdir_for_platform,
+    run_direct_tool_ctx, set_exec_permissions, stage_dynamic_xcframework_into_app,
+    stage_static_xcframework_stub_into_app, staged_dynamic_xcframework_digest,
+    target_merges_frameworks, AppBundleAssembleSpec, AppBundleLayout, ApplePlatform, BTreeMap,
+    BTreeSet, BuiltDirectSpmTarget, BuiltWatchCompanion, BundleIncrementalState, Dictionary,
+    DirectBuildCtx, HashSet, MacosDirectToolchain, Path, PathBuf, PublishMeta, ResolvedPbxTarget,
+    ResolvedXcFrameworkSlice, Sha256, XcFrameworkLinkage, NEXT_STAGE_SEQ,
+};
 use anyhow::Context;
+use anyhow::Result;
+use rayon::prelude::*;
+use sha2::Digest;
 
 pub(in crate::direct_macos) struct EmbeddedNestedOut {
     pub(in crate::direct_macos) ent_map: BTreeMap<PathBuf, Dictionary>,
@@ -15,6 +29,10 @@ pub(in crate::direct_macos) struct EmbeddedNestedOut {
     pub(in crate::direct_macos) unsigned_nested_items: Vec<PathBuf>,
     pub(in crate::direct_macos) staged_dynamic_xcf: bool,
     pub(in crate::direct_macos) spm_bundle_dsts: Vec<PathBuf>,
+    /// Exact paths of SwiftPM resource `.bundle`s embedded inside promoted SwiftPM product
+    /// frameworks that must be independently codesigned (passed explicitly to `xcloom-sign` via
+    /// `NestedFrameworkResourceBundlePolicy::SignListedBundles`).
+    pub(in crate::direct_macos) nested_signed_resource_bundles: BTreeSet<PathBuf>,
 }
 
 pub(in crate::direct_macos) fn embedded_bundle_disk_path(
@@ -41,8 +59,8 @@ pub(in crate::direct_macos) fn embedded_bundle_disk_path(
         };
         return is_single_rel(rest).then(|| fw_dir.join(rest));
     }
-    if let Some(rest) = key.strip_prefix(super::copy_files_embed::KEY_PREFIX) {
-        return super::copy_files_embed::disk_path(app_dir, rest);
+    if let Some(rest) = key.strip_prefix(super::super::copy_files_embed::KEY_PREFIX) {
+        return super::super::copy_files_embed::disk_path(app_dir, rest);
     }
     if let Some(rest) = key.strip_prefix("XCFrameworkBundles/") {
         return is_single_rel(rest).then(|| res_dest_dir.join(rest));
@@ -192,6 +210,280 @@ struct NestedEmbedItemOut {
     entitlements: Vec<(PathBuf, Dictionary)>,
 }
 
+fn fw_code_signature_present(fw_dst: &Path) -> bool {
+    fw_dst.join("_CodeSignature/CodeResources").is_file()
+        || fw_dst
+            .join("Versions/Current/_CodeSignature/CodeResources")
+            .is_file()
+}
+
+fn embedded_digest_matches(
+    prev_bstate: &BundleIncrementalState,
+    key_name: &str,
+    expected: &str,
+) -> bool {
+    prev_bstate
+        .embedded_digests
+        .get(key_name)
+        .map(String::as_str)
+        == Some(expected)
+}
+
+fn execute_nested_embed_job(
+    job: &NestedEmbedJob<'_>,
+    spec: &AppBundleAssembleSpec<'_>,
+    layout: &AppBundleLayout,
+    target_arch: &str,
+) -> Result<NestedEmbedItemOut> {
+    let prev_bstate = spec.prev_bstate;
+    let mut out = NestedEmbedItemOut::default();
+    match job {
+        NestedEmbedJob::Framework {
+            src,
+            dst,
+            key_name,
+            digest,
+            merge_remove,
+            remove_headers,
+        } => {
+            if *merge_remove {
+                if dst.exists() {
+                    let _ = fs::remove_dir_all(dst);
+                    out.nested_changed = true;
+                }
+            } else {
+                let effective = if *remove_headers {
+                    format!("{digest}:headers-removed")
+                } else {
+                    digest.as_ref().to_string()
+                };
+                if !embedded_digest_matches(prev_bstate, key_name, &effective) || !dst.is_dir() {
+                    if dst.exists() {
+                        fs::remove_dir_all(dst)?;
+                    }
+                    clone_or_copy_entry(src, dst)?;
+                    if *remove_headers {
+                        super::super::copy_files_embed::remove_copied_framework_headers(dst)?;
+                    }
+                    out.nested_changed = true;
+                    out.unsigned_nested_item = Some(dst.clone());
+                }
+                out.embedded_digest = Some((key_name.clone(), effective));
+            }
+        }
+        NestedEmbedJob::DepResourceBundle {
+            src,
+            dst,
+            key_name,
+            digest,
+        }
+        | NestedEmbedJob::SpmResourceBundle {
+            src,
+            dst,
+            key_name,
+            digest,
+        } => {
+            if !embedded_digest_matches(prev_bstate, key_name, digest) || !dst.is_dir() {
+                clone_or_copy_entry(src, dst)?;
+                ensure_tree_owner_writable(dst);
+                out.nested_changed = true;
+                out.unsigned_nested_item = Some(dst.clone());
+            }
+            out.spm_bundle_dst = Some(dst.clone());
+            out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
+        }
+        NestedEmbedJob::Appex {
+            src,
+            dst,
+            stale_alt,
+            key_name,
+            product_name,
+            digest,
+            pre_signed,
+            entitlements,
+        } => {
+            if stale_alt.exists() {
+                let _ = fs::remove_dir_all(stale_alt);
+                out.nested_changed = true;
+            }
+            let exec_present = linked_output_is_executable(&dst.join(product_name))
+                || linked_output_is_executable(&dst.join("Contents/MacOS").join(product_name));
+            if !embedded_digest_matches(prev_bstate, key_name, digest)
+                || !dst.is_dir()
+                || !exec_present
+            {
+                if dst.exists() {
+                    let _ = fs::remove_dir_all(dst);
+                }
+                clone_or_copy_entry(src, dst)?;
+                out.nested_changed = true;
+            }
+            if *pre_signed
+                && (dst.join("_CodeSignature/CodeResources").is_file()
+                    || dst.join("Contents/_CodeSignature/CodeResources").is_file())
+            {
+                out.presigned_appex_path = Some(dst.clone());
+            } else {
+                out.appex_not_presigned = true;
+                out.unsigned_nested_item = Some(dst.clone());
+            }
+            out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
+            if let Some(ent) = entitlements {
+                out.entitlements.push((dst.clone(), (*ent).clone()));
+            }
+        }
+        NestedEmbedJob::DynLib {
+            src,
+            dst,
+            key_name,
+            digest,
+            merge_remove,
+        } => {
+            if *merge_remove {
+                if dst.exists() {
+                    let _ = fs::remove_file(dst);
+                    out.nested_changed = true;
+                }
+            } else {
+                if !embedded_digest_matches(prev_bstate, key_name, digest) || !dst.is_file() {
+                    clone_or_copy_entry(src, dst)?;
+                    out.nested_changed = true;
+                    out.unsigned_nested_item = Some(dst.clone());
+                }
+                out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
+            }
+        }
+        NestedEmbedJob::DynXcf {
+            xcf,
+            fw_dst,
+            key_name,
+        } => {
+            let xcf_digest =
+                staged_dynamic_xcframework_digest(xcf, target_arch, spec.app_cas_ctx.stat_cache)?;
+            let sig_ok = !spec.opts.code_sign || fw_code_signature_present(fw_dst);
+            if !embedded_digest_matches(prev_bstate, key_name, &xcf_digest)
+                || !fw_dst.is_dir()
+                || !sig_ok
+            {
+                stage_dynamic_xcframework_into_app(xcf, &layout.contents_root, target_arch)?;
+                out.nested_changed = true;
+                out.staged_dynamic_xcf = true;
+            }
+            out.embedded_digest = Some((key_name.clone(), xcf_digest));
+        }
+        NestedEmbedJob::StaticXcfStub {
+            xcf,
+            fw_dst,
+            fw_stem,
+            key_name,
+        } => {
+            let stub_triple = codeless_framework_stub_triple(&xcf.library_path, spec.triple);
+            let (stub_key, stub_bin) =
+                compile_codeless_framework_stub_cached(fw_stem, &stub_triple, spec.app_cas_ctx)?;
+            let base_digest =
+                staged_dynamic_xcframework_digest(xcf, target_arch, spec.app_cas_ctx.stat_cache)?;
+            let xcf_digest = format!("{base_digest}:static-stub:{stub_key}");
+            let sig_ok = !spec.opts.code_sign || fw_code_signature_present(fw_dst);
+            if !embedded_digest_matches(prev_bstate, key_name, &xcf_digest)
+                || !fw_dst.is_dir()
+                || !sig_ok
+            {
+                stage_static_xcframework_stub_into_app(xcf, &layout.contents_root, &stub_bin)?;
+                out.nested_changed = true;
+                out.staged_dynamic_xcf = true;
+                out.unsigned_nested_item = Some(fw_dst.clone());
+            }
+            out.embedded_digest = Some((key_name.clone(), xcf_digest));
+        }
+        NestedEmbedJob::XcfCompanion { src, dst, key_name } => {
+            let fname = src.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let mut hasher = Sha256::new();
+            hasher.update(b"xcloom-staged-xcf-comp-v1\0");
+            hasher.update(fname.as_bytes());
+            if src.is_dir() {
+                let mut cfiles: Vec<(String, PathBuf)> = Vec::new();
+                collect_dir_files_sorted(src, "", &mut cfiles)?;
+                cfiles.sort_by(|a, b| a.0.cmp(&b.0));
+                for (rel, p) in cfiles {
+                    let (len, d) = spec.app_cas_ctx.stat_cache.hash_file(&p)?;
+                    hasher.update(rel.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(len.to_le_bytes());
+                    hasher.update(d);
+                }
+            }
+            let comp_digest = hex::encode(hasher.finalize());
+            if !embedded_digest_matches(prev_bstate, key_name, &comp_digest) || !dst.is_dir() {
+                if dst.exists() {
+                    fs::remove_dir_all(dst)?;
+                }
+                clone_or_copy_entry(src, dst)?;
+                out.nested_changed = true;
+                out.unsigned_nested_item = Some(dst.clone());
+            }
+            out.embedded_digest = Some((key_name.clone(), comp_digest));
+        }
+        NestedEmbedJob::CopyFile {
+            item,
+            dst,
+            key_name,
+        } => {
+            let applied = super::super::copy_files_embed::apply(
+                item,
+                dst,
+                prev_bstate
+                    .embedded_digests
+                    .get(key_name)
+                    .map(String::as_str),
+                spec.app_cas_ctx.stat_cache,
+            )?;
+            if applied.copied {
+                out.nested_changed = true;
+                if item.code_sign_on_copy {
+                    out.unsigned_nested_item = Some(dst.clone());
+                }
+            }
+            out.embedded_digest = Some((key_name.clone(), applied.digest));
+        }
+        NestedEmbedJob::WatchCompanion {
+            bwc,
+            dst,
+            key_name,
+            exec_name,
+        } => {
+            let watch_exec_present = linked_output_is_executable(&dst.join(exec_name))
+                || linked_output_is_executable(&dst.join("Contents/MacOS").join(exec_name));
+            if !embedded_digest_matches(prev_bstate, key_name, &bwc.bundle_digest)
+                || !dst.is_dir()
+                || !watch_exec_present
+            {
+                clone_or_copy_entry(&bwc.app_bundle_dir, dst)?;
+                out.nested_changed = true;
+            }
+            if bwc.pre_signed
+                && dst.join("_CodeSignature/CodeResources").is_file()
+                && (dst.join(exec_name).is_file()
+                    || dst.join("Contents/MacOS").join(exec_name).is_file())
+            {
+                out.presigned_appex_path = Some(dst.clone());
+            } else {
+                out.appex_not_presigned = true;
+                out.unsigned_nested_item = Some(dst.clone());
+            }
+            out.embedded_digest = Some((key_name.clone(), bwc.bundle_digest.clone()));
+            for (rel_sub, ent_dict) in &bwc.entitlements_by_rel_path {
+                let target_p = if rel_sub.as_os_str().is_empty() {
+                    dst.clone()
+                } else {
+                    dst.join(rel_sub)
+                };
+                out.entitlements.push((target_p, ent_dict.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(in crate::direct_macos) fn embed_app_nested_bundles(
     spec: &AppBundleAssembleSpec<'_>,
     layout: &AppBundleLayout,
@@ -199,7 +491,6 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
 ) -> Result<EmbeddedNestedOut> {
     let target = spec.target;
     let app_dir = spec.app_dir;
-    let prev_bstate = spec.prev_bstate;
 
     let mut all_app_xcframeworks: Vec<ResolvedXcFrameworkSlice> =
         spec.inputs.resolved_xcframeworks.clone();
@@ -411,7 +702,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
     }
 
     for item in &target.copy_files {
-        let Some(rel) = super::copy_files_embed::bundle_rel(item) else {
+        let Some(rel) = super::super::copy_files_embed::bundle_rel(item) else {
             continue;
         };
         let dst = app_dir.join(&rel);
@@ -419,7 +710,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         jobs.push(NestedEmbedJob::CopyFile {
             item,
             dst,
-            key_name: format!("{}{rel}", super::copy_files_embed::KEY_PREFIX),
+            key_name: format!("{}{rel}", super::super::copy_files_embed::KEY_PREFIX),
         });
     }
 
@@ -467,328 +758,28 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         fs::create_dir_all(d)?;
     }
 
-    let exec_job = |job: &NestedEmbedJob<'_>| -> Result<NestedEmbedItemOut> {
-        let mut out = NestedEmbedItemOut::default();
-        match job {
-            NestedEmbedJob::Framework {
-                src,
-                dst,
-                key_name,
-                digest,
-                merge_remove,
-                remove_headers,
-            } => {
-                if *merge_remove {
-                    if dst.exists() {
-                        let _ = fs::remove_dir_all(dst);
-                        out.nested_changed = true;
-                    }
-                } else {
-                    let effective = if *remove_headers {
-                        format!("{digest}:headers-removed")
-                    } else {
-                        digest.as_ref().to_string()
-                    };
-                    if prev_bstate
-                        .embedded_digests
-                        .get(key_name)
-                        .map(String::as_str)
-                        != Some(effective.as_str())
-                        || !dst.is_dir()
-                    {
-                        if dst.exists() {
-                            fs::remove_dir_all(dst)?;
-                        }
-                        clone_or_copy_entry(src, dst)?;
-                        if *remove_headers {
-                            super::super::copy_files_embed::remove_copied_framework_headers(dst)?;
-                        }
-                        out.nested_changed = true;
-                        out.unsigned_nested_item = Some(dst.clone());
-                    }
-                    out.embedded_digest = Some((key_name.clone(), effective));
-                }
-            }
-            NestedEmbedJob::DepResourceBundle {
-                src,
-                dst,
-                key_name,
-                digest,
-            } => {
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(*digest)
-                    || !dst.is_dir()
-                {
-                    clone_or_copy_entry(src, dst)?;
-                    ensure_tree_owner_writable(dst);
-                    out.nested_changed = true;
-                    out.unsigned_nested_item = Some(dst.clone());
-                }
-                out.spm_bundle_dst = Some(dst.clone());
-                out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
-            }
-            NestedEmbedJob::Appex {
-                src,
-                dst,
-                stale_alt,
-                key_name,
-                product_name,
-                digest,
-                pre_signed,
-                entitlements,
-            } => {
-                if stale_alt.exists() {
-                    let _ = fs::remove_dir_all(stale_alt);
-                    out.nested_changed = true;
-                }
-                let exec_present = dst.join(product_name).is_file()
-                    || dst.join("Contents/MacOS").join(product_name).is_file();
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(*digest)
-                    || !dst.is_dir()
-                    || !exec_present
-                {
-                    if dst.exists() {
-                        let _ = fs::remove_dir_all(dst);
-                    }
-                    clone_or_copy_entry(src, dst)?;
-                    out.nested_changed = true;
-                }
-                if *pre_signed
-                    && (dst.join("_CodeSignature/CodeResources").is_file()
-                        || dst.join("Contents/_CodeSignature/CodeResources").is_file())
-                {
-                    out.presigned_appex_path = Some(dst.clone());
-                } else {
-                    out.appex_not_presigned = true;
-                    out.unsigned_nested_item = Some(dst.clone());
-                }
-                out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
-                if let Some(ent) = entitlements {
-                    out.entitlements.push((dst.clone(), (*ent).clone()));
-                }
-            }
-            NestedEmbedJob::DynLib {
-                src,
-                dst,
-                key_name,
-                digest,
-                merge_remove,
-            } => {
-                if *merge_remove {
-                    if dst.exists() {
-                        let _ = fs::remove_file(dst);
-                        out.nested_changed = true;
-                    }
-                } else {
-                    if prev_bstate
-                        .embedded_digests
-                        .get(key_name)
-                        .map(String::as_str)
-                        != Some(*digest)
-                        || !dst.is_file()
-                    {
-                        clone_or_copy_entry(src, dst)?;
-                        out.nested_changed = true;
-                        out.unsigned_nested_item = Some(dst.clone());
-                    }
-                    out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
-                }
-            }
-            NestedEmbedJob::DynXcf {
-                xcf,
-                fw_dst,
-                key_name,
-            } => {
-                let xcf_digest = staged_dynamic_xcframework_digest(
-                    xcf,
-                    &target_arch,
-                    spec.app_cas_ctx.stat_cache,
-                )?;
-                let sig_ok = !spec.opts.code_sign
-                    || fw_dst.join("_CodeSignature/CodeResources").is_file()
-                    || fw_dst
-                        .join("Versions/Current/_CodeSignature/CodeResources")
-                        .is_file();
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(xcf_digest.as_str())
-                    || !fw_dst.is_dir()
-                    || !sig_ok
-                {
-                    stage_dynamic_xcframework_into_app(xcf, &layout.contents_root, &target_arch)?;
-                    out.nested_changed = true;
-                    out.staged_dynamic_xcf = true;
-                }
-                out.embedded_digest = Some((key_name.clone(), xcf_digest));
-            }
-            NestedEmbedJob::StaticXcfStub {
-                xcf,
-                fw_dst,
-                fw_stem,
-                key_name,
-            } => {
-                let (stub_key, stub_bin) =
-                    compile_codeless_framework_stub_cached(fw_stem, spec.triple, spec.app_cas_ctx)?;
-                let base_digest = staged_dynamic_xcframework_digest(
-                    xcf,
-                    &target_arch,
-                    spec.app_cas_ctx.stat_cache,
-                )?;
-                let xcf_digest = format!("{base_digest}:static-stub:{stub_key}");
-                let sig_ok = !spec.opts.code_sign
-                    || fw_dst.join("_CodeSignature/CodeResources").is_file()
-                    || fw_dst
-                        .join("Versions/Current/_CodeSignature/CodeResources")
-                        .is_file();
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(xcf_digest.as_str())
-                    || !fw_dst.is_dir()
-                    || !sig_ok
-                {
-                    stage_static_xcframework_stub_into_app(xcf, &layout.contents_root, &stub_bin)?;
-                    out.nested_changed = true;
-                    out.staged_dynamic_xcf = true;
-                    out.unsigned_nested_item = Some(fw_dst.clone());
-                }
-                out.embedded_digest = Some((key_name.clone(), xcf_digest));
-            }
-            NestedEmbedJob::XcfCompanion { src, dst, key_name } => {
-                let fname = src.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                let mut hasher = Sha256::new();
-                hasher.update(b"xcloom-staged-xcf-comp-v1\0");
-                hasher.update(fname.as_bytes());
-                if src.is_dir() {
-                    let mut cfiles: Vec<(String, PathBuf)> = Vec::new();
-                    collect_dir_files_sorted(src, "", &mut cfiles)?;
-                    cfiles.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (rel, p) in cfiles {
-                        let (len, d) = spec.app_cas_ctx.stat_cache.hash_file(&p)?;
-                        hasher.update(rel.as_bytes());
-                        hasher.update(b"\0");
-                        hasher.update(len.to_le_bytes());
-                        hasher.update(d);
-                    }
-                }
-                let comp_digest = hex::encode(hasher.finalize());
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(comp_digest.as_str())
-                    || !dst.is_dir()
-                {
-                    if dst.exists() {
-                        fs::remove_dir_all(dst)?;
-                    }
-                    clone_or_copy_entry(src, dst)?;
-                    out.nested_changed = true;
-                    out.unsigned_nested_item = Some(dst.clone());
-                }
-                out.embedded_digest = Some((key_name.clone(), comp_digest));
-            }
-            NestedEmbedJob::CopyFile {
-                item,
-                dst,
-                key_name,
-            } => {
-                let applied = super::copy_files_embed::apply(
-                    item,
-                    dst,
-                    prev_bstate
-                        .embedded_digests
-                        .get(key_name)
-                        .map(String::as_str),
-                    spec.app_cas_ctx.stat_cache,
-                )?;
-                if applied.copied {
-                    out.nested_changed = true;
-                    if item.code_sign_on_copy {
-                        out.unsigned_nested_item = Some(dst.clone());
-                    }
-                }
-                out.embedded_digest = Some((key_name.clone(), applied.digest));
-            }
-            NestedEmbedJob::SpmResourceBundle {
-                src,
-                dst,
-                key_name,
-                digest,
-            } => {
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(*digest)
-                    || !dst.is_dir()
-                {
-                    clone_or_copy_entry(src, dst)?;
-                    ensure_tree_owner_writable(dst);
-                    out.nested_changed = true;
-                    out.unsigned_nested_item = Some(dst.clone());
-                }
-                out.spm_bundle_dst = Some(dst.clone());
-                out.embedded_digest = Some((key_name.clone(), (*digest).to_string()));
-            }
-            NestedEmbedJob::WatchCompanion {
-                bwc,
-                dst,
-                key_name,
-                exec_name,
-            } => {
-                let watch_exec_present = dst.join(exec_name).is_file()
-                    || dst.join("Contents/MacOS").join(exec_name).is_file();
-                if prev_bstate
-                    .embedded_digests
-                    .get(key_name)
-                    .map(String::as_str)
-                    != Some(bwc.bundle_digest.as_str())
-                    || !dst.is_dir()
-                    || !watch_exec_present
-                {
-                    clone_or_copy_entry(&bwc.app_bundle_dir, dst)?;
-                    out.nested_changed = true;
-                }
-                if bwc.pre_signed
-                    && dst.join("_CodeSignature/CodeResources").is_file()
-                    && (dst.join(exec_name).is_file()
-                        || dst.join("Contents/MacOS").join(exec_name).is_file())
-                {
-                    out.presigned_appex_path = Some(dst.clone());
-                } else {
-                    out.appex_not_presigned = true;
-                    out.unsigned_nested_item = Some(dst.clone());
-                }
-                out.embedded_digest = Some((key_name.clone(), bwc.bundle_digest.clone()));
-                for (rel_sub, ent_dict) in &bwc.entitlements_by_rel_path {
-                    let target_p = if rel_sub.as_os_str().is_empty() {
-                        dst.clone()
-                    } else {
-                        dst.join(rel_sub)
-                    };
-                    out.entitlements.push((target_p, ent_dict.clone()));
-                }
-            }
-        }
-        Ok(out)
-    };
+    let exec_job =
+        |job: &NestedEmbedJob<'_>| execute_nested_embed_job(job, spec, layout, &target_arch);
 
     let item_outs: Vec<NestedEmbedItemOut> = if all_paths_disjoint && jobs.len() > 1 {
         jobs.par_iter().map(exec_job).collect::<Result<Vec<_>>>()?
     } else {
         jobs.iter().map(exec_job).collect::<Result<Vec<_>>>()?
     };
+
+    finalize_nested_embed_results(spec, layout, code_image_path, item_outs)
+}
+
+fn finalize_nested_embed_results(
+    spec: &AppBundleAssembleSpec<'_>,
+    layout: &AppBundleLayout,
+    code_image_path: &Path,
+    item_outs: Vec<NestedEmbedItemOut>,
+) -> Result<EmbeddedNestedOut> {
+    let target = spec.target;
+    let app_dir = spec.app_dir;
+    let prev_bstate = spec.prev_bstate;
+    let res_dest_dir = &layout.resources_dir;
 
     let mut ent_map: BTreeMap<PathBuf, Dictionary> = BTreeMap::new();
     let mut embedded_digests: BTreeMap<String, String> = BTreeMap::new();
@@ -827,6 +818,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         .target_spm_deps
         .iter()
         .chain(spec.inputs.transitive_dep_spm_deps.iter())
+        .chain(spec.inputs.appex_promoted_spm_deps.iter())
         .collect();
     if embed_spm_dynamic_frameworks(
         &SpmDynFwEmbedSpec {
@@ -843,6 +835,9 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         nested_changed = true;
     }
 
+    let nested_signed_resource_bundles =
+        collect_promoted_spm_framework_resource_bundles(&layout.frameworks_dir, &all_spm_deps);
+
     // Prune stale non-stdlib nested bundles BEFORE scanning for Swift stdlib dylibs so removed
     // frameworks/extensions cannot cause `swift-stdlib-tool` to keep staging obsolete dylibs.
     let prev_non_stdlib: BTreeMap<String, String> = prev_bstate
@@ -851,7 +846,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         .filter(|(_, v)| !v.starts_with(SWIFT_STDLIB_DIGEST_PREFIX))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    if prune_stale_embedded_bundles(app_dir, &res_dest_dir, &prev_non_stdlib, &embedded_digests) {
+    if prune_stale_embedded_bundles(app_dir, res_dest_dir, &prev_non_stdlib, &embedded_digests) {
         nested_changed = true;
     }
 
@@ -878,7 +873,7 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
 
     if prune_stale_embedded_bundles(
         app_dir,
-        &res_dest_dir,
+        res_dest_dir,
         &prev_bstate.embedded_digests,
         &embedded_digests,
     ) {
@@ -894,7 +889,47 @@ pub(in crate::direct_macos) fn embed_app_nested_bundles(
         unsigned_nested_items,
         staged_dynamic_xcf,
         spm_bundle_dsts,
+        nested_signed_resource_bundles,
     })
+}
+
+/// Collect exact paths of SwiftPM resource `.bundle` directories staged inside embedded promoted
+/// SwiftPM product frameworks so `xcloom-sign` signs them independently via an explicit policy
+/// (without suffix sniffing in `xcloom-sign`), leaving all native/third-party framework `.bundle`s
+/// sealed by their enclosing framework.
+pub(in crate::direct_macos) fn collect_promoted_spm_framework_resource_bundles(
+    frameworks_dir: &Path,
+    spm_deps: &[&BuiltDirectSpmTarget],
+) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut seen_fw: BTreeSet<String> = BTreeSet::new();
+    for spm_art in spm_deps {
+        if !spm_art.dynamic_framework_is_promoted {
+            continue;
+        }
+        let Some(ref fw_src) = spm_art.dynamic_framework_bundle else {
+            continue;
+        };
+        let Some(fname) = fw_src.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !seen_fw.insert(fname.to_string()) {
+            continue;
+        }
+        let dst_fw = frameworks_dir.join(fname);
+        let Ok(entries) = fs::read_dir(&dst_fw) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                && p.extension().and_then(|s| s.to_str()) == Some("bundle")
+            {
+                out.insert(p);
+            }
+        }
+    }
+    out
 }
 
 const SWIFT_STDLIB_DIGEST_PREFIX: &str = "swift-stdlib-v1:";
@@ -931,6 +966,9 @@ pub(in crate::direct_macos) fn embed_spm_dynamic_frameworks(
             continue;
         };
         if let SpmDynFwEmbedPolicy::Listed(allowed) = spec.policy {
+            if spm_art.dynamic_framework_is_promoted {
+                continue;
+            }
             let Some(prod_name) = spm_art.dynamic_framework_product_name.as_deref() else {
                 continue;
             };
@@ -1337,6 +1375,100 @@ pub(in crate::direct_macos) fn embed_swift_stdlib_dylibs(
         }
     }
     Ok(changed)
+}
+
+/// Validate a dotted numeric OS version read from a framework `Info.plist` (e.g. `"100.0"`,
+/// `"15.0"`, `"12.0"`, `"13.4.1"`).
+fn is_valid_triple_os_version(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 32 {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in raw.split('.') {
+        count += 1;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    (1..=3).contains(&count)
+}
+
+/// Replace the OS version embedded in an Apple LLVM target triple
+/// (`arm64-apple-ios17.0-simulator` + `"100.0"` -> `"arm64-apple-ios100.0-simulator"`).
+/// Returns `triple` unchanged when `min_os` is invalid or `triple` has fewer than 3 components.
+pub(in crate::direct_macos) fn replace_triple_os_version(triple: &str, min_os: &str) -> String {
+    let ver = min_os.trim();
+    if !is_valid_triple_os_version(ver) {
+        return triple.to_string();
+    }
+    let mut parts: Vec<String> = triple.split('-').map(str::to_string).collect();
+    if parts.len() < 3 {
+        return triple.to_string();
+    }
+    let os_part = &parts[2];
+    let os_prefix_len = os_part
+        .bytes()
+        .position(|b| b.is_ascii_digit())
+        .unwrap_or(os_part.len());
+    let os_prefix = &os_part[..os_prefix_len];
+    if os_prefix.is_empty() {
+        return triple.to_string();
+    }
+    parts[2] = format!("{os_prefix}{ver}");
+    parts.join("-")
+}
+
+/// Resolve the LLVM target triple Xcode uses when synthesizing a stub Mach-O binary for a
+/// codeless static `.framework` inside an `.xcframework` (`SWBCore.FileCopyTaskActionContext`
+/// `stubCommandLine`): read the framework's `Info.plist` minimum OS key (`MinimumOSVersion` on
+/// iOS/tvOS/watchOS/visionOS/Catalyst, `LSMinimumSystemVersion` on macOS,
+/// `OSMinimumDriverKitVersion` on DriverKit) and substitute that version into `host_triple`.
+/// Falls back to `host_triple` when the framework `Info.plist` omits or invalidates the key.
+pub(in crate::direct_macos) fn codeless_framework_stub_triple(
+    framework_dir: &Path,
+    host_triple: &str,
+) -> String {
+    let info_path = [
+        framework_dir.join("Info.plist"),
+        framework_dir.join("Versions/Current/Resources/Info.plist"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    let Some(info_path) = info_path else {
+        return host_triple.to_string();
+    };
+    let Ok((dict, _)) = xcloom_core::plist_ext::read_plist_preserving_format(&info_path) else {
+        return host_triple.to_string();
+    };
+    // Xcode 27.2 (`SWBCore.FileCopyTaskActionContext.stubCommandLine`) resolves the stub platform
+    // via `CFBundleSupportedPlatforms` in the framework's `Info.plist`; when that key is absent or
+    // empty, Xcode falls back to the host target's platform and deployment target.
+    let has_supported_platform = dict
+        .get("CFBundleSupportedPlatforms")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.as_string().is_some_and(|s| !s.is_empty()))
+        });
+    if !has_supported_platform {
+        return host_triple.to_string();
+    }
+    let parts: Vec<&str> = host_triple.split('-').collect();
+    let os_part = parts.get(2).copied().unwrap_or("");
+    let is_macabi = parts
+        .get(3)
+        .is_some_and(|env| env.eq_ignore_ascii_case("macabi"));
+    let plist_key = if os_part.starts_with("driverkit") {
+        "OSMinimumDriverKitVersion"
+    } else if (os_part.starts_with("macos") || os_part.starts_with("macosx")) && !is_macabi {
+        "LSMinimumSystemVersion"
+    } else {
+        "MinimumOSVersion"
+    };
+    let Some(min_os) = dict.get(plist_key).and_then(|v| v.as_string()) else {
+        return host_triple.to_string();
+    };
+    replace_triple_os_version(host_triple, min_os)
 }
 
 /// Compile and CAS-cache a codeless dynamic Mach-O stub binary for an embedded static-framework

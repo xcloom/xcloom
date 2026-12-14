@@ -7,7 +7,7 @@ use crate::direct_macos::{
     target_uses_cxx_interop, DirectHotTargetEntry,
 };
 use crate::pbxproj_build::{split_shell_words, SourceLanguage};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +84,104 @@ pub(super) fn build_sourcekit_options(
     }
 }
 
+#[derive(Default)]
+struct SwiftFlagDedup {
+    seen_inc: BTreeSet<String>,
+    seen_xcc_inc: BTreeSet<String>,
+    seen_fw: BTreeSet<String>,
+    seen_mm: BTreeSet<String>,
+}
+
+impl SwiftFlagDedup {
+    fn push_inc(&mut self, opts: &mut Vec<String>, dir: String) {
+        if self.seen_inc.insert(dir.clone()) {
+            opts.push("-I".into());
+            opts.push(dir);
+        }
+    }
+
+    fn push_fw(&mut self, opts: &mut Vec<String>, dir: String) {
+        if self.seen_fw.insert(dir.clone()) {
+            opts.push("-F".into());
+            opts.push(dir);
+        }
+    }
+
+    fn push_header_dir(&mut self, opts: &mut Vec<String>, dir: &Path) {
+        let s = dir.display().to_string();
+        self.push_inc(opts, s.clone());
+        if self.seen_xcc_inc.insert(s.clone()) {
+            opts.push("-Xcc".into());
+            opts.push(format!("-I{s}"));
+        }
+    }
+
+    fn push_xcc(&mut self, opts: &mut Vec<String>, rw: String, require_mm_file: bool) {
+        let keep = if let Some(mm) = rw.strip_prefix("-fmodule-map-file=") {
+            (!require_mm_file || Path::new(mm).is_file()) && self.seen_mm.insert(mm.to_string())
+        } else if let Some(inc) = rw.strip_prefix("-I") {
+            self.seen_xcc_inc.insert(inc.to_string())
+        } else {
+            true
+        };
+        if keep {
+            opts.push("-Xcc".into());
+            opts.push(rw);
+        }
+    }
+}
+
+fn append_define_setting(
+    opts: &mut Vec<String>,
+    settings: &BTreeMap<String, String>,
+    key: &str,
+    via_xcc: bool,
+) {
+    let Some(raw) = settings.get(key) else {
+        return;
+    };
+    for tok in split_shell_words(raw) {
+        if !tok.is_empty() && tok != "$(inherited)" {
+            if via_xcc {
+                opts.push("-Xcc".into());
+            }
+            if tok.starts_with("-D") {
+                opts.push(tok);
+            } else {
+                opts.push(format!("-D{tok}"));
+            }
+        }
+    }
+}
+
+fn append_swift_source_paths(
+    opts: &mut Vec<String>,
+    target: &BspTargetRecord,
+    extra_files: impl IntoIterator<Item = PathBuf>,
+    doc_path: &Path,
+) {
+    let mut seen_src: BTreeSet<PathBuf> = BTreeSet::new();
+    for src in &target.sources {
+        if src.language == SourceLanguage::Swift {
+            let abs = fs::canonicalize(&src.path).unwrap_or_else(|_| src.path.clone());
+            if seen_src.insert(abs.clone()) {
+                opts.push(abs.display().to_string());
+            }
+        }
+    }
+    for extra in extra_files {
+        if extra.is_file() {
+            let abs = fs::canonicalize(&extra).unwrap_or(extra);
+            if seen_src.insert(abs.clone()) {
+                opts.push(abs.display().to_string());
+            }
+        }
+    }
+    if seen_src.insert(doc_path.to_path_buf()) {
+        opts.push(doc_path.display().to_string());
+    }
+}
+
 fn build_swift_sourcekit_options_from_hot_entry(
     target: &BspTargetRecord,
     entry: &DirectHotTargetEntry,
@@ -98,10 +196,7 @@ fn build_swift_sourcekit_options_from_hot_entry(
     let mut has_target = false;
     let mut has_module_name = false;
     let mut has_bridging_header = false;
-    let mut seen_inc: BTreeSet<String> = BTreeSet::new();
-    let mut seen_xcc_inc: BTreeSet<String> = BTreeSet::new();
-    let mut seen_fw: BTreeSet<String> = BTreeSet::new();
-    let mut seen_mm: BTreeSet<String> = BTreeSet::new();
+    let mut dedup = SwiftFlagDedup::default();
 
     // 1. Copy recorded `base_flags` from Direct Engine (preserving macro plugins, xcframework
     //    flags, language mode, concurrency flags, C++ interop, custom -Xcc/-D flags, and
@@ -132,71 +227,26 @@ fn build_swift_sourcekit_options_from_hot_entry(
                 i += 2;
                 continue;
             }
-            "-sdk" => {
-                has_sdk = true;
+            "-sdk" | "-target" | "-module-name" => {
+                match tok.as_str() {
+                    "-sdk" => has_sdk = true,
+                    "-target" => has_target = true,
+                    _ => has_module_name = true,
+                }
                 if let Some(v) = cleaned_base_flags.get(i + 1) {
-                    opts.push("-sdk".into());
+                    opts.push(tok.clone());
                     opts.push(v.clone());
                     i += 2;
                     continue;
                 }
             }
-            "-target" => {
-                has_target = true;
-                if let Some(v) = cleaned_base_flags.get(i + 1) {
-                    opts.push("-target".into());
-                    opts.push(v.clone());
-                    i += 2;
-                    continue;
-                }
-            }
-            "-module-name" => {
-                has_module_name = true;
-                if let Some(v) = cleaned_base_flags.get(i + 1) {
-                    opts.push("-module-name".into());
-                    opts.push(v.clone());
-                    i += 2;
-                    continue;
-                }
-            }
-            "-I" => {
+            "-I" | "-F" | "-Xcc" => {
                 if let Some(v) = cleaned_base_flags.get(i + 1) {
                     let rw = rewrite_wt_relative_token(v, hot_source_root);
-                    if seen_inc.insert(rw.clone()) {
-                        opts.push("-I".into());
-                        opts.push(rw);
-                    }
-                    i += 2;
-                    continue;
-                }
-            }
-            "-F" => {
-                if let Some(v) = cleaned_base_flags.get(i + 1) {
-                    let rw = rewrite_wt_relative_token(v, hot_source_root);
-                    if seen_fw.insert(rw.clone()) {
-                        opts.push("-F".into());
-                        opts.push(rw);
-                    }
-                    i += 2;
-                    continue;
-                }
-            }
-            "-Xcc" => {
-                if let Some(v) = cleaned_base_flags.get(i + 1) {
-                    let rw = rewrite_wt_relative_token(v, hot_source_root);
-                    if let Some(mm) = rw.strip_prefix("-fmodule-map-file=") {
-                        if seen_mm.insert(mm.to_string()) {
-                            opts.push("-Xcc".into());
-                            opts.push(rw);
-                        }
-                    } else if let Some(inc) = rw.strip_prefix("-I") {
-                        if seen_xcc_inc.insert(inc.to_string()) {
-                            opts.push("-Xcc".into());
-                            opts.push(rw);
-                        }
-                    } else {
-                        opts.push("-Xcc".into());
-                        opts.push(rw);
+                    match tok.as_str() {
+                        "-I" => dedup.push_inc(&mut opts, rw),
+                        "-F" => dedup.push_fw(&mut opts, rw),
+                        _ => dedup.push_xcc(&mut opts, rw, false),
                     }
                     i += 2;
                     continue;
@@ -205,9 +255,8 @@ fn build_swift_sourcekit_options_from_hot_entry(
             "-import-objc-header" => {
                 has_bridging_header = true;
                 if let Some(v) = cleaned_base_flags.get(i + 1) {
-                    let rw = rewrite_wt_relative_token(v, hot_source_root);
                     opts.push("-import-objc-header".into());
-                    opts.push(rw);
+                    opts.push(rewrite_wt_relative_token(v, hot_source_root));
                     i += 2;
                     continue;
                 }
@@ -261,44 +310,13 @@ fn build_swift_sourcekit_options_from_hot_entry(
                         continue;
                     }
                 }
-                "-I" => {
+                "-I" | "-F" | "-Xcc" => {
                     if let Some(v) = slice.get(j + 1) {
                         let rw = rewrite_wt_relative_token(v, hot_source_root);
-                        if seen_inc.insert(rw.clone()) {
-                            opts.push("-I".into());
-                            opts.push(rw);
-                        }
-                        j += 2;
-                        continue;
-                    }
-                }
-                "-F" => {
-                    if let Some(v) = slice.get(j + 1) {
-                        let rw = rewrite_wt_relative_token(v, hot_source_root);
-                        if seen_fw.insert(rw.clone()) {
-                            opts.push("-F".into());
-                            opts.push(rw);
-                        }
-                        j += 2;
-                        continue;
-                    }
-                }
-                "-Xcc" => {
-                    if let Some(v) = slice.get(j + 1) {
-                        let rw = rewrite_wt_relative_token(v, hot_source_root);
-                        if let Some(mm) = rw.strip_prefix("-fmodule-map-file=") {
-                            if Path::new(mm).is_file() && seen_mm.insert(mm.to_string()) {
-                                opts.push("-Xcc".into());
-                                opts.push(rw);
-                            }
-                        } else if let Some(inc) = rw.strip_prefix("-I") {
-                            if seen_xcc_inc.insert(inc.to_string()) {
-                                opts.push("-Xcc".into());
-                                opts.push(rw);
-                            }
-                        } else {
-                            opts.push("-Xcc".into());
-                            opts.push(rw);
+                        match tok.as_str() {
+                            "-I" => dedup.push_inc(&mut opts, rw),
+                            "-F" => dedup.push_fw(&mut opts, rw),
+                            _ => dedup.push_xcc(&mut opts, rw, true),
                         }
                         j += 2;
                         continue;
@@ -327,53 +345,29 @@ fn build_swift_sourcekit_options_from_hot_entry(
     }
 
     for hd in entry.header_dirs.iter().chain(&target.header_search_dirs) {
-        let s = hd.display().to_string();
-        if seen_inc.insert(s.clone()) {
-            opts.push("-I".into());
-            opts.push(s.clone());
-        }
-        if seen_xcc_inc.insert(s.clone()) {
-            opts.push("-Xcc".into());
-            opts.push(format!("-I{s}"));
-        }
+        dedup.push_header_dir(&mut opts, hd);
     }
     for sm in entry
         .dep_swiftmodule_dirs
         .iter()
         .chain(&target.dep_module_search_dirs)
     {
-        let s = sm.display().to_string();
-        if seen_inc.insert(s.clone()) {
-            opts.push("-I".into());
-            opts.push(s);
-        }
+        dedup.push_inc(&mut opts, sm.display().to_string());
     }
     for mm in &entry.dep_modulemaps {
         if mm.is_file() {
-            let mm_str = mm.display().to_string();
-            if seen_mm.insert(mm_str.clone()) {
-                opts.push("-Xcc".into());
-                opts.push(format!("-fmodule-map-file={mm_str}"));
-            }
+            dedup.push_xcc(
+                &mut opts,
+                format!("-fmodule-map-file={}", mm.display()),
+                false,
+            );
             if let Some(parent) = mm.parent() {
-                let ps = parent.display().to_string();
-                if seen_inc.insert(ps.clone()) {
-                    opts.push("-I".into());
-                    opts.push(ps.clone());
-                }
-                if seen_xcc_inc.insert(ps.clone()) {
-                    opts.push("-Xcc".into());
-                    opts.push(format!("-I{ps}"));
-                }
+                dedup.push_header_dir(&mut opts, parent);
             }
         }
     }
     for fw in &target.framework_search_dirs {
-        let s = fw.display().to_string();
-        if seen_fw.insert(s.clone()) {
-            opts.push("-F".into());
-            opts.push(s);
-        }
+        dedup.push_fw(&mut opts, fw.display().to_string());
     }
 
     opts.push("-index-store-path".into());
@@ -381,35 +375,12 @@ fn build_swift_sourcekit_options_from_hot_entry(
 
     // 4. Include all target Swift sources, recorded hot-index Swift files, generated Swift sources
     //    (e.g., `Strings.swift`, `GeneratedAssetSymbols.swift`), and the requested document.
-    let mut seen_src: BTreeSet<PathBuf> = BTreeSet::new();
-    for src in &target.sources {
-        if src.language == SourceLanguage::Swift {
-            let abs = fs::canonicalize(&src.path).unwrap_or_else(|_| src.path.clone());
-            if seen_src.insert(abs.clone()) {
-                opts.push(abs.display().to_string());
-            }
-        }
-    }
-    for rel in &entry.swift_files_rel {
-        let joined = hot_source_root.join(rel);
-        if joined.is_file() {
-            let abs = fs::canonicalize(&joined).unwrap_or(joined);
-            if seen_src.insert(abs.clone()) {
-                opts.push(abs.display().to_string());
-            }
-        }
-    }
-    for gp in &entry.extra_generated_swift {
-        if gp.is_file() {
-            let abs = fs::canonicalize(gp).unwrap_or_else(|_| gp.clone());
-            if seen_src.insert(abs.clone()) {
-                opts.push(abs.display().to_string());
-            }
-        }
-    }
-    if seen_src.insert(doc_path.to_path_buf()) {
-        opts.push(doc_path.display().to_string());
-    }
+    let extra_files = entry
+        .swift_files_rel
+        .iter()
+        .map(|rel| hot_source_root.join(rel))
+        .chain(entry.extra_generated_swift.iter().cloned());
+    append_swift_source_paths(&mut opts, target, extra_files, doc_path);
     opts
 }
 
@@ -472,20 +443,12 @@ fn build_swift_sourcekit_options(
     }
     opts.push("-enable-testing".into());
 
-    if let Some(conds) = target
-        .build_settings
-        .get("SWIFT_ACTIVE_COMPILATION_CONDITIONS")
-    {
-        for tok in split_shell_words(conds) {
-            if !tok.is_empty() && tok != "$(inherited)" {
-                if tok.starts_with("-D") {
-                    opts.push(tok);
-                } else {
-                    opts.push(format!("-D{tok}"));
-                }
-            }
-        }
-    }
+    append_define_setting(
+        &mut opts,
+        &target.build_settings,
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS",
+        false,
+    );
 
     if let Some(other_sf) = target.build_settings.get("OTHER_SWIFT_FLAGS") {
         for tok in split_shell_words(other_sf) {
@@ -529,18 +492,12 @@ fn build_swift_sourcekit_options(
         }
     }
 
-    if let Some(defs) = target.build_settings.get("GCC_PREPROCESSOR_DEFINITIONS") {
-        for tok in split_shell_words(defs) {
-            if !tok.is_empty() && tok != "$(inherited)" {
-                opts.push("-Xcc".into());
-                if tok.starts_with("-D") {
-                    opts.push(tok);
-                } else {
-                    opts.push(format!("-D{tok}"));
-                }
-            }
-        }
-    }
+    append_define_setting(
+        &mut opts,
+        &target.build_settings,
+        "GCC_PREPROCESSOR_DEFINITIONS",
+        true,
+    );
 
     if target.is_spm && !opts.iter().any(|f| f == "-DSWIFT_PACKAGE") {
         opts.push("-DSWIFT_PACKAGE".into());
@@ -549,26 +506,12 @@ fn build_swift_sourcekit_options(
     opts.push("-index-store-path".into());
     opts.push(index_store_path.display().to_string());
 
-    let mut seen_src: BTreeSet<PathBuf> = BTreeSet::new();
-    for src in &target.sources {
-        if src.language == SourceLanguage::Swift {
-            let abs = fs::canonicalize(&src.path).unwrap_or_else(|_| src.path.clone());
-            if seen_src.insert(abs.clone()) {
-                opts.push(abs.display().to_string());
-            }
-        }
-    }
-    for gp in &target.generated_sources {
-        if gp.is_file() {
-            let abs = fs::canonicalize(gp).unwrap_or_else(|_| gp.clone());
-            if seen_src.insert(abs.clone()) {
-                opts.push(abs.display().to_string());
-            }
-        }
-    }
-    if seen_src.insert(doc_path.to_path_buf()) {
-        opts.push(doc_path.display().to_string());
-    }
+    append_swift_source_paths(
+        &mut opts,
+        target,
+        target.generated_sources.iter().cloned(),
+        doc_path,
+    );
     opts
 }
 
@@ -620,17 +563,12 @@ fn build_clang_sourcekit_options(
             }
         }
     }
-    if let Some(defs) = target.build_settings.get("GCC_PREPROCESSOR_DEFINITIONS") {
-        for tok in split_shell_words(defs) {
-            if !tok.is_empty() && tok != "$(inherited)" {
-                if tok.starts_with("-D") {
-                    opts.push(tok);
-                } else {
-                    opts.push(format!("-D{tok}"));
-                }
-            }
-        }
-    }
+    append_define_setting(
+        &mut opts,
+        &target.build_settings,
+        "GCC_PREPROCESSOR_DEFINITIONS",
+        false,
+    );
 
     let mut seen_inc: BTreeSet<String> = BTreeSet::new();
     let mut seen_mm: BTreeSet<String> = BTreeSet::new();

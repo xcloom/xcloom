@@ -1,5 +1,19 @@
+use super::direct_index::{
+    hot_index_baseline_uuid_for_platform, resolve_active_direct_hot_work_dir_in_dd,
+    resolve_active_direct_hot_work_dir_in_dd_for_platform,
+    try_compile_via_direct_hot_index_in_work_dir,
+};
+use super::fallback::build_fallback_local_build_options;
+use super::hot_session::{build_fallback_hot_session_state, FallbackHotSessionMeta};
+use super::loopback::{
+    capture_simulator_udid, fallback_simulator_udid, send_loopback_reload_with_token,
+};
 use super::*;
+use std::fs;
+use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
+use xcloom_sign::SigningMaterial;
 
 /// The non-Swift skip is the first check of `--hook`: it answers before the repo or any session
 /// file is read. The repo here does not exist, so reaching those steps would fail with

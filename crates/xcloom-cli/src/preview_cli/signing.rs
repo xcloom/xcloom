@@ -334,11 +334,7 @@ pub(crate) fn resolve_preview_signing_in_channels(
                     ExplicitProfileStoreLookup::Missing | ExplicitProfileStoreLookup::ReadOnlyDefer,
                 ) => {}
                 Err(err) => {
-                    if err
-                        .downcast_ref::<xcloom_asc::AmbiguousTeamError>()
-                        .is_some()
-                        || format!("{err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT")
-                    {
+                    if is_fatal_store_error(&err) {
                         return Err(err);
                     }
                     store_errors.push((explicit_prof.meta.profile_channel, err));
@@ -393,11 +389,7 @@ pub(crate) fn resolve_preview_signing_in_channels(
                 }
                 Err(err) => {
                     // Never swallow multi-team ambiguity or corrupt manifest errors!
-                    if err
-                        .downcast_ref::<xcloom_asc::AmbiguousTeamError>()
-                        .is_some()
-                        || format!("{err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT")
-                    {
+                    if is_fatal_store_error(&err) {
                         return Err(err);
                     }
                     // If device_udid caused the miss, record the specific UDID guidance but
@@ -731,11 +723,7 @@ pub(crate) fn prefer_keychain_match(
 fn is_fatal_store_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<xcloom_asc::AmbiguousTeamError>()
         .is_some()
-        || is_manifest_corrupt(err)
-}
-
-fn is_manifest_corrupt(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("XCLOOM-SIGN-MANIFEST-CORRUPT")
+        || xcloom_asc::is_signing_manifest_corrupt(err)
 }
 
 /// Resolve `req` once per cached team; the answer only when exactly one team resolves. A
@@ -751,7 +739,7 @@ fn resolve_in_exactly_one_team(
             ..req.clone()
         }) {
             Ok(res) => hits.push(res),
-            Err(err) if is_manifest_corrupt(&err) => return Err(err),
+            Err(err) if xcloom_asc::is_signing_manifest_corrupt(&err) => return Err(err),
             Err(_) => {}
         }
     }
@@ -770,7 +758,7 @@ fn resolve_without_ambiguity(
 ) -> Result<Option<xcloom_asc::ResolvedSigningBundle>> {
     match xcloom_asc::resolve_local_signing_bundle(req) {
         Ok(res) => Ok(Some(res)),
-        Err(err) if is_manifest_corrupt(&err) => Err(err),
+        Err(err) if xcloom_asc::is_signing_manifest_corrupt(&err) => Err(err),
         Err(err) => match err.downcast_ref::<xcloom_asc::AmbiguousTeamError>() {
             Some(amb) if req.team_id.is_none() => Ok(
                 match resolve_in_exactly_one_team(req, &amb.cached_team_ids)? {

@@ -382,40 +382,34 @@ fn read_cstr(data: &[u8], off: usize) -> Result<String> {
     Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
 }
 
+fn pick_preferred_fat_arch<'a, A: object::read::macho::FatArch>(
+    arches: &'a [A],
+    label: &str,
+) -> Result<&'a A> {
+    arches
+        .iter()
+        .find(|a| a.architecture() == Architecture::Aarch64)
+        .or_else(|| {
+            arches
+                .iter()
+                .find(|a| a.architecture() == Architecture::X86_64)
+        })
+        .or_else(|| arches.first())
+        .ok_or_else(|| anyhow!("{label} Mach-O has no slices"))
+}
+
 fn select_macho_slice(bytes: &[u8]) -> Result<&[u8]> {
     if bytes.len() >= 4 {
         let magic_be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if magic_be == macho::FAT_MAGIC || magic_be == macho::FAT_CIGAM {
             let fat = MachOFatFile32::parse(bytes).context("parsing FAT32 Mach-O header")?;
-            let arches = fat.arches();
-            let chosen = arches
-                .iter()
-                .find(|a| a.architecture() == Architecture::Aarch64)
-                .or_else(|| {
-                    arches
-                        .iter()
-                        .find(|a| a.architecture() == Architecture::X86_64)
-                })
-                .or_else(|| arches.first())
-                .ok_or_else(|| anyhow!("FAT32 Mach-O has no slices"))?;
-            return chosen
+            return pick_preferred_fat_arch(fat.arches(), "FAT32")?
                 .data(bytes)
                 .map_err(|e| anyhow!("reading FAT32 Mach-O slice: {e}"));
         }
         if magic_be == macho::FAT_MAGIC_64 || magic_be == macho::FAT_CIGAM_64 {
             let fat = MachOFatFile64::parse(bytes).context("parsing FAT64 Mach-O header")?;
-            let arches = fat.arches();
-            let chosen = arches
-                .iter()
-                .find(|a| a.architecture() == Architecture::Aarch64)
-                .or_else(|| {
-                    arches
-                        .iter()
-                        .find(|a| a.architecture() == Architecture::X86_64)
-                })
-                .or_else(|| arches.first())
-                .ok_or_else(|| anyhow!("FAT64 Mach-O has no slices"))?;
-            return chosen
+            return pick_preferred_fat_arch(fat.arches(), "FAT64")?
                 .data(bytes)
                 .map_err(|e| anyhow!("reading FAT64 Mach-O slice: {e}"));
         }
@@ -1167,6 +1161,29 @@ fn strip_swift_descriptor_suffix(sym: &str) -> Option<(&str, &'static str)> {
     None
 }
 
+impl SwiftTypeAbi {
+    fn new(mangled_base: String, descriptor_kind: DescriptorKind) -> Self {
+        Self {
+            mangled_base,
+            descriptor_kind,
+            field_kind: None,
+            superclass: None,
+            fields: None,
+            has_field_descriptor: false,
+            reflection_names_present: true,
+            ordered_tq_methods: Vec::new(),
+            generic_header: None,
+            generic_params: Vec::new(),
+            generic_requirements: Vec::new(),
+            conformances: BTreeSet::new(),
+            protocol_flags: None,
+            protocol_req_counts: None,
+            associated_type_names: None,
+            protocol_requirement_flags: Vec::new(),
+        }
+    }
+}
+
 /// Extract compiler-backed Swift 5 ABI metadata from a Mach-O `.o` file or linked executable.
 pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
     let slice = select_macho_slice(bytes)?;
@@ -1296,24 +1313,7 @@ pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
             let entry = abi
                 .types
                 .entry(base.clone())
-                .or_insert_with(|| SwiftTypeAbi {
-                    mangled_base: base.clone(),
-                    descriptor_kind: kind,
-                    field_kind: None,
-                    superclass: None,
-                    fields: None,
-                    has_field_descriptor: false,
-                    reflection_names_present: true,
-                    ordered_tq_methods: Vec::new(),
-                    generic_header: None,
-                    generic_params: Vec::new(),
-                    generic_requirements: Vec::new(),
-                    conformances: BTreeSet::new(),
-                    protocol_flags: None,
-                    protocol_req_counts: None,
-                    associated_type_names: None,
-                    protocol_requirement_flags: Vec::new(),
-                });
+                .or_insert_with(|| SwiftTypeAbi::new(base.clone(), kind));
             entry.ordered_tq_methods = ordered_tqs;
             entry.generic_header = parsed_generic.header;
             entry.generic_params = parsed_generic.params;
@@ -1387,24 +1387,7 @@ pub fn extract_swift_binary_abi(bytes: &[u8]) -> Result<SwiftBinaryAbi> {
         let entry = abi
             .types
             .entry(base.clone())
-            .or_insert_with(|| SwiftTypeAbi {
-                mangled_base: base,
-                descriptor_kind: DescriptorKind::Nominal,
-                field_kind: None,
-                superclass: None,
-                fields: None,
-                has_field_descriptor: false,
-                reflection_names_present: true,
-                ordered_tq_methods: Vec::new(),
-                generic_header: None,
-                generic_params: Vec::new(),
-                generic_requirements: Vec::new(),
-                conformances: BTreeSet::new(),
-                protocol_flags: None,
-                protocol_req_counts: None,
-                associated_type_names: None,
-                protocol_requirement_flags: Vec::new(),
-            });
+            .or_insert_with(|| SwiftTypeAbi::new(base, DescriptorKind::Nominal));
         entry.has_field_descriptor = true;
         entry.field_kind = Some(field_kind);
         entry.superclass = superclass;

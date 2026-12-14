@@ -1,11 +1,37 @@
 use super::*;
 use crate::apple_ca::EMBEDDED_APPLE_CA_DERS;
+use crate::blob::{
+    align_up, align_up_u64, build_code_directory, build_generic_blob, build_requirements_blob,
+};
+use crate::bundle::build_bundle_code_resources_xml;
 use crate::der_cms::{
     build_pkcs10_csr_der, build_self_signed_x509_cert_der, build_x500_name_cn,
-    build_x509_certificate_der, export_pkcs12_bundle, extract_x509_meta, verify_pkcs10_csr_der,
-    CodeDirectoryHashType,
+    build_x509_certificate_der, encode_entitlements_der, export_pkcs12_bundle, extract_x509_meta,
+    verify_pkcs10_csr_der, CodeDirectoryHashType, CodeSignPrivateKey,
 };
+use crate::hash::{fast_sha1, fast_sha256};
+use crate::material::{
+    CSMAGIC_BLOBWRAPPER, CSMAGIC_REQUIREMENTS, CSSLOT_ALTERNATE_CODEDIRECTORIES,
+    CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CS_ADHOC, CS_EXECSEG_ALLOW_UNSIGNED,
+    CS_EXECSEG_MAIN_BINARY, CS_RESTRICT,
+};
+use crate::seal::{cdhash_only_requirement, check_nested_code_seal};
+use crate::slices::CPU_TYPE_ARM64;
 use crate::verify::verify_sealed_resources;
+use anyhow::Result;
+use plist::{Dictionary, Value};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use xcloom_core::macho::{
+    parse_macho_build_versions, CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS,
+    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE, CSSLOT_CODEDIRECTORY,
+    CSSLOT_ENTITLEMENTS, FAT_MAGIC, FAT_MAGIC_64, LC_CODE_SIGNATURE, LC_SEGMENT_64, MH_EXECUTE,
+    PLATFORM_MACOS,
+};
+use xcloom_core::plist_ext::{read_plist_preserving_format, write_plist_with_format, PlistFormat};
 
 fn sign_fuzz_input(data: &[u8]) -> Result<Vec<u8>> {
     let mut ents = plist::Dictionary::new();
@@ -3650,4 +3676,600 @@ fn empty_entitlements_dict_emits_xml_and_der_slots_matching_xcode_simulator_sign
     assert!(decoded.is_empty());
     // `read_embedded_entitlements` still returns `None` for empty dicts so preservation ignores them.
     assert!(read_embedded_entitlements(&app).is_none());
+}
+
+#[test]
+fn typed_verify_error_kind_classifies_four_linker_seal_omissions_and_excludes_tampering() {
+    let td = tempfile::tempdir().unwrap();
+
+    let make_info_xml = |bundle_id: &str, exe: Option<&str>, pkg_type: &str| -> Vec<u8> {
+        let mut info = Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), Value::String(bundle_id.into()));
+        if let Some(e) = exe {
+            info.insert("CFBundleExecutable".into(), Value::String(e.into()));
+        }
+        info.insert("CFBundlePackageType".into(), Value::String(pkg_type.into()));
+        let mut xml = Vec::new();
+        Value::Dictionary(info).to_writer_xml(&mut xml).unwrap();
+        xml
+    };
+
+    // 1. MissingCodeSignature: unsigned Mach-O binary (no LC_CODE_SIGNATURE).
+    let unsigned_bin = td.path().join("UnsignedBin");
+    fs::write(&unsigned_bin, synth_macho_64(0x0100_000c, MH_EXECUTE)).unwrap();
+    let err = verify_signature_pure(&unsigned_bin).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        Some(VerifyErrorKind::MissingCodeSignature),
+        "got: {err:#}"
+    );
+    assert!(verify_error_kind(&err)
+        .unwrap()
+        .is_simulator_linker_seal_omission());
+    assert!(err
+        .to_string()
+        .contains("missing LC_CODE_SIGNATURE in slice 0"));
+    let wrapped = err.context("outer verifier context");
+    assert_eq!(
+        verify_error_kind(&wrapped),
+        Some(VerifyErrorKind::MissingCodeSignature),
+        "verify_error_kind must survive .context(...) wrapping"
+    );
+
+    // 2. MissingInfoPlistSeal: bundle whose Mach-O was signed standalone (slot -1 absent/zero).
+    let app_no_info_seal = td.path().join("NoInfoSeal.app");
+    fs::create_dir_all(&app_no_info_seal).unwrap();
+    let info_xml = make_info_xml("com.example.noinfoseal", Some("NoInfoSeal"), "APPL");
+    fs::write(app_no_info_seal.join("Info.plist"), &info_xml).unwrap();
+    let standalone_opts = PureSignOptions {
+        identifier: "com.example.noinfoseal".into(),
+        team_id: String::new(),
+        entitlements: None,
+        info_plist_bytes: None,
+        code_resources_bytes: None,
+        material: SigningMaterial::AdHoc,
+    };
+    let signed_no_info =
+        sign_macho_bytes(&synth_macho_64(0x0100_000c, MH_EXECUTE), &standalone_opts).unwrap();
+    fs::write(app_no_info_seal.join("NoInfoSeal"), &signed_no_info).unwrap();
+    let err = verify_signature_pure(&app_no_info_seal).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        Some(VerifyErrorKind::MissingInfoPlistSeal),
+        "got: {err:#}"
+    );
+    assert!(verify_error_kind(&err)
+        .unwrap()
+        .is_simulator_linker_seal_omission());
+    assert!(err
+        .to_string()
+        .contains("missing non-zero special slot -1 for bundle Info.plist"));
+    let wrapped = err.context("outer bundle verify");
+    assert_eq!(
+        verify_error_kind(&wrapped),
+        Some(VerifyErrorKind::MissingInfoPlistSeal)
+    );
+
+    // 3. MissingCodeResources: bundle whose Mach-O seals Info.plist (slot -1) but lacks
+    //    `_CodeSignature/CodeResources` on disk.
+    let app_no_cr = td.path().join("NoCodeResources.app");
+    fs::create_dir_all(&app_no_cr).unwrap();
+    let info_xml = make_info_xml("com.example.nocr", Some("NoCodeResources"), "APPL");
+    fs::write(app_no_cr.join("Info.plist"), &info_xml).unwrap();
+    let info_only_opts = PureSignOptions {
+        identifier: "com.example.nocr".into(),
+        team_id: String::new(),
+        entitlements: None,
+        info_plist_bytes: Some(info_xml.clone()),
+        code_resources_bytes: None,
+        material: SigningMaterial::AdHoc,
+    };
+    let signed_info_only =
+        sign_macho_bytes(&synth_macho_64(0x0100_000c, MH_EXECUTE), &info_only_opts).unwrap();
+    fs::write(app_no_cr.join("NoCodeResources"), &signed_info_only).unwrap();
+    let err = verify_signature_pure(&app_no_cr).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        Some(VerifyErrorKind::MissingCodeResources),
+        "got: {err:#}"
+    );
+    assert!(verify_error_kind(&err)
+        .unwrap()
+        .is_simulator_linker_seal_omission());
+    assert_eq!(
+        err.to_string(),
+        "signed bundle missing _CodeSignature/CodeResources"
+    );
+    let wrapped = err.context("outer missing cr");
+    assert_eq!(
+        verify_error_kind(&wrapped),
+        Some(VerifyErrorKind::MissingCodeResources)
+    );
+
+    // 4. MissingCodeResourcesSeal: `_CodeSignature/CodeResources` exists on disk, Info.plist is
+    //    sealed in slot -1, but slot -3 in the CodeDirectory is zero/absent.
+    fs::create_dir_all(app_no_cr.join("_CodeSignature")).unwrap();
+    fs::write(
+        app_no_cr.join("_CodeSignature").join("CodeResources"),
+        b"<plist version=\"1.0\"><dict/></plist>",
+    )
+    .unwrap();
+    let err = verify_signature_pure(&app_no_cr).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        Some(VerifyErrorKind::MissingCodeResourcesSeal),
+        "got: {err:#}"
+    );
+    assert!(verify_error_kind(&err)
+        .unwrap()
+        .is_simulator_linker_seal_omission());
+    assert!(err
+        .to_string()
+        .contains("missing non-zero special slot -3 for CodeResources"));
+    let wrapped = err.context("outer missing slot -3");
+    assert_eq!(
+        verify_error_kind(&wrapped),
+        Some(VerifyErrorKind::MissingCodeResourcesSeal)
+    );
+
+    // 5. Negative check A: tampered code page in a signed Mach-O MUST return `None`.
+    let tampered_bin = td.path().join("TamperedBin");
+    let mut signed_bytes =
+        sign_macho_bytes(&synth_macho_64(0x0100_000c, MH_EXECUTE), &standalone_opts).unwrap();
+    // Flip a byte inside `__TEXT` (page 0, well before LC_CODE_SIGNATURE).
+    signed_bytes[0x1000] ^= 0xff;
+    fs::write(&tampered_bin, &signed_bytes).unwrap();
+    let err = verify_signature_pure(&tampered_bin).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        None,
+        "tampered code page must NOT classify as VerifyErrorKind, got: {err:#}"
+    );
+
+    // 6. Negative check B: Info.plist digest mismatch MUST return `None`.
+    let tampered_app = td.path().join("TamperedApp.app");
+    fs::create_dir_all(&tampered_app).unwrap();
+    let info_xml = make_info_xml("com.example.tampered", Some("TamperedApp"), "APPL");
+    fs::write(tampered_app.join("Info.plist"), &info_xml).unwrap();
+    fs::write(
+        tampered_app.join("TamperedApp"),
+        synth_macho_64(0x0100_000c, MH_EXECUTE),
+    )
+    .unwrap();
+    sign_single_item_pure(&tampered_app, "", None, &SigningMaterial::AdHoc).unwrap();
+    let mut modified_info = info_xml.clone();
+    modified_info.push(b'\n');
+    fs::write(tampered_app.join("Info.plist"), &modified_info).unwrap();
+    let err = verify_signature_pure(&tampered_app).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        None,
+        "Info.plist digest mismatch must NOT classify as VerifyErrorKind, got: {err:#}"
+    );
+
+    // Restore Info.plist and tamper CodeResources digest instead -> MUST return `None`.
+    fs::write(tampered_app.join("Info.plist"), &info_xml).unwrap();
+    let cr_path = tampered_app.join("_CodeSignature").join("CodeResources");
+    let mut cr_bytes = fs::read(&cr_path).unwrap();
+    cr_bytes.push(b'\n');
+    fs::write(&cr_path, &cr_bytes).unwrap();
+    let err = verify_signature_pure(&tampered_app).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        None,
+        "CodeResources digest mismatch must NOT classify as VerifyErrorKind, got: {err:#}"
+    );
+
+    // 7. Negative check C: detached resource bundle missing CodeResources MUST return `None`.
+    let res_bundle = td.path().join("DetachedRes.bundle");
+    fs::create_dir_all(&res_bundle).unwrap();
+    fs::write(
+        res_bundle.join("Info.plist"),
+        make_info_xml("com.example.resbundle", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(res_bundle.join("data.txt"), b"payload").unwrap();
+    sign_single_item_pure(&res_bundle, "", None, &SigningMaterial::AdHoc).unwrap();
+    fs::remove_file(res_bundle.join("_CodeSignature").join("CodeResources")).unwrap();
+    let err = verify_signature_pure(&res_bundle).unwrap_err();
+    assert_eq!(
+        verify_error_kind(&err),
+        None,
+        "detached resource bundle error must NOT classify as Mach-O linker seal omission, got: {err:#}"
+    );
+
+    // 8. Negative check D: untyped string error mimicking the message MUST return `None`.
+    let fake_err = anyhow::anyhow!("missing LC_CODE_SIGNATURE in slice 0");
+    assert_eq!(verify_error_kind(&fake_err), None);
+
+    // 9. Negative check E: a properly sealed bundle with an unsigned or linker-signed nested
+    //    framework sealed by `cdhash` MUST classify as `NestedCodeItem` (NOT a simulator linker
+    //    seal omission), even when wrapped in outer `.context(...)`.
+    let nested_host = td.path().join("NestedHost.app");
+    let nested_contents = nested_host.join("Contents");
+    let nested_macos = nested_contents.join("MacOS");
+    let nested_fw = nested_contents.join("Frameworks/Sub.framework");
+    fs::create_dir_all(&nested_macos).unwrap();
+    fs::create_dir_all(&nested_fw).unwrap();
+    fs::write(
+        nested_contents.join("Info.plist"),
+        make_info_xml("com.example.nestedhost", Some("NestedHost"), "APPL"),
+    )
+    .unwrap();
+    fs::write(
+        nested_macos.join("NestedHost"),
+        synth_macho_64(0x0100_000c, MH_EXECUTE),
+    )
+    .unwrap();
+    fs::write(
+        nested_fw.join("Info.plist"),
+        make_info_xml("com.example.nestedhost.sub", Some("Sub"), "FMWK"),
+    )
+    .unwrap();
+    fs::write(nested_fw.join("Sub"), synth_macho_64(0x0100_000c, 6)).unwrap();
+    sign_app_tree_pure(&nested_host, "", &BTreeMap::new(), &SigningMaterial::AdHoc).unwrap();
+    assert!(verify_signature_pure(&nested_host).unwrap().valid);
+    // Replace the sealed nested framework binary with an unsigned Mach-O (MissingCodeSignature).
+    fs::write(nested_fw.join("Sub"), synth_macho_64(0x0100_000c, 6)).unwrap();
+    let err = verify_signature_pure(&nested_host).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("verifying nested code item Frameworks/Sub.framework"),
+        "expected nested code item error, got: {err:#}"
+    );
+    assert_eq!(
+        verify_error_kind(&err),
+        Some(VerifyErrorKind::NestedCodeItem),
+        "unsigned nested framework must classify as NestedCodeItem, got: {err:#}"
+    );
+    assert!(
+        !verify_error_kind(&err)
+            .unwrap()
+            .is_simulator_linker_seal_omission(),
+        "NestedCodeItem must NOT be treated as a top-level simulator linker seal omission"
+    );
+    let wrapped = err.context("outer bundle verification");
+    assert_eq!(
+        verify_error_kind(&wrapped),
+        Some(VerifyErrorKind::NestedCodeItem),
+        "NestedCodeItem boundary must remain outermost even when wrapped with .context(...)"
+    );
+}
+
+#[test]
+fn nested_resource_bundle_inside_framework_is_not_independently_signed() {
+    let make_info_xml = |bid: &str, exec: Option<&str>, pkg: &str| -> String {
+        let exec_entry = exec
+            .map(|e| format!("<key>CFBundleExecutable</key><string>{e}</string>"))
+            .unwrap_or_default();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{bid}</string>
+{exec_entry}
+<key>CFBundlePackageType</key><string>{pkg}</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>"#
+        )
+    };
+    let td = tempfile::tempdir().unwrap();
+    let app = td.path().join("WordPressDemo.app");
+    let top_bundle = app.join("TopLevelSPM.bundle");
+    let fw = app.join("Frameworks/Gutenberg.framework");
+    let fw_res_bundle = fw.join("RCTI18nStrings.bundle");
+    let fw_exec_bundle = fw.join("LoadablePlugin.bundle");
+    fs::create_dir_all(&top_bundle).unwrap();
+    fs::create_dir_all(&fw_res_bundle).unwrap();
+    fs::create_dir_all(&fw_exec_bundle).unwrap();
+
+    fs::write(
+        app.join("Info.plist"),
+        make_info_xml("com.example.wp", Some("WordPressDemo"), "APPL"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("WordPressDemo"),
+        synth_macho_64(0x0100_000c, MH_EXECUTE),
+    )
+    .unwrap();
+
+    // Top-level SPM resource-only .bundle inside .app MUST still be signed.
+    fs::write(
+        top_bundle.join("Info.plist"),
+        make_info_xml("com.example.wp.top", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(top_bundle.join("strings.txt"), b"top\n").unwrap();
+
+    // Embedded .framework with both a resource-only .bundle and a loadable Mach-O .bundle.
+    fs::write(
+        fw.join("Info.plist"),
+        make_info_xml("com.example.wp.gutenberg", Some("Gutenberg"), "FMWK"),
+    )
+    .unwrap();
+    fs::write(fw.join("Gutenberg"), synth_macho_64(0x0100_000c, 6)).unwrap();
+
+    fs::write(
+        fw_res_bundle.join("Info.plist"),
+        make_info_xml("com.example.wp.rct", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(fw_res_bundle.join("en.strings"), b"\"ok\" = \"OK\";\n").unwrap();
+
+    fs::write(
+        fw_exec_bundle.join("Info.plist"),
+        make_info_xml("com.example.wp.plugin", Some("LoadablePlugin"), "BNDL"),
+    )
+    .unwrap();
+    fs::write(
+        fw_exec_bundle.join("LoadablePlugin"),
+        synth_macho_64(0x0100_000c, 8),
+    )
+    .unwrap();
+
+    sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc).unwrap();
+
+    assert!(
+        top_bundle.join("_CodeSignature/CodeResources").is_file(),
+        "top-level SPM resource .bundle inside .app must remain independently signed"
+    );
+    assert!(
+        !fw_res_bundle.join("_CodeSignature").exists(),
+        "resource-only .bundle nested inside .framework must NOT receive its own _CodeSignature"
+    );
+    assert!(
+        fw_exec_bundle
+            .join("_CodeSignature/CodeResources")
+            .is_file(),
+        "executable loadable .bundle nested inside .framework must still be signed"
+    );
+    assert!(verify_signature_pure(&fw).unwrap().valid);
+    assert!(verify_signature_pure(&app).unwrap().valid);
+
+    // Mutating a file inside the framework's resource-only .bundle must break framework
+    // verification, proving its files are sealed directly by the enclosing framework's CodeResources.
+    fs::write(
+        fw_res_bundle.join("en.strings"),
+        b"\"ok\" = \"TAMPERED\";\n",
+    )
+    .unwrap();
+    assert!(
+        verify_signature_pure(&fw).is_err(),
+        "tampering with framework nested resource .bundle must fail framework signature verification"
+    );
+}
+
+#[test]
+fn sign_app_tree_respects_explicit_nested_framework_resource_bundle_policy_without_suffix_sniffing()
+{
+    let make_info_xml = |bid: &str, exec: Option<&str>, pkg: &str| -> String {
+        let exec_entry = exec
+            .map(|e| format!("<key>CFBundleExecutable</key><string>{e}</string>"))
+            .unwrap_or_default();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{bid}</string>
+{exec_entry}
+<key>CFBundlePackageType</key><string>{pkg}</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>"#
+        )
+    };
+    let td = tempfile::tempdir().unwrap();
+    let app = td.path().join("PromotedDemo.app");
+    let promoted_fw = app.join("Frameworks/CoreRes_1234567890ABCDEF_PackageProduct.framework");
+    let promoted_res_bundle = promoted_fw.join("Pkg_CoreRes.bundle");
+    let promoted_unlisted_bundle = promoted_fw.join("Unlisted.bundle");
+    let module_fw = app.join("Frameworks/SharedMod.framework");
+    let module_listed_bundle = module_fw.join("Pkg_SharedMod.bundle");
+    let native_fw = app.join("Frameworks/NativeKit.framework");
+    let native_res_bundle = native_fw.join("NativeStrings.bundle");
+    for d in [
+        &promoted_res_bundle,
+        &promoted_unlisted_bundle,
+        &module_listed_bundle,
+        &native_res_bundle,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        app.join("Info.plist"),
+        make_info_xml("com.example.promoted", Some("PromotedDemo"), "APPL"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("PromotedDemo"),
+        synth_macho_64(0x0100_000c, MH_EXECUTE),
+    )
+    .unwrap();
+
+    fs::write(
+        promoted_fw.join("Info.plist"),
+        make_info_xml(
+            "Pkg.CoreRes",
+            Some("CoreRes_1234567890ABCDEF_PackageProduct"),
+            "FMWK",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        promoted_fw.join("CoreRes_1234567890ABCDEF_PackageProduct"),
+        synth_macho_64(0x0100_000c, 6),
+    )
+    .unwrap();
+    fs::write(
+        promoted_res_bundle.join("Info.plist"),
+        make_info_xml("Pkg.CoreRes.resources", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(promoted_res_bundle.join("greeting.txt"), b"hello\n").unwrap();
+    fs::write(
+        promoted_unlisted_bundle.join("Info.plist"),
+        make_info_xml("Pkg.CoreRes.unlisted", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(promoted_unlisted_bundle.join("extra.txt"), b"extra\n").unwrap();
+
+    fs::write(
+        module_fw.join("Info.plist"),
+        make_info_xml("Pkg.SharedMod", Some("SharedMod"), "FMWK"),
+    )
+    .unwrap();
+    fs::write(module_fw.join("SharedMod"), synth_macho_64(0x0100_000c, 6)).unwrap();
+    fs::write(
+        module_listed_bundle.join("Info.plist"),
+        make_info_xml("Pkg.SharedMod.resources", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(module_listed_bundle.join("mod.txt"), b"mod\n").unwrap();
+
+    fs::write(
+        native_fw.join("Info.plist"),
+        make_info_xml("com.example.nativekit", Some("NativeKit"), "FMWK"),
+    )
+    .unwrap();
+    fs::write(native_fw.join("NativeKit"), synth_macho_64(0x0100_000c, 6)).unwrap();
+    fs::write(
+        native_res_bundle.join("Info.plist"),
+        make_info_xml("com.example.nativekit.strings", None, "BNDL"),
+    )
+    .unwrap();
+    fs::write(native_res_bundle.join("en.strings"), b"\"ok\" = \"OK\";\n").unwrap();
+
+    // 1. Default policy (`SealInEnclosingFramework`) must NOT sniff `_PackageProduct.framework`:
+    //    NONE of the framework-nested resource-only `.bundle`s receive `_CodeSignature/`.
+    sign_app_tree_pure(&app, "", &BTreeMap::new(), &SigningMaterial::AdHoc).unwrap();
+    for b in [
+        &promoted_res_bundle,
+        &promoted_unlisted_bundle,
+        &module_listed_bundle,
+        &native_res_bundle,
+    ] {
+        assert!(
+            !b.join("_CodeSignature").exists(),
+            "default policy must NOT independently sign framework-nested resource bundle {}",
+            b.display()
+        );
+    }
+    assert!(verify_signature_pure(&promoted_fw).unwrap().valid);
+    assert!(verify_signature_pure(&module_fw).unwrap().valid);
+    assert!(verify_signature_pure(&native_fw).unwrap().valid);
+    assert!(verify_signature_pure(&app).unwrap().valid);
+
+    // 2. Explicit `SignListedBundles` signs ONLY the listed bundles (supporting both exact path
+    //    and path relative to `root_app`), regardless of framework naming convention.
+    let policy = NestedFrameworkResourceBundlePolicy::from_listed_bundles(
+        std::collections::BTreeSet::from([
+            promoted_res_bundle.clone(),
+            PathBuf::from("Frameworks/SharedMod.framework/Pkg_SharedMod.bundle"),
+        ]),
+    );
+    sign_app_tree_with_policy(
+        &app,
+        "",
+        &BTreeMap::new(),
+        &SigningMaterial::AdHoc,
+        &SignSettings::default(),
+        &policy,
+    )
+    .unwrap();
+
+    assert!(
+        promoted_res_bundle
+            .join("_CodeSignature/CodeResources")
+            .is_file(),
+        "explicitly listed exact bundle path must be independently signed"
+    );
+    assert!(
+        module_listed_bundle
+            .join("_CodeSignature/CodeResources")
+            .is_file(),
+        "explicitly listed relative bundle path inside non-suffixed framework must be independently signed"
+    );
+    assert!(
+        !promoted_unlisted_bundle.join("_CodeSignature").exists(),
+        "unlisted sibling bundle even inside *_PackageProduct.framework must remain sealed by enclosing framework"
+    );
+    assert!(
+        !native_res_bundle.join("_CodeSignature").exists(),
+        "unlisted native framework resource bundle must remain sealed by enclosing framework"
+    );
+    assert!(verify_signature_pure(&promoted_res_bundle).unwrap().valid);
+    assert!(verify_signature_pure(&module_listed_bundle).unwrap().valid);
+    assert!(verify_signature_pure(&promoted_fw).unwrap().valid);
+    assert!(verify_signature_pure(&module_fw).unwrap().valid);
+    assert!(verify_signature_pure(&native_fw).unwrap().valid);
+    assert!(verify_signature_pure(&app).unwrap().valid);
+
+    fs::write(promoted_res_bundle.join("greeting.txt"), b"tampered\n").unwrap();
+    assert!(
+        verify_signature_pure(&promoted_res_bundle).is_err(),
+        "tampering with explicitly signed resource .bundle must fail its own signature verification"
+    );
+
+    // 3. `ResignExistingSignedBundles` (used by `resign_app_tree_pure` and
+    //    `sign_app_tree_preserving_entitlements`) re-signs nested resource `.bundle`s that
+    //    ALREADY carry `_CodeSignature/CodeResources` (restoring a valid signature over the
+    //    updated file) while keeping unsigned `.framework/*.bundle`s sealed in their enclosing
+    //    framework.
+    resign_app_tree_pure(
+        &app,
+        "NEWTEAM999",
+        &BTreeMap::new(),
+        &SigningMaterial::AdHoc,
+    )
+    .unwrap();
+    assert!(verify_signature_pure(&promoted_res_bundle).unwrap().valid);
+    assert!(verify_signature_pure(&module_listed_bundle).unwrap().valid);
+    assert!(
+        !promoted_unlisted_bundle.join("_CodeSignature").exists(),
+        "unsigned sibling bundle must stay sealed during resign_app_tree_pure"
+    );
+    assert!(
+        !native_res_bundle.join("_CodeSignature").exists(),
+        "unsigned native framework resource bundle must stay sealed during resign_app_tree_pure"
+    );
+    assert!(verify_signature_pure(&promoted_fw).unwrap().valid);
+    assert!(verify_signature_pure(&app).unwrap().valid);
+
+    // Same structural preservation via `sign_app_tree_preserving_entitlements` (CLI/MCP/post-actions).
+    fs::write(module_listed_bundle.join("mod.txt"), b"mod-v2\n").unwrap();
+    assert!(verify_signature_pure(&module_listed_bundle).is_err());
+    sign_app_tree_preserving_entitlements(
+        &app,
+        "PRESERVETM",
+        &BTreeMap::new(),
+        &SigningMaterial::AdHoc,
+        &SignSettings::default(),
+    )
+    .unwrap();
+    assert!(verify_signature_pure(&module_listed_bundle).unwrap().valid);
+    assert!(!native_res_bundle.join("_CodeSignature").exists());
+    assert!(verify_signature_pure(&app).unwrap().valid);
+
+    // 4. `SignListedBundles` must fail closed if any listed path does not match a nested
+    //    framework resource-only `.bundle` under `root_app` (never silently ignoring typos).
+    let bad_policy = NestedFrameworkResourceBundlePolicy::from_listed_bundles(
+        std::collections::BTreeSet::from([
+            promoted_res_bundle.clone(),
+            PathBuf::from("Frameworks/SharedMod.framework/NonExistentTypo.bundle"),
+        ]),
+    );
+    let err = sign_app_tree_with_policy(
+        &app,
+        "",
+        &BTreeMap::new(),
+        &SigningMaterial::AdHoc,
+        &SignSettings::default(),
+        &bad_policy,
+    )
+    .expect_err("unmatched path in SignListedBundles must fail closed");
+    assert!(
+        err.to_string().contains("unmatched") && err.to_string().contains("NonExistentTypo.bundle"),
+        "unexpected unmatched policy error: {err:#}"
+    );
 }

@@ -1,5 +1,7 @@
 use super::*;
+use crate::direct_macos::keys::CasCounters;
 use crate::pbxproj_build::PbxProject;
+use std::sync::Mutex;
 
 fn sample_target(id: &str, name: &str, ptype: &str) -> ResolvedPbxTarget {
     ResolvedPbxTarget {

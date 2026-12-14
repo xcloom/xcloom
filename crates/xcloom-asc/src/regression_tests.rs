@@ -1,17 +1,35 @@
 //! Regression tests for App Store Connect client defects found in code review.
 //! All mock servers enforce the documented request contract (`crate::contract`).
 
-use crate::*;
+use crate::chunk::{
+    backoff_delay, build_upload_uti_for, parse_retry_after, read_file_range,
+    ASC_BUILD_UPLOAD_PLATFORMS, BUILD_UPLOAD_ASSET_TYPE,
+};
+use crate::credentials::AscCredentials;
+use crate::provision::{AscProfileType, ProvisionOptions, ProvisionRequest, ProvisionedAssets};
+use crate::redact::{redact_tokens, redact_url};
+use crate::testflight::{TestFlightReleaseOptions, WaitForBuildOptions};
+use crate::upload::{
+    AscSleeper, AscUploadClient, PreparedBuildUpload, RetryPolicy, UploadHeader, UploadOperation,
+};
 use axum::extract::Path as AxumPath;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
+use bytes::Bytes;
+use md5::Md5;
+use p256::ecdsa::SigningKey;
 use p256::elliptic_curve::Generate as _;
 use p256::pkcs8::{EncodePrivateKey, LineEnding};
 use serde_json::{json, Value};
+use sha2::Digest;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use xcloom_sign::apple_ca::EMBEDDED_APPLE_CA_DERS;
 use xcloom_sign::der_cms::{
     build_x500_name_cn, build_x509_certificate_der, extract_x509_meta, CodeSignPrivateKey,
@@ -1160,6 +1178,18 @@ mod proptests {
             let u = format!("https://h.example.com/{path}?{q}");
             prop_assert_eq!(redact_url(&u), format!("https://h.example.com/{path}?<redacted>"));
         }
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo_and_query_via_core_redactor() {
+        assert_eq!(
+            redact_url("https://ci:hunter2@h.example.com/upload/part1?sig=secret#frag"),
+            "https://<redacted>@h.example.com/upload/part1?<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://token@h.example.com/upload/part1"),
+            "https://<redacted>@h.example.com/upload/part1"
+        );
     }
 }
 

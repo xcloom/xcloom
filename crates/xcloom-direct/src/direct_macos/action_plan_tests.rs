@@ -2,6 +2,22 @@
 //! explicit-module Swift argv rewriting tests, `CasCounters` truncation tests, and
 //! `SwiftSourceInput` / `SwiftSourceReader` tests.
 
+use super::action_plan::{
+    build_clang_action_breakdown, build_clang_flags_pure, build_clang_single_file_argv_pure,
+    build_hot_frontend_common_args_pure, build_link_action_breakdown, build_link_clang_args_pure,
+    build_link_flags_and_key_flags_pure, build_spm_swift_common_args_pure,
+    build_swift_action_breakdown, build_swift_driver_invocation_pure,
+    build_swift_frontend_emit_module_args_pure, build_xcode_swift_base_flags_pure,
+    compute_clang_cache_key_pure, lower_swiftc_args_to_frontend_args,
+    lower_swiftc_to_frontend_common, normalize_breakdown_arg, plan_dynamic_swift_argv_for_prepared,
+    ClangBreakdownSpec, ClangCacheKeyInput, ClangFlagsSpec, HotFrontendCommonArgsSpec,
+    LinkBreakdownSpec, LinkClangArgsSpec, LinkDepFact, LinkFlagsSpec, NormalizationRootPaths,
+    NormalizationRoots, SpmDepSearchInput, SpmLinkFact, SpmSwiftCommonFlagsSpec,
+    SwiftBreakdownSpec, SwiftDriverInvocationSpec, SwiftDriverMode, SwiftEmitModuleArgSpec,
+    XcodeSwiftBaseFlagsSpec,
+};
+use super::objc_fw::{CSourceCompileArgsSpec, CTargetHeaderFingerprints};
+use super::toolchain::LlvmLtoMode;
 use super::*;
 use crate::pbxproj_build::{PbxSourceFile, ResolvedPbxTarget, SourceLanguage};
 use sha2::{Digest, Sha256};
@@ -902,10 +918,6 @@ fn golden_link_app_framework_and_test_bundle_argv_and_env_invariance() {
         sdk_s.clone(),
         "-L".to_string(),
         sdk_swift_s.clone(),
-        "-Xlinker".to_string(),
-        "-rpath".to_string(),
-        "-Xlinker".to_string(),
-        "@executable_path/Frameworks".to_string(),
         "-L".to_string(),
         tc_swift_s.clone(),
         "-Xlinker".to_string(),
@@ -1004,10 +1016,6 @@ fn golden_link_app_framework_and_test_bundle_argv_and_env_invariance() {
         sdk_s.clone(),
         "-L".to_string(),
         sdk_swift_s.clone(),
-        "-Xlinker".to_string(),
-        "-rpath".to_string(),
-        "-Xlinker".to_string(),
-        "@executable_path/Frameworks".to_string(),
         "-L".to_string(),
         tc_swift_s.clone(),
         "-dynamiclib".to_string(),
@@ -1059,10 +1067,6 @@ fn golden_link_app_framework_and_test_bundle_argv_and_env_invariance() {
         sdk_s,
         "-L".to_string(),
         sdk_swift_s,
-        "-Xlinker".to_string(),
-        "-rpath".to_string(),
-        "-Xlinker".to_string(),
-        "@executable_path/Frameworks".to_string(),
         "-L".to_string(),
         tc_swift_s,
         "-bundle".to_string(),
@@ -1147,6 +1151,7 @@ fn link_dep_matches_name_parity_case_sensitive_module_stripped_and_app_targets()
             is_mergeable: false,
             has_cxx: false,
             has_swift: false,
+            has_spm_deps: false,
             is_appex_or_app: false,
             dynamic_export_digest: None,
         },
@@ -1160,6 +1165,7 @@ fn link_dep_matches_name_parity_case_sensitive_module_stripped_and_app_targets()
             is_mergeable: false,
             has_cxx: false,
             has_swift: false,
+            has_spm_deps: false,
             is_appex_or_app: false,
             dynamic_export_digest: None,
         },
@@ -1174,6 +1180,7 @@ fn link_dep_matches_name_parity_case_sensitive_module_stripped_and_app_targets()
             is_mergeable: false,
             has_cxx: false,
             has_swift: false,
+            has_spm_deps: false,
             is_appex_or_app: true,
             dynamic_export_digest: None,
         },
@@ -1791,9 +1798,9 @@ fn watch_simulator_toolchain_facts_emit_watchsimulator_swift_lib_and_appex_defau
         "watchOS Simulator link flags must not contain device watchos swift lib dir: {watch_flags:?}"
     );
 
-    // App extension with unset or `$(inherited)`-only LD_RUNPATH_SEARCH_PATHS gets both
-    // `@executable_path/Frameworks` and `@executable_path/../../Frameworks` so dynamic SPM
-    // frameworks embedded in the host app are resolvable at launch.
+    // App extension with unset or `$(inherited)`-only LD_RUNPATH_SEARCH_PATHS must NOT receive
+    // fabricated `@executable_path/Frameworks` or `@executable_path/../../Frameworks` rpaths
+    // (matching Xcode 27.2 `Ld.xcspec` `DefaultValue = ""`), while explicit entries are emitted.
     let ios_tc = recorded_toolchain_facts();
     for settings in [&[][..], &[("LD_RUNPATH_SEARCH_PATHS", "$(inherited)")][..]] {
         let appex = minimal_pbx_target(
@@ -1825,18 +1832,50 @@ fn watch_simulator_toolchain_facts_emit_watchsimulator_swift_lib_and_appex_defau
             &ios_tc,
         );
         assert!(
-            ext_flags
-                .windows(4)
-                .any(|w| w[1] == "-rpath" && w[3] == "@executable_path/Frameworks"),
-            "appex missing @executable_path/Frameworks for settings={settings:?}: {ext_flags:?}"
-        );
-        assert!(
-            ext_flags
-                .windows(4)
-                .any(|w| w[1] == "-rpath" && w[3] == "@executable_path/../../Frameworks"),
-            "appex missing @executable_path/../../Frameworks for settings={settings:?}: {ext_flags:?}"
+            !ext_flags.iter().any(|f| f == "-rpath"),
+            "appex with unset LD_RUNPATH_SEARCH_PATHS must emit no -rpath for settings={settings:?}: {ext_flags:?}"
         );
     }
+    let explicit_appex = minimal_pbx_target(
+        "WidgetExtExplicit",
+        "com.apple.product-type.app-extension",
+        &[(
+            "LD_RUNPATH_SEARCH_PATHS",
+            "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks",
+        )],
+    );
+    let (explicit_ext_flags, _, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &explicit_appex,
+            is_dylib: false,
+            is_appex: true,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: None,
+            triple: "arm64-apple-ios17.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: &[],
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &ios_tc,
+    );
+    assert!(
+        explicit_ext_flags
+            .windows(4)
+            .any(|w| w[1] == "-rpath" && w[3] == "@executable_path/Frameworks")
+            && explicit_ext_flags
+                .windows(4)
+                .any(|w| w[1] == "-rpath" && w[3] == "@executable_path/../../Frameworks"),
+        "appex with explicit LD_RUNPATH_SEARCH_PATHS must preserve all entries: {explicit_ext_flags:?}"
+    );
 
     let watch_fe =
         lower_swiftc_to_frontend_common(&[], watch_sim_tc.sdk_target, "11.2", true, None, &[]);
@@ -1952,7 +1991,8 @@ fn link_flags_cover_dynamic_spm_syslibroot_pure_objc_rpath_and_weak_frameworks()
         "strongly linked framework must not also be emitted weak: {dep_flags:?}"
     );
 
-    // 3. Objective-C target linking a Swift static library dependency STILL emits `/usr/lib/swift`.
+    // 3. Objective-C target linking a Swift static library dependency STILL emits `/usr/lib/swift`,
+    //    and a linked framework carrying transitive SwiftPM deps emits `@loader_path` (matching Xcode 27.2).
     let swift_dep = LinkDepFact {
         module_name: "SwiftHelper".to_string(),
         product_name: "SwiftHelper".to_string(),
@@ -1962,6 +2002,7 @@ fn link_flags_cover_dynamic_spm_syslibroot_pure_objc_rpath_and_weak_frameworks()
         is_mergeable: false,
         has_cxx: false,
         has_swift: true,
+        has_spm_deps: true,
         is_appex_or_app: false,
         dynamic_export_digest: None,
     };
@@ -1993,6 +2034,12 @@ fn link_flags_cover_dynamic_spm_syslibroot_pure_objc_rpath_and_weak_frameworks()
             .windows(4)
             .any(|w| w[1] == "-rpath" && w[3] == "/usr/lib/swift"),
         "ObjC target linking a Swift dep must keep /usr/lib/swift rpath: {mixed_flags:?}"
+    );
+    assert!(
+        mixed_flags
+            .windows(4)
+            .any(|w| w[1] == "-rpath" && w[3] == "@loader_path"),
+        "target linking a dep with SwiftPM packages must emit @loader_path rpath: {mixed_flags:?}"
     );
 }
 
@@ -2072,5 +2119,369 @@ fn toolchain_facts_derives_max_swift_compat_cutoff_and_sandbox_cmd_scrubs_sdkroo
         envs.iter()
             .any(|(k, v)| *k == std::ffi::OsStr::new("SDKROOT") && v.is_none()),
         "direct_command_with_sandbox must explicitly env_remove SDKROOT, got {envs:?}"
+    );
+}
+
+#[test]
+fn dynamic_spm_swift_vs_clang_only_and_release_loader_path_parity() {
+    let tc = recorded_toolchain_facts();
+    let base_target = |id: &str, rpath: Option<&str>| {
+        let mut bs = BTreeMap::new();
+        if let Some(rp) = rpath {
+            bs.insert("LD_RUNPATH_SEARCH_PATHS".into(), rp.into());
+        }
+        ResolvedPbxTarget {
+            id: id.into(),
+            name: "Mod".into(),
+            product_name: "Mod".into(),
+            product_type: "com.apple.product-type.framework".into(),
+            build_settings: bs,
+            ..Default::default()
+        }
+    };
+    let fake_spm = SpmLinkFact {
+        key: "pkg::Mod".into(),
+        archive_path: Some(super::action_plan::FileExistenceFact {
+            path: PathBuf::from("/tmp/libMod.a"),
+            exists: true,
+        }),
+        archive_digest: None,
+        dynamic_framework_bundle: None,
+        link_dynamic_framework: false,
+        force_load: false,
+        has_cxx: false,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+    };
+
+    // 1. Pure C/ObjC dynamic SPM framework (`SPM_DYN_CLANG_`, Release) uses `-isysroot`, omits
+    //    `/usr/lib/swift` and `@loader_path`, and omits `-fobjc-link-runtime` (matching Xcode).
+    let clang_t = base_target("SPM_DYN_CLANG_logpkg_ObjCLog", None);
+    let (clang_lf, clang_df, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &clang_t,
+            is_dylib: true,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: false,
+            install_name: Some("@rpath/ObjCLog.framework/ObjCLog"),
+            triple: "arm64-apple-ios16.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: std::slice::from_ref(&fake_spm),
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(clang_lf.iter().any(|f| f == "-isysroot"));
+    assert!(!clang_lf.iter().any(|f| f == "-syslibroot"));
+    assert!(!clang_lf.iter().any(|f| f == "/usr/lib/swift"));
+    assert!(!clang_lf.iter().any(|f| f == "@loader_path"));
+    assert!(!clang_df.iter().any(|f| f == "-fobjc-link-runtime"));
+
+    // 2. Swift dynamic SPM framework (`SPM_DYN_SWIFT_`) uses `-syslibroot` and keeps
+    //    `/usr/lib/swift` even on iOS 16.0, omitting `@loader_path` when Release / leaf module.
+    let swift_t = base_target("SPM_DYN_SWIFT_corepkg_Core", None);
+    let (swift_lf, swift_df, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &swift_t,
+            is_dylib: true,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: false,
+            install_name: Some("@rpath/Core.framework/Core"),
+            triple: "arm64-apple-ios16.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: std::slice::from_ref(&fake_spm),
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(swift_lf.iter().any(|f| f == "-syslibroot"));
+    assert!(swift_lf.iter().any(|f| f == "/usr/lib/swift"));
+    assert!(!swift_lf.iter().any(|f| f == "@loader_path"));
+    assert!(swift_df.iter().any(|f| f == "-fobjc-link-runtime"));
+
+    // 3. Non-SPM consumer emits `@loader_path` for SPM deps in Debug, and omits it in Release.
+    let app_t = base_target("APP", Some("@executable_path/Frameworks"));
+    let (dbg_lf, _, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &app_t,
+            is_dylib: false,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: None,
+            triple: "arm64-apple-ios16.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: std::slice::from_ref(&fake_spm),
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    let (rel_lf, _, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &app_t,
+            is_dylib: false,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: false,
+            install_name: None,
+            triple: "arm64-apple-ios16.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: std::slice::from_ref(&fake_spm),
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(dbg_lf.iter().any(|f| f == "@loader_path"));
+    assert!(!rel_lf.iter().any(|f| f == "@loader_path"));
+
+    // 4. Dynamic SPM framework linking a dynamic `.xcframework` omits `@executable_path/Frameworks`
+    //    in `dep_link_flags` (matching Xcode 27.2's `["/usr/lib/swift", "@loader_path"]`).
+    let dyn_xcf = crate::xcframework::ResolvedXcFrameworkSlice {
+        xcframework_dir: PathBuf::from("/tmp/ogg.xcframework"),
+        xcframework_name: "ogg".into(),
+        info: crate::xcframework::XcFrameworkSliceInfo {
+            library_identifier: "ios-arm64-simulator".into(),
+            library_path: "ogg.framework".into(),
+            binary_path: None,
+            headers_path: None,
+            bitcode_symbol_maps_path: None,
+            debug_symbols_path: None,
+            supported_platform: "ios".into(),
+            supported_platform_variant: Some("simulator".into()),
+            supported_architectures: vec!["arm64".into()],
+        },
+        slice_dir: PathBuf::from("/tmp/ogg.xcframework/ios-arm64-simulator"),
+        library_path: PathBuf::from("/tmp/ogg.xcframework/ios-arm64-simulator/ogg.framework"),
+        binary_path: PathBuf::from("/tmp/ogg.xcframework/ios-arm64-simulator/ogg.framework/ogg"),
+        binary_rel_in_framework: Some(PathBuf::from("ogg")),
+        framework_name: Some("ogg".into()),
+        headers_dir: None,
+        modulemap_path: None,
+        swiftmodule_search_dir: None,
+        companion_bundles: Vec::new(),
+        linkage: crate::xcframework::XcFrameworkLinkage::DynamicFramework,
+    };
+    let (_, xcf_df, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &swift_t,
+            is_dylib: true,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: Some("@rpath/AudioStreaming.framework/AudioStreaming"),
+            triple: "arm64-apple-ios16.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: &[],
+            all_linked_xcfs: &[&dyn_xcf],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(
+        !xcf_df.iter().any(|f| f == "@executable_path/Frameworks"),
+        "dynamic SPM framework must not inherit @executable_path/Frameworks from dynamic xcframework: {xcf_df:?}"
+    );
+    assert!(
+        xcf_df
+            .windows(2)
+            .any(|w| w[0] == "-framework" && w[1] == "ogg"),
+        "dynamic SPM framework must still link -framework ogg: {xcf_df:?}"
+    );
+
+    // 5. Search-path-only transitive dynamic SPM entry (`link_dynamic_framework: false`, no archive)
+    //    adds `-F <PackageFrameworks>` without `-framework` and without forcing `@loader_path` or
+    //    `-fobjc-link-runtime` on an otherwise non-Swift/non-SPM target.
+    let search_only_spm = SpmLinkFact {
+        key: "transitive-dyn-fw::hakit::HAKit".into(),
+        archive_path: None,
+        archive_digest: None,
+        dynamic_framework_bundle: Some(PathBuf::from("/work/PackageFrameworks/HAKit.framework")),
+        link_dynamic_framework: false,
+        force_load: false,
+        has_cxx: false,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+    };
+    let (so_lf, so_df, _) = build_link_flags_and_key_flags_pure(
+        &LinkFlagsSpec {
+            target: &app_t,
+            is_dylib: false,
+            is_appex: false,
+            is_unit_test: false,
+            export_dynamic: false,
+            bundle_loader: None,
+            is_debug: true,
+            install_name: None,
+            triple: "arm64-apple-ios16.0-simulator",
+            filtered_other_ldflags: &[],
+            ld_setting_flags: &[],
+            product_entry_point: None,
+            product_libs: &[],
+            linked_deps: &[],
+            spm_deps: std::slice::from_ref(&search_only_spm),
+            all_linked_xcfs: &[],
+            has_simulator_entitlements: false,
+            llvm_lto: LlvmLtoMode::Off,
+        },
+        &tc,
+    );
+    assert!(!so_lf.iter().any(|f| f == "@loader_path"));
+    assert!(!so_df.iter().any(|f| f == "-fobjc-link-runtime"));
+    let so_args = build_link_clang_args_pure(&LinkClangArgsSpec {
+        target: &app_t,
+        is_debug: true,
+        object_files: &[],
+        spm_deps: std::slice::from_ref(&search_only_spm),
+        linked_deps: &[],
+        link_flags: &so_lf,
+        dep_link_flags: &so_df,
+        output_path: Path::new("/work/App"),
+        sim_ent_paths: None,
+        llvm_lto: LlvmLtoMode::Off,
+        lto_obj_path: None,
+        lto_cache_dir: None,
+    });
+    assert!(so_args
+        .windows(2)
+        .any(|w| w[0] == "-F" && w[1] == "/work/PackageFrameworks"));
+    assert!(!so_args
+        .windows(2)
+        .any(|w| w[0] == "-framework" && w[1] == "HAKit"));
+}
+
+#[test]
+fn xcodegen_app_and_appex_presets_flow_rpaths_into_link_flags_while_bare_pbx_stays_empty() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    for rel in ["App/App.swift", "Kit/Kit.swift", "Ext/Ext.swift"] {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "import Foundation\n").unwrap();
+    }
+    let yml = r#"
+name: RpathFlow
+options:
+  bundleIdPrefix: io.xcloom.rpathflow
+targets:
+  Kit:
+    type: framework
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Kit]
+  Ext:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Ext]
+    dependencies:
+      - target: Kit
+  App:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [App]
+    dependencies:
+      - target: Kit
+      - target: Ext
+"#;
+    let plan = crate::xcodegen::parse_xcodegen_str(
+        yml,
+        root,
+        &root.join("project.yml"),
+        "Debug",
+        Some("18.2"),
+    )
+    .unwrap();
+    let app = plan.targets.iter().find(|t| t.name == "App").unwrap();
+    let ext = plan.targets.iter().find(|t| t.name == "Ext").unwrap();
+    let tc = recorded_toolchain_facts();
+    let collect_rpaths = |target: &ResolvedPbxTarget, is_appex: bool| -> Vec<String> {
+        let (lf, df, _) = build_link_flags_and_key_flags_pure(
+            &LinkFlagsSpec {
+                target,
+                is_dylib: false,
+                is_appex,
+                is_unit_test: false,
+                export_dynamic: false,
+                bundle_loader: None,
+                is_debug: true,
+                install_name: None,
+                triple: "arm64-apple-ios16.0-simulator",
+                filtered_other_ldflags: &[],
+                ld_setting_flags: &[],
+                product_entry_point: None,
+                product_libs: &[],
+                linked_deps: &[],
+                spm_deps: &[],
+                all_linked_xcfs: &[],
+                has_simulator_entitlements: false,
+                llvm_lto: LlvmLtoMode::Off,
+            },
+            &tc,
+        );
+        lf.into_iter()
+            .chain(df)
+            .collect::<Vec<_>>()
+            .windows(4)
+            .filter(|w| w[0] == "-Xlinker" && w[1] == "-rpath" && w[2] == "-Xlinker")
+            .map(|w| w[3].clone())
+            .collect()
+    };
+    let app_rpaths = collect_rpaths(app, false);
+    assert!(
+        app_rpaths.contains(&"@executable_path/Frameworks".to_string()),
+        "XcodeGen app must link with @executable_path/Frameworks rpath: {app_rpaths:?}"
+    );
+    let ext_rpaths = collect_rpaths(ext, true);
+    assert!(
+        ext_rpaths.contains(&"@executable_path/Frameworks".to_string())
+            && ext_rpaths.contains(&"@executable_path/../../Frameworks".to_string()),
+        "XcodeGen appex must link with both app and host-app Frameworks rpaths: {ext_rpaths:?}"
+    );
+    let bare_pbx_app = minimal_pbx_target("BarePbx", "com.apple.product-type.application", &[]);
+    assert!(
+        !collect_rpaths(&bare_pbx_app, false).contains(&"@executable_path/Frameworks".to_string()),
+        ".xcodeproj target with unset LD_RUNPATH_SEARCH_PATHS must still omit synthesized rpath"
     );
 }

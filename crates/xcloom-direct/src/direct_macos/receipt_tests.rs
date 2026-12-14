@@ -1,7 +1,9 @@
 use super::*;
+use crate::direct_macos::action_plan::{ActionCacheOutcome, ActionKeyBreakdown, ActionKind};
 use crate::pbxproj_build::{
     LinuxProjectKind, PbxScriptStage, PbxShellScriptPhase, PbxSourceFile, SourceLanguage,
 };
+use std::collections::BTreeMap;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::diagnostics::CompilerDiagnostic;
 use xcloom_core::toolchain::SdkManifest;
@@ -260,6 +262,7 @@ fn make_synthetic_fixture(
         trace_spans: Vec::new(),
         perf_audit: Default::default(),
         always_run_scripts: Vec::new(),
+        receipt_hit: false,
         receipt_skip_reason: None,
         receipt_skip_path: None,
         action_key_breakdowns: Vec::new(),
@@ -278,6 +281,15 @@ fn direct_build_receipt_preserves_diagnostics_and_invalidates_soundly() {
     let (mut opts, tc, proj, mut result, stat_cache) =
         make_synthetic_fixture(td.path(), Vec::new());
     // What the build that writes the receipt measured: a cold `.pcm` prewarm and `.o` misses.
+    result.cas_quarantined = 1;
+    result.cas_entries_reused = 3;
+    result.cas_hits_with_cost = 2;
+    result.cas_saved_recompute_ms = 570;
+    result.explicit_module_fallback = true;
+    result.explicit_scan_cache_hits = 1;
+    result
+        .used_global_cas_entries
+        .push(("swift".into(), "module".into()));
     result.perf_audit = crate::perf_audit::PerfAudit {
         pcm: Some(crate::perf_audit::PerfAuditPcm {
             outcome: "miss".into(),
@@ -318,17 +330,23 @@ fn direct_build_receipt_preserves_diagnostics_and_invalidates_soundly() {
         result: &result,
     });
 
-    // 1. Clean hit preserves diagnostics, warnings, and folds hits/misses accurately.
+    // A validated product retains its diagnostics and sync inputs, never its producer metrics.
     let hit = try_validate_direct_build_receipt(&opts.work_dir, &req, 0, Instant::now())
         .expect("clean no-op must hit build receipt");
     assert_eq!(hit.diagnostics, result.diagnostics);
     assert_eq!(hit.warnings, result.warnings);
-    assert_eq!(hit.cas_hits, 5);
-    assert_eq!(hit.cas_misses, 0);
-    assert_eq!(hit.cached_swift_targets, 3);
+    assert!(hit.receipt_hit);
+    assert_eq!(hit.used_global_cas_entries, result.used_global_cas_entries);
+    assert_eq!((hit.cas_hits, hit.cas_misses), (0, 0));
+    assert_eq!(hit.cas_quarantined, 0);
+    assert_eq!(hit.cas_entries_reused, 0);
+    assert_eq!(hit.cas_hits_with_cost, 0);
+    assert_eq!(hit.cas_saved_recompute_ms, 0);
+    assert!(!hit.explicit_module_fallback);
+    assert_eq!(hit.cached_swift_targets, 0);
     assert_eq!(hit.compiled_swift_targets, 0);
-    assert_eq!(hit.cached_spm_targets, 5);
-    assert_eq!(hit.cached_actool_catalogs, 1);
+    assert_eq!(hit.cached_spm_targets, 0);
+    assert_eq!(hit.cached_actool_catalogs, 0);
     assert_eq!(hit.explicit_scan_cache_hits, 0);
     // A no-op build reports only what it did: no seed, no prewarm, no compiles.
     assert!(hit.perf_audit.is_empty(), "{:?}", hit.perf_audit);
@@ -1266,15 +1284,13 @@ fn direct_build_receipt_reports_distinct_input_and_postcheck_skip_reasons() {
 
     // 2c. ChangedSinceFirstTouch
     let touched_file = proj.targets[0].sources[0].path.clone();
-    let st_before = stat_file_stamp(&touched_file).unwrap();
+    let mut st_before = LocalStamp::file(&touched_file).unwrap();
+    st_before.len += 1;
     let mut first_map = std::collections::HashMap::new();
     first_map.insert(
         touched_file.clone(),
         crate::spm_graph::TouchedFileRecord {
-            len: st_before.len + 1,
-            mtime_sec: st_before.mtime_sec,
-            mtime_nsec: st_before.mtime_nsec,
-            ino: st_before.ino,
+            stamp: st_before,
             sha256: [0u8; 32],
         },
     );
@@ -1300,15 +1316,12 @@ fn direct_build_receipt_reports_distinct_input_and_postcheck_skip_reasons() {
         .unwrap()
         .set_modified(recent_mtime)
         .unwrap();
-    let st_recent = stat_file_stamp(&recent_file).unwrap();
+    let st_recent = LocalStamp::file(&recent_file).unwrap();
     let mut hash_map = std::collections::HashMap::new();
     hash_map.insert(
         recent_file.clone(),
         crate::spm_graph::TouchedFileRecord {
-            len: st_recent.len,
-            mtime_sec: st_recent.mtime_sec,
-            mtime_nsec: st_recent.mtime_nsec,
-            ino: st_recent.ino,
+            stamp: st_recent,
             sha256: [0xAB; 32],
         },
     );
@@ -1525,10 +1538,10 @@ fn direct_build_receipt_omits_and_clears_action_key_breakdowns_on_hit() {
     let _env = receipt_test_env_guard();
     let td = tempfile::tempdir().unwrap();
     let (opts, tc, proj, mut result, stat_cache) = make_synthetic_fixture(td.path(), Vec::new());
-    let miss_breakdown = super::ActionKeyBreakdown {
+    let miss_breakdown = ActionKeyBreakdown {
         action_id: "swift:App:App".to_string(),
         target_name: "App".to_string(),
-        kind: super::ActionKind::SwiftCompileDriver,
+        kind: ActionKind::SwiftCompileDriver,
         tool_ver: "platform=ios-simulator;sdk=18.0;swift=6.0;clang=17.0;tc=0011223344556677"
             .to_string(),
         normalized_argv: vec!["-target".into(), "arm64-apple-ios17.0-simulator".into()],
@@ -1537,7 +1550,7 @@ fn direct_build_receipt_omits_and_clears_action_key_breakdowns_on_hit() {
         upstream_abi: BTreeMap::new(),
         pcm_hash: None,
         digest: "bb".repeat(32),
-        outcome: super::ActionCacheOutcome::Miss,
+        outcome: ActionCacheOutcome::Miss,
     };
     result.action_key_breakdowns = vec![miss_breakdown.clone()];
     result.action_breakdowns_truncated = 4;
@@ -1643,4 +1656,74 @@ fn scrub_receipt_log_path_normalizes_parent_traversal_symlink_roots_and_workspac
             "<external>/outside.swift"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn receipt_rejects_backdated_overwrite_and_changed_first_touch() {
+    use std::os::unix::fs::MetadataExt;
+    let td = tempfile::tempdir().unwrap();
+    let path = td.path().join("Main.swift");
+    fs::write(&path, b"let a = 1").unwrap();
+    let old = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(old).unwrap();
+    let before = file.metadata().unwrap();
+    let cache = StatHashCache::in_memory();
+    let entry = record_file_entry(&path, Some(&cache)).unwrap();
+    let first = cache.snapshot_touched_entries().into_iter().collect();
+    let cutoff = 1_700_000_000;
+    assert!(validate_file_entry(&entry, cutoff));
+    fs::write(&path, b"let b = 2").unwrap();
+    file.set_modified(old).unwrap();
+    let after = file.metadata().unwrap();
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert!(!validate_file_entry(&entry, cutoff));
+    assert_eq!(
+        stamp_receipt_input_file(&path, u128::MAX, cutoff, &first, &cache).unwrap_err(),
+        InputStampFailureKind::ChangedSinceFirstTouch
+    );
+}
+
+#[test]
+fn receipt_hit_preserves_source_transform_and_delegated_product_metadata_while_zeroing_cas_counts()
+{
+    let _env = receipt_test_env_guard();
+    let td = tempfile::tempdir().unwrap();
+    let (opts, tc, proj, mut result, stat_cache) = make_synthetic_fixture(td.path(), Vec::new());
+    result.transformed_swift_files = 4;
+    result.source_tagged_sites = 19;
+    result.delegated_targets = vec!["LegacyBridge".into()];
+    result.cas_hits = 7;
+    result.cas_misses = 3;
+
+    let req = compute_direct_build_request_digest(&opts, &tc);
+    let order: Vec<&ResolvedPbxTarget> = proj.targets.iter().collect();
+    let outcome = maybe_save_direct_build_receipt(SaveDirectReceiptInput {
+        opts: &opts,
+        request_digest: &req,
+        build_start_time: SystemTime::now(),
+        resolved_project_path: &opts.project_path,
+        scheme_file: None,
+        workspace: None,
+        proj: &proj,
+        build_order: &order,
+        trusted_scripts: true,
+        has_delegated: false,
+        has_watch_companions: false,
+        has_scheme_build_actions: false,
+        stat_cache: &stat_cache,
+        result: &result,
+    });
+    assert_eq!(outcome, ReceiptSaveOutcome::Saved);
+
+    let hit = try_validate_direct_build_receipt(&opts.work_dir, &req, 0, Instant::now())
+        .expect("clean no-op must hit saved receipt");
+    assert!(hit.receipt_hit);
+    assert_eq!(hit.transformed_swift_files, 4);
+    assert_eq!(hit.source_tagged_sites, 19);
+    assert_eq!(hit.delegated_targets, vec!["LegacyBridge".to_string()]);
+    assert_eq!((hit.cas_hits, hit.cas_misses), (0, 0));
 }

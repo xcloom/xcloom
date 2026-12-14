@@ -1655,5 +1655,5 @@ pub fn import_keychain_identity(opts: &KeychainImportOptions) -> Result<Keychain
 }
 
 #[cfg(test)]
-#[path = "keychain_test.rs"]
+#[path = "keychain_tests.rs"]
 mod tests;

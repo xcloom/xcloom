@@ -10,6 +10,8 @@
 //! A missing Apple tool fails the test (no skip on macOS).
 
 use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 

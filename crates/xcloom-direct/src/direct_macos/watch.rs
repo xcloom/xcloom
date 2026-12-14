@@ -1,9 +1,47 @@
 use super::app_bundle::{
-    bundle_swift_stdlib_scan_folders, compile_codeless_framework_stub_cached,
-    embed_spm_dynamic_frameworks, embed_swift_stdlib_dylibs, should_embed_static_xcf_stub,
-    target_always_embed_swift_stdlib, SpmDynFwEmbedPolicy, SpmDynFwEmbedSpec, SwiftStdlibEmbedSpec,
+    bundle_swift_stdlib_scan_folders, collect_promoted_spm_framework_resource_bundles,
+    compile_codeless_framework_stub_cached, embed_spm_dynamic_frameworks,
+    embed_swift_stdlib_dylibs, should_embed_static_xcf_stub, target_always_embed_swift_stdlib,
+    SpmDynFwEmbedPolicy, SpmDynFwEmbedSpec, SwiftStdlibEmbedSpec,
 };
-use super::*;
+use super::appintents::{
+    collect_static_appintents_metadata_files, extract_appintents_metadata_cached, format_strip_tag,
+    resolve_strip_style, should_strip_installed_product, should_strip_swift_symbols,
+    strip_installed_macho_in_place, AppIntentsExtractSpec,
+};
+use super::bundle::{
+    compute_bundle_resources_digest, dsym_job_for_dynamic_spm_framework,
+    ensure_tree_owner_writable, populate_direct_bundle_resources, run_trusted_shell_script_phases,
+    BundleIncrementalState, ScriptPhaseEnv,
+};
+use super::cocoapods::is_static_framework_target;
+use super::keys::{hash_bytes_hex, MacosDirectBuildOptions, MacosDirectPhaseTimingsMs};
+use super::link::{
+    collect_dylib_force_load_spm_keys, compute_macho_dynamic_export_digest,
+    link_target_cached_direct, target_is_mergeable_library, target_merges_frameworks,
+    BuiltDirectTarget, LinkTargetSpec,
+};
+use super::non_app::{
+    build_framework_info_plist, collect_target_compile_inputs, compile_non_app_target_objects,
+    resolve_target_plist_bundle_id, stage_module_interfaces, CompiledNonAppObjects, NonAppPhaseEnv,
+    NonAppTargetBuildSpec, TargetCompileInputs, TargetCompileInputsRequest,
+};
+use super::resources::{lipo_universal_cached, sync_bundle_info_plist_if_changed, DsymJob};
+use super::signing::{
+    hash_entitlements_map, resolve_simulator_embedded_entitlements, sign_bundle_with_policy,
+    signing_identity_digest, stage_bundle_profile_and_entitlements,
+    target_embeds_simulator_entitlements, BundleProfileStageSpec, BundleSignMode,
+};
+use super::spm_build::{
+    compile_full_spm_graph_direct, BuiltDirectSpmTarget, CompiledSpmGraphOut, SpmGraphCompileSpec,
+};
+use super::toolchain::{
+    macos_direct_target_arch, probe_macos_direct_toolchain_for_target, resolve_target_devices,
+    resolve_target_min_os, run_direct_tool_with_sandbox, target_supports_platform,
+    MacosDirectToolchain, SpmBuildTuning, NEXT_STAGE_SEQ,
+};
+use super::DirectBuildCtx;
+use crate::pbxproj_build::resolve_appex_embed_subdir_for_platform;
 use crate::pbxproj_build::{
     build_resolved_app_info_plist_with_manifest, build_resolved_appex_info_plist_with_manifest,
     compute_object_cache_toolchain_digest, require_target_bundle_id, split_shell_words,
@@ -18,7 +56,7 @@ use crate::xcframework::{
     ResolvedXcFrameworkSlice, XcFrameworkLinkage,
 };
 use anyhow::Result;
-use plist::{Dictionary, Value as PlistValue};
+use plist::Dictionary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -283,6 +321,7 @@ impl<'a> WatchAssemblyEnv<'a> {
         bin: &WatchSliceBinaryOut,
         binary_file: &Path,
     ) -> Result<String> {
+        let static_meta = collect_static_appintents_metadata_files(&bin.spm_deps, None);
         Ok(extract_appintents_metadata_cached(
             &AppIntentsExtractSpec {
                 target_name: &b.wt.name,
@@ -296,6 +335,7 @@ impl<'a> WatchAssemblyEnv<'a> {
                 compile_cwd: bin.compile_cwd.as_deref().unwrap_or(&self.proj.source_root),
                 swift_sources: &bin.swift_source_files,
                 const_values_files: &bin.const_values_files,
+                static_metadata_files: &static_meta,
                 binary_file,
                 dest_resources_dir: b.dir,
             },
@@ -336,18 +376,14 @@ impl<'a> WatchAssemblyEnv<'a> {
             )?
         };
         merge_partial_info_plist(&mut info, partial);
-        let fmt =
-            b.wt.build_settings
-                .get("INFOPLIST_OUTPUT_FORMAT")
-                .map(String::as_str);
-        let mut buf = vec![u8::from(should_write_binary_info_plist(
-            ApplePlatform::WatchOs,
-            fmt,
-        ))];
-        plist::to_writer_xml(&mut buf, &PlistValue::Dictionary(info.clone()))?;
-        let hash = hash_bytes_hex(&buf);
         let path = b.dir.join("Info.plist");
-        write_bundle_info_plist_file(&path, &info, ApplePlatform::WatchOs, fmt)?;
+        let (hash, _) = sync_bundle_info_plist_if_changed(
+            &path,
+            &info,
+            ApplePlatform::WatchOs,
+            &b.wt.build_settings,
+            "",
+        )?;
         Ok((path, hash))
     }
 
@@ -571,18 +607,31 @@ fn reload_project_for_watch_sdk(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct WatchCompanionBuildSpec<'a> {
+    pub(super) watch_app_target: &'a ResolvedPbxTarget,
+    pub(super) proj: &'a PbxProject,
+    pub(super) resolved_project_path: &'a Path,
+    pub(super) opts: &'a MacosDirectBuildOptions,
+    pub(super) signing_material: &'a SigningMaterial,
+    pub(super) candidate_profiles: &'a [ProvisioningProfileMeta],
+    pub(super) effective_team: &'a str,
+    pub(super) is_debug: bool,
+}
+
 pub(super) fn build_embedded_watchos_companion_direct(
-    watch_app_target: &ResolvedPbxTarget,
-    proj: &PbxProject,
-    resolved_project_path: &Path,
-    opts: &MacosDirectBuildOptions,
-    signing_material: &SigningMaterial,
-    candidate_profiles: &[ProvisioningProfileMeta],
-    effective_team: &str,
-    is_debug: bool,
+    spec: &WatchCompanionBuildSpec<'_>,
     ctx: &DirectBuildCtx<'_>,
 ) -> Result<BuiltWatchCompanion> {
+    let WatchCompanionBuildSpec {
+        watch_app_target,
+        proj,
+        resolved_project_path,
+        opts,
+        signing_material,
+        candidate_profiles,
+        effective_team,
+        is_debug,
+    } = *spec;
     let counters = ctx.counters;
     let t_watch = Instant::now();
     let watch_sdk_target = if opts.platform == ApplePlatform::IosSimulator {
@@ -833,7 +882,10 @@ pub(super) fn build_embedded_watchos_companion_direct(
                      -> Result<PathBuf> {
                         let (is_dylib, is_appex, install_name) = kind;
                         let lctx = watch_ctx_for(ctx, watch_tc_ref, Some(tc_dom), watch_cas_root);
-                        let sim_ent = if !is_dylib && watch_sdk_target.is_simulator() {
+                        let sim_ent = if !is_dylib
+                            && watch_sdk_target.is_simulator()
+                            && target_embeds_simulator_entitlements(t, opts.platform)
+                        {
                             let bid = require_target_bundle_id(t, None)?;
                             resolve_simulator_embedded_entitlements(
                                 t,
@@ -844,6 +896,10 @@ pub(super) fn build_embedded_watchos_companion_direct(
                         } else {
                             None
                         };
+                        let link_spm_deps = super::non_app::effective_link_spm_deps(
+                            &inputs.target_spm_deps,
+                            &inputs.transitive_dep_spm_deps,
+                        );
                         let (_, _, unstripped) = link_target_cached_direct(
                             &LinkTargetSpec {
                                 target: t,
@@ -859,7 +915,7 @@ pub(super) fn build_embedded_watchos_companion_direct(
                                 object_files: &compiled.object_files,
                                 built_deps,
                                 dep_graph: Some(proj),
-                                spm_deps: &inputs.target_spm_deps,
+                                spm_deps: &link_spm_deps,
                                 force_load_spm_keys: force_load,
                                 xcframeworks: &inputs.resolved_xcframeworks,
                                 out_path,
@@ -1584,12 +1640,19 @@ pub(super) fn build_embedded_watchos_companion_direct(
             (p, ed.clone())
         })
         .collect();
-    let sign_out = sign_bundle(
+    let watch_primary_spm_refs: Vec<&BuiltDirectSpmTarget> =
+        combined_slice_spm_vecs[0].iter().collect();
+    let watch_nested_bundle_policy =
+        xcloom_sign::NestedFrameworkResourceBundlePolicy::from_listed_bundles(
+            collect_promoted_spm_framework_resource_bundles(&watch_fw_dir, &watch_primary_spm_refs),
+        );
+    let sign_out = sign_bundle_with_policy(
         &watch_app_dir,
         opts.code_sign,
         effective_team,
         signing_material,
         &xcloom_sign::SignSettings::default(),
+        &watch_nested_bundle_policy,
         BundleSignMode::CasTree {
             cas_root: watch_cas_root,
             cas_subdir: "signed-watch-app",

@@ -2923,3 +2923,102 @@ fn resolve_local_signing_bundle_readonly_never_mutates_legacy_or_corrupt_store()
         "traversal cert entry must be ignored in read-only legacy loader, got: {trav_err:#}"
     );
 }
+
+#[test]
+fn typed_signing_manifest_corrupt_error_survives_context_and_rejects_string_spoofs() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Corrupt partitioned manifest in read-only mode (resolve.rs site).
+    let ro_team_root = tmp.path().join("ro-team");
+    fs::create_dir_all(ro_team_root.join("TEAMRO0001")).unwrap();
+    fs::write(
+        ro_team_root.join("TEAMRO0001").join("manifest.json"),
+        b"{not json",
+    )
+    .unwrap();
+    let ro_team_err = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: ro_team_root,
+        team_id: Some("TEAMRO0001".into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.app".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        is_signing_manifest_corrupt(&ro_team_err),
+        "expected SigningManifestCorruptError for read-only team manifest: {ro_team_err:#}"
+    );
+    assert!(ro_team_err
+        .downcast_ref::<SigningManifestCorruptError>()
+        .is_some_and(|e| e.message.starts_with("XCLOOM-SIGN-MANIFEST-CORRUPT: ")));
+    let ro_team_wrapped = ro_team_err.context("outer resolver context");
+    assert!(
+        is_signing_manifest_corrupt(&ro_team_wrapped),
+        "is_signing_manifest_corrupt must walk anyhow::Error chains through .context(...)"
+    );
+
+    // 2. Corrupt legacy flat manifest in read-only mode (store.rs readonly legacy site).
+    let ro_legacy_root = tmp.path().join("ro-legacy");
+    fs::create_dir_all(&ro_legacy_root).unwrap();
+    fs::write(ro_legacy_root.join("manifest.json"), b"{{corrupt legacy").unwrap();
+    let ro_legacy_err = resolve_local_signing_bundle_readonly(&LocalSigningResolveRequest {
+        cache_root: ro_legacy_root,
+        team_id: None,
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.app".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        is_signing_manifest_corrupt(&ro_legacy_err),
+        "expected SigningManifestCorruptError for read-only legacy manifest: {ro_legacy_err:#}"
+    );
+    assert!(ro_legacy_err
+        .to_string()
+        .starts_with("XCLOOM-SIGN-MANIFEST-CORRUPT: "));
+    let ro_legacy_wrapped = ro_legacy_err.context("outer legacy context");
+    assert!(is_signing_manifest_corrupt(&ro_legacy_wrapped));
+
+    // 3. Corrupt partitioned manifest in authoritative quarantine mode (store.rs quarantine site).
+    let auth_root = tmp.path().join("auth-team");
+    fs::create_dir_all(auth_root.join("TEAMAUTH01")).unwrap();
+    fs::write(
+        auth_root.join("TEAMAUTH01").join("manifest.json"),
+        b"truncated{",
+    )
+    .unwrap();
+    let auth_err = resolve_local_signing_bundle(&LocalSigningResolveRequest {
+        cache_root: auth_root,
+        team_id: Some("TEAMAUTH01".into()),
+        channel: ProfileChannel::Development,
+        bundle_ids: vec!["com.example.app".into()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        is_signing_manifest_corrupt(&auth_err),
+        "expected SigningManifestCorruptError from quarantine_corrupt_manifest: {auth_err:#}"
+    );
+    assert!(auth_err
+        .to_string()
+        .starts_with("XCLOOM-SIGN-MANIFEST-CORRUPT: "));
+    let auth_wrapped = auth_err.context("outer quarantine context");
+    assert!(is_signing_manifest_corrupt(&auth_wrapped));
+
+    // 4. Negative checks: untyped string errors (even containing the exact code!) and other typed
+    //    errors MUST return `false`.
+    let fake_string_err =
+        anyhow::anyhow!("XCLOOM-SIGN-MANIFEST-CORRUPT: unrelated string containing error code");
+    assert!(
+        !is_signing_manifest_corrupt(&fake_string_err),
+        "untyped anyhow error whose text contains the code must not classify as SigningManifestCorruptError"
+    );
+    let ambiguous_err: anyhow::Error = AmbiguousTeamError {
+        cached_team_ids: vec!["TEAM1".into(), "TEAM2".into()],
+    }
+    .into();
+    assert!(!is_signing_manifest_corrupt(&ambiguous_err));
+    assert!(!is_signing_manifest_corrupt(&anyhow::anyhow!(
+        "unrelated I/O error"
+    )));
+}

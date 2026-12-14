@@ -1,6 +1,9 @@
 //! Post-build app artifacts: dSYM generation and optional `.ipa` packing.
 
-use super::*;
+use super::{
+    generate_dsym_cached, BuiltDirectSpmTarget, BuiltDirectTarget, BuiltWatchCompanion,
+    DirectBuildCtx, DsymJob, MacosDirectBuildOptions,
+};
 use crate::pbxproj_build::ResolvedPbxTarget;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -102,10 +105,7 @@ pub(in crate::direct_macos) fn generate_app_dsyms(
         let Some(bn) = fw_dir.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let exec_name = spm_art
-            .dynamic_framework_product_name
-            .as_deref()
-            .unwrap_or_else(|| bn.trim_end_matches(".framework"));
+        let exec_name = bn.trim_end_matches(".framework");
         if !dsym_jobs.iter().any(|e| e.bundle_name == bn)
             && let Some(job) =
                 dsym_job_for_dynamic_spm_framework(fw_dir, fw_dir.join(exec_name), exec_name)

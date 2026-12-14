@@ -64,13 +64,30 @@ struct Host {
     fail_shutdown: bool,
     disabled: Vec<String>,
     resets: Vec<String>,
+    live_tokens: std::collections::BTreeMap<String, crate::boot::SimBootInstanceInfo>,
 }
+
+const DEFAULT_TEST_BOOT_TOKEN: &str = "40001:1800000000";
 
 impl Host {
     fn new(dir: &Path, devices: Vec<SimulatorDevice>) -> Self {
+        let mut live_tokens = std::collections::BTreeMap::new();
+        for d in &devices {
+            if d.state.eq_ignore_ascii_case("Booted") {
+                live_tokens.insert(
+                    d.udid.clone(),
+                    crate::boot::SimBootInstanceInfo {
+                        token: DEFAULT_TEST_BOOT_TOKEN.to_string(),
+                        pid: 40_001,
+                        start_unix_sec: Some(NOW),
+                    },
+                );
+            }
+        }
         Self {
             dir: dir.to_path_buf(),
             devices,
+            live_tokens,
             ..Self::default()
         }
     }
@@ -85,6 +102,15 @@ impl SimHost for Host {
         if let Some(x) = self.devices.iter_mut().find(|x| x.udid == d.udid) {
             x.state = "Booted".into();
         }
+        let pid = 40_100 + self.booted.len() as u32;
+        self.live_tokens.insert(
+            d.udid.clone(),
+            crate::boot::SimBootInstanceInfo {
+                token: format!("{pid}:{NOW}"),
+                pid,
+                start_unix_sec: Some(NOW),
+            },
+        );
         Ok(())
     }
     fn shutdown(&mut self, udid: &str) -> Result<()> {
@@ -97,6 +123,7 @@ impl SimHost for Host {
         if self.fail_shutdown {
             anyhow::bail!("simctl shutdown timed out");
         }
+        self.live_tokens.remove(udid);
         Ok(())
     }
     fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
@@ -108,6 +135,9 @@ impl SimHost for Host {
     fn reset_to_clean_baseline(&mut self, udid: &str) -> ResetReport {
         self.resets.push(udid.to_string());
         ResetReport::default()
+    }
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        self.live_tokens.get(udid).cloned()
     }
 }
 
@@ -129,6 +159,7 @@ fn active_lease(dir: &Path, udid: &str, token: Option<&str>, slim: bool) -> SimL
         ttl_secs: 900,
         booted_by_xcloom: true,
         slim,
+        boot_token: Some(DEFAULT_TEST_BOOT_TOKEN.to_string()),
         token: token
             .map(|t| LeaseToken::parse(t).unwrap())
             .unwrap_or_default(),
@@ -285,10 +316,16 @@ fn a_failed_release_shutdown_keeps_a_lapsed_record_for_the_reaper() {
     );
 
     let mut seen = Vec::new();
-    let reaped = reap_expired_leases_in_dir(td.path(), NOW + 2, |u| {
-        seen.push((u.to_string(), gate_is_free(td.path())));
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        td.path(),
+        NOW + 2,
+        |_| Some(DEFAULT_TEST_BOOT_TOKEN.to_string()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            seen.push((u.to_string(), gate_is_free(td.path())));
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(reaped, vec!["REL-FAIL"]);
     assert_eq!(seen, vec![("REL-FAIL".to_string(), true)]);
@@ -306,11 +343,17 @@ fn the_reaper_marks_the_record_and_keeps_it_when_its_shutdown_fails() {
     write_lease_atomic(td.path(), &expired).unwrap();
     let dir = td.path().to_path_buf();
     let mut marked_during = Vec::new();
-    let reaped = reap_expired_leases_in_dir(&dir, NOW + 1, |u| {
-        let rec = read_lease_for_udid_in_dir(&dir, u).unwrap().unwrap();
-        marked_during.push((rec.shutting_down.is_some(), gate_is_free(&dir)));
-        anyhow::bail!("CoreSimulator is not responding")
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        &dir,
+        NOW + 1,
+        |_| Some(DEFAULT_TEST_BOOT_TOKEN.to_string()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            let rec = read_lease_for_udid_in_dir(&dir, u).unwrap().unwrap();
+            marked_during.push((rec.shutting_down.is_some(), gate_is_free(&dir)));
+            anyhow::bail!("CoreSimulator is not responding")
+        },
+    )
     .unwrap();
     assert!(reaped.is_empty());
     assert_eq!(marked_during, vec![(true, true)]);
@@ -327,7 +370,14 @@ fn a_device_being_shut_down_is_busy_for_new_leases() {
     let mut host = Host::new(td.path(), vec![dev("MARKED-1", "Booted")]);
     let err = lease_cap(&mut host, td.path(), &req("MARKED-1"), NOW + 2).unwrap_err();
     assert!(format!("{err:#}").contains("leased or booting"), "{err:#}");
-    let reaped = reap_expired_leases_in_dir(td.path(), NOW + 2, |_| Ok(())).unwrap();
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        td.path(),
+        NOW + 2,
+        |_| Some(DEFAULT_TEST_BOOT_TOKEN.to_string()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |_| Ok(()),
+    )
+    .unwrap();
     assert!(reaped.is_empty(), "reaper raced a running shutdown");
 }
 
@@ -343,18 +393,30 @@ fn the_reaper_spares_a_device_whose_cold_boot_is_still_running() {
     write_lease_atomic(td.path(), &provisional).unwrap();
     let slot = create_boot_slot_locked(td.path(), "COLD-1", true, NOW).unwrap();
     let mut shut = Vec::new();
-    let reaped = reap_expired_leases_in_dir(td.path(), NOW + 200, |u| {
-        shut.push(u.to_string());
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        td.path(),
+        NOW + 200,
+        |_| Some(DEFAULT_TEST_BOOT_TOKEN.to_string()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut.push(u.to_string());
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(reaped.is_empty() && shut.is_empty(), "shut down mid-boot");
 
     slot.release();
-    let reaped = reap_expired_leases_in_dir(td.path(), NOW + 200, |u| {
-        shut.push(u.to_string());
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        td.path(),
+        NOW + 200,
+        |_| Some(DEFAULT_TEST_BOOT_TOKEN.to_string()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut.push(u.to_string());
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(reaped, vec!["COLD-1"]);
     assert_eq!(shut, vec!["COLD-1"]);

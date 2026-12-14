@@ -262,7 +262,7 @@ pub(crate) struct BuildCmdArgs {
     /// Remote builds: download and unpack the unsigned `.app` bundle into this directory (for runner-side CI signing)
     #[arg(long = "download-app", value_name = "DIR")]
     pub(crate) download_app: Option<PathBuf>,
-    /// Local builds: after a successful build, place the `.app` and its dSYMs in DIR/<Configuration>-<sdk>/ (the xcodebuild Build/Products layout, e.g. DIR/Debug-iphonesimulator/App.app) whichever engine ran; replaces the previous placement there
+    /// Place the local .app and dSYMs in DIR/<Configuration>-<sdk>/, replacing the previous output there. Use a fresh DIR to keep a build for later installation
     #[arg(long = "products-dir", value_name = "DIR")]
     pub(crate) products_dir: Option<PathBuf>,
     /// Remote builds: run on a fresh macOS VM, never on one that already ran an earlier build of this workspace

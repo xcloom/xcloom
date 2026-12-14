@@ -10,31 +10,104 @@
 //! - `swift_compile/cache_state.rs`: whole-target CAS probe/restore, diagnostics merge,
 //!   `LocalObjStamp` table, atomic `state.json`, `deferred_bg_cas` commit, and `.wt` hygiene.
 
-use super::*;
+use super::action_plan::{
+    build_swift_action_breakdown, build_swift_driver_invocation_pure,
+    build_swift_frontend_emit_module_args_pure, build_xcode_swift_base_flags_pure,
+    compute_explicit_args_pcm_hash, format_tool_ver_from_tc, lower_swiftc_to_frontend_common,
+    normalize_breakdown_arg, plan_dynamic_swift_argv_for_prepared, ActionCacheOutcome,
+    ActionKeyBreakdown, ActionKind, NormalizationRootPaths, NormalizationRoots, SwiftBreakdownSpec,
+    SwiftDriverInvocationSpec, SwiftDriverMode, SwiftEmitModuleArgSpec, SwiftSourceReader,
+    ToolKind, XcodeSwiftBaseFlagsSpec,
+};
+use super::appintents::{
+    ensure_appintents_protocols_file, target_effective_paths_use_appintents_cached,
+};
+use super::cocoapods::{collect_provided_dep_module_names, filter_duplicate_pod_modulemap_flags};
+use super::explicit_modules::{
+    explicit_modules_enabled, prepare_explicit_modules, record_explicit_module_fallback,
+    ExplicitModulesRequest, PreparedExplicitModules,
+};
+use super::keys::{
+    atomic_commit_dir_to_cas, atomic_commit_dir_to_cas_excluding, collect_dir_files_sorted,
+    compute_swift_target_cache_key_fast, drop_stale_search_args, fingerprint_xcframework_slice,
+    hash_modulemap_normalized, hash_swiftmodule_dir_stat_cached, CasCounters, SwiftKeyInputs,
+    SWIFT_2PASS_BUCKET, SWIFT_2PASS_COMMIT_EXCLUDES,
+};
+use super::objc_fw::fingerprint_framework_dirs;
+use super::perfile_cas::{
+    collect_own_swift_path_set, collect_tracked_swiftmodule_dirs, has_swift_perfile_artifact_key,
+    load_swift_target_snapshot, lookup_swift_perfile_cas, mark_perfile_swift_env_seen,
+    perfile_cas_enabled, perfile_swift_env_seen, record_swift_fastpath_artifact,
+    record_swift_perfile_cas_with_meta, remove_swift_target_snapshot,
+    restore_swift_objc_header_cas, restore_swift_perfile_by_key, save_swift_target_snapshot,
+    store_swift_objc_header_cas, verify_swift_ext_deps_ref, DepPathNormalizer, SwiftPerFileEnv,
+    SwiftPerFileMemo, SwiftRecordedFileMeta, SwiftSnapshotVariant, SwiftTargetSnapshot,
+    SwiftTargetSnapshotFile,
+};
+use super::source_transform::ResolvedTargetSwiftSources;
+use super::spm_build::fingerprint_header_dirs_memoized;
+use super::swift_abi::{
+    abi_pruning_enabled, compute_swift_module_abi_digest, diff_swift_file_cst,
+    extract_swift_file_cst_summary, raw_swiftmodule_digest, ParsedSwiftAbiDescriptor,
+    SwiftFileCstDiff, SwiftFileCstSummary,
+};
+use super::swift_batch::{run_swift_frontend_lpt_batches, SwiftFrontendBatchSpec};
+use super::toolchain::{
+    dedup_compiler_diagnostics, diagnostic_matches_source_rel, effective_jobs,
+    parse_direct_compiler_warnings, perf_core_jobs, read_cached_sidecar_diagnostics,
+    resolve_swift_lto_mode, resolve_swift_opt_flag, run_direct_tool_ctx,
+    run_direct_tool_ctx_capture, run_direct_tool_with_sandbox_capture, set_path_mtime,
+    target_application_extension_api_only, testing_swift_flags, validate_direct_flags_with_policy,
+    wait_pcm_ready, LlvmLtoMode, NEXT_STAGE_SEQ,
+};
+use super::variant::append_vfsoverlay_args;
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     display_rel, hash_swiftmodule_dir, split_shell_words, validate_compiler_flags, PbxSourceFile,
     ResolvedPbxTarget,
 };
+use crate::spm_graph::StatHashCache;
 use crate::spm_macros::{swiftc_load_plugin_executable_args, CompiledHostMacroPlugin};
 use crate::xcframework::ResolvedXcFrameworkSlice;
-use anyhow::{Context, Result};
-use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use anyhow::Result;
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
 mod cache_state;
 mod prepare;
 mod two_pass;
 
-pub(super) use cache_state::*;
-pub(super) use prepare::*;
+use cache_state::{
+    build_and_save_swift_target_snapshot, collect_local_obj_keys, compute_base_2pass_env_hex,
+    compute_target_env_key, mark_swift_state_in_flight, prune_unlisted_rel_files,
+    record_all_perfile_metas, run_bg_perfile_record_bundle, whole_target_cas_entry,
+    write_state_json_atomic, BgPerFileBundle, PerFilePaths,
+};
+#[cfg(test)]
+pub(super) use cache_state::{
+    finalize_2pass_local_env_hex, local_obj_stamp_matches, outputs_from_swift_state,
+    swift_state_covers_request, unit_test_key_tag, LocalObjStamp, SwiftIncState,
+};
+#[cfg(not(test))]
+use cache_state::{
+    finalize_2pass_local_env_hex, local_obj_stamp_matches, unit_test_key_tag, SwiftIncState,
+};
+use prepare::{
+    bridging_pch_enabled, rewrite_import_objc_header_arg, short_rel_path_hash8,
+    try_precompile_bridging_header_pch, PreparedSwiftInputs, PreparedSwiftWorkdir,
+};
+pub(super) use prepare::{
+    build_wmo_output_file_map, ensure_symlink, push_canonical_primary_file_inputs,
+};
+#[cfg(test)]
+pub(super) use prepare::{sync_shadow_file_clone_if_changed, sync_shadow_file_if_changed};
 
 pub(super) struct SwiftStage1Interface {
     pub(super) swiftmodule_dir: Option<PathBuf>,

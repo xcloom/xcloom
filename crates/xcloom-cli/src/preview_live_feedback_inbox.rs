@@ -3,9 +3,8 @@
 //! `xcloom preview --live` indexes every Circle & Pin and trace the `.dev` app sends in
 //! `<artifacts_dir>/events.jsonl`. This module keeps a cursor next to it, `.agent-seen-seq`, the
 //! highest `seq` already shown to an agent. The Claude Code hooks (`PostToolUse`,
-//! `UserPromptSubmit`) and the MCP `xcloom_hot` / `xcloom_build` / `xcloom_tunnel` replies call
-//! [`take_unread_in`]: it reads the log and the cursor (local files only, no network), returns
-//! what is newer, and moves the cursor past it, so each piece of feedback reaches the agent once.
+//! `UserPromptSubmit`) consume a page with [`take_unread_in`]. MCP replies call
+//! [`peek_unread_in`] and acknowledge only events retained in the final text.
 //! The cursor is read and written under `.agent-seen-seq.lock` (an exclusive `flock`, which
 //! also orders the threads of one MCP server), only ever moves forward, and is replaced
 //! atomically from a uniquely named temporary file. An MCP reply moves it only for the feedback
@@ -23,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const SEEN_CURSOR_FILE: &str = ".agent-seen-seq";
 /// Lock file that orders every read-and-move of the cursor.
 pub(crate) const SEEN_LOCK_FILE: &str = ".agent-seen-seq.lock";
-/// Most events shown at once; older unread ones are counted and left to `tunnel wait`.
+/// Read a prefix so the cursor never skips an unseen event.
 pub(crate) const MAX_SHOWN: usize = 5;
 /// Longest note text shown per event.
 const MAX_NOTE_CHARS: usize = 400;
@@ -32,11 +31,11 @@ const MAX_NOTE_CHARS: usize = 400;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnreadFeedback {
     pub(crate) artifacts_dir: PathBuf,
-    /// The newest unread events, oldest first, at most [`MAX_SHOWN`].
+    /// The oldest unread events, in sequence order, at most [`MAX_SHOWN`].
     pub(crate) events: Vec<ArtifactEventLine>,
-    /// Unread events older than those, not shown.
+    /// Newer events still queued for the next read.
     pub(crate) not_shown: usize,
-    /// The cursor value once this feedback is shown: the newest `seq` in the log when read.
+    /// Last sequence number in this page.
     pub(crate) seen_through: u64,
 }
 
@@ -91,27 +90,16 @@ pub(crate) fn unread_after(
     events: Vec<ArtifactEventLine>,
     seen: u64,
 ) -> Option<UnreadFeedback> {
-    let seen_through = events.iter().map(|e| e.seq).max().unwrap_or(0).max(seen);
     let mut unread: Vec<ArtifactEventLine> = events.into_iter().filter(|e| e.seq > seen).collect();
-    if unread.is_empty() {
-        return None;
-    }
     unread.sort_by_key(|e| e.seq);
     let not_shown = unread.len().saturating_sub(MAX_SHOWN);
+    unread.truncate(MAX_SHOWN);
     Some(UnreadFeedback {
+        seen_through: unread.last()?.seq,
         artifacts_dir: dir.to_path_buf(),
-        events: unread.split_off(not_shown),
+        events: unread,
         not_shown,
-        seen_through,
     })
-}
-
-/// Unread feedback of `dir` without moving the cursor. `None` when there is none or the log
-/// cannot be read.
-pub(crate) fn peek_unread(dir: &Path) -> Option<UnreadFeedback> {
-    let _lock = lock_exclusive(&dir.join(SEEN_LOCK_FILE)).ok()?;
-    let events = read_artifact_events(dir).ok()?;
-    unread_after(dir, events, read_seen(dir))
 }
 
 /// Move the cursor of `dir` to `seq`, never back (re-read under the lock).
@@ -124,38 +112,66 @@ pub(crate) fn mark_seen(dir: &Path, seq: u64) -> Result<()> {
     Ok(())
 }
 
-/// Unread feedback of `dir`, moving its cursor past it, all under one lock. For callers that
-/// print what they get (the hooks).
-pub(crate) fn take_unread(dir: &Path) -> Option<UnreadFeedback> {
+/// Hooks consume a page under the lock. MCP defers the write until it has the
+/// rendered reply, which may contain fewer events than requested.
+fn read_page(dir: &Path, consume: bool) -> Option<UnreadFeedback> {
     let _lock = lock_exclusive(&dir.join(SEEN_LOCK_FILE)).ok()?;
-    let events = read_artifact_events(dir).ok()?;
-    let seen = read_seen(dir);
-    let unread = unread_after(dir, events, seen)?;
-    // A cursor that cannot be written only means the same feedback is shown again.
-    if unread.seen_through > seen {
+    let unread = unread_after(dir, read_artifact_events(dir).ok()?, read_seen(dir))?;
+    if consume {
+        // A failed write leaves the same page available for retry.
         let _ = write_seen(dir, unread.seen_through);
     }
     Some(unread)
 }
 
-/// [`take_unread`] for every artifacts directory of the project at `root`.
+/// Consume a page for every artifacts directory of the project at `root`.
 pub(crate) fn take_unread_in(root: &Path) -> Vec<UnreadFeedback> {
     take_unread_in_dirs(&project_artifacts_dirs(root))
 }
 
-/// [`take_unread`] for each of `dirs`.
+/// Consume a page for each of `dirs`.
 pub(crate) fn take_unread_in_dirs(dirs: &[PathBuf]) -> Vec<UnreadFeedback> {
-    dirs.iter().filter_map(|d| take_unread(d)).collect()
+    dirs.iter().filter_map(|d| read_page(d, true)).collect()
 }
 
-/// [`peek_unread`] for every artifacts directory of the project at `root`.
+/// Peek at a page for every artifacts directory of the project at `root`.
 pub(crate) fn peek_unread_in(root: &Path) -> Vec<UnreadFeedback> {
     peek_unread_in_dirs(&project_artifacts_dirs(root))
 }
 
-/// [`peek_unread`] for each of `dirs`.
+/// Peek at a page for each of `dirs`.
 pub(crate) fn peek_unread_in_dirs(dirs: &[PathBuf]) -> Vec<UnreadFeedback> {
-    dirs.iter().filter_map(|d| peek_unread(d)).collect()
+    dirs.iter().filter_map(|d| read_page(d, false)).collect()
+}
+
+/// Cap whole events. Recursing into an event would discard screenshot paths even
+/// though the cursor advances past that event.
+pub(crate) fn cap_feedback(value: &mut Value, keep: usize, omitted: &mut usize) {
+    let Some(groups) = value.as_array_mut() else {
+        return;
+    };
+    *omitted += groups.len().saturating_sub(keep);
+    groups.truncate(keep);
+    for entry in groups {
+        let Some(events) = entry.get_mut("events").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if events.len() <= keep {
+            continue;
+        }
+        let dropped = events.len() - keep;
+        events.truncate(keep);
+        *omitted += dropped;
+        if let (Some(seq), Some(dir)) = (delivered_through(entry), entry["artifacts_dir"].as_str())
+        {
+            entry["wait_command"] = json!(feedback_wait_command(Path::new(dir), seq));
+            entry["seen_through"] = json!(seq);
+            entry["not_shown"] = json!(entry["not_shown"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(dropped as u64));
+        }
+    }
 }
 
 /// How far the cursor of one `device_feedback` entry may move: to the newest event the entry
@@ -256,7 +272,10 @@ pub(crate) fn render_context(unread: &[UnreadFeedback]) -> Option<String> {
             }
         }
         if u.not_shown > 0 {
-            out.push_str(&format!("\n({} older unread not shown)", u.not_shown));
+            out.push_str(&format!(
+                "\n({} more queued for the next read)",
+                u.not_shown
+            ));
         }
         if let Some(last) = u.events.last() {
             if all_crashes {

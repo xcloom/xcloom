@@ -5,28 +5,30 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const SCRIPT_ROOT_PREFIXES: &[&str] = &[
+    "\"${SRCROOT}\"/",
+    "\"$SRCROOT\"/",
+    "${SRCROOT}/",
+    "$SRCROOT/",
+    "\"${PROJECT_DIR}\"/",
+    "\"$PROJECT_DIR\"/",
+    "${PROJECT_DIR}/",
+    "$PROJECT_DIR/",
+    "\"${SOURCE_ROOT}\"/",
+    "\"$SOURCE_ROOT\"/",
+    "${SOURCE_ROOT}/",
+    "$SOURCE_ROOT/",
+];
+
 fn resolve_script_ref_under_root(raw: &str, target_src_root: &Path) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
     if trimmed.is_empty() {
         return None;
     }
-    let rel = [
-        "\"${SRCROOT}\"/",
-        "\"$SRCROOT\"/",
-        "${SRCROOT}/",
-        "$SRCROOT/",
-        "\"${PROJECT_DIR}\"/",
-        "\"$PROJECT_DIR\"/",
-        "${PROJECT_DIR}/",
-        "$PROJECT_DIR/",
-        "\"${SOURCE_ROOT}\"/",
-        "\"$SOURCE_ROOT\"/",
-        "${SOURCE_ROOT}/",
-        "$SOURCE_ROOT/",
-    ]
-    .iter()
-    .find_map(|pfx| trimmed.strip_prefix(pfx))
-    .unwrap_or(trimmed);
+    let rel = SCRIPT_ROOT_PREFIXES
+        .iter()
+        .find_map(|pfx| trimmed.strip_prefix(pfx))
+        .unwrap_or(trimmed);
     let rel = rel.trim_matches(|c| c == '"' || c == '\'');
     if rel.is_empty() || rel.contains('$') || rel.contains('`') {
         return None;
@@ -110,20 +112,7 @@ pub(in crate::direct_macos) fn discover_invoked_repo_scripts(
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            for prefix in [
-                "\"${SRCROOT}\"/",
-                "\"$SRCROOT\"/",
-                "${SRCROOT}/",
-                "$SRCROOT/",
-                "\"${PROJECT_DIR}\"/",
-                "\"$PROJECT_DIR\"/",
-                "${PROJECT_DIR}/",
-                "$PROJECT_DIR/",
-                "\"${SOURCE_ROOT}\"/",
-                "\"$SOURCE_ROOT\"/",
-                "${SOURCE_ROOT}/",
-                "$SOURCE_ROOT/",
-            ] {
+            for prefix in SCRIPT_ROOT_PREFIXES {
                 let mut rest = trimmed;
                 while let Some(idx) = rest.find(prefix) {
                     let after = &rest[idx + prefix.len()..];

@@ -58,8 +58,8 @@ pub(crate) fn ascii_char_to_hid(ch: char) -> Option<(u8, bool)> {
 pub(super) fn copy_to_sim_pasteboard(udid: &str, text: &str) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new("/usr/bin/xcrun")
-        .args(["simctl", "pbcopy", udid])
+    let mut child = xcloom_core::simctl_runner::SimctlCommand::pbcopy(udid)
+        .to_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

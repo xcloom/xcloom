@@ -4355,14 +4355,15 @@ fn local_profiles_put_development_and_specific_app_ids_first() {
 fn relay_upload_errors_never_show_the_capability_token() {
     let cap = "prv_0123456789abcdef0123456789abcdef";
     let url = format!("https://relay.example.com/v1/ota/bundles/{cap}/app.ipa?ttl=86400");
-    let shown = super::redact_capability(&format!("PUT {url} failed: {cap} rejected"), cap);
+    let shown =
+        crate::ota_cli::redact_ota_secrets(&format!("PUT {url} failed: {cap} rejected"), cap, None);
     assert!(!shown.contains(cap), "{shown}");
     assert_eq!(
         shown,
         "PUT https://relay.example.com/v1/ota/bundles/<capability>/app.ipa?ttl=86400 failed: <capability> rejected"
     );
     assert_eq!(
-        super::redact_capability("no token here", ""),
+        crate::ota_cli::redact_ota_secrets("no token here", "", None),
         "no token here"
     );
 }

@@ -62,7 +62,11 @@ pub(crate) const ACTOOL_LAYER_A_CANONICAL_ORDER: &[&str] = &[
     "ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE",
     "ASSETCATALOG_OTHER_FLAGS",
     "ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT",
+    "ASSETCATALOG_COMPILER_COMPRESS_PNGS",
+    "ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT",
+    "ASSETCATALOG_COMPILER_TARGET_STICKERS_ICON_ROLE",
     "ASSETCATALOG_COMPILER_INCLUDE_INFOPLIST_LOCALIZATIONS",
+    "ASSETCATALOG_COMPILER_STICKER_PACK_IDENTIFIER_PREFIX",
     "ASSETCATALOG_COMPILER_COMPLICATION_NAME",
 ];
 
@@ -1178,12 +1182,22 @@ pub(crate) fn evaluate_actool_layer_a(
     let mut out = Vec::new();
     let mut issues = Vec::new();
     let domains = super::domain_chain(platform);
+    // `MacOSX.platform/Info.plist` overrides `CopyPNGFile.xcspec`'s `COMPRESS_PNG_FILES = YES`
+    // default to `NO` on macOS. Only bind the platform default when the target leaves
+    // `COMPRESS_PNG_FILES` unset so explicit target settings (including invalid/unresolved values)
+    // are always evaluated verbatim.
+    let mut extra: Vec<(&str, &str)> = Vec::with_capacity(1);
+    if platform == xcloom_core::config::ApplePlatform::MacOs
+        && setting_values::scalar_or_explicit_empty(settings, "COMPRESS_PNG_FILES").is_none()
+    {
+        extra.push(("COMPRESS_PNG_FILES", "NO"));
+    }
     let ctx = EvalContext {
         tool: "AssetCatalogCompiler",
         settings,
         file_type: None,
         arch: None,
-        extra_bindings: &[],
+        extra_bindings: &extra,
         validate_all_targets: false,
     };
     let ordered = match verify_batch_relative_order(rules, names) {

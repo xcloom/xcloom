@@ -43,6 +43,9 @@ fn empty_git_template() -> &'static [(PathBuf, Vec<u8>)] {
             let repo = td.path().join("repo");
             fs::create_dir_all(&repo).unwrap();
             git(&repo, &["init", "-q"]);
+            // A detached maintenance process can leave a lock between two dry-run snapshots.
+            git(&repo, &["config", "maintenance.auto", "false"]);
+            git(&repo, &["config", "gc.auto", "0"]);
             let _ = fs::remove_dir_all(repo.join(".git/hooks"));
             let mut entries = Vec::new();
             snapshot_repo_tree(&repo, &repo.join(".git"), &mut entries);
@@ -51,11 +54,8 @@ fn empty_git_template() -> &'static [(PathBuf, Vec<u8>)] {
         .as_slice()
 }
 
-/// A git repository at `<tmp>/repo` with `files` committed as one commit, plus a `.gitignore`
-/// listing `.build/` and `DerivedData/`. Returns the temp dir, the repo path and `HEAD`.
-pub(crate) fn committed_repo(files: &[(&str, &str)]) -> (TempDir, PathBuf, String) {
-    let td = tempfile::tempdir().unwrap();
-    let repo = td.path().join("repo");
+/// Materialize a fresh Git directory. Only the empty template is shared across tests.
+pub(crate) fn init_git_repo(repo: &Path) {
     fs::create_dir_all(repo.join(".git/objects/info")).unwrap();
     fs::create_dir_all(repo.join(".git/objects/pack")).unwrap();
     fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
@@ -67,6 +67,14 @@ pub(crate) fn committed_repo(files: &[(&str, &str)]) -> (TempDir, PathBuf, Strin
         }
         fs::write(&dst, bytes).unwrap();
     }
+}
+
+/// A git repository at `<tmp>/repo` with `files` committed as one commit, plus a `.gitignore`
+/// listing `.build/` and `DerivedData/`. Returns the temp dir, the repo path and `HEAD`.
+pub(crate) fn committed_repo(files: &[(&str, &str)]) -> (TempDir, PathBuf, String) {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    init_git_repo(&repo);
     fs::write(repo.join(".gitignore"), ".build/\nDerivedData/\n").unwrap();
     for (rel, body) in files {
         let p = repo.join(rel);

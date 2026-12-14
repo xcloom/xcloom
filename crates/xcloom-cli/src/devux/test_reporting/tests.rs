@@ -83,6 +83,52 @@ fn xcresult_counts_replace_a_console_that_lost_a_line() {
 }
 
 #[test]
+fn xcresult_retains_each_configuration_failure_under_one_retry_id() {
+    // Xcode 27.2 (27B52), xcresulttool get test-results tests, reduced to one
+    // failing method. Each configuration has its own assertion and line.
+    let summary = r#"{"totalTestCount":1,"failedTests":1}"#;
+    let tree = r#"{"testNodes":[{"nodeType":"Unit test bundle","name":"CreditTests","children":[
+      {"nodeType":"Test Case","name":"testCost()","nodeIdentifier":"Invoice/testCost()","result":"Failed","children":[
+        {"nodeType":"Test Plan Configuration","name":"Blue","result":"Failed","children":[
+          {"nodeType":"Failure Message","name":"XCTAssertEqual failed - first_wrong","sourceLocation":{"filePath":"Credit.swift","lineNumber":4}}]},
+        {"nodeType":"Test Plan Configuration","name":"Gold","result":"Failed","children":[
+          {"nodeType":"Failure Message","name":"XCTAssertEqual failed - second_wrong","sourceLocation":{"filePath":"Credit.swift","lineNumber":6}}]}
+      ]}]}]}"#;
+    let results = xcresult::decode(summary, tree).unwrap();
+    let mut rep = parse_test_output("xcodebuild", false, "", 0.1, Vec::new(), None);
+    let id = "CreditTests/Invoice/testCost";
+    rep.failures.push(TestFailureEntry {
+        test_case: id.into(),
+        file: Some("Credit.swift".into()),
+        line: Some(6),
+        message: "second_wrong".into(),
+        label: None,
+    });
+    apply_authoritative(
+        &mut rep,
+        AuthoritativeRun {
+            results: &results,
+            expected: None,
+            exit_ok: false,
+            artifacts: None,
+        },
+    );
+    assert_eq!((rep.executed, rep.failed, rep.failures.len()), (1, 1, 1));
+    let failure = &rep.failures[0];
+    assert_eq!(failure.test_case, id);
+    assert_eq!(failure.line, Some(4));
+    assert_eq!(failure.file.as_deref(), Some("Credit.swift"));
+    let messages: Vec<_> = failure.message.lines().collect();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("Blue") && messages[0].contains("first_wrong"));
+    assert!(messages[1].contains("Gold") && messages[1].contains("second_wrong"));
+    assert!(messages[1].contains("Credit.swift:6"));
+    let pass = rep.pass_result.unwrap();
+    assert_eq!(pass.failed_tests, [id]);
+    assert_eq!(pass.failure_messages[id], failure.message);
+}
+
+#[test]
 fn a_missing_expected_test_fails_closed_with_its_own_code() {
     let mut rep = parse_test_output("xcodebuild", true, CONSOLE, 1.0, Vec::new(), None);
     let results = xcresult::decode(SUMMARY, TESTS).unwrap();
@@ -209,4 +255,83 @@ fn test_process_timeout_defaults_and_can_be_turned_off() {
         Some(std::time::Duration::from_secs(90))
     );
     assert_eq!(test_process_timeout(Some("0")), None);
+}
+
+#[test]
+fn swiftpm_stream_distinguishes_concurrent_suites_with_the_same_method() {
+    // Xcode 27.2, swift test on BitFoundation. Only the id and event kind are needed.
+    let raw = "◇ Test decodeRejectsATrailingByte() started.
+◇ Test decodeRejectsATrailingByte() started.
+✔ Test decodeRejectsATrailingByte() passed after 0.009 seconds.
+✔ Test decodeRejectsATrailingByte() passed after 0.008 seconds.";
+    let mut rep = parse_test_output("swiftpm", true, raw, 0.1, Vec::new(), None);
+    assert!(!rep.ok, "the console alone merges the two methods");
+    assert!(rep.completeness.is_incomplete());
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("swiftpm.jsonl");
+    let records = r#"{"kind":"test","payload":{"id":"BitFoundationTests.AnnounceV2PacketTests/decodeRejectsATrailingByte()/AnnounceV2PacketTests.swift:160:6","kind":"function"},"version":0}
+{"kind":"test","payload":{"id":"BitFoundationTests.CourierEnvelopeTests/decodeRejectsATrailingByte()/CourierEnvelopeTests.swift:97:6","kind":"function"},"version":0}
+{"kind":"event","payload":{"testID":"BitFoundationTests.AnnounceV2PacketTests/decodeRejectsATrailingByte()/AnnounceV2PacketTests.swift:160:6","kind":"testEnded"},"version":0}
+{"kind":"event","payload":{"testID":"BitFoundationTests.CourierEnvelopeTests/decodeRejectsATrailingByte()/CourierEnvelopeTests.swift:97:6","kind":"testEnded"},"version":0}
+{"kind":"event","payload":{"kind":"runEnded"},"version":0}
+"#;
+    std::fs::write(&path, records).unwrap();
+    apply_event_streams(
+        &mut rep,
+        [(path.as_path(), None)],
+        raw,
+        true,
+        Default::default(),
+    );
+    assert!(rep.ok);
+    assert_eq!(rep.executed, 2);
+    let ids = [
+        "BitFoundationTests/AnnounceV2PacketTests/decodeRejectsATrailingByte()",
+        "BitFoundationTests/CourierEnvelopeTests/decodeRejectsATrailingByte()",
+    ];
+    assert_eq!(rep.pass_result.as_ref().unwrap().passed_tests, ids);
+    assert_eq!(rep.swift_testing_ids, ids.map(String::from).into());
+    std::fs::write(
+        &path,
+        records.lines().take(4).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+    apply_event_streams(
+        &mut rep,
+        [(path.as_path(), None)],
+        raw,
+        true,
+        Default::default(),
+    );
+    assert!(!rep.ok);
+    assert!(rep.completeness.is_incomplete());
+}
+
+#[test]
+fn swiftpm_stream_includes_console_xctest_and_keeps_failed_methods() {
+    let mut rep = parse_test_output("swiftpm", false, CONSOLE, 1.0, Vec::new(), None);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("swiftpm.jsonl");
+    std::fs::write(&path, EVENTS).unwrap();
+    apply_event_streams(
+        &mut rep,
+        [(path.as_path(), None)],
+        CONSOLE,
+        false,
+        Default::default(),
+    );
+    assert!(!rep.ok);
+    assert!(!rep.completeness.is_incomplete());
+    assert_eq!(
+        (rep.executed, rep.passed, rep.failed, rep.skipped),
+        (13, 8, 2, 3)
+    );
+    let pass = rep.pass_result.unwrap();
+    assert!(pass
+        .passed_tests
+        .iter()
+        .any(|id| id.ends_with("/LegacyTests/testLegacyPass")));
+    assert!(pass
+        .failed_tests
+        .contains(&"LibTests/MathSuite/failing()".to_owned()));
 }

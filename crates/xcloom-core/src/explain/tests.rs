@@ -836,6 +836,29 @@ fn cold_start_failures_from_a_fresh_mac_are_explained() {
         .any(|d| d.id == "ServerConnectionRefused"));
 }
 
+#[test]
+fn no_affected_tests_code_and_messages_are_explained_with_allow_empty_hint() {
+    for sample in [
+        "xcloom: error [no_affected_tests]: No affected tests selected.",
+        r#"{"ok": false, "error": {"code": "no_affected_tests"}}"#,
+        "No affected tests selected. Pass --allow-empty to exit 0 on non-code changes, or remove affected selection to run the full suite.",
+        "No affected test target belongs to this run. Check affected_tests.not_in_scheme.",
+        "No affected test matched the requested filters. Check the filters or run without affected selection.",
+    ] {
+        let rep = explain_error_text(sample, None);
+        assert!(rep.matched, "expected catalog match for: {sample}");
+        let top = &rep.diagnoses[0];
+        assert_eq!(top.id, "no_affected_tests", "sample: {sample}");
+        assert!(
+            top.suggested_commands
+                .iter()
+                .any(|c| c.contains("--allow-empty")),
+            "expected --allow-empty suggestion for {sample}: {:?}",
+            top.suggested_commands
+        );
+    }
+}
+
 /// The one-pass index must report, for every rule, the same first matching line as checking each
 /// rule's needle groups with `str::contains` line by line.
 fn assert_index_matches_reference(lower_lines: &[String]) {

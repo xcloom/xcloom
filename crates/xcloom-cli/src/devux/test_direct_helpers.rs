@@ -30,52 +30,98 @@ const DEFAULT_SCRIPT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/b
 /// execution (`devux.rs`) and `xcloom test --dry-run` (`test_extras_cli/test_dry_run.rs`).
 #[derive(Debug, Clone)]
 pub(crate) struct LocalTestProjectLayout {
+    pub(crate) platform: ApplePlatform,
+    pub(crate) preparation: Duration,
     pub(crate) has_spm: bool,
     pub(crate) explicit_xcode: bool,
     pub(crate) standalone_spm: bool,
+    // One capability probe per test command, shared across retries.
+    pub(crate) swiftpm_event_stream: std::sync::OnceLock<bool>,
     pub(crate) project_rel: Option<String>,
     pub(crate) package_rel: Option<String>,
     pub(crate) resolved_project_path: PathBuf,
 }
 
+impl LocalTestProjectLayout {
+    /// The generated graph must be the same for selection and every retry.
+    pub(crate) fn prepare(
+        &mut self,
+        repo: &Path,
+        args: &super::TestArgs,
+        cfg: Option<&XCLoomRepoConfig>,
+    ) -> Result<bool> {
+        let developer = args.developer_dir.as_deref();
+        if args.dry_run {
+            if !args.untrusted_pr
+                && xcloom_worker::local_pipeline::test_project_generation_pending(
+                    repo, cfg, developer,
+                )?
+            {
+                return Err(crate::output::CliError::err("affected_generation_required",
+                    "The affected test plan needs an up-to-date generated project. A dry run cannot run project_generator."));
+            }
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let generated = xcloom_worker::prepare_local_project_generator(
+            repo,
+            cfg,
+            "test",
+            developer,
+            args.untrusted_pr,
+            false,
+            true,
+        )?;
+        if let Some(warning) = generated.warning {
+            eprintln!("xcloom test: warning: {warning}");
+        }
+        if generated.ran {
+            *self = detect_local_test_project_layout(repo, cfg, args)?;
+        }
+        self.preparation = started.elapsed();
+        Ok(generated.ran)
+    }
+}
+
+pub(crate) fn test_container_path(repo: &Path, cfg: Option<&XCLoomRepoConfig>) -> PathBuf {
+    xcloom_worker::scheme_discovery::configured_container(cfg)
+        .map_or_else(|| repo.to_path_buf(), |(_, path)| repo.join(path))
+}
+
 pub(crate) fn detect_local_test_project_layout(
     repo_real: &Path,
     vcfg: Option<&XCLoomRepoConfig>,
-) -> LocalTestProjectLayout {
+    args: &super::TestArgs,
+) -> Result<LocalTestProjectLayout> {
     let has_spm = xcloom_direct::dir_has_any_spm_manifest(repo_real);
-    let detected = crate::project_detect::find_container(repo_real);
-    let has_project_yml = repo_real.join("project.yml").is_file();
-    let cfg_ws = vcfg
-        .map(|c| c.workspace.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let cfg_proj = vcfg
-        .map(|c| c.project.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let explicit_xcode = super::has_explicit_xcode_container(repo_real)
-        || has_project_yml
-        || detected.is_some()
-        || cfg_ws.is_some()
-        || cfg_proj.is_some();
+
+    let project_rel = xcloom_worker::scheme_discovery::configured_container(vcfg)
+        .map(|(_, path)| path.to_owned())
+        .or_else(|| crate::project_detect::find_container(repo_real).map(|c| c.rel))
+        .or_else(|| {
+            repo_real
+                .join("project.yml")
+                .is_file()
+                .then(|| "project.yml".to_string())
+        });
+    let explicit_xcode = project_rel.is_some() || super::has_explicit_xcode_container(repo_real);
     let standalone_spm = has_spm && !explicit_xcode;
-    let project_rel = cfg_ws
-        .or(cfg_proj)
-        .or_else(|| detected.as_ref().map(|c| c.rel.clone()))
-        .or_else(|| has_project_yml.then(|| "project.yml".to_string()));
     let package_rel = standalone_spm.then(|| "Package.swift".to_string());
     let resolved_project_path = match project_rel.as_deref() {
         Some(rel) => repo_real.join(rel),
         None => repo_real.to_path_buf(),
     };
-    LocalTestProjectLayout {
+    Ok(LocalTestProjectLayout {
+        platform: args.test_platform(vcfg, standalone_spm)?,
+        preparation: Duration::ZERO,
         has_spm,
         explicit_xcode,
         standalone_spm,
+        swiftpm_event_stream: Default::default(),
         project_rel,
         package_rel,
         resolved_project_path,
-    }
+    })
 }
 
 /// Resolve `.xcloom.json` `build_settings` + `build_only_settings` for Direct Engine test builds.
@@ -216,15 +262,8 @@ pub(crate) fn resolve_xcodeproj_container_args(
     repo_real: &Path,
     vcfg: Option<&XCLoomRepoConfig>,
 ) -> Option<Vec<String>> {
-    if let Some(cfg) = vcfg {
-        let ws = cfg.workspace.trim();
-        if !ws.is_empty() && repo_real.join(ws).exists() {
-            return Some(vec!["-workspace".to_string(), ws.to_string()]);
-        }
-        let pj = cfg.project.trim();
-        if !pj.is_empty() && repo_real.join(pj).exists() {
-            return Some(vec!["-project".to_string(), pj.to_string()]);
-        }
+    if let Some((flag, path)) = xcloom_worker::scheme_discovery::configured_container(vcfg) {
+        return Some(vec![flag.into(), path.into()]);
     }
     let detected = crate::project_detect::find_container(repo_real)?;
     let flag = match detected.kind {
@@ -232,32 +271,6 @@ pub(crate) fn resolve_xcodeproj_container_args(
         crate::project_detect::ContainerKind::Project => "-project",
     };
     Some(vec![flag.to_string(), detected.rel])
-}
-
-fn infer_shared_scheme_from_container(
-    repo_real: &Path,
-    container_args: &[String],
-) -> Option<String> {
-    let rel = container_args.get(1)?;
-    let container = repo_real.join(rel);
-    let dir = container.join("xcshareddata/xcschemes");
-    let entries = fs::read_dir(&dir).ok()?;
-    let mut schemes: Vec<String> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xcscheme"))
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-        .collect();
-    schemes.sort();
-    if schemes.len() == 1 {
-        return schemes.into_iter().next();
-    }
-    if let Some(stem) = container.file_stem().and_then(|s| s.to_str())
-        && let Some(exact) = schemes.iter().find(|s| s.eq_ignore_ascii_case(stem))
-    {
-        return Some(exact.clone());
-    }
-    schemes.into_iter().next()
 }
 
 /// True when `xcloom test` can auto-resolve missing remote SwiftPM dependencies for an Xcode
@@ -271,12 +284,8 @@ pub(crate) fn can_auto_resolve_xcodeproj_spm(
     if untrusted_pr || !xcloom_worker::direct_auto_resolve_spm_enabled() {
         return false;
     }
-    let Some(container_args) = resolve_xcodeproj_container_args(repo_real, vcfg) else {
-        return false;
-    };
     !explicit_scheme.trim().is_empty()
-        || vcfg.is_some_and(|c| !c.scheme.trim().is_empty())
-        || infer_shared_scheme_from_container(repo_real, &container_args).is_some()
+        && resolve_xcodeproj_container_args(repo_real, vcfg).is_some()
 }
 
 /// Resolve missing remote SwiftPM dependencies for an `.xcodeproj`/`.xcworkspace` into a
@@ -293,15 +302,10 @@ pub(crate) fn resolve_xcodeproj_remote_spm_for_test(
     let container_args = resolve_xcodeproj_container_args(repo_real, vcfg).ok_or_else(|| {
         anyhow::anyhow!("no .xcworkspace or .xcodeproj found for SwiftPM resolve")
     })?;
-    let scheme = if !explicit_scheme.trim().is_empty() {
-        explicit_scheme.trim().to_string()
-    } else if let Some(s) = vcfg.map(|c| c.scheme.trim()).filter(|s| !s.is_empty()) {
-        s.to_string()
-    } else if let Some(inferred) = infer_shared_scheme_from_container(repo_real, &container_args) {
-        inferred
+    let scheme = if explicit_scheme.trim().is_empty() {
+        xcloom_worker::discover_xcode_target_with_env(repo_real, "", None)?.1
     } else {
-        let (_, discovered) = xcloom_worker::discover_xcode_target_with_env(repo_real, "", None)?;
-        discovered
+        explicit_scheme.trim().to_string()
     };
 
     let repo_id = xcloom_core::config::repo_id_for_dir(repo_real);
@@ -458,97 +462,5 @@ pub(crate) fn resolve_xcodeproj_remote_spm_for_test(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_test_extra_settings_and_script_env_honor_vcfg_and_gate_untrusted_pr() {
-        let td = tempfile::tempdir().unwrap();
-        let mut cfg = XCLoomRepoConfig::default();
-        cfg.build_settings
-            .insert("MY_TEST_FLAG".into(), "ENABLED".into());
-        cfg.build_only_settings
-            .insert("BUILD_ONLY_FLAG".into(), "1".into());
-        cfg.build_env
-            .insert("CUSTOM_TOOL_ROOT".into(), "/opt/tools".into());
-
-        let trusted_settings = resolve_direct_test_extra_settings(Some(&cfg), false);
-        assert_eq!(
-            trusted_settings.get("MY_TEST_FLAG").map(String::as_str),
-            Some("ENABLED")
-        );
-        assert_eq!(
-            trusted_settings.get("BUILD_ONLY_FLAG").map(String::as_str),
-            Some("1")
-        );
-        assert!(resolve_direct_test_extra_settings(Some(&cfg), true).is_empty());
-
-        let (trusted_env, _) = resolve_direct_test_script_env(td.path(), Some(&cfg), false);
-        assert_eq!(
-            trusted_env.get("CUSTOM_TOOL_ROOT").map(String::as_str),
-            Some("/opt/tools")
-        );
-        let (untrusted_env, _) = resolve_direct_test_script_env(td.path(), Some(&cfg), true);
-        assert!(untrusted_env.is_empty());
-    }
-
-    #[test]
-    fn merge_test_prefetch_scope_keys_includes_per_pin_spm_and_project_scopes() {
-        let sample_pin = xcloom_cas::ResolvedSpmPin {
-            identity: "swift-nio".into(),
-            location: "github.com/apple/swift-nio".into(),
-            revision: "deadbeef".into(),
-            version: Some("2.0.0".into()),
-            branch: None,
-        };
-        let proj = DirectCasScopePlan {
-            project_scope_key: "project:abc".into(),
-            package_resolved_scope_key: Some("package-resolved:pr1".into()),
-            spm_pin_scopes: vec![xcloom_cas::SpmPinScope {
-                pin: sample_pin.clone(),
-                scope_key: "spm-pin:nio1".into(),
-            }],
-        };
-        let test = DirectCasScopePlan {
-            project_scope_key: "test:abc".into(),
-            package_resolved_scope_key: Some("package-resolved:pr1".into()),
-            spm_pin_scopes: vec![xcloom_cas::SpmPinScope {
-                pin: sample_pin,
-                scope_key: "spm-pin:nio1".into(),
-            }],
-        };
-        let keys = merge_test_prefetch_scope_keys(&proj, &test);
-        assert!(keys.contains(&"spm-pin:nio1".to_string()));
-        assert!(keys.contains(&"package-resolved:pr1".to_string()));
-        assert!(keys.contains(&"test:abc".to_string()));
-        assert!(keys.contains(&"project:abc".to_string()));
-        // No duplicates
-        let uniq: std::collections::BTreeSet<&String> = keys.iter().collect();
-        assert_eq!(uniq.len(), keys.len());
-    }
-
-    #[test]
-    fn detect_local_test_project_layout_honors_vcfg_and_project_yml() {
-        let td = tempfile::tempdir().unwrap();
-        fs::write(
-            td.path().join("Package.swift"),
-            "// swift-tools-version: 6.0\n",
-        )
-        .unwrap();
-        let spm_only = detect_local_test_project_layout(td.path(), None);
-        assert!(spm_only.standalone_spm);
-        assert_eq!(spm_only.package_rel.as_deref(), Some("Package.swift"));
-
-        let cfg = XCLoomRepoConfig {
-            workspace: "App/Demo.xcworkspace".into(),
-            ..Default::default()
-        };
-        let with_cfg = detect_local_test_project_layout(td.path(), Some(&cfg));
-        assert!(!with_cfg.standalone_spm);
-        assert!(with_cfg.explicit_xcode);
-        assert_eq!(
-            with_cfg.project_rel.as_deref(),
-            Some("App/Demo.xcworkspace")
-        );
-    }
-}
+#[path = "test_direct_helpers_tests.rs"]
+mod tests;

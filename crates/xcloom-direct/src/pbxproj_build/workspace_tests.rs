@@ -1,4 +1,5 @@
 use super::*;
+use crate::pbxproj_build::parse_pbxproj_file_with_plutil_fallback;
 
 fn meta(
     member_idx: usize,

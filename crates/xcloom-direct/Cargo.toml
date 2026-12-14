@@ -44,12 +44,12 @@ xcloom-car.workspace = true
 xcloom-core.workspace = true
 xcloom-pack.workspace = true
 xcloom-sign.workspace = true
-xcloom-sim.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
 xcloom-direct = { path = ".", features = ["test-support"] }
+xcloom-sim.workspace = true
 xcloom-test-support.workspace = true
 
 [[test]]
@@ -145,4 +145,24 @@ required-features = ["oracle-tests"]
 [[test]]
 name = "direct_watch_framework_oracle"
 path = "tests/direct_watch_framework_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "xcode_parity_spm_promotion_oracle"
+path = "tests/xcode_parity_spm_promotion_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "xcode_parity_resources_oracle"
+path = "tests/xcode_parity_resources_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "xcode_parity_macho_plist_oracle"
+path = "tests/xcode_parity_macho_plist_oracle.rs"
+required-features = ["oracle-tests"]
+
+[[test]]
+name = "xcode_parity_final5_oracle"
+path = "tests/xcode_parity_final5_oracle.rs"
 required-features = ["oracle-tests"]

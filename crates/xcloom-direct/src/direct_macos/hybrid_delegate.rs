@@ -10,8 +10,18 @@
 //! Direct Engine. Every delegated target name is recorded honestly in
 //! `MacosDirectBuildResult.delegated_targets`.
 
-use super::*;
+use super::keys::{
+    atomic_commit_dir_to_cas, cas_hit_dir, collect_dir_files_sorted, MacosDirectBuildOptions,
+    MacosDirectPhaseTimingsMs,
+};
+use super::link::BuiltDirectTarget;
+use super::source_transform::{
+    merge_vfsoverlay_into_xcodebuild_args, prepare_repo_source_tags_vfsoverlay_for_variant,
+};
+use super::toolchain::{macos_direct_target_arch, resolve_target_min_os};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{display_rel, PbxProject, ResolvedPbxTarget};
+use crate::spm_graph::StatHashCache;
 use crate::unsupported::UnsupportedInput;
 use anyhow::{bail, Context, Result};
 use quick_xml::escape::escape;
@@ -22,6 +32,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+use xcloom_core::cas_entry::PublishMeta;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
@@ -836,7 +847,6 @@ fn materialize_delegated_from_cas(
 /// Delegate a single exotic non-app dependency target to an isolated `xcodebuild` invocation
 /// (via a synthesized `Delegate.xcworkspace` and collision-free synthetic scheme), caching its
 /// produced artifacts in Direct CAS by content digest.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn delegate_target_via_xcodebuild_cached(
     target: &ResolvedPbxTarget,
     proj: &PbxProject,

@@ -1,4 +1,4 @@
-use super::swift_settings::{swift_enable_testability, swift_wholemodule_setting};
+use super::swift_settings::{swift_wholemodule_setting, SpmTestability};
 use crate::pbxproj_build::{
     ensure_path_confined_to_source_root, finish_checked_output, load_or_synthesize_sdk_manifest,
     query_first_line, resolve_effective_ios_deployment_target, split_shell_words,
@@ -648,36 +648,34 @@ pub(crate) fn resolve_swift_opt_flag(
     }
 }
 
+fn parse_gcc_opt_level_flag(raw: &str) -> Option<String> {
+    if raw.starts_with("-O") {
+        return Some(raw.to_string());
+    }
+    match raw {
+        "0" => Some("-O0".to_string()),
+        "1" => Some("-O1".to_string()),
+        "2" => Some("-O2".to_string()),
+        "3" => Some("-O3".to_string()),
+        "s" | "S" => Some("-Os".to_string()),
+        "z" | "Z" => Some("-Oz".to_string()),
+        "fast" => Some("-Ofast".to_string()),
+        _ => None,
+    }
+}
+
 /// Resolve Clang optimization flag from `GCC_OPTIMIZATION_LEVEL` (`0`, `1`, `2`, `3`, `s`, `z`,
 /// `fast`; defaulting to `-O0` in Debug and `-O2` in Release).
 pub(crate) fn resolve_clang_opt_flag(
     build_settings: &BTreeMap<String, String>,
     is_debug: bool,
 ) -> String {
-    if let Some(raw) = build_settings
+    build_settings
         .get("GCC_OPTIMIZATION_LEVEL")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-    {
-        if raw.starts_with("-O") {
-            return raw.to_string();
-        }
-        match raw {
-            "0" => return "-O0".to_string(),
-            "1" => return "-O1".to_string(),
-            "2" => return "-O2".to_string(),
-            "3" => return "-O3".to_string(),
-            "s" | "S" => return "-Os".to_string(),
-            "z" | "Z" => return "-Oz".to_string(),
-            "fast" => return "-Ofast".to_string(),
-            _ => {}
-        }
-    }
-    if is_debug {
-        "-O0".to_string()
-    } else {
-        "-O2".to_string()
-    }
+        .and_then(parse_gcc_opt_level_flag)
+        .unwrap_or_else(|| if is_debug { "-O0" } else { "-O2" }.to_string())
 }
 
 /// Resolve Apple `ld` optimization level (`LD_OPTIMIZATION_LEVEL`, defaulting to
@@ -687,31 +685,13 @@ pub(crate) fn resolve_linker_opt_flag(
     build_settings: &BTreeMap<String, String>,
     is_debug: bool,
 ) -> String {
-    let raw_opt = build_settings
+    build_settings
         .get("LD_OPTIMIZATION_LEVEL")
         .or_else(|| build_settings.get("GCC_OPTIMIZATION_LEVEL"))
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    if let Some(raw) = raw_opt {
-        if raw.starts_with("-O") {
-            return raw.to_string();
-        }
-        match raw {
-            "0" => return "-O0".to_string(),
-            "1" => return "-O1".to_string(),
-            "2" => return "-O2".to_string(),
-            "3" => return "-O3".to_string(),
-            "s" | "S" => return "-Os".to_string(),
-            "z" | "Z" => return "-Oz".to_string(),
-            "fast" => return "-Ofast".to_string(),
-            _ => {}
-        }
-    }
-    if is_debug {
-        "-O0".to_string()
-    } else {
-        "-Os".to_string()
-    }
+        .filter(|s| !s.is_empty())
+        .and_then(parse_gcc_opt_level_flag)
+        .unwrap_or_else(|| if is_debug { "-O0" } else { "-Os" }.to_string())
 }
 
 /// LLVM Link-Time Optimization mode resolved from Xcode's `LLVM_LTO` build setting.
@@ -799,7 +779,7 @@ pub(super) struct SpmBuildTuning {
     pub(super) arch: String,
     pub(super) swift_opt_flag: String,
     pub(super) clang_opt_flag: String,
-    pub(super) enable_testing_local: bool,
+    pub(super) testability: SpmTestability,
     pub(super) use_wholemodule: bool,
     pub(super) llvm_lto: LlvmLtoMode,
     pub(super) swift_lto: LlvmLtoMode,
@@ -898,7 +878,6 @@ impl SpmBuildTuning {
     ) -> Self {
         let swift_opt_flag = resolve_swift_opt_flag(extra_settings, is_debug);
         let clang_opt_flag = resolve_clang_opt_flag(extra_settings, is_debug);
-        let enable_testing_local = swift_enable_testability(extra_settings, is_debug);
         let use_wholemodule = swift_wholemodule_setting(extra_settings).unwrap_or(!is_debug);
         let llvm_lto = resolve_llvm_lto_mode(extra_settings);
         let swift_lto = resolve_swift_lto_mode(extra_settings);
@@ -907,7 +886,7 @@ impl SpmBuildTuning {
             arch: arch.to_string(),
             swift_opt_flag,
             clang_opt_flag,
-            enable_testing_local,
+            testability: SpmTestability::from_settings(extra_settings, is_debug),
             use_wholemodule,
             llvm_lto,
             swift_lto,
@@ -915,6 +894,11 @@ impl SpmBuildTuning {
             explicit_hot_ready: false,
             generate_dsyms: false,
         }
+    }
+
+    pub(super) fn for_test_dependencies(mut self) -> Self {
+        self.testability = self.testability.for_test_dependencies();
+        self
     }
 
     pub(super) fn with_hot_ready(mut self, enabled: bool) -> Self {
@@ -1868,19 +1852,56 @@ pub(super) fn resolve_target_devices(
     }
 }
 
+pub(super) fn resolve_target_lang_and_devices(
+    target: &ResolvedPbxTarget,
+    platform: ApplePlatform,
+) -> (String, Vec<String>) {
+    let dev_lang = target
+        .build_settings
+        .get("DEVELOPMENT_LANGUAGE")
+        .cloned()
+        .unwrap_or_else(|| "en".to_string());
+    let device_families = resolve_target_devices(
+        platform,
+        target
+            .build_settings
+            .get("TARGETED_DEVICE_FAMILY")
+            .map(String::as_str),
+    );
+    (dev_lang, device_families)
+}
+
 pub(super) type PcmPrewarmGate = Arc<(Mutex<bool>, Condvar)>;
+
+pub(super) struct AlignedPcmPrewarmSpec<'a> {
+    pub(super) tc: &'a MacosDirectToolchain,
+    pub(super) shared_module_cache: &'a Path,
+    pub(super) session_file: Option<&'a Path>,
+    pub(super) prewarm_triple: &'a str,
+    pub(super) swift_version: &'a str,
+    pub(super) extra_c_defs: Vec<String>,
+    pub(super) is_debug: bool,
+    pub(super) emit_debug_info: bool,
+    pub(super) pcm_prewarm_needed: bool,
+}
 
 /// Spawn a single cold SDK Clang `.pcm` + Swift `.swiftmodule` pre-warm asynchronously without
 /// blocking `plan_ms`, C/C++ targets, `actool`, or BuildToolPlugins; only Swift compilations
 /// wait on the returned gate.
-pub(super) fn spawn_cold_sdk_pcm_prewarm(
-    tc: &MacosDirectToolchain,
-    shared_module_cache: &Path,
-    session_file: Option<&Path>,
-    prewarm_triple: &str,
-    is_debug: bool,
-    pcm_prewarm_needed: bool,
+pub(super) fn spawn_aligned_cold_sdk_pcm_prewarm(
+    spec: AlignedPcmPrewarmSpec<'_>,
 ) -> (PcmPrewarmGate, Option<std::thread::JoinHandle<u64>>) {
+    let AlignedPcmPrewarmSpec {
+        tc,
+        shared_module_cache,
+        session_file,
+        prewarm_triple,
+        swift_version,
+        extra_c_defs,
+        is_debug,
+        emit_debug_info,
+        pcm_prewarm_needed,
+    } = spec;
     let pcm_gate: Arc<(Mutex<bool>, Condvar)> =
         Arc::new((Mutex::new(!pcm_prewarm_needed), Condvar::new()));
     if !pcm_prewarm_needed {
@@ -1896,6 +1917,7 @@ pub(super) fn spawn_cold_sdk_pcm_prewarm(
     let sf_opt = session_file.map(Path::to_path_buf);
     let dev_p = tc.developer_dir.clone();
     let trip = prewarm_triple.to_string();
+    let sv = swift_version.to_string();
     let plat = tc.platform;
     let gate = Arc::clone(&pcm_gate);
     let handle = std::thread::spawn(move || {
@@ -1911,10 +1933,10 @@ pub(super) fn spawn_cold_sdk_pcm_prewarm(
             &mc_p,
             sf_opt.as_deref(),
             &trip,
-            "6",
-            &[],
+            &sv,
+            &extra_c_defs,
             is_debug,
-            is_debug,
+            emit_debug_info,
             "import Foundation\n",
             "fnd",
         );
@@ -1933,10 +1955,10 @@ pub(super) fn spawn_cold_sdk_pcm_prewarm(
             &mc_p,
             sf_opt.as_deref(),
             &trip,
-            "6",
-            &[],
+            &sv,
+            &extra_c_defs,
             is_debug,
-            is_debug,
+            emit_debug_info,
             super::pcm_seed::sdk_pcm_ui_imports(plat),
             "ui",
         );
@@ -1945,125 +1967,27 @@ pub(super) fn spawn_cold_sdk_pcm_prewarm(
     (pcm_gate, Some(handle))
 }
 
-#[cfg(test)]
-mod concurrency_flag_tests {
-    use super::*;
-
-    fn collect_upcoming(flags: &[String]) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 1 < flags.len() {
-            if flags[i] == "-enable-upcoming-feature" {
-                out.push(flags[i + 1].clone());
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn approachable_concurrency_swift5_emits_all_five_and_swift6_omits_builtins() {
-        let mut s5 = BTreeMap::new();
-        s5.insert("SWIFT_VERSION".into(), "5.10".into());
-        s5.insert("SWIFT_APPROACHABLE_CONCURRENCY".into(), "YES".into());
-        let mut f5 = Vec::new();
-        append_xcode_swift_concurrency_flags(&s5, &mut f5);
-        assert_eq!(
-            collect_upcoming(&f5),
-            vec![
-                "DisableOutwardActorInference",
-                "GlobalActorIsolatedTypesUsability",
-                "InferIsolatedConformances",
-                "InferSendableFromCaptures",
-                "NonisolatedNonsendingByDefault",
-            ]
-        );
-
-        for ver in ["6", "6.0", "6.2"] {
-            let mut s6 = BTreeMap::new();
-            s6.insert("SWIFT_VERSION".into(), ver.into());
-            s6.insert("SWIFT_APPROACHABLE_CONCURRENCY".into(), "YES".into());
-            s6.insert(
-                "SWIFT_UPCOMING_FEATURE_INTERNAL_IMPORTS_BY_DEFAULT".into(),
-                "true".into(),
-            );
-            let mut f6 = Vec::new();
-            append_xcode_swift_concurrency_flags(&s6, &mut f6);
-            assert_eq!(
-                collect_upcoming(&f6),
-                vec![
-                    "InferIsolatedConformances",
-                    "InternalImportsByDefault",
-                    "NonisolatedNonsendingByDefault",
-                ],
-                "Swift {ver} must omit Swift 6 built-in upcoming features"
-            );
-        }
-    }
-
-    #[test]
-    fn approachable_concurrency_respects_explicit_no_zero_false_opt_outs_and_other_swift_flags() {
-        let mut settings = BTreeMap::new();
-        settings.insert("SWIFT_VERSION".into(), "5.0".into());
-        settings.insert("SWIFT_APPROACHABLE_CONCURRENCY".into(), "YES".into());
-        settings.insert(
-            "SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT".into(),
-            "NO".into(),
-        );
-        settings.insert(
-            "SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES".into(),
-            "0".into(),
-        );
-        settings.insert(
-            "SWIFT_UPCOMING_FEATURE_INFER_SENDABLE_FROM_CAPTURES".into(),
-            "false".into(),
-        );
-        let mut flags = Vec::new();
-        append_xcode_swift_concurrency_flags(&settings, &mut flags);
-        assert_eq!(
-            collect_upcoming(&flags),
-            vec![
-                "DisableOutwardActorInference",
-                "GlobalActorIsolatedTypesUsability",
-            ]
-        );
-
-        let mut via_other = BTreeMap::new();
-        via_other.insert("SWIFT_APPROACHABLE_CONCURRENCY".into(), "1".into());
-        via_other.insert("OTHER_SWIFT_FLAGS".into(), "-swift-version 6".into());
-        via_other.insert(
-            "SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT".into(),
-            "NO".into(),
-        );
-        let mut flags_other = Vec::new();
-        append_xcode_swift_concurrency_flags(&via_other, &mut flags_other);
-        assert_eq!(
-            collect_upcoming(&flags_other),
-            vec!["InferIsolatedConformances"]
-        );
-    }
-
-    #[test]
-    fn target_enables_swift_cxx_interop_detects_build_setting_and_other_swift_flags() {
-        let mut s = BTreeMap::new();
-        assert!(!target_enables_swift_cxx_interop(&s));
-        s.insert("SWIFT_OBJC_INTEROP_MODE".into(), "objcxx".into());
-        assert!(target_enables_swift_cxx_interop(&s));
-
-        let mut s2 = BTreeMap::new();
-        s2.insert(
-            "OTHER_SWIFT_FLAGS".into(),
-            "-cxx-interoperability-mode=default".into(),
-        );
-        assert!(target_enables_swift_cxx_interop(&s2));
-
-        let mut s3 = BTreeMap::new();
-        s3.insert(
-            "OTHER_SWIFT_FLAGS".into(),
-            "-cxx-interoperability-mode=off".into(),
-        );
-        assert!(!target_enables_swift_cxx_interop(&s3));
-    }
+pub(super) fn spawn_cold_sdk_pcm_prewarm(
+    tc: &MacosDirectToolchain,
+    shared_module_cache: &Path,
+    session_file: Option<&Path>,
+    prewarm_triple: &str,
+    is_debug: bool,
+    pcm_prewarm_needed: bool,
+) -> (PcmPrewarmGate, Option<std::thread::JoinHandle<u64>>) {
+    spawn_aligned_cold_sdk_pcm_prewarm(AlignedPcmPrewarmSpec {
+        tc,
+        shared_module_cache,
+        session_file,
+        prewarm_triple,
+        swift_version: "6",
+        extra_c_defs: Vec::new(),
+        is_debug,
+        emit_debug_info: is_debug,
+        pcm_prewarm_needed,
+    })
 }
+
+#[cfg(test)]
+#[path = "toolchain_tests.rs"]
+mod concurrency_flag_tests;

@@ -1,12 +1,21 @@
 //! Open-core Apple project parsers (`.pbxproj`, `.xcworkspace`, `.xcscheme`, `.xcconfig`,
-//! `project.yml`, `.xcframework`, SwiftPM manifest/graph/macros, `.xcstrings`), OS sandbox &
-//! flag-path policy, and native macOS Direct Build Engine (`direct_macos`).
+//! `project.yml`, `.xcframework`, SwiftPM manifest/graph/macros, `.xcstrings`), OS sandbox and
+//! flag-path policy, native macOS Direct Build Engine (`direct_macos`), and Direct test-suite
+//! execution (`direct_test_run`).
+//!
+//! Does not own simulator lifecycle, leasing, or StoreKit staging; callers supply simulator UDIDs
+//! and optional StoreKit staging callbacks so this crate never depends on `xcloom-sim` in
+//! production.
+//! Depends on `xcloom-core`, `xcloom-asc`, `xcloom-branches`, `xcloom-car`, `xcloom-pack`, and
+//! `xcloom-sign`.
 
-pub mod affected_tests;
+pub mod affected;
 pub mod bsp;
 pub mod depcache;
 pub mod direct_macos;
+pub mod direct_test_run;
 pub mod flag_policy;
+mod local_stamp;
 pub mod pbxproj_build;
 pub mod perf_audit;
 pub mod product_spec;
@@ -26,7 +35,7 @@ pub fn direct_profile_enabled() -> bool {
     std::env::var_os("XCLOOM_DIRECT_PROFILE").is_some()
 }
 
-pub use affected_tests::{
+pub use affected::{
     compute_affected_test_targets, compute_affected_test_targets_with_policy,
     render_affected_tests_human, render_affected_tests_json, AffectedTestsMode,
     AffectedTestsReport, AffectedTestsRequest, PRODUCT_TYPE_UI_TEST,
@@ -57,8 +66,8 @@ pub use direct_macos::{
     render_module_resource_routing_shim, resolve_dev_layout_from_env, resolve_prebaked_pcm_root,
     resolve_shared_module_cache_dir, resolve_shared_module_cache_dir_with_override,
     resolve_trusted_project_confine_root, resource_hot_disabled_by_env, resource_hot_routing_gate,
-    run_direct_macos_xctest, strip_vfsoverlay_argv, strip_xcloom_vfsoverlay_argv,
-    swift_testing_event_stream_args, swift_version_at_least, try_seed_prebaked_sdk_pcm_cache,
+    strip_vfsoverlay_argv, strip_xcloom_vfsoverlay_argv, swift_testing_event_stream_args,
+    swift_version_at_least, try_seed_prebaked_sdk_pcm_cache,
     try_seed_prebaked_sdk_pcm_cache_from_root, validate_local_build_configuration,
     xcspec_option_type_map, BaselineHostImage, BuildVariant, BuildVariantId, BuiltDirectTestBundle,
     DevLayout, DirectAlwaysRunScriptPhase, DirectAutoPreflight, DirectBuildTarget, DirectHotIndex,
@@ -66,12 +75,12 @@ pub use direct_macos::{
     DirectIncrementalResourcePatchOptions, DirectInvalidInputError, DirectInvalidInputKind,
     DirectParityInspectReport, DirectParityInspectRequest, DirectProgressCounters,
     DirectProgressSnapshot, DirectResourceChangeFile, DirectResourceHotOutcome,
-    DirectResourceHotRequest, DirectTestFilterSpec, DirectXctestRunResult, HotIndexAddition,
-    HotPatchStage, HotRunControl, HotTargetKind, MacosDirectBuildOptions, MacosDirectBuildResult,
-    MacosDirectPhaseTimingsMs, MacosDirectTestBuildOptions, MacosDirectTestBuildResult,
-    MacosDirectToolchain, PrebakedPcmManifest, PrebakedPcmSeedOutcome, PrebakedPcmSpec,
-    ReceiptSkipReason, RepoSourceTagsOverlay, ResourceHotGateInputs, ResourceHotRoutingConfig,
-    ResourceShimOutcome, ResourceShimSkippedReason, RewrittenAssetSymbols, SettingOwnershipBucket,
+    DirectResourceHotRequest, DirectTestFilterSpec, HotIndexAddition, HotPatchStage, HotRunControl,
+    HotTargetKind, MacosDirectBuildOptions, MacosDirectBuildResult, MacosDirectPhaseTimingsMs,
+    MacosDirectTestBuildOptions, MacosDirectTestBuildResult, MacosDirectToolchain,
+    PrebakedPcmManifest, PrebakedPcmSeedOutcome, PrebakedPcmSpec, ReceiptSkipReason,
+    RepoSourceTagsOverlay, ResourceHotGateInputs, ResourceHotRoutingConfig, ResourceShimOutcome,
+    ResourceShimSkippedReason, RewrittenAssetSymbols, SettingOwnershipBucket,
     SettingOwnershipCounts, SettingOwnershipEntry, SourceTransformKind,
     TargetResourceHotRoutingArgs, TransformPipeline, TransformSourceOutcome,
     UserRedeclarationFileConflict, VfsOverlayMapping, XcspecOptionTypeInfo,
@@ -84,6 +93,12 @@ pub use direct_macos::{
     XCLOOM_PREBAKED_PCM_DIR_ENV, XCLOOM_SHARED_MODULE_CACHE_PATH_ENV, XCLOOM_ST_EVENT_STREAM_ENV,
     XCLOOM_ST_FILTERS_ENV, XCLOOM_TEST_BUNDLE_PATH_ENV, XCLOOM_TWO_LAYER_DEV_ENV,
     XCLOOM_VFS_OVERLAYS_DIR_NAME,
+};
+pub use direct_test_run::{
+    direct_test_dyld_paths, normalize_test_identifier, normalize_test_identifier_with_target,
+    plan_direct_bundle_filters, run_direct_bundles_for_test_suite, run_direct_test_suite,
+    split_filter_csv, validate_direct_bundle_filter_targets, DirectBundleFilterPlan,
+    DirectBundleMeta, DirectSuiteRun, DirectTestRunOptions, DirectTestRunResult,
 };
 pub use flag_policy::{validate_flag_paths, FlagDialect, FlagPathPolicy, FLAG_PATH_CODE};
 pub use pbxproj_build::{
@@ -160,9 +175,10 @@ pub use xctestplan::{
     validate_testplan_targets_against_project, write_xctest_configuration_file, DirectExecutedPass,
     DirectSwiftTestingPassRequest, DirectTestPassContext, DirectXctestPassRequest,
     HostedLaunchOutcome, HostedTestStatus, ParsedXctestplan, ResolvedSchemeTestConfig,
-    TargetTestSelection, XctestplanArgEntry, XctestplanConfiguration, XctestplanEnvEntry,
-    XctestplanOptions, XctestplanTarget, XctestplanTargetRef, HOSTED_LAUNCH_KIND,
-    MAX_XCTESTPLAN_BYTES, XCLOOM_HOSTED_TEST_STATUS_PATH_ENV, XCLOOM_ST_SKIPS_ENV,
+    StoreKitStageFn, TargetTestSelection, XctestplanArgEntry, XctestplanConfiguration,
+    XctestplanEnvEntry, XctestplanOptions, XctestplanTarget, XctestplanTargetRef,
+    HOSTED_LAUNCH_KIND, MAX_XCTESTPLAN_BYTES, XCLOOM_HOSTED_TEST_STATUS_PATH_ENV,
+    XCLOOM_ST_SKIPS_ENV,
 };
 pub use xcworkspace::{
     parse_xcworkspace, parse_xcworkspace_confined, parse_xcworkspacedata_xml, ParsedXcWorkspace,
@@ -170,187 +186,5 @@ pub use xcworkspace::{
 };
 
 #[cfg(test)]
-pub(crate) mod test_fixtures {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
-    use tempfile::TempDir;
-
-    pub(crate) struct SharedMockToolchain {
-        _temp_dir: TempDir,
-        pub swift_bin: PathBuf,
-        #[allow(dead_code)]
-        pub swiftc_bin: PathBuf,
-    }
-
-    pub(crate) fn enable_mock_logs(test_root: &Path) -> PathBuf {
-        let log_dir = test_root.join(".xcloom_mock_logs");
-        fs::create_dir_all(&log_dir).unwrap();
-        log_dir
-    }
-
-    pub(crate) fn shared_mock_toolchain() -> &'static SharedMockToolchain {
-        static SHARED: OnceLock<SharedMockToolchain> = OnceLock::new();
-        SHARED.get_or_init(|| {
-            let td = tempfile::tempdir().expect("create shared mock toolchain tempdir");
-            let root = td.path();
-
-            let driver = root.join("xcloom-direct-mock-driver.sh");
-            const MOCK_DRIVER_SCRIPT: &str = r#"#!/bin/sh
-tool="${0##*/}"
-driver_self="$(readlink "$0" 2>/dev/null || printf '%s' "$0")"
-case "$driver_self" in
-  /*) ;;
-  *) driver_self="${0%/*}/$driver_self" ;;
-esac
-
-find_log_dir() {
-  d="$1"
-  for _ in 1 2 3 4 5 6 7; do
-    [ -z "$d" ] || [ "$d" = "/" ] || [ "$d" = "." ] && break
-    if [ -d "$d/.xcloom_mock_logs" ]; then
-      printf '%s' "$d/.xcloom_mock_logs"
-      return 0
-    fi
-    parent="${d%/*}"
-    [ "$parent" = "$d" ] && break
-    d="$parent"
-  done
-  return 1
-}
-
-case "$tool" in
-  swiftc)
-    if [ "$1" = "--version" ]; then
-      echo "Swift version 6.1"
-      exit 0
-    fi
-    exit 0
-    ;;
-  swift)
-    if [ "$1" = "--version" ]; then
-      echo "Swift version 6.1"
-      exit 0
-    fi
-    if [ "$1" = "package" ]; then
-      all_pkg_args="$*"
-      pkg=""
-      while [ $# -gt 0 ]; do
-        case "$1" in
-          --package-path) pkg="$2"; shift 2 ;;
-          *) shift ;;
-        esac
-      done
-      if [ -n "$pkg" ]; then
-        if logd="$(find_log_dir "$pkg")"; then
-          echo "DUMP_PACKAGE ARGS=$all_pkg_args" >> "$logd/swift.log"
-        fi
-      fi
-      if [ -n "$pkg" ] && [ -f "$pkg/.mock_dump_package.json" ]; then
-        cat "$pkg/.mock_dump_package.json"
-        exit 0
-      fi
-      exit 1
-    fi
-    all_args="$*"
-    pkg=""
-    scratch=""
-    cfg="release"
-    prod=""
-    tgt=""
-    build_sys=""
-    show_bin=0
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        --build-system) build_sys="$2"; shift 2 ;;
-        --package-path) pkg="$2"; shift 2 ;;
-        --scratch-path) scratch="$2"; shift 2 ;;
-        -c) cfg="$2"; shift 2 ;;
-        --product) prod="$2"; shift 2 ;;
-        --target) tgt="$2"; shift 2 ;;
-        --show-bin-path) show_bin=1; shift ;;
-        *) shift ;;
-      esac
-    done
-    probe_dir="${scratch:-$pkg}"
-    if [ -n "$probe_dir" ]; then
-      if logd="$(find_log_dir "$probe_dir")"; then
-        echo "SDKROOT=${SDKROOT:-UNSET} IPHONEOS=${IPHONEOS_DEPLOYMENT_TARGET:-UNSET} CC=${CC:-UNSET} SWIFT_EXEC=${SWIFT_EXEC:-UNSET} ARGS=$all_args" >> "$logd/swift.log"
-      fi
-    fi
-    if [ -n "$build_sys" ] && [ -n "$pkg" ] && [ -f "$pkg/.mock_unknown_build_system" ]; then
-      echo "error: Unknown option '--build-system'" >&2
-      exit 1
-    fi
-    if [ -n "$prod" ] && [ -n "$pkg" ] && [ -f "$pkg/.mock_no_macro_product" ]; then
-      echo "error: no product named '$prod'" >&2
-      exit 1
-    fi
-    if [ -n "$tgt" ] && [ -n "$pkg" ] && [ -f "$pkg/.mock_no_macro_target" ]; then
-      echo "error: no target named '$tgt'" >&2
-      exit 1
-    fi
-    if [ -n "$prod" ] && [ -n "$pkg" ] && [ -f "$pkg/.mock_swift64_missing_product" ]; then
-      echo "error: Could not find target named '${prod}-product'" >&2
-      exit 1
-    fi
-    bindir="$scratch/$cfg"
-    if [ "$show_bin" = "1" ]; then
-      echo "$bindir"
-      exit 0
-    fi
-    mname="${prod:-$tgt}"
-    if [ -n "$pkg" ] && [ -f "$pkg/.mock_emit_swiftbuild_layout" ]; then
-      mkdir -p "$scratch/out/Products/Release"
-      cp "$driver_self" "$scratch/out/Products/Release/${mname}"
-      exit 0
-    fi
-    mkdir -p "$bindir"
-    if [ -n "$pkg" ] && [ -f "$pkg/.mock_emit_wasm_macro" ]; then
-      printf '\000asm\001\000\000\000' > "$bindir/${mname}.wasm"
-    else
-      cp "$driver_self" "$bindir/${mname}-tool"
-    fi
-    exit 0
-    ;;
-esac
-exit 0
-"#;
-
-            xcloom_test_support::link_cached_immutable_stub(&driver, MOCK_DRIVER_SCRIPT);
-
-            let link_tool = |dir: &Path, name: &str| -> PathBuf {
-                fs::create_dir_all(dir).unwrap();
-                let dst = dir.join(name);
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&driver, &dst).unwrap();
-                #[cfg(not(unix))]
-                fs::copy(&driver, &dst).unwrap();
-                dst
-            };
-
-            let bin_dir = root.join("toolchain/usr/bin");
-            fs::create_dir_all(root.join("toolchain/usr/lib/swift/host/plugins")).unwrap();
-            let swift_bin = link_tool(&bin_dir, "swift");
-            let swiftc_bin = link_tool(&bin_dir, "swiftc");
-
-            SharedMockToolchain {
-                _temp_dir: td,
-                swift_bin,
-                swiftc_bin,
-            }
-        })
-    }
-
-    /// Points `<base_dir>/module-cache` at the per-user shared SDK module cache so a real
-    /// `swiftc` fixture reuses prebuilt Foundation / XCTest / Testing modules instead of
-    /// rebuilding them cold. The build resolves the symlink when it canonicalizes its
-    /// module-cache path. When the shared cache is unavailable, the fixture keeps its own cache.
-    #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
-    pub(crate) fn share_sdk_module_cache(base_dir: &Path) {
-        fs::create_dir_all(base_dir).unwrap();
-        if let Some(shared) = xcloom_test_support::shared_module_cache_dir() {
-            std::os::unix::fs::symlink(shared, base_dir.join("module-cache")).unwrap();
-        }
-    }
-}
+#[path = "lib_tests.rs"]
+pub(crate) mod test_fixtures;

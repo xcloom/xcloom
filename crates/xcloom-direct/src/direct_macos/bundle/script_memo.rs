@@ -1,6 +1,9 @@
 //! Shell script phase environment, input stamps, and the output-tree memo snapshot/replay.
 
-use super::*;
+use super::{
+    atomic_commit_file_to_cas, collect_dir_files_sorted, MacosDirectToolchain, PublishMeta,
+    StatHashCache,
+};
 use crate::pbxproj_build::{substitute_build_variables, ResolvedPbxTarget};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -134,6 +137,37 @@ pub(super) fn hash_path_for_script_stamp(p: &Path, stat_cache: &StatHashCache) -
     }
 }
 
+fn walk_dir_tree_excluding(
+    dir: &Path,
+    prefix: &str,
+    skip_top: &[&str],
+    visit: &mut impl FnMut(String, PathBuf, fs::Metadata),
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if prefix.is_empty() && skip_top.contains(&name.as_str()) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.is_file() {
+            visit(rel, path, meta);
+        } else if meta.is_dir() {
+            walk_dir_tree_excluding(&path, &rel, skip_top, visit);
+        }
+    }
+}
+
 /// Deterministic content digest of all files and symlinks beneath `root`, excluding top-level
 /// directory/file names listed in `skip_top` (e.g. `["_CodeSignature"]` or the app executable).
 /// Uses `StatHashCache` so unchanged files avoid re-reading disk bytes across builds.
@@ -148,40 +182,18 @@ pub(in crate::direct_macos) fn dir_tree_content_digest_excluding(
         Symlink(String, String),
     }
 
-    fn walk(dir: &Path, prefix: &str, skip_top: &[&str], out: &mut Vec<TreeEntry>) {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if prefix.is_empty() && skip_top.contains(&name.as_str()) {
-                continue;
-            }
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+    let mut entries = Vec::new();
+    if root.is_dir() {
+        walk_dir_tree_excluding(root, "", skip_top, &mut |rel, path, meta| {
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                out.push(TreeEntry::Symlink(rel, target));
-            } else if meta.is_dir() {
-                walk(&path, &rel, skip_top, out);
-            } else if meta.is_file() {
-                out.push(TreeEntry::File(rel, path));
+                entries.push(TreeEntry::Symlink(rel, target));
+            } else {
+                entries.push(TreeEntry::File(rel, path));
             }
-        }
-    }
-
-    let mut entries = Vec::new();
-    if root.is_dir() {
-        walk(root, "", skip_top, &mut entries);
+        });
     }
     entries.sort_by(|a, b| {
         let ka = match a {
@@ -273,44 +285,19 @@ pub(super) fn snapshot_dir_tree(
     skip_top: &[&str],
     stat_cache: &StatHashCache,
 ) -> BTreeMap<String, SnapshotEntry> {
-    fn walk(
-        dir: &Path,
-        prefix: &str,
-        skip_top: &[&str],
-        stat_cache: &StatHashCache,
-        out: &mut BTreeMap<String, SnapshotEntry>,
-    ) {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if prefix.is_empty() && skip_top.contains(&name.as_str()) {
-                continue;
-            }
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+    let mut map = BTreeMap::new();
+    if root.is_dir() {
+        walk_dir_tree_excluding(root, "", skip_top, &mut |rel, path, meta| {
             if meta.file_type().is_symlink() {
                 if let Ok(target) = fs::read_link(&path) {
-                    out.insert(
+                    map.insert(
                         rel,
                         SnapshotEntry::Symlink {
                             target: target.to_string_lossy().into_owned(),
                         },
                     );
                 }
-            } else if meta.is_dir() {
-                walk(&path, &rel, skip_top, stat_cache, out);
-            } else if meta.is_file()
-                && let Ok((len, sha256)) = stat_cache.hash_file(&path)
-            {
+            } else if let Ok((len, sha256)) = stat_cache.hash_file(&path) {
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt;
@@ -318,13 +305,9 @@ pub(super) fn snapshot_dir_tree(
                 };
                 #[cfg(not(unix))]
                 let mode = 0o644;
-                out.insert(rel, SnapshotEntry::File { len, sha256, mode });
+                map.insert(rel, SnapshotEntry::File { len, sha256, mode });
             }
-        }
-    }
-    let mut map = BTreeMap::new();
-    if root.is_dir() {
-        walk(root, "", skip_top, stat_cache, &mut map);
+        });
     }
     map
 }

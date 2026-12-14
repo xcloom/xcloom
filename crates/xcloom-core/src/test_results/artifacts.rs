@@ -1,11 +1,13 @@
+use crate::fs_safe::LockedFile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-/// Test run directories kept under `<cache>/test-runs/`; older ones are deleted when a new
-/// run starts.
+/// Retention target under `<cache>/test-runs/`. Active runs may temporarily exceed it.
 pub const TEST_RUNS_KEEP: usize = 20;
 
 const RUN_DIR_PREFIX: &str = "run-";
@@ -31,15 +33,34 @@ pub struct TestRunDir {
     dir: PathBuf,
     seq: u32,
     artifacts: TestRunArtifacts,
+    _active: Arc<ActiveRun>,
+}
+
+#[derive(Debug)]
+struct ActiveRun(LockedFile);
+
+impl Drop for ActiveRun {
+    fn drop(&mut self) {
+        // A long test should not become the oldest report as soon as it finishes.
+        // Update the directory while it is still locked, including after result decoding.
+        let _ = self.0.file().set_modified(SystemTime::now());
+    }
 }
 
 impl TestRunDir {
-    /// Create a run directory under `<cache_root>/test-runs/`, deleting the oldest run
-    /// directories so at most `keep` remain afterwards.
+    /// Keep a run live until its last handle is dropped. Prune older, unused results.
     pub fn create(cache_root: &Path, keep: usize) -> Result<Self> {
         let parent = cache_root.join("test-runs");
         fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
-        prune(&parent, keep.saturating_sub(1))?;
+        // Serialize admission and the directory snapshot only. No collector can
+        // see a new run between mkdir and taking its lock.
+        let admission = LockedFile::lock_exclusive(fs::File::open(&parent)?)?;
+        let prior = fs::read_dir(&parent)
+            .with_context(|| format!("listing {}", parent.display()))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(RUN_DIR_PREFIX))
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .collect();
         let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!(
             "{RUN_DIR_PREFIX}{}-{}-{seq}",
@@ -48,7 +69,21 @@ impl TestRunDir {
         );
         let dir = parent.join(name);
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let active = fs::File::open(&dir)
+            .and_then(LockedFile::lock_shared)
+            .map(ActiveRun);
+        drop(admission);
+        let active = active
+            .map_err(anyhow::Error::from)
+            .and_then(|active| {
+                prune(prior, keep.saturating_sub(1))?;
+                Ok(active)
+            })
+            .inspect_err(|_| {
+                let _ = fs::remove_dir(&dir);
+            })?;
         Ok(Self {
+            _active: Arc::new(active),
             artifacts: TestRunArtifacts {
                 dir: dir.clone(),
                 ..TestRunArtifacts::default()
@@ -118,20 +153,34 @@ impl TestRunDir {
     }
 }
 
-/// Delete the oldest `run-*` directories under `parent` until `keep` remain. Names start
-/// with the UTC start time, so name order is age order. A directory another process removed
-/// first is not an error.
-fn prune(parent: &Path, keep: usize) -> Result<()> {
-    let mut runs: Vec<PathBuf> = fs::read_dir(parent)
-        .with_context(|| format!("listing {}", parent.display()))?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(RUN_DIR_PREFIX))
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
-    runs.sort();
-    let excess = runs.len().saturating_sub(keep);
-    for old in runs.into_iter().take(excess) {
+/// Another process may have finished a run or removed its directory since
+/// the snapshot. Skip a busy candidate without evicting a newer report in its place.
+fn prune(runs: Vec<fs::DirEntry>, keep: usize) -> Result<()> {
+    if runs.len() <= keep {
+        return Ok(());
+    }
+    let mut by_age = Vec::with_capacity(runs.len());
+    for entry in runs {
+        match entry.metadata() {
+            Ok(meta) => by_age.push((meta.modified()?, entry.path())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    by_age.sort_unstable();
+    let excess = by_age.len().saturating_sub(keep);
+    for (modified, old) in by_age.into_iter().take(excess) {
+        let file = match fs::File::open(&old) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(guard) = LockedFile::try_lock_exclusive(file)? else {
+            continue;
+        };
+        if guard.file().metadata()?.modified()? != modified {
+            continue;
+        }
         match fs::remove_dir_all(&old) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(e).with_context(|| format!("removing {}", old.display()));

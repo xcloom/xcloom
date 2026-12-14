@@ -1,21 +1,109 @@
+use crate::bundle::{
+    validate_bundle_for_codesign, BundleExecutableKind, ValidatedBundleExecutable,
+};
 use crate::der_cms::{
     verify_apple_cms_signature_with_chain_and_alternates, CmsSignatureCheck, CodeDirectoryHashType,
 };
-use crate::{
-    check_nested_code_seal, preferred_slice_index, slice_cpu, validate_bundle_for_codesign,
-    BundleExecutableKind, SignatureVerifyReport, ValidatedBundleExecutable, CSMAGIC_BLOBWRAPPER,
-    CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS,
-    CSMAGIC_EMBEDDED_SIGNATURE, CSSLOT_ALTERNATE_CODEDIRECTORIES,
-    CSSLOT_ALTERNATE_CODEDIRECTORY_MAX, CSSLOT_CODEDIRECTORY, CSSLOT_DER_ENTITLEMENTS,
-    CSSLOT_ENTITLEMENTS, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CS_ADHOC, CS_LINKER_SIGNED,
-    CS_RUNTIME, CS_SECURITY_FLAGS_MASK, FAT_MAGIC, FAT_MAGIC_64, LC_CODE_SIGNATURE, MH_CIGAM,
-    MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64,
+use crate::material::{
+    SignatureVerifyReport, CSMAGIC_BLOBWRAPPER, CSSLOT_ALTERNATE_CODEDIRECTORIES,
+    CSSLOT_ALTERNATE_CODEDIRECTORY_MAX, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CS_ADHOC,
+    CS_LINKER_SIGNED, CS_RUNTIME, CS_SECURITY_FLAGS_MASK,
 };
+use crate::seal::check_nested_code_seal;
+use crate::slices::{preferred_slice_index, slice_cpu};
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use xcloom_core::macho::{
+    parse_macho_load_commands, CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS,
+    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE, CSSLOT_CODEDIRECTORY,
+    CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, FAT_MAGIC, FAT_MAGIC_64, LC_CODE_SIGNATURE,
+    MH_CIGAM, MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64,
+};
+
+/// Structured failure categories emitted by [`verify_signature_pure`] for Mach-O
+/// linker-signed bundle seal omissions that callers may classify distinctly from
+/// cryptographic tampering or digest mismatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyErrorKind {
+    MissingCodeSignature,
+    MissingInfoPlistSeal,
+    MissingCodeResources,
+    MissingCodeResourcesSeal,
+    NestedCodeItem,
+}
+
+impl VerifyErrorKind {
+    /// `true` for the four Mach-O linker-signed bundle seal omissions emitted on unsigned or
+    /// linker-signed simulator binaries (never tampered code pages, digest mismatches,
+    /// broken detached resource bundles, or nested code item verification failures).
+    pub fn is_simulator_linker_seal_omission(self) -> bool {
+        matches!(
+            self,
+            Self::MissingCodeSignature
+                | Self::MissingInfoPlistSeal
+                | Self::MissingCodeResources
+                | Self::MissingCodeResourcesSeal
+        )
+    }
+}
+
+/// Typed verification error returned by [`verify_signature_pure`] preserving the exact
+/// human-readable diagnostic message alongside a structured [`VerifyErrorKind`].
+#[derive(Debug)]
+pub struct VerifyError {
+    pub kind: VerifyErrorKind,
+    pub message: String,
+    source: Option<anyhow::Error>,
+}
+
+impl VerifyError {
+    fn new(kind: VerifyErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    fn with_source(
+        kind: VerifyErrorKind,
+        message: impl Into<String>,
+        source: anyhow::Error,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: Some(source),
+        }
+    }
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for VerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|e| e.as_ref() as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// Return the outermost [`VerifyErrorKind`] in `err`'s `anyhow::Error` chain.
+///
+/// Nested code item failures wrap their cause in [`VerifyErrorKind::NestedCodeItem`], so
+/// walking the chain stops at the nested boundary and never misclassifies an unsigned or
+/// linker-signed nested framework as a top-level simulator seal omission.
+pub fn verify_error_kind(err: &anyhow::Error) -> Option<VerifyErrorKind> {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<VerifyError>().map(|e| e.kind))
+}
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -357,7 +445,13 @@ pub(crate) fn verify_sealed_resources(
                 bail!("sealed nested code item replaced with symlink: {rel}");
             }
             let nested_rep = verify_signature_pure_with_enclosing_root(&full_p, Some(bundle_root))
-                .with_context(|| format!("verifying nested code item {rel}"))?;
+                .map_err(|err| {
+                    anyhow::Error::new(VerifyError::with_source(
+                        VerifyErrorKind::NestedCodeItem,
+                        format!("verifying nested code item {rel}"),
+                        err,
+                    ))
+                })?;
             let slice_hashes: Vec<Vec<u8>> = nested_rep
                 .slice_cdhashes
                 .iter()
@@ -525,7 +619,13 @@ fn verify_macho_code_directory<'a>(
     // Slot -1: Info.plist (mandatory & non-zero whenever verifying a bundle with Info.plist)
     if let Some(ib) = info_bytes {
         let Some(expected) = special_slot_nonzero(cd, hash_off, n_special, 1, hsize) else {
-            bail!("{slot_label} CodeDirectory missing non-zero special slot -1 for bundle Info.plist in slice {slice_idx}");
+            return Err(VerifyError::new(
+                VerifyErrorKind::MissingInfoPlistSeal,
+                format!(
+                    "{slot_label} CodeDirectory missing non-zero special slot -1 for bundle Info.plist in slice {slice_idx}"
+                ),
+            )
+            .into());
         };
         let digest = hash_type.digest(ib);
         if digest.as_slice() != expected {
@@ -566,12 +666,20 @@ fn verify_macho_code_directory<'a>(
     // Slot -3: CodeResources (mandatory & non-zero whenever verifying any bundle directory)
     if has_seal_root {
         let Some(cr) = cr_bytes else {
-            bail!("signed bundle missing _CodeSignature/CodeResources");
+            return Err(VerifyError::new(
+                VerifyErrorKind::MissingCodeResources,
+                "signed bundle missing _CodeSignature/CodeResources",
+            )
+            .into());
         };
         let Some(expected) = special_slot_nonzero(cd, hash_off, n_special, 3, hsize) else {
-            bail!(
-                "{slot_label} CodeDirectory missing non-zero special slot -3 for CodeResources in slice {slice_idx}"
-            );
+            return Err(VerifyError::new(
+                VerifyErrorKind::MissingCodeResourcesSeal,
+                format!(
+                    "{slot_label} CodeDirectory missing non-zero special slot -3 for CodeResources in slice {slice_idx}"
+                ),
+            )
+            .into());
         };
         let digest = hash_type.digest(cr);
         if digest.as_slice() != expected {
@@ -668,6 +776,641 @@ fn verify_macho_code_directory<'a>(
     })
 }
 
+/// Non-Mach-O bundle signed via detached `_CodeSignature/{CodeDirectory,CodeRequirements,CodeResources,CodeSignature}`:
+/// either a `.framework` carrying a BSD `ar` static archive (`StaticArArchive`) or a resource-only
+/// `.bundle` (`None`).
+fn verify_detached_bundle_signature(
+    path: &Path,
+    confinement_root: &Path,
+    seal_root: &Path,
+    info_raw: Vec<u8>,
+    cr: Option<Vec<u8>>,
+    detached_exec: Option<ValidatedBundleExecutable>,
+) -> Result<SignatureVerifyReport> {
+    let (static_exec_path, static_exec_rel) = match detached_exec {
+        Some(ValidatedBundleExecutable {
+            path: ep,
+            rel_path: exec_rel,
+            kind: BundleExecutableKind::StaticArArchive,
+        }) => (Some(ep), Some(exec_rel)),
+        _ => (None, None),
+    };
+    let cd_p = seal_root.join("_CodeSignature").join("CodeDirectory");
+    if !cd_p.is_file() {
+        bail!(
+            "bundle missing Mach-O executable and _CodeSignature/CodeDirectory: {}",
+            seal_root.display()
+        );
+    }
+    let cd = fs::read(&cd_p)?;
+    if cd.len() < 44 || u32::from_be_bytes(cd[0..4].try_into().unwrap()) != CSMAGIC_CODEDIRECTORY {
+        bail!(
+            "invalid _CodeSignature/CodeDirectory in {}",
+            seal_root.display()
+        );
+    }
+    let hash_type = CodeDirectoryHashType::from_header(cd[36], cd[37])
+        .map_err(|e| anyhow::anyhow!("{e} in {}", seal_root.display()))?;
+    let hsize = hash_type.hash_len();
+    let cd_ver = u32::from_be_bytes(cd[8..12].try_into().unwrap());
+    let flags = u32::from_be_bytes(cd[12..16].try_into().unwrap());
+    let hash_off = u32::from_be_bytes(cd[16..20].try_into().unwrap()) as usize;
+    let ident_off = u32::from_be_bytes(cd[20..24].try_into().unwrap()) as usize;
+    let n_special = u32::from_be_bytes(cd[24..28].try_into().unwrap()) as usize;
+    let n_code = u32::from_be_bytes(cd[28..32].try_into().unwrap()) as usize;
+    let code_limit_32 = u32::from_be_bytes(cd[32..36].try_into().unwrap()) as usize;
+    let page_shift = cd[39];
+    let team_off = if cd_ver >= 0x20200 && cd.len() >= 52 {
+        u32::from_be_bytes(cd[48..52].try_into().unwrap()) as usize
+    } else {
+        0
+    };
+    let code_limit_64 = if cd_ver >= 0x20300 && cd.len() >= 64 {
+        u64::from_be_bytes(cd[56..64].try_into().unwrap()) as usize
+    } else {
+        0
+    };
+    let code_limit = if code_limit_64 > 0 {
+        code_limit_64
+    } else {
+        code_limit_32
+    };
+    if ident_off >= cd.len()
+        || hash_off > cd.len()
+        || hash_off < n_special.saturating_mul(hsize)
+        || hash_off.saturating_add(n_code.saturating_mul(hsize)) > cd.len()
+    {
+        bail!("corrupt CodeDirectory offsets in {}", seal_root.display());
+    }
+    let ident = cd[ident_off..]
+        .split(|&b| b == 0)
+        .next()
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or("")
+        .to_string();
+    let team_id = if team_off > 0 && team_off < cd.len() {
+        cd[team_off..]
+            .split(|&b| b == 0)
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+
+    // Both static `ar` frameworks (hashing the archive) and resource-only `.bundle`
+    // packages (hashing `Info.plist`) must carry >= 1 valid code slot matching Apple
+    // `codesign --verify --strict`; `n_code == 0` is always rejected.
+    let (expected_code_bytes, code_label): (Vec<u8>, &str) =
+        if let Some(ref exec_path) = static_exec_path {
+            let bytes = fs::read(exec_path).with_context(|| {
+                format!(
+                    "reading static archive framework binary {}",
+                    exec_path.display()
+                )
+            })?;
+            (bytes, "static archive")
+        } else {
+            (info_raw.clone(), "resource bundle Info.plist")
+        };
+    if expected_code_bytes.is_empty() || code_limit != expected_code_bytes.len() {
+        bail!(
+            "CodeDirectory code_limit ({code_limit}) mismatches {code_label} size ({}) in {}",
+            expected_code_bytes.len(),
+            seal_root.display()
+        );
+    }
+    if page_shift > 30 {
+        bail!(
+            "invalid CodeDirectory page_shift {page_shift} (> 30) in {}",
+            seal_root.display()
+        );
+    }
+    let page_sz = if page_shift == 0 {
+        code_limit.max(1)
+    } else {
+        1usize << page_shift
+    };
+    let expected_n_code = code_limit.div_ceil(page_sz);
+    if n_code == 0 || n_code != expected_n_code {
+        bail!(
+            "CodeDirectory n_code={n_code} mismatches expected {expected_n_code} for {code_label} in {}",
+            seal_root.display()
+        );
+    }
+    for idx in 0..n_code {
+        let start = idx.checked_mul(page_sz).ok_or_else(|| {
+            anyhow::anyhow!("code page {idx} offset overflow in {}", seal_root.display())
+        })?;
+        let end = start.saturating_add(page_sz).min(code_limit);
+        let actual = hash_type.digest(&expected_code_bytes[start..end]);
+        let expected = &cd[hash_off + idx * hsize..hash_off + (idx + 1) * hsize];
+        if actual.as_slice() != expected {
+            bail!(
+                "{code_label} code slot {idx} {} mismatch ({start}..{end}) in {}",
+                hash_type.name(),
+                seal_root.display()
+            );
+        }
+    }
+    let code_slots_verified = n_code;
+
+    let Some(expected_info) = special_slot_nonzero(&cd, hash_off, n_special, 1, hsize) else {
+        bail!("resource bundle CodeDirectory missing special slot -1 for Info.plist");
+    };
+    let info_digest = hash_type.digest(&info_raw);
+    if info_digest.as_slice() != expected_info {
+        bail!(
+            "Info.plist {} mismatch against special slot -1",
+            hash_type.name()
+        );
+    }
+    let req_p = seal_root.join("_CodeSignature").join("CodeRequirements");
+    let mut req_bytes_opt = None;
+    if let Some(expected_req) = special_slot_nonzero(&cd, hash_off, n_special, 2, hsize) {
+        if !req_p.is_file() {
+            bail!("resource bundle missing _CodeSignature/CodeRequirements bound by slot -2");
+        }
+        let req_bytes = fs::read(&req_p)?;
+        let digest = hash_type.digest(&req_bytes);
+        if digest.as_slice() != expected_req {
+            bail!(
+                "Requirements {} mismatch against special slot -2",
+                hash_type.name()
+            );
+        }
+        req_bytes_opt = Some(req_bytes);
+    } else if req_p.is_file() {
+        bail!("resource bundle _CodeSignature/CodeRequirements is unbound by special slot -2");
+    }
+    let Some(ref cr_b) = cr else {
+        bail!("resource bundle missing _CodeSignature/CodeResources");
+    };
+    let Some(expected_cr) = special_slot_nonzero(&cd, hash_off, n_special, 3, hsize) else {
+        bail!("resource bundle CodeDirectory missing special slot -3 for CodeResources");
+    };
+    let cr_digest = hash_type.digest(cr_b);
+    if cr_digest.as_slice() != expected_cr {
+        bail!(
+            "CodeResources {} mismatch against special slot -3",
+            hash_type.name()
+        );
+    }
+    verify_sealed_resources(
+        confinement_root,
+        seal_root,
+        static_exec_rel.as_deref(),
+        cr_b,
+    )?;
+
+    let apple_generic_anchor = req_bytes_opt
+        .as_deref()
+        .map(|rb| {
+            rb.len() >= 40
+                && u32::from_be_bytes(rb[32..36].try_into().unwrap()) == 6
+                && u32::from_be_bytes(rb[36..40].try_into().unwrap()) == 15
+        })
+        .unwrap_or(false);
+
+    let sig_p = seal_root.join("_CodeSignature").join("CodeSignature");
+    let is_adhoc = (flags & (CS_ADHOC | CS_LINKER_SIGNED)) != 0;
+    let mut cms_certs = 0usize;
+    let mut has_cms = false;
+    let mut chain = ChainAggregate::new();
+    if sig_p.is_file() {
+        let sw = fs::read(&sig_p)?;
+        let cms_slice = if sw.is_empty() {
+            None
+        } else if sw.len() >= 8
+            && u32::from_be_bytes(sw[0..4].try_into().unwrap()) == CSMAGIC_BLOBWRAPPER
+        {
+            (sw.len() > 8).then_some(&sw[8..])
+        } else {
+            Some(sw.as_slice())
+        };
+        if let Some(cms_der) = cms_slice {
+            has_cms = true;
+            cms_certs = chain.add(verify_apple_cms_signature_with_chain_and_alternates(
+                cms_der,
+                &cd,
+                Some(hash_type),
+                &[],
+                unix_now(),
+            )?);
+        }
+    }
+    let summary = chain.finish();
+    if !is_adhoc && !has_cms {
+        bail!("non-adhoc resource bundle missing CMS signature");
+    }
+    let rt_packed = if cd_ver >= 0x20500 && cd.len() >= 92 {
+        u32::from_be_bytes(cd[88..92].try_into().unwrap())
+    } else {
+        0
+    };
+    let cd_digest = hash_type.digest(&cd);
+    Ok(SignatureVerifyReport {
+        path: path.display().to_string(),
+        valid: true,
+        identifier: ident,
+        team_id,
+        adhoc: is_adhoc,
+        hardened_runtime: (flags & CS_RUNTIME) != 0,
+        code_directory_version: cd_ver,
+        runtime_version_packed: rt_packed,
+        apple_generic_anchor,
+        has_cms,
+        cms_certs_verified: cms_certs,
+        has_entitlements: false,
+        has_der_entitlements: false,
+        code_slots_verified,
+        cdhash_sha256: hex::encode(&cd_digest),
+        slice_cdhashes: vec![hex::encode(cd_digest)],
+        apple_chain_trusted: summary.apple_chain_trusted,
+        apple_chain: summary.apple_chain,
+        apple_chain_error: summary.apple_chain_error,
+        has_timestamp: summary.has_timestamp,
+        timestamp_verified: summary.timestamp_verified,
+        timestamp_apple_chain_trusted: summary.timestamp_apple_chain_trusted,
+        timestamp_error: summary.timestamp_error,
+        signer_cert_sha256: summary.signer_cert_sha256,
+        slice_signer_cert_sha256s: summary.slice_signer_cert_sha256s,
+    })
+}
+
+fn split_macho_slices<'a>(raw: &'a [u8], macho_path: &Path) -> Result<Vec<&'a [u8]>> {
+    let fat_magic = if raw.len() >= 8 {
+        Some(u32::from_be_bytes(raw[0..4].try_into().unwrap()))
+    } else {
+        None
+    };
+    match fat_magic {
+        Some(FAT_MAGIC) => {
+            let nfat = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+            if nfat == 0 || 8usize.saturating_add(nfat.saturating_mul(20)) > raw.len() {
+                bail!("invalid Universal Fat header in {}", macho_path.display());
+            }
+            let mut out = Vec::with_capacity(nfat);
+            for i in 0..nfat {
+                let p = 8 + i * 20;
+                let off = u32::from_be_bytes(raw[p + 8..p + 12].try_into().unwrap()) as usize;
+                let sz = u32::from_be_bytes(raw[p + 12..p + 16].try_into().unwrap()) as usize;
+                let end = off
+                    .checked_add(sz)
+                    .ok_or_else(|| anyhow::anyhow!("Fat slice {i} offset overflow"))?;
+                if sz == 0 || end > raw.len() {
+                    bail!("Fat slice {i} out of bounds in {}", macho_path.display());
+                }
+                out.push(&raw[off..end]);
+            }
+            Ok(out)
+        }
+        Some(FAT_MAGIC_64) => {
+            let nfat = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+            if nfat == 0 || 8usize.saturating_add(nfat.saturating_mul(32)) > raw.len() {
+                bail!(
+                    "invalid Universal Fat-64 header in {}",
+                    macho_path.display()
+                );
+            }
+            let mut out = Vec::with_capacity(nfat);
+            for i in 0..nfat {
+                let p = 8 + i * 32;
+                let off_u64 = u64::from_be_bytes(raw[p + 8..p + 16].try_into().unwrap());
+                let sz_u64 = u64::from_be_bytes(raw[p + 16..p + 24].try_into().unwrap());
+                let off = usize::try_from(off_u64)
+                    .map_err(|_| anyhow::anyhow!("Fat-64 slice {i} offset overflow"))?;
+                let sz = usize::try_from(sz_u64)
+                    .map_err(|_| anyhow::anyhow!("Fat-64 slice {i} size overflow"))?;
+                let end = off
+                    .checked_add(sz)
+                    .ok_or_else(|| anyhow::anyhow!("Fat-64 slice {i} range overflow"))?;
+                if sz == 0 || end > raw.len() {
+                    bail!("Fat-64 slice {i} out of bounds in {}", macho_path.display());
+                }
+                out.push(&raw[off..end]);
+            }
+            Ok(out)
+        }
+        _ => Ok(vec![raw]),
+    }
+}
+
+struct ParsedSuperBlob<'a> {
+    cs_off: usize,
+    cd_blob: &'a [u8],
+    alt_cd_blobs: Vec<(u32, &'a [u8])>,
+    req_blob: Option<&'a [u8]>,
+    ent_blob: Option<&'a [u8]>,
+    der_ent_blob: Option<&'a [u8]>,
+    cms_payload: Option<&'a [u8]>,
+}
+
+fn parse_slice_superblob<'a>(
+    slice: &'a [u8],
+    slice_idx: usize,
+    macho_path: &Path,
+) -> Result<ParsedSuperBlob<'a>> {
+    if slice.len() < 28 {
+        bail!("Mach-O slice {slice_idx} truncated ({} bytes)", slice.len());
+    }
+    let magic = u32::from_be_bytes(slice[0..4].try_into().unwrap());
+    let hdr_len = match magic {
+        MH_CIGAM_64 | MH_MAGIC_64 => 32usize,
+        MH_CIGAM | MH_MAGIC => 28usize,
+        _ => bail!(
+            "target slice {slice_idx} is not a Mach-O binary: {}",
+            macho_path.display()
+        ),
+    };
+    if slice.len() < hdr_len {
+        bail!("Mach-O slice {slice_idx} header truncated");
+    }
+
+    let (hdr, cmds) = parse_macho_load_commands(slice)
+        .with_context(|| format!("parsing Mach-O load commands in slice {slice_idx}"))?;
+    let read_u32 = |bytes: &[u8]| -> u32 {
+        let arr: [u8; 4] = bytes.try_into().unwrap();
+        if hdr.big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        }
+    };
+    let mut cs_range: Option<(usize, usize)> = None;
+    for lc in cmds {
+        if lc.cmd == LC_CODE_SIGNATURE {
+            if lc.cmdsize < 16 {
+                bail!("truncated LC_CODE_SIGNATURE command in slice {slice_idx}");
+            }
+            let doff = read_u32(&lc.data[8..12]) as usize;
+            let dsz = read_u32(&lc.data[12..16]) as usize;
+            cs_range = Some((doff, dsz));
+            break;
+        }
+    }
+    let (cs_off, cs_sz) = cs_range.ok_or_else(|| {
+        anyhow::Error::new(VerifyError::new(
+            VerifyErrorKind::MissingCodeSignature,
+            format!("missing LC_CODE_SIGNATURE in slice {slice_idx}"),
+        ))
+    })?;
+    if cs_off == 0 || cs_sz < 12 || cs_off.saturating_add(cs_sz) > slice.len() {
+        bail!("LC_CODE_SIGNATURE range out of bounds in slice {slice_idx}");
+    }
+    let sb = &slice[cs_off..cs_off + cs_sz];
+    if u32::from_be_bytes(sb[0..4].try_into().unwrap()) != CSMAGIC_EMBEDDED_SIGNATURE {
+        bail!("invalid CS_SuperBlob magic in slice {slice_idx}");
+    }
+    let count = u32::from_be_bytes(sb[8..12].try_into().unwrap()) as usize;
+    if 12 + count.saturating_mul(8) > sb.len() {
+        bail!("CS_SuperBlob index table exceeds blob size in slice {slice_idx}");
+    }
+
+    let mut cd_blob: Option<&[u8]> = None;
+    let mut alt_cd_blobs: Vec<(u32, &[u8])> = Vec::new();
+    let mut req_blob: Option<&[u8]> = None;
+    let mut ent_blob: Option<&[u8]> = None;
+    let mut der_ent_blob: Option<&[u8]> = None;
+    let mut cms_payload: Option<&[u8]> = None;
+
+    for i in 0..count {
+        let stype = u32::from_be_bytes(sb[12 + i * 8..16 + i * 8].try_into().unwrap());
+        let soff = u32::from_be_bytes(sb[16 + i * 8..20 + i * 8].try_into().unwrap()) as usize;
+        if soff + 8 > sb.len() {
+            bail!("CS_SuperBlob sub-blob header out of bounds in slice {slice_idx}");
+        }
+        let slen = u32::from_be_bytes(sb[soff + 4..soff + 8].try_into().unwrap()) as usize;
+        if slen < 8 || soff.saturating_add(slen) > sb.len() {
+            bail!("CS_SuperBlob sub-blob length out of bounds in slice {slice_idx}");
+        }
+        let b = &sb[soff..soff + slen];
+        match stype {
+            CSSLOT_CODEDIRECTORY => {
+                if cd_blob.is_some() {
+                    bail!("duplicate CSSLOT_CODEDIRECTORY in slice {slice_idx}");
+                }
+                cd_blob = Some(b);
+            }
+            s if (CSSLOT_ALTERNATE_CODEDIRECTORIES
+                ..CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX)
+                .contains(&s) =>
+            {
+                if alt_cd_blobs.iter().any(|(existing, _)| *existing == s) {
+                    bail!("duplicate alternate CodeDirectory slot {s:#x} in slice {slice_idx}");
+                }
+                alt_cd_blobs.push((s, b));
+            }
+            CSSLOT_REQUIREMENTS => req_blob = Some(b),
+            CSSLOT_ENTITLEMENTS if slen > 8 => ent_blob = Some(b),
+            CSSLOT_DER_ENTITLEMENTS if slen > 8 => der_ent_blob = Some(b),
+            CSSLOT_SIGNATURESLOT if slen > 8 => cms_payload = Some(&b[8..]),
+            _ => {}
+        }
+    }
+
+    let cd_blob = cd_blob.ok_or_else(|| {
+        anyhow::anyhow!("CS_SuperBlob missing CodeDirectory in slice {slice_idx}")
+    })?;
+    Ok(ParsedSuperBlob {
+        cs_off,
+        cd_blob,
+        alt_cd_blobs,
+        req_blob,
+        ent_blob,
+        der_ent_blob,
+        cms_payload,
+    })
+}
+
+struct SliceVerifyContext<'a> {
+    macho_path: &'a Path,
+    info_bytes: Option<&'a [u8]>,
+    has_seal_root: bool,
+    cr_bytes: Option<&'a [u8]>,
+}
+
+struct MachoVerifyAggregate {
+    total_code_slots: usize,
+    first_ident: String,
+    first_team: String,
+    agg_adhoc: bool,
+    agg_hardened: bool,
+    agg_cd_ver: u32,
+    first_rt_packed: u32,
+    agg_apple_anchor: bool,
+    agg_has_cms: bool,
+    agg_cms_certs: usize,
+    agg_chain: ChainAggregate,
+    agg_has_ent: bool,
+    agg_has_der_ent: bool,
+    slice_cdhashes: Vec<String>,
+    slice_cpus: Vec<(u32, u32)>,
+}
+
+impl MachoVerifyAggregate {
+    fn new(slice_count: usize) -> Self {
+        Self {
+            total_code_slots: 0,
+            first_ident: String::new(),
+            first_team: String::new(),
+            agg_adhoc: false,
+            agg_hardened: true,
+            agg_cd_ver: u32::MAX,
+            first_rt_packed: 0,
+            agg_apple_anchor: true,
+            agg_has_cms: true,
+            agg_cms_certs: usize::MAX,
+            agg_chain: ChainAggregate::new(),
+            agg_has_ent: true,
+            agg_has_der_ent: true,
+            slice_cdhashes: Vec::with_capacity(slice_count),
+            slice_cpus: Vec::with_capacity(slice_count),
+        }
+    }
+}
+
+fn verify_macho_slice(
+    slice: &[u8],
+    slice_idx: usize,
+    ctx: &SliceVerifyContext<'_>,
+    agg: &mut MachoVerifyAggregate,
+) -> Result<()> {
+    let sb = parse_slice_superblob(slice, slice_idx, ctx.macho_path)?;
+    let primary_cd = verify_macho_code_directory(
+        sb.cd_blob,
+        "primary",
+        slice,
+        slice_idx,
+        sb.cs_off,
+        ctx.info_bytes,
+        sb.req_blob,
+        ctx.has_seal_root,
+        ctx.cr_bytes,
+        sb.ent_blob,
+        sb.der_ent_blob,
+    )?;
+    let is_adhoc = (primary_cd.flags & (CS_ADHOC | CS_LINKER_SIGNED)) != 0;
+
+    let mut verified_alts: Vec<VerifiedCodeDirectory<'_>> =
+        Vec::with_capacity(sb.alt_cd_blobs.len());
+    for (slot_id, alt_blob) in &sb.alt_cd_blobs {
+        let label = format!("alternate({slot_id:#x})");
+        let alt_cd = verify_macho_code_directory(
+            alt_blob,
+            &label,
+            slice,
+            slice_idx,
+            sb.cs_off,
+            ctx.info_bytes,
+            sb.req_blob,
+            ctx.has_seal_root,
+            ctx.cr_bytes,
+            sb.ent_blob,
+            sb.der_ent_blob,
+        )?;
+        let alt_sec_flags = alt_cd.flags & CS_SECURITY_FLAGS_MASK;
+        let primary_sec_flags = primary_cd.flags & CS_SECURITY_FLAGS_MASK;
+        if alt_cd.ident != primary_cd.ident
+            || alt_cd.team_id != primary_cd.team_id
+            || alt_sec_flags != primary_sec_flags
+        {
+            bail!(
+                "alternate CodeDirectory {slot_id:#x} metadata/flags ('{}' / '{}' / flags={alt_sec_flags:#x}) mismatches primary ('{}' / '{}' / flags={primary_sec_flags:#x}) in slice {slice_idx}",
+                alt_cd.ident,
+                alt_cd.team_id,
+                primary_cd.ident,
+                primary_cd.team_id
+            );
+        }
+        verified_alts.push(alt_cd);
+    }
+
+    let apple_anchor = sb
+        .req_blob
+        .map(|rb| {
+            rb.len() >= 40
+                && u32::from_be_bytes(rb[32..36].try_into().unwrap()) == 6 // opAnd
+                && u32::from_be_bytes(rb[36..40].try_into().unwrap()) == 15 // opAppleGenericAnchor
+        })
+        .unwrap_or(false);
+
+    let alt_cms_refs: Vec<(CodeDirectoryHashType, &[u8])> = verified_alts
+        .iter()
+        .map(|a| (a.hash_type, a.cd_bytes))
+        .collect();
+    let cms_cert_cnt = if let Some(cms_der) = sb.cms_payload {
+        agg.agg_chain.add(
+            verify_apple_cms_signature_with_chain_and_alternates(
+                cms_der,
+                primary_cd.cd_bytes,
+                Some(primary_cd.hash_type),
+                &alt_cms_refs,
+                unix_now(),
+            )
+            .with_context(|| format!("verifying CMS signature in slice {slice_idx}"))?,
+        )
+    } else if !is_adhoc {
+        bail!(
+            "non-adhoc CodeDirectory is missing cryptographic CMS signature in slice {slice_idx}"
+        );
+    } else {
+        0
+    };
+
+    // Match Apple's effective CodeDirectory selection: prefer the SHA-256 CodeDirectory
+    // (primary if SHA-256, else SHA-256 alternate, else primary SHA-1) consistently for
+    // BOTH cdhash and reported flags/version/runtime metadata.
+    let effective_cd: &VerifiedCodeDirectory<'_> =
+        if primary_cd.hash_type == CodeDirectoryHashType::Sha256 {
+            &primary_cd
+        } else if let Some(sha256_alt) = verified_alts
+            .iter()
+            .find(|a| a.hash_type == CodeDirectoryHashType::Sha256)
+        {
+            sha256_alt
+        } else {
+            &primary_cd
+        };
+
+    agg.total_code_slots += effective_cd.n_code;
+    let slice_hardened = (effective_cd.flags & CS_RUNTIME) != 0;
+    let effective_adhoc = (effective_cd.flags & (CS_ADHOC | CS_LINKER_SIGNED)) != 0;
+    agg.slice_cdhashes.push(hex::encode(&effective_cd.cd_hash));
+    agg.slice_cpus.push(slice_cpu(slice));
+    if slice_idx == 0 {
+        agg.first_ident = effective_cd.ident.clone();
+        agg.first_team = effective_cd.team_id.clone();
+        agg.agg_adhoc = effective_adhoc;
+        agg.first_rt_packed = effective_cd.rt_packed;
+    } else {
+        if effective_adhoc != agg.agg_adhoc {
+            bail!(
+                "Fat slice {slice_idx} adhoc flag ({effective_adhoc}) mismatches slice 0 ({})",
+                agg.agg_adhoc
+            );
+        }
+        if effective_cd.ident != agg.first_ident || effective_cd.team_id != agg.first_team {
+            bail!(
+                "Fat slice {slice_idx} signing identity/team ('{}' / '{}') mismatches slice 0 ('{}' / '{}')",
+                effective_cd.ident,
+                effective_cd.team_id,
+                agg.first_ident,
+                agg.first_team
+            );
+        }
+    }
+    agg.agg_hardened &= slice_hardened;
+    agg.agg_cd_ver = agg.agg_cd_ver.min(effective_cd.cd_ver);
+    agg.agg_apple_anchor &= apple_anchor;
+    agg.agg_has_cms &= sb.cms_payload.is_some();
+    agg.agg_cms_certs = agg.agg_cms_certs.min(cms_cert_cnt);
+    agg.agg_has_ent &= effective_cd.has_ent;
+    agg.agg_has_der_ent &= effective_cd.has_der_ent;
+    Ok(())
+}
+
 /// Cross-platform pure-Rust cryptographic Mach-O & Apple bundle signature verifier (Linux & macOS).
 pub fn verify_signature_pure(path: &Path) -> Result<SignatureVerifyReport> {
     verify_signature_pure_with_enclosing_root(path, None)
@@ -700,270 +1443,14 @@ pub(crate) fn verify_signature_pure_with_enclosing_root(
                 kind: BundleExecutableKind::MachO,
             }) => (Some(seal_root), Some(exec_rel), ep, Some(info_raw), cr),
             detached_exec => {
-                // Non-Mach-O bundle signed via detached `_CodeSignature/{CodeDirectory,CodeRequirements,CodeResources,CodeSignature}`:
-                // either a `.framework` carrying a BSD `ar` static archive (`StaticArArchive`)
-                // or a resource-only `.bundle` (`None`).
-                let (static_exec_path, static_exec_rel) = match detached_exec {
-                    Some(ValidatedBundleExecutable {
-                        path: ep,
-                        rel_path: exec_rel,
-                        kind: BundleExecutableKind::StaticArArchive,
-                    }) => (Some(ep), Some(exec_rel)),
-                    _ => (None, None),
-                };
-                let cd_p = seal_root.join("_CodeSignature").join("CodeDirectory");
-                if !cd_p.is_file() {
-                    bail!(
-                        "bundle missing Mach-O executable and _CodeSignature/CodeDirectory: {}",
-                        seal_root.display()
-                    );
-                }
-                let cd = fs::read(&cd_p)?;
-                if cd.len() < 44
-                    || u32::from_be_bytes(cd[0..4].try_into().unwrap()) != CSMAGIC_CODEDIRECTORY
-                {
-                    bail!(
-                        "invalid _CodeSignature/CodeDirectory in {}",
-                        seal_root.display()
-                    );
-                }
-                let hash_type = CodeDirectoryHashType::from_header(cd[36], cd[37])
-                    .map_err(|e| anyhow::anyhow!("{e} in {}", seal_root.display()))?;
-                let hsize = hash_type.hash_len();
-                let cd_ver = u32::from_be_bytes(cd[8..12].try_into().unwrap());
-                let flags = u32::from_be_bytes(cd[12..16].try_into().unwrap());
-                let hash_off = u32::from_be_bytes(cd[16..20].try_into().unwrap()) as usize;
-                let ident_off = u32::from_be_bytes(cd[20..24].try_into().unwrap()) as usize;
-                let n_special = u32::from_be_bytes(cd[24..28].try_into().unwrap()) as usize;
-                let n_code = u32::from_be_bytes(cd[28..32].try_into().unwrap()) as usize;
-                let code_limit_32 = u32::from_be_bytes(cd[32..36].try_into().unwrap()) as usize;
-                let page_shift = cd[39];
-                let team_off = if cd_ver >= 0x20200 && cd.len() >= 52 {
-                    u32::from_be_bytes(cd[48..52].try_into().unwrap()) as usize
-                } else {
-                    0
-                };
-                let code_limit_64 = if cd_ver >= 0x20300 && cd.len() >= 64 {
-                    u64::from_be_bytes(cd[56..64].try_into().unwrap()) as usize
-                } else {
-                    0
-                };
-                let code_limit = if code_limit_64 > 0 {
-                    code_limit_64
-                } else {
-                    code_limit_32
-                };
-                if ident_off >= cd.len()
-                    || hash_off > cd.len()
-                    || hash_off < n_special.saturating_mul(hsize)
-                    || hash_off.saturating_add(n_code.saturating_mul(hsize)) > cd.len()
-                {
-                    bail!("corrupt CodeDirectory offsets in {}", seal_root.display());
-                }
-                let ident = cd[ident_off..]
-                    .split(|&b| b == 0)
-                    .next()
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .unwrap_or("")
-                    .to_string();
-                let team_id = if team_off > 0 && team_off < cd.len() {
-                    cd[team_off..]
-                        .split(|&b| b == 0)
-                        .next()
-                        .and_then(|s| std::str::from_utf8(s).ok())
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    String::new()
-                };
-
-                // Both static `ar` frameworks (hashing the archive) and resource-only `.bundle`
-                // packages (hashing `Info.plist`) must carry >= 1 valid code slot matching Apple
-                // `codesign --verify --strict`; `n_code == 0` is always rejected.
-                let (expected_code_bytes, code_label): (Vec<u8>, &str) =
-                    if let Some(ref exec_path) = static_exec_path {
-                        let bytes = fs::read(exec_path).with_context(|| {
-                            format!(
-                                "reading static archive framework binary {}",
-                                exec_path.display()
-                            )
-                        })?;
-                        (bytes, "static archive")
-                    } else {
-                        (info_raw.clone(), "resource bundle Info.plist")
-                    };
-                if expected_code_bytes.is_empty() || code_limit != expected_code_bytes.len() {
-                    bail!(
-                        "CodeDirectory code_limit ({code_limit}) mismatches {code_label} size ({}) in {}",
-                        expected_code_bytes.len(),
-                        seal_root.display()
-                    );
-                }
-                if page_shift > 30 {
-                    bail!(
-                        "invalid CodeDirectory page_shift {page_shift} (> 30) in {}",
-                        seal_root.display()
-                    );
-                }
-                let page_sz = if page_shift == 0 {
-                    code_limit.max(1)
-                } else {
-                    1usize << page_shift
-                };
-                let expected_n_code = code_limit.div_ceil(page_sz);
-                if n_code == 0 || n_code != expected_n_code {
-                    bail!(
-                        "CodeDirectory n_code={n_code} mismatches expected {expected_n_code} for {code_label} in {}",
-                        seal_root.display()
-                    );
-                }
-                for idx in 0..n_code {
-                    let start = idx.checked_mul(page_sz).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "code page {idx} offset overflow in {}",
-                            seal_root.display()
-                        )
-                    })?;
-                    let end = start.saturating_add(page_sz).min(code_limit);
-                    let actual = hash_type.digest(&expected_code_bytes[start..end]);
-                    let expected = &cd[hash_off + idx * hsize..hash_off + (idx + 1) * hsize];
-                    if actual.as_slice() != expected {
-                        bail!(
-                            "{code_label} code slot {idx} {} mismatch ({start}..{end}) in {}",
-                            hash_type.name(),
-                            seal_root.display()
-                        );
-                    }
-                }
-                let code_slots_verified = n_code;
-
-                let Some(expected_info) = special_slot_nonzero(&cd, hash_off, n_special, 1, hsize)
-                else {
-                    bail!("resource bundle CodeDirectory missing special slot -1 for Info.plist");
-                };
-                let info_digest = hash_type.digest(&info_raw);
-                if info_digest.as_slice() != expected_info {
-                    bail!(
-                        "Info.plist {} mismatch against special slot -1",
-                        hash_type.name()
-                    );
-                }
-                let req_p = seal_root.join("_CodeSignature").join("CodeRequirements");
-                let mut req_bytes_opt = None;
-                if let Some(expected_req) = special_slot_nonzero(&cd, hash_off, n_special, 2, hsize)
-                {
-                    if !req_p.is_file() {
-                        bail!("resource bundle missing _CodeSignature/CodeRequirements bound by slot -2");
-                    }
-                    let req_bytes = fs::read(&req_p)?;
-                    let digest = hash_type.digest(&req_bytes);
-                    if digest.as_slice() != expected_req {
-                        bail!(
-                            "Requirements {} mismatch against special slot -2",
-                            hash_type.name()
-                        );
-                    }
-                    req_bytes_opt = Some(req_bytes);
-                } else if req_p.is_file() {
-                    bail!("resource bundle _CodeSignature/CodeRequirements is unbound by special slot -2");
-                }
-                let Some(ref cr_b) = cr else {
-                    bail!("resource bundle missing _CodeSignature/CodeResources");
-                };
-                let Some(expected_cr) = special_slot_nonzero(&cd, hash_off, n_special, 3, hsize)
-                else {
-                    bail!(
-                        "resource bundle CodeDirectory missing special slot -3 for CodeResources"
-                    );
-                };
-                let cr_digest = hash_type.digest(cr_b);
-                if cr_digest.as_slice() != expected_cr {
-                    bail!(
-                        "CodeResources {} mismatch against special slot -3",
-                        hash_type.name()
-                    );
-                }
-                verify_sealed_resources(
+                return verify_detached_bundle_signature(
+                    path,
                     confinement_root,
                     &seal_root,
-                    static_exec_rel.as_deref(),
-                    cr_b,
-                )?;
-
-                let apple_generic_anchor = req_bytes_opt
-                    .as_deref()
-                    .map(|rb| {
-                        rb.len() >= 40
-                            && u32::from_be_bytes(rb[32..36].try_into().unwrap()) == 6
-                            && u32::from_be_bytes(rb[36..40].try_into().unwrap()) == 15
-                    })
-                    .unwrap_or(false);
-
-                let sig_p = seal_root.join("_CodeSignature").join("CodeSignature");
-                let is_adhoc = (flags & (CS_ADHOC | CS_LINKER_SIGNED)) != 0;
-                let mut cms_certs = 0usize;
-                let mut has_cms = false;
-                let mut chain = ChainAggregate::new();
-                if sig_p.is_file() {
-                    let sw = fs::read(&sig_p)?;
-                    let cms_slice = if sw.is_empty() {
-                        None
-                    } else if sw.len() >= 8
-                        && u32::from_be_bytes(sw[0..4].try_into().unwrap()) == CSMAGIC_BLOBWRAPPER
-                    {
-                        (sw.len() > 8).then_some(&sw[8..])
-                    } else {
-                        Some(sw.as_slice())
-                    };
-                    if let Some(cms_der) = cms_slice {
-                        has_cms = true;
-                        cms_certs =
-                            chain.add(verify_apple_cms_signature_with_chain_and_alternates(
-                                cms_der,
-                                &cd,
-                                Some(hash_type),
-                                &[],
-                                unix_now(),
-                            )?);
-                    }
-                }
-                let summary = chain.finish();
-                if !is_adhoc && !has_cms {
-                    bail!("non-adhoc resource bundle missing CMS signature");
-                }
-                let rt_packed = if cd_ver >= 0x20500 && cd.len() >= 92 {
-                    u32::from_be_bytes(cd[88..92].try_into().unwrap())
-                } else {
-                    0
-                };
-                let cd_digest = hash_type.digest(&cd);
-                return Ok(SignatureVerifyReport {
-                    path: path.display().to_string(),
-                    valid: true,
-                    identifier: ident,
-                    team_id,
-                    adhoc: is_adhoc,
-                    hardened_runtime: (flags & CS_RUNTIME) != 0,
-                    code_directory_version: cd_ver,
-                    runtime_version_packed: rt_packed,
-                    apple_generic_anchor,
-                    has_cms,
-                    cms_certs_verified: cms_certs,
-                    has_entitlements: false,
-                    has_der_entitlements: false,
-                    code_slots_verified,
-                    cdhash_sha256: hex::encode(&cd_digest),
-                    slice_cdhashes: vec![hex::encode(cd_digest)],
-                    apple_chain_trusted: summary.apple_chain_trusted,
-                    apple_chain: summary.apple_chain,
-                    apple_chain_error: summary.apple_chain_error,
-                    has_timestamp: summary.has_timestamp,
-                    timestamp_verified: summary.timestamp_verified,
-                    timestamp_apple_chain_trusted: summary.timestamp_apple_chain_trusted,
-                    timestamp_error: summary.timestamp_error,
-                    signer_cert_sha256: summary.signer_cert_sha256,
-                    slice_signer_cert_sha256s: summary.slice_signer_cert_sha256s,
-                });
+                    info_raw,
+                    cr,
+                    detached_exec,
+                );
             }
         }
     } else {
@@ -971,311 +1458,25 @@ pub(crate) fn verify_signature_pure_with_enclosing_root(
     };
 
     let raw = fs::read(&macho_path)?;
-    let fat_magic = if raw.len() >= 8 {
-        Some(u32::from_be_bytes(raw[0..4].try_into().unwrap()))
-    } else {
-        None
+    let slices = split_macho_slices(&raw, &macho_path)?;
+    let slice_ctx = SliceVerifyContext {
+        macho_path: &macho_path,
+        info_bytes: info_bytes.as_deref(),
+        has_seal_root: seal_root_opt.is_some(),
+        cr_bytes: cr_bytes.as_deref(),
     };
-    let slices: Vec<&[u8]> = match fat_magic {
-        Some(FAT_MAGIC) => {
-            let nfat = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
-            if nfat == 0 || 8usize.saturating_add(nfat.saturating_mul(20)) > raw.len() {
-                bail!("invalid Universal Fat header in {}", macho_path.display());
-            }
-            let mut out = Vec::with_capacity(nfat);
-            for i in 0..nfat {
-                let p = 8 + i * 20;
-                let off = u32::from_be_bytes(raw[p + 8..p + 12].try_into().unwrap()) as usize;
-                let sz = u32::from_be_bytes(raw[p + 12..p + 16].try_into().unwrap()) as usize;
-                let end = off
-                    .checked_add(sz)
-                    .ok_or_else(|| anyhow::anyhow!("Fat slice {i} offset overflow"))?;
-                if sz == 0 || end > raw.len() {
-                    bail!("Fat slice {i} out of bounds in {}", macho_path.display());
-                }
-                out.push(&raw[off..end]);
-            }
-            out
-        }
-        Some(FAT_MAGIC_64) => {
-            let nfat = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
-            if nfat == 0 || 8usize.saturating_add(nfat.saturating_mul(32)) > raw.len() {
-                bail!(
-                    "invalid Universal Fat-64 header in {}",
-                    macho_path.display()
-                );
-            }
-            let mut out = Vec::with_capacity(nfat);
-            for i in 0..nfat {
-                let p = 8 + i * 32;
-                let off_u64 = u64::from_be_bytes(raw[p + 8..p + 16].try_into().unwrap());
-                let sz_u64 = u64::from_be_bytes(raw[p + 16..p + 24].try_into().unwrap());
-                let off = usize::try_from(off_u64)
-                    .map_err(|_| anyhow::anyhow!("Fat-64 slice {i} offset overflow"))?;
-                let sz = usize::try_from(sz_u64)
-                    .map_err(|_| anyhow::anyhow!("Fat-64 slice {i} size overflow"))?;
-                let end = off
-                    .checked_add(sz)
-                    .ok_or_else(|| anyhow::anyhow!("Fat-64 slice {i} range overflow"))?;
-                if sz == 0 || end > raw.len() {
-                    bail!("Fat-64 slice {i} out of bounds in {}", macho_path.display());
-                }
-                out.push(&raw[off..end]);
-            }
-            out
-        }
-        _ => vec![&raw[..]],
-    };
-
-    let mut total_code_slots = 0usize;
-    let mut first_ident = String::new();
-    let mut first_team = String::new();
-    let mut agg_adhoc = false;
-    let mut agg_hardened = true;
-    let mut agg_cd_ver = u32::MAX;
-    let mut first_rt_packed = 0u32;
-    let mut agg_apple_anchor = true;
-    let mut agg_has_cms = true;
-    let mut agg_cms_certs = usize::MAX;
-    let mut agg_chain = ChainAggregate::new();
-    let mut agg_has_ent = true;
-    let mut agg_has_der_ent = true;
-    let mut slice_cdhashes: Vec<String> = Vec::with_capacity(slices.len());
-    let mut slice_cpus: Vec<(u32, u32)> = Vec::with_capacity(slices.len());
-
+    let mut agg = MachoVerifyAggregate::new(slices.len());
     for (slice_idx, slice) in slices.iter().enumerate() {
-        if slice.len() < 28 {
-            bail!("Mach-O slice {slice_idx} truncated ({} bytes)", slice.len());
-        }
-        let magic = u32::from_be_bytes(slice[0..4].try_into().unwrap());
-        let hdr_len = match magic {
-            MH_CIGAM_64 | MH_MAGIC_64 => 32usize,
-            MH_CIGAM | MH_MAGIC => 28usize,
-            _ => bail!(
-                "target slice {slice_idx} is not a Mach-O binary: {}",
-                macho_path.display()
-            ),
-        };
-        if slice.len() < hdr_len {
-            bail!("Mach-O slice {slice_idx} header truncated");
-        }
-        let ncmds = u32::from_le_bytes(slice[16..20].try_into().unwrap()) as usize;
-        let mut cs_range: Option<(usize, usize)> = None;
-        let mut off = hdr_len;
-        for _ in 0..ncmds {
-            if off + 8 > slice.len() {
-                bail!("Mach-O load commands truncated in slice {slice_idx}");
-            }
-            let cmd = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
-            let cmdsize = u32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap()) as usize;
-            if cmdsize < 8 || off + cmdsize > slice.len() {
-                bail!("invalid Mach-O load command size {cmdsize} in slice {slice_idx}");
-            }
-            if cmd == LC_CODE_SIGNATURE {
-                if cmdsize < 16 {
-                    bail!("truncated LC_CODE_SIGNATURE command in slice {slice_idx}");
-                }
-                let doff =
-                    u32::from_le_bytes(slice[off + 8..off + 12].try_into().unwrap()) as usize;
-                let dsz =
-                    u32::from_le_bytes(slice[off + 12..off + 16].try_into().unwrap()) as usize;
-                cs_range = Some((doff, dsz));
-                break;
-            }
-            off += cmdsize;
-        }
-        let (cs_off, cs_sz) = cs_range
-            .ok_or_else(|| anyhow::anyhow!("missing LC_CODE_SIGNATURE in slice {slice_idx}"))?;
-        if cs_off == 0 || cs_sz < 12 || cs_off.saturating_add(cs_sz) > slice.len() {
-            bail!("LC_CODE_SIGNATURE range out of bounds in slice {slice_idx}");
-        }
-        let sb = &slice[cs_off..cs_off + cs_sz];
-        if u32::from_be_bytes(sb[0..4].try_into().unwrap()) != CSMAGIC_EMBEDDED_SIGNATURE {
-            bail!("invalid CS_SuperBlob magic in slice {slice_idx}");
-        }
-        let count = u32::from_be_bytes(sb[8..12].try_into().unwrap()) as usize;
-        if 12 + count.saturating_mul(8) > sb.len() {
-            bail!("CS_SuperBlob index table exceeds blob size in slice {slice_idx}");
-        }
-
-        let mut cd_blob: Option<&[u8]> = None;
-        let mut alt_cd_blobs: Vec<(u32, &[u8])> = Vec::new();
-        let mut req_blob: Option<&[u8]> = None;
-        let mut ent_blob: Option<&[u8]> = None;
-        let mut der_ent_blob: Option<&[u8]> = None;
-        let mut cms_payload: Option<&[u8]> = None;
-
-        for i in 0..count {
-            let stype = u32::from_be_bytes(sb[12 + i * 8..16 + i * 8].try_into().unwrap());
-            let soff = u32::from_be_bytes(sb[16 + i * 8..20 + i * 8].try_into().unwrap()) as usize;
-            if soff + 8 > sb.len() {
-                bail!("CS_SuperBlob sub-blob header out of bounds in slice {slice_idx}");
-            }
-            let slen = u32::from_be_bytes(sb[soff + 4..soff + 8].try_into().unwrap()) as usize;
-            if slen < 8 || soff.saturating_add(slen) > sb.len() {
-                bail!("CS_SuperBlob sub-blob length out of bounds in slice {slice_idx}");
-            }
-            let b = &sb[soff..soff + slen];
-            match stype {
-                CSSLOT_CODEDIRECTORY => {
-                    if cd_blob.is_some() {
-                        bail!("duplicate CSSLOT_CODEDIRECTORY in slice {slice_idx}");
-                    }
-                    cd_blob = Some(b);
-                }
-                s if (CSSLOT_ALTERNATE_CODEDIRECTORIES
-                    ..CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX)
-                    .contains(&s) =>
-                {
-                    if alt_cd_blobs.iter().any(|(existing, _)| *existing == s) {
-                        bail!("duplicate alternate CodeDirectory slot {s:#x} in slice {slice_idx}");
-                    }
-                    alt_cd_blobs.push((s, b));
-                }
-                CSSLOT_REQUIREMENTS => req_blob = Some(b),
-                CSSLOT_ENTITLEMENTS if slen > 8 => ent_blob = Some(b),
-                CSSLOT_DER_ENTITLEMENTS if slen > 8 => der_ent_blob = Some(b),
-                CSSLOT_SIGNATURESLOT if slen > 8 => cms_payload = Some(&b[8..]),
-                _ => {}
-            }
-        }
-
-        let cd = cd_blob.ok_or_else(|| {
-            anyhow::anyhow!("CS_SuperBlob missing CodeDirectory in slice {slice_idx}")
-        })?;
-        let primary_cd = verify_macho_code_directory(
-            cd,
-            "primary",
-            slice,
-            slice_idx,
-            cs_off,
-            info_bytes.as_deref(),
-            req_blob,
-            seal_root_opt.is_some(),
-            cr_bytes.as_deref(),
-            ent_blob,
-            der_ent_blob,
-        )?;
-        let is_adhoc = (primary_cd.flags & (CS_ADHOC | CS_LINKER_SIGNED)) != 0;
-
-        let mut verified_alts: Vec<VerifiedCodeDirectory<'_>> =
-            Vec::with_capacity(alt_cd_blobs.len());
-        for (slot_id, alt_blob) in &alt_cd_blobs {
-            let label = format!("alternate({slot_id:#x})");
-            let alt_cd = verify_macho_code_directory(
-                alt_blob,
-                &label,
-                slice,
-                slice_idx,
-                cs_off,
-                info_bytes.as_deref(),
-                req_blob,
-                seal_root_opt.is_some(),
-                cr_bytes.as_deref(),
-                ent_blob,
-                der_ent_blob,
-            )?;
-            let alt_sec_flags = alt_cd.flags & CS_SECURITY_FLAGS_MASK;
-            let primary_sec_flags = primary_cd.flags & CS_SECURITY_FLAGS_MASK;
-            if alt_cd.ident != primary_cd.ident
-                || alt_cd.team_id != primary_cd.team_id
-                || alt_sec_flags != primary_sec_flags
-            {
-                bail!(
-                    "alternate CodeDirectory {slot_id:#x} metadata/flags ('{}' / '{}' / flags={alt_sec_flags:#x}) mismatches primary ('{}' / '{}' / flags={primary_sec_flags:#x}) in slice {slice_idx}",
-                    alt_cd.ident,
-                    alt_cd.team_id,
-                    primary_cd.ident,
-                    primary_cd.team_id
-                );
-            }
-            verified_alts.push(alt_cd);
-        }
-
-        let apple_anchor = req_blob
-            .map(|rb| {
-                rb.len() >= 40
-                    && u32::from_be_bytes(rb[32..36].try_into().unwrap()) == 6 // opAnd
-                    && u32::from_be_bytes(rb[36..40].try_into().unwrap()) == 15 // opAppleGenericAnchor
-            })
-            .unwrap_or(false);
-
-        let alt_cms_refs: Vec<(CodeDirectoryHashType, &[u8])> = verified_alts
-            .iter()
-            .map(|a| (a.hash_type, a.cd_bytes))
-            .collect();
-        let cms_cert_cnt = if let Some(cms_der) = cms_payload {
-            agg_chain.add(
-                verify_apple_cms_signature_with_chain_and_alternates(
-                    cms_der,
-                    primary_cd.cd_bytes,
-                    Some(primary_cd.hash_type),
-                    &alt_cms_refs,
-                    unix_now(),
-                )
-                .with_context(|| format!("verifying CMS signature in slice {slice_idx}"))?,
-            )
-        } else if !is_adhoc {
-            bail!("non-adhoc CodeDirectory is missing cryptographic CMS signature in slice {slice_idx}");
-        } else {
-            0
-        };
-
-        // Match Apple's effective CodeDirectory selection: prefer the SHA-256 CodeDirectory
-        // (primary if SHA-256, else SHA-256 alternate, else primary SHA-1) consistently for
-        // BOTH cdhash and reported flags/version/runtime metadata.
-        let effective_cd: &VerifiedCodeDirectory<'_> =
-            if primary_cd.hash_type == CodeDirectoryHashType::Sha256 {
-                &primary_cd
-            } else if let Some(sha256_alt) = verified_alts
-                .iter()
-                .find(|a| a.hash_type == CodeDirectoryHashType::Sha256)
-            {
-                sha256_alt
-            } else {
-                &primary_cd
-            };
-
-        total_code_slots += effective_cd.n_code;
-        let slice_hardened = (effective_cd.flags & CS_RUNTIME) != 0;
-        let effective_adhoc = (effective_cd.flags & (CS_ADHOC | CS_LINKER_SIGNED)) != 0;
-        slice_cdhashes.push(hex::encode(&effective_cd.cd_hash));
-        slice_cpus.push(slice_cpu(slice));
-        if slice_idx == 0 {
-            first_ident = effective_cd.ident.clone();
-            first_team = effective_cd.team_id.clone();
-            agg_adhoc = effective_adhoc;
-            first_rt_packed = effective_cd.rt_packed;
-        } else {
-            if effective_adhoc != agg_adhoc {
-                bail!(
-                    "Fat slice {slice_idx} adhoc flag ({effective_adhoc}) mismatches slice 0 ({agg_adhoc})"
-                );
-            }
-            if effective_cd.ident != first_ident || effective_cd.team_id != first_team {
-                bail!(
-                    "Fat slice {slice_idx} signing identity/team ('{}' / '{}') mismatches slice 0 ('{first_ident}' / '{first_team}')",
-                    effective_cd.ident,
-                    effective_cd.team_id
-                );
-            }
-        }
-        agg_hardened &= slice_hardened;
-        agg_cd_ver = agg_cd_ver.min(effective_cd.cd_ver);
-        agg_apple_anchor &= apple_anchor;
-        agg_has_cms &= cms_payload.is_some();
-        agg_cms_certs = agg_cms_certs.min(cms_cert_cnt);
-        agg_has_ent &= effective_cd.has_ent;
-        agg_has_der_ent &= effective_cd.has_der_ent;
+        verify_macho_slice(slice, slice_idx, &slice_ctx, &mut agg)?;
     }
 
-    if total_code_slots == 0 {
+    if agg.total_code_slots == 0 {
         bail!("no Mach-O code slots verified in {}", macho_path.display());
     }
     if let (Some(seal_root), Some(cr)) = (&seal_root_opt, &cr_bytes) {
         verify_sealed_resources(confinement_root, seal_root, exec_rel_opt.as_deref(), cr)?;
     }
-    let summary = agg_chain.finish();
+    let summary = agg.agg_chain.finish();
 
     Ok(SignatureVerifyReport {
         apple_chain_trusted: summary.apple_chain_trusted,
@@ -1289,30 +1490,31 @@ pub(crate) fn verify_signature_pure_with_enclosing_root(
         slice_signer_cert_sha256s: summary.slice_signer_cert_sha256s,
         path: path.display().to_string(),
         valid: true,
-        identifier: first_ident,
-        team_id: first_team,
-        adhoc: agg_adhoc,
-        hardened_runtime: agg_hardened,
-        code_directory_version: if agg_cd_ver == u32::MAX {
+        identifier: agg.first_ident,
+        team_id: agg.first_team,
+        adhoc: agg.agg_adhoc,
+        hardened_runtime: agg.agg_hardened,
+        code_directory_version: if agg.agg_cd_ver == u32::MAX {
             0
         } else {
-            agg_cd_ver
+            agg.agg_cd_ver
         },
-        runtime_version_packed: first_rt_packed,
-        apple_generic_anchor: agg_apple_anchor,
-        has_cms: agg_has_cms,
-        cms_certs_verified: if agg_cms_certs == usize::MAX {
+        runtime_version_packed: agg.first_rt_packed,
+        apple_generic_anchor: agg.agg_apple_anchor,
+        has_cms: agg.agg_has_cms,
+        cms_certs_verified: if agg.agg_cms_certs == usize::MAX {
             0
         } else {
-            agg_cms_certs
+            agg.agg_cms_certs
         },
-        has_entitlements: agg_has_ent,
-        has_der_entitlements: agg_has_der_ent,
-        code_slots_verified: total_code_slots,
-        cdhash_sha256: slice_cdhashes
-            .get(preferred_slice_index(&slice_cpus))
+        has_entitlements: agg.agg_has_ent,
+        has_der_entitlements: agg.agg_has_der_ent,
+        code_slots_verified: agg.total_code_slots,
+        cdhash_sha256: agg
+            .slice_cdhashes
+            .get(preferred_slice_index(&agg.slice_cpus))
             .cloned()
             .unwrap_or_default(),
-        slice_cdhashes,
+        slice_cdhashes: agg.slice_cdhashes,
     })
 }

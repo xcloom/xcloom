@@ -14,6 +14,7 @@ struct Host {
     devices: Vec<SimulatorDevice>,
     booted: Vec<String>,
     shut_down: Vec<String>,
+    live_tokens: std::collections::BTreeMap<String, crate::boot::SimBootInstanceInfo>,
 }
 
 impl SimHost for Host {
@@ -22,10 +23,20 @@ impl SimHost for Host {
     }
     fn boot(&mut self, dev: &SimulatorDevice, _slim: bool) -> Result<()> {
         self.booted.push(dev.udid.clone());
+        let pid = 41_000 + self.booted.len() as u32;
+        self.live_tokens.insert(
+            dev.udid.clone(),
+            crate::boot::SimBootInstanceInfo {
+                token: format!("{pid}:{NOW}"),
+                pid,
+                start_unix_sec: Some(NOW),
+            },
+        );
         Ok(())
     }
     fn shutdown(&mut self, udid: &str) -> Result<()> {
         self.shut_down.push(udid.to_string());
+        self.live_tokens.remove(udid);
         Ok(())
     }
     fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
@@ -36,6 +47,9 @@ impl SimHost for Host {
     }
     fn reset_to_clean_baseline(&mut self, _udid: &str) -> crate::device_state::ResetReport {
         crate::device_state::ResetReport::default()
+    }
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        self.live_tokens.get(udid).cloned()
     }
 }
 
@@ -243,7 +257,14 @@ fn substring_match_is_marked_and_exact_match_wins() {
 
     let sub = lease_at(&mut host, td.path(), &request("18 Pro Max")).unwrap();
     let td2 = TempDir::new().unwrap();
-    let only_sub = lease_at(&mut host, td2.path(), &request("Pro Max")).unwrap();
+    let mut host2 = Host {
+        devices: vec![
+            dev("MAX-1", "iPhone 18 Pro Max", "Shutdown"),
+            dev("PRO-1", "iPhone 18 Pro", "Shutdown"),
+        ],
+        ..Host::default()
+    };
+    let only_sub = lease_at(&mut host2, td2.path(), &request("Pro Max")).unwrap();
     assert_eq!(sub.udid, "MAX-1");
     assert_eq!(only_sub.matched_by.as_deref(), Some("substring"));
     let json = serde_json::to_value(&only_sub).unwrap();
@@ -403,6 +424,7 @@ fn a_lease_on_a_shut_down_simulator_can_be_reclaimed_but_never_a_running_one() {
 
     // Shut down, token-holding lease: needs --force, and the refusal says so.
     host.devices = vec![dev("GHOST-1", "iPhone 18 Pro", "Shutdown")];
+    host.live_tokens.remove("GHOST-1");
     let err =
         release_lease_with(&mut host, td.path(), "GHOST-1", true, &stranger, NOW + 2).unwrap_err();
     assert!(

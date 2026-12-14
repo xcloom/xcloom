@@ -19,7 +19,7 @@ pub const XCLOOM_CRASH_RECORDER_C: &str = include_str!("../../runtime/xcloom_cra
 /// bundle (`XCLoomCodeDylibRelPath`). Links only system `libobjc` + `CoreFoundation` (zero Gen-0
 /// `LC_LOAD_DYLIB`), selects Gen-0 or staged Gen-N through the A2 generation store, installs
 /// `objc_setHook_getImageName` for `Bundle(for:) == Bundle.main`, and invokes `xcloom_app_main`.
-pub const XCLOOM_TWO_LAYER_STUB_C: &str = include_str!("../../runtime/xcloom_two_layer_stub.c");
+pub const XCLOOM_TWO_LAYER_STUB_C: &str = xcloom_core::macho::XCLOOM_TWO_LAYER_STUB_C;
 
 /// Embedded C `__attribute__((constructor))` bootstrapper + verified Apple SwiftUI/AttributeGraph
 /// `swiftcall` invalidation bridge linked into `libXCLoomHotKernel.dylib` (for physical devices and

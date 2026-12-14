@@ -114,7 +114,10 @@ pub async fn run_local_pipeline(opts: LocalBuildOptions) -> Result<Value> {
         }
         None => None,
     };
-    let mut report = Box::pin(run_local_pipeline_inner(opts)).await?;
+    // The engine's output is mutable. Keep its writer lock through the last read,
+    // including the copy to a caller's private --products-dir on a receipt hit.
+    let mut build_lock = None;
+    let mut report = Box::pin(run_local_pipeline_inner(opts, &mut build_lock)).await?;
     report::fill_bundle_id_from_app(&mut report);
     if let Some((root, configuration)) = products {
         super::products_dir::place_products(&mut report, &root, &configuration)?;
@@ -122,7 +125,10 @@ pub async fn run_local_pipeline(opts: LocalBuildOptions) -> Result<Value> {
     Ok(report)
 }
 
-async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
+async fn run_local_pipeline_inner(
+    opts: LocalBuildOptions,
+    build_lock: &mut Option<worktree_cache::ActivityLock>,
+) -> Result<Value> {
     let repo_candidate = if !opts.repo_dir.as_os_str().is_empty() {
         opts.repo_dir.clone()
     } else if let Some(p) = opts.prebuilt_ipa.as_ref().or(opts.archive_path.as_ref()) {
@@ -332,8 +338,8 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
     };
     let mut prefetched_tree: Option<product_reuse::TreeFingerprint> = None;
     let mut reuse_request: Option<String> = None;
-    let _build_lock = match worktree_cache::ActivityLock::try_exclusive(&build_lock_path) {
-        Some(lock) => Some(lock),
+    let lock = match worktree_cache::ActivityLock::try_exclusive(&build_lock_path) {
+        Some(lock) => lock,
         None => {
             // Another build of this worktree is running (usually the background build started
             // after a clone). The clone an identical request was given is still valid.
@@ -396,9 +402,12 @@ async fn run_local_pipeline_inner(opts: LocalBuildOptions) -> Result<Value> {
             }
             // Another build may mutate the worktree while we wait; invalidate any prefetched tree.
             prefetched_tree = None;
-            worktree_cache::ActivityLock::exclusive_blocking(&build_lock_path)
+            worktree_cache::ActivityLock::exclusive_blocking(&build_lock_path).with_context(
+                || format!("cannot acquire build lock {}", build_lock_path.display()),
+            )?
         }
     };
+    *build_lock = Some(lock);
     prepare_local_work_dir(&work_dir)?;
 
     let prereq_ms = t_prereq.elapsed().as_millis();

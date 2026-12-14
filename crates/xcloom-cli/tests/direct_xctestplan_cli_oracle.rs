@@ -2,6 +2,7 @@
 //! against real `xcodebuild test` for a scheme backed by `.xctestplan` (with `skippedTests`,
 //! `environmentVariableEntries` + safe macro expansion, and `commandLineArgumentEntries`), plus
 //! verifying `--only-testing` on a skipped test matches Xcode 27.2's 0-test execution semantics.
+//! Also exercise target selection when XcodeGen moves a source between test bundles.
 
 #![cfg(all(target_os = "macos", feature = "oracle-tests"))]
 
@@ -310,4 +311,156 @@ fn cli_direct_xctestplan_test_json_matches_xcodebuild_oracle() {
     );
     assert_eq!(skip_rep.get("passed").and_then(Value::as_u64), Some(0));
     assert_eq!(skip_rep.get("executed").and_then(Value::as_u64), Some(0));
+}
+
+#[test]
+fn affected_worktree_follows_regenerated_test_membership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("Ledger");
+    for name in ["Credit", "Invoice", "Shared"] {
+        let dir = repo.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{name}.swift")),
+            format!("import XCTest\nfinal class {name}Checks: XCTestCase {{ func test{name}() {{ XCTAssertEqual(6 * 7, 42) }} }}\n"),
+        )
+        .unwrap();
+    }
+    let run = |program: &str, args: &[&str]| {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(&repo).args(args);
+        let out = output_within(cmd, CMD_TIMEOUT, true, program).unwrap();
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+    };
+    let spec = repo.join("AppSpec.json");
+    let write_spec = |shared: &str| {
+        let target = |name: &str| {
+            let mut sources = vec![name];
+            if name == shared {
+                sources.push("Shared");
+            }
+            serde_json::json!({"type":"bundle.unit-test","platform":"macOS","sources":sources})
+        };
+        let project = serde_json::json!({
+            "name":"Ledger",
+            "options":{"bundleIdPrefix":"dev.xcloom.fixture","deploymentTarget":{"macOS":"14.0"}},
+            "settings":{"GENERATE_INFOPLIST_FILE":"YES","CODE_SIGN_IDENTITY":"-","CODE_SIGN_STYLE":"Manual"},
+            "targets":{"CreditTests":target("Credit"),"InvoiceTests":target("Invoice")},
+            "schemes":{"Ledger":{
+                "build":{"targets":{"CreditTests":"all","InvoiceTests":"all"}},
+                "test":{"targets":["CreditTests","InvoiceTests"]}
+            }}
+        });
+        fs::write(&spec, project.to_string()).unwrap();
+    };
+    write_spec("Invoice");
+    run("xcodegen", &["generate", "--spec", "AppSpec.json"]);
+    write_spec("Credit");
+    fs::write(
+        repo.join(".gitignore"),
+        "Ledger.xcodeproj/\n.xcloom-gen-stamp\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".xcloom.json"),
+        r#"{"project":"Ledger.xcodeproj","project_generator":"xcodegen generate --spec AppSpec.json"}"#,
+    )
+    .unwrap();
+    run("git", &["init", "-q"]);
+    run("git", &["add", "."]);
+    run(
+        "git",
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "Move Shared to CreditTests",
+        ],
+    );
+    let test_changed = |explicit_scheme: bool, extra: &[&str]| {
+        let mut cmd = Command::new(xcloom_bin());
+        cmd.current_dir(&repo)
+            .env("XCLOOM_LOCAL_CACHE_DIR", tmp.path().join("cache"))
+            .env("XCLOOM_LOCAL_DERIVED_DATA_DIR", tmp.path().join("dd"))
+            .env("XCLOOM_NO_GLOBAL_CAS", "1")
+            .args([
+                "test",
+                "--local",
+                "--json",
+                "--repo",
+                ".",
+                "--platform",
+                "macos",
+                "--affected-worktree",
+                "--work-dir",
+            ])
+            .arg(tmp.path().join("work"));
+        if explicit_scheme {
+            cmd.args(["--scheme", "Ledger"]);
+        }
+        cmd.args(extra);
+        let out = output_within(cmd, CMD_TIMEOUT, true, "affected test").unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.success(), report)
+    };
+    let file = repo.join("Shared/Shared.swift");
+    let valid = fs::read_to_string(&file).unwrap();
+    // The test action fails for both a compiler error and a failed assertion.
+    // Only the former has a failed build in Xcode's result bundle.
+    fs::write(&file, valid.replace(", 42", ", missingPrice")).unwrap();
+    let (success, build) = test_changed(true, &["--engine", "xcodebuild"]);
+    assert!(!success, "{build}");
+    assert_eq!(build["executed"], 0);
+    assert_eq!(build["failed"], 0);
+    assert_eq!(build["error"]["code"], "test_failed");
+    assert_eq!(build["error"]["stage"], "build");
+    assert!(build["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missingPrice"));
+    assert!(!build["error"]["next_command"]
+        .as_str()
+        .unwrap()
+        .contains("--only-failed"));
+    fs::write(&file, valid.replace(", 42", ", 41")).unwrap();
+    let (success, assertion) = test_changed(true, &["--engine", "xcodebuild"]);
+    assert!(!success, "{assertion}");
+    assert_eq!(assertion["executed"], 2);
+    assert_eq!(assertion["failed"], 1);
+    assert_eq!(assertion["error"]["code"], "test_failed");
+    assert!(assertion["error"].get("stage").is_none());
+
+    for (text, failures) in [(valid.replace(", 42", ", 41"), 1), (valid + "\n", 0)] {
+        fs::write(&file, text).unwrap();
+        let (success, report) = test_changed(true, &[]);
+        assert_eq!(success, failures == 0, "{report}");
+        let plan = &report["affected_tests"];
+        assert_eq!(plan["changed_files_analyzed"], 1);
+        assert_eq!(plan["affected_targets"], serde_json::json!(["CreditTests"]));
+        assert_eq!(report["executed"], 2);
+        assert_eq!(report["failed"], failures);
+        if failures == 1 {
+            assert_eq!(
+                report["failures"][0]["test_case"],
+                "CreditTests/SharedChecks/testShared"
+            );
+        }
+    }
+
+    // Both bundles still exist. The new scheme no longer schedules either one.
+    let mut project: Value = serde_json::from_slice(&fs::read(&spec).unwrap()).unwrap();
+    project["schemes"]["Ledger"]["test"]["targets"] = serde_json::json!([]);
+    fs::write(&spec, project.to_string()).unwrap();
+    let (success, report) = test_changed(false, &[]);
+    assert!(!success, "{report}");
+    assert_eq!(report["engine"], "xcodebuild", "{report}");
+    assert_eq!(report["executed"], 0);
+    assert_eq!(report["ok"], false);
 }

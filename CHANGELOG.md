@@ -4,6 +4,31 @@ All notable changes to XCLoom are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-15
+
+### Breaking Changes
+
+- **`xcloom test --affected` empty selections now fail closed by default**: When `--affected` or `--affected-worktree` selects zero runnable test targets, `xcloom test` now exits non-zero with `no_affected_tests` instead of silently exiting `0` (preventing false green results in agent and CI loops). Pass `--allow-empty` (or MCP `allow_empty: true`) in CI pipelines that want docs-only or non-code commits to exit `0` while keeping misconfigured schemes (`not_in_scheme`), missing test targets, and `--filter` mismatches fail-closed. `--only-failed` and `--affected` / `--affected-worktree` are now mutually exclusive flags.
+
+### Added
+
+- **Worktree-aware affected testing (`--affected-worktree` & `--allow-empty`)**: Added `--affected-worktree` to select tests for staged, unstaged, and untracked local edits (combinable with `--affected <RANGE>` for their union), alongside `--allow-empty` and `xcloom explain no_affected_tests`.
+- **Xcode 27 JSON `project.xcproj` discovery and scan guards**: Recognized JSON `project.xcproj` containers during project discovery, enforced zero-trust project scan limits before parsing, and routed JSON projects cleanly to `xcodebuild` under `--engine auto`.
+- **Structured JSON reports for MCP `xcloom_sim` `install` and `wait_for`**: Aligned MCP `install` and `wait_for` actions with CLI structured JSON reports (`ok`, `udid`, `app_path`, `ref_id`, `role`, `x`, `y`, `elapsed_ms`) and bounded compact stdio MCP error payloads cleanly on UTF-8 character boundaries.
+
+### Fixed
+
+- **Xcode 27.2 Direct Engine bundle and SwiftPM parity**:
+  - Staged `inc-deps` and synthesized `inc-mm/static-*` modulemaps under one canonical `global-direct-cas` root when global CAS is active, eliminating `redefinition of module` errors between overlapped framework dependencies and main app targets (while preserving strict local isolation under `--untrusted-pr`).
+  - Separated SwiftPM `c_flags` and `cxx_flags` in Clang compilation and CAS keys, and combined both into `OTHER_CPLUSPLUSFLAGS` for SwiftPM C++ test targets so `cSettings` defines are preserved alongside `cxxSettings`.
+  - Handled sibling target built products and build-output `sourceTree` entries in `PBXResourcesBuildPhase` (embedding sibling resource bundles on non-watchOS apps and falling back cleanly via `auto` otherwise instead of failing with missing-file errors).
+  - Reconciled obsolete copied bundle resources across main app, `.appex`, `.framework`, and resource bundle targets, safely unlinking stale symlink leaves without traversing symlinks outside the bundle root.
+  - Preserved `transformed_swift_files`, `source_tagged_sites`, and `delegated_targets` on whole-product receipt hits without copying producer CAS hit/miss counts into the reusing invocation.
+  - Unified simulator embedded-entitlement preflight checks with Watch companion builds, fixed hosted XCTest main-queue run-loop draining, respected disabled/empty shared scheme `<Testables>` to match `xcodebuild test`, and guarded project-generator stamp refreshes after `pod install` so stale `project.yml` changes are never masked.
+  - Restricted root-ahead-of-`ios/` native container selection to root `.xcworkspace` containers so a stray root `.xcodeproj` no longer shadows `ios/*.xcworkspace`.
+- **Flake retry & test history correctness**: Scoped pending test-plan configuration checks to each pass's requested filters, preserved unrun historical failures on `--only-failed` crashes or narrowed filters, and retained pass-1 failures when a retry attempt errors.
+- **Cross-platform `--all-features` compilation**: Fixed `xcloom-car` `actool_parity_regressions` compilation for `png` `output_buffer_size() -> Option<usize>` and workspace clippy warnings across all targets and features.
+
 ## [0.12.2] - 2026-12-10
 
 ### Added

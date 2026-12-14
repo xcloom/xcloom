@@ -1,14 +1,25 @@
 //! Incremental bundle resource staging: state, content digests, resource population,
 //! and app extension embed paths.
 
-use super::*;
+use super::{
+    collect_dir_files_sorted_excluding, compile_coreml_models_to_cas, compile_ibtool_to_cas,
+    compile_intentdefinitions_to_cas, compile_mapc_to_cas, compile_metal_to_cas,
+    compile_momc_to_cas, compile_scnassets_to_cas, compile_target_xcassets_actool_cached,
+    compile_xcstrings_to_cas_entry, copy_compiled_outputs_into_bundle, materialize_actool_outputs,
+    materialize_ibtool_cas, materialize_mapc_cas, materialize_metal_cas, materialize_momc_cas,
+    materialize_xcstrings_cas_entry, resolve_asset_catalog_optimization,
+    resolve_target_app_icon_name, target_generates_swift_asset_symbol_extensions,
+    target_generates_swift_asset_symbols, ActoolRequest, BuiltDirectSpmTarget, DirTreeStatSig,
+    DirectBuildCtx, MacosDirectToolchain, StatHashCache,
+};
+use crate::pbxproj_build::support::is_xcode_builtin_copy_excluded_name;
 use crate::pbxproj_build::{display_rel, PbxResourceItem, ResolvedPbxTarget};
 use anyhow::{Context, Result};
 use plist::Dictionary;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_car::merge_partial_info_plist;
@@ -28,6 +39,8 @@ pub(in crate::direct_macos) struct TwoLayerBuildState {
 pub(in crate::direct_macos) struct BundleIncrementalState {
     pub(in crate::direct_macos) link_key: String,
     pub(in crate::direct_macos) resources_key: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(in crate::direct_macos) copied_app_resources: BTreeSet<PathBuf>,
     pub(in crate::direct_macos) info_plist_hash: String,
     pub(in crate::direct_macos) embedded_digests: BTreeMap<String, String>,
     pub(in crate::direct_macos) signed_bundle_digest: String,
@@ -113,7 +126,7 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
     stat_cache: Option<&StatHashCache>,
 ) -> Result<String> {
     let mut h = Sha256::new();
-    h.update(b"xcloom-direct-res-bundle-v6\0");
+    h.update(b"xcloom-direct-res-bundle-v10\0");
     h.update(tc.sdk_target().sdk_platform_name().as_bytes());
     h.update(b"\0");
     h.update(min_os.as_bytes());
@@ -155,6 +168,23 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
         h.update(flag.as_bytes());
         h.update(b"\0");
     }
+    let actool_compress_pngs =
+        crate::direct_macos::actool_settings::compress_pngs_opt_for_developer_dir(
+            target,
+            tc.platform,
+            Some(tc.developer_dir.as_path()),
+        );
+    let eff_platform =
+        crate::direct_macos::eligibility::effective_target_platform(target, tc.platform);
+    let png_copy_policy = crate::direct_macos::resources::CopyPngPolicy::resolve(
+        &target.build_settings,
+        eff_platform,
+    );
+    h.update([
+        u8::from(actool_compress_pngs),
+        u8::from(png_copy_policy.compress_png_files),
+        u8::from(png_copy_policy.strip_png_text),
+    ]);
     for k in [
         "ASSETCATALOG_COMPILER_APPICON_NAME",
         "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS",
@@ -193,6 +223,9 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
     let collect_dir = |dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>| -> Result<()> {
         if let Some(sc) = stat_cache {
             for (rel, abs) in sc.get_or_collect_dir_files(dir)? {
+                if rel.split('/').any(is_xcode_builtin_copy_excluded_name) {
+                    continue;
+                }
                 let label = if prefix.is_empty() {
                     rel
                 } else {
@@ -202,32 +235,52 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
             }
             Ok(())
         } else {
-            collect_dir_files_sorted(dir, prefix, out)
+            collect_dir_files_sorted_excluding(
+                dir,
+                prefix,
+                is_xcode_builtin_copy_excluded_name,
+                out,
+            )
         }
     };
     for ib in &target.icon_bundles {
         collect_dir(ib, &display_rel(ib, source_root), &mut entries)?;
     }
-    for r in &target.resources {
-        match r {
+    for resource in &target.resources {
+        let (path, label) = match resource {
             PbxResourceItem::XcAssets(p) => {
                 collect_dir(p, &display_rel(p, source_root), &mut entries)?;
+                continue;
             }
             PbxResourceItem::XcStrings(p) | PbxResourceItem::BundleFile(p) => {
-                if p.is_file() {
-                    entries.push((display_rel(p, source_root), p.clone()));
-                } else if p.is_dir() {
-                    collect_dir(p, &display_rel(p, source_root), &mut entries)?;
-                }
+                (p, display_rel(p, source_root))
             }
-            PbxResourceItem::LocalizedFile { lang, path } => {
-                let prefix = format!("LPROJ:{lang}:{}", display_rel(path, source_root));
-                if path.is_file() {
-                    entries.push((prefix, path.clone()));
-                } else if path.is_dir() {
-                    collect_dir(path, &prefix, &mut entries)?;
-                }
-            }
+            PbxResourceItem::LocalizedFile { lang, path } => (
+                path,
+                format!("LPROJ:{lang}:{}", display_rel(path, source_root)),
+            ),
+        };
+        // A missing input must fail before reuse. Otherwise an old copy in
+        // the staged app can survive deletion of the source.
+        let meta = fs::metadata(path).with_context(|| {
+            format!(
+                "reading bundle resource '{}' for target '{}'",
+                display_rel(path, source_root),
+                target.name
+            )
+        })?;
+        if meta.is_file() {
+            entries.push((label, path.clone()));
+        } else if meta.is_dir() {
+            // Folder references use Xcode's copy exclusions even with a stat cache.
+            collect_dir_files_sorted_excluding(
+                path,
+                &label,
+                is_xcode_builtin_copy_excluded_name,
+                &mut entries,
+            )?;
+        } else {
+            anyhow::bail!("expected a file or directory for bundle resource '{label}'");
         }
     }
     for ib in &target.interface_builder_files {
@@ -323,6 +376,94 @@ pub(in crate::direct_macos) fn compute_bundle_resources_digest_with_stat_cache(
     Ok(hex::encode(h.finalize()))
 }
 
+fn copied_resource<'a>(item: &'a PbxResourceItem, root: &Path) -> Option<(&'a Path, PathBuf)> {
+    let (path, mut dir) = match item {
+        PbxResourceItem::LocalizedFile { lang, path } => (path, root.join(format!("{lang}.lproj"))),
+        PbxResourceItem::BundleFile(path) => (path, root.to_path_buf()),
+        _ => return None,
+    };
+    dir.push(path.file_name()?);
+    Some((path, dir))
+}
+
+fn canonical_non_symlink_bundle_root(app: &Path) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(app)
+        .with_context(|| format!("checking bundle root directory '{}'", app.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        anyhow::bail!(
+            "refusing non-directory or symlink bundle root '{}'",
+            app.display()
+        );
+    }
+    fs::canonicalize(app).with_context(|| format!("canonicalizing bundle root '{}'", app.display()))
+}
+
+impl BundleIncrementalState {
+    // Compare destinations so a new source for the same output keeps its slot.
+    // Only remove previously copied files (or symlinks). A folder can also contain script outputs.
+    pub(in crate::direct_macos) fn reconcile_app_resources(
+        &self,
+        app: &Path,
+        resources: &Path,
+        target: &ResolvedPbxTarget,
+    ) -> Result<BTreeSet<PathBuf>> {
+        let root = resources.strip_prefix(app)?;
+        let current: BTreeSet<PathBuf> = target
+            .resources
+            .iter()
+            .filter_map(|item| copied_resource(item, root).map(|(_, dst)| dst))
+            .collect();
+        let mut stale_iter = self.copied_app_resources.difference(&current).peekable();
+        if stale_iter.peek().is_none() {
+            return Ok(current);
+        }
+        let canon_app = canonical_non_symlink_bundle_root(app)?;
+        for stale in stale_iter {
+            if stale.components().next().is_none()
+                || stale
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                anyhow::bail!(
+                    "refusing non-confined stale resource path '{}' under '{}'",
+                    stale.display(),
+                    app.display()
+                );
+            }
+            let leaf = stale.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing invalid stale resource leaf '{}' under '{}'",
+                    stale.display(),
+                    app.display()
+                )
+            })?;
+            crate::pbxproj_build::ensure_safe_bundle_leaf_name(leaf, "stale bundle resource")?;
+            let parent_dir = match stale.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    xcloom_core::fs_safe::confined_join(&canon_app, parent)?
+                }
+                _ => canon_app.clone(),
+            };
+            let path = parent_dir.join(leaf);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                    fs::remove_file(&path).with_context(|| {
+                        format!("removing obsolete app resource {}", stale.display())
+                    })?;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("inspecting obsolete app resource {}", stale.display())
+                    });
+                }
+            }
+        }
+        Ok(current)
+    }
+}
+
 /// Fast on-disk verification that expected compiled and copied resources exist in `bundle_dir`
 /// before skipping `populate_direct_bundle_resources` on an incremental rebuild (guards against
 /// manually deleted `Products/` trees or configuration switches leaving an empty bundle dir).
@@ -334,49 +475,23 @@ pub(in crate::direct_macos) fn bundle_resource_outputs_present(
     if expect_assets_car && !bundle_dir.join("Assets.car").is_file() {
         return false;
     }
-    for res_item in &target.resources {
-        match res_item {
-            PbxResourceItem::LocalizedFile { lang, path } if path.exists() => {
-                let Some(fname) = path.file_name() else {
-                    continue;
-                };
-                let dst = bundle_dir.join(format!("{lang}.lproj")).join(fname);
-                if !dst.exists() {
-                    return false;
-                }
-                if path.is_file() {
-                    let Ok(sm) = fs::metadata(path) else {
-                        return false;
-                    };
-                    let Ok(dm) = fs::metadata(&dst) else {
-                        return false;
-                    };
-                    if !dm.is_file() || sm.len() != dm.len() {
-                        return false;
-                    }
-                }
-            }
-            PbxResourceItem::BundleFile(path) if path.exists() => {
-                let Some(fname) = path.file_name() else {
-                    continue;
-                };
-                let dst = bundle_dir.join(fname);
-                if !dst.exists() {
-                    return false;
-                }
-                if path.is_file() {
-                    let Ok(sm) = fs::metadata(path) else {
-                        return false;
-                    };
-                    let Ok(dm) = fs::metadata(&dst) else {
-                        return false;
-                    };
-                    if !dm.is_file() || sm.len() != dm.len() {
-                        return false;
-                    }
-                }
-            }
-            _ => {}
+    for resource in &target.resources {
+        let Some((path, dst)) = copied_resource(resource, bundle_dir) else {
+            continue;
+        };
+        let (Ok(src), Ok(output)) = (fs::metadata(path), fs::metadata(&dst)) else {
+            return false;
+        };
+        if src.is_dir() && output.is_dir() {
+            continue;
+        }
+        let size_ok = if crate::direct_macos::resources::is_png_path(path) {
+            output.len() > 0
+        } else {
+            src.len() == output.len()
+        };
+        if !src.is_file() || !output.is_file() || !size_ok {
+            return false;
         }
     }
     true
@@ -593,6 +708,12 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
 
     // Materialize every compiled and copied resource into `bundle_dir` sequentially in exact
     // deterministic phase order (preserving `actool` / `Info.plist` partial-merge semantics).
+    let eff_platform =
+        crate::direct_macos::eligibility::effective_target_platform(target, ctx.tc.platform);
+    let png_copy_policy = crate::direct_macos::resources::CopyPngPolicy::resolve(
+        &target.build_settings,
+        eff_platform,
+    );
     fs::create_dir_all(bundle_dir)?;
     for (idx, res_item) in target.resources.iter().enumerate() {
         match res_item {
@@ -602,29 +723,22 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
                 }
             }
             PbxResourceItem::XcAssets(_) => {}
-            PbxResourceItem::LocalizedFile { lang, path } => {
-                if path.exists() {
-                    let lproj = bundle_dir.join(format!("{lang}.lproj"));
-                    fs::create_dir_all(&lproj)?;
-                    ensure_tree_owner_writable(&lproj);
-                    if let Some(fname) = path.file_name() {
-                        let dst = lproj.join(fname);
-                        clone_or_copy_entry(path, &dst)?;
-                        normalize_copied_resource_mode(&dst, ctx.tc.platform);
-                    }
+            PbxResourceItem::LocalizedFile { .. } | PbxResourceItem::BundleFile(_) => {
+                let (path, dst) = copied_resource(res_item, bundle_dir)
+                    .context("bundle resource has no file name")?;
+                if let Some(parent) = dst.parent().filter(|p| *p != bundle_dir) {
+                    fs::create_dir_all(parent)?;
+                    ensure_tree_owner_writable(parent);
+                } else {
+                    ensure_tree_owner_writable(&dst);
                 }
-            }
-            PbxResourceItem::BundleFile(path) => {
-                if path.exists()
-                    && let Some(fname) = path.file_name()
-                {
-                    let dst = bundle_dir.join(fname);
-                    if dst.exists() {
-                        ensure_tree_owner_writable(&dst);
-                    }
-                    clone_or_copy_entry(path, &dst)?;
-                    normalize_copied_resource_mode(&dst, ctx.tc.platform);
-                }
+                crate::direct_macos::resources::copy_bundle_resource_entry(
+                    path,
+                    &dst,
+                    png_copy_policy,
+                    ctx,
+                )?;
+                normalize_copied_resource_mode(&dst, ctx.tc.platform);
             }
         }
     }
@@ -637,6 +751,7 @@ pub(in crate::direct_macos) fn populate_direct_bundle_resources(
     }
     if let Some(ref ib_compiled) = ibtool_out {
         materialize_ibtool_cas(ib_compiled, bundle_dir)?;
+        merge_partial_info_plist(&mut partial_assets_info, &ib_compiled.partial_info_plist);
     }
     if let Some((_, ref cas_lib)) = metal_out {
         materialize_metal_cas(cas_lib, bundle_dir)?;
@@ -748,4 +863,42 @@ fn normalize_copied_resource_mode(path: &Path, platform: ApplePlatform) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Stage each SwiftPM target's compiled resource `.bundle` into `dest_dir` when its content
+/// digest changed or the destination bundle is missing, recording every active digest in
+/// `embedded_digests`. Returns `true` if any bundle was copied/replaced.
+pub(in crate::direct_macos) fn stage_spm_resource_bundles_into_dir(
+    spm_deps: &[BuiltDirectSpmTarget],
+    skip_spm_keys: Option<&std::collections::BTreeSet<String>>,
+    dest_dir: &Path,
+    prev_digests: &BTreeMap<String, String>,
+    embedded_digests: &mut BTreeMap<String, String>,
+    remove_existing: bool,
+    make_writable: bool,
+) -> Result<bool> {
+    let mut mutated = false;
+    for spm_art in spm_deps {
+        if skip_spm_keys.is_some_and(|skip| skip.contains(&spm_art.key)) {
+            continue;
+        }
+        if let Some(ref bpath) = spm_art.resource_bundle
+            && let Some(fname) = bpath.file_name().and_then(|s| s.to_str())
+        {
+            let d = spm_art.resource_bundle_digest.clone();
+            let dst = dest_dir.join(fname);
+            if prev_digests.get(fname).map(String::as_str) != Some(d.as_str()) || !dst.is_dir() {
+                if remove_existing && dst.exists() {
+                    let _ = fs::remove_dir_all(&dst);
+                }
+                clone_or_copy_entry(bpath, &dst)?;
+                if make_writable {
+                    ensure_tree_owner_writable(&dst);
+                }
+                mutated = true;
+            }
+            embedded_digests.insert(fname.to_string(), d);
+        }
+    }
+    Ok(mutated)
 }

@@ -1670,7 +1670,7 @@ fn badge_handles_real_xcode_actool_compress_pngs_and_pngcrush_cgbi_icons() {
         let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = dec.read_info().unwrap();
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
         let frame = &buf[..info.buffer_size()];
         let rgba = match info.color_type {

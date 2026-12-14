@@ -397,6 +397,11 @@ fn prepare_local_project_generator_tracks_new_swift_files_and_respects_untrusted
 
     // 1. Cold run generates `.xcodeproj`, propagates `developer_dir_override`, and writes `.xcloom-gen-stamp`.
     let fake_dev = td.path().join("XcodeFake.app/Contents/Developer");
+    let pending = || {
+        super::test_project_generation_pending(&repo, Some(&cfg), Some(fake_dev.as_path())).unwrap()
+    };
+    assert!(pending());
+    assert!(!repo.join("gen-runs.log").exists());
     let r1 = prepare_local_project_generator(
         &repo,
         Some(&cfg),
@@ -436,6 +441,7 @@ fn prepare_local_project_generator_tracks_new_swift_files_and_respects_untrusted
     .unwrap();
     assert!(!r2.ran);
     assert!(r2.skipped_fresh);
+    assert!(!pending());
     assert!(r2.warning.is_none());
 
     // 3. Adding a new `.swift` test file WITHOUT touching `project.yml` MUST regenerate.
@@ -444,6 +450,14 @@ fn prepare_local_project_generator_tracks_new_swift_files_and_respects_untrusted
         "final class NewFailTest {}\n",
     )
     .unwrap();
+    assert!(pending());
+    assert_eq!(
+        fs::read_to_string(repo.join("gen-runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     let r3 = prepare_local_project_generator(
         &repo,
         Some(&cfg),
@@ -506,4 +520,38 @@ fn prepare_local_project_generator_tracks_new_swift_files_and_respects_untrusted
         .expect("stale warning expected under untrusted-pr");
     assert!(w5.contains("--untrusted-pr"), "{w5}");
     assert!(!w5.contains("set \"project_generator\""), "{w5}");
+}
+
+#[test]
+fn preview_recognizes_an_explicit_nested_project_without_invoking_its_generator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let developer = repo.join("Test.app/Contents/Developer");
+    let cfg = XCLoomRepoConfig {
+        project: "Apps/Client/Client.xcodeproj".into(),
+        project_generator: "mkdir -p Apps/Client/Client.xcodeproj && echo '{}' > Apps/Client/Client.xcodeproj/project.xcproj".into(),
+        ..Default::default()
+    };
+    let pending =
+        || super::test_project_generation_pending(repo, Some(&cfg), Some(&developer)).unwrap();
+    let project = repo.join(&cfg.project).join("project.xcproj");
+    assert!(pending());
+    assert!(!project.exists());
+    assert!(
+        prepare_local_project_generator(
+            repo,
+            Some(&cfg),
+            "test",
+            Some(&developer),
+            false,
+            false,
+            true
+        )
+        .unwrap()
+        .ran
+    );
+    assert!(!pending());
+    fs::write(&project, "restored").unwrap();
+    assert!(pending());
+    assert_eq!(fs::read_to_string(&project).unwrap(), "restored");
 }

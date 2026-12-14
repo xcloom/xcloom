@@ -1,6 +1,7 @@
 use super::*;
 use crate::Cli;
 use clap::Parser;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -656,14 +657,18 @@ fn switching_transaction_rollback_recovers_from_branch_and_active_state() {
         td.path().join("rt.dylib"),
         td.path().join("locks"),
     );
+    let store_paths = BranchStorePaths {
+        root: td.path().to_path_buf(),
+        seed_dir: seed_dir.clone(),
+        branches_root: branches_root.clone(),
+        state_file: state_file.clone(),
+    };
     restore_container_rollback(
         &harness,
         "00000000-1111-2222-3333-444444444444",
         "dev.xcloom.test",
         &container,
-        &seed_dir,
-        &branches_root,
-        &state_file,
+        &store_paths,
         Some("branch-alpha"),
     )
     .unwrap();

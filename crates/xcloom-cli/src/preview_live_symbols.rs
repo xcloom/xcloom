@@ -6,16 +6,10 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-
-const MH_MAGIC: u32 = 0xfeed_face;
-const MH_CIGAM: u32 = 0xcefa_edfe;
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const MH_CIGAM_64: u32 = 0xcffa_edfe;
-const FAT_MAGIC: u32 = 0xcafe_babe;
-const FAT_CIGAM: u32 = 0xbeba_feca;
-const FAT_MAGIC_64: u32 = 0xcafe_babf;
-const FAT_CIGAM_64: u32 = 0xbfba_feca;
-const LC_SYMTAB: u32 = 0x02;
+use xcloom_core::macho::{
+    parse_macho_load_commands, FAT_CIGAM, FAT_CIGAM_64, FAT_MAGIC, FAT_MAGIC_64, LC_SYMTAB,
+    MH_CIGAM, MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64,
+};
 
 /// Cap individual symtab/strtab reads to avoid pathological allocations on malformed binaries.
 const MAX_SYMTAB_READ_BYTES: usize = 128 * 1024 * 1024;
@@ -113,41 +107,34 @@ fn scan_macho_slice_symtab(
     if (hdr_size as u64) > slice_size {
         bail!("truncated Mach-O header");
     }
-    let hdr = read_exact_at(file, slice_offset, hdr_size, "Mach-O header")?;
-    let ncmds = read_u32(&hdr, 16, be)? as usize;
-    let sizeofcmds = read_u32(&hdr, 20, be)? as usize;
+    let mut hdr_and_cmds = read_exact_at(file, slice_offset, hdr_size, "Mach-O header")?;
+    let sizeofcmds = read_u32(&hdr_and_cmds, 20, be)? as usize;
     if sizeofcmds > MAX_LOAD_CMDS_BYTES {
         bail!("Mach-O sizeofcmds {sizeofcmds} exceeds limit");
     }
     if (hdr_size as u64).saturating_add(sizeofcmds as u64) > slice_size {
         bail!("Mach-O load commands exceed slice length");
     }
-    let cmds = read_exact_at(
-        file,
-        slice_offset + hdr_size as u64,
-        sizeofcmds,
-        "Mach-O load commands",
-    )?;
+    hdr_and_cmds.resize(hdr_size + sizeofcmds, 0);
+    file.read_exact(&mut hdr_and_cmds[hdr_size..])
+        .with_context(|| {
+            format!(
+                "reading Mach-O load commands ({sizeofcmds} bytes at offset {})",
+                slice_offset + hdr_size as u64
+            )
+        })?;
 
+    let (hdr_info, cmds) = parse_macho_load_commands(&hdr_and_cmds)?;
+    let be = hdr_info.big_endian;
     let mut symtabs: Vec<(u64, usize, u64, usize)> = Vec::new();
-    let mut off = 0usize;
-    for _ in 0..ncmds {
-        if off + 8 > cmds.len() {
-            bail!("truncated Mach-O load command at {off}");
-        }
-        let cmd = read_u32(&cmds, off, be)?;
-        let cmdsize = read_u32(&cmds, off + 4, be)? as usize;
-        if cmdsize < 8 || off.saturating_add(cmdsize) > cmds.len() {
-            bail!("invalid Mach-O load command size {cmdsize} at {off}");
-        }
-        if cmd == LC_SYMTAB && cmdsize >= 24 {
-            let symoff = u64::from(read_u32(&cmds, off + 8, be)?);
-            let nsyms = read_u32(&cmds, off + 12, be)? as usize;
-            let stroff = u64::from(read_u32(&cmds, off + 16, be)?);
-            let strsize = read_u32(&cmds, off + 20, be)? as usize;
+    for lc in cmds {
+        if lc.cmd == LC_SYMTAB && lc.cmdsize >= 24 {
+            let symoff = u64::from(read_u32(lc.data, 8, be)?);
+            let nsyms = read_u32(lc.data, 12, be)? as usize;
+            let stroff = u64::from(read_u32(lc.data, 16, be)?);
+            let strsize = read_u32(lc.data, 20, be)? as usize;
             symtabs.push((symoff, nsyms, stroff, strsize));
         }
-        off += cmdsize;
     }
 
     let nlist_size: usize = if is_64 { 16 } else { 12 };
@@ -364,209 +351,5 @@ pub(crate) fn format_missing_tx_slots_warning(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build a minimal valid 64-bit little-endian Mach-O containing one `LC_SYMTAB` with the
-    /// supplied `N_SECT` defined symbol names.
-    fn synthetic_macho64_with_symbols(symbols: &[&str]) -> Vec<u8> {
-        let mut strtab = vec![0u8];
-        let mut str_offsets = Vec::with_capacity(symbols.len());
-        for sym in symbols {
-            str_offsets.push(strtab.len() as u32);
-            strtab.extend_from_slice(sym.as_bytes());
-            strtab.push(0);
-        }
-
-        let hdr_size = 32u32;
-        let symtab_cmd_size = 24u32;
-        let symoff = hdr_size + symtab_cmd_size;
-        let nsyms = symbols.len() as u32;
-        let stroff = symoff + nsyms * 16;
-        let strsize = strtab.len() as u32;
-
-        let mut buf = Vec::new();
-        // mach_header_64 (little-endian)
-        buf.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
-        buf.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
-        buf.extend_from_slice(&1u32.to_le_bytes()); // ncmds = 1
-        buf.extend_from_slice(&symtab_cmd_size.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
-
-        // symtab_command
-        buf.extend_from_slice(&LC_SYMTAB.to_le_bytes());
-        buf.extend_from_slice(&symtab_cmd_size.to_le_bytes());
-        buf.extend_from_slice(&symoff.to_le_bytes());
-        buf.extend_from_slice(&nsyms.to_le_bytes());
-        buf.extend_from_slice(&stroff.to_le_bytes());
-        buf.extend_from_slice(&strsize.to_le_bytes());
-
-        // nlist_64 entries (n_type = 0x0f = N_SECT | N_EXT, n_sect = 1)
-        for off in str_offsets {
-            buf.extend_from_slice(&off.to_le_bytes());
-            buf.push(0x0f); // n_type: N_SECT | N_EXT
-            buf.push(1); // n_sect
-            buf.extend_from_slice(&0u16.to_le_bytes()); // n_desc
-            buf.extend_from_slice(&0x1000u64.to_le_bytes()); // n_value
-        }
-
-        buf.extend_from_slice(&strtab);
-        buf
-    }
-
-    fn write_minimal_app(dir: &Path, name: &str, macho: &[u8]) -> PathBuf {
-        let app = dir.join(format!("{name}.app"));
-        fs::create_dir_all(&app).unwrap();
-        let plist_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\"><dict>\n\
-             <key>CFBundleExecutable</key><string>{name}</string>\n\
-             <key>CFBundleIdentifier</key><string>com.example.{name}</string>\n\
-             </dict></plist>\n"
-        );
-        fs::write(app.join("Info.plist"), plist_xml).unwrap();
-        fs::write(app.join(name), macho).unwrap();
-        app
-    }
-
-    #[test]
-    fn detects_swift_tx_slots_when_present_and_warns_when_absent() {
-        let td = tempfile::tempdir().unwrap();
-
-        let with_tx = synthetic_macho64_with_symbols(&[
-            "_$s12XCLoomT3Demo11ContentViewV4bodyQrvg",
-            "_$s12XCLoomT3Demo11ContentViewV4bodyQrvgTX",
-            "_main",
-        ]);
-        let app_ready = write_minimal_app(td.path(), "ReadyApp", &with_tx);
-        let ready = inspect_app_bundle_swift_tx_slots(&app_ready).unwrap();
-        assert!(ready.has_swift_tx_slots);
-        assert_eq!(ready.tx_symbol_count, 1);
-        assert_eq!(ready.swift_symbol_count, 2);
-        assert_eq!(
-            ready.sample_tx_symbol.as_deref(),
-            Some("_$s12XCLoomT3Demo11ContentViewV4bodyQrvgTX")
-        );
-
-        let without_tx =
-            synthetic_macho64_with_symbols(&["_$s12XCLoomT3Demo11ContentViewV4bodyQrvg", "_main"]);
-        let app_plain = write_minimal_app(td.path(), "PlainApp", &without_tx);
-        let plain = inspect_app_bundle_swift_tx_slots(&app_plain).unwrap();
-        assert!(!plain.has_swift_tx_slots);
-        assert_eq!(plain.tx_symbol_count, 0);
-        assert_eq!(plain.swift_symbol_count, 1);
-
-        let warning = format_missing_tx_slots_warning(&plain, true);
-        assert!(warning.contains("XCLOOM-PREVIEW-NO-TX-SLOTS"), "{warning}");
-        assert!(warning.contains("-enable-implicit-dynamic"), "{warning}");
-        assert!(warning.contains("-Wl,-interposable"), "{warning}");
-        assert!(
-            warning.contains("xcloom preview --live --repo"),
-            "{warning}"
-        );
-    }
-
-    #[test]
-    fn scans_debug_dylib_companion_for_swift_tx_slots() {
-        let td = tempfile::tempdir().unwrap();
-        let app = td.path().join("DebugDylibApp.app");
-        fs::create_dir_all(&app).unwrap();
-        let plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\"><dict>\n\
-             <key>CFBundleExecutable</key><string>DebugDylibApp</string>\n\
-             <key>CFBundleIdentifier</key><string>com.example.DebugDylibApp</string>\n\
-             </dict></plist>\n";
-        fs::write(app.join("Info.plist"), plist_xml).unwrap();
-
-        // Tiny stub executable with 0 Swift symbols that loads @rpath/DebugDylibApp.debug.dylib.
-        let mut stub_padded = vec![0u8; 0x2000];
-        stub_padded[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
-        stub_padded[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
-        stub_padded[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
-        stub_padded[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
-        stub_padded[20..24].copy_from_slice(&152u32.to_le_bytes()); // LC_SEGMENT_64 (__TEXT)
-        let c0 = 32usize;
-        stub_padded[c0..c0 + 4].copy_from_slice(&0x19u32.to_le_bytes());
-        stub_padded[c0 + 4..c0 + 8].copy_from_slice(&152u32.to_le_bytes());
-        stub_padded[c0 + 8..c0 + 14].copy_from_slice(b"__TEXT");
-        stub_padded[c0 + 32..c0 + 40].copy_from_slice(&0x2000u64.to_le_bytes());
-        stub_padded[c0 + 48..c0 + 56].copy_from_slice(&0x2000u64.to_le_bytes());
-        stub_padded[c0 + 64..c0 + 68].copy_from_slice(&1u32.to_le_bytes());
-        let s0 = c0 + 72;
-        stub_padded[s0..s0 + 6].copy_from_slice(b"__text");
-        stub_padded[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
-        stub_padded[s0 + 40..s0 + 48].copy_from_slice(&4u64.to_le_bytes());
-        stub_padded[s0 + 48..s0 + 52].copy_from_slice(&0x1000u32.to_le_bytes());
-        let stub = xcloom_core::macho::inject_lc_load_dylib(
-            &stub_padded,
-            "@rpath/DebugDylibApp.debug.dylib",
-        )
-        .unwrap();
-        fs::write(app.join("DebugDylibApp"), &stub).unwrap();
-
-        let debug_dylib = synthetic_macho64_with_symbols(&[
-            "_$s13DebugDylibApp11ContentViewV4bodyQrvg",
-            "_$s13DebugDylibApp11ContentViewV4bodyQrvgTX",
-        ]);
-        fs::write(app.join("DebugDylibApp.debug.dylib"), &debug_dylib).unwrap();
-
-        let check = inspect_app_bundle_swift_tx_slots(&app).unwrap();
-        assert!(
-            check.has_swift_tx_slots,
-            "expected TX slots from .debug.dylib companion: {check:?}"
-        );
-        assert_eq!(check.tx_symbol_count, 1);
-        assert_eq!(check.swift_symbol_count, 2);
-        assert_eq!(
-            check.sample_tx_symbol.as_deref(),
-            Some("_$s13DebugDylibApp11ContentViewV4bodyQrvgTX")
-        );
-
-        // Missing linked `.debug.dylib` companion must fail closed instead of silently reporting 0 TX slots.
-        fs::remove_file(app.join("DebugDylibApp.debug.dylib")).unwrap();
-        let err = inspect_app_bundle_swift_tx_slots(&app)
-            .expect_err("missing linked debug dylib companion must fail closed");
-        assert!(
-            matches!(
-                err.downcast_ref::<xcloom_core::macho::CodeIdentityError>(),
-                Some(xcloom_core::macho::CodeIdentityError::MissingDebugDylibCompanion(_))
-            ),
-            "expected MissingDebugDylibCompanion, got: {err:#}"
-        );
-    }
-
-    #[test]
-    fn scans_two_layer_code_dylib_for_swift_tx_slots() {
-        let td = tempfile::tempdir().unwrap();
-        let app = td.path().join("TwoLayerTxApp.app");
-        fs::create_dir_all(app.join("Frameworks")).unwrap();
-        let plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\"><dict>\n\
-             <key>CFBundleExecutable</key><string>TwoLayerTxApp</string>\n\
-             <key>CFBundleIdentifier</key><string>com.example.TwoLayerTxApp</string>\n\
-             <key>XCLoomCodeDylibRelPath</key><string>Frameworks/libXCLoomAppCode.dylib</string>\n\
-             </dict></plist>\n";
-        fs::write(app.join("Info.plist"), plist_xml).unwrap();
-        let stub = synthetic_macho64_with_symbols(&["_main"]);
-        let code_dylib = synthetic_macho64_with_symbols(&[
-            "_$s13TwoLayerTxApp11ContentViewV4bodyQrvg",
-            "_$s13TwoLayerTxApp11ContentViewV4bodyQrvgTX",
-        ]);
-        fs::write(app.join("TwoLayerTxApp"), &stub).unwrap();
-        fs::write(app.join("Frameworks/libXCLoomAppCode.dylib"), &code_dylib).unwrap();
-
-        let check = inspect_app_bundle_swift_tx_slots(&app).unwrap();
-        assert!(check.has_swift_tx_slots);
-        assert_eq!(check.tx_symbol_count, 1);
-        assert_eq!(
-            check.executable_path,
-            app.join("Frameworks/libXCLoomAppCode.dylib")
-        );
-    }
-}
+#[path = "preview_live_symbols_tests.rs"]
+mod tests;

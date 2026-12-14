@@ -3,8 +3,7 @@
 use super::ledger::{DeviceField, DeviceUiState, FieldValue, UiOrientation};
 use crate::boot::{CmdOutput, CommandRunner, SystemCommandRunner};
 use anyhow::{bail, Result};
-
-const XCRUN: &str = "/usr/bin/xcrun";
+use xcloom_core::simctl_runner::{SimctlCommand, XCRUN_BIN};
 
 /// Reads and changes device state. Production code uses [`SystemDeviceOps`]; tests use a fake.
 pub trait DeviceOps {
@@ -79,9 +78,8 @@ pub(crate) fn parse_enabled(raw: &str) -> Option<bool> {
     }
 }
 
-fn run_ok(runner: &mut dyn CommandRunner, args: &[&str]) -> Option<CmdOutput> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    runner.run(XCRUN, &args).ok()
+fn run_simctl_ok(runner: &mut dyn CommandRunner, cmd: &SimctlCommand) -> Option<CmdOutput> {
+    runner.run(XCRUN_BIN, &cmd.argv_strings()).ok()
 }
 
 fn stdout_line(out: &CmdOutput) -> Option<String> {
@@ -121,59 +119,42 @@ pub fn read_device_state_with(
     for f in fields {
         match f {
             DeviceField::Appearance => {
-                st.appearance = run_ok(runner, &["simctl", "ui", udid, "appearance"])
+                st.appearance = run_simctl_ok(runner, &SimctlCommand::ui(udid, &["appearance"]))
                     .and_then(|o| stdout_line(&o))
                     .and_then(|v| crate::ui_settings::parse_appearance(&v).ok())
                     .map(str::to_string);
             }
             DeviceField::ContentSize => {
-                st.content_size = run_ok(runner, &["simctl", "ui", udid, "content_size"])
-                    .and_then(|o| stdout_line(&o))
-                    .and_then(|v| crate::ui_settings::parse_content_size(&v).ok())
-                    .map(str::to_string);
+                st.content_size =
+                    run_simctl_ok(runner, &SimctlCommand::ui(udid, &["content_size"]))
+                        .and_then(|o| stdout_line(&o))
+                        .and_then(|v| crate::ui_settings::parse_content_size(&v).ok())
+                        .map(str::to_string);
             }
             DeviceField::IncreaseContrast => {
-                st.increase_contrast = run_ok(runner, &["simctl", "ui", udid, "increase_contrast"])
-                    .and_then(|o| stdout_line(&o))
-                    .and_then(|v| parse_enabled(&v));
+                st.increase_contrast =
+                    run_simctl_ok(runner, &SimctlCommand::ui(udid, &["increase_contrast"]))
+                        .and_then(|o| stdout_line(&o))
+                        .and_then(|v| parse_enabled(&v));
             }
             DeviceField::Locale => {
-                st.locale = run_ok(
-                    runner,
-                    &[
-                        "simctl",
-                        "spawn",
-                        udid,
-                        "defaults",
-                        "read",
-                        ".GlobalPreferences",
-                        "AppleLocale",
-                    ],
-                )
-                .and_then(|o| stdout_line(&o));
+                let mut cmd = SimctlCommand::spawn(udid, "defaults");
+                cmd.args(["read", ".GlobalPreferences", "AppleLocale"]);
+                st.locale = run_simctl_ok(runner, &cmd).and_then(|o| stdout_line(&o));
             }
             DeviceField::Clock24h => {
-                st.clock_24h = run_ok(
-                    runner,
-                    &[
-                        "simctl",
-                        "spawn",
-                        udid,
-                        "defaults",
-                        "read",
-                        ".GlobalPreferences",
-                        "AppleICUForce24HourTime",
-                    ],
-                )
-                .and_then(|o| parse_clock_24h(&o));
+                let mut cmd = SimctlCommand::spawn(udid, "defaults");
+                cmd.args(["read", ".GlobalPreferences", "AppleICUForce24HourTime"]);
+                st.clock_24h = run_simctl_ok(runner, &cmd).and_then(|o| parse_clock_24h(&o));
             }
             DeviceField::StatusBarOverridden => {
-                st.status_bar_overridden = run_ok(runner, &["simctl", "status_bar", udid, "list"])
-                    .filter(|o| o.success)
-                    .map(|o| status_bar_list_has_override(&String::from_utf8_lossy(&o.stdout)));
+                st.status_bar_overridden =
+                    run_simctl_ok(runner, &SimctlCommand::status_bar_list(udid))
+                        .filter(|o| o.success)
+                        .map(|o| status_bar_list_has_override(&String::from_utf8_lossy(&o.stdout)));
             }
             DeviceField::Orientation => {
-                st.orientation = run_ok(runner, &["simctl", "io", udid, "enumerate"])
+                st.orientation = run_simctl_ok(runner, &SimctlCommand::io_enumerate(udid))
                     .filter(|o| o.success)
                     .and_then(|o| primary_orientation(&String::from_utf8_lossy(&o.stdout)));
             }
@@ -218,9 +199,9 @@ pub(crate) fn set_clock_24h_with(
     udid: &str,
     on: bool,
 ) -> Result<()> {
-    let mut args = vec!["simctl", "spawn", udid, "defaults"];
+    let mut cmd = SimctlCommand::spawn(udid, "defaults");
     if on {
-        args.extend([
+        cmd.args([
             "write",
             ".GlobalPreferences",
             "AppleICUForce24HourTime",
@@ -228,12 +209,10 @@ pub(crate) fn set_clock_24h_with(
             "YES",
         ]);
     } else {
-        args.extend(["delete", ".GlobalPreferences", "AppleICUForce24HourTime"]);
+        cmd.args(["delete", ".GlobalPreferences", "AppleICUForce24HourTime"]);
     }
-    let out = runner.run(
-        XCRUN,
-        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-    )?;
+    let args = cmd.argv_strings();
+    let out = runner.run(XCRUN_BIN, &args)?;
     if out.success || (!on && parse_clock_24h(&out) == Some(false)) {
         return Ok(());
     }

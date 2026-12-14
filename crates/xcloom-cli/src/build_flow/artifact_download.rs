@@ -9,36 +9,13 @@ use reqwest::Client;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use xcloom_core::redact::{redact_url_query_and_fragment, redact_url_query_values};
 
 /// Maximum compressed `.app.zip` artifact size accepted by `--download-app` (512 MiB).
 pub(crate) const MAX_DOWNLOAD_APP_ZIP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DOWNLOAD_APP_ENTRIES: usize = 65_536;
 const MAX_DOWNLOAD_APP_SINGLE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DOWNLOAD_APP_UNPACK_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Remove a URL's query and fragment before interpolating it into error messages
-/// (presigned R2/S3 URLs carry SigV4 credentials in query parameters).
-fn redact_presigned_url_for_error(raw: &str) -> String {
-    match raw.find(['?', '#']) {
-        Some(i) => format!("{}?<redacted>", &raw[..i]),
-        None => raw.to_string(),
-    }
-}
-
-fn redact_query_values_for_error(text: &str, url: &str) -> String {
-    let mut out = text.to_string();
-    if let Some(q) = url.split_once('?').map(|(_, q)| q) {
-        let q = q.split('#').next().unwrap_or(q);
-        for kv in q.split('&') {
-            if let Some((_, v)) = kv.split_once('=')
-                && v.len() >= 8
-            {
-                out = out.replace(v, "<redacted>");
-            }
-        }
-    }
-    out
-}
 
 /// Validate a presigned artifact download redirect target (`Location` header).
 /// Allows ONLY `https://` URLs or loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]`
@@ -52,19 +29,19 @@ pub(crate) fn validate_presigned_download_url(loc: &str) -> Result<reqwest::Url>
     let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
         anyhow::anyhow!(
             "invalid presigned redirect URL '{}': {e}",
-            redact_presigned_url_for_error(trimmed)
+            redact_url_query_and_fragment(trimmed)
         )
     })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!(
             "refusing presigned redirect URL with embedded credentials '{}'",
-            redact_presigned_url_for_error(trimmed)
+            redact_url_query_and_fragment(trimmed)
         );
     }
     let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         bail!(
             "refusing presigned redirect URL without host '{}'",
-            redact_presigned_url_for_error(trimmed)
+            redact_url_query_and_fragment(trimmed)
         );
     };
     match parsed.scheme() {
@@ -185,7 +162,7 @@ async fn open_build_artifact_download(
         drop(first);
 
         let second = http.get(target_url).send().await.map_err(|e| {
-            let msg = redact_query_values_for_error(&e.to_string(), &raw_loc);
+            let msg = redact_url_query_values(&e.to_string(), &raw_loc);
             anyhow::anyhow!(
                 "downloading {label} for {build_id} from presigned storage failed: {msg}"
             )

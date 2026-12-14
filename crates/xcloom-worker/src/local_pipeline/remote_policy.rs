@@ -2,7 +2,6 @@
 
 use anyhow::{bail, Result};
 use serde_json::Value;
-use std::sync::Arc;
 use xcloom_asc::AscCredentials;
 
 /// Run the full XCLoom build / archive / TestFlight pipeline locally on a single Mac (zero server needed),
@@ -52,29 +51,6 @@ pub fn build_remote_inc_archive_extra_settings(
     inc_extra
 }
 
-pub fn absorb_pack_ipa_result(
-    res: Result<xcloom_pack::PackedIpaResult>,
-    asc_write_log: &Arc<std::sync::Mutex<Vec<String>>>,
-) -> Result<xcloom_pack::PackedIpaResult> {
-    match res {
-        Ok(packed) => {
-            if let Ok(mut g) = asc_write_log.lock() {
-                g.extend(packed.asc_write_calls.iter().cloned());
-            }
-            Ok(packed)
-        }
-        Err(e) => {
-            let writes = xcloom_asc::extract_asc_write_calls(&e);
-            if !writes.is_empty()
-                && let Ok(mut g) = asc_write_log.lock()
-            {
-                g.extend(writes);
-            }
-            Err(e)
-        }
-    }
-}
-
 pub struct RemoteAscPolicy {
     pub auth_flags: Vec<String>,
 }
@@ -103,7 +79,7 @@ pub fn resolve_remote_asc_policy(
     Ok(RemoteAscPolicy { auth_flags })
 }
 
-pub(crate) fn resolve_local_asc_auth_flags(
+pub fn resolve_local_asc_auth_flags(
     allow_asc_writes: bool,
     asc_creds: Option<&AscCredentials>,
 ) -> Vec<String> {

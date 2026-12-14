@@ -1349,6 +1349,24 @@ fn xcodebuild_test_keeps_simulator_signing_and_skips_macos_signing() {
 }
 
 #[test]
+fn unconfirmed_host_exit_explains_a_passed_case() {
+    let log = "Test Suite 'SampleTests.xctest' started at direct.\n\
+               Test Case '-[Invoice testCost]' passed (0.001 seconds).\n\
+               xcloom: hosted XCTest process exited early before reporting completion status (host crash or early exit)\n\
+               Test Suite 'SampleTests.xctest' failed at direct.\n";
+    let rep = parse_test_output("direct", false, log, 1.0, vec![], None);
+    assert_eq!((rep.executed, rep.passed, rep.failed), (1, 1, 0));
+    assert!(!rep.ok);
+    let doc = rep.to_json_document().unwrap();
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("before reporting completion status"),
+        "{message}"
+    );
+    assert!(!message.contains("without reporting any test result"));
+}
+
+#[test]
 fn parse_test_output_reports_runner_bootstrap_failure() {
     let raw = "Testing started\nTesting failed:\n\tSample (73889) encountered an error (Early unexpected exit, operation never finished bootstrapping)\n\n** TEST FAILED **\n";
     let rep = parse_test_output("xcodebuild", false, raw, 1.0, Vec::new(), None);

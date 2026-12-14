@@ -10,11 +10,11 @@
 use super::sync::DesiredChain;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_core::edge_tunnel::patch_chain::{BaselineUuid, PatchChainMeta};
 use xcloom_core::fs_safe::atomic_write_bytes;
+pub use xcloom_core::sha256_hex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChainRecord {
@@ -187,10 +187,6 @@ fn stored_generation(path: &Path) -> Option<u64> {
         return None;
     }
     path.file_stem()?.to_str()?.parse().ok()
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 #[cfg(test)]

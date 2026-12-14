@@ -939,9 +939,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(sha256_bytes(data))
-}
+pub use xcloom_core::sha256_hex;
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())

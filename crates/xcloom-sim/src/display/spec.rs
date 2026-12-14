@@ -248,8 +248,7 @@ fn devicetype_bundle_path(device_type_id: &str) -> Result<PathBuf> {
     if !cfg!(target_os = "macos") {
         bail!("reading simulator display specs requires macOS with xcrun simctl");
     }
-    let out = std::process::Command::new("/usr/bin/xcrun")
-        .args(["simctl", "list", "devicetypes", "-j"])
+    let out = xcloom_core::simctl_runner::SimctlCommand::list_devicetypes()
         .output()
         .context("running xcrun simctl list devicetypes -j")?;
     if !out.status.success() {

@@ -1,8 +1,16 @@
 //! SwiftPM build artifact types, CAS metadata verification, transitive interface collection, and header fingerprinting.
 
-use super::*;
+use super::{
+    fs, BTreeMap, BTreeSet, CompiledHostMacroPlugin, DirectHotTargetEntry, FullSpmGraph, Mutex,
+    Path, PathBuf, PbxSwiftPackageProductDep, ResolvedSpmTarget, ResolvedXcFrameworkSlice, Sha256,
+    SourceLanguage, SpmTargetType, StatHashCache,
+};
+use crate::spm_graph::{pbx_spm_dep_pkg_hint, DynamicSpmUnitKey};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(in crate::direct_macos) struct SpmTargetProfile {
     pub(in crate::direct_macos) name: String,
     pub(in crate::direct_macos) start_ms: u64,
@@ -50,6 +58,19 @@ pub(in crate::direct_macos) struct BuiltDirectSpmTarget {
     pub(in crate::direct_macos) dynamic_framework_bundle: Option<PathBuf>,
     pub(in crate::direct_macos) dynamic_framework_product_name: Option<String>,
     pub(in crate::direct_macos) dynamic_framework_digest: Option<[u8; 32]>,
+    /// `true` when this dynamic SwiftPM framework is reachable ONLY transitively behind another
+    /// dynamic SwiftPM framework (not a direct product dependency of this consumer or of a static
+    /// SwiftPM target reached outside any dynamic framework). Still embedded in `Frameworks/` and
+    /// kept on `-F`, but not passed as `-framework <Name>` to the linker (matching Xcode 27.2).
+    pub(in crate::direct_macos) dynamic_framework_transitive_only: bool,
+    /// `true` when this framework was automatically promoted from an `.automatic` product or
+    /// internal library module to resolve a same-process diamond (never embedded into `.appex`).
+    pub(in crate::direct_macos) dynamic_framework_is_promoted: bool,
+    /// For promoted internal library modules (`DynamicSpmUnitKey::Module`), parent directory
+    /// containing `<ModuleName>.framework/Modules/<ModuleName>.swiftmodule/<triple>.swiftmodule`
+    /// so Swift consumers discover it via `-F` and emit `LC_LINKER_OPTION: -framework <ModuleName>`
+    /// identically to Xcode 27.2.
+    pub(in crate::direct_macos) compile_framework_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,12 +98,15 @@ pub(in crate::direct_macos) struct PrecompiledPbxTarget {
     pub(in crate::direct_macos) module_cache_buckets_built: Option<usize>,
 }
 
-/// A linked dynamic SwiftPM library product (`PackageFrameworks/<ProductName>.framework`),
-/// stored on [`CompiledSpmGraphOut::dynamic_frameworks`] rather than mutating member
+/// A linked dynamic SwiftPM library product or promoted automatic product/module
+/// (`PackageFrameworks/<FrameworkName>.framework`), stored on
+/// [`CompiledSpmGraphOut::dynamic_frameworks`] rather than mutating member
 /// [`BuiltDirectSpmTarget`]s globally so static/test consumers of the same target remain static.
 #[derive(Debug, Clone)]
 pub(in crate::direct_macos) struct BuiltDynamicSpmFramework {
     pub(in crate::direct_macos) product_name: String,
+    pub(in crate::direct_macos) framework_name: String,
+    pub(in crate::direct_macos) is_promoted: bool,
     pub(in crate::direct_macos) bundle_dir: PathBuf,
     pub(in crate::direct_macos) digest: [u8; 32],
     pub(in crate::direct_macos) member_keys: Vec<String>,
@@ -90,7 +114,7 @@ pub(in crate::direct_macos) struct BuiltDynamicSpmFramework {
     /// (e.g. a same-package target dep `Feature -> "Core"`), used to detect conflicting consumers
     /// that link both this framework and an active dynamic product owning one of these targets.
     pub(in crate::direct_macos) included_static_keys: Vec<String>,
-    pub(in crate::direct_macos) dep_dynamic_prods: Vec<(String, String)>,
+    pub(in crate::direct_macos) dep_dynamic_units: Vec<DynamicSpmUnitKey>,
 }
 
 #[derive(Default)]
@@ -98,7 +122,7 @@ pub(in crate::direct_macos) struct CompiledSpmGraphOut {
     pub(in crate::direct_macos) graph: FullSpmGraph,
     pub(in crate::direct_macos) built_targets: BTreeMap<String, BuiltDirectSpmTarget>,
     pub(in crate::direct_macos) dynamic_frameworks:
-        BTreeMap<(String, String), BuiltDynamicSpmFramework>,
+        BTreeMap<DynamicSpmUnitKey, BuiltDynamicSpmFramework>,
     pub(in crate::direct_macos) precompiled_pbx: BTreeMap<String, PrecompiledPbxTarget>,
     pub(in crate::direct_macos) trace_spans: Vec<xcloom_core::trace::BuildTraceSpan>,
     /// Microsecond wall-clock intervals relative to Phase-2 origin for non-overlapping
@@ -106,41 +130,51 @@ pub(in crate::direct_macos) struct CompiledSpmGraphOut {
     pub(in crate::direct_macos) phase2_intervals: Vec<super::super::phase_timing::WallInterval>,
 }
 
+fn target_all_product_deps<'a>(
+    graph: &'a FullSpmGraph,
+    tk: &str,
+) -> impl Iterator<Item = &'a (String, String)> {
+    graph
+        .target_product_deps
+        .get(tk)
+        .into_iter()
+        .flatten()
+        .chain(
+            graph
+                .target_dynamic_product_deps
+                .get(tk)
+                .into_iter()
+                .flatten(),
+        )
+}
+
 pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
     requested: &[PbxSwiftPackageProductDep],
     compiled: &CompiledSpmGraphOut,
 ) -> Result<Vec<BuiltDirectSpmTarget>> {
-    use crate::spm_graph::SpmProductKind;
-
     struct ResolvedRoot {
         product_name: String,
-        dyn_pid: Option<(String, String)>,
+        dyn_unit: Option<DynamicSpmUnitKey>,
         target_keys: Vec<String>,
     }
     let mut resolved_roots: Vec<ResolvedRoot> = Vec::new();
     for req in requested {
-        let pkg_hint = req
-            .package_identity
-            .as_deref()
-            .or_else(|| {
-                req.package_dir
-                    .as_ref()
-                    .and_then(|d| d.file_name())
-                    .and_then(|s| s.to_str())
-            })
-            .or(req.remote_url.as_deref())
-            .map(normalize_spm_identity);
+        let pkg_hint = pbx_spm_dep_pkg_hint(req);
         if let Some(prod) = compiled
             .graph
             .resolve_product(&req.product_name, pkg_hint.as_deref())
         {
-            let pid = (prod.package_identity.clone(), prod.name.clone());
-            let dyn_pid = (prod.kind == SpmProductKind::Dynamic
-                && compiled.dynamic_frameworks.contains_key(&pid))
-            .then_some(pid);
+            let uid = DynamicSpmUnitKey::Product(
+                prod.package_identity.to_ascii_lowercase(),
+                prod.name.clone(),
+            );
+            let dyn_unit = compiled
+                .dynamic_frameworks
+                .contains_key(&uid)
+                .then_some(uid);
             resolved_roots.push(ResolvedRoot {
                 product_name: prod.name.clone(),
-                dyn_pid,
+                dyn_unit,
                 target_keys: prod.target_keys.clone(),
             });
         } else if let Some(tkeys) = compiled
@@ -149,43 +183,47 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
         {
             resolved_roots.push(ResolvedRoot {
                 product_name: req.product_name.clone(),
-                dyn_pid: None,
+                dyn_unit: None,
                 target_keys: tkeys.to_vec(),
             });
         }
     }
 
-    // Pass 1 (order-independent): discover the complete transitive dynamic product closure for
-    // this consumer, including both `target_dynamic_product_deps` and same-package
-    // `BuiltDynamicSpmFramework::dep_dynamic_prods`, attaching every member before Pass 2.
-    let mut active_dyn_prods: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut dyn_queue: Vec<(String, String)> = Vec::new();
+    // Pass 1 (order-independent): discover the complete transitive dynamic unit closure for this
+    // consumer (explicit `type: .dynamic` products, promoted `.automatic` products, and promoted
+    // internal library modules), attaching every member before Pass 2.
+    let mut active_dyn_units: BTreeSet<DynamicSpmUnitKey> = BTreeSet::new();
+    let mut dyn_queue: Vec<DynamicSpmUnitKey> = Vec::new();
     let mut attached_dyn_fw: BTreeMap<String, BuiltDynamicSpmFramework> = BTreeMap::new();
+    let mut attached_dyn_unit: BTreeMap<String, DynamicSpmUnitKey> = BTreeMap::new();
     let mut scan_seen: BTreeSet<String> = BTreeSet::new();
     let mut scan_stack: Vec<String> = Vec::new();
 
     for root in &resolved_roots {
-        if let Some(pid) = &root.dyn_pid
-            && active_dyn_prods.insert(pid.clone())
+        if let Some(uid) = &root.dyn_unit
+            && active_dyn_units.insert(uid.clone())
         {
-            dyn_queue.push(pid.clone());
+            dyn_queue.push(uid.clone());
         }
         scan_stack.extend(root.target_keys.iter().cloned());
     }
     while !dyn_queue.is_empty() || !scan_stack.is_empty() {
-        while let Some(pid) = dyn_queue.pop() {
-            if let Some(fw) = compiled.dynamic_frameworks.get(&pid) {
+        while let Some(uid) = dyn_queue.pop() {
+            if let Some(fw) = compiled.dynamic_frameworks.get(&uid) {
                 for mk in &fw.member_keys {
                     attached_dyn_fw
                         .entry(mk.clone())
                         .or_insert_with(|| fw.clone());
+                    attached_dyn_unit
+                        .entry(mk.clone())
+                        .or_insert_with(|| uid.clone());
                     scan_stack.push(mk.clone());
                 }
-                for dep_pid in &fw.dep_dynamic_prods {
-                    if compiled.dynamic_frameworks.contains_key(dep_pid)
-                        && active_dyn_prods.insert(dep_pid.clone())
+                for dep_uid in &fw.dep_dynamic_units {
+                    if compiled.dynamic_frameworks.contains_key(dep_uid)
+                        && active_dyn_units.insert(dep_uid.clone())
                     {
-                        dyn_queue.push(dep_pid.clone());
+                        dyn_queue.push(dep_uid.clone());
                     }
                 }
             }
@@ -194,13 +232,19 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
             if !scan_seen.insert(tk.clone()) {
                 continue;
             }
-            if let Some(dp_list) = compiled.graph.target_dynamic_product_deps.get(&tk) {
-                for dp_id in dp_list {
-                    if compiled.dynamic_frameworks.contains_key(dp_id)
-                        && active_dyn_prods.insert(dp_id.clone())
-                    {
-                        dyn_queue.push(dp_id.clone());
-                    }
+            let mod_uid = DynamicSpmUnitKey::Module(tk.clone());
+            if compiled.dynamic_frameworks.contains_key(&mod_uid)
+                && active_dyn_units.insert(mod_uid.clone())
+            {
+                dyn_queue.push(mod_uid);
+            }
+            for (dp_pkg, dp_name) in target_all_product_deps(&compiled.graph, &tk) {
+                let dp_uid =
+                    DynamicSpmUnitKey::Product(dp_pkg.to_ascii_lowercase(), dp_name.clone());
+                if compiled.dynamic_frameworks.contains_key(&dp_uid)
+                    && active_dyn_units.insert(dp_uid.clone())
+                {
+                    dyn_queue.push(dp_uid);
                 }
             }
             if let Some(spec) = compiled.graph.targets.get(&tk) {
@@ -211,12 +255,14 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
 
     // Fail closed (matching real Xcode 27.2) when the same consumer both statically includes a
     // target `T` (either inside a dynamic product's same-package static closure or via a
-    // non-dynamic root) AND links an active dynamic product owning `T`.
-    for pid in &active_dyn_prods {
-        if let Some(fw) = compiled.dynamic_frameworks.get(pid) {
+    // non-dynamic root) AND links an active dynamic product owning `T` (excluding promoted
+    // internal modules, which are intentional dynamic boundaries).
+    for uid in &active_dyn_units {
+        if let Some(fw) = compiled.dynamic_frameworks.get(uid) {
             for sk in &fw.included_static_keys {
-                if let Some(owner_fw) = attached_dyn_fw.get(sk)
-                    && owner_fw.product_name != fw.product_name
+                if let Some(owner_uid) = attached_dyn_unit.get(sk)
+                    && owner_uid != uid
+                    && let Some(owner_fw) = attached_dyn_fw.get(sk)
                 {
                     return Err(anyhow::Error::new(
                         crate::unsupported::DirectUnsupportedError::plain(format!(
@@ -229,7 +275,7 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
         }
     }
     for root in &resolved_roots {
-        if root.dyn_pid.is_some() {
+        if root.dyn_unit.is_some() {
             continue;
         }
         let mut seen_static: BTreeSet<&str> = BTreeSet::new();
@@ -238,20 +284,25 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
             if !seen_static.insert(tk) {
                 continue;
             }
-            if let Some(owner_fw) = attached_dyn_fw.get(tk) {
-                return Err(anyhow::Error::new(
-                    crate::unsupported::DirectUnsupportedError::plain(format!(
-                        "SwiftPM target '{}' is linked statically via '{}' and also linked dynamically via product '{}' in the same consumer",
-                        tk, root.product_name, owner_fw.product_name
-                    )),
-                ));
+            if let Some(owner_uid) = attached_dyn_unit.get(tk) {
+                if matches!(owner_uid, DynamicSpmUnitKey::Module(_)) {
+                    continue;
+                }
+                if let Some(owner_fw) = attached_dyn_fw.get(tk) {
+                    return Err(anyhow::Error::new(
+                        crate::unsupported::DirectUnsupportedError::plain(format!(
+                            "SwiftPM target '{}' is linked statically via '{}' and also linked dynamically via product '{}' in the same consumer",
+                            tk, root.product_name, owner_fw.product_name
+                        )),
+                    ));
+                }
             }
             let mut dyn_dep_members: BTreeSet<&str> = BTreeSet::new();
-            if let Some(dp_list) = compiled.graph.target_dynamic_product_deps.get(tk) {
-                for dp_id in dp_list {
-                    if let Some(dfw) = compiled.dynamic_frameworks.get(dp_id) {
-                        dyn_dep_members.extend(dfw.member_keys.iter().map(String::as_str));
-                    }
+            for (dp_pkg, dp_name) in target_all_product_deps(&compiled.graph, tk) {
+                let dp_uid =
+                    DynamicSpmUnitKey::Product(dp_pkg.to_ascii_lowercase(), dp_name.clone());
+                if let Some(dfw) = compiled.dynamic_frameworks.get(&dp_uid) {
+                    dyn_dep_members.extend(dfw.member_keys.iter().map(String::as_str));
                 }
             }
             if let Some(spec) = compiled.graph.targets.get(tk) {
@@ -284,8 +335,8 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
             return;
         }
         if let Some(fw) = st.attached_dyn_fw.get(key) {
-            for dep_pid in &fw.dep_dynamic_prods {
-                if let Some(dep_fw) = st.compiled.dynamic_frameworks.get(dep_pid) {
+            for dep_uid in &fw.dep_dynamic_units {
+                if let Some(dep_fw) = st.compiled.dynamic_frameworks.get(dep_uid) {
                     for mk in &dep_fw.member_keys {
                         visit(mk, true, st);
                     }
@@ -314,10 +365,38 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
             visit(tk, false, &mut st);
         }
     }
-    for pid in &active_dyn_prods {
-        if let Some(fw) = compiled.dynamic_frameworks.get(pid) {
+    for uid in &active_dyn_units {
+        if let Some(fw) = compiled.dynamic_frameworks.get(uid) {
             for mk in &fw.member_keys {
                 visit(mk, true, &mut st);
+            }
+        }
+    }
+    let mut direct_link_dyn_units: BTreeSet<DynamicSpmUnitKey> = BTreeSet::new();
+    for root in &resolved_roots {
+        if let Some(uid) = &root.dyn_unit {
+            direct_link_dyn_units.insert(uid.clone());
+        }
+        for tk in &root.target_keys {
+            let mod_uid = DynamicSpmUnitKey::Module(tk.clone());
+            if compiled.dynamic_frameworks.contains_key(&mod_uid) {
+                direct_link_dyn_units.insert(mod_uid);
+            }
+        }
+    }
+    for tk in &st.reached_outside_dynamic {
+        for (dp_pkg, dp_name) in target_all_product_deps(&compiled.graph, tk) {
+            let dp_uid = DynamicSpmUnitKey::Product(dp_pkg.to_ascii_lowercase(), dp_name.clone());
+            if compiled.dynamic_frameworks.contains_key(&dp_uid) {
+                direct_link_dyn_units.insert(dp_uid);
+            }
+        }
+        if let Some(spec) = compiled.graph.targets.get(tk) {
+            for dk in &spec.dependency_keys {
+                let mod_uid = DynamicSpmUnitKey::Module(dk.clone());
+                if compiled.dynamic_frameworks.contains_key(&mod_uid) {
+                    direct_link_dyn_units.insert(mod_uid);
+                }
             }
         }
     }
@@ -330,6 +409,10 @@ pub(in crate::direct_macos) fn resolve_direct_spm_artifacts(
                 art.dynamic_framework_bundle = Some(fw.bundle_dir.clone());
                 art.dynamic_framework_product_name = Some(fw.product_name.clone());
                 art.dynamic_framework_digest = Some(fw.digest);
+                art.dynamic_framework_transitive_only = attached_dyn_unit
+                    .get(&k)
+                    .is_some_and(|uid| !direct_link_dyn_units.contains(uid));
+                art.dynamic_framework_is_promoted = fw.is_promoted;
                 art.archive_path = None;
                 art.archive_digest = None;
                 // Static XCFrameworks inside a dynamic SPM product are already linked into the
@@ -397,17 +480,7 @@ pub(in crate::direct_macos) fn resolve_direct_spm_compile_only_artifacts(
         }
     }
     for req in requested {
-        let pkg_hint = req
-            .package_identity
-            .as_deref()
-            .or_else(|| {
-                req.package_dir
-                    .as_ref()
-                    .and_then(|d| d.file_name())
-                    .and_then(|s| s.to_str())
-            })
-            .or(req.remote_url.as_deref())
-            .map(normalize_spm_identity);
+        let pkg_hint = pbx_spm_dep_pkg_hint(req);
         if let Some(tkeys) = compiled
             .graph
             .resolve_product_targets(&req.product_name, pkg_hint.as_deref())
@@ -465,6 +538,7 @@ pub(in crate::direct_macos) struct SpmInterfaceInfo {
     pub(in crate::direct_macos) linker_frameworks: Vec<String>,
     pub(in crate::direct_macos) linker_libraries: Vec<String>,
     pub(in crate::direct_macos) has_cxx: bool,
+    pub(in crate::direct_macos) compile_framework_dir: Option<PathBuf>,
 }
 
 pub(in crate::direct_macos) struct SpmDepInterfaces {
@@ -740,5 +814,8 @@ pub(in crate::direct_macos) fn spm_artifact_from_dir(
         dynamic_framework_bundle: None,
         dynamic_framework_product_name: None,
         dynamic_framework_digest: None,
+        dynamic_framework_transitive_only: false,
+        dynamic_framework_is_promoted: false,
+        compile_framework_dir: None,
     })
 }

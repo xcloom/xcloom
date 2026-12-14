@@ -174,24 +174,41 @@ fn settings_that_reach_an_option_through_its_default_are_reported() {
         "{:?}",
         unmodeled_settings_for_platform(&asset_ok, ApplePlatform::IosSimulator)
     );
-    // Platform-aware COMPRESS_PNG_FILES default: macOS defaults to NO (matching
-    // MacOSX.platform/Info.plist and build_actool_compile_args omitting `--compress-pngs`), while
-    // iOS/embedded platforms default to YES.
+    // `COMPRESS_PNG_FILES` and `ASSETCATALOG_COMPILER_COMPRESS_PNGS` are modeled across both
+    // `actool` (`--compress-pngs`) and loose PNG copying (`CopyPNGFile.xcspec` / `copypng`) on all
+    // platforms, while invalid or unresolved values still fail closed via `platform_inputs`.
     let png_no = target(&[("COMPRESS_PNG_FILES", "NO")]);
-    let png_yes = target(&[("COMPRESS_PNG_FILES", "YES")]);
+    let mut png_yes = target(&[("COMPRESS_PNG_FILES", "YES")]);
+    png_yes.product_type = "com.apple.product-type.application".into();
     assert!(unmodeled_settings_for_platform(&png_no, ApplePlatform::MacOs).is_empty());
-    assert_eq!(
-        unmodeled_settings_for_platform(&png_yes, ApplePlatform::MacOs),
-        vec![("COMPRESS_PNG_FILES".to_string(), "YES".to_string())]
-    );
+    assert!(unmodeled_settings_for_platform(&png_yes, ApplePlatform::MacOs).is_empty());
     assert!(unmodeled_settings_for_platform(&png_yes, ApplePlatform::Ios).is_empty());
-    assert_eq!(
-        unmodeled_settings_for_platform(&png_no, ApplePlatform::Ios),
-        vec![("COMPRESS_PNG_FILES".to_string(), "NO".to_string())]
+    assert!(unmodeled_settings_for_platform(&png_no, ApplePlatform::Ios).is_empty());
+    assert!(platform_inputs([&png_no], ApplePlatform::IosSimulator).is_empty());
+    assert!(platform_inputs([&png_yes], ApplePlatform::MacOs).is_empty());
+    let png_bad = target(&[("COMPRESS_PNG_FILES", "$(CUSTOM_COMPRESS_PNG)")]);
+    assert!(
+        platform_inputs([&png_bad], ApplePlatform::IosSimulator)
+            .iter()
+            .any(|u| u.category == "unmodeled-setting"
+                && u.item.contains("$(CUSTOM_COMPRESS_PNG)")),
+        "unresolved COMPRESS_PNG_FILES must fail closed via platform_inputs"
     );
     let asset_t = target(&[
         ("ASSETCATALOG_OTHER_FLAGS", "--enable-on-demand-resources"),
         ("ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT", "YES"),
+        (
+            "ASSETCATALOG_COMPILER_TARGET_STICKERS_ICON_ROLE",
+            "extension",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_STICKER_PACK_IDENTIFIER_PREFIX",
+            "com.example.sticker-pack.",
+        ),
+        (
+            "ASSETCATALOG_COMPILER_STICKER_PACK_STRINGS",
+            "Stickers.strings",
+        ),
         ("COMPRESS_PNG_FILES", "NO"),
         ("MTLLINKER_FLAGS", "-N"),
     ]);
@@ -202,10 +219,9 @@ fn settings_that_reach_an_option_through_its_default_are_reported() {
         asset_unmodeled,
         vec![
             (
-                "ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT".to_string(),
-                "YES".to_string()
+                "ASSETCATALOG_COMPILER_STICKER_PACK_STRINGS".to_string(),
+                "Stickers.strings".to_string()
             ),
-            ("COMPRESS_PNG_FILES".to_string(), "NO".to_string()),
             ("MTLLINKER_FLAGS".to_string(), "-N".to_string()),
         ]
     );
@@ -477,6 +493,147 @@ fn structural_shapes_the_engine_does_not_lay_out_fall_back() {
 }
 
 #[test]
+fn simulator_signature_keys_require_the_whole_build_even_on_an_extension() {
+    use crate::direct_macos::hybrid_delegate::plan_hybrid_delegation;
+    use crate::unsupported::enforce_supported_inputs;
+
+    let mut host = target(&[]);
+    host.product_type = "com.apple.product-type.application".into();
+    let mut ext = target(&[]);
+    ext.product_type = "com.apple.product-type.app-extension".into();
+    ext.name = "Widget".into();
+    ext.id = "T2".into();
+    let category = "simulator-signature-entitlement";
+    let dir = tempfile::tempdir().unwrap();
+    ext.code_sign_entitlements = Some(dir.path().join("$(inherit)Widget.entitlements"));
+    let unresolved = platform_inputs([&ext], ApplePlatform::IosSimulator);
+    assert!(unresolved.iter().any(|i| i.category == category
+        && i.item == "unresolved build setting in CODE_SIGN_ENTITLEMENTS"));
+    ext.code_sign_entitlements = Some(dir.path().join("Widget.entitlements"));
+    let missing = platform_inputs([&ext], ApplePlatform::IosSimulator);
+    assert!(missing
+        .iter()
+        .any(|i| i.category == category && i.item.contains("missing")));
+    // A generated path with inline XcodeGen properties already has its content.
+    for (key, enabled, expected) in [
+        ("com.apple.security.hardened-process", true, true),
+        (
+            "com.apple.security.hardened-process.checked-allocations",
+            false,
+            true,
+        ),
+        ("com.apple.security.hardened-process.dyld-ro", true, false),
+        ("com.apple.security.app-sandbox", true, false),
+    ] {
+        let mut dict = plist::Dictionary::new();
+        dict.insert(key.into(), plist::Value::Boolean(enabled));
+        ext.inline_entitlements = Some(dict);
+        let issues = platform_inputs([&ext], ApplePlatform::IosSimulator);
+        let relevant: Vec<_> = issues
+            .into_iter()
+            .filter(|u| u.category == category)
+            .collect();
+        assert_eq!(relevant.len(), usize::from(expected), "{key}");
+        assert!(!platform_inputs([&ext], ApplePlatform::Ios)
+            .iter()
+            .any(|u| u.category == category));
+        if expected {
+            assert_eq!(relevant[0].item, key);
+            assert_eq!(relevant[0].target.as_deref(), Some("Widget"));
+            let plan = plan_hybrid_delegation(&[&host], &[&ext, &host], relevant, true);
+            assert!(plan.delegated_ids.is_empty());
+            assert!(
+                enforce_supported_inputs(&plan.remaining, &[category.to_owned()].into()).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn simulator_signature_keys_are_flagged_during_preflight_for_watch_targets() {
+    use crate::direct_macos::hybrid_delegate::plan_hybrid_delegation;
+    use crate::unsupported::enforce_supported_inputs;
+
+    let category = "simulator-signature-entitlement";
+    let mut host = target(&[]);
+    host.product_type = "com.apple.product-type.application".into();
+
+    // WatchApp2, single-target watchOS Application, and watchOS appex all link through
+    // `resolve_simulator_embedded_entitlements` when `platform == IosSimulator` and must be
+    // flagged during preflight BEFORE watch checks.
+    for (name, product_type, sdkroot) in [
+        (
+            "CompanionWatch",
+            "com.apple.product-type.application.watchapp2",
+            None,
+        ),
+        (
+            "SingleWatchApp",
+            "com.apple.product-type.application",
+            Some("watchos"),
+        ),
+        (
+            "WatchWidgetExt",
+            "com.apple.product-type.app-extension",
+            Some("watchos"),
+        ),
+    ] {
+        let mut wt = match sdkroot {
+            Some(sdk) => target(&[("SDKROOT", sdk)]),
+            None => target(&[]),
+        };
+        wt.id = format!("T_{name}");
+        wt.name = name.into();
+        wt.product_type = product_type.into();
+
+        // 1. Unexpandable `CODE_SIGN_ENTITLEMENTS` path on IosSimulator -> flagged.
+        let dir = tempfile::tempdir().unwrap();
+        wt.code_sign_entitlements = Some(dir.path().join("$(UNSET)/Watch.entitlements"));
+        let unresolved = platform_inputs([&wt], ApplePlatform::IosSimulator);
+        assert!(
+            unresolved.iter().any(|u| u.category == category
+                && u.target.as_deref() == Some(name)
+                && u.item == "unresolved build setting in CODE_SIGN_ENTITLEMENTS"),
+            "{name}: expected unresolved simulator entitlement issue on IosSimulator, got {unresolved:?}"
+        );
+
+        // 2. Explicit `com.apple.security.hardened-process` inline entitlement -> flagged on
+        //    IosSimulator (and non-delegatable), but NOT flagged on device builds (`Ios`/`WatchOs`).
+        wt.code_sign_entitlements = None;
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "com.apple.security.hardened-process".into(),
+            plist::Value::Boolean(true),
+        );
+        wt.inline_entitlements = Some(dict);
+
+        let sim_issues = platform_inputs([&wt], ApplePlatform::IosSimulator);
+        let sim_ent_issues: Vec<_> = sim_issues
+            .into_iter()
+            .filter(|u| u.category == category)
+            .collect();
+        assert_eq!(sim_ent_issues.len(), 1, "{name}: {sim_ent_issues:?}");
+        assert_eq!(
+            sim_ent_issues[0].item,
+            "com.apple.security.hardened-process"
+        );
+        assert_eq!(sim_ent_issues[0].target.as_deref(), Some(name));
+        let plan = plan_hybrid_delegation(&[&host], &[&wt, &host], sim_ent_issues, true);
+        assert!(plan.delegated_ids.is_empty());
+        assert!(enforce_supported_inputs(&plan.remaining, &[category.to_owned()].into()).is_err());
+
+        for dev_plat in [ApplePlatform::Ios, ApplePlatform::WatchOs] {
+            assert!(
+                !platform_inputs([&wt], dev_plat)
+                    .iter()
+                    .any(|u| u.category == category),
+                "{name}: device platform {dev_plat:?} must not emit {category}"
+            );
+        }
+    }
+}
+
+#[test]
 fn product_settings_outside_the_tool_specs_are_checked_where_they_apply() {
     use ApplePlatform::{Ios, IosSimulator, MacOs};
     let mut app = target(&[
@@ -683,11 +840,10 @@ fn write_extensionkit_copy_files_fixture(
 
 #[test]
 fn extensionkit_wrapper_copy_files_accepted_and_maps_to_extensions_subdir() {
-    use crate::direct_macos::{
-        preflight_direct_macos_eligibility, resolve_appex_embed_subdir_for_platform,
-        DirectAutoPreflight,
+    use crate::direct_macos::{preflight_direct_macos_eligibility, DirectAutoPreflight};
+    use crate::pbxproj_build::{
+        resolve_appex_embed_subdir_for_platform, AppexEmbedSubdir, LinuxProjectKind, PbxProject,
     };
-    use crate::pbxproj_build::{AppexEmbedSubdir, LinuxProjectKind, PbxProject};
 
     let td = tempfile::tempdir().unwrap();
     for (case, dep_ptype, dst_path) in [
@@ -849,11 +1005,10 @@ fn extensionkit_wrapper_copy_files_rejects_traversal_arbitrary_paths_and_non_app
 
 #[test]
 fn macos_rejects_wrapper_spec1_extensions_and_accepts_spec16_extensions_folder_path() {
-    use crate::direct_macos::{
-        preflight_direct_macos_eligibility, resolve_appex_embed_subdir_for_platform,
-        DirectAutoPreflight,
+    use crate::direct_macos::{preflight_direct_macos_eligibility, DirectAutoPreflight};
+    use crate::pbxproj_build::{
+        resolve_appex_embed_subdir_for_platform, AppexEmbedSubdir, PbxProject,
     };
-    use crate::pbxproj_build::{AppexEmbedSubdir, PbxProject};
     use std::fs;
 
     let td = tempfile::tempdir().unwrap();
@@ -1049,12 +1204,10 @@ fn conflicting_copy_files_embed_destinations_for_same_appex_fall_back() {
 
 #[test]
 fn xcworkspace_cross_project_extensionkit_remaps_dep_embed_subdirs_and_detects_conflicts() {
-    use crate::direct_macos::{
-        preflight_direct_macos_eligibility, resolve_appex_embed_subdir_for_platform,
-        DirectAutoPreflight,
-    };
+    use crate::direct_macos::{preflight_direct_macos_eligibility, DirectAutoPreflight};
     use crate::pbxproj_build::{
-        parse_xcworkspace_project_for_platform, AppexEmbedSubdir, LinuxProjectKind,
+        parse_xcworkspace_project_for_platform, resolve_appex_embed_subdir_for_platform,
+        AppexEmbedSubdir, LinuxProjectKind,
     };
     use std::fs;
 

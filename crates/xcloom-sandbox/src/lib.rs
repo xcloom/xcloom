@@ -1,3 +1,10 @@
+//! Deterministic virtual peripherals, network chaos proxy, and multi-surface boards.
+//!
+//! Owns mock camera/audio/location/StoreKit injection dylibs, fault-injecting HTTP
+//! proxy, and multi-surface scenario board composition.
+//! Does not own simulator boot/leasing or code signing.
+//! Depends on `xcloom-core`.
+
 pub mod chaos_proxy;
 pub mod multi_surface;
 pub mod virtual_peripherals;

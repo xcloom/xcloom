@@ -10,6 +10,9 @@ use super::app_build::is_module_cache_cold;
 use super::app_bundle::{
     assemble_and_sign_app_bundle, AppBundleAssembleSpec, CompiledMainAppObjects,
 };
+use super::bundle::BundleIncrementalState;
+use super::link::BuiltDirectTarget;
+use super::non_app::TargetCompileInputs;
 use super::pcm_seed::{
     bake_prebaked_sdk_pcm_cache, canonicalize_module_cache_path, golden_bake_app_imports,
     resolve_build_module_cache_dir, resolve_shared_module_cache_dir,
@@ -17,6 +20,7 @@ use super::pcm_seed::{
     PrebakedPcmManifest, PrebakedPcmSeedOutcome, PrebakedPcmSpec,
     PREBAKED_PCM_MANIFEST_SCHEMA_VERSION,
 };
+use super::perfile_cas::DepPathNormalizer;
 use super::resources::{
     compute_xcstrings_symbols_cache_key, compute_xcstrings_symbols_cache_key_with_stat_cache,
     generate_dsym_cached, lipo_universal_cached, DsymJob,
@@ -25,6 +29,9 @@ use super::spm_target::{
     compute_spm_perfile_target_env_key, compute_spm_target_cache_key,
     spm_target_uses_testing_frameworks, SpmPerFileEnvKeyInputs, SpmTargetKeyInputs,
 };
+#[cfg(all(target_os = "macos", feature = "oracle-tests"))]
+use super::toolchain::frontend_sdk_canon_args;
+use super::toolchain::SpmBuildTuning;
 use super::*;
 use crate::pbxproj_build::{
     display_rel, PbxProject, PbxResourceItem, PbxSourceFile, ResolvedPbxTarget, SourceLanguage,
@@ -1022,6 +1029,7 @@ exit 0
         has_recompiled_abi_pruned_dep: false,
         target_spm_deps: Vec::new(),
         transitive_dep_spm_deps: Vec::new(),
+        appex_promoted_spm_deps: Vec::new(),
         resolved_xcframeworks: Vec::new(),
         target_macro_plugins: Vec::new(),
         extra_c_defs: Vec::new(),
@@ -1216,23 +1224,18 @@ fn resources_and_spm_target_hotpaths_reuse_stat_cache_without_rereads() {
     )
     .unwrap();
     assert_eq!(k_uncached, k_cached1);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&xcstrings, fs::Permissions::from_mode(0o000)).unwrap();
-        let k_cached2 = compute_xcstrings_symbols_cache_key_with_stat_cache(
-            &xcstrings,
-            &src_root,
-            "16C5032a",
-            true,
-            Some(&sc),
-        );
-        fs::set_permissions(&xcstrings, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            k_cached2.expect("repeat xcstrings-symbols key must hit StatHashCache"),
-            k_cached1
-        );
-    }
+    // Permission changes invalidate a local stamp. Count reads without mutating the input.
+    assert_eq!(sc.read_count(&xcstrings), 1);
+    let k_cached2 = compute_xcstrings_symbols_cache_key_with_stat_cache(
+        &xcstrings,
+        &src_root,
+        "16C5032a",
+        true,
+        Some(&sc),
+    )
+    .unwrap();
+    assert_eq!(k_cached2, k_cached1);
+    assert_eq!(sc.read_count(&xcstrings), 1);
 
     // 2. `generate_dsym_cached` + `lipo_universal_cached` hash Mach-O inputs via StatHashCache.
     let macho = td.path().join("AppBin");
@@ -1284,17 +1287,10 @@ exit 0
     generate_dsym_cached(&job, &prod_dir, &ctx).unwrap();
     let lipo_out = td.path().join("lipo_out");
     let (lipo_k1, _) = lipo_universal_cached(&[("arm64", &macho)], &lipo_out, &ctx).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Strip read permission on `macho`: repeat dSYM CAS lookup must hash via StatHashCache
-        // without opening `macho` again!
-        fs::set_permissions(&macho, fs::Permissions::from_mode(0o000)).unwrap();
-        let dsym_res = generate_dsym_cached(&job, &prod_dir, &ctx);
-        fs::set_permissions(&macho, fs::Permissions::from_mode(0o644)).unwrap();
-        dsym_res
-            .expect("repeat generate_dsym_cached must hit StatHashCache without re-reading Mach-O");
-    }
+    assert_eq!(sc.read_count(&macho), 1);
+    generate_dsym_cached(&job, &prod_dir, &ctx).unwrap();
+    assert_eq!(sc.read_count(&macho), 1);
+
     assert!(!lipo_k1.is_empty());
 
     // 3. `spm_target_uses_testing_frameworks` populates StatHashCache in-session AND
@@ -1387,26 +1383,80 @@ exit 0
         plugin_generated_swift: &[],
         has_declared_resources: false,
     };
-    // Because `spm_target_uses_testing_frameworks` already hashed every source file into `spm_sc`,
-    // stripping read permissions from all Swift sources proves `compute_spm_target_cache_key`
-    // performs ZERO redundant disk reads for sources!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for sf in &spm_spec.sources {
-            fs::set_permissions(&sf.path, fs::Permissions::from_mode(0o000)).unwrap();
+    for sf in &spm_spec.sources {
+        assert_eq!(spm_sc.read_count(&sf.path), 1);
+    }
+    let (k1, _) = compute_spm_target_cache_key(&key_inputs, None, &spm_sc, &hdr_cache).unwrap();
+    let fresh_sc = StatHashCache::in_memory();
+    let (k2, _) = compute_spm_target_cache_key(&key_inputs, None, &fresh_sc, &hdr_cache).unwrap();
+    assert_eq!(k1, k2, "parallel Rayon SPM key must be deterministic");
+    let test_tuning = tuning.clone().for_test_dependencies();
+    let test_inputs = SpmTargetKeyInputs {
+        enable_spm_testing: test_tuning.testability.enabled(true),
+        tuning: &test_tuning,
+        ..key_inputs
+    };
+    let (k_test, _) =
+        compute_spm_target_cache_key(&test_inputs, None, &spm_sc, &hdr_cache).unwrap();
+    assert_ne!(
+        k1, k_test,
+        "testable checkout must not reuse an ordinary module"
+    );
+    for sf in &spm_spec.sources {
+        assert_eq!(spm_sc.read_count(&sf.path), 1);
+        assert_eq!(fresh_sc.read_count(&sf.path), 1);
+    }
+    // A testing scan of changed Swift must also record a positive AppIntents result.
+    let changed = &spm_spec.sources[0].path;
+    fs::write(changed, b"import AppIntents\nimport XCTest\n").unwrap();
+    assert!(spm_target_uses_testing_frameworks(
+        &spm_spec,
+        &graph,
+        &[],
+        &spm_sc
+    ));
+    assert!(
+        spm_sc.file_uses_appintents(changed, |_| panic!("Swift scan should populate AppIntents"))
+    );
+    assert_eq!(spm_sc.read_count(changed), 2);
+}
+
+#[test]
+fn test_dependencies_respect_effective_testability_in_both_package_locations() {
+    for (debug, settings, enabled) in [
+        (true, vec![], true),
+        (false, vec![], false),
+        (true, vec![("ENABLE_TESTABILITY", "NO")], false),
+        (false, vec![("ENABLE_TESTABILITY", "YES")], true),
+        (
+            true,
+            vec![
+                ("ENABLE_TESTABILITY", "YES"),
+                ("SWIFT_ENABLE_TESTABILITY", "NO"),
+            ],
+            false,
+        ),
+    ] {
+        let settings = settings
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let mut opts = MacosDirectBuildOptions::new("app", "work", "cache");
+        opts.extra_build_settings = settings;
+        let app = opts.spm_tuning(debug, "arm64");
+        assert_eq!(app.testability.enabled(false), enabled);
+        assert!(!app.testability.enabled(true));
+        let tests = app.for_test_dependencies();
+        assert_eq!(tests.testability.enabled(false), enabled);
+        assert_eq!(tests.testability.enabled(true), enabled);
+        opts.emit_app_swiftmodule = true;
+        let host = opts.spm_tuning(debug, "arm64");
+        for external in [true, false] {
+            assert_eq!(
+                host.testability.enabled(external),
+                tests.testability.enabled(external)
+            );
         }
-        let k_from_warm = compute_spm_target_cache_key(&key_inputs, None, &spm_sc, &hdr_cache);
-        for sf in &spm_spec.sources {
-            fs::set_permissions(&sf.path, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        let (k1, _) = k_from_warm.expect(
-            "compute_spm_target_cache_key must reuse hashes populated by file_imports_testing",
-        );
-        let fresh_sc = StatHashCache::in_memory();
-        let (k2, _) =
-            compute_spm_target_cache_key(&key_inputs, None, &fresh_sc, &hdr_cache).unwrap();
-        assert_eq!(k1, k2, "parallel Rayon SPM key must be 100% deterministic");
     }
 }
 

@@ -96,17 +96,8 @@ pub(crate) fn explicit_container_override(
         return Ok(Some(ov));
     }
 
-    if let Some(cfg) = vcfg {
-        let ws = cfg.workspace.trim();
-        if !ws.is_empty() {
-            return Ok(Some(("-workspace", repo_real.join(ws))));
-        }
-        let pj = cfg.project.trim();
-        if !pj.is_empty() {
-            return Ok(Some(("-project", repo_real.join(pj))));
-        }
-    }
-    Ok(None)
+    Ok(crate::scheme_discovery::configured_container(vcfg)
+        .map(|(kind, path)| (kind, repo_real.join(path))))
 }
 
 /// Resolve `(["-workspace"|"-project", rel], project_path)` ONCE for preflight, `Package.resolved`

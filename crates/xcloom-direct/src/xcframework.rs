@@ -8,18 +8,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use xcloom_core::config::{ApplePlatform, SdkTarget};
 use xcloom_core::fs_clone::clone_or_copy_entry;
-
-const MH_MAGIC: u32 = 0xfeed_face;
-const MH_CIGAM: u32 = 0xcefa_edfe;
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const MH_CIGAM_64: u32 = 0xcffa_edfe;
-const FAT_MAGIC: u32 = 0xcafe_babe;
-const FAT_CIGAM: u32 = 0xbeba_feca;
-const FAT_MAGIC_64: u32 = 0xcafe_babf;
-const FAT_CIGAM_64: u32 = 0xbfba_feca;
+use xcloom_core::macho::{
+    FAT_CIGAM, FAT_CIGAM_64, FAT_MAGIC, FAT_MAGIC_64, MH_CIGAM, MH_CIGAM_64, MH_DYLIB, MH_MAGIC,
+    MH_MAGIC_64,
+};
 
 const MH_OBJECT: u32 = 1;
-const MH_DYLIB: u32 = 6;
 const MH_DYLIB_STUB: u32 = 9;
 
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";

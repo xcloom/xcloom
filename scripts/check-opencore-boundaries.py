@@ -44,10 +44,36 @@ CLOSED_SOURCE_CRATES = frozenset({
     "xcloom-linux",
 })
 
-# The one open-crate feature allowed to link the closed cluster crate, and its exact value.
+# In the full private workspace, ONLY `xcloom-cli` may declare optional normal dependencies on
+# closed-source crates, each strictly behind its single named commercial feature. In `--oss-tree`,
+# NO open-core crate (including `xcloom-cli`) may declare any dependency or feature pointing at a
+# closed-source crate.
 CLUSTER_CRATE = "xcloom-cluster"
 CLUSTER_FEATURE_OWNER = "xcloom-cli"
 CLUSTER_FEATURE = ("cluster-worker", ["dep:xcloom-cluster"])
+
+ALLOWED_CLOSED_OPTIONAL_EDGES: dict[tuple[str, str], tuple[str, list[str]]] = {
+    ("xcloom-cli", "xcloom-cluster"): ("cluster-worker", ["dep:xcloom-cluster"]),
+    (
+        "xcloom-cli",
+        "xcloom-linux",
+    ): ("linux-cross", ["dep:xcloom-linux", "xcloom-cluster?/linux-cross"]),
+    (
+        "xcloom-cli",
+        "xcloom-server",
+    ): ("embedded-server", ["cloud-server", "dep:xcloom-server"]),
+}
+
+ALLOWED_CLOSED_FEATURES_BY_CRATE: dict[str, frozenset[str]] = {
+    "xcloom-canvas": frozenset({"studio-ui"}),
+    "xcloom-cli": frozenset({
+        "cloud-server",
+        "embedded-server",
+        "cluster-worker",
+        "linux-cross",
+        "studio-ui",
+    }),
+}
 
 CLOSED_SOURCE_FEATURES = frozenset({
     "cloud-server",
@@ -85,6 +111,340 @@ OPEN_CORE_CRATES = (
 )
 
 ALL_OPEN_CORE_CRATES = OPEN_CORE_CRATES + tuple(sorted(DEV_ONLY_OPEN_CORE_CRATES))
+
+# Explicit architectural layer numbers for all 21 open-core crates. Every normal/build dependency
+# between open-core crates MUST go strictly downward (`OPEN_CORE_LAYERS[src] > OPEN_CORE_LAYERS[dst]`).
+OPEN_CORE_LAYERS: dict[str, int] = {
+    # Layer 0: foundation primitives, standalone merge engine, and dev-only test helper
+    "xcloom-core": 0,
+    "xcloom-merge": 0,
+    "xcloom-test-support": 0,
+    # Layer 1: focused domain primitives depending only on Layer 0
+    "xcloom-branches": 1,
+    "xcloom-car": 1,
+    "xcloom-cas": 1,
+    "xcloom-edge-relay": 1,
+    "xcloom-frameworks": 1,
+    "xcloom-repro": 1,
+    "xcloom-sandbox": 1,
+    "xcloom-sign": 1,
+    "xcloom-sym": 1,
+    # Layer 2: mid-level services built on Layer 0-1 primitives
+    "xcloom-asc": 2,
+    "xcloom-feel": 2,
+    "xcloom-pack": 2,
+    "xcloom-sim": 2,
+    "xcloom-xray": 2,
+    # Layer 3: direct macOS build engine
+    "xcloom-direct": 3,
+    # Layer 4: local build orchestrator and multi-branch canvas
+    "xcloom-canvas": 4,
+    "xcloom-worker": 4,
+    # Layer 5: thin CLI/MCP adapter
+    "xcloom-cli": 5,
+}
+
+# Canonical normal/build dependency table among open-core crates (Go `go/build/deps_test.go` style).
+# Any new edge between open-core crates must be deliberately reviewed, strictly downward in
+# OPEN_CORE_LAYERS, and added here; removed edges must be pruned immediately.
+ALLOWED_OPEN_CORE_EDGES: frozenset[tuple[str, str]] = frozenset({
+    ("xcloom-asc", "xcloom-core"),
+    ("xcloom-asc", "xcloom-sign"),
+    ("xcloom-branches", "xcloom-core"),
+    ("xcloom-canvas", "xcloom-branches"),
+    ("xcloom-canvas", "xcloom-core"),
+    ("xcloom-canvas", "xcloom-direct"),
+    ("xcloom-canvas", "xcloom-feel"),
+    ("xcloom-canvas", "xcloom-repro"),
+    ("xcloom-canvas", "xcloom-sandbox"),
+    ("xcloom-canvas", "xcloom-sign"),
+    ("xcloom-canvas", "xcloom-sim"),
+    ("xcloom-canvas", "xcloom-xray"),
+    ("xcloom-car", "xcloom-core"),
+    ("xcloom-cas", "xcloom-core"),
+    ("xcloom-cli", "xcloom-asc"),
+    ("xcloom-cli", "xcloom-branches"),
+    ("xcloom-cli", "xcloom-canvas"),
+    ("xcloom-cli", "xcloom-car"),
+    ("xcloom-cli", "xcloom-cas"),
+    ("xcloom-cli", "xcloom-core"),
+    ("xcloom-cli", "xcloom-direct"),
+    ("xcloom-cli", "xcloom-edge-relay"),
+    ("xcloom-cli", "xcloom-feel"),
+    ("xcloom-cli", "xcloom-frameworks"),
+    ("xcloom-cli", "xcloom-merge"),
+    ("xcloom-cli", "xcloom-pack"),
+    ("xcloom-cli", "xcloom-repro"),
+    ("xcloom-cli", "xcloom-sandbox"),
+    ("xcloom-cli", "xcloom-sign"),
+    ("xcloom-cli", "xcloom-sim"),
+    ("xcloom-cli", "xcloom-sym"),
+    ("xcloom-cli", "xcloom-worker"),
+    ("xcloom-cli", "xcloom-xray"),
+    ("xcloom-direct", "xcloom-asc"),
+    ("xcloom-direct", "xcloom-branches"),
+    ("xcloom-direct", "xcloom-car"),
+    ("xcloom-direct", "xcloom-core"),
+    ("xcloom-direct", "xcloom-pack"),
+    ("xcloom-direct", "xcloom-sign"),
+    ("xcloom-edge-relay", "xcloom-core"),
+    ("xcloom-feel", "xcloom-sym"),
+    ("xcloom-frameworks", "xcloom-core"),
+    ("xcloom-pack", "xcloom-car"),
+    ("xcloom-pack", "xcloom-core"),
+    ("xcloom-pack", "xcloom-sign"),
+    ("xcloom-repro", "xcloom-core"),
+    ("xcloom-sandbox", "xcloom-core"),
+    ("xcloom-sign", "xcloom-core"),
+    ("xcloom-sim", "xcloom-core"),
+    ("xcloom-sim", "xcloom-edge-relay"),
+    ("xcloom-sim", "xcloom-sign"),
+    ("xcloom-sim", "xcloom-sym"),
+    ("xcloom-sym", "xcloom-core"),
+    ("xcloom-worker", "xcloom-asc"),
+    ("xcloom-worker", "xcloom-cas"),
+    ("xcloom-worker", "xcloom-core"),
+    ("xcloom-worker", "xcloom-direct"),
+    ("xcloom-worker", "xcloom-frameworks"),
+    ("xcloom-worker", "xcloom-pack"),
+    ("xcloom-worker", "xcloom-sign"),
+    ("xcloom-xray", "xcloom-car"),
+    ("xcloom-xray", "xcloom-core"),
+    ("xcloom-xray", "xcloom-sym"),
+})
+
+# Pre-existing inverted open-core crate edges (now empty — keep empty so inverted edges can never
+# return).
+LEGACY_INVERTED_OPEN_CORE_EDGES: frozenset[tuple[str, str]] = frozenset()
+
+# Explicit allowlist for non-downward (same-layer / self / reverse) open-core `[dev-dependencies]`.
+# Strictly downward dev-deps (`layer(src) > layer(dst)`) and dev-deps onto `xcloom-test-support`
+# are allowed automatically; any same-layer, self, or upward dev-dep must be reviewed here and
+# pruned as soon as it is removed from Cargo.toml.
+ALLOWED_OPEN_CORE_DEV_EDGES: frozenset[tuple[str, str]] = frozenset({
+    # Enables `test-support` feature for xcloom-direct's own integration tests.
+    ("xcloom-direct", "xcloom-direct"),
+    # Same-layer dev-dep for fixture IPA/bundle verification in feel tests.
+    ("xcloom-feel", "xcloom-pack"),
+    # Same-layer dev-dep for resource-patch and bundle verification in simulator tests.
+    ("xcloom-sim", "xcloom-pack"),
+})
+
+
+def check_open_core_dep_edges(
+    observed_edges: set[tuple[str, str]],
+) -> list[str]:
+    """Fail closed on undeclared, non-downward, dev-helper, or stale open-core normal/build edges."""
+    if not observed_edges:
+        return [
+            "ERROR BOUNDARY015: inspected 0 open-core crate dependency edges (metadata parse failed?)"
+        ]
+    errs: list[str] = []
+    expected_crates = set(ALL_OPEN_CORE_CRATES)
+    layer_crates = set(OPEN_CORE_LAYERS)
+    if layer_crates != expected_crates:
+        missing = sorted(expected_crates - layer_crates)
+        extra = sorted(layer_crates - expected_crates)
+        errs.append(
+            f"ERROR BOUNDARY015: OPEN_CORE_LAYERS mismatch (missing={missing}, extra={extra})"
+        )
+
+    permitted = ALLOWED_OPEN_CORE_EDGES | LEGACY_INVERTED_OPEN_CORE_EDGES
+    for src, dst in sorted(observed_edges - permitted):
+        errs.append(
+            f"ERROR BOUNDARY015: undeclared open-core dependency edge '{src} -> {dst}' "
+            "(update ALLOWED_OPEN_CORE_EDGES only after architecture review)"
+        )
+
+    for src, dst in sorted(observed_edges):
+        if dst in DEV_ONLY_OPEN_CORE_CRATES:
+            errs.append(
+                f"ERROR BOUNDARY015: open-core crate '{src}' has normal/build dependency on "
+                f"dev-only helper '{dst}'"
+            )
+        if (src, dst) in LEGACY_INVERTED_OPEN_CORE_EDGES:
+            continue
+        if src in OPEN_CORE_LAYERS and dst in OPEN_CORE_LAYERS:
+            if OPEN_CORE_LAYERS[src] <= OPEN_CORE_LAYERS[dst]:
+                errs.append(
+                    f"ERROR BOUNDARY015: non-downward open-core dependency edge "
+                    f"'{src} (L{OPEN_CORE_LAYERS[src]}) -> {dst} (L{OPEN_CORE_LAYERS[dst]})' "
+                    "(normal/build dependencies must go strictly downward in OPEN_CORE_LAYERS)"
+                )
+
+    for src, dst in sorted(ALLOWED_OPEN_CORE_EDGES - observed_edges):
+        errs.append(
+            f"ERROR BOUNDARY015: stale entry '{src} -> {dst}' in ALLOWED_OPEN_CORE_EDGES "
+            "no longer exists in Cargo.toml (remove it to lock the win)"
+        )
+    for src, dst in sorted(LEGACY_INVERTED_OPEN_CORE_EDGES - observed_edges):
+        errs.append(
+            f"ERROR BOUNDARY015: legacy inverted edge '{src} -> {dst}' was removed; "
+            "delete it from LEGACY_INVERTED_OPEN_CORE_EDGES to lock the win"
+        )
+    return errs
+
+
+def check_open_core_dev_edges(
+    observed_dev_edges: set[tuple[str, str]],
+) -> list[str]:
+    """Fail closed on closed-source, unlisted non-downward, or stale open-core dev-dependencies."""
+    if not observed_dev_edges:
+        return [
+            "ERROR BOUNDARY016: inspected 0 open-core dev-dependency edges (metadata parse failed?)"
+        ]
+    errs: list[str] = []
+    for src, dst in sorted(observed_dev_edges):
+        if dst in CLOSED_SOURCE_CRATES:
+            errs.append(
+                f"ERROR BOUNDARY016: open-core crate '{src}' has [dev-dependencies] edge to "
+                f"closed-source crate '{dst}'"
+            )
+            continue
+        if src in DEV_ONLY_OPEN_CORE_CRATES:
+            errs.append(
+                f"ERROR BOUNDARY016: dev-only helper '{src}' must not dev-depend on '{dst}'"
+            )
+            continue
+        if dst in DEV_ONLY_OPEN_CORE_CRATES:
+            continue
+        if src in OPEN_CORE_LAYERS and dst in OPEN_CORE_LAYERS:
+            if OPEN_CORE_LAYERS[src] <= OPEN_CORE_LAYERS[dst]:
+                if (src, dst) not in ALLOWED_OPEN_CORE_DEV_EDGES:
+                    errs.append(
+                        f"ERROR BOUNDARY016: unlisted non-downward open-core dev-dependency "
+                        f"'{src} (L{OPEN_CORE_LAYERS[src]}) -> {dst} (L{OPEN_CORE_LAYERS[dst]})' "
+                        "(add to ALLOWED_OPEN_CORE_DEV_EDGES only after review)"
+                    )
+
+    for src, dst in sorted(ALLOWED_OPEN_CORE_DEV_EDGES - observed_dev_edges):
+        errs.append(
+            f"ERROR BOUNDARY016: stale entry '{src} -> {dst}' in ALLOWED_OPEN_CORE_DEV_EDGES "
+            "no longer exists in Cargo.toml (remove it to lock the win)"
+        )
+    return errs
+
+
+def _feature_item_closed_crate(item: str, closed_aliases: dict[str, str]) -> str | None:
+    """Return the closed-source crate name referenced by a Cargo feature expression, if any."""
+    if item.startswith("dep:"):
+        target = item[4:]
+        return closed_aliases.get(target)
+    if "/" in item:
+        dep_part = item.split("/", 1)[0].rstrip("?")
+        return closed_aliases.get(dep_part)
+    return closed_aliases.get(item)
+
+
+def check_closed_source_declared_deps(
+    workspace_by_name: dict[str, dict],
+    *,
+    oss_tree: bool,
+) -> list[str]:
+    """Reject ANY declared dependency (normal, build, dev, optional) or feature from an open-core
+    crate onto a closed-source crate, except the exact allowlisted commercial features on
+    `xcloom-cli` in full (non-`--oss-tree`) builds."""
+    errs: list[str] = []
+    seen_allowed_edges: set[tuple[str, str]] = set()
+    allowed_by_owner_feat: dict[tuple[str, str], list[str]] = {
+        (owner, fname): list(fvalues)
+        for (owner, _closed), (fname, fvalues) in ALLOWED_CLOSED_OPTIONAL_EDGES.items()
+    }
+
+    for name in ALL_OPEN_CORE_CRATES:
+        pkg = workspace_by_name.get(name)
+        if not pkg:
+            continue
+        closed_aliases: dict[str, str] = {c: c for c in CLOSED_SOURCE_CRATES}
+        for dep in pkg.get("dependencies", []):
+            dep_name = dep.get("name")
+            if dep_name not in CLOSED_SOURCE_CRATES:
+                continue
+            alias = dep.get("rename") or dep_name
+            closed_aliases[alias] = dep_name
+            kind = dep.get("kind")
+            is_optional = bool(dep.get("optional"))
+            if oss_tree:
+                errs.append(
+                    f"ERROR BOUNDARY013: open-core crate '{name}' declares a "
+                    f"{kind or 'normal'}{' optional' if is_optional else ''} dependency on "
+                    f"closed-source crate '{dep_name}' (forbidden in --oss-tree)"
+                )
+                continue
+            if (name, dep_name) not in ALLOWED_CLOSED_OPTIONAL_EDGES:
+                errs.append(
+                    f"ERROR BOUNDARY013: open-core crate '{name}' declares a "
+                    f"{kind or 'normal'}{' optional' if is_optional else ''} dependency on "
+                    f"closed-source crate '{dep_name}' (all dependencies from open-core crates "
+                    "onto closed-source crates are forbidden, including optional/feature-gated deps)"
+                )
+                continue
+            if kind is not None or not is_optional or dep.get("rename"):
+                fname = ALLOWED_CLOSED_OPTIONAL_EDGES[(name, dep_name)][0]
+                errs.append(
+                    f"ERROR BOUNDARY013: open-core crate '{name}' dependency on '{dep_name}' "
+                    f"must be an unrenamed optional normal dependency behind feature '{fname}' "
+                    f"(found kind={kind!r}, optional={is_optional!r}, rename={dep.get('rename')!r})"
+                )
+                continue
+            seen_allowed_edges.add((name, dep_name))
+
+        feats = pkg.get("features", {})
+        allowed_feats_for_crate = (
+            frozenset() if oss_tree else ALLOWED_CLOSED_FEATURES_BY_CRATE.get(name, frozenset())
+        )
+        leaked_closed_feats = sorted((set(feats) & CLOSED_SOURCE_FEATURES) - allowed_feats_for_crate)
+        if leaked_closed_feats:
+            errs.append(
+                f"ERROR BOUNDARY013: open-core crate '{name}' must not declare closed-source "
+                f"feature(s) {leaked_closed_feats}"
+            )
+
+        for fname, fvalues in sorted(feats.items()):
+            referenced_closed = sorted({
+                c
+                for item in fvalues
+                if isinstance(item, str)
+                for c in (_feature_item_closed_crate(item, closed_aliases),)
+                if c is not None
+            })
+            if not referenced_closed:
+                continue
+            if oss_tree:
+                errs.append(
+                    f"ERROR BOUNDARY013: open-core crate '{name}' feature '{fname}' references "
+                    f"closed-source crate(s) {referenced_closed} (forbidden in --oss-tree)"
+                )
+                continue
+            expected = allowed_by_owner_feat.get((name, fname))
+            if expected is None:
+                errs.append(
+                    f"ERROR BOUNDARY013: open-core crate '{name}' feature '{fname}' must not "
+                    f"enable or reference closed-source crate(s) {referenced_closed}"
+                )
+            elif list(fvalues) != expected:
+                errs.append(
+                    f"ERROR BOUNDARY013: '{name}' feature '{fname}' must be exactly {expected!r} "
+                    f"(found {fvalues!r})"
+                )
+
+    if not oss_tree:
+        for (owner, closed), (fname, expected) in sorted(ALLOWED_CLOSED_OPTIONAL_EDGES.items()):
+            if owner not in workspace_by_name:
+                continue
+            if (owner, closed) not in seen_allowed_edges:
+                errs.append(
+                    f"ERROR BOUNDARY013: allowlisted closed optional edge '{owner} -> {closed}' "
+                    f"(feature '{fname}') is missing; remove stale allowlist entry if retired"
+                )
+            owner_feats = workspace_by_name[owner].get("features", {})
+            if owner_feats.get(fname) != expected:
+                errs.append(
+                    f"ERROR BOUNDARY013: '{owner}' feature '{fname}' must be exactly {expected!r} "
+                    f"(found {owner_feats.get(fname)!r})"
+                )
+
+    return errs
 
 FSL_REQUIRED_MARKERS = (
     "Functional Source License, Version 1.1, ALv2 Future License",
@@ -254,6 +614,28 @@ def main() -> int:
                 f"--no-default-features: {' -> '.join(chain)}"
             )
 
+    # 2b. Verify every direct normal/build edge between open-core crates is declared in the canonical
+    # edge table, strictly downward in OPEN_CORE_LAYERS, and has zero stale entries.
+    # 2c. Verify every direct `[dev-dependencies]` edge from open-core crates never targets a
+    # closed-source crate, allows only downward/test-support or allowlisted dev edges, and has zero
+    # stale entries.
+    open_core_set = set(ALL_OPEN_CORE_CRATES)
+    observed_open_edges: set[tuple[str, str]] = set()
+    observed_open_dev_edges: set[tuple[str, str]] = set()
+    for name in ALL_OPEN_CORE_CRATES:
+        pkg = workspace_by_name.get(name)
+        if not pkg:
+            continue
+        for dep in pkg.get("dependencies", []):
+            dep_name = dep.get("name")
+            kind = dep.get("kind")
+            if dep_name in open_core_set and kind in (None, "build"):
+                observed_open_edges.add((name, dep_name))
+            elif kind == "dev" and (dep_name in open_core_set or dep_name in CLOSED_SOURCE_CRATES):
+                observed_open_dev_edges.add((name, dep_name))
+    errors.extend(check_open_core_dep_edges(observed_open_edges))
+    errors.extend(check_open_core_dev_edges(observed_open_dev_edges))
+
     # 3. Extra isolation assertions on newly extracted open-core crates
     if "xcloom-edge-relay" in workspace_by_name:
         chain = find_path_to_forbidden(
@@ -330,52 +712,9 @@ def main() -> int:
                 "under --no-default-features"
             )
 
-    # 6b. `xcloom-cluster` is reachable from open crates only through `xcloom-cli`'s optional
-    # `cluster-worker = ["dep:xcloom-cluster"]` feature, and `xcloom-worker` declares no
-    # closed-source features at all.
-    if not oss_tree:
-        cluster_edges = 0
-        for name in ALL_OPEN_CORE_CRATES:
-            pkg = workspace_by_name.get(name)
-            if not pkg:
-                continue
-            for dep in pkg.get("dependencies", []):
-                if dep.get("name") != CLUSTER_CRATE:
-                    continue
-                cluster_edges += 1
-                if name != CLUSTER_FEATURE_OWNER or dep.get("kind") is not None or not dep.get("optional"):
-                    errors.append(
-                        f"ERROR BOUNDARY013: open-core crate '{name}' declares a "
-                        f"{dep.get('kind') or 'normal'}{' optional' if dep.get('optional') else ''} "
-                        f"dependency on '{CLUSTER_CRATE}'; only '{CLUSTER_FEATURE_OWNER}' may, as an "
-                        f"optional dependency behind feature '{CLUSTER_FEATURE[0]}'"
-                    )
-            if name == CLUSTER_FEATURE_OWNER:
-                feats = pkg.get("features", {})
-                fname, fvalue = CLUSTER_FEATURE
-                if feats.get(fname) != fvalue:
-                    errors.append(
-                        f"ERROR BOUNDARY013: '{name}' feature '{fname}' must be exactly {fvalue!r} "
-                        f"(found {feats.get(fname)!r})"
-                    )
-                for other, value in feats.items():
-                    if other != fname and f"dep:{CLUSTER_CRATE}" in value:
-                        errors.append(
-                            f"ERROR BOUNDARY013: '{name}' feature '{other}' must not enable "
-                            f"'{CLUSTER_CRATE}' (only '{fname}' may)"
-                        )
-        if cluster_edges == 0:
-            errors.append(
-                f"ERROR BOUNDARY013: no open-core crate declares '{CLUSTER_CRATE}'; expected "
-                f"'{CLUSTER_FEATURE_OWNER}' feature '{CLUSTER_FEATURE[0]}' to link it"
-            )
-        worker = workspace_by_name.get("xcloom-worker")
-        if worker:
-            leaked = sorted(set(worker.get("features", {})) & CLOSED_SOURCE_FEATURES)
-            if leaked:
-                errors.append(
-                    f"ERROR BOUNDARY013: 'xcloom-worker' must declare no closed-source features, found {leaked}"
-                )
+    # 6b. Enforce declared closed-source dependency & feature boundaries across ALL open-core crates
+    # (including optional=true, dev, build, renamed, and feature-gated deps in Cargo.toml).
+    errors.extend(check_closed_source_declared_deps(workspace_by_name, oss_tree=oss_tree))
 
     # 7. Enforce three-tier license architecture (Tier 1 Apache-2.0, Tier 2 FSL-1.1-ALv2, Tier 3 Proprietary)
     root_license = root / "LICENSE"
@@ -585,8 +924,10 @@ def main() -> int:
 
     print(
         f"check-opencore-boundaries: PASS ({len(OPEN_CORE_CRATES)} public open-core crates + "
-        f"{len(DEV_ONLY_OPEN_CORE_CRATES)} dev-only helper under FSL-1.1-ALv2, skills/ under Apache-2.0, "
-        f"isolated from {len(CLOSED_SOURCE_CRATES)} closed-source publish=false crates)"
+        f"{len(DEV_ONLY_OPEN_CORE_CRATES)} dev-only helper under FSL-1.1-ALv2, "
+        f"{len(observed_open_edges)} normal/build + {len(observed_open_dev_edges)} dev open-core edges checked, "
+        f"{len(LEGACY_INVERTED_OPEN_CORE_EDGES)} legacy inverted edges remaining, "
+        f"skills/ under Apache-2.0, isolated from {len(CLOSED_SOURCE_CRATES)} closed-source publish=false crates)"
     )
     return 0
 

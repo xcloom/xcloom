@@ -13,7 +13,19 @@
 //! unsupported features or fails direct compilation transparently falls back to
 //! `compile_host_macro_target` (`swift build`).
 
-use super::*;
+use super::core_budget::CoreBudget;
+use super::keys::CasCounters;
+use super::spm_build::{
+    collect_transitive_spm_interfaces, BuiltDirectSpmTarget, SpmInterfaceInfo, SpmTargetProfile,
+};
+use super::spm_target::{compile_single_spm_target_pipelined, SpmSingleTargetSpec};
+use super::swift_settings::SpmTestability;
+use super::toolchain::{
+    macos_direct_target_triple_for_arch, probe_macos_direct_toolchain_with_cache,
+    run_direct_tool_ctx, spawn_cold_sdk_pcm_prewarm, LlvmLtoMode, MacosDirectToolchain,
+    SpmBuildTuning,
+};
+use super::DirectBuildCtx;
 use crate::direct_profile_enabled;
 use crate::pbxproj_build::{compute_object_cache_toolchain_digest, SourceLanguage};
 use crate::spm_graph::{FullSpmGraph, ResolvedSpmTarget, SpmTargetType};
@@ -350,26 +362,53 @@ fn collect_transitive_host_dep_keys(
     order
 }
 
+struct HostMacroDirectEnv<'a> {
+    host_triple: &'a str,
+    host_work_root: &'a Path,
+    macro_cache_root: &'a Path,
+    hash_ctx: &'a HostMacroHashContext<'a>,
+    ctx: &'a DirectBuildCtx<'a>,
+}
+
+fn macro_plugin_interface_info(
+    module_name: &str,
+    compiled: &CompiledHostMacroPlugin,
+) -> SpmInterfaceInfo {
+    SpmInterfaceInfo {
+        module_name: module_name.to_string(),
+        macro_plugins: vec![compiled.clone()],
+        ..Default::default()
+    }
+}
+
+fn record_macro_global_cache_use(
+    req: &HostMacroBatchRequest<'_>,
+    ms: &SpmMacroTargetSpec,
+    hash_ctx: &HostMacroHashContext<'_>,
+) {
+    if req.ctx.global_cache_dir.is_some() {
+        let pkg_hash = compute_host_macro_pkg_hash_with_context(
+            ms,
+            Some(&req.target_tc.swift_version),
+            hash_ctx,
+        );
+        req.ctx.counters.record_global_use("host-macros", &pkg_hash);
+    }
+}
+
 /// Compile and link a single `.macro(...)` target directly for host macOS using already-compiled
 /// host library interfaces and archives, then atomically stage it into `<scratch_dir>/staged/`.
-#[allow(clippy::too_many_arguments)]
 fn compile_and_link_single_host_macro_direct(
     spec: &ResolvedSpmTarget,
     ms: &SpmMacroTargetSpec,
     dep_order: &[String],
     built_deps: &BTreeMap<String, BuiltDirectSpmTarget>,
-    host_tc: &MacosDirectToolchain,
-    host_min_os: &str,
-    host_triple: &str,
-    host_module_cache: &Path,
-    host_work_root: &Path,
-    macro_cache_root: &Path,
-    hash_ctx: &HostMacroHashContext<'_>,
-    ctx: &DirectBuildCtx<'_>,
+    env: &HostMacroDirectEnv<'_>,
 ) -> Result<CompiledHostMacroPlugin> {
+    let host_tc = env.ctx.tc;
     let pkg_hash =
-        compute_host_macro_pkg_hash_with_context(ms, Some(&host_tc.swift_version), hash_ctx);
-    let host_macros_root = macro_cache_root.join("host-macros");
+        compute_host_macro_pkg_hash_with_context(ms, Some(&host_tc.swift_version), env.hash_ctx);
+    let host_macros_root = env.macro_cache_root.join("host-macros");
     let scratch_dir = host_macros_root.join(&pkg_hash);
     fs::create_dir_all(&scratch_dir)?;
 
@@ -384,7 +423,9 @@ fn compile_and_link_single_host_macro_direct(
         return compiled_macro_from_path(ms, existing);
     }
 
-    let macro_work = host_work_root.join(format!("macro_{}_{}", spec.package_identity, spec.name));
+    let macro_work = env
+        .host_work_root
+        .join(format!("macro_{}_{}", spec.package_identity, spec.name));
     let _ = fs::remove_dir_all(&macro_work);
     fs::create_dir_all(&macro_work)?;
 
@@ -410,7 +451,7 @@ fn compile_and_link_single_host_macro_direct(
 
     let mut swift_args: Vec<String> = vec![
         "-target".into(),
-        host_triple.to_string(),
+        env.host_triple.to_string(),
         "-sdk".into(),
         host_tc.sdk_path.display().to_string(),
         "-module-name".into(),
@@ -422,7 +463,7 @@ fn compile_and_link_single_host_macro_direct(
         "-DSWIFT_PACKAGE".into(),
         "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE".into(),
         "-module-cache-path".into(),
-        host_module_cache.display().to_string(),
+        env.ctx.shared_module_cache.display().to_string(),
     ];
     if spec.package_access {
         swift_args.push("-package-name".into());
@@ -517,15 +558,13 @@ fn compile_and_link_single_host_macro_direct(
     for lib in &linker_libraries {
         swift_args.push(format!("-l{lib}"));
     }
-    // Ensure macOS minimum version aligns cleanly with host SDK.
-    let _ = host_min_os;
 
-    let _permit = ctx.budget.map(|b| b.acquire_high(1));
+    let _permit = env.ctx.budget.map(|b| b.acquire_high(1));
     run_direct_tool_ctx(
         &host_tc.swiftc_bin,
         &swift_args,
         Some(&spec.package_root),
-        ctx,
+        env.ctx,
         &format!("swiftc host macro ({})", ms.target_name),
     )
     .with_context(|| format!("linking host macro '{}' directly", ms.target_name))?;
@@ -541,6 +580,457 @@ fn compile_and_link_single_host_macro_direct(
 
     let staged = stage_macro_plugin_atomically(&scratch_dir, &tool_path)?;
     compiled_macro_from_path(ms, staged)
+}
+
+struct HostMacroDirectBatchInput<'a> {
+    req: &'a HostMacroBatchRequest<'a>,
+    host_tc: &'a MacosDirectToolchain,
+    hash_ctx: &'a HostMacroHashContext<'a>,
+    cached_macros: &'a BTreeMap<String, CompiledHostMacroPlugin>,
+    all_spec_by_key: &'a BTreeMap<&'a str, &'a SpmMacroTargetSpec>,
+    shared_keys: &'a BTreeSet<String>,
+    direct_keys: &'a [String],
+    nested_keys: &'a BTreeSet<String>,
+}
+
+struct HostMacroDirectBatchResult {
+    ok_macros: BTreeSet<String>,
+    direct_errs: BTreeMap<String, String>,
+    deps_err: Option<String>,
+}
+
+fn run_host_macros_direct_batch<F>(
+    batch: &HostMacroDirectBatchInput<'_>,
+    on_ready: &F,
+) -> HostMacroDirectBatchResult
+where
+    F: Fn(&str, CompiledHostMacroPlugin, f64, f64) + Sync,
+{
+    let req = batch.req;
+    let host_tc = batch.host_tc;
+    let shared_keys = batch.shared_keys;
+    let direct_keys = batch.direct_keys;
+    let host_arch = host_macos_arch();
+    let host_min_os =
+        resolve_host_macro_min_os(probe_host_macos_product_version(), &host_tc.sdk_version);
+    let host_triple =
+        macos_direct_target_triple_for_arch(ApplePlatform::MacOs, host_arch, &host_min_os);
+    let host_tc_domain = compute_object_cache_toolchain_digest(
+        &host_tc.swift_version,
+        &host_tc.clang_version,
+        &host_tc.sdk_version,
+        &host_tc.sdk_build_version,
+        &host_triple,
+    );
+    let host_cache_dir = req.macro_cache_root.join("host-direct-cas");
+    let host_module_cache = host_cache_dir.join("module-cache");
+    let host_work_root = req.work_root.join("host-macros-direct");
+    let _ = fs::create_dir_all(&host_module_cache);
+    let _ = fs::create_dir_all(&host_work_root);
+    let host_mc_cold = super::app_build::is_module_cache_cold(&host_module_cache);
+    let (host_pcm_gate, host_prewarm_handle) = spawn_cold_sdk_pcm_prewarm(
+        host_tc,
+        &host_module_cache,
+        None,
+        &host_triple,
+        true,
+        host_mc_cold,
+    );
+    let host_tuning = SpmBuildTuning {
+        arch: host_arch.to_string(),
+        swift_opt_flag: "-Onone".to_string(),
+        clang_opt_flag: "-O0".to_string(),
+        use_wholemodule: false,
+        testability: SpmTestability::Disabled,
+        llvm_lto: LlvmLtoMode::Off,
+        swift_lto: LlvmLtoMode::Off,
+        hot_ready: false,
+        explicit_hot_ready: false,
+        generate_dsyms: false,
+    };
+    let host_counters = CasCounters::default();
+    let host_hdr_cache: Mutex<BTreeMap<PathBuf, [u8; 32]>> = Mutex::new(BTreeMap::new());
+    let host_interfaces: Mutex<BTreeMap<String, SpmInterfaceInfo>> = Mutex::new(BTreeMap::new());
+    let host_iface_cv = Condvar::new();
+    let host_built: Mutex<BTreeMap<String, BuiltDirectSpmTarget>> = Mutex::new(BTreeMap::new());
+    let host_built_cv = Condvar::new();
+    let host_failed = AtomicBool::new(false);
+    let host_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let record_host_err = |e: anyhow::Error| {
+        host_failed.store(true, Ordering::Release);
+        let mut g = host_err.lock().unwrap();
+        if g.is_none() {
+            *g = Some(e);
+        }
+        let _ig = host_interfaces.lock().unwrap();
+        host_iface_cv.notify_all();
+        drop(_ig);
+        let _bg = host_built.lock().unwrap();
+        host_built_cv.notify_all();
+    };
+
+    // Pre-publish any already-cached host macro plugins so host libraries depending on
+    // them (e.g. `CasePaths` -> `CasePathsMacros`) see them immediately at t=0.
+    for (cmk, compiled) in batch.cached_macros {
+        if let Some(mspec) = req.graph.targets.get(cmk) {
+            host_interfaces.lock().unwrap().insert(
+                cmk.clone(),
+                macro_plugin_interface_info(&mspec.module_name, compiled),
+            );
+        }
+    }
+
+    let direct_keys_set: BTreeSet<String> = direct_keys.iter().cloned().collect();
+    let mut all_macro_keys: Vec<String> = direct_keys.to_vec();
+    for nk in batch.nested_keys {
+        if !batch.cached_macros.contains_key(nk) && !direct_keys_set.contains(nk) {
+            all_macro_keys.push(nk.clone());
+        }
+    }
+    let mut all_host_node_keys: BTreeSet<String> = shared_keys.clone();
+    all_host_node_keys.extend(all_macro_keys.iter().cloned());
+    all_host_node_keys.extend(batch.cached_macros.keys().cloned());
+
+    let mut macro_needed_by_host_dep: BTreeSet<String> = BTreeSet::new();
+    let mut has_host_dependents: BTreeSet<String> = BTreeSet::new();
+    for tk in shared_keys {
+        if let Some(s) = req.graph.targets.get(tk) {
+            for dk in &s.dependency_keys {
+                if shared_keys.contains(dk) {
+                    has_host_dependents.insert(dk.clone());
+                } else if all_host_node_keys.contains(dk) {
+                    macro_needed_by_host_dep.insert(dk.clone());
+                }
+            }
+        }
+    }
+    for mk in &all_macro_keys {
+        if let Some(s) = req.graph.targets.get(mk) {
+            for dk in &s.dependency_keys {
+                if shared_keys.contains(dk) {
+                    has_host_dependents.insert(dk.clone());
+                }
+            }
+        }
+    }
+
+    let t_host_deps = Instant::now();
+    let direct_ok_macros: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let direct_errs: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let host_profs: Mutex<Vec<SpmTargetProfile>> = Mutex::new(Vec::new());
+
+    let host_ctx = DirectBuildCtx {
+        tc: host_tc,
+        tc_domain: Some(&host_tc_domain),
+        cache_dir: &host_cache_dir,
+        global_cache_dir: None,
+        shared_module_cache: &host_module_cache,
+        session_file: None,
+        sandbox: req.ctx.sandbox,
+        flag_policy: req.ctx.flag_policy,
+        stat_cache: req.ctx.stat_cache,
+        hdr_dir_cache: &host_hdr_cache,
+        budget: Some(req.budget),
+        pcm_gate: Some(&host_pcm_gate),
+        counters: &host_counters,
+        cocoapods_state_digest: None,
+        source_packages_dirs: req.ctx.source_packages_dirs,
+        index_store_path: None,
+        mat_dir: None,
+    };
+
+    // Publish any System host deps immediately and collect compilable shared deps.
+    let mut compile_host_deps = Vec::new();
+    for tk in shared_keys {
+        let spec = &req.graph.targets[tk];
+        if spec.target_type == SpmTargetType::System {
+            let pub_h = spec.public_headers_dir.clone().or_else(|| {
+                spec.system_modulemap_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            });
+            let art = BuiltDirectSpmTarget {
+                key: spec.key.clone(),
+                module_name: spec.module_name.clone(),
+                public_headers_dir: pub_h.clone(),
+                modulemap_path: spec.system_modulemap_path.clone(),
+                linker_frameworks: spec.linker_frameworks.clone(),
+                linker_libraries: spec.linker_libraries.clone(),
+                ..Default::default()
+            };
+            host_interfaces.lock().unwrap().insert(
+                tk.clone(),
+                SpmInterfaceInfo {
+                    module_name: spec.module_name.clone(),
+                    public_headers_dir: pub_h,
+                    modulemap_path: spec.system_modulemap_path.clone(),
+                    linker_frameworks: spec.linker_frameworks.clone(),
+                    linker_libraries: spec.linker_libraries.clone(),
+                    ..Default::default()
+                },
+            );
+            host_built.lock().unwrap().insert(tk.clone(), art);
+        } else {
+            compile_host_deps.push(tk.clone());
+        }
+    }
+
+    let dag = HostMacroDagState {
+        req,
+        hash_ctx: batch.hash_ctx,
+        all_spec_by_key: batch.all_spec_by_key,
+        shared_keys,
+        direct_keys_set: &direct_keys_set,
+        macro_needed_by_host_dep: &macro_needed_by_host_dep,
+        has_host_dependents: &has_host_dependents,
+        all_host_node_keys: &all_host_node_keys,
+        host_min_os: &host_min_os,
+        host_triple: &host_triple,
+        host_work_root: &host_work_root,
+        host_tuning: &host_tuning,
+        host_ctx: &host_ctx,
+        t_host_deps,
+        host_interfaces: &host_interfaces,
+        host_iface_cv: &host_iface_cv,
+        host_built: &host_built,
+        host_built_cv: &host_built_cv,
+        host_failed: &host_failed,
+        direct_ok_macros: &direct_ok_macros,
+        direct_errs: &direct_errs,
+        host_profs: &host_profs,
+    };
+    run_host_macro_dag_workers(
+        &dag,
+        &compile_host_deps,
+        &all_macro_keys,
+        &record_host_err,
+        on_ready,
+    );
+
+    if let Some(ph) = host_prewarm_handle {
+        let _ = ph.join();
+    }
+    host_counters.join_bg_cas();
+    if direct_profile_enabled() {
+        let mut hps = host_profs.into_inner().unwrap();
+        hps.sort_by_key(|r| std::cmp::Reverse(r.end_ms));
+        for r in hps.iter().take(8) {
+            eprintln!(
+                "[direct-profile] host_dep {:<26} end={:5}ms wait_dep={:5}ms emit={:5}ms cg_w={:5}ms cg={:5}ms c={:4}ms sw={:3} mode={} slots={}",
+                r.name, r.end_ms, r.wait_iface_ms, r.emit_ms, r.codegen_wait_ms, r.codegen_ms, r.c_ms, r.swift_files, r.mode, r.slots
+            );
+        }
+        eprintln!(
+            "[direct-profile] host_macros_direct_batch shared_deps={} direct_macros={} ok={} wall_ms={} err={}",
+            shared_keys.len(),
+            direct_keys.len(),
+            direct_ok_macros.lock().unwrap().len(),
+            t_host_deps.elapsed().as_millis(),
+            host_err
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_else(|| "none".into())
+        );
+    }
+
+    HostMacroDirectBatchResult {
+        ok_macros: direct_ok_macros.into_inner().unwrap(),
+        direct_errs: direct_errs.into_inner().unwrap(),
+        deps_err: host_err.lock().unwrap().as_ref().map(|e| format!("{e:#}")),
+    }
+}
+
+struct HostMacroDagState<'a> {
+    req: &'a HostMacroBatchRequest<'a>,
+    hash_ctx: &'a HostMacroHashContext<'a>,
+    all_spec_by_key: &'a BTreeMap<&'a str, &'a SpmMacroTargetSpec>,
+    shared_keys: &'a BTreeSet<String>,
+    direct_keys_set: &'a BTreeSet<String>,
+    macro_needed_by_host_dep: &'a BTreeSet<String>,
+    has_host_dependents: &'a BTreeSet<String>,
+    all_host_node_keys: &'a BTreeSet<String>,
+    host_min_os: &'a str,
+    host_triple: &'a str,
+    host_work_root: &'a Path,
+    host_tuning: &'a SpmBuildTuning,
+    host_ctx: &'a DirectBuildCtx<'a>,
+    t_host_deps: Instant,
+    host_interfaces: &'a Mutex<BTreeMap<String, SpmInterfaceInfo>>,
+    host_iface_cv: &'a Condvar,
+    host_built: &'a Mutex<BTreeMap<String, BuiltDirectSpmTarget>>,
+    host_built_cv: &'a Condvar,
+    host_failed: &'a AtomicBool,
+    direct_ok_macros: &'a Mutex<BTreeSet<String>>,
+    direct_errs: &'a Mutex<BTreeMap<String, String>>,
+    host_profs: &'a Mutex<Vec<SpmTargetProfile>>,
+}
+
+fn run_host_macro_dag_workers<E, F>(
+    dag: &HostMacroDagState<'_>,
+    compile_host_deps: &[String],
+    all_macro_keys: &[String],
+    record_host_err: &E,
+    on_ready: &F,
+) where
+    E: Fn(anyhow::Error) + Sync,
+    F: Fn(&str, CompiledHostMacroPlugin, f64, f64) + Sync,
+{
+    let req = dag.req;
+    let direct_env = HostMacroDirectEnv {
+        host_triple: dag.host_triple,
+        host_work_root: dag.host_work_root,
+        macro_cache_root: req.macro_cache_root,
+        hash_ctx: dag.hash_ctx,
+        ctx: dag.host_ctx,
+    };
+
+    std::thread::scope(|hs| {
+        // Spawn shared host dependency compilation workers ONCE (Tier 0 priority so
+        // `swift-syntax` never starves behind leaf iOS targets).
+        for tk in compile_host_deps {
+            let tk = tk.clone();
+            let spec = &req.graph.targets[&tk];
+            let is_leaf = !dag.has_host_dependents.contains(&tk);
+            hs.spawn(move || {
+                let t_wait_start = Instant::now();
+                let start_ms = dag.t_host_deps.elapsed().as_millis() as u64;
+                let dep_arts = {
+                    let mut guard = dag.host_interfaces.lock().unwrap();
+                    loop {
+                        if dag.host_failed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let ready = spec.dependency_keys.iter().all(|dk| {
+                            !dag.all_host_node_keys.contains(dk) || guard.contains_key(dk)
+                        });
+                        if ready {
+                            break collect_transitive_spm_interfaces(spec, req.graph, &guard);
+                        }
+                        guard = dag.host_iface_cv.wait(guard).unwrap();
+                    }
+                };
+                if dag.host_failed.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut prof = SpmTargetProfile {
+                    name: spec.module_name.clone(),
+                    start_ms,
+                    wait_iface_ms: t_wait_start.elapsed().as_millis() as u64,
+                    is_leaf,
+                    mode: "hit",
+                    ..Default::default()
+                };
+                match compile_single_spm_target_pipelined(
+                    &SpmSingleTargetSpec {
+                        spec,
+                        graph: req.graph,
+                        dep_arts: &dep_arts.declared,
+                        declared_dep_arts: &dep_arts.declared,
+                        source_root: req.source_root,
+                        work_root: dag.host_work_root,
+                        min_os: dag.host_min_os,
+                        triple: dag.host_triple,
+                        is_debug: true,
+                        tuning: dag.host_tuning,
+                        is_spm_leaf: is_leaf,
+                        is_external_pkg: true,
+                        allow_untrusted_plugins: req.allow_untrusted_plugins,
+                        host_plugin_flags: &[],
+                        priority_boost: true,
+                        emit_module_doc_and_source_info: false,
+                    },
+                    dag.host_ctx,
+                    &mut prof,
+                    |info| {
+                        dag.host_interfaces.lock().unwrap().insert(tk.clone(), info);
+                        dag.host_iface_cv.notify_all();
+                    },
+                ) {
+                    Ok(art) => {
+                        prof.end_ms = dag.t_host_deps.elapsed().as_millis() as u64;
+                        dag.host_profs.lock().unwrap().push(prof);
+                        dag.host_built.lock().unwrap().insert(tk, art);
+                        dag.host_built_cv.notify_all();
+                    }
+                    Err(e) => record_host_err(e),
+                }
+            });
+        }
+
+        // Spawn macro link workers: wait on their transitive host `.a` archives, then
+        // compile & link the small `.macro` target directly and publish immediately.
+        for mtk in all_macro_keys {
+            let mtk = mtk.clone();
+            let spec = &req.graph.targets[&mtk];
+            let ms = dag.all_spec_by_key[mtk.as_str()].clone();
+            let is_direct_requested = dag.direct_keys_set.contains(&mtk);
+            let is_depended_by_host = dag.macro_needed_by_host_dep.contains(&mtk);
+            let dep_order = collect_transitive_host_dep_keys(spec, req.graph, dag.shared_keys);
+            let direct_env_ref = &direct_env;
+            hs.spawn(move || {
+                let start_ms = req.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
+                let t_m = Instant::now();
+                let built_snap: BTreeMap<String, BuiltDirectSpmTarget> = {
+                    let mut guard = dag.host_built.lock().unwrap();
+                    loop {
+                        if dag.host_failed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if dep_order.iter().all(|dk| guard.contains_key(dk)) {
+                            break dep_order
+                                .iter()
+                                .filter_map(|dk| guard.get(dk).map(|a| (dk.clone(), a.clone())))
+                                .collect();
+                        }
+                        guard = dag.host_built_cv.wait(guard).unwrap();
+                    }
+                };
+                match compile_and_link_single_host_macro_direct(
+                    spec,
+                    &ms,
+                    &dep_order,
+                    &built_snap,
+                    direct_env_ref,
+                ) {
+                    Ok(compiled) => {
+                        dag.host_interfaces.lock().unwrap().insert(
+                            mtk.clone(),
+                            macro_plugin_interface_info(&spec.module_name, &compiled),
+                        );
+                        dag.host_iface_cv.notify_all();
+                        if is_direct_requested {
+                            record_macro_global_cache_use(req, &ms, dag.hash_ctx);
+                            dag.direct_ok_macros.lock().unwrap().insert(mtk.clone());
+                            on_ready(
+                                &mtk,
+                                compiled,
+                                start_ms,
+                                t_m.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if direct_profile_enabled() {
+                            eprintln!(
+                                "[direct-profile] host_macro_direct fallback target={} err={err:#}",
+                                ms.target_name
+                            );
+                        }
+                        dag.direct_errs
+                            .lock()
+                            .unwrap()
+                            .insert(mtk.clone(), format!("{err:#}"));
+                        if is_depended_by_host {
+                            record_host_err(err);
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Build all needed `.macro(...)` targets, sharing a single unified host-macOS compilation of
@@ -593,7 +1083,6 @@ where
     }
 
     let hash_ctx_ref = &hash_ctx;
-    // Every macro built here left the direct host compiler; `reason` says why.
     let run_fallback_one = |mtk: &str, ms: &SpmMacroTargetSpec, reason: &str| -> Result<()> {
         req.ctx.counters.record_fallback(
             &ms.target_name,
@@ -610,14 +1099,7 @@ where
             req.allow_untrusted_plugins,
             hash_ctx_ref,
         )?;
-        if req.ctx.global_cache_dir.is_some() {
-            let pkg_hash = compute_host_macro_pkg_hash_with_context(
-                ms,
-                Some(&req.target_tc.swift_version),
-                hash_ctx_ref,
-            );
-            req.ctx.counters.record_global_use("host-macros", &pkg_hash);
-        }
+        record_macro_global_cache_use(req, ms, hash_ctx_ref);
         on_ready(
             mtk,
             compiled,
@@ -659,7 +1141,6 @@ where
     let spec_by_key: BTreeMap<&str, &SpmMacroTargetSpec> =
         uncached.iter().map(|(k, ms)| (k.as_str(), ms)).collect();
 
-    // Ensure every uncached nested macro dependency has an `SpmMacroTargetSpec` available.
     let missing_nested_specs = plan
         .nested_macro_keys
         .iter()
@@ -715,7 +1196,6 @@ where
     };
 
     std::thread::scope(|outer| {
-        // Fallback macros run via `swift build` concurrently.
         for (fbk, why) in &fallback_keys {
             if let Some(&ms) = spec_by_key.get(fbk.as_str()) {
                 let run_fb = &run_fallback_one;
@@ -728,477 +1208,28 @@ where
             }
         }
 
-        // Unified direct host-macOS DAG for all eligible macros + their shared `swift-syntax` deps.
         if let Some(ref host_tc) = host_tc_opt
             && !direct_keys.is_empty()
         {
-            let host_arch = host_macos_arch();
-            let host_min_os =
-                resolve_host_macro_min_os(probe_host_macos_product_version(), &host_tc.sdk_version);
-            let host_triple =
-                macos_direct_target_triple_for_arch(ApplePlatform::MacOs, host_arch, &host_min_os);
-            let host_tc_domain = compute_object_cache_toolchain_digest(
-                &host_tc.swift_version,
-                &host_tc.clang_version,
-                &host_tc.sdk_version,
-                &host_tc.sdk_build_version,
-                &host_triple,
+            let mut batch_res = run_host_macros_direct_batch(
+                &HostMacroDirectBatchInput {
+                    req,
+                    host_tc,
+                    hash_ctx: hash_ctx_ref,
+                    cached_macros: &cached_macros,
+                    all_spec_by_key: &all_spec_by_key,
+                    shared_keys: &plan.shared_host_dep_keys,
+                    direct_keys: &direct_keys,
+                    nested_keys: &nested_keys,
+                },
+                &on_ready,
             );
-            let host_cache_dir = req.macro_cache_root.join("host-direct-cas");
-            let host_module_cache = host_cache_dir.join("module-cache");
-            let host_work_root = req.work_root.join("host-macros-direct");
-            let _ = fs::create_dir_all(&host_module_cache);
-            let _ = fs::create_dir_all(&host_work_root);
-            let host_mc_cold = super::app_build::is_module_cache_cold(&host_module_cache);
-            let (host_pcm_gate, host_prewarm_handle) = spawn_cold_sdk_pcm_prewarm(
-                host_tc,
-                &host_module_cache,
-                None,
-                &host_triple,
-                true,
-                host_mc_cold,
-            );
-            let host_tuning = SpmBuildTuning {
-                arch: host_arch.to_string(),
-                swift_opt_flag: "-Onone".to_string(),
-                clang_opt_flag: "-O0".to_string(),
-                use_wholemodule: false,
-                enable_testing_local: false,
-                llvm_lto: LlvmLtoMode::Off,
-                swift_lto: LlvmLtoMode::Off,
-                hot_ready: false,
-                explicit_hot_ready: false,
-                generate_dsyms: false,
-            };
-            let host_counters = CasCounters::default();
-            let host_hdr_cache: Mutex<BTreeMap<PathBuf, [u8; 32]>> = Mutex::new(BTreeMap::new());
-            let host_interfaces: Mutex<BTreeMap<String, SpmInterfaceInfo>> =
-                Mutex::new(BTreeMap::new());
-            let host_iface_cv = Condvar::new();
-            let host_built: Mutex<BTreeMap<String, BuiltDirectSpmTarget>> =
-                Mutex::new(BTreeMap::new());
-            let host_built_cv = Condvar::new();
-            let host_failed = AtomicBool::new(false);
-            let host_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-            let record_host_err = |e: anyhow::Error| {
-                host_failed.store(true, Ordering::Release);
-                let mut g = host_err.lock().unwrap();
-                if g.is_none() {
-                    *g = Some(e);
-                }
-                let _ig = host_interfaces.lock().unwrap();
-                host_iface_cv.notify_all();
-                drop(_ig);
-                let _bg = host_built.lock().unwrap();
-                host_built_cv.notify_all();
-            };
-
-            // Pre-publish any already-cached host macro plugins so host libraries depending on
-            // them (e.g. `CasePaths` -> `CasePathsMacros`) see them immediately at t=0.
-            for (cmk, compiled) in &cached_macros {
-                if let Some(mspec) = req.graph.targets.get(cmk) {
-                    host_interfaces.lock().unwrap().insert(
-                        cmk.clone(),
-                        SpmInterfaceInfo {
-                            module_name: mspec.module_name.clone(),
-                            swiftmodule_dir: None,
-                            swiftmodule_digest: None,
-                            abi_pruned: false,
-                            recompiled_this_build: false,
-                            public_headers_dir: None,
-                            modulemap_path: None,
-                            macro_plugins: vec![compiled.clone()],
-                            xcframeworks: Vec::new(),
-                            linker_frameworks: Vec::new(),
-                            linker_libraries: Vec::new(),
-                            has_cxx: false,
-                        },
-                    );
-                }
-            }
-
-            let shared_keys = &plan.shared_host_dep_keys;
-            let direct_keys_set: BTreeSet<String> = direct_keys.iter().cloned().collect();
-            let mut all_macro_keys: Vec<String> = direct_keys.clone();
-            for nk in &nested_keys {
-                if !cached_macros.contains_key(nk) && !direct_keys_set.contains(nk) {
-                    all_macro_keys.push(nk.clone());
-                }
-            }
-            let mut all_host_node_keys: BTreeSet<String> = shared_keys.clone();
-            all_host_node_keys.extend(all_macro_keys.iter().cloned());
-            all_host_node_keys.extend(cached_macros.keys().cloned());
-
-            let mut macro_needed_by_host_dep: BTreeSet<String> = BTreeSet::new();
-            let mut has_host_dependents: BTreeSet<String> = BTreeSet::new();
-            for tk in shared_keys {
-                if let Some(s) = req.graph.targets.get(tk) {
-                    for dk in &s.dependency_keys {
-                        if shared_keys.contains(dk) {
-                            has_host_dependents.insert(dk.clone());
-                        } else if all_host_node_keys.contains(dk) {
-                            macro_needed_by_host_dep.insert(dk.clone());
-                        }
-                    }
-                }
-            }
-            for mk in &all_macro_keys {
-                if let Some(s) = req.graph.targets.get(mk) {
-                    for dk in &s.dependency_keys {
-                        if shared_keys.contains(dk) {
-                            has_host_dependents.insert(dk.clone());
-                        }
-                    }
-                }
-            }
-
-            let t_host_deps = Instant::now();
-            let direct_ok_macros: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-            let direct_errs: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-            let host_profs: Mutex<Vec<SpmTargetProfile>> = Mutex::new(Vec::new());
-
-            std::thread::scope(|hs| {
-                // Publish any System host deps immediately.
-                let mut compile_host_deps = Vec::new();
-                for tk in shared_keys {
-                    let spec = &req.graph.targets[tk];
-                    if spec.target_type == SpmTargetType::System {
-                        let pub_h = spec.public_headers_dir.clone().or_else(|| {
-                            spec.system_modulemap_path
-                                .as_ref()
-                                .and_then(|p| p.parent())
-                                .map(Path::to_path_buf)
-                        });
-                        let art = BuiltDirectSpmTarget {
-                            key: spec.key.clone(),
-                            module_name: spec.module_name.clone(),
-                            public_headers_dir: pub_h.clone(),
-                            modulemap_path: spec.system_modulemap_path.clone(),
-                            linker_frameworks: spec.linker_frameworks.clone(),
-                            linker_libraries: spec.linker_libraries.clone(),
-                            ..Default::default()
-                        };
-                        host_interfaces.lock().unwrap().insert(
-                            tk.clone(),
-                            SpmInterfaceInfo {
-                                module_name: spec.module_name.clone(),
-                                public_headers_dir: pub_h,
-                                modulemap_path: spec.system_modulemap_path.clone(),
-                                linker_frameworks: spec.linker_frameworks.clone(),
-                                linker_libraries: spec.linker_libraries.clone(),
-                                ..Default::default()
-                            },
-                        );
-                        host_built.lock().unwrap().insert(tk.clone(), art);
-                    } else {
-                        compile_host_deps.push(tk.clone());
-                    }
-                }
-
-                // Spawn shared host dependency compilation workers ONCE (Tier 0 priority so
-                // `swift-syntax` never starves behind leaf iOS targets).
-                for tk in &compile_host_deps {
-                    let tk = tk.clone();
-                    let spec = &req.graph.targets[&tk];
-                    let is_leaf = !has_host_dependents.contains(&tk);
-                    let ifaces_ref = &host_interfaces;
-                    let iface_cv_ref = &host_iface_cv;
-                    let built_ref = &host_built;
-                    let built_cv_ref = &host_built_cv;
-                    let failed_ref = &host_failed;
-                    let err_ref = &record_host_err;
-                    let all_nodes_ref = &all_host_node_keys;
-                    let host_tc_ref = host_tc;
-                    let host_min_os_ref = host_min_os.as_str();
-                    let host_triple_ref = &host_triple;
-                    let host_tc_domain_ref = &host_tc_domain;
-                    let host_cache_ref = &host_cache_dir;
-                    let host_mod_ref = &host_module_cache;
-                    let host_work_ref = &host_work_root;
-                    let host_tuning_ref = &host_tuning;
-                    let host_counters_ref = &host_counters;
-                    let host_hdr_ref = &host_hdr_cache;
-                    let host_pcm_gate_ref = &host_pcm_gate;
-                    let host_profs_ref = &host_profs;
-                    hs.spawn(move || {
-                        let t_wait_start = Instant::now();
-                        let start_ms = t_host_deps.elapsed().as_millis() as u64;
-                        let dep_arts = {
-                            let mut guard = ifaces_ref.lock().unwrap();
-                            loop {
-                                if failed_ref.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                let ready = spec.dependency_keys.iter().all(|dk| {
-                                    !all_nodes_ref.contains(dk) || guard.contains_key(dk)
-                                });
-                                if ready {
-                                    break collect_transitive_spm_interfaces(
-                                        spec, req.graph, &guard,
-                                    );
-                                }
-                                guard = iface_cv_ref.wait(guard).unwrap();
-                            }
-                        };
-                        if failed_ref.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let mut prof = SpmTargetProfile {
-                            name: spec.module_name.clone(),
-                            start_ms,
-                            wait_iface_ms: t_wait_start.elapsed().as_millis() as u64,
-                            plugin_ms: 0,
-                            res_ms: 0,
-                            c_ms: 0,
-                            emit_wait_ms: 0,
-                            emit_ms: 0,
-                            codegen_wait_ms: 0,
-                            codegen_ms: 0,
-                            ar_ms: 0,
-                            cas_ms: 0,
-                            end_ms: 0,
-                            swift_files: 0,
-                            c_files: 0,
-                            is_leaf,
-                            mode: "hit",
-                            slots: 0,
-                        };
-                        let host_ctx = DirectBuildCtx {
-                            tc: host_tc_ref,
-                            tc_domain: Some(host_tc_domain_ref),
-                            cache_dir: host_cache_ref,
-                            global_cache_dir: None,
-                            shared_module_cache: host_mod_ref,
-                            session_file: None,
-                            sandbox: req.ctx.sandbox,
-                            flag_policy: req.ctx.flag_policy,
-                            stat_cache: req.ctx.stat_cache,
-                            hdr_dir_cache: host_hdr_ref,
-                            budget: Some(req.budget),
-                            pcm_gate: Some(host_pcm_gate_ref),
-                            counters: host_counters_ref,
-                            cocoapods_state_digest: None,
-                            source_packages_dirs: req.ctx.source_packages_dirs,
-                            index_store_path: None,
-                            mat_dir: None,
-                        };
-                        match compile_single_spm_target_pipelined(
-                            &SpmSingleTargetSpec {
-                                spec,
-                                graph: req.graph,
-                                dep_arts: &dep_arts.declared,
-                                declared_dep_arts: &dep_arts.declared,
-                                source_root: req.source_root,
-                                work_root: host_work_ref,
-                                min_os: host_min_os_ref,
-                                triple: host_triple_ref,
-                                is_debug: true,
-                                tuning: host_tuning_ref,
-                                is_spm_leaf: is_leaf,
-                                is_external_pkg: true,
-                                allow_untrusted_plugins: req.allow_untrusted_plugins,
-                                host_plugin_flags: &[],
-                                priority_boost: true,
-                            },
-                            &host_ctx,
-                            &mut prof,
-                            |info| {
-                                ifaces_ref.lock().unwrap().insert(tk.clone(), info);
-                                iface_cv_ref.notify_all();
-                            },
-                        ) {
-                            Ok(art) => {
-                                prof.end_ms = t_host_deps.elapsed().as_millis() as u64;
-                                host_profs_ref.lock().unwrap().push(prof);
-                                built_ref.lock().unwrap().insert(tk, art);
-                                built_cv_ref.notify_all();
-                            }
-                            Err(e) => err_ref(e),
-                        }
-                    });
-                }
-
-                // Spawn macro link workers: wait on their transitive host `.a` archives, then
-                // compile & link the small `.macro` target directly and publish immediately
-                // (including into `host_interfaces` so downstream macros depending on this
-                // macro via a shared library like `CasePaths` unlock immediately!).
-                for mtk in &all_macro_keys {
-                    let mtk = mtk.clone();
-                    let spec = &req.graph.targets[&mtk];
-                    let ms = all_spec_by_key[mtk.as_str()].clone();
-                    let is_direct_requested = direct_keys_set.contains(&mtk);
-                    let is_depended_by_host = macro_needed_by_host_dep.contains(&mtk);
-                    let dep_order = collect_transitive_host_dep_keys(spec, req.graph, shared_keys);
-                    let ifaces_ref = &host_interfaces;
-                    let iface_cv_ref = &host_iface_cv;
-                    let built_ref = &host_built;
-                    let built_cv_ref = &host_built_cv;
-                    let failed_ref = &host_failed;
-                    let err_ref = &record_host_err;
-                    let host_tc_ref = host_tc;
-                    let host_min_os_ref = host_min_os.as_str();
-                    let host_triple_ref = &host_triple;
-                    let host_tc_domain_ref = &host_tc_domain;
-                    let host_cache_ref = &host_cache_dir;
-                    let host_mod_ref = &host_module_cache;
-                    let host_work_ref = &host_work_root;
-                    let host_counters_ref = &host_counters;
-                    let host_hdr_ref = &host_hdr_cache;
-                    let host_pcm_gate_ref = &host_pcm_gate;
-                    let ok_set_ref = &direct_ok_macros;
-                    let direct_errs_ref = &direct_errs;
-                    let on_ready_ref = &on_ready;
-                    hs.spawn(move || {
-                            let start_ms = req.spm_phase_start.elapsed().as_secs_f64() * 1000.0;
-                            let t_m = Instant::now();
-                            let built_snap: BTreeMap<String, BuiltDirectSpmTarget> = {
-                                let mut guard = built_ref.lock().unwrap();
-                                loop {
-                                    if failed_ref.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                    if dep_order.iter().all(|dk| guard.contains_key(dk)) {
-                                        break dep_order
-                                            .iter()
-                                            .filter_map(|dk| {
-                                                guard.get(dk).map(|a| (dk.clone(), a.clone()))
-                                            })
-                                            .collect();
-                                    }
-                                    guard = built_cv_ref.wait(guard).unwrap();
-                                }
-                            };
-                            let host_ctx = DirectBuildCtx {
-                                tc: host_tc_ref,
-                                tc_domain: Some(host_tc_domain_ref),
-                                cache_dir: host_cache_ref,
-                                global_cache_dir: None,
-                                shared_module_cache: host_mod_ref,
-                                session_file: None,
-                                sandbox: req.ctx.sandbox,
-                                flag_policy: req.ctx.flag_policy,
-                                stat_cache: req.ctx.stat_cache,
-                                hdr_dir_cache: host_hdr_ref,
-                                budget: Some(req.budget),
-                                pcm_gate: Some(host_pcm_gate_ref),
-                                counters: host_counters_ref,
-                                cocoapods_state_digest: None,
-                                source_packages_dirs: req.ctx.source_packages_dirs,
-                                index_store_path: None,
-                                mat_dir: None,
-                            };
-                            match compile_and_link_single_host_macro_direct(
-                                spec,
-                                &ms,
-                                &dep_order,
-                                &built_snap,
-                                host_tc_ref,
-                                host_min_os_ref,
-                                host_triple_ref,
-                                host_mod_ref,
-                                host_work_ref,
-                                req.macro_cache_root,
-                                hash_ctx_ref,
-                                &host_ctx,
-                            ) {
-                                Ok(compiled) => {
-                                    // Publish into `host_interfaces` so host libraries like
-                                    // `CasePaths` waiting on this macro unlock immediately.
-                                    ifaces_ref.lock().unwrap().insert(
-                                        mtk.clone(),
-                                        SpmInterfaceInfo {
-                                            module_name: spec.module_name.clone(),
-                                            swiftmodule_dir: None,
-                                            swiftmodule_digest: None,
-                                            abi_pruned: false,
-                                            recompiled_this_build: false,
-                                            public_headers_dir: None,
-                                            modulemap_path: None,
-                                            macro_plugins: vec![compiled.clone()],
-                                            xcframeworks: Vec::new(),
-                                            linker_frameworks: Vec::new(),
-                                            linker_libraries: Vec::new(),
-                                            has_cxx: false,
-                                        },
-                                    );
-                                    iface_cv_ref.notify_all();
-                                    if is_direct_requested {
-                                        if req.ctx.global_cache_dir.is_some() {
-                                            let pkg_hash = compute_host_macro_pkg_hash_with_context(
-                                                &ms,
-                                                Some(&req.target_tc.swift_version),
-                                                hash_ctx_ref,
-                                            );
-                                            req.ctx
-                                                .counters
-                                                .record_global_use("host-macros", &pkg_hash);
-                                        }
-                                        ok_set_ref.lock().unwrap().insert(mtk.clone());
-                                        on_ready_ref(
-                                            &mtk,
-                                            compiled,
-                                            start_ms,
-                                            t_m.elapsed().as_secs_f64() * 1000.0,
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    if direct_profile_enabled() {
-                                        eprintln!(
-                                            "[direct-profile] host_macro_direct fallback target={} err={err:#}",
-                                            ms.target_name
-                                        );
-                                    }
-                                    direct_errs_ref
-                                        .lock()
-                                        .unwrap()
-                                        .insert(mtk.clone(), format!("{err:#}"));
-                                    if is_depended_by_host {
-                                        err_ref(err);
-                                    }
-                                }
-                            }
-                        });
-                }
-            });
-
-            if let Some(ph) = host_prewarm_handle {
-                let _ = ph.join();
-            }
-            host_counters.join_bg_cas();
-            if direct_profile_enabled() {
-                let mut hps = host_profs.into_inner().unwrap();
-                hps.sort_by_key(|r| std::cmp::Reverse(r.end_ms));
-                for r in hps.iter().take(8) {
-                    eprintln!(
-                            "[direct-profile] host_dep {:<26} end={:5}ms wait_dep={:5}ms emit={:5}ms cg_w={:5}ms cg={:5}ms c={:4}ms sw={:3} mode={} slots={}",
-                            r.name, r.end_ms, r.wait_iface_ms, r.emit_ms, r.codegen_wait_ms, r.codegen_ms, r.c_ms, r.swift_files, r.mode, r.slots
-                        );
-                }
-                eprintln!(
-                        "[direct-profile] host_macros_direct_batch shared_deps={} direct_macros={} ok={} wall_ms={} err={}",
-                        shared_keys.len(),
-                        direct_keys.len(),
-                        direct_ok_macros.lock().unwrap().len(),
-                        t_host_deps.elapsed().as_millis(),
-                        host_err
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .map(|e| format!("{e:#}"))
-                            .unwrap_or_else(|| "none".into())
-                    );
-            }
-
             // Transparently fall back to `swift build` for any direct macro that did not finish.
-            let ok_set = direct_ok_macros.into_inner().unwrap();
-            let mut direct_errs = direct_errs.into_inner().unwrap();
-            let deps_err = host_err.lock().unwrap().as_ref().map(|e| format!("{e:#}"));
             for mtk in &direct_keys {
-                if !ok_set.contains(mtk)
+                if !batch_res.ok_macros.contains(mtk)
                     && let Some(&ms) = spec_by_key.get(mtk.as_str())
                 {
-                    let why = match (direct_errs.remove(mtk), &deps_err) {
+                    let why = match (batch_res.direct_errs.remove(mtk), &batch_res.deps_err) {
                         (Some(e), _) => format!("direct host compilation failed: {e}"),
                         (None, Some(e)) => format!("a shared host dependency failed: {e}"),
                         (None, None) => "direct host compilation did not finish".to_string(),
@@ -1222,446 +1253,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_spm_target(key: &str, tt: SpmTargetType, deps: &[&str]) -> ResolvedSpmTarget {
-        let (pkg, name) = key.split_once("::").unwrap();
-        ResolvedSpmTarget {
-            key: key.into(),
-            package_name: pkg.into(),
-            package_identity: pkg.into(),
-            package_root: PathBuf::from(format!("/tmp/{pkg}")),
-            name: name.into(),
-            module_name: name.into(),
-            target_type: tt,
-            target_dir: PathBuf::from(format!("/tmp/{pkg}/Sources/{name}")),
-            public_headers_dir: None,
-            sources: Vec::new(),
-            resources: Vec::new(),
-            copy_resources: Vec::new(),
-            core_data_models: Vec::new(),
-            core_data_mapping_models: Vec::new(),
-            dependency_keys: deps.iter().map(|s| (*s).to_string()).collect(),
-            has_unrepresented_host_deps: false,
-            plugin_usages: Vec::new(),
-            swift_language_mode: "5".into(),
-            deployment_target: None,
-            package_access: false,
-            swift_flags: Vec::new(),
-            c_flags: Vec::new(),
-            cxx_flags: Vec::new(),
-            c_language_standard: None,
-            cxx_language_standard: None,
-            linker_frameworks: Vec::new(),
-            linker_libraries: Vec::new(),
-            binary_xcframework_path: None,
-            system_modulemap_path: None,
-            header_search_dirs: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn plan_host_macros_direct_deduplicates_shared_swift_syntax_and_falls_back_on_plugins() {
-        let mut graph = FullSpmGraph::default();
-        graph.targets.insert(
-            "swift-syntax::SwiftSyntax".into(),
-            mk_spm_target("swift-syntax::SwiftSyntax", SpmTargetType::Regular, &[]),
-        );
-        graph.targets.insert(
-            "swift-syntax::SwiftSyntaxMacros".into(),
-            mk_spm_target(
-                "swift-syntax::SwiftSyntaxMacros",
-                SpmTargetType::Regular,
-                &["swift-syntax::SwiftSyntax"],
-            ),
-        );
-        graph.targets.insert(
-            "case-paths::CasePathsMacros".into(),
-            mk_spm_target(
-                "case-paths::CasePathsMacros",
-                SpmTargetType::Macro,
-                &["swift-syntax::SwiftSyntaxMacros"],
-            ),
-        );
-        graph.targets.insert(
-            "case-paths::CasePaths".into(),
-            mk_spm_target(
-                "case-paths::CasePaths",
-                SpmTargetType::Regular,
-                &["case-paths::CasePathsMacros"],
-            ),
-        );
-        graph.targets.insert(
-            "stateful::StatefulMacros".into(),
-            mk_spm_target(
-                "stateful::StatefulMacros",
-                SpmTargetType::Macro,
-                &["swift-syntax::SwiftSyntaxMacros", "case-paths::CasePaths"],
-            ),
-        );
-        let mut plugin_macro = mk_spm_target(
-            "custom::PluginMacro",
-            SpmTargetType::Macro,
-            &["swift-syntax::SwiftSyntaxMacros"],
-        );
-        plugin_macro
-            .plugin_usages
-            .push(("CodeGenPlugin".into(), None));
-        graph
-            .targets
-            .insert("custom::PluginMacro".into(), plugin_macro);
-
-        let plan = plan_host_macros_direct(
-            &graph,
-            &[
-                "case-paths::CasePathsMacros".into(),
-                "stateful::StatefulMacros".into(),
-                "custom::PluginMacro".into(),
-            ],
-        );
-        assert_eq!(
-            plan.direct_macro_keys,
-            vec!["case-paths::CasePathsMacros", "stateful::StatefulMacros"]
-        );
-        assert_eq!(
-            plan.fallback_macro_keys,
-            vec![(
-                "custom::PluginMacro".to_string(),
-                "the macro uses a build tool plugin".to_string()
-            )]
-        );
-        assert!(plan.nested_macro_keys.is_empty());
-        assert_eq!(plan.shared_host_dep_keys.len(), 3);
-        assert!(plan
-            .shared_host_dep_keys
-            .contains("swift-syntax::SwiftSyntax"));
-        assert!(plan
-            .shared_host_dep_keys
-            .contains("swift-syntax::SwiftSyntaxMacros"));
-        assert!(plan.shared_host_dep_keys.contains("case-paths::CasePaths"));
-
-        // When only the outer macro is uncached, the inner macro is tracked in `nested_macro_keys`.
-        let nested_plan = plan_host_macros_direct(&graph, &["stateful::StatefulMacros".into()]);
-        assert_eq!(
-            nested_plan.direct_macro_keys,
-            vec!["stateful::StatefulMacros"]
-        );
-        assert!(nested_plan
-            .nested_macro_keys
-            .contains("case-paths::CasePathsMacros"));
-    }
-
-    #[test]
-    fn macro_pin_closure_follows_transitive_target_dependencies_only() {
-        let mut graph = FullSpmGraph::default();
-        for (key, tt, deps) in [
-            ("swift-syntax::SwiftSyntax", SpmTargetType::Regular, &[][..]),
-            (
-                "swift-syntax::SwiftSyntaxMacros",
-                SpmTargetType::Regular,
-                &["swift-syntax::SwiftSyntax"][..],
-            ),
-            ("shim::Shim", SpmTargetType::Regular, &[][..]),
-            (
-                "Helpers::MacroHelpers",
-                SpmTargetType::Regular,
-                &["swift-syntax::SwiftSyntaxMacros", "shim::Shim"][..],
-            ),
-            (
-                "app-macros::AppMacros",
-                SpmTargetType::Macro,
-                &["Helpers::MacroHelpers"][..],
-            ),
-            ("alamofire::Alamofire", SpmTargetType::Regular, &[][..]),
-            (
-                "broken::BrokenMacros",
-                SpmTargetType::Macro,
-                &["missing::Gone"][..],
-            ),
-        ] {
-            graph
-                .targets
-                .insert(key.into(), mk_spm_target(key, tt, deps));
-        }
-        // swift-syntax and alamofire are checkouts named by identity; `shim` is checked out under
-        // another directory name, so only its root places it in a checkout. `app-macros` and
-        // `Helpers` are local path packages without pins.
-        for (id, root) in [
-            ("swift-syntax", "/tmp/swift-syntax"),
-            ("alamofire", "/tmp/alamofire"),
-            ("swift-shim", "/tmp/shim"),
-        ] {
-            graph
-                .checkouts_by_identity
-                .insert(id.into(), PathBuf::from(root));
-        }
-        let closure = macro_pin_closure(&graph, "app-macros::AppMacros").unwrap();
-        assert_eq!(
-            closure.into_iter().collect::<Vec<_>>(),
-            ["shim", "swift-syntax"]
-        );
-        // A dependency the graph does not know leaves the closure unknown (full-file hashing).
-        assert_eq!(macro_pin_closure(&graph, "broken::BrokenMacros"), None);
-        assert_eq!(macro_pin_closure(&graph, "nope::Nope"), None);
-
-        // A build tool plugin anywhere in the closure brings in a package that is not a
-        // dependency edge, so the closure is unknown.
-        let mut with_plugin = graph.clone();
-        with_plugin
-            .targets
-            .get_mut("swift-syntax::SwiftSyntax")
-            .unwrap()
-            .plugin_usages
-            .push(("Gen".into(), Some("gen-plugin".into())));
-        assert_eq!(
-            macro_pin_closure(&with_plugin, "app-macros::AppMacros"),
-            None
-        );
-
-        // So does a dependency the graph dropped that the host macOS debug build keeps.
-        let mut host_only = graph.clone();
-        host_only
-            .targets
-            .get_mut("Helpers::MacroHelpers")
-            .unwrap()
-            .has_unrepresented_host_deps = true;
-        assert_eq!(macro_pin_closure(&host_only, "app-macros::AppMacros"), None);
-        assert!(macro_pin_closure(&host_only, "swift-syntax::SwiftSyntaxMacros").is_some());
-    }
-
-    /// A checked-out package `host-macros` under `root` whose macros reach helpers through
-    /// `.when(platforms: [.macOS])` and `.when(configuration: .debug)` edges, directly or via
-    /// `Bridge`, loaded as a SwiftPM graph for `platform` and configuration.
-    fn load_host_conditional_macro_graph(
-        root: &Path,
-        platform: ApplePlatform,
-        is_debug: bool,
-    ) -> FullSpmGraph {
-        let pkg = root.join("SourcePackages/checkouts/host-macros");
-        let names = [
-            "MacHelper",
-            "DebugHelper",
-            "IOSHelper",
-            "Bridge",
-            "OnMac",
-            "OnDebug",
-            "OnIOS",
-            "ViaBridge",
-            "Plain",
-        ];
-        for name in names {
-            let dir = pkg.join("Sources").join(name);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join(format!("{name}.swift")), "public let v = 1\n").unwrap();
-        }
-        fs::write(
-            pkg.join("Package.swift"),
-            r#"// swift-tools-version: 5.9
-import PackageDescription
-import CompilerPluginSupport
-
-let package = Package(
-    name: "HostMacros",
-    targets: [
-        .target(name: "MacHelper"),
-        .target(name: "DebugHelper"),
-        .target(name: "IOSHelper"),
-        .target(name: "Bridge", dependencies: [.target(name: "MacHelper", condition: .when(platforms: [.macOS]))]),
-        .macro(name: "OnMac", dependencies: [.target(name: "MacHelper", condition: .when(platforms: [.macOS]))]),
-        .macro(name: "OnDebug", dependencies: [.target(name: "DebugHelper", condition: .when(configuration: .debug))]),
-        .macro(name: "OnIOS", dependencies: [.target(name: "IOSHelper", condition: .when(platforms: [.iOS]))]),
-        .macro(name: "ViaBridge", dependencies: ["Bridge"]),
-        .macro(name: "Plain", dependencies: ["MacHelper"]),
-    ]
-)
-"#,
-        )
-        .unwrap();
-        crate::spm_graph::load_full_spm_graph(
-            Path::new("/usr/bin/swift"),
-            Path::new("/Applications/Xcode.app/Contents/Developer"),
-            "6.4",
-            &root.join("cas"),
-            None,
-            root,
-            &[],
-            &["host-macros".to_string()],
-            &[],
-            &[],
-            platform,
-            is_debug,
-            false,
-        )
-        .unwrap()
-    }
-
-    /// A-2: a macro whose dependency holds only on macOS or in Debug is planned from an iOS
-    /// Release graph that leaves it out, and one whose dependency holds only on iOS from a graph
-    /// that keeps it, so its key hashes every pin; the macOS Debug graph resolves each edge as
-    /// the host does and narrows the key.
-    #[test]
-    fn macro_pin_closure_falls_back_for_host_only_conditional_dependencies() {
-        let td = tempfile::tempdir().unwrap();
-        let pinned = Some(BTreeSet::from(["host-macros".to_string()]));
-
-        let ios_release = load_host_conditional_macro_graph(td.path(), ApplePlatform::Ios, false);
-        for mtk in [
-            "host-macros::OnMac",
-            "host-macros::OnDebug",
-            "host-macros::OnIOS",
-            "host-macros::ViaBridge",
-        ] {
-            assert_eq!(macro_pin_closure(&ios_release, mtk), None, "{mtk}");
-        }
-        assert_eq!(
-            macro_pin_closure(&ios_release, "host-macros::Plain"),
-            pinned
-        );
-
-        let macos_debug = load_host_conditional_macro_graph(td.path(), ApplePlatform::MacOs, true);
-        for mtk in [
-            "host-macros::OnMac",
-            "host-macros::OnDebug",
-            "host-macros::OnIOS",
-            "host-macros::ViaBridge",
-            "host-macros::Plain",
-        ] {
-            assert_eq!(macro_pin_closure(&macos_debug, mtk), pinned, "{mtk}");
-        }
-    }
-
-    /// A-2: the direct host compiler links the closure this platform's graph resolved, so a
-    /// macro that reaches a macOS-only or Debug-only edge in an iOS Release graph, or an iOS-only
-    /// edge the host build leaves out, is built with `swift build` and says why; on the macOS
-    /// Debug graph the same macros compile directly.
-    #[test]
-    fn plan_host_macros_direct_falls_back_for_host_only_conditional_dependencies() {
-        let td = tempfile::tempdir().unwrap();
-        let keys: Vec<String> = ["OnMac", "OnDebug", "OnIOS", "ViaBridge", "Plain"]
-            .into_iter()
-            .map(|n| format!("host-macros::{n}"))
-            .collect();
-        let why = "has a dependency edge that the macOS host build and this platform's graph resolve differently";
-
-        let ios_release = load_host_conditional_macro_graph(td.path(), ApplePlatform::Ios, false);
-        let plan = plan_host_macros_direct(&ios_release, &keys);
-        assert_eq!(plan.direct_macro_keys, ["host-macros::Plain"]);
-        assert_eq!(
-            plan.fallback_macro_keys,
-            [
-                ("host-macros::OnMac".to_string(), format!("the macro {why}")),
-                (
-                    "host-macros::OnDebug".to_string(),
-                    format!("the macro {why}")
-                ),
-                ("host-macros::OnIOS".to_string(), format!("the macro {why}")),
-                (
-                    "host-macros::ViaBridge".to_string(),
-                    format!("dependency 'host-macros::Bridge' {why}")
-                ),
-            ]
-        );
-
-        let macos_debug = load_host_conditional_macro_graph(td.path(), ApplePlatform::MacOs, true);
-        let plan = plan_host_macros_direct(&macos_debug, &keys);
-        assert_eq!(plan.direct_macro_keys, keys);
-        assert!(plan.fallback_macro_keys.is_empty());
-        assert_eq!(
-            plan.shared_host_dep_keys,
-            BTreeSet::from(
-                ["Bridge", "DebugHelper", "MacHelper"].map(|n| format!("host-macros::{n}"))
-            )
-        );
-    }
-
-    #[test]
-    fn resolve_host_macro_min_os_caps_host_version_by_sdk_version() {
-        // macOS 14 host running Xcode 16 (MacOSX15.2 SDK) MUST target 14.0, not 15.0!
-        assert_eq!(resolve_host_macro_min_os(Some("14.6.1"), "15.2"), "14.0");
-        assert_eq!(resolve_host_macro_min_os(Some("15.3"), "15.2"), "15.0");
-        assert_eq!(resolve_host_macro_min_os(Some("26.0"), "26.1"), "26.0");
-        assert_eq!(resolve_host_macro_min_os(Some("26.0"), "15.2"), "15.0");
-        assert_eq!(resolve_host_macro_min_os(Some("14.5"), "14.5"), "14.0");
-        assert_eq!(resolve_host_macro_min_os(None, "15.2"), "14.0");
-    }
-
-    #[test]
-    fn host_macro_pkg_hash_incorporates_workspace_package_resolved_and_host_sdk_build() {
-        let td = tempfile::tempdir().unwrap();
-        let pkg_dir = td.path().join("Packages/MyMacroPkg");
-        fs::create_dir_all(pkg_dir.join("Sources/MyMacros")).unwrap();
-        fs::write(
-            pkg_dir.join("Package.swift"),
-            "// swift-tools-version: 5.9\n",
-        )
-        .unwrap();
-        fs::write(
-            pkg_dir.join("Sources/MyMacros/Plugin.swift"),
-            "public struct P {}\n",
-        )
-        .unwrap();
-        let local_pr = pkg_dir.join("Package.resolved");
-        fs::write(&local_pr, r#"{"version":2,"pins":[]}"#).unwrap();
-
-        let ws_pr = td.path().join("Package.resolved");
-        fs::write(
-            &ws_pr,
-            r#"{"version":2,"pins":[{"identity":"swift-syntax","state":{"revision":"aaa"}}]}"#,
-        )
-        .unwrap();
-
-        let spec = SpmMacroTargetSpec {
-            package_dir: pkg_dir.clone(),
-            package_name: "MyMacroPkg".into(),
-            target_name: "MyMacros".into(),
-            module_name: "MyMacros".into(),
-            custom_path: None,
-            dependencies: Vec::new(),
-            pin_closure: None,
-        };
-
-        let ctx_v1 = HostMacroHashContext {
-            workspace_package_resolved: Some(&ws_pr),
-            host_macos_sdk_build_version: Some("24A335"),
-        };
-        let h1 = compute_host_macro_pkg_hash_with_context(&spec, Some("Swift 6.1"), &ctx_v1);
-
-        // Changing host macOS SDK build version MUST invalidate the macro hash.
-        let ctx_sdk2 = HostMacroHashContext {
-            workspace_package_resolved: Some(&ws_pr),
-            host_macos_sdk_build_version: Some("24B800"),
-        };
-        let h_sdk2 = compute_host_macro_pkg_hash_with_context(&spec, Some("Swift 6.1"), &ctx_sdk2);
-        assert_ne!(
-            h1, h_sdk2,
-            "host macOS SDK build change must invalidate hash"
-        );
-
-        // Changing root workspace Package.resolved MUST invalidate the macro hash.
-        fs::write(
-            &ws_pr,
-            r#"{"version":2,"pins":[{"identity":"swift-syntax","state":{"revision":"bbb"}}]}"#,
-        )
-        .unwrap();
-        let h_ws2 = compute_host_macro_pkg_hash_with_context(&spec, Some("Swift 6.1"), &ctx_v1);
-        assert_ne!(
-            h1, h_ws2,
-            "root workspace Package.resolved edit must invalidate macro hash"
-        );
-
-        // Passing the same file as package-local Package.resolved must match no-ws-override hash.
-        let ctx_same = HostMacroHashContext {
-            workspace_package_resolved: Some(&local_pr),
-            host_macos_sdk_build_version: Some("24A335"),
-        };
-        let ctx_none = HostMacroHashContext {
-            workspace_package_resolved: None,
-            host_macos_sdk_build_version: Some("24A335"),
-        };
-        assert_eq!(
-            compute_host_macro_pkg_hash_with_context(&spec, Some("Swift 6.1"), &ctx_same),
-            compute_host_macro_pkg_hash_with_context(&spec, Some("Swift 6.1"), &ctx_none)
-        );
-    }
-}
+#[path = "host_macros_tests.rs"]
+mod tests;

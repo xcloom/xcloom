@@ -2,7 +2,14 @@
 //! final `ResolvedPbxTarget`.
 
 use super::build_phases::TargetPhaseInputs;
-use super::*;
+use super::{
+    c99_ext_identifier, collect_config_list_names_ref,
+    ensure_bundle_resource_confined_to_source_root, ensure_path_confined_to_source_root,
+    ensure_safe_bundle_leaf_name, push_header_search_path_token_tracked, resolve_config_list_ref,
+    resolve_relative_to_root, split_shell_words, substitute_build_variables,
+    validate_compiler_flags, PbxDictRef, PbxRemoteSwiftPackageRef, PbxResourceItem, PbxValueRef,
+    ResolvedPbxTarget, SourceFileFilter, SyncSkipFiles, PRODUCT_TYPE_LEGACY,
+};
 use crate::unsupported::{UnsupportedInput, PRODUCT_TYPE_AGGREGATE};
 use crate::xcconfig::{xcode_builtin_settings, SettingsStack, XcconfigContext};
 use anyhow::{bail, Result};
@@ -33,6 +40,8 @@ pub(super) struct ProjectIndex<'a> {
     pub(super) product_ref_to_target: &'a BTreeMap<String, String>,
     pub(super) sync_exceptions_by_target:
         &'a BTreeMap<String, Vec<(String, PathBuf, &'a PbxValueRef<'a>)>>,
+    pub(super) sync_phase_exceptions_by_phase:
+        &'a BTreeMap<String, Vec<(String, PathBuf, &'a PbxValueRef<'a>)>>,
     pub(super) target_attributes: Option<&'a PbxDictRef<'a>>,
 }
 
@@ -43,6 +52,7 @@ pub(super) struct TargetRef<'a> {
     pub(super) id: &'a str,
     pub(super) obj: &'a PbxValueRef<'a>,
     pub(super) name: &'a str,
+    pub(super) product_type: &'a str,
     pub(super) is_aggregate: bool,
     pub(super) settings: &'a BTreeMap<String, String>,
 }
@@ -80,6 +90,29 @@ impl ProjectIndex<'_> {
             return filter_matches(single);
         }
         true
+    }
+
+    fn resolve_confined_setting_path(
+        &self,
+        settings: &BTreeMap<String, String>,
+        key: &str,
+        trim_value: bool,
+    ) -> Result<Option<PathBuf>> {
+        match settings
+            .get(key)
+            .map(|v| substitute_build_variables(v, settings))
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(rel) => {
+                let p = resolve_relative_to_root(
+                    self.source_root,
+                    if trim_value { rel.trim() } else { &rel },
+                );
+                ensure_path_confined_to_source_root(&p, self.confine_root, key)?;
+                Ok(Some(p))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Resolve one `PBXNativeTarget`, `PBXAggregateTarget`, or `PBXLegacyTarget` (other target
@@ -225,10 +258,12 @@ impl ProjectIndex<'_> {
         if !settings.contains_key("DEVELOPMENT_LANGUAGE") {
             settings.insert("DEVELOPMENT_LANGUAGE".into(), "en".into());
         }
-        if settings
-            .get("DEVELOPMENT_TEAM")
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true)
+        // Xcode ignores TargetAttributes.DevelopmentTeam for simulator builds.
+        // Promoting it here would change both entitlement prefixes for the entire app.
+        if self.platform != ApplePlatform::IosSimulator
+            && settings
+                .get("DEVELOPMENT_TEAM")
+                .is_none_or(|s| s.trim().is_empty())
             && let Some(attr_team) = target_attributes
                 .and_then(|ta| ta.get(tid))
                 .and_then(|entry| entry.get_str("DevelopmentTeam"))
@@ -252,15 +287,18 @@ impl ProjectIndex<'_> {
             .map(|v| substitute_build_variables(v, &settings))
             .unwrap_or_default();
 
+        // Empty when the project never sets CURRENT_PROJECT_VERSION (NativeBuildSystem.xcspec
+        // defines DefaultValue = "").
         let current_project_version = settings
             .get("CURRENT_PROJECT_VERSION")
             .map(|v| substitute_build_variables(v, &settings))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "1".to_string());
-        settings.insert(
-            "CURRENT_PROJECT_VERSION".into(),
-            current_project_version.clone(),
-        );
+            .unwrap_or_default();
+        if !current_project_version.is_empty() {
+            settings.insert(
+                "CURRENT_PROJECT_VERSION".into(),
+                current_project_version.clone(),
+            );
+        }
 
         let explicit_deployment_target = settings
             .get("IPHONEOS_DEPLOYMENT_TARGET")
@@ -270,79 +308,20 @@ impl ProjectIndex<'_> {
             .clone()
             .unwrap_or_else(|| "17.0".to_string());
 
-        let infoplist_file = match settings
-            .get("INFOPLIST_FILE")
-            .map(|v| substitute_build_variables(v, &settings))
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(rel) => {
-                let p = resolve_relative_to_root(source_root, &rel);
-                ensure_path_confined_to_source_root(&p, confine_root, "INFOPLIST_FILE")?;
-                Some(p)
-            }
-            None => None,
-        };
-
+        let infoplist_file =
+            self.resolve_confined_setting_path(&settings, "INFOPLIST_FILE", false)?;
         let generate_infoplist = settings
             .get("GENERATE_INFOPLIST_FILE")
             .map(|v| v.eq_ignore_ascii_case("YES"))
             .unwrap_or(false);
-
-        let code_sign_entitlements = match settings
-            .get("CODE_SIGN_ENTITLEMENTS")
-            .map(|v| substitute_build_variables(v, &settings))
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(rel) => {
-                let p = resolve_relative_to_root(source_root, &rel);
-                ensure_path_confined_to_source_root(&p, confine_root, "CODE_SIGN_ENTITLEMENTS")?;
-                Some(p)
-            }
-            None => None,
-        };
-
-        let bridging_header = match settings
-            .get("SWIFT_OBJC_BRIDGING_HEADER")
-            .map(|v| substitute_build_variables(v, &settings))
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(rel) => {
-                let p = resolve_relative_to_root(source_root, rel.trim());
-                ensure_path_confined_to_source_root(
-                    &p,
-                    confine_root,
-                    "SWIFT_OBJC_BRIDGING_HEADER",
-                )?;
-                Some(p)
-            }
-            None => None,
-        };
-
-        let prefix_header = match settings
-            .get("GCC_PREFIX_HEADER")
-            .map(|v| substitute_build_variables(v, &settings))
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(rel) => {
-                let p = resolve_relative_to_root(source_root, rel.trim());
-                ensure_path_confined_to_source_root(&p, confine_root, "GCC_PREFIX_HEADER")?;
-                Some(p)
-            }
-            None => None,
-        };
-
-        let modulemap_file = match settings
-            .get("MODULEMAP_FILE")
-            .map(|v| substitute_build_variables(v, &settings))
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(rel) => {
-                let p = resolve_relative_to_root(source_root, rel.trim());
-                ensure_path_confined_to_source_root(&p, confine_root, "MODULEMAP_FILE")?;
-                Some(p)
-            }
-            None => None,
-        };
+        let code_sign_entitlements =
+            self.resolve_confined_setting_path(&settings, "CODE_SIGN_ENTITLEMENTS", false)?;
+        let bridging_header =
+            self.resolve_confined_setting_path(&settings, "SWIFT_OBJC_BRIDGING_HEADER", true)?;
+        let prefix_header =
+            self.resolve_confined_setting_path(&settings, "GCC_PREFIX_HEADER", true)?;
+        let modulemap_file =
+            self.resolve_confined_setting_path(&settings, "MODULEMAP_FILE", true)?;
 
         let mut dep_ids = Vec::new();
         if let Some(deps) = tobj.get_array("dependencies") {
@@ -416,6 +395,7 @@ impl ProjectIndex<'_> {
             id: tid,
             obj: tobj,
             name: &name,
+            product_type: &product_type,
             is_aggregate,
             settings: &settings,
         };
@@ -469,8 +449,26 @@ impl ProjectIndex<'_> {
             bridging_header: bridging_header.as_deref(),
         };
         self.collect_sync_group_members(&target, sync_skip_files, &mut inputs, unsupported_inputs)?;
+        for res in &inputs.files.resources {
+            let p = match res {
+                PbxResourceItem::BundleFile(p) | PbxResourceItem::LocalizedFile { path: p, .. } => {
+                    Some(p.as_path())
+                }
+                _ => None,
+            };
+            if let Some(p) = p
+                && p.is_dir()
+            {
+                ensure_bundle_resource_confined_to_source_root(
+                    p,
+                    confine_root,
+                    "bundle folder resource",
+                )?;
+            }
+        }
         target_header_dirs.extend(std::mem::take(&mut inputs.files.header_dirs));
         let TargetPhaseInputs {
+            intent_codegen,
             swift_package_products,
             files,
             public_headers,
@@ -587,6 +585,33 @@ impl ProjectIndex<'_> {
             settings_diagnostics,
         };
         resolved.apply_source_file_name_filters(unsupported_inputs);
+        // One generator mode per target. Mixed file attributes require Xcode.
+        if !intent_codegen.is_empty() {
+            let mut modes = BTreeSet::new();
+            for path in &resolved.intent_definitions {
+                let mut attrs = intent_codegen
+                    .iter()
+                    .filter(|(p, _)| p == path)
+                    .map(|(_, v)| v.as_str());
+                modes.insert(attrs.next());
+                modes.extend(attrs.map(Some));
+            }
+            let settings = &mut resolved.build_settings;
+            match (modes.len(), modes.first().copied().flatten()) {
+                (0 | 1, None) => (),
+                (1, Some("no")) => {
+                    settings.insert("INTENTS_CODEGEN_LANGUAGE".into(), "None".into());
+                }
+                (1, Some(v @ ("public" | "private" | "project"))) => {
+                    settings.insert("INTENTS_CODEGEN_VISIBILITY".into(), v.into());
+                }
+                _ => unsupported_inputs.push(UnsupportedInput::new(
+                    "intents",
+                    Some(&resolved.name),
+                    "mixed or unknown intent definition code generation attributes",
+                )),
+            }
+        }
         Ok(Some(resolved))
     }
 }

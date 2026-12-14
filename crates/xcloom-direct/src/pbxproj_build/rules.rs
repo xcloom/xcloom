@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -226,38 +226,9 @@ pub fn discover_subproject_paths_in_pbxproj(
             return Ok(Vec::new());
         };
 
-        let mut file_paths = BTreeMap::new();
-        let mut variant_groups = BTreeMap::new();
-        let mut sync_dirs = BTreeMap::new();
-        if let Some(main_group_id) = project_obj.get_str("mainGroup") {
-            let mut visited = BTreeSet::new();
-            super::plan::walk_pbx_group(
-                objects,
-                main_group_id,
-                member_source_root,
-                member_source_root,
-                &mut visited,
-                &mut file_paths,
-                &mut variant_groups,
-                &mut sync_dirs,
-            );
-        }
-        for (id, obj) in objects {
-            if !file_paths.contains_key(id)
-                && obj.get_str("isa") == Some("PBXFileReference")
-                && let Some(p) = obj.get_str("path")
-            {
-                file_paths.insert(
-                    id.to_string(),
-                    super::plan::resolve_pbx_node_path(
-                        member_source_root,
-                        member_source_root,
-                        obj,
-                        p,
-                    ),
-                );
-            }
-        }
+        let file_paths =
+            super::plan::collect_pbx_file_tree(objects, project_obj, member_source_root, false)
+                .file_paths;
 
         let mut sub_ids: BTreeSet<String> = BTreeSet::new();
         if let Some(proj_refs) = project_obj.get_array("projectReferences") {
@@ -311,33 +282,5 @@ pub fn discover_subproject_paths_in_pbxproj(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_rule_glob_matching_handles_patterns_and_file_types() {
-        let rule = PbxBuildRule {
-            name: "Proto".into(),
-            file_type: "pattern.proxy".into(),
-            file_patterns: "*.proto;*.pb".into(),
-            compiler_spec: "com.apple.compilers.proxy.script".into(),
-            script: "echo ok".into(),
-            input_files: Vec::new(),
-            output_files: Vec::new(),
-            output_files_compiler_flags: Vec::new(),
-            run_once_per_architecture: false,
-        };
-        assert!(pbx_build_rule_matches_path(
-            &rule,
-            Path::new("Sources/Msg.proto")
-        ));
-        assert!(pbx_build_rule_matches_path(
-            &rule,
-            Path::new("Schema/Foo.pb")
-        ));
-        assert!(!pbx_build_rule_matches_path(
-            &rule,
-            Path::new("Sources/App.swift")
-        ));
-    }
-}
+#[path = "rules_tests.rs"]
+mod tests;

@@ -9,7 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
+use xcloom_direct::affected::TestPackageDirs;
 use xcloom_direct::AffectedTestsReport;
 
 /// `--affected` report plus what this run leaves out of it.
@@ -17,6 +18,10 @@ use xcloom_direct::AffectedTestsReport;
 pub(crate) struct AffectedSelection {
     #[serde(flatten)]
     pub report: AffectedTestsReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_range: Option<String>,
+    #[serde(default)]
+    pub worktree: bool,
     /// Scheme whose `.xcscheme` testables bound the selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
@@ -51,10 +56,18 @@ impl AffectedSelection {
     pub(crate) fn unscoped(report: AffectedTestsReport) -> Self {
         Self {
             report,
+            git_range: None,
+            worktree: false,
             scheme: None,
             not_in_scheme: Vec::new(),
             ignored_changed_files: Vec::new(),
         }
+    }
+
+    fn scope(&self) -> String {
+        self.scheme
+            .as_ref()
+            .map_or_else(|| "this package".into(), |s| format!("scheme '{s}'"))
     }
 
     /// Warnings for the run report: affected targets this run does not execute.
@@ -67,9 +80,9 @@ impl AffectedSelection {
             .iter()
             .map(|t| t.target.as_str())
             .collect();
-        let scheme = self.scheme.as_deref().unwrap_or("?");
+        let scope = self.scope();
         let mut msg = format!(
-            "affected test target(s) not in scheme '{scheme}' were not run: {}",
+            "affected test target(s) not in {scope} were not run: {}",
             names.join(", ")
         );
         for t in &self.not_in_scheme {
@@ -83,17 +96,23 @@ impl AffectedSelection {
     /// Text lines printed after the affected-tests summary.
     pub(crate) fn render_human(&self) -> String {
         let mut out = String::new();
+        if let Some(range) = &self.git_range {
+            out.push_str(&format!("committed changes: {range}\n"));
+        }
+        if self.worktree {
+            out.push_str("includes uncommitted working tree changes\n");
+        }
         if !self.not_in_scheme.is_empty() {
-            let scheme = self.scheme.as_deref().unwrap_or("?");
+            let scope = self.scope();
             out.push_str(&format!(
-                "warning: {} affected test target(s) are not in scheme '{scheme}' and do not run here:\n",
+                "warning: {} affected test target(s) are not in {scope} and do not run here:\n",
                 self.not_in_scheme.len()
             ));
             for t in &self.not_in_scheme {
                 match &t.run_with {
                     Some(cmd) => out.push_str(&format!("  {}: run with `{cmd}`\n", t.target)),
                     None => out.push_str(&format!(
-                        "  {}: no local package declares it; run it from a scheme that lists it\n",
+                        "  {}: no unambiguous local package found. Check the declaring package or scheme\n",
                         t.target
                     )),
                 }
@@ -154,19 +173,22 @@ pub(crate) fn restrict_to_scheme(
     dropped
 }
 
-/// Describe each dropped target, naming the local SwiftPM package under `root` that declares it.
-pub(crate) fn describe_not_in_scheme(root: &Path, dropped: &[String]) -> Vec<NotInSchemeTarget> {
-    if dropped.is_empty() {
-        return Vec::new();
-    }
-    let packages = local_package_test_targets(root);
+/// Never guess between unrelated packages with the same target name.
+pub(crate) fn describe_not_in_scheme(
+    root: &Path,
+    packages: &TestPackageDirs,
+    dropped: &[String],
+) -> Vec<NotInSchemeTarget> {
     dropped
         .iter()
         .map(|target| {
-            let pkg = packages
-                .iter()
-                .find(|(_, tests)| tests.contains(target))
-                .map(|(dir, _)| dir.display().to_string());
+            let pkg = match packages.get(target).map(Vec::as_slice) {
+                Some([dir]) => fs::canonicalize(dir)
+                    .ok()
+                    .filter(|path| path.starts_with(root))
+                    .and_then(|path| path.into_os_string().into_string().ok()),
+                _ => None,
+            };
             NotInSchemeTarget {
                 target: target.clone(),
                 run_with: pkg.as_ref().map(|dir| {
@@ -180,56 +202,6 @@ pub(crate) fn describe_not_in_scheme(root: &Path, dropped: &[String]) -> Vec<Not
             }
         })
         .collect()
-}
-
-/// Directories skipped while looking for `Package.swift`.
-const SKIP_DIRS: &[&str] = &["node_modules", "build", "DerivedData", "Pods", "Carthage"];
-const MAX_PACKAGE_DEPTH: usize = 5;
-
-/// `(package dir, test target names)` for every parseable `Package.swift` under `root`.
-fn local_package_test_targets(root: &Path) -> Vec<(PathBuf, Vec<String>)> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        let manifest = dir.join("Package.swift");
-        if let Ok(raw) = fs::read_to_string(&manifest)
-            && let Some(dump) =
-                xcloom_direct::spm_graph::try_parse_declarative_package_swift(&raw, &dir)
-        {
-            let tests: Vec<String> = dump
-                .get("targets")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("test"))
-                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
-                .collect();
-            if !tests.is_empty() {
-                out.push((dir.clone(), tests));
-            }
-        }
-        if depth >= MAX_PACKAGE_DEPTH {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !ft.is_dir()
-                || name.starts_with('.')
-                || SKIP_DIRS.contains(&name.as_str())
-                || name.ends_with(".xcodeproj")
-                || name.ends_with(".xcworkspace")
-            {
-                continue;
-            }
-            stack.push((e.path(), depth + 1));
-        }
-    }
-    out.sort();
-    out
 }
 
 fn shell_word(s: &str) -> String {

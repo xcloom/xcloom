@@ -148,6 +148,7 @@ fn reaps_dead_pid_and_expired_ttl_while_preserving_live_leases() {
         adopted: false,
         slim: true,
         slim_plan: None,
+        boot_token: Some("42001:1800000000".into()),
         ..SimLease::default()
     };
     write_lease_atomic(dir, &orphan_lease).unwrap();
@@ -169,15 +170,26 @@ fn reaps_dead_pid_and_expired_ttl_while_preserving_live_leases() {
         adopted: false,
         slim: true,
         slim_plan: None,
+        boot_token: Some("42002:1800000000".into()),
         ..SimLease::default()
     };
     write_lease_atomic(dir, &expired_lease).unwrap();
 
     let mut shut_down = Vec::new();
-    let reaped = reap_expired_leases_in_dir(dir, now, |u| {
-        shut_down.push(u.to_string());
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        dir,
+        now,
+        |u| match u {
+            "BBBB-ORPHAN-2222" => Some("42001:1800000000".into()),
+            "CCCC-EXPIRED-3333" => Some("42002:1800000000".into()),
+            _ => None,
+        },
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut_down.push(u.to_string());
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(reaped.len(), 2);
     assert!(shut_down.contains(&"BBBB-ORPHAN-2222".to_string()));
@@ -217,6 +229,8 @@ struct FakeHost {
     resets: Vec<String>,
     /// Optional pre-existing `launchd_sim` instance simulating a foreign concurrent boot.
     pre_boot_instance: Option<crate::boot::SimBootInstanceInfo>,
+    /// Simulated live `launchd_sim` boot tokens populated on `boot()` and cleared on `shutdown()`.
+    live_tokens: std::collections::BTreeMap<String, crate::boot::SimBootInstanceInfo>,
 }
 
 impl SimHost for FakeHost {
@@ -225,10 +239,20 @@ impl SimHost for FakeHost {
     }
     fn boot(&mut self, dev: &SimulatorDevice, _slim: bool) -> Result<()> {
         self.booted.push(dev.udid.clone());
+        let pid = 45_000 + self.booted.len() as u32;
+        self.live_tokens.insert(
+            dev.udid.clone(),
+            crate::boot::SimBootInstanceInfo {
+                token: format!("{pid}:{NOW}"),
+                pid,
+                start_unix_sec: Some(NOW),
+            },
+        );
         Ok(())
     }
     fn shutdown(&mut self, udid: &str) -> Result<()> {
         self.shut_down.push(udid.to_string());
+        self.live_tokens.remove(udid);
         Ok(())
     }
     fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
@@ -242,8 +266,10 @@ impl SimHost for FakeHost {
         self.resets.push(udid.to_string());
         crate::device_state::ResetReport::default()
     }
-    fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
-        self.pre_boot_instance.clone()
+    fn sim_boot_instance_info(&mut self, udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        self.pre_boot_instance
+            .clone()
+            .or_else(|| self.live_tokens.get(udid).cloned())
     }
 }
 
@@ -370,6 +396,7 @@ fn reaper_never_shuts_down_devices_xcloom_did_not_boot() {
             udid: "OURS-DEAD".into(),
             booted_by_xcloom: true,
             adopted: false,
+            boot_token: Some("42003:1800000000".into()),
             ..base.clone()
         },
     )
@@ -382,10 +409,16 @@ fn reaper_never_shuts_down_devices_xcloom_did_not_boot() {
     .unwrap();
 
     let mut shut = Vec::new();
-    let reaped = reap_expired_leases_in_dir(tmp.path(), NOW, |u| {
-        shut.push(u.to_string());
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        tmp.path(),
+        NOW,
+        |u| (u == "OURS-DEAD").then(|| "42003:1800000000".into()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut.push(u.to_string());
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(reaped, vec!["ADOPTED-DEAD", "LEGACY-EXPIRED", "OURS-DEAD"]);
     assert_eq!(
@@ -458,17 +491,30 @@ fn ttl_only_lease_lives_until_expiry_and_blocks_other_callers() {
     assert!(format!("{err:#}").contains("leased"));
 
     let mut shut: Vec<String> = Vec::new();
-    assert!(reap_expired_leases_in_dir(tmp.path(), NOW + 1, |u| {
-        shut.push(u.into());
-        Ok(())
-    })
+    let tok = l.boot_token.clone();
+    assert!(reap_expired_leases_in_dir_with_probes(
+        tmp.path(),
+        NOW + 1,
+        |_| tok.clone(),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut.push(u.into());
+            Ok(())
+        }
+    )
     .unwrap()
     .is_empty());
     // After expiry an explicit reap shuts it down because XCLoom booted it.
-    let reaped = reap_expired_leases_in_dir(tmp.path(), NOW + 500, |u| {
-        shut.push(u.into());
-        Ok(())
-    })
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        tmp.path(),
+        NOW + 500,
+        |_| tok.clone(),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut.push(u.into());
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(reaped, vec!["ONLY-1"]);
     assert_eq!(shut, vec!["ONLY-1".to_string()]);
@@ -477,6 +523,7 @@ fn ttl_only_lease_lives_until_expiry_and_blocks_other_callers() {
 #[test]
 fn lapsed_xcloom_booted_device_is_reused_without_reboot_and_keeps_shutdown_right() {
     let tmp = TempDir::new().unwrap();
+    let stale_tok = "42004:1800000000";
     let stale = SimLease {
         udid: "STALE-1".into(),
         device_name: "iPhone 17".into(),
@@ -493,6 +540,7 @@ fn lapsed_xcloom_booted_device_is_reused_without_reboot_and_keeps_shutdown_right
         adopted: false,
         slim: true,
         slim_plan: None,
+        boot_token: Some(stale_tok.into()),
         ..SimLease::default()
     };
     write_lease_atomic(tmp.path(), &stale).unwrap();
@@ -503,6 +551,14 @@ fn lapsed_xcloom_booted_device_is_reused_without_reboot_and_keeps_shutdown_right
         ],
         ..FakeHost::default()
     };
+    host.live_tokens.insert(
+        "STALE-1".into(),
+        crate::boot::SimBootInstanceInfo {
+            token: stale_tok.into(),
+            pid: 42_004,
+            start_unix_sec: Some(NOW),
+        },
+    );
     let l = lease_simulator_with(
         &mut host,
         tmp.path(),
@@ -530,15 +586,25 @@ fn default_owner_is_the_parent_process_not_the_cli_itself() {
 
 #[test]
 fn watchdog_script_only_shuts_down_xcloom_booted_devices() {
-    // The detached shell watchdog re-reads the record and gates shutdown on the flag.
+    // The detached POSIX shell watchdog never issues raw unverified `simctl shutdown`: it
+    // preserves `booted_by_xcloom` records for the boot_token-verifying Rust reaper and delegates
+    // outside `.boot-gate.lock` via `$XCLOOM_BIN sim lease --reap-once` when available.
     assert!(WATCHDOG_SH.contains("field booted_by_xcloom"));
     assert!(WATCHDOG_SH.contains(r#"[ "$(field booted_by_xcloom)" = "true" ]"#));
     assert!(WATCHDOG_SH.contains(r#"[ "$OWNER_PID" != "0" ]"#));
-    let shutdown_lines = WATCHDOG_SH
+    let raw_shutdown_lines = WATCHDOG_SH
         .lines()
-        .filter(|l| l.contains("simctl shutdown"))
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with('#') && t.contains("simctl shutdown")
+        })
         .count();
-    assert_eq!(shutdown_lines, 1);
+    assert_eq!(
+        raw_shutdown_lines, 0,
+        "lease_watchdog.sh must never invoke raw unverified simctl shutdown"
+    );
+    assert!(WATCHDOG_SH.contains("sim lease --reap-once"));
+    assert!(!WATCHDOG_SH.contains("XCLOOM_WATCHDOG_SHUTDOWN_BIN"));
 }
 
 #[test]
@@ -3956,6 +4022,7 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
         saw_provisional_lease_during_boot: bool,
         fail_shutdown: bool,
         shut_down: Vec<String>,
+        live_tokens: std::collections::BTreeMap<String, crate::boot::SimBootInstanceInfo>,
     }
 
     impl SimHost for BootFailHost {
@@ -3966,11 +4033,19 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
             let leases = list_leases_in_dir(&self.lease_dir)?;
             self.saw_provisional_lease_during_boot = leases
                 .iter()
-                .any(|l| l.udid == dev.udid && l.booted_by_xcloom);
+                .any(|l| l.udid == dev.udid && l.booted_by_xcloom && l.provisional_boot);
             // Simulate `simctl boot` starting the device before `bootstatus` times out.
             if let Some(d) = self.devices.iter_mut().find(|d| d.udid == dev.udid) {
                 d.state = "Booted".into();
             }
+            self.live_tokens.insert(
+                dev.udid.clone(),
+                crate::boot::SimBootInstanceInfo {
+                    token: format!("46001:{NOW}"),
+                    pid: 46_001,
+                    start_unix_sec: Some(NOW),
+                },
+            );
             anyhow::bail!("simctl bootstatus failed on {}: timed out", dev.udid)
         }
         fn shutdown(&mut self, udid: &str) -> Result<()> {
@@ -3981,6 +4056,7 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
             if let Some(d) = self.devices.iter_mut().find(|d| d.udid == udid) {
                 d.state = "Shutdown".into();
             }
+            self.live_tokens.remove(udid);
             Ok(())
         }
         fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
@@ -3991,6 +4067,12 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
         }
         fn reset_to_clean_baseline(&mut self, _udid: &str) -> crate::device_state::ResetReport {
             crate::device_state::ResetReport::default()
+        }
+        fn sim_boot_instance_info(
+            &mut self,
+            udid: &str,
+        ) -> Option<crate::boot::SimBootInstanceInfo> {
+            self.live_tokens.get(udid).cloned()
         }
     }
 
@@ -4012,6 +4094,7 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
             saw_provisional_lease_during_boot: false,
             fail_shutdown: false,
             shut_down: Vec::new(),
+            live_tokens: std::collections::BTreeMap::new(),
         };
         let err = lease_simulator_with_budget(
             &mut host,
@@ -4034,8 +4117,8 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
         assert!(list_leases_in_dir(tmp.path()).unwrap().is_empty());
     }
 
-    // Subcase 2: boot fails AND immediate shutdown fails -> expired provisional `booted_by_xcloom`
-    // lease remains so the device stays tracked (NOT Foreign) and reaper shuts it down.
+    // Subcase 2: boot fails AND immediate shutdown fails -> expired `booted_by_xcloom` lease with
+    // captured `boot_token` remains so the device stays tracked (NOT Foreign) and reaper shuts it down.
     {
         let tmp = TempDir::new().unwrap();
         let mut host = BootFailHost {
@@ -4044,6 +4127,7 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
             saw_provisional_lease_during_boot: false,
             fail_shutdown: true,
             shut_down: Vec::new(),
+            live_tokens: std::collections::BTreeMap::new(),
         };
         let _ = lease_simulator_with_budget(
             &mut host,
@@ -4056,12 +4140,20 @@ fn failed_boot_records_provisional_lease_and_never_leaks_untracked_foreign_simul
         let leases = list_leases_in_dir(tmp.path()).unwrap();
         assert_eq!(leases.len(), 1);
         assert!(leases[0].booted_by_xcloom);
+        assert!(leases[0].boot_token.is_some());
         assert_eq!(leases[0].state_at(NOW), LeaseState::Expired);
+        let live_tok = host.live_tokens.get("FAIL-SHUT-2").map(|i| i.token.clone());
         let mut reaped_shut = Vec::new();
-        let reaped = reap_expired_leases_in_dir(tmp.path(), NOW, |u| {
-            reaped_shut.push(u.to_string());
-            Ok(())
-        })
+        let reaped = reap_expired_leases_in_dir_with_probes(
+            tmp.path(),
+            NOW,
+            |_| live_tok.clone(),
+            |_| DeviceStateProbe::State("Booted".into()),
+            |u| {
+                reaped_shut.push(u.to_string());
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(reaped, vec!["FAIL-SHUT-2"]);
         assert_eq!(reaped_shut, vec!["FAIL-SHUT-2"]);
@@ -4241,12 +4333,6 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
 
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let shutdown_log = dir.join("shutdown.log");
-    let fake_shutdown = dir.join("fake-shutdown.sh");
-    xcloom_test_support::write_cached_stub_script(
-        &fake_shutdown,
-        &format!("#!/bin/sh\necho \"$1\" >> \"{}\"\n", shutdown_log.display()),
-    );
 
     let expired_a = SimLease {
         udid: "WD-RACE-0001".into(),
@@ -4264,23 +4350,21 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
         adopted: false,
         slim: true,
         slim_plan: None,
+        boot_token: Some("47001:1800000000".into()),
         ..SimLease::default()
     };
 
     std::thread::scope(|s| {
         // 1. Hold `.boot-gate.lock`, spawn watchdog for expired lease A, replace with active lease B,
-        //    release lock -> watchdog must exit without calling shutdown or deleting lease B.
+        //    release lock -> watchdog must exit without invoking `$XCLOOM_BIN` or deleting lease B.
         s.spawn(|| {
             let dir1 = dir.join("case1");
             fs::create_dir_all(&dir1).unwrap();
-            let shutdown_log1 = dir1.join("shutdown.log");
-            let fake_shutdown1 = dir1.join("fake-shutdown.sh");
+            let reap_log1 = dir1.join("reap.log");
+            let fake_xcloom1 = dir1.join("fake-xcloom.sh");
             xcloom_test_support::write_cached_stub_script(
-                &fake_shutdown1,
-                &format!(
-                    "#!/bin/sh\necho \"$1\" >> \"{}\"\n",
-                    shutdown_log1.display()
-                ),
+                &fake_xcloom1,
+                &format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", reap_log1.display()),
             );
             let udid_race = "WD-RACE-0001";
             let lease_path = write_lease_atomic(&dir1, &expired_a).unwrap();
@@ -4303,7 +4387,7 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
                     "100",
                     "0",
                 ])
-                .env("XCLOOM_WATCHDOG_SHUTDOWN_BIN", &fake_shutdown1)
+                .env("XCLOOM_BIN", &fake_xcloom1)
                 .env("XCLOOM_WATCHDOG_POLL_SECS", "0.02")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -4326,13 +4410,14 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
             let status = wd.wait().unwrap();
             assert!(status.success());
             assert!(
-                !shutdown_log1.exists(),
-                "watchdog must not shut down a taken-over simulator"
+                !reap_log1.exists(),
+                "watchdog must not invoke reaper for a taken-over simulator"
             );
             assert_eq!(list_leases_in_dir(&dir1).unwrap(), vec![takeover_b]);
         });
 
-        // 2. Matching expired XCLoom-booted lease IS shut down and unlinked by watchdog.
+        // 2. Expired `booted_by_xcloom: true` lease WITHOUT `$XCLOOM_BIN` MUST remain on disk
+        //    for the token-verifying Rust reaper (never unverified raw `simctl shutdown`!).
         s.spawn(|| {
             let dir2 = dir.join("case2");
             fs::create_dir_all(&dir2).unwrap();
@@ -4352,16 +4437,110 @@ fn lease_watchdog_shell_locks_boot_gate_and_verifies_lease_identity() {
                     "100",
                     "0",
                 ])
-                .env("XCLOOM_WATCHDOG_SHUTDOWN_BIN", &fake_shutdown)
+                .env_remove("XCLOOM_BIN")
                 .env("XCLOOM_WATCHDOG_POLL_SECS", "0.02")
                 .status()
                 .unwrap();
             assert!(status2.success());
             assert!(
-                !exp_path.exists(),
-                "expired matching lease must be unlinked"
+                exp_path.is_file(),
+                "booted_by_xcloom record must stay on disk for token-verified Rust reaper"
             );
-            assert_eq!(fs::read_to_string(&shutdown_log).unwrap().trim(), udid_exp);
+        });
+
+        // 3. Expired `booted_by_xcloom: true` lease WITH `$XCLOOM_BIN` invokes
+        //    `$XCLOOM_BIN sim lease --reap-once` strictly OUTSIDE `.boot-gate.lock` with
+        //    `XCLOOM_SIM_LEASE_DIR` set to the lease directory.
+        s.spawn(|| {
+            let dir3 = dir.join("case3");
+            fs::create_dir_all(&dir3).unwrap();
+            let udid_del = "WD-EXP-0003";
+            let expired_own = SimLease {
+                udid: udid_del.into(),
+                ..expired_a.clone()
+            };
+            let exp_path = write_lease_atomic(&dir3, &expired_own).unwrap();
+            let reap_log3 = dir3.join("reap.log");
+            let fake_xcloom3 = dir3.join("fake-xcloom.sh");
+            xcloom_test_support::write_cached_stub_script(
+                &fake_xcloom3,
+                &format!(
+                    r#"#!/bin/sh
+LOCK_FREE="no"
+if /usr/bin/perl -e 'use Fcntl qw(:flock); open(my $fh, "+>>", $ARGV[0]) or exit 1; exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1);' "$XCLOOM_SIM_LEASE_DIR/.boot-gate.lock"; then
+    LOCK_FREE="yes"
+fi
+echo "DIR=$XCLOOM_SIM_LEASE_DIR LOCK_FREE=$LOCK_FREE ARGS=$*" >> "{}"
+"#,
+                    reap_log3.display()
+                ),
+            );
+            let status3 = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    WATCHDOG_SH,
+                    "xcloom-sim-lease-watchdog",
+                    &exp_path.to_string_lossy(),
+                    udid_del,
+                    "100",
+                    "0",
+                ])
+                .env("XCLOOM_BIN", &fake_xcloom3)
+                .env("XCLOOM_WATCHDOG_POLL_SECS", "0.02")
+                .status()
+                .unwrap();
+            assert!(status3.success());
+            let logged = fs::read_to_string(&reap_log3).expect("reap delegation log");
+            assert!(
+                logged.contains("LOCK_FREE=yes") && logged.contains("ARGS=sim lease --reap-once"),
+                "expected unlocked delegation to `sim lease --reap-once`, got: {logged}"
+            );
+            assert!(
+                logged.contains(&format!("DIR={}", dir3.display())),
+                "expected XCLOOM_SIM_LEASE_DIR to match lease dir, got: {logged}"
+            );
+        });
+
+        // 4. Expired adopted lease (`booted_by_xcloom: false`) is unlinked cleanly without
+        //    invoking `$XCLOOM_BIN`.
+        s.spawn(|| {
+            let dir4 = dir.join("case4");
+            fs::create_dir_all(&dir4).unwrap();
+            let udid_ad = "WD-ADOPT-0004";
+            let adopted = SimLease {
+                udid: udid_ad.into(),
+                booted_by_xcloom: false,
+                adopted: true,
+                boot_token: None,
+                ..expired_a.clone()
+            };
+            let ad_path = write_lease_atomic(&dir4, &adopted).unwrap();
+            let reap_log4 = dir4.join("reap.log");
+            let fake_xcloom4 = dir4.join("fake-xcloom.sh");
+            xcloom_test_support::write_cached_stub_script(
+                &fake_xcloom4,
+                &format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", reap_log4.display()),
+            );
+            let status4 = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    WATCHDOG_SH,
+                    "xcloom-sim-lease-watchdog",
+                    &ad_path.to_string_lossy(),
+                    udid_ad,
+                    "100",
+                    "0",
+                ])
+                .env("XCLOOM_BIN", &fake_xcloom4)
+                .env("XCLOOM_WATCHDOG_POLL_SECS", "0.02")
+                .status()
+                .unwrap();
+            assert!(status4.success());
+            assert!(!ad_path.exists(), "expired adopted lease must be unlinked");
+            assert!(
+                !reap_log4.exists(),
+                "adopted lease cleanup must not invoke reaper"
+            );
         });
     });
 }
@@ -4923,11 +5102,18 @@ fn kept_run_simulator_lease_lives_by_idle_ttl_and_is_reaped_after_it() {
     .is_err());
 
     let mut shut: Vec<String> = Vec::new();
+    let keep_tok = lease.boot_token.clone();
     let reap = |now: u64, shut: &mut Vec<String>| {
-        reap_expired_leases_in_dir(tmp.path(), now, |u| {
-            shut.push(u.to_string());
-            Ok(())
-        })
+        reap_expired_leases_in_dir_with_probes(
+            tmp.path(),
+            now,
+            |_| keep_tok.clone(),
+            |_| DeviceStateProbe::State("Booted".into()),
+            |u| {
+                shut.push(u.to_string());
+                Ok(())
+            },
+        )
         .unwrap()
     };
     assert!(reap(NOW + 1000, &mut shut).is_empty());
@@ -4978,4 +5164,1688 @@ fn lease_pool_never_shuts_down_foreign_simulator_when_preboot_launchd_sim_raced_
         list_leases_in_dir(tmp.path()).unwrap().is_empty(),
         "provisional lease must be cleaned up"
     );
+}
+
+#[test]
+fn pool_lease_captures_boot_token_and_reaper_skips_rebooted_foreign_simulator() {
+    use crate::boot::SimBootInstanceInfo;
+    use std::collections::BTreeMap;
+
+    struct BootTokenHost {
+        devices: Vec<SimulatorDevice>,
+        live_tokens: BTreeMap<String, SimBootInstanceInfo>,
+        next_pid: u32,
+        booted: Vec<String>,
+        shut_down: Vec<String>,
+        resets: Vec<String>,
+    }
+
+    impl BootTokenHost {
+        fn new(devices: Vec<SimulatorDevice>) -> Self {
+            Self {
+                devices,
+                live_tokens: BTreeMap::new(),
+                next_pid: 41_000,
+                booted: Vec::new(),
+                shut_down: Vec::new(),
+                resets: Vec::new(),
+            }
+        }
+
+        fn mint_instance(&mut self, sec_offset: u32) -> SimBootInstanceInfo {
+            let pid = self.next_pid;
+            self.next_pid += 1;
+            SimBootInstanceInfo {
+                token: format!("{pid}:Fri Dec 11 05:00:{sec_offset:02} 2026"),
+                pid,
+                start_unix_sec: Some(NOW + u64::from(sec_offset)),
+            }
+        }
+    }
+
+    impl SimHost for BootTokenHost {
+        fn list_devices(&mut self) -> Result<Vec<SimulatorDevice>> {
+            Ok(self.devices.clone())
+        }
+        fn boot(&mut self, dev: &SimulatorDevice, _slim: bool) -> Result<()> {
+            self.booted.push(dev.udid.clone());
+            if let Some(d) = self.devices.iter_mut().find(|d| d.udid == dev.udid) {
+                d.state = "Booted".into();
+            }
+            let info = self.mint_instance(self.booted.len() as u32);
+            self.live_tokens.insert(dev.udid.clone(), info);
+            Ok(())
+        }
+        fn shutdown(&mut self, udid: &str) -> Result<()> {
+            self.shut_down.push(udid.to_string());
+            if let Some(d) = self.devices.iter_mut().find(|d| d.udid == udid) {
+                d.state = "Shutdown".into();
+            }
+            self.live_tokens.remove(udid);
+            Ok(())
+        }
+        fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
+            None
+        }
+        fn disabled_slim_categories(&mut self, _udid: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn reset_to_clean_baseline(&mut self, udid: &str) -> crate::device_state::ResetReport {
+            self.resets.push(udid.to_string());
+            crate::device_state::ResetReport::default()
+        }
+        fn sim_boot_instance_info(&mut self, udid: &str) -> Option<SimBootInstanceInfo> {
+            self.live_tokens.get(udid).cloned()
+        }
+    }
+
+    // 0. Pure canonical decision matrix matches the TLA+ model.
+    assert_eq!(
+        decide_boot_token_shutdown(false, Some("1:t1"), Some("1:t1"), true),
+        BootTokenShutdownDecision::SkipMismatchOrForeign
+    );
+    assert_eq!(
+        decide_boot_token_shutdown(true, Some("1:t1"), Some("1:t1"), false),
+        BootTokenShutdownDecision::Shutdown
+    );
+    assert_eq!(
+        decide_boot_token_shutdown(true, Some("1:t1"), Some("2:t2"), true),
+        BootTokenShutdownDecision::SkipMismatchOrForeign
+    );
+    assert_eq!(
+        decide_boot_token_shutdown(true, Some("1:t1"), None, true),
+        BootTokenShutdownDecision::SkipTokenUnavailable
+    );
+    assert_eq!(
+        decide_boot_token_shutdown(true, None, None, false),
+        BootTokenShutdownDecision::SkipMismatchOrForeign
+    );
+    assert_eq!(
+        decide_boot_token_shutdown(true, None, None, true),
+        BootTokenShutdownDecision::Shutdown
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let me = Some(std::process::id());
+    let mut host = BootTokenHost::new(vec![
+        iphone("REBOOT-REAP-1", "iPhone 18 A", "Shutdown"),
+        iphone("REBOOT-TAKEOVER-2", "iPhone 18 B", "Shutdown"),
+        iphone("REBOOT-RELEASE-3", "iPhone 18 C", "Shutdown"),
+        iphone("UNAVAIL-REAP-4", "iPhone 18 D", "Shutdown"),
+        iphone("MATCH-REAP-5", "iPhone 18 E", "Shutdown"),
+    ]);
+
+    // 1. Pool cold boot MUST capture and persist the post-boot launchd_sim `boot_token`.
+    let l1 = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new("REBOOT-REAP-1", me, 60),
+        NOW,
+        8,
+    )
+    .unwrap();
+    let tok1 = host
+        .live_tokens
+        .get("REBOOT-REAP-1")
+        .expect("boot minted token")
+        .token
+        .clone();
+    assert!(l1.booted_by_xcloom);
+    assert_eq!(
+        l1.boot_token.as_deref(),
+        Some(tok1.as_str()),
+        "pool cold boot must persist post-boot launchd_sim boot_token"
+    );
+    let persisted1 = read_lease_for_udid_in_dir(dir, "REBOOT-REAP-1")
+        .unwrap()
+        .expect("lease on disk");
+    assert_eq!(persisted1.boot_token.as_deref(), Some(tok1.as_str()));
+
+    // Foreign user shuts down REBOOT-REAP-1 and reboots it -> live launchd_sim token changes.
+    let foreign_tok = SimBootInstanceInfo {
+        token: "88888:Fri Dec 11 05:09:00 2026".into(),
+        pid: 88_888,
+        start_unix_sec: Some(NOW + 200),
+    };
+    host.live_tokens.insert("REBOOT-REAP-1".into(), foreign_tok);
+
+    // 2. Expired pool reaper MUST NOT shut down the foreign/rebooted simulator; cleans stale record.
+    let mut reaped_shutdowns = Vec::new();
+    let live_snapshot = host.live_tokens.clone();
+    let reaped = reap_expired_leases_in_dir_with_token_probe(
+        dir,
+        NOW + 300,
+        |u| live_snapshot.get(u).map(|i| i.token.clone()),
+        |u| {
+            reaped_shutdowns.push(u.to_string());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(reaped, vec!["REBOOT-REAP-1"]);
+    assert!(
+        reaped_shutdowns.is_empty(),
+        "reaper must NEVER shut down a simulator whose live boot_token changed: {reaped_shutdowns:?}"
+    );
+    assert!(list_leases_in_dir(dir).unwrap().is_empty());
+
+    // 3. Pool takeover MUST NOT hijack a lapsed lease whose simulator was rebooted by someone else.
+    let l2 = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new("REBOOT-TAKEOVER-2", me, 60),
+        NOW,
+        8,
+    )
+    .unwrap();
+    assert!(l2.boot_token.is_some());
+    let resets_before = host.resets.len();
+    host.live_tokens.insert(
+        "REBOOT-TAKEOVER-2".into(),
+        SimBootInstanceInfo {
+            token: "88889:Fri Dec 11 05:10:00 2026".into(),
+            pid: 88_889,
+            start_unix_sec: Some(NOW + 210),
+        },
+    );
+    let err = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new("REBOOT-TAKEOVER-2", me, 60),
+        NOW + 300,
+        8,
+    )
+    .expect_err("rebooted foreign simulator must not be taken over without --adopt");
+    assert!(
+        format!("{err:#}").contains("--adopt"),
+        "expected foreign --adopt refusal, got: {err:#}"
+    );
+    assert_eq!(
+        host.resets.len(),
+        resets_before,
+        "must not reset a foreign rebooted simulator"
+    );
+    let _ = fs::remove_file(dir.join("REBOOT-TAKEOVER-2.json"));
+
+    // 4. Pool release with `--shutdown` MUST NOT shut down a simulator rebooted by someone else.
+    let l3 = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new("REBOOT-RELEASE-3", me, 60),
+        NOW,
+        8,
+    )
+    .unwrap();
+    assert!(l3.boot_token.is_some());
+    host.live_tokens.insert(
+        "REBOOT-RELEASE-3".into(),
+        SimBootInstanceInfo {
+            token: "88890:Fri Dec 11 05:11:00 2026".into(),
+            pid: 88_890,
+            start_unix_sec: Some(NOW + 220),
+        },
+    );
+    let rel = release_lease_with(
+        &mut host,
+        dir,
+        "REBOOT-RELEASE-3",
+        true,
+        &Caller::Token(l3.token.clone()),
+        NOW + 5,
+    )
+    .unwrap();
+    assert!(rel.released);
+    assert!(
+        !rel.shut_down,
+        "release --shutdown must skip shutdown when live boot_token changed"
+    );
+    assert!(rel.kept_running_reason.is_some());
+    assert!(
+        host.shut_down.is_empty(),
+        "host.shutdown must not be called on rebooted simulator: {:?}",
+        host.shut_down
+    );
+
+    // 5. Unavailable live token fails closed (0 shutdowns) AND preserves the lease record while
+    //    the simulator is still `Booted` (transient `ps` failure); once confirmed `Shutdown`,
+    //    the stale record is removed with 0 shutdowns, while exact matching token DOES shut down.
+    let l4 = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new("UNAVAIL-REAP-4", me, 60),
+        NOW,
+        8,
+    )
+    .unwrap();
+    let l5 = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new("MATCH-REAP-5", me, 60),
+        NOW,
+        8,
+    )
+    .unwrap();
+    assert!(l4.boot_token.is_some() && l5.boot_token.is_some());
+    host.live_tokens.remove("UNAVAIL-REAP-4");
+
+    let live_snapshot2 = host.live_tokens.clone();
+    let mut shut2 = Vec::new();
+    let reaped2 = reap_expired_leases_in_dir_with_probes(
+        dir,
+        NOW + 300,
+        |u| live_snapshot2.get(u).map(|i| i.token.clone()),
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut2.push(u.to_string());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reaped2,
+        vec!["MATCH-REAP-5"],
+        "transient probe failure on still-Booted UNAVAIL-REAP-4 must preserve its lease record"
+    );
+    assert_eq!(
+        shut2,
+        vec!["MATCH-REAP-5"],
+        "only the token-verified XCLoom boot instance may be shut down"
+    );
+    let kept_unavail = read_lease_for_udid_in_dir(dir, "UNAVAIL-REAP-4")
+        .unwrap()
+        .expect("UNAVAIL-REAP-4 lease record must be preserved while simulator is Booted");
+    assert!(
+        kept_unavail.shutting_down.is_none(),
+        "preserved record must have shutting_down cleared so the next sweep retries"
+    );
+
+    // Once CoreSimulator confirms UNAVAIL-REAP-4 is Shutdown, the stale record is removed cleanly.
+    let mut shut3 = Vec::new();
+    let reaped3 = reap_expired_leases_in_dir_with_probes(
+        dir,
+        NOW + 305,
+        |u| live_snapshot2.get(u).map(|i| i.token.clone()),
+        |_| DeviceStateProbe::State("Shutdown".into()),
+        |u| {
+            shut3.push(u.to_string());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(reaped3, vec!["UNAVAIL-REAP-4"]);
+    assert!(
+        shut3.is_empty(),
+        "already-Shutdown device needs 0 shutdowns"
+    );
+    assert!(list_leases_in_dir(dir).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn guard_cleanup_marks_shutting_down_and_pool_never_takes_over_dying_guard_lease() {
+    use std::fs::OpenOptions;
+
+    struct GateDropGuard(PathBuf);
+    impl Drop for GateDropGuard {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"go");
+        }
+    }
+
+    let td = TempDir::new().expect("tempdir");
+    let dir = td.path();
+    let udid = "DEAD0000-0000-4000-8000-0000000000F1";
+    let tok = "31001:Fri Dec 11 05:15:00 2026";
+    let state_file = dir.join(format!("{udid}.json"));
+    let dead_owner = dead_pid();
+    let dead_wd = dead_pid();
+
+    write_state(
+        &state_file,
+        &StateRec {
+            pid: dead_owner,
+            lease_id: "guard-takeover-race-1".to_string(),
+            udid: udid.to_string(),
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 30,
+            boot_cmd_pid: None,
+            boot_cmd_start_time: None,
+            boot_token: Some(tok.to_string()),
+            owner_start_time: Some((1_700_000_000, 1)),
+            watchdog_pid: Some(dead_wd),
+            watchdog_start_time: Some((1_700_000_000, 2)),
+        },
+    )
+    .unwrap();
+
+    // 1. Even before guard cleanup marks `shutting_down` (with live launchd_sim matching `tok`
+    //    and `<UDID>.lock` still held by the dying guard's cleanup actor), a pool request MUST NOT
+    //    take over a lapsed guard lease's booted simulator (would race with watchdog or
+    //    `reclaim_stale_leases_in_dir`).
+    let held_guard_flock = match SimLeaseFileLock::try_acquire_in_dir(dir, udid).unwrap() {
+        SimLeaseLockAttempt::Acquired(l) => l,
+        SimLeaseLockAttempt::Busy => panic!("expected free per-UDID flock before guard cleanup"),
+    };
+    let mut host = FakeHost {
+        devices: vec![iphone(udid, "iPhone 18 Pro", "Booted")],
+        pre_boot_instance: Some(crate::boot::SimBootInstanceInfo {
+            token: tok.to_string(),
+            pid: 31_001,
+            start_unix_sec: Some(NOW - 20),
+        }),
+        ..FakeHost::default()
+    };
+    let err_before = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new(udid, Some(std::process::id()), 120),
+        NOW,
+        8,
+    )
+    .expect_err("pool must never TakeOverXcloomBooted a lapsed guard lease");
+    assert!(
+        format!("{err_before:#}").contains("leased or booting"),
+        "expected transitioning/busy refusal, got: {err_before:#}"
+    );
+    assert!(
+        read_lease_for_udid_in_dir(dir, udid)
+            .unwrap()
+            .is_some_and(|l| l.guard.is_some()),
+        "guard record must stay intact on disk"
+    );
+    drop(held_guard_flock);
+
+    // 2. Concurrent mid-shutdown race: pause `reclaim_stale_leases_in_dir` inside its gated
+    //    shutdown script and assert `shutting_down` is persisted, `.boot-gate.lock` is free,
+    //    and a concurrent pool lease attempt cannot steal the simulator mid-shutdown.
+    let started_marker = dir.join("shutdown_started.marker");
+    let release_gate = dir.join("allow_finish.marker");
+    let _gate_guard = GateDropGuard(release_gate.clone());
+    let shutdown_log = dir.join("shutdown.log");
+    let token_probe = dir.join("probe_token.sh");
+    let gated_shutdown = dir.join("gated_shutdown.sh");
+
+    write_cached_lease_test_script(&token_probe, &format!("#!/bin/sh\necho '{tok}'\n"));
+    write_cached_lease_test_script(
+        &gated_shutdown,
+        &format!(
+            "#!/bin/sh\necho STARTED > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 500 ]; do /bin/sleep 0.01; i=$((i + 1)); done\necho \"$1\" >> '{}'\n",
+            started_marker.display(),
+            release_gate.display(),
+            shutdown_log.display()
+        ),
+    );
+
+    let dir_bg = dir.to_path_buf();
+    let tp_bg = token_probe.clone();
+    let sd_bg = gated_shutdown.clone();
+    let handle = thread::spawn(move || {
+        reclaim_stale_leases_in_dir(&dir_bg, None, Some(&tp_bg), Some(&sd_bg))
+    });
+
+    assert!(
+        wait_for_non_empty_file(&started_marker, Duration::from_secs(15)),
+        "reclaim_stale_leases_in_dir must start shutdown"
+    );
+
+    // During shutdown: record MUST be marked `shutting_down`, and `.boot-gate.lock` MUST be free.
+    let mid_rec = read_lease_for_udid_in_dir(dir, udid)
+        .unwrap()
+        .expect("guard record kept while shutdown is in progress");
+    assert!(
+        mid_rec.shutting_down.is_some() && mid_rec.shutdown_in_progress(),
+        "guard cleanup must mark shutting_down under .boot-gate.lock before running shutdown"
+    );
+    let gate_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".boot-gate.lock"))
+        .unwrap();
+    assert!(
+        xcloom_core::fs_safe::try_lock_file_exclusive(&gate_file).unwrap(),
+        "guard cleanup must release .boot-gate.lock before running shutdown"
+    );
+    xcloom_core::fs_safe::unlock_file(&gate_file);
+    drop(gate_file);
+
+    // Concurrent pool acquisition MUST fail while guard cleanup holds `shutting_down`.
+    let err_mid = lease_simulator_with_cap(
+        &mut host,
+        dir,
+        &LeaseRequest::new(udid, Some(std::process::id()), 120),
+        NOW,
+        8,
+    )
+    .expect_err("pool must never take over simulator while guard cleanup is shutting it down");
+    assert!(
+        format!("{err_mid:#}").contains("leased or booting"),
+        "expected transitioning refusal during shutdown, got: {err_mid:#}"
+    );
+
+    // Unblock shutdown and confirm clean completion.
+    fs::write(&release_gate, b"go").unwrap();
+    let reclaimed = handle.join().expect("reclaim thread panicked");
+    assert_eq!(reclaimed, 1, "reclaim must finish and count 1 shutdown");
+    assert_eq!(fs::read_to_string(&shutdown_log).unwrap().trim(), udid);
+    assert!(
+        !state_file.exists(),
+        "guard record must be unlinked after shutdown succeeds"
+    );
+}
+
+#[test]
+fn pool_cold_boot_polls_boot_token_and_schema_v3_fails_closed_without_token() {
+    use crate::boot::SimBootInstanceInfo;
+
+    struct DelayedTokenHost {
+        devices: Vec<SimulatorDevice>,
+        /// Number of post-boot `sim_boot_instance_info` calls that return `None` before returning
+        /// `Some(token)` (`None` means never return a token).
+        post_boot_misses_before_hit: Option<usize>,
+        post_boot_probes: usize,
+        booted_flag: bool,
+        shut_down: Vec<String>,
+        resets: Vec<String>,
+        minted_token: String,
+    }
+
+    impl SimHost for DelayedTokenHost {
+        fn list_devices(&mut self) -> Result<Vec<SimulatorDevice>> {
+            Ok(self.devices.clone())
+        }
+        fn boot(&mut self, dev: &SimulatorDevice, _slim: bool) -> Result<()> {
+            self.booted_flag = true;
+            if let Some(d) = self.devices.iter_mut().find(|d| d.udid == dev.udid) {
+                d.state = "Booted".into();
+            }
+            Ok(())
+        }
+        fn shutdown(&mut self, udid: &str) -> Result<()> {
+            self.shut_down.push(udid.to_string());
+            self.booted_flag = false;
+            if let Some(d) = self.devices.iter_mut().find(|d| d.udid == udid) {
+                d.state = "Shutdown".into();
+            }
+            Ok(())
+        }
+        fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
+            None
+        }
+        fn disabled_slim_categories(&mut self, _udid: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn reset_to_clean_baseline(&mut self, udid: &str) -> crate::device_state::ResetReport {
+            self.resets.push(udid.to_string());
+            crate::device_state::ResetReport::default()
+        }
+        fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<SimBootInstanceInfo> {
+            if !self.booted_flag {
+                return None;
+            }
+            let idx = self.post_boot_probes;
+            self.post_boot_probes += 1;
+            match self.post_boot_misses_before_hit {
+                Some(misses) if idx >= misses => Some(SimBootInstanceInfo {
+                    token: self.minted_token.clone(),
+                    pid: 61_001,
+                    start_unix_sec: Some(NOW),
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    let budget = SimPoolBudget {
+        max_slim_slots: 4,
+        max_concurrent_boots: 2,
+        host_ram_gb: Some(32),
+        source: SimPoolBudgetSource::Env,
+    };
+    let me = Some(std::process::id());
+
+    // (a) Bounded polling succeeds when launchd_sim appears on attempt 4 (zero wall-clock sleep).
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut host = DelayedTokenHost {
+            devices: vec![iphone("POLL-OK-1", "iPhone 18 Pro", "Shutdown")],
+            post_boot_misses_before_hit: Some(3),
+            post_boot_probes: 0,
+            booted_flag: false,
+            shut_down: Vec::new(),
+            resets: Vec::new(),
+            minted_token: format!("61001:{NOW}"),
+        };
+        let mut clock = ManualWaitClock::new(NOW, |_, _, _| {});
+        let lease = lease_simulator_with_budget_and_clock(
+            &mut host,
+            tmp.path(),
+            &LeaseRequest::new("POLL-OK-1", me, 120),
+            budget,
+            &mut clock,
+        )
+        .expect("bounded polling must succeed once boot_token appears");
+        assert_eq!(lease.schema, LEASE_RECORD_SCHEMA);
+        assert_eq!(LEASE_RECORD_SCHEMA, 3);
+        assert_eq!(
+            lease.boot_token.as_deref(),
+            Some(host.minted_token.as_str())
+        );
+        assert!(!lease.provisional_boot);
+        assert_eq!(host.post_boot_probes, 4);
+        assert_eq!(clock.waits.len(), 3, "expected 3 bounded poll waits");
+        assert!(host.shut_down.is_empty());
+    }
+
+    // (b) Exhausted polling shuts down the simulator we just booted and returns Err (zero sleep).
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut host = DelayedTokenHost {
+            devices: vec![iphone("POLL-FAIL-2", "iPhone 18 Pro", "Shutdown")],
+            post_boot_misses_before_hit: None,
+            post_boot_probes: 0,
+            booted_flag: false,
+            shut_down: Vec::new(),
+            resets: Vec::new(),
+            minted_token: String::new(),
+        };
+        let mut clock = ManualWaitClock::new(NOW, |_, _, _| {});
+        let err = lease_simulator_with_budget_and_clock(
+            &mut host,
+            tmp.path(),
+            &LeaseRequest::new("POLL-FAIL-2", me, 120),
+            budget,
+            &mut clock,
+        )
+        .expect_err("persistent missing boot_token must fail closed");
+        assert!(
+            format!("{err:#}").contains("boot-instance token"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(host.post_boot_probes, 20);
+        assert_eq!(clock.waits.len(), 19);
+        assert_eq!(
+            host.shut_down,
+            vec!["POLL-FAIL-2"],
+            "must shut down the simulator we just booted so it never leaks"
+        );
+        assert!(list_leases_in_dir(tmp.path()).unwrap().is_empty());
+        assert!(list_active_boot_slots_in_dir(tmp.path())
+            .unwrap()
+            .is_empty());
+    }
+
+    // (c) Schema v3 tokenless record (`schema: 3, booted_by_xcloom: true, boot_token: None`) MUST
+    //     fail closed at ALL THREE consumers: reaper, release --shutdown, and pool takeover.
+    {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let v3_tokenless = SimLease {
+            udid: "V3-NOTOK-1".into(),
+            device_name: "iPhone 18 Pro".into(),
+            runtime: "iOS.27.3".into(),
+            platform_family: SimPlatformFamily::Ios,
+            owner_pid: dead_pid(),
+            owner_start_time: None,
+            acquired_at_epoch_secs: NOW - 100,
+            heartbeat_at_epoch_secs: NOW - 100,
+            expires_at_epoch_secs: NOW - 10,
+            ttl_secs: 90,
+            booted_by_xcloom: true,
+            schema: 3,
+            boot_token: None,
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+
+        // 1. Takeover refuses hijack/reset (treats as Foreign requiring --adopt).
+        write_lease_atomic(dir, &v3_tokenless).unwrap();
+        let mut host = FakeHost {
+            devices: vec![iphone("V3-NOTOK-1", "iPhone 18 Pro", "Booted")],
+            ..FakeHost::default()
+        };
+        let err = lease_simulator_with_cap(
+            &mut host,
+            dir,
+            &LeaseRequest::new("V3-NOTOK-1", me, 60),
+            NOW,
+            8,
+        )
+        .expect_err("schema v3 tokenless record must never qualify for TakeOverXcloomBooted");
+        assert!(format!("{err:#}").contains("--adopt"), "{err:#}");
+        assert!(host.resets.is_empty());
+
+        // 2. Release --shutdown refuses shutdown (0 shutdowns, removes invalid record).
+        let rel = release_lease_with(
+            &mut host,
+            dir,
+            "V3-NOTOK-1",
+            true,
+            &Caller::Token(v3_tokenless.token.clone()),
+            NOW,
+        )
+        .unwrap();
+        assert!(rel.released && !rel.shut_down);
+        assert!(host.shut_down.is_empty());
+
+        // 3. Reaper refuses shutdown (0 shutdowns, removes stale invalid record).
+        write_lease_atomic(dir, &v3_tokenless).unwrap();
+        let mut reaped_shut = Vec::new();
+        let reaped = reap_expired_leases_in_dir_with_probes(
+            dir,
+            NOW,
+            |_| Some("99999:1800000100".into()),
+            |_| DeviceStateProbe::State("Booted".into()),
+            |u| {
+                reaped_shut.push(u.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reaped, vec!["V3-NOTOK-1"]);
+        assert!(
+            reaped_shut.is_empty(),
+            "schema v3 tokenless record must NEVER trigger shutdown"
+        );
+    }
+
+    // (d) Legacy pre-v3 record (`schema: 2, booted_by_xcloom: true, boot_token: None`) retains
+    //     backward compatibility.
+    {
+        let tmp = TempDir::new().unwrap();
+        let legacy_v2 = SimLease {
+            udid: "V2-LEGACY-1".into(),
+            device_name: "iPhone 18 Pro".into(),
+            runtime: "iOS.27.3".into(),
+            platform_family: SimPlatformFamily::Ios,
+            owner_pid: dead_pid(),
+            acquired_at_epoch_secs: NOW - 100,
+            heartbeat_at_epoch_secs: NOW - 100,
+            expires_at_epoch_secs: NOW - 10,
+            ttl_secs: 90,
+            booted_by_xcloom: true,
+            schema: 2,
+            boot_token: None,
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+        write_lease_atomic(tmp.path(), &legacy_v2).unwrap();
+        let mut shut = Vec::new();
+        let reaped = reap_expired_leases_in_dir_with_probes(
+            tmp.path(),
+            NOW,
+            |_| None,
+            |_| DeviceStateProbe::State("Booted".into()),
+            |u| {
+                shut.push(u.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reaped, vec!["V2-LEGACY-1"]);
+        assert_eq!(shut, vec!["V2-LEGACY-1"]);
+    }
+
+    // (e) Mid-boot SIGKILL provisional record (`provisional_boot: true`) follows guard `Booting`
+    //     semantics: never shut down or hijacked while Booted, cleaned up once Shutdown.
+    {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let prov = SimLease {
+            udid: "PROV-KILL-1".into(),
+            device_name: "iPhone 18 Pro".into(),
+            runtime: "iOS.27.3".into(),
+            platform_family: SimPlatformFamily::Ios,
+            owner_pid: dead_pid(),
+            acquired_at_epoch_secs: NOW - 100,
+            heartbeat_at_epoch_secs: NOW - 100,
+            expires_at_epoch_secs: NOW - 10,
+            ttl_secs: 90,
+            booted_by_xcloom: true,
+            provisional_boot: true,
+            schema: 3,
+            boot_token: None,
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+        write_lease_atomic(dir, &prov).unwrap();
+
+        // While Booted: pool refuses takeover, reaper refuses shutdown AND preserves record.
+        let mut host = FakeHost {
+            devices: vec![iphone("PROV-KILL-1", "iPhone 18 Pro", "Booted")],
+            ..FakeHost::default()
+        };
+        let err = lease_simulator_with_cap(
+            &mut host,
+            dir,
+            &LeaseRequest::new("PROV-KILL-1", me, 60),
+            NOW,
+            8,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--adopt"), "{err:#}");
+
+        let mut shut = Vec::new();
+        let reaped_booted = reap_expired_leases_in_dir_with_probes(
+            dir,
+            NOW,
+            |_| None,
+            |_| DeviceStateProbe::State("Booted".into()),
+            |u| {
+                shut.push(u.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(reaped_booted.is_empty() && shut.is_empty());
+        let kept = read_lease_for_udid_in_dir(dir, "PROV-KILL-1")
+            .unwrap()
+            .expect("provisional_boot record preserved while Booted");
+        assert!(kept.provisional_boot && kept.shutting_down.is_none());
+
+        // Once Shutdown: reaper cleans stale provisional record with 0 shutdowns.
+        let reaped_sd = reap_expired_leases_in_dir_with_probes(
+            dir,
+            NOW + 5,
+            |_| None,
+            |_| DeviceStateProbe::State("Shutdown".into()),
+            |u| {
+                shut.push(u.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reaped_sd, vec!["PROV-KILL-1"]);
+        assert!(shut.is_empty());
+        assert!(list_leases_in_dir(dir).unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dead_guard_lease_is_reclaimed_by_pool_acquisition_without_waiting() {
+    use crate::boot::SimBootInstanceInfo;
+
+    struct ReclaimableHost {
+        devices: Vec<SimulatorDevice>,
+        live_tokens: std::collections::BTreeMap<String, SimBootInstanceInfo>,
+        booted: Vec<String>,
+        shut_down: Vec<String>,
+    }
+
+    impl SimHost for ReclaimableHost {
+        fn list_devices(&mut self) -> Result<Vec<SimulatorDevice>> {
+            Ok(self.devices.clone())
+        }
+        fn boot(&mut self, dev: &SimulatorDevice, _slim: bool) -> Result<()> {
+            self.booted.push(dev.udid.clone());
+            if let Some(d) = self.devices.iter_mut().find(|d| d.udid == dev.udid) {
+                d.state = "Booted".into();
+            }
+            let pid = 62_000 + self.booted.len() as u32;
+            self.live_tokens.insert(
+                dev.udid.clone(),
+                SimBootInstanceInfo {
+                    token: format!("{pid}:{NOW}"),
+                    pid,
+                    start_unix_sec: Some(NOW),
+                },
+            );
+            Ok(())
+        }
+        fn shutdown(&mut self, udid: &str) -> Result<()> {
+            self.shut_down.push(udid.to_string());
+            if let Some(d) = self.devices.iter_mut().find(|d| d.udid == udid) {
+                d.state = "Shutdown".into();
+            }
+            self.live_tokens.remove(udid);
+            Ok(())
+        }
+        fn spawn_watchdog(&mut self, _lease_path: &Path, _lease: &SimLease) -> Option<u32> {
+            None
+        }
+        fn disabled_slim_categories(&mut self, _udid: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn reset_to_clean_baseline(&mut self, _udid: &str) -> crate::device_state::ResetReport {
+            crate::device_state::ResetReport::default()
+        }
+        fn sim_boot_instance_info(&mut self, udid: &str) -> Option<SimBootInstanceInfo> {
+            self.live_tokens.get(udid).cloned()
+        }
+    }
+
+    let td = TempDir::new().unwrap();
+    let dir = td.path();
+    let udid = "DEAD0000-0000-4000-8000-0000000000A9";
+    let old_tok = format!("61999:{}", NOW - 60);
+
+    // Dead guard owner AND dead watchdog (both SIGKILLed), per-UDID flock free, simulator Booted.
+    write_state(
+        &dir.join(format!("{udid}.json")),
+        &StateRec {
+            pid: dead_pid(),
+            lease_id: "dead-guard-liveness-1".into(),
+            udid: udid.into(),
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 60,
+            boot_cmd_pid: None,
+            boot_cmd_start_time: None,
+            boot_token: Some(old_tok.clone()),
+            owner_start_time: Some((1_700_000_000, 1)),
+            watchdog_pid: Some(dead_pid()),
+            watchdog_start_time: Some((1_700_000_000, 2)),
+        },
+    )
+    .unwrap();
+
+    let mut host = ReclaimableHost {
+        devices: vec![iphone(udid, "iPhone 18 Pro", "Booted")],
+        live_tokens: std::collections::BTreeMap::from([(
+            udid.to_string(),
+            SimBootInstanceInfo {
+                token: old_tok.clone(),
+                pid: 61_999,
+                start_unix_sec: Some(NOW - 60),
+            },
+        )]),
+        booted: Vec::new(),
+        shut_down: Vec::new(),
+    };
+
+    // With `wait_secs = 0`, `try_lease_once` MUST reclaim the dead guard lease (shutting down the
+    // old instance cleanly) and acquire a fresh pool lease immediately without timing out.
+    let mut req = LeaseRequest::new(udid, Some(std::process::id()), 120);
+    req.wait_secs = 0;
+    let lease = lease_simulator_with_cap(&mut host, dir, &req, NOW, 8)
+        .expect("dead guard lease must be reclaimed so pool acquisition succeeds with wait_secs=0");
+    assert_eq!(lease.udid, udid);
+    assert!(lease.guard.is_none());
+    assert!(lease.booted_by_xcloom);
+    assert_eq!(lease.schema, 3);
+    assert_ne!(lease.boot_token.as_deref(), Some(old_tok.as_str()));
+    assert_eq!(host.shut_down, vec![udid]);
+    assert_eq!(host.booted, vec![udid]);
+}
+
+#[cfg(unix)]
+#[test]
+fn skip_token_unavailable_preserves_booted_lease_and_cleans_shutdown_or_absent_across_all_paths() {
+    // 1. Canonical pure helper decision table.
+    assert_eq!(
+        decide_unavailable_token_record_action(&DeviceStateProbe::State("Shutdown".into())),
+        UnavailableTokenRecordAction::RemoveRecord
+    );
+    assert_eq!(
+        decide_unavailable_token_record_action(&DeviceStateProbe::State("  shutdown ".into())),
+        UnavailableTokenRecordAction::RemoveRecord
+    );
+    assert_eq!(
+        decide_unavailable_token_record_action(&DeviceStateProbe::Absent),
+        UnavailableTokenRecordAction::RemoveRecord
+    );
+    assert_eq!(
+        decide_unavailable_token_record_action(&DeviceStateProbe::State("Booted".into())),
+        UnavailableTokenRecordAction::PreserveRecord
+    );
+    assert_eq!(
+        decide_unavailable_token_record_action(&DeviceStateProbe::State("Booting".into())),
+        UnavailableTokenRecordAction::PreserveRecord
+    );
+    assert_eq!(
+        decide_unavailable_token_record_action(&DeviceStateProbe::Unknown),
+        UnavailableTokenRecordAction::PreserveRecord
+    );
+
+    // 2. Pool release --shutdown on transient probe failure (sim still Booted -> preserve record;
+    //    sim Shutdown or Absent -> remove record with 0 shutdowns).
+    {
+        let td = TempDir::new().unwrap();
+        let dir = td.path();
+        let me = std::process::id();
+        let lease = SimLease {
+            udid: "REL-UNAVAIL-1".into(),
+            device_name: "iPhone 18 Pro".into(),
+            runtime: "iOS.27.3".into(),
+            owner_pid: me,
+            owner_start_time: process_start_time(me),
+            acquired_at_epoch_secs: NOW,
+            heartbeat_at_epoch_secs: NOW,
+            expires_at_epoch_secs: NOW + 300,
+            ttl_secs: 300,
+            booted_by_xcloom: true,
+            boot_token: Some(format!("63001:{NOW}")),
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+        write_lease_atomic(dir, &lease).unwrap();
+        let mut host = FakeHost {
+            devices: vec![iphone("REL-UNAVAIL-1", "iPhone 18 Pro", "Booted")],
+            ..FakeHost::default()
+        };
+        // Transient ps failure: `host.live_tokens` is empty while device is still Booted.
+        let err = release_lease_with(
+            &mut host,
+            dir,
+            "REL-UNAVAIL-1",
+            true,
+            &Caller::Token(lease.token.clone()),
+            NOW + 5,
+        )
+        .expect_err("transient probe failure on Booted sim must preserve lease and error");
+        assert!(
+            format!("{err:#}").contains("preserving lease record"),
+            "{err:#}"
+        );
+        assert!(host.shut_down.is_empty());
+        let kept = read_lease_for_udid_in_dir(dir, "REL-UNAVAIL-1")
+            .unwrap()
+            .expect("record must be preserved when simulator is still Booted");
+        assert!(kept.shutting_down.is_none());
+
+        // Once device is confirmed Shutdown: release removes the record with 0 shutdowns.
+        host.devices[0].state = "Shutdown".into();
+        let rel = release_lease_with(
+            &mut host,
+            dir,
+            "REL-UNAVAIL-1",
+            true,
+            &Caller::Token(lease.token.clone()),
+            NOW + 6,
+        )
+        .unwrap();
+        assert!(rel.released && !rel.shut_down);
+        assert!(host.shut_down.is_empty());
+        assert!(read_lease_for_udid_in_dir(dir, "REL-UNAVAIL-1")
+            .unwrap()
+            .is_none());
+
+        // Confirmed Absent (deleted device): release also removes the record cleanly.
+        write_lease_atomic(dir, &lease).unwrap();
+        host.devices.clear();
+        let rel_abs = release_lease_with(
+            &mut host,
+            dir,
+            "REL-UNAVAIL-1",
+            true,
+            &Caller::Token(lease.token.clone()),
+            NOW + 7,
+        )
+        .unwrap();
+        assert!(rel_abs.released && !rel_abs.shut_down);
+        assert!(list_leases_in_dir(dir).unwrap().is_empty());
+    }
+
+    // 3. Guard watchdog `run_sim_lease_cleanup` (`Booted` phase): transient probe failure while
+    //    simulator is still `Booted` MUST preserve the guard record; `Shutdown` removes it.
+    {
+        let td = TempDir::new().unwrap();
+        let dir = td.path();
+        let udid = "DEAD0000-0000-4000-8000-0000000000B2";
+        let state_file = dir.join(format!("{udid}.json"));
+        let lease_id = "wd-unavail-preserve-1".to_string();
+        write_state(
+            &state_file,
+            &StateRec {
+                pid: dead_pid(),
+                lease_id: lease_id.clone(),
+                udid: udid.into(),
+                phase: SimLeaseStatePhase::Booted,
+                lease_started_at_unix_sec: NOW - 20,
+                boot_cmd_pid: None,
+                boot_cmd_start_time: None,
+                boot_token: Some(format!("63002:{NOW}")),
+                owner_start_time: Some((1_700_000_000, 1)),
+                watchdog_pid: Some(dead_pid()),
+                watchdog_start_time: Some((1_700_000_000, 2)),
+            },
+        )
+        .unwrap();
+
+        let empty_token_probe = dir.join("empty_token.sh");
+        let booted_state_probe = dir.join("booted_state.sh");
+        let shutdown_state_probe = dir.join("shutdown_state.sh");
+        let shutdown_log = dir.join("wd_shut.log");
+        let shutdown_stub = dir.join("wd_shut.sh");
+        write_cached_lease_test_script(&empty_token_probe, "#!/bin/sh\nexit 0\n");
+        write_cached_lease_test_script(&booted_state_probe, "#!/bin/sh\necho Booted\n");
+        write_cached_lease_test_script(&shutdown_state_probe, "#!/bin/sh\necho Shutdown\n");
+        write_cached_lease_test_script(
+            &shutdown_stub,
+            &format!("#!/bin/sh\necho \"$1\" >> '{}'\n", shutdown_log.display()),
+        );
+
+        let args_booted = SimLeaseCleanupArgs {
+            owner_pid: read_guard_record(&state_file).unwrap().owner_pid,
+            udid: udid.into(),
+            lease_id: lease_id.clone(),
+            state_file: state_file.clone(),
+            token_probe_bin: Some(empty_token_probe.clone()),
+            state_probe_bin: Some(booted_state_probe),
+            shutdown_override_bin: Some(shutdown_stub.clone()),
+            poll_ms: 10,
+            boot_wait_timeout_secs: 5,
+        };
+        run_sim_lease_cleanup(&args_booted).unwrap();
+        assert!(
+            state_file.is_file(),
+            "watchdog must preserve guard record on SkipTokenUnavailable when device is Booted"
+        );
+        assert!(!shutdown_log.exists());
+
+        let args_shutdown = SimLeaseCleanupArgs {
+            state_probe_bin: Some(shutdown_state_probe),
+            ..args_booted
+        };
+        run_sim_lease_cleanup(&args_shutdown).unwrap();
+        assert!(
+            !state_file.exists(),
+            "watchdog must remove guard record once device is confirmed Shutdown"
+        );
+        assert!(!shutdown_log.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn guard_cleanup_and_select_mutations_m7_through_m11_are_caught() {
+    let td = TempDir::new().unwrap();
+    let dir = td.path();
+    let me = std::process::id();
+
+    // M7: `shutdown_guard_record_marked` MUST re-check `cur.shutdown_in_progress()` under
+    // `.boot-gate.lock` and skip without calling shutdown or deleting the record.
+    {
+        let sub = dir.join("m7");
+        fs::create_dir_all(&sub).unwrap();
+        let udid = "DEAD0000-0000-4000-8000-0000000000C7";
+        let tok = format!("64007:{NOW}");
+        let state_file = sub.join(format!("{udid}.json"));
+        let mut rec = test_guard_record(GuardRecordSpec {
+            udid,
+            owner_pid: dead_pid(),
+            token: &LeaseToken::generate(),
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 20,
+            boot_cmd_pid: None,
+            boot_token: Some(tok.clone()),
+            watchdog_pid: Some(dead_pid()),
+        });
+        let expected = rec.clone();
+        rec.shutting_down = Some(ShutdownMark {
+            pid: me,
+            pid_start_time: process_start_time(me),
+            since_epoch_secs: NOW,
+        });
+        write_guard_record(&state_file, &rec).unwrap();
+
+        let tok_probe = sub.join("tok.sh");
+        let shut_log = sub.join("shut.log");
+        let shut_stub = sub.join("shut.sh");
+        write_cached_lease_test_script(&tok_probe, &format!("#!/bin/sh\necho '{tok}'\n"));
+        write_cached_lease_test_script(
+            &shut_stub,
+            &format!("#!/bin/sh\necho \"$1\" >> '{}'\n", shut_log.display()),
+        );
+
+        let res = shutdown_guard_record_marked(
+            &sub,
+            &state_file,
+            &expected,
+            None,
+            Some(&tok_probe),
+            Some(&shut_stub),
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            GuardMarkedShutdown::SkippedChanged,
+            "M7: shutdown_guard_record_marked must skip when shutdown_in_progress() is true"
+        );
+        assert!(!shut_log.exists(), "M7: shutdown must not run twice");
+        assert!(state_file.is_file(), "M7: record must stay intact");
+    }
+
+    // M8: `select.rs` MUST treat a lapsed guard lease with a live watchdog as `Transitioning`
+    // even when the simulator is `Shutdown` (never `Claim::Boot` over a live watchdog).
+    {
+        let sub = dir.join("m8");
+        fs::create_dir_all(&sub).unwrap();
+        let udid = "DEAD0000-0000-4000-8000-0000000000C8";
+        let state_file = sub.join(format!("{udid}.json"));
+        let rec = test_guard_record(GuardRecordSpec {
+            udid,
+            owner_pid: dead_pid(),
+            token: &LeaseToken::generate(),
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 20,
+            boot_cmd_pid: None,
+            boot_token: Some(format!("64008:{NOW}")),
+            watchdog_pid: Some(me), // live watchdog!
+        });
+        write_guard_record(&state_file, &rec).unwrap();
+        let mut host = FakeHost {
+            devices: vec![iphone(udid, "iPhone 18 Pro", "Shutdown")],
+            ..FakeHost::default()
+        };
+        let err = lease_simulator_with_cap(
+            &mut host,
+            &sub,
+            &LeaseRequest::new(udid, Some(me), 60),
+            NOW,
+            8,
+        )
+        .expect_err("M8: must not boot over a lapsed guard lease whose watchdog is alive");
+        assert!(format!("{err:#}").contains("leased or booting"), "{err:#}");
+        assert!(
+            host.booted.is_empty(),
+            "M8: must not boot while watchdog alive"
+        );
+    }
+
+    // M9: `reclaim_stale_leases_in_dir` MUST skip a record with `fresh.shutdown_in_progress()`
+    // BEFORE invoking `token_probe_bin` or modifying the record.
+    {
+        let sub = dir.join("m9");
+        fs::create_dir_all(&sub).unwrap();
+        let udid = "DEAD0000-0000-4000-8000-0000000000C9";
+        let state_file = sub.join(format!("{udid}.json"));
+        let mut rec = test_guard_record(GuardRecordSpec {
+            udid,
+            owner_pid: dead_pid(),
+            token: &LeaseToken::generate(),
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 20,
+            boot_cmd_pid: None,
+            boot_token: Some(format!("64009:{NOW}")),
+            watchdog_pid: Some(dead_pid()),
+        });
+        rec.shutting_down = Some(ShutdownMark {
+            pid: me,
+            pid_start_time: process_start_time(me),
+            since_epoch_secs: NOW,
+        });
+        write_guard_record(&state_file, &rec).unwrap();
+
+        let probe_log = sub.join("probe.log");
+        let tok_probe = sub.join("tok_mismatch.sh");
+        let shut_stub = sub.join("shut.sh");
+        // Return a mismatched token if called: M9 would invoke this and delete `state_file`!
+        write_cached_lease_test_script(
+            &tok_probe,
+            &format!(
+                "#!/bin/sh\necho CALLED >> '{}'\necho '99999:{}'\n",
+                probe_log.display(),
+                NOW + 10
+            ),
+        );
+        write_cached_lease_test_script(&shut_stub, "#!/bin/sh\nexit 0\n");
+
+        let n = reclaim_stale_leases_in_dir(&sub, None, Some(&tok_probe), Some(&shut_stub));
+        assert_eq!(n, 0);
+        assert!(
+            !probe_log.exists(),
+            "M9: reclaim must skip shutdown_in_progress BEFORE probing token"
+        );
+        assert!(
+            state_file.is_file(),
+            "M9: record marked shutting_down must stay intact"
+        );
+    }
+
+    // M10: `run_sim_lease_cleanup` (`Booted` phase) MUST mark `shutting_down` under
+    // `.boot-gate.lock` and release the lock BEFORE running `shutdown_override_bin` (zero sleep).
+    {
+        let sub = dir.join("m10");
+        fs::create_dir_all(&sub).unwrap();
+        let udid = "DEAD0000-0000-4000-8000-0000000000CA";
+        let tok = format!("64010:{NOW}");
+        let state_file = sub.join(format!("{udid}.json"));
+        let lease_tok = LeaseToken::generate();
+        let owner = dead_pid();
+        let rec = test_guard_record(GuardRecordSpec {
+            udid,
+            owner_pid: owner,
+            token: &lease_tok,
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 20,
+            boot_cmd_pid: None,
+            boot_token: Some(tok.clone()),
+            watchdog_pid: Some(dead_pid()),
+        });
+        write_guard_record(&state_file, &rec).unwrap();
+
+        let tok_probe = sub.join("tok.sh");
+        let obs_file = sub.join("obs.txt");
+        let shut_stub = sub.join("observe_shut.sh");
+        write_cached_lease_test_script(&tok_probe, &format!("#!/bin/sh\necho '{tok}'\n"));
+        write_cached_lease_test_script(
+            &shut_stub,
+            &format!(
+                r#"#!/bin/sh
+MARK="no"
+if grep -q '"shutting_down"' '{}'; then MARK="yes"; fi
+GATE="busy"
+if /usr/bin/perl -e 'use Fcntl qw(:flock); open(my $fh, "+>>", $ARGV[0]) or exit 1; exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1);' '{}'; then GATE="free"; fi
+echo "MARK=$MARK GATE=$GATE" > '{}'
+"#,
+                state_file.display(),
+                sub.join(".boot-gate.lock").display(),
+                obs_file.display(),
+            ),
+        );
+
+        let args = SimLeaseCleanupArgs {
+            owner_pid: owner,
+            udid: udid.into(),
+            lease_id: lease_tok.to_string(),
+            state_file: state_file.clone(),
+            token_probe_bin: Some(tok_probe),
+            state_probe_bin: None,
+            shutdown_override_bin: Some(shut_stub),
+            poll_ms: 10,
+            boot_wait_timeout_secs: 5,
+        };
+        run_sim_lease_cleanup(&args).unwrap();
+        let obs = fs::read_to_string(&obs_file).expect("shutdown script must run");
+        assert_eq!(
+            obs.trim(),
+            "MARK=yes GATE=free",
+            "M10: watchdog cleanup must persist shutting_down and release .boot-gate.lock before shutdown"
+        );
+        assert!(!state_file.exists(), "M10: record removed after shutdown");
+    }
+
+    // M11: `shutdown_guard_record_marked` MUST re-probe `boot_token` AFTER marking `shutting_down`;
+    // if a foreign reboot happened between probe 1 and post-mark probe 2, 0 shutdowns may run.
+    {
+        let sub = dir.join("m11");
+        fs::create_dir_all(&sub).unwrap();
+        let udid = "DEAD0000-0000-4000-8000-0000000000CB";
+        let orig_tok = format!("64011:{NOW}");
+        let foreign_tok = format!("99011:{}", NOW + 30);
+        let state_file = sub.join(format!("{udid}.json"));
+        let rec = test_guard_record(GuardRecordSpec {
+            udid,
+            owner_pid: dead_pid(),
+            token: &LeaseToken::generate(),
+            phase: SimLeaseStatePhase::Booted,
+            lease_started_at_unix_sec: NOW - 20,
+            boot_cmd_pid: None,
+            boot_token: Some(orig_tok.clone()),
+            watchdog_pid: Some(dead_pid()),
+        });
+        write_guard_record(&state_file, &rec).unwrap();
+
+        let count_file = sub.join("probe_count.txt");
+        let tok_probe = sub.join("flip_tok.sh");
+        let shut_log = sub.join("shut.log");
+        let shut_stub = sub.join("shut.sh");
+        // Call 1 (initial check in reclaim): returns matching `orig_tok`.
+        // Call 2 (post-mark re-probe in shutdown_guard_record_marked): returns `foreign_tok`.
+        write_cached_lease_test_script(
+            &tok_probe,
+            &format!(
+                r#"#!/bin/sh
+if [ ! -f '{}' ]; then
+    echo 1 > '{}'
+    echo '{}'
+else
+    echo 2 > '{}'
+    echo '{}'
+fi
+"#,
+                count_file.display(),
+                count_file.display(),
+                orig_tok,
+                count_file.display(),
+                foreign_tok,
+            ),
+        );
+        write_cached_lease_test_script(
+            &shut_stub,
+            &format!("#!/bin/sh\necho \"$1\" >> '{}'\n", shut_log.display()),
+        );
+
+        let n = reclaim_stale_leases_in_dir(&sub, None, Some(&tok_probe), Some(&shut_stub));
+        assert_eq!(
+            n, 0,
+            "M11: rebooted simulator must not be counted as shut down"
+        );
+        assert!(
+            !shut_log.exists(),
+            "M11: post-mark token re-probe must abort shutdown when simulator rebooted"
+        );
+        assert_eq!(
+            fs::read_to_string(&count_file).unwrap().trim(),
+            "2",
+            "M11: token probe must have been invoked twice (pre-mark and post-mark)"
+        );
+        assert!(
+            !state_file.exists(),
+            "M11: stale record cleaned after foreign reboot detected"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn boot_token_legacy_lstart_upgrade_compat_and_mismatch_rejection() {
+    // 1. Exact matches (canonical and synthetic).
+    assert!(boot_tokens_match("4242:1795136352", "4242:1795136352"));
+    assert!(boot_tokens_match("1:t1", "1:t1"));
+
+    // 2. Legacy `<pid>:<lstart>` (UTC) matches canonical `<pid>:<epoch>` with ±1s rounding.
+    assert!(boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4242:1795136352"
+    ));
+    assert!(boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4242:1795136353"
+    ));
+    assert!(boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4242:1795136351"
+    ));
+    // Symmetric direction (canonical recorded vs legacy live fallback).
+    assert!(boot_tokens_match(
+        "4242:1795136352",
+        "4242:Fri Nov 20 00:59:12 2026"
+    ));
+
+    // 3. Host-local legacy `/bin/ps` lstart (as written by pre-upgrade binaries without `TZ=UTC`)
+    //    matches the live canonical `<pid>:<epoch>` token even on non-UTC hosts.
+    let self_pid = std::process::id();
+    let ps_local = std::process::Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &self_pid.to_string(), "-o", "lstart="])
+        .output()
+        .expect("ps local lstart");
+    let ps_utc = std::process::Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args(["-p", &self_pid.to_string(), "-o", "lstart="])
+        .output()
+        .expect("ps utc lstart");
+    assert!(ps_local.status.success() && ps_utc.status.success());
+    let local_lstart = String::from_utf8_lossy(&ps_local.stdout).trim().to_string();
+    let utc_lstart = String::from_utf8_lossy(&ps_utc.stdout).trim().to_string();
+    let live_epoch = crate::boot::process_start_unix_sec(self_pid)
+        .or_else(|| crate::boot::parse_lstart_to_unix_sec(&utc_lstart))
+        .expect("self process epoch");
+    let legacy_local_tok = format!("{self_pid}:{local_lstart}");
+    let live_canonical_tok = format!("{self_pid}:{live_epoch}");
+    assert!(
+        boot_tokens_match(&legacy_local_tok, &live_canonical_tok),
+        "legacy local token {legacy_local_tok:?} must match live canonical {live_canonical_tok:?}"
+    );
+    assert_eq!(
+        decide_boot_token_shutdown(
+            true,
+            Some(&legacy_local_tok),
+            Some(&live_canonical_tok),
+            false
+        ),
+        BootTokenShutdownDecision::Shutdown
+    );
+
+    // 4. Rejections: mismatched PID, timestamp outside ±1s, canonical-vs-canonical drift,
+    //    invalid calendar date, and unparseable synthetic strings.
+    assert!(!boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4243:1795136352"
+    ));
+    assert!(!boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4242:1795136354"
+    ));
+    assert!(!boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4242:1795136350"
+    ));
+    assert!(!boot_tokens_match(
+        "4242:Fri Nov 20 00:59:12 2026",
+        "4242:1795136412"
+    ));
+    assert!(!boot_tokens_match("4242:1795136352", "4242:1795136353"));
+    assert!(!boot_tokens_match(
+        "4242:Sun Feb 29 12:00:00 2026",
+        "4242:1772366400"
+    ));
+    assert!(!boot_tokens_match("4242:t1", "4242:1795136352"));
+    assert!(!boot_tokens_match("4242:t1", "4242:t2"));
+
+    // 5. End-to-end reaper check: expired pre-upgrade lease with legacy lstart shuts down when
+    //    live canonical token matches, and skips shutdown when PID or start time differs.
+    const NOW: u64 = 1_800_000_000;
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let make_legacy_lease = |udid: &str| SimLease {
+        udid: udid.into(),
+        device_name: "iPhone 18 Pro".into(),
+        runtime: "iOS.27.3".into(),
+        platform_family: SimPlatformFamily::Ios,
+        owner_pid: dead_pid(),
+        acquired_at_epoch_secs: NOW - 100,
+        heartbeat_at_epoch_secs: NOW - 100,
+        expires_at_epoch_secs: NOW - 10,
+        ttl_secs: 90,
+        booted_by_xcloom: true,
+        schema: 2,
+        boot_token: Some("4242:Fri Nov 20 00:59:12 2026".into()),
+        token: LeaseToken::generate(),
+        ..SimLease::default()
+    };
+    write_lease_atomic(dir, &make_legacy_lease("LEG-MATCH")).unwrap();
+    write_lease_atomic(dir, &make_legacy_lease("LEG-PID-DIFF")).unwrap();
+    write_lease_atomic(dir, &make_legacy_lease("LEG-TIME-DIFF")).unwrap();
+
+    let mut shut = Vec::new();
+    let reaped = reap_expired_leases_in_dir_with_probes(
+        dir,
+        NOW,
+        |udid| match udid {
+            "LEG-MATCH" => Some("4242:1795136352".into()),
+            "LEG-PID-DIFF" => Some("9999:1795136352".into()),
+            "LEG-TIME-DIFF" => Some("4242:1795136400".into()),
+            _ => None,
+        },
+        |_| DeviceStateProbe::State("Booted".into()),
+        |u| {
+            shut.push(u.to_string());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(reaped, vec!["LEG-MATCH", "LEG-PID-DIFF", "LEG-TIME-DIFF"]);
+    assert_eq!(
+        shut,
+        vec!["LEG-MATCH"],
+        "only the matching pre-upgrade legacy token may be shut down"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_daemon_exits_with_stuck_provisional_boot_and_watchdog_passes_xcloom_bin() {
+    const NOW: u64 = 1_800_000_000;
+
+    // 1. Stuck lapsed `provisional_boot` record while Booted: daemon must not spin forever at 1 Hz;
+    //    it exits cleanly after 2 sweeps while keeping the fail-closed record intact.
+    {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let prov = SimLease {
+            udid: "PROV-STUCK-DAEMON".into(),
+            device_name: "iPhone 18 Pro".into(),
+            runtime: "iOS.27.3".into(),
+            platform_family: SimPlatformFamily::Ios,
+            owner_pid: dead_pid(),
+            acquired_at_epoch_secs: NOW - 100,
+            heartbeat_at_epoch_secs: NOW - 100,
+            expires_at_epoch_secs: NOW - 10,
+            ttl_secs: 90,
+            booted_by_xcloom: true,
+            provisional_boot: true,
+            schema: 3,
+            boot_token: None,
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+        write_lease_atomic(dir, &prov).unwrap();
+        assert!(
+            !has_daemon_monitored_leases(dir, std::slice::from_ref(&prov), NOW).unwrap(),
+            "lapsed provisional_boot record without live boot slot must not pin reap-daemon"
+        );
+
+        let mut sweeps = 0usize;
+        let mut sleeps = 0usize;
+        let mut shut = Vec::new();
+        let total = run_reap_daemon_in_dir_with(
+            dir,
+            || {
+                sweeps += 1;
+                assert!(sweeps <= 4, "reap-daemon spun past 4 sweeps");
+                reap_expired_leases_in_dir_with_probes(
+                    dir,
+                    NOW,
+                    |_| None,
+                    |_| DeviceStateProbe::State("Booted".into()),
+                    |u| {
+                        shut.push(u.to_string());
+                        Ok(())
+                    },
+                )
+            },
+            || NOW,
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(total, 0);
+        assert_eq!(sweeps, 2, "daemon exits after 2 consecutive idle sweeps");
+        assert_eq!(sleeps, 1);
+        assert!(shut.is_empty());
+        let kept = read_lease_for_udid_in_dir(dir, "PROV-STUCK-DAEMON")
+            .unwrap()
+            .expect("stuck provisional_boot record must stay preserved fail-closed");
+        assert!(kept.provisional_boot && kept.shutting_down.is_none());
+    }
+
+    // 2. Stuck `provisional_boot` record alongside a real active lease: daemon stays alive while
+    //    the active lease is live, reaps it once expired, and then exits cleanly.
+    {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let prov = SimLease {
+            udid: "PROV-STUCK-COEXIST".into(),
+            device_name: "iPhone 18 Pro".into(),
+            runtime: "iOS.27.3".into(),
+            platform_family: SimPlatformFamily::Ios,
+            owner_pid: dead_pid(),
+            acquired_at_epoch_secs: NOW - 100,
+            heartbeat_at_epoch_secs: NOW - 100,
+            expires_at_epoch_secs: NOW - 10,
+            ttl_secs: 90,
+            booted_by_xcloom: true,
+            provisional_boot: true,
+            schema: 3,
+            boot_token: None,
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+        let active = SimLease {
+            udid: "ACTIVE-COEXIST".into(),
+            device_name: "iPhone 18".into(),
+            runtime: "iOS.27.3".into(),
+            platform_family: SimPlatformFamily::Ios,
+            owner_pid: std::process::id(),
+            acquired_at_epoch_secs: NOW - 10,
+            heartbeat_at_epoch_secs: NOW - 10,
+            expires_at_epoch_secs: NOW + 15,
+            ttl_secs: 25,
+            booted_by_xcloom: true,
+            schema: 3,
+            boot_token: Some("7777:1795136352".into()),
+            token: LeaseToken::generate(),
+            ..SimLease::default()
+        };
+        write_lease_atomic(dir, &prov).unwrap();
+        write_lease_atomic(dir, &active).unwrap();
+
+        let tick = std::cell::Cell::new(0u64);
+        let mut shut = Vec::new();
+        let total = run_reap_daemon_in_dir_with(
+            dir,
+            || {
+                let now = NOW + tick.get() * 20;
+                reap_expired_leases_in_dir_with_probes(
+                    dir,
+                    now,
+                    |u| (u == "ACTIVE-COEXIST").then(|| "7777:1795136352".into()),
+                    |_| DeviceStateProbe::State("Booted".into()),
+                    |u| {
+                        shut.push(u.to_string());
+                        Ok(())
+                    },
+                )
+            },
+            || NOW + tick.get() * 20,
+            || {
+                let next = tick.get() + 1;
+                tick.set(next);
+                assert!(next <= 5, "daemon spun past 5 ticks");
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(shut, vec!["ACTIVE-COEXIST"]);
+        assert!(read_lease_for_udid_in_dir(dir, "ACTIVE-COEXIST")
+            .unwrap()
+            .is_none());
+        assert!(read_lease_for_udid_in_dir(dir, "PROV-STUCK-COEXIST")
+            .unwrap()
+            .is_some());
+    }
+
+    // 3. Fallback shell watchdog injects `XCLOOM_BIN` when current_exe is `xcloom`, and omits it
+    //    for non-`xcloom` executables (e.g. test binaries).
+    let sample_lease = SimLease {
+        udid: "WD-ENV-1".into(),
+        acquired_at_epoch_secs: NOW,
+        owner_pid: std::process::id(),
+        ..SimLease::default()
+    };
+    let lease_path = Path::new("/tmp/xcloom-wd-test/WD-ENV-1.json");
+    let cmd_with_xcloom = build_shell_watchdog_command(
+        lease_path,
+        &sample_lease,
+        Some(Path::new("/usr/local/bin/xcloom")),
+    );
+    let xcloom_bin_env = cmd_with_xcloom
+        .get_envs()
+        .find(|(k, _)| *k == "XCLOOM_BIN")
+        .and_then(|(_, v)| v)
+        .map(|v| v.to_string_lossy().into_owned());
+    assert_eq!(xcloom_bin_env.as_deref(), Some("/usr/local/bin/xcloom"));
+
+    let cmd_with_test_bin = build_shell_watchdog_command(
+        lease_path,
+        &sample_lease,
+        Some(Path::new("/tmp/target/deps/xcloom_sim-abc123")),
+    );
+    assert!(
+        !cmd_with_test_bin.get_envs().any(|(k, _)| k == "XCLOOM_BIN"),
+        "non-xcloom executable must not be passed as XCLOOM_BIN"
+    );
+
+    // 4. `SystemCommandRunner` uses a bounded timeout and runs real commands via `output_with_timeout`.
+    use crate::boot::{CommandRunner, SystemCommandRunner};
+    let out = SystemCommandRunner
+        .run("/bin/echo", &["bounded-ok".to_string()])
+        .expect("SystemCommandRunner runs /bin/echo");
+    assert!(out.success);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bounded-ok");
 }

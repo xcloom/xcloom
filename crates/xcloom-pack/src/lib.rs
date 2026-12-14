@@ -1,6 +1,15 @@
+//! IPA packaging, SwiftPM app bundling, App Store preflight verification, delta updates, and archive diffing.
+//!
+//! Owns parallel ZIP/IPA packing, confined streaming IPA unpacking, SwiftPM `.app` assembly
+//! (`bundle_spm`), App Store Guideline 2.5.2 and privacy-manifest preflight, generation stores,
+//! resource/zstd patch builders, and `.xcarchive`/`.ipa` oracle diffing.
+//! Does not own Xcode/Swift compilation or simulator automation.
+//! Depends on `xcloom-car`, `xcloom-core`, and `xcloom-sign`.
+
 pub mod archive;
 pub mod archive_parity;
 pub mod bundle_invariants;
+pub mod bundle_spm;
 pub mod diff_oracle;
 pub mod generation_store;
 pub mod ipa;
@@ -8,6 +17,7 @@ pub mod live_preview;
 pub mod ota;
 pub mod preflight;
 pub mod resource_patch;
+pub mod unzip;
 pub mod verify_parity;
 pub mod zip_parallel;
 pub mod zstd_patch;
@@ -30,10 +40,12 @@ pub use bundle_invariants::{
     check_bundle_invariants, evaluate_bundle_invariants, BundleInvariantViolation,
     BundleInvariantsReport, BundleKind, BundleTreeSnapshot, InspectedBundle,
 };
+pub use bundle_spm::{
+    assemble_and_sign_spm_app, assemble_and_sign_spm_app_with_sdk, BundleSpmOptions,
+};
 pub use diff_oracle::{
-    diff_ipas, diff_xcarchives, unpack_ipa_confined, unpack_ipa_confined_with_limits,
-    ArchiveDiffMismatch, ArchiveDiffOptions, ArchiveDiffReport, NormalizedDifference,
-    NORMALIZATION_RULES,
+    diff_ipas, diff_xcarchives, ArchiveDiffMismatch, ArchiveDiffOptions, ArchiveDiffReport,
+    NormalizedDifference, NORMALIZATION_RULES,
 };
 pub use generation_store::{
     build_golden_vector_suite, golden_vector_suite_json, plan_cold_launch, plan_gc,
@@ -46,9 +58,10 @@ pub use generation_store::{
     GEN_ZERO, MAX_PATCH_SHAS_PER_GENERATION,
 };
 pub use ipa::{
-    has_local_codesign_identity, pack_ipa_from_archive, pack_ipa_from_archive_with_asc,
+    finish_ipa_pack, has_local_codesign_identity, pack_ipa_from_archive, plan_ipa_signing,
     resolve_local_codesign_identity, resolve_local_codesign_identity_for_profile,
-    select_exact_codesign_identity_sha1, PackIpaOptions, PackMethod, PackedIpaResult,
+    select_exact_codesign_identity_sha1, IpaSigningPlan, PackIpaOptions, PackMethod,
+    PackedIpaResult, PreparedIpaPack,
 };
 pub use live_preview::{
     render_live_preview_banner, ChangedFileEntry, ChangedFilesBatch, FileChangeKind,
@@ -93,6 +106,7 @@ pub use resource_patch::{
     MAX_RESOURCE_PATCH_FILE_BYTES, MAX_RESOURCE_PATCH_MANIFEST_BYTES,
     MAX_RESOURCE_PATCH_TOMBSTONES, RESOURCE_PATCH_SCHEMA_VERSION,
 };
+pub use unzip::{unpack_ipa_confined, unpack_ipa_confined_with_limits};
 pub use zip_parallel::{
     pack_directory_to_ipa_zip, pack_directory_to_ipa_zip_with_options, PackZipOptions,
     PackedZipInfo,

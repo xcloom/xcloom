@@ -93,3 +93,26 @@ fn url_arg_hides_passwords_that_end_a_url_in_free_text() {
         );
     }
 }
+
+#[test]
+fn url_query_fragment_and_jwt_redaction_cover_credentials_and_fragments() {
+    assert_eq!(
+        redact_url_query_and_fragment("https://ci:hunter2@h.example/upload?sig=secret#frag"),
+        "https://<redacted>@h.example/upload?<redacted>"
+    );
+    assert_eq!(
+        redact_url_query_and_fragment("https://h.example/upload"),
+        "https://h.example/upload"
+    );
+    assert_eq!(
+        redact_url_query_values(
+            "failed with sig=supersecretval and short=abc",
+            "https://h.example/dl?sig=supersecretval&short=abc#ignored"
+        ),
+        "failed with sig=<redacted> and short=abc"
+    );
+    assert_eq!(
+        redact_jwt_tokens("Authorization: Bearer eyJabc.def.ghi ok", ""),
+        "Authorization: Bearer <redacted-jwt> ok"
+    );
+}

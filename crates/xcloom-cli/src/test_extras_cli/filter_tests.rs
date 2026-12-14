@@ -1,4 +1,8 @@
 use super::*;
+use crate::devux::TestArgs;
+use std::collections::BTreeSet;
+use std::path::Path;
+use xcloom_core::test_results::console;
 
 fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -270,6 +274,72 @@ fn apple_swift_testing_ids_reach_xcodebuild_unchanged() {
     );
     let plan = format_xcodebuild_filter_args(&recorded, &BTreeSet::new());
     assert_eq!(plan.only_testing_args, recorded);
+    assert!(plan.diagnostics.is_empty());
+}
+
+#[test]
+fn xcodebuild_keeps_spaced_targets_in_method_suite_and_retry_filters() {
+    let filters = ids(&[
+        "Reader Tests/HeaderTests/testClear",
+        "Reader Tests/OtherTests",
+        "Reader Tests/RateSuite/check(value:)",
+        "LedgerTests/Invoice/testCost",
+    ]);
+    for known in [BTreeSet::new(), BTreeSet::from([filters[2].clone()])] {
+        let plan = format_xcodebuild_filter_args(&filters, &known);
+        assert_eq!(plan.only_testing_args, filters);
+        assert!(plan.diagnostics.is_empty());
+    }
+    let targets = ids(&["Reader Tests", "OtherTests"]);
+    for args in [
+        TestArgs {
+            filter: targets.clone(),
+            ..Default::default()
+        },
+        TestArgs {
+            only_testing: targets.clone(),
+            ..Default::default()
+        },
+    ] {
+        let plan =
+            format_xcodebuild_filter_args(&effective_runner_filters(&args), &BTreeSet::new());
+        assert_eq!(plan.only_testing_args, targets);
+        assert!(plan.diagnostics.is_empty());
+    }
+
+    let display = ids(&["Reader Tests/Stats/one and two"]);
+    let plan = format_xcodebuild_filter_args(&display, &BTreeSet::new());
+    assert_eq!(plan.only_testing_args, ["Reader Tests/Stats"]);
+    assert_eq!(plan.diagnostics.len(), 1);
+    let bare = ids(&[
+        "one and two",
+        "Sample Core & Runtime/day 1 %2F day 2 parity",
+    ]);
+    let plan = format_xcodebuild_filter_args(&bare, &bare.iter().cloned().collect());
+    assert!(plan.only_testing_args.is_empty());
+    assert_eq!(plan.diagnostics.len(), 2);
+}
+
+#[test]
+fn xcodebuild_preserves_escaped_swift_names_in_selections_and_retries() {
+    let methods = ids(&[
+        "Reader Tests/SyncUpFormTests/`add attendee`()",
+        "Reader Tests/`Form controls`/`add attendee (host)`(number:)",
+    ]);
+    for known in [BTreeSet::new(), methods.iter().cloned().collect()] {
+        let plan = format_xcodebuild_filter_args(&methods, &known);
+        assert_eq!(plan.only_testing_args, methods);
+        assert!(plan.diagnostics.is_empty());
+    }
+    let suite = ids(&["Reader Tests/`Form controls`"]);
+    let plan = format_xcodebuild_filter_args(&suite, &BTreeSet::new());
+    assert_eq!(plan.only_testing_args, suite);
+    assert!(plan.diagnostics.is_empty());
+
+    // Dropping the backticks selects nothing in Xcode, not the entire suite.
+    let missing = ids(&["Reader Tests/SyncUpFormTests/add attendee()"]);
+    let plan = format_xcodebuild_filter_args(&missing, &BTreeSet::new());
+    assert_eq!(plan.only_testing_args, missing);
     assert!(plan.diagnostics.is_empty());
 }
 

@@ -154,8 +154,13 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
     ("ENABLE_CPLUSPLUS_BOUNDS_SAFE_BUFFERS", Guarded(Clang)),
     ("ENABLE_POINTER_AUTHENTICATION", Guarded(Clang)),
     // AssetCatalogCompiler.xcspec (standalone icon behavior, Layer A extra flags, ODR guard).
+    ("ASSETCATALOG_COMPILER_COMPRESS_PNGS", Modeled(AssetCatalog)),
     (
         "ASSETCATALOG_COMPILER_INCLUDE_INFOPLIST_LOCALIZATIONS",
+        Modeled(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT",
         Modeled(AssetCatalog),
     ),
     (
@@ -167,10 +172,19 @@ pub(crate) const SETTINGS: &[(&str, Handling)] = &[
         Modeled(AssetCatalog),
     ),
     (
+        "ASSETCATALOG_COMPILER_STICKER_PACK_IDENTIFIER_PREFIX",
+        Modeled(AssetCatalog),
+    ),
+    (
+        "ASSETCATALOG_COMPILER_TARGET_STICKERS_ICON_ROLE",
+        Modeled(AssetCatalog),
+    ),
+    (
         "ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE",
         Modeled(AssetCatalog),
     ),
     ("ASSETCATALOG_OTHER_FLAGS", Modeled(AssetCatalog)),
+    ("COMPRESS_PNG_FILES", Indirect(AssetCatalog)),
     (
         "ASSETCATALOG_COMPILER_ENABLE_ON_DEMAND_RESOURCES",
         Guarded(AssetCatalog),

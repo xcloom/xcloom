@@ -3,6 +3,7 @@
 //! `settings` and `.xcconfig` files, and the minimum OS the built app's Info.plist carries.
 
 use super::tests::synthetic_test_toolchain;
+use super::toolchain::{resolve_target_min_os, sdk_default_deployment_target_note};
 use super::*;
 use crate::pbxproj_build::build_resolved_app_info_plist_with_manifest;
 use crate::xcodegen::parse_xcodegen_str;
@@ -440,5 +441,257 @@ printf 'extension Item : Identifiable {{}}\n' > "$out/Item+CoreDataProperties.sw
             .iter()
             .any(|a| a.starts_with("--iphoneos-deployment-target=")),
         "must not emit single-arg = form: {logged:?}"
+    );
+}
+
+#[test]
+fn info_plist_minimum_os_version_preserves_exact_deployment_target_spelling() {
+    let td = tempfile::tempdir().unwrap();
+    let tc = synthetic_test_toolchain(td.path(), None);
+
+    for (raw_dt, norm_dt, expected_plist_dt) in [
+        ("18", "18.0", "18"),
+        ("18.0", "18.0", "18.0"),
+        ("18.0.0", "18.0", "18.0.0"),
+        ("18.2.0", "18.2", "18.2.0"),
+        // When a CLI/repo override selects a different version than the target's build setting,
+        // the override wins instead of stale raw build_settings.
+        ("16", "18.0", "18.0"),
+    ] {
+        let proj = parse_yml(
+            td.path(),
+            &format!(
+                "name: DtApp\ntargets:\n  DtApp:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        GENERATE_INFOPLIST_FILE: YES\n        IPHONEOS_DEPLOYMENT_TARGET: \"{raw_dt}\"\n"
+            ),
+        );
+        let t = target(&proj, "DtApp");
+        let plist = build_resolved_app_info_plist_with_manifest(
+            t,
+            "com.example.dtapp",
+            "1.0",
+            "1",
+            norm_dt,
+            "27.2",
+            Some(&tc.sdk_manifest),
+        )
+        .unwrap();
+        assert_eq!(
+            plist.get("MinimumOSVersion").and_then(|v| v.as_string()),
+            Some(expected_plist_dt),
+            "raw={raw_dt}, norm={norm_dt}"
+        );
+    }
+}
+
+#[test]
+fn info_plist_preserves_source_bundle_version_and_elides_unset_current_project_version() {
+    let td = tempfile::tempdir().unwrap();
+    let tc = synthetic_test_toolchain(td.path(), None);
+
+    // 1. Source Info.plist literal CFBundleVersion ("9999") is preserved even when
+    //    CURRENT_PROJECT_VERSION = 1 is also set in build settings (Kickstarter).
+    let lit_plist = td.path().join("Literal-Info.plist");
+    fs::write(
+        &lit_plist,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key><string>3.4.5</string>
+  <key>CFBundleVersion</key><string>9999</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let proj_lit = parse_yml(
+        td.path(),
+        "name: LitApp\ntargets:\n  LitApp:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        INFOPLIST_FILE: Literal-Info.plist\n        GENERATE_INFOPLIST_FILE: NO\n        MARKETING_VERSION: \"1.0\"\n        CURRENT_PROJECT_VERSION: \"1\"\n",
+    );
+    let t_lit = target(&proj_lit, "LitApp");
+    let out_lit = build_resolved_app_info_plist_with_manifest(
+        t_lit,
+        "com.example.lit",
+        &t_lit.marketing_version,
+        &t_lit.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        out_lit
+            .get("CFBundleShortVersionString")
+            .and_then(|v| v.as_string()),
+        Some("3.4.5")
+    );
+    assert_eq!(
+        out_lit.get("CFBundleVersion").and_then(|v| v.as_string()),
+        Some("9999")
+    );
+
+    // 2. Source Info.plist custom macro (${VERSION_LONG}) expands cleanly while unset
+    //    CURRENT_PROJECT_VERSION stays empty (WordPress) and omitted keys stay omitted.
+    let macro_plist = td.path().join("Macro-Info.plist");
+    fs::write(
+        &macro_plist,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleVersion</key><string>${VERSION_LONG}</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let proj_macro = parse_yml(
+        td.path(),
+        "name: MacroApp\ntargets:\n  MacroApp:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        INFOPLIST_FILE: Macro-Info.plist\n        GENERATE_INFOPLIST_FILE: NO\n        VERSION_LONG: \"27.5.0.0\"\n",
+    );
+    let t_macro = target(&proj_macro, "MacroApp");
+    assert_eq!(t_macro.current_project_version, "");
+    let out_macro = build_resolved_app_info_plist_with_manifest(
+        t_macro,
+        "com.example.macro",
+        &t_macro.marketing_version,
+        &t_macro.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        out_macro.get("CFBundleVersion").and_then(|v| v.as_string()),
+        Some("27.5.0.0")
+    );
+    assert!(
+        !out_macro.contains_key("CFBundleShortVersionString"),
+        "source Info.plist omitting CFBundleShortVersionString must stay without it"
+    );
+
+    // 3. GENERATE_INFOPLIST_FILE = YES with unset CURRENT_PROJECT_VERSION elides CFBundleVersion,
+    //    whereas setting CURRENT_PROJECT_VERSION = 42 emits "42".
+    let proj_gen_unset = parse_yml(
+        td.path(),
+        "name: GenUnset\ntargets:\n  GenUnset:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        GENERATE_INFOPLIST_FILE: YES\n",
+    );
+    let t_unset = target(&proj_gen_unset, "GenUnset");
+    assert_eq!(t_unset.current_project_version, "");
+    let out_unset = build_resolved_app_info_plist_with_manifest(
+        t_unset,
+        "com.example.genunset",
+        &t_unset.marketing_version,
+        &t_unset.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert!(!out_unset.contains_key("CFBundleVersion"));
+
+    let proj_gen_set = parse_yml(
+        td.path(),
+        "name: GenSet\ntargets:\n  GenSet:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        GENERATE_INFOPLIST_FILE: YES\n        CURRENT_PROJECT_VERSION: \"42\"\n",
+    );
+    let t_set = target(&proj_gen_set, "GenSet");
+    assert_eq!(t_set.current_project_version, "42");
+    let out_set = build_resolved_app_info_plist_with_manifest(
+        t_set,
+        "com.example.genset",
+        &t_set.marketing_version,
+        &t_set.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        out_set.get("CFBundleVersion").and_then(|v| v.as_string()),
+        Some("42")
+    );
+
+    // 4. XcodeGen `info.properties` with literal version keys and unset `MARKETING_VERSION` /
+    //    `CURRENT_PROJECT_VERSION` (no `GENERATE_INFOPLIST_FILE = YES`) must preserve both keys,
+    //    and conflicting build settings must not overwrite them either.
+    let proj_props = parse_yml(
+        td.path(),
+        "name: PropsApp\ntargets:\n  PropsApp:\n    type: application\n    platform: iOS\n    info:\n      path: App/Info.plist\n      properties:\n        CFBundleShortVersionString: \"2.3.0\"\n        CFBundleVersion: \"45\"\n",
+    );
+    let t_props = target(&proj_props, "PropsApp");
+    assert_eq!(t_props.marketing_version, "");
+    assert_eq!(t_props.current_project_version, "");
+    let out_props = build_resolved_app_info_plist_with_manifest(
+        t_props,
+        "com.example.props",
+        &t_props.marketing_version,
+        &t_props.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        out_props
+            .get("CFBundleShortVersionString")
+            .and_then(|v| v.as_string()),
+        Some("2.3.0"),
+        "XcodeGen info.properties CFBundleShortVersionString must not be wiped when MARKETING_VERSION is unset"
+    );
+    assert_eq!(
+        out_props.get("CFBundleVersion").and_then(|v| v.as_string()),
+        Some("45"),
+        "XcodeGen info.properties CFBundleVersion must not be wiped when CURRENT_PROJECT_VERSION is unset"
+    );
+
+    let proj_props_conflict = parse_yml(
+        td.path(),
+        "name: PropsConflict\ntargets:\n  PropsConflict:\n    type: application\n    platform: iOS\n    info:\n      path: App/Info.plist\n      properties:\n        CFBundleShortVersionString: \"2.3.0\"\n        CFBundleVersion: \"45\"\n    settings:\n      base:\n        MARKETING_VERSION: \"9.9\"\n        CURRENT_PROJECT_VERSION: \"999\"\n",
+    );
+    let t_props_c = target(&proj_props_conflict, "PropsConflict");
+    let out_props_c = build_resolved_app_info_plist_with_manifest(
+        t_props_c,
+        "com.example.propsc",
+        &t_props_c.marketing_version,
+        &t_props_c.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        out_props_c
+            .get("CFBundleShortVersionString")
+            .and_then(|v| v.as_string()),
+        Some("2.3.0")
+    );
+    assert_eq!(
+        out_props_c
+            .get("CFBundleVersion")
+            .and_then(|v| v.as_string()),
+        Some("45")
+    );
+
+    // 5. Explicit `GENERATE_INFOPLIST_FILE = YES` together with a source `INFOPLIST_FILE`
+    //    overrides literal version keys with `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`
+    //    (eliding empty ones), matching real Xcode 27.2 precedence.
+    let proj_gen_override = parse_yml(
+        td.path(),
+        "name: GenOverride\ntargets:\n  GenOverride:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        INFOPLIST_FILE: Literal-Info.plist\n        GENERATE_INFOPLIST_FILE: YES\n        MARKETING_VERSION: \"8.0\"\n",
+    );
+    let t_gen_ov = target(&proj_gen_override, "GenOverride");
+    let out_gen_ov = build_resolved_app_info_plist_with_manifest(
+        t_gen_ov,
+        "com.example.genov",
+        &t_gen_ov.marketing_version,
+        &t_gen_ov.current_project_version,
+        "18.0",
+        "27.2",
+        Some(&tc.sdk_manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        out_gen_ov
+            .get("CFBundleShortVersionString")
+            .and_then(|v| v.as_string()),
+        Some("8.0")
+    );
+    assert!(
+        !out_gen_ov.contains_key("CFBundleVersion"),
+        "GENERATE_INFOPLIST_FILE=YES with unset CURRENT_PROJECT_VERSION must elide CFBundleVersion"
     );
 }

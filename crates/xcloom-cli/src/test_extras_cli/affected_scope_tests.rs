@@ -55,14 +55,46 @@ fn restrict_can_leave_nothing_runnable() {
     let sel = AffectedSelection {
         report: r,
         scheme: Some("App".into()),
-        not_in_scheme: describe_not_in_scheme(Path::new("/nonexistent-root"), &dropped),
+        not_in_scheme: describe_not_in_scheme(
+            Path::new("/nonexistent-root"),
+            &TestPackageDirs::new(),
+            &dropped,
+        ),
         ignored_changed_files: Vec::new(),
+        git_range: None,
+        worktree: false,
     };
     assert!(sel.nothing_runnable());
     assert_eq!(sel.not_in_scheme[0].run_with, None);
     assert!(sel
         .render_human()
-        .contains("LibTests: no local package declares it"));
+        .contains("LibTests: no unambiguous local package found"));
+}
+
+fn packages_for(root: &Path, package: &str) -> TestPackageDirs {
+    let app = root.join("App");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("Package.swift"),
+        format!(
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "App", dependencies: [.package(path: "../packages/{package}")],
+    targets: [.target(name: "App")])
+"#
+        ),
+    )
+    .unwrap();
+    let req = xcloom_direct::AffectedTestsRequest::new(
+        root,
+        app,
+        None,
+        xcloom_core::config::ApplePlatform::MacOs,
+        vec!["App/Package.swift".into()],
+    );
+    xcloom_direct::affected::compute_affected_test_targets_with_packages(&req, false)
+        .unwrap()
+        .1
 }
 
 #[test]
@@ -84,9 +116,11 @@ let package = Package(
 "#,
     )
     .unwrap();
-    let out = describe_not_in_scheme(tmp.path(), &names(&["LibKitTests"]));
+    let root = tmp.path().canonicalize().unwrap();
+    let packages = packages_for(&root, "Lib Kit");
+    let out = describe_not_in_scheme(&root, &packages, &names(&["LibKitTests"]));
     assert_eq!(out.len(), 1);
-    let dir = pkg.display().to_string();
+    let dir = pkg.canonicalize().unwrap().display().to_string();
     assert_eq!(out[0].package_dir.as_deref(), Some(dir.as_str()));
     assert_eq!(
         out[0].run_with.as_deref(),
@@ -98,6 +132,8 @@ let package = Package(
         scheme: Some("App".into()),
         not_in_scheme: out,
         ignored_changed_files: Vec::new(),
+        git_range: None,
+        worktree: false,
     };
     let json = serde_json::to_value(&sel).unwrap();
     assert_eq!(json["mode"], "selected");
@@ -252,8 +288,14 @@ let package = Package(
     let sel = AffectedSelection {
         report: r,
         scheme: Some("App".into()),
-        not_in_scheme: describe_not_in_scheme(tmp.path(), &dropped),
+        not_in_scheme: describe_not_in_scheme(
+            &tmp.path().canonicalize().unwrap(),
+            &packages_for(tmp.path(), "CorePkg"),
+            &dropped,
+        ),
         ignored_changed_files: Vec::new(),
+        git_range: None,
+        worktree: false,
     };
     assert!(sel.nothing_runnable());
     assert_eq!(sel.not_in_scheme.len(), 1);
@@ -266,4 +308,27 @@ let package = Package(
     assert!(sel
         .render_human()
         .contains("CorePkgTests: run with `swift test"));
+}
+
+#[test]
+fn package_scope_never_guesses_a_command_for_ambiguous_or_external_owners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let owners = TestPackageDirs::from([
+        (
+            "SharedTests".to_string(),
+            vec![root.join("A"), root.join("B")],
+        ),
+        ("ExternalTests".to_string(), vec![root.join("..")]),
+    ]);
+    let mut sel = AffectedSelection::unscoped(report(&[], &[]));
+    sel.not_in_scheme =
+        describe_not_in_scheme(&root, &owners, &names(&["SharedTests", "ExternalTests"]));
+    assert_eq!(sel.not_in_scheme.len(), 2);
+    assert!(sel
+        .not_in_scheme
+        .iter()
+        .all(|item| item.package_dir.is_none() && item.run_with.is_none()));
+    assert!(sel.warnings()[0].contains("not in this package"));
+    assert!(sel.render_human().contains("not in this package"));
 }

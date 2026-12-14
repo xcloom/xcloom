@@ -4,14 +4,18 @@ use super::{
     save_hot_index_for_build, BaselineHostImage, DirectHotIndex, DirectHotResourceTargetMeta,
     DirectHotTargetEntry, HotTargetKind, HOT_INDEX_SCHEMA_VERSION,
 };
+use crate::direct_macos::bundle::target_asset_catalogs;
+use crate::direct_macos::cocoapods;
 use crate::direct_macos::hot_layout_binary::{
     resolve_target_baseline_code_image, AcceptedPatchAbiOverlay,
 };
-use crate::direct_macos::{
-    cocoapods, resolve_direct_spm_artifacts, resolve_target_app_icon_name, spm_resource_bundle_id,
-    target_asset_catalogs, target_generates_string_catalog_symbols, target_xcstrings_files,
-    BuiltDirectTarget, CompiledSpmGraphOut, DirectBuildCtx, MacosDirectBuildOptions,
+use crate::direct_macos::link::BuiltDirectTarget;
+use crate::direct_macos::resources::{
+    resolve_target_app_icon_name, spm_resource_bundle_id, target_generates_string_catalog_symbols,
+    target_xcstrings_files,
 };
+use crate::direct_macos::spm_build::{resolve_direct_spm_artifacts, CompiledSpmGraphOut};
+use crate::direct_macos::{DirectBuildCtx, MacosDirectBuildOptions};
 use crate::pbxproj_build::{PbxProject, ResolvedPbxTarget};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;

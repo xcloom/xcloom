@@ -15,7 +15,8 @@ use xcloom_core::config::ApplePlatform;
 use xcloom_direct::direct_macos::oracle_build_xcodebuild_delegate_args;
 use xcloom_direct::{
     build_macos_direct_tests, preflight_direct_macos_test_eligibility_with_specs,
-    run_direct_macos_xctest, DirectAutoPreflight, LinuxProjectKind, MacosDirectTestBuildOptions,
+    run_direct_test_suite, DirectAutoPreflight, DirectTestRunOptions, LinuxProjectKind,
+    MacosDirectTestBuildOptions,
 };
 
 const PROJECT: &str = "name: Hyb
@@ -39,7 +40,8 @@ targets:
     sources: [CoreTests]
     dependencies:
       - target: Core
-    scheme: {}
+    scheme:
+      testTargets: [CoreTests]
 ";
 
 fn write_project(repo: &Path) {
@@ -115,7 +117,8 @@ fn macos_framework_dependency_of_a_test_bundle_is_delegated() {
     assert_eq!(built.delegated_targets, ["Core"]);
     assert_eq!(built.bundles.len(), 1);
 
-    let run = run_direct_macos_xctest(&opts, None, None).expect("direct test run");
+    let run =
+        run_direct_test_suite(&opts, &DirectTestRunOptions::default()).expect("direct test run");
     assert!(run.ok, "{}", run.output);
     assert_eq!(run.passed, 1, "{}", run.output);
     assert_eq!(run.failed, 0, "{}", run.output);
@@ -182,7 +185,8 @@ fn delegated_target_ignores_same_name_user_scheme_preaction() {
         "user Core.xcscheme PreAction must never run during hybrid delegation"
     );
 
-    let run = run_direct_macos_xctest(&opts, None, None).expect("direct test run");
+    let run =
+        run_direct_test_suite(&opts, &DirectTestRunOptions::default()).expect("direct test run");
     assert!(run.ok, "{}", run.output);
     assert_eq!(run.passed, 1, "{}", run.output);
     assert_eq!(run.failed, 0, "{}", run.output);
@@ -236,7 +240,7 @@ let package = Package(
     .unwrap();
     fs::write(
         pkg_dir.join("Sources/PinnedLib/PinnedLib.swift"),
-        "public func pinnedVersion() -> Int { 100 }\n",
+        "func internalVersion() -> Int { 100 }\npublic func pinnedVersion() -> Int { internalVersion() }\n",
     )
     .unwrap();
     run_git(&pkg_dir, &["init"]);
@@ -261,6 +265,7 @@ let package = Package(
     fs::create_dir_all(repo.join("Core")).unwrap();
     fs::create_dir_all(repo.join("CoreTool")).unwrap();
     fs::create_dir_all(repo.join("CoreTests")).unwrap();
+    fs::create_dir_all(repo.join("CheckoutTests")).unwrap();
     fs::write(
         repo.join("project.yml"),
         format!(
@@ -297,7 +302,16 @@ targets:
     sources: [CoreTests]
     dependencies:
       - target: Core
-    scheme: {{}}
+    scheme:
+      testTargets: [CoreTests]
+  CheckoutTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [CheckoutTests]
+    dependencies:
+      - package: PinnedLib
+    scheme:
+      testTargets: [CheckoutTests]
 "#
         ),
     )
@@ -315,6 +329,11 @@ targets:
     fs::write(
         repo.join("CoreTests/CoreTests.swift"),
         "import XCTest\nimport Core\n\nfinal class CoreTests: XCTestCase {\n    func testPinnedVersion() { XCTAssertEqual(corePinnedVersion(), 100) }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("CheckoutTests/CheckoutTests.swift"),
+        "import XCTest\n@testable import PinnedLib\nfinal class CheckoutTests: XCTestCase {\n    func testInternalVersion() { XCTAssertEqual(internalVersion(), 100) }\n}\n",
     )
     .unwrap();
     let generated = Command::new("xcodegen")
@@ -428,7 +447,7 @@ targets:
 
     // 3. End-to-end real user path with pre-seeded `SourcePackages`: resolve the pinned 1.0.0
     //    checkout via real `xcodebuild -resolvePackageDependencies`, run `build_macos_direct_tests`
-    //    + `run_direct_macos_xctest`, and verify `Core` is delegated and `CoreTests` observes `100`.
+    //    + `run_direct_test_suite`, and verify `Core` is delegated and `CoreTests` observes `100`.
     let seeded_sp = td.path().join("SeededSourcePackages");
     let seeded_dd = td.path().join("SeededResolveDD");
     fs::create_dir_all(&seeded_sp).unwrap();
@@ -468,10 +487,21 @@ targets:
     let built =
         build_macos_direct_tests(&seeded_opts).expect("direct test build with seeded SPM dep");
     assert_eq!(built.delegated_targets, ["Core"]);
-    let run = run_direct_macos_xctest(&seeded_opts, None, None).expect("direct test run");
+    let run = run_direct_test_suite(&seeded_opts, &DirectTestRunOptions::default())
+        .expect("direct test run");
     assert!(
         run.ok && run.passed == 1 && run.failed == 0,
         "expected seeded end-to-end CoreTests run to observe PinnedLib 1.0.0 (100):\n{}",
+        run.output
+    );
+
+    // A checked-out product must expose its internal declarations to the test bundle.
+    seeded_opts.scheme_or_target = Some("CheckoutTests".into());
+    let run = run_direct_test_suite(&seeded_opts, &DirectTestRunOptions::default())
+        .expect("testable import of a checked-out package");
+    assert!(
+        run.ok && run.passed == 1 && run.failed == 0,
+        "expected the checkout's internal version to be accessible:\n{}",
         run.output
     );
 }

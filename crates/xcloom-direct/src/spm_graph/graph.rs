@@ -1,19 +1,22 @@
 use super::declarative::{
     prescan_package_swift_dep_refs, try_parse_declarative_package_swift_inner,
 };
-use super::*;
+use super::{
+    plugins, validate_single_path_component, FullSpmGraph, ResolvedSpmTarget, SpmPackageEntry,
+    SpmProductKind, SpmScopedProduct, SpmTargetType,
+};
 use crate::direct_profile_enabled;
 use crate::pbxproj_build::{
-    c99_ext_identifier, ensure_path_confined_to_source_root, unique_cache_tmp_path,
-    PbxResourceItem, PbxSourceFile, SourceLanguage,
+    c99_ext_identifier, ensure_bundle_resource_confined_to_source_root,
+    ensure_path_confined_to_source_root, unique_cache_tmp_path, PbxResourceItem, PbxSourceFile,
+    SourceLanguage,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
 
@@ -78,24 +81,6 @@ pub fn discover_preseeded_source_packages(
 
 pub(super) use super::dump_package::parse_swift_version_tuple;
 pub(crate) use super::dump_package::select_active_package_swift_file;
-
-fn dump_package_timeout() -> std::time::Duration {
-    let secs = std::env::var("XCLOOM_DUMP_PACKAGE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(120);
-    std::time::Duration::from_secs(secs)
-}
-
-fn write_spm_dump_cache_atomic(dump_dir: &Path, key: &str, bytes: &[u8]) {
-    let _ = fs::create_dir_all(dump_dir);
-    let dst = dump_dir.join(format!("{key}.json"));
-    let tmp = unique_cache_tmp_path(dump_dir, key, "json");
-    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &dst).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-}
 
 fn copy_spm_dump_cache_atomic(src: &Path, dst_dir: &Path, key: &str) {
     let _ = fs::create_dir_all(dst_dir);
@@ -199,9 +184,13 @@ fn lookup_package_dump_fast(
         if allow_local_disk {
             super::dump_package::store_in_process_dump_cache(key.clone(), val.clone());
             if let Ok(bytes) = serde_json::to_vec(&val) {
-                write_spm_dump_cache_atomic(&dump_dir, &key, &bytes);
+                super::dump_package::write_dump_json_atomic(&dump_dir, &key, &bytes);
                 if allow_global_disk && let Some(gdir) = global_cache_dir {
-                    write_spm_dump_cache_atomic(&gdir.join("spm-dump"), &key, &bytes);
+                    super::dump_package::write_dump_json_atomic(
+                        &gdir.join("spm-dump"),
+                        &key,
+                        &bytes,
+                    );
                 }
             }
         }
@@ -257,57 +246,27 @@ pub fn dump_package_cached(
     fs::create_dir_all(&prep.dump_dir)?;
     let iso_root = unique_cache_tmp_path(&prep.dump_dir, "iso", "d");
     let _ = fs::create_dir_all(&iso_root);
-    let iso_cache = iso_root.join("c");
-    let iso_cfg = iso_root.join("cfg");
-    let iso_sec = iso_root.join("sec");
-    let iso_scratch = iso_root.join("s");
-    let mut cmd = Command::new(swift_bin);
-    cmd.args(["package", "--manifest-cache", "none"]);
-    #[cfg(not(target_os = "macos"))]
-    cmd.arg("--disable-sandbox");
-    cmd.arg("--cache-path")
-        .arg(&iso_cache)
-        .arg("--config-path")
-        .arg(&iso_cfg)
-        .arg("--security-path")
-        .arg(&iso_sec)
-        .arg("--scratch-path")
-        .arg(&iso_scratch)
-        .arg("--package-path")
-        .arg(pkg_dir)
-        .arg("dump-package");
-    crate::sandbox::scrub_repo_code_env(&mut cmd);
-    cmd.env("DEVELOPER_DIR", developer_dir)
-        .env_remove("SDKROOT")
-        .env_remove("IPHONEOS_DEPLOYMENT_TARGET")
-        .env_remove("MACOSX_DEPLOYMENT_TARGET")
-        .env_remove("SWIFT_EXEC")
-        .env_remove("CC");
-    let out = crate::sandbox::run_command_with_pgroup_timeout(
-        cmd,
-        dump_package_timeout(),
-        &format!("swift package dump-package ({})", pkg_dir.display()),
+    let out = super::dump_package::run_isolated_dump_package_cmd(
+        swift_bin,
+        pkg_dir,
+        &iso_root,
+        None,
+        Some(developer_dir),
+        super::dump_package::dump_package_timeout_with_default(120),
     );
     let _ = fs::remove_dir_all(&iso_root);
-    let out = out?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "swift package dump-package failed for {} ({}):\n{}",
-            pkg_dir.display(),
-            xcloom_core::process_guard::exit_label(&out.status),
-            stderr.trim()
-        );
-    }
-    let val: Value = serde_json::from_slice(&out.stdout)
-        .with_context(|| format!("parsing dump-package JSON for {}", pkg_dir.display()))?;
+    let (val, raw_stdout) = super::dump_package::parse_dump_package_output(pkg_dir, out?)?;
     if prep.allow_local_disk {
         super::dump_package::store_in_process_dump_cache(prep.key.clone(), val.clone());
-        write_spm_dump_cache_atomic(&prep.dump_dir, &prep.key, &out.stdout);
+        super::dump_package::write_dump_json_atomic(&prep.dump_dir, &prep.key, &raw_stdout);
         if prep.allow_global_disk
             && let Some(gdir) = global_cache_dir
         {
-            write_spm_dump_cache_atomic(&gdir.join("spm-dump"), &prep.key, &out.stdout);
+            super::dump_package::write_dump_json_atomic(
+                &gdir.join("spm-dump"),
+                &prep.key,
+                &raw_stdout,
+            );
         }
     }
     if direct_profile_enabled() {
@@ -330,11 +289,11 @@ pub(super) fn platform_spm_name(platform: ApplePlatform) -> &'static str {
     }
 }
 
-pub(super) fn is_spm_condition_active(
+pub(in crate::spm_graph) fn is_spm_condition_active_opt(
     cond: Option<&Value>,
-    platform: ApplePlatform,
-    is_debug: bool,
-    default_traits: &BTreeSet<String>,
+    platform: Option<ApplePlatform>,
+    is_debug: Option<bool>,
+    default_traits: Option<&BTreeSet<String>>,
 ) -> bool {
     let Some(c) = cond else {
         return true;
@@ -345,33 +304,50 @@ pub(super) fn is_spm_condition_active(
     if let Some(plats) = c.get("platformNames").and_then(|v| v.as_array())
         && !plats.is_empty()
     {
-        let active = platform_spm_name(platform);
         let matched = plats
             .iter()
             .filter_map(|p| p.as_str())
-            .any(|p| p.eq_ignore_ascii_case(active));
+            .any(|p| match platform {
+                Some(target_plat) => p.eq_ignore_ascii_case(platform_spm_name(target_plat)),
+                None => matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "ios" | "macos" | "maccatalyst" | "watchos" | "tvos" | "visionos" | "driverkit"
+                ),
+            });
         if !matched {
             return false;
         }
     }
-    if let Some(cfg) = c.get("config").and_then(|v| v.as_str()) {
-        let want = if is_debug { "debug" } else { "release" };
+    if let Some(dbg) = is_debug
+        && let Some(cfg) = c.get("config").and_then(|v| v.as_str())
+    {
+        let want = if dbg { "debug" } else { "release" };
         if !cfg.eq_ignore_ascii_case(want) {
             return false;
         }
     }
-    if let Some(traits) = c.get("traits").and_then(|v| v.as_array())
+    if let Some(defaults) = default_traits
+        && let Some(traits) = c.get("traits").and_then(|v| v.as_array())
         && !traits.is_empty()
     {
         let all_enabled = traits
             .iter()
             .filter_map(|t| t.as_str())
-            .all(|t| default_traits.contains(t));
+            .all(|t| defaults.contains(t));
         if !all_enabled {
             return false;
         }
     }
     true
+}
+
+pub(super) fn is_spm_condition_active(
+    cond: Option<&Value>,
+    platform: ApplePlatform,
+    is_debug: bool,
+    default_traits: &BTreeSet<String>,
+) -> bool {
+    is_spm_condition_active_opt(cond, Some(platform), Some(is_debug), Some(default_traits))
 }
 
 pub(super) fn parse_default_traits(dump: &Value) -> BTreeSet<String> {
@@ -858,7 +834,7 @@ fn load_full_spm_graph_inner(
         || !deferred_subprocess_dirs.is_empty()
     {
         let mut newly_dumped_ids: Vec<String> = Vec::new();
-        if !pending_dirs.is_empty() {
+        let dumped_batch: Vec<(PathBuf, Value)> = if !pending_dirs.is_empty() {
             let candidates = std::mem::take(&mut pending_dirs);
             let mut fast_dumps: Vec<(PathBuf, Value)> = Vec::new();
             for pdir in candidates {
@@ -870,36 +846,7 @@ fn load_full_spm_graph_inner(
                     deferred_subprocess_dirs.push(pdir);
                 }
             }
-            for (pdir, dump) in fast_dumps {
-                let identity = pdir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(normalize_spm_identity)
-                    .unwrap_or_else(|| "package".to_string());
-                let pkg_name = dump
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&identity)
-                    .to_string();
-                let pkg_name_lc = pkg_name.to_ascii_lowercase();
-                identity_to_root.insert(identity.clone(), pdir.clone());
-                name_to_identity.insert(pkg_name_lc.clone(), identity.clone());
-                if pkg_name_lc != identity {
-                    if let Some(extra) = wanted_products_by_pkg.remove(&pkg_name_lc) {
-                        wanted_products_by_pkg
-                            .entry(identity.clone())
-                            .or_default()
-                            .extend(extra);
-                    }
-                    if unfiltered_pkgs.contains(&pkg_name_lc) {
-                        unfiltered_pkgs.insert(identity.clone());
-                    }
-                }
-                let idx = dumped_pkgs.len();
-                dumped_pkgs.push((pdir, identity.clone(), dump));
-                dumped_by_id.insert(identity.clone(), idx);
-                newly_dumped_ids.push(identity);
-            }
+            fast_dumps
         } else if reexpand_ids.is_empty() && !deferred_subprocess_dirs.is_empty() {
             let wave = std::mem::take(&mut deferred_subprocess_dirs);
             let next_i = std::sync::atomic::AtomicUsize::new(0);
@@ -936,37 +883,39 @@ fn load_full_spm_graph_inner(
                 wave_dumps.push(r?);
             }
             wave_dumps.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (pdir, dump) in wave_dumps {
-                let identity = pdir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(normalize_spm_identity)
-                    .unwrap_or_else(|| "package".to_string());
-                let pkg_name = dump
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&identity)
-                    .to_string();
-                let pkg_name_lc = pkg_name.to_ascii_lowercase();
-                identity_to_root.insert(identity.clone(), pdir.clone());
-                name_to_identity.insert(pkg_name_lc.clone(), identity.clone());
-                if pkg_name_lc != identity {
-                    if let Some(extra) = wanted_products_by_pkg.remove(&pkg_name_lc) {
-                        wanted_products_by_pkg
-                            .entry(identity.clone())
-                            .or_default()
-                            .extend(extra);
-                    }
-                    if unfiltered_pkgs.contains(&pkg_name_lc) {
-                        unfiltered_pkgs.insert(identity.clone());
-                    }
+            wave_dumps
+        } else {
+            Vec::new()
+        };
+        for (pdir, dump) in dumped_batch {
+            let identity = pdir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(normalize_spm_identity)
+                .unwrap_or_else(|| "package".to_string());
+            let pkg_name = dump
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&identity)
+                .to_string();
+            let pkg_name_lc = pkg_name.to_ascii_lowercase();
+            identity_to_root.insert(identity.clone(), pdir.clone());
+            name_to_identity.insert(pkg_name_lc.clone(), identity.clone());
+            if pkg_name_lc != identity {
+                if let Some(extra) = wanted_products_by_pkg.remove(&pkg_name_lc) {
+                    wanted_products_by_pkg
+                        .entry(identity.clone())
+                        .or_default()
+                        .extend(extra);
                 }
-                let idx = dumped_pkgs.len();
-                dumped_pkgs.push((pdir, identity.clone(), dump));
-                dumped_by_id.insert(identity.clone(), idx);
-                newly_dumped_ids.push(identity);
+                if unfiltered_pkgs.contains(&pkg_name_lc) {
+                    unfiltered_pkgs.insert(identity.clone());
+                }
             }
+            let idx = dumped_pkgs.len();
+            dumped_pkgs.push((pdir, identity.clone(), dump));
+            dumped_by_id.insert(identity.clone(), idx);
+            newly_dumped_ids.push(identity);
         }
 
         let mut to_expand = std::mem::take(&mut reexpand_ids);
@@ -1183,7 +1132,13 @@ fn load_full_spm_graph_inner(
     }
 
     // Pass 2: Materialize every target's settings, sources, resources, headers, & resolved deps in parallel!
-    type Pass2TargetOut = (String, ResolvedSpmTarget, Vec<(String, String)>, bool);
+    struct Pass2TargetOut {
+        key: String,
+        target: ResolvedSpmTarget,
+        dyn_deps: Vec<(String, String)>,
+        prod_deps: Vec<(String, String)>,
+        has_declared_resources: bool,
+    }
     let all_pkg_targets: Vec<Vec<Pass2TargetOut>> = dumped_pkgs
         .par_iter()
         .map(|(pdir, identity, dump)| -> Result<Vec<Pass2TargetOut>> {
@@ -1416,6 +1371,7 @@ fn load_full_spm_graph_inner(
                 // closure for the host's.
                 let mut dep_keys: Vec<String> = Vec::new();
                 let mut dyn_prod_deps: Vec<(String, String)> = Vec::new();
+                let mut all_prod_deps: Vec<(String, String)> = Vec::new();
                 let mut has_unrepresented_host_deps = false;
                 let dep_inactive = |cond: Option<&Value>, unrepresented: &mut bool| {
                     let active = is_spm_condition_active(cond, platform, is_debug, &default_traits);
@@ -1427,6 +1383,38 @@ fn load_full_spm_graph_inner(
                             &default_traits,
                         );
                     !active
+                };
+                let record_product_or_targets = |prod_name: &str,
+                                                 pkg_hint: Option<&str>,
+                                                 dep_keys: &mut Vec<String>,
+                                                 all_prod_deps: &mut Vec<(String, String)>,
+                                                 dyn_prod_deps: &mut Vec<(String, String)>|
+                 -> bool {
+                    if let Some(prod) = graph.resolve_product(prod_name, pkg_hint) {
+                        let entry = (prod.package_identity.clone(), prod.name.clone());
+                        if !all_prod_deps.contains(&entry) {
+                            all_prod_deps.push(entry.clone());
+                        }
+                        if prod.kind == SpmProductKind::Dynamic && !dyn_prod_deps.contains(&entry) {
+                            dyn_prod_deps.push(entry);
+                        }
+                        for mk in &prod.target_keys {
+                            if !dep_keys.contains(mk) {
+                                dep_keys.push(mk.clone());
+                            }
+                        }
+                        true
+                    } else if let Some(mapped) = graph.resolve_product_targets(prod_name, pkg_hint)
+                    {
+                        for mk in mapped {
+                            if !dep_keys.contains(mk) {
+                                dep_keys.push(mk.clone());
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 };
                 if let Some(deps) = tobj.get("dependencies").and_then(|v| v.as_array()) {
                     for d in deps {
@@ -1454,28 +1442,13 @@ fn load_full_spm_graph_inner(
                                 .or_else(|| name_to_identity.get(&pkg_low))
                                 .map(String::as_str)
                                 .unwrap_or(&pkg_low);
-                            if let Some(prod) = graph.resolve_product(prod_name, Some(resolved_pkg))
-                            {
-                                if prod.kind == SpmProductKind::Dynamic {
-                                    let entry = (prod.package_identity.clone(), prod.name.clone());
-                                    if !dyn_prod_deps.contains(&entry) {
-                                        dyn_prod_deps.push(entry);
-                                    }
-                                }
-                                for mk in &prod.target_keys {
-                                    if !dep_keys.contains(mk) {
-                                        dep_keys.push(mk.clone());
-                                    }
-                                }
-                            } else if let Some(mapped) =
-                                graph.resolve_product_targets(prod_name, Some(resolved_pkg))
-                            {
-                                for mk in mapped {
-                                    if !dep_keys.contains(mk) {
-                                        dep_keys.push(mk.clone());
-                                    }
-                                }
-                            } else {
+                            if !record_product_or_targets(
+                                prod_name,
+                                Some(resolved_pkg),
+                                &mut dep_keys,
+                                &mut all_prod_deps,
+                                &mut dyn_prod_deps,
+                            ) {
                                 has_unrepresented_host_deps = true;
                             }
                         } else if let Some(arr) = d.get("byName").and_then(|v| v.as_array()) {
@@ -1491,25 +1464,13 @@ fn load_full_spm_graph_inner(
                                 if !dep_keys.contains(&dk) {
                                     dep_keys.push(dk);
                                 }
-                            } else if let Some(prod) = graph.resolve_product(bn, None) {
-                                if prod.kind == SpmProductKind::Dynamic {
-                                    let entry = (prod.package_identity.clone(), prod.name.clone());
-                                    if !dyn_prod_deps.contains(&entry) {
-                                        dyn_prod_deps.push(entry);
-                                    }
-                                }
-                                for mk in &prod.target_keys {
-                                    if !dep_keys.contains(mk) {
-                                        dep_keys.push(mk.clone());
-                                    }
-                                }
-                            } else if let Some(mapped) = graph.resolve_product_targets(bn, None) {
-                                for mk in mapped {
-                                    if !dep_keys.contains(mk) {
-                                        dep_keys.push(mk.clone());
-                                    }
-                                }
-                            } else {
+                            } else if !record_product_or_targets(
+                                bn,
+                                None,
+                                &mut dep_keys,
+                                &mut all_prod_deps,
+                                &mut dyn_prod_deps,
+                            ) {
                                 has_unrepresented_host_deps = true;
                             }
                         } else {
@@ -1546,7 +1507,10 @@ fn load_full_spm_graph_inner(
                         }
                     }
                 }
+                // Xcode shares typed C and C++ defines across Clang languages.
+                // OTHER_CFLAGS follows those defines. Only C++ adds OTHER_CPLUSPLUSFLAGS.
                 let mut c_flags = Vec::new();
+                let mut other_c_flags = Vec::new();
                 let mut cxx_flags = Vec::new();
                 let mut linker_frameworks = Vec::new();
                 let mut linker_libraries = Vec::new();
@@ -1629,20 +1593,15 @@ fn load_full_spm_graph_inner(
                                 }
                             }
                             "c" | "cxx" => {
-                                let dest = if tool == "c" {
-                                    &mut c_flags
-                                } else {
-                                    &mut cxx_flags
-                                };
                                 if let Some(def_obj) = kind.get("define") {
                                     if let Some(dname) = def_obj.get("_0").and_then(|v| v.as_str())
                                     {
                                         if let Some(dval) =
                                             def_obj.get("_1").and_then(|v| v.as_str())
                                         {
-                                            dest.push(format!("-D{dname}={dval}"));
+                                            c_flags.push(format!("-D{dname}={dval}"));
                                         } else {
-                                            dest.push(format!("-D{dname}"));
+                                            c_flags.push(format!("-D{dname}"));
                                         }
                                     }
                                 } else if let Some(rel) = kind
@@ -1659,17 +1618,22 @@ fn load_full_spm_graph_inner(
                                     if !header_search_dirs.contains(&p) {
                                         header_search_dirs.push(p.clone());
                                     }
-                                    dest.push("-I".into());
-                                    dest.push(p.display().to_string());
+                                    other_c_flags.push("-I".into());
+                                    other_c_flags.push(p.display().to_string());
                                 } else if let Some(arr) = kind
                                     .get("unsafeFlags")
                                     .and_then(|o| o.get("_0"))
                                     .and_then(|v| v.as_array())
                                     && allow_untrusted_plugins
                                 {
-                                    for tok in arr.iter().filter_map(|v| v.as_str()) {
-                                        dest.push(tok.to_string());
-                                    }
+                                    let dest = if tool == "c" {
+                                        &mut other_c_flags
+                                    } else {
+                                        &mut cxx_flags
+                                    };
+                                    dest.extend(
+                                        arr.iter().filter_map(|v| v.as_str()).map(str::to_owned),
+                                    );
                                 }
                             }
                             "linker" => {
@@ -1695,67 +1659,44 @@ fn load_full_spm_graph_inner(
                     }
                 }
 
-                // Collect excluded paths, explicit sources, and resource rules
-                let exclude_paths: Vec<PathBuf> = tobj
-                    .get("exclude")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|rel| super::sources::join_spm_rel(&target_dir, rel))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                c_flags.extend(other_c_flags);
 
+                // Collect excluded paths, explicit sources, and resource rules
+                let paths = crate::pbxproj_build::SpmTargetPaths::from_dump(tobj);
+                let exclude_paths = paths.excludes(&target_dir);
                 let mut explicit_resource_paths: Vec<PathBuf> = Vec::new();
                 let mut resources: Vec<PbxResourceItem> = Vec::new();
                 let mut copy_resources: Vec<PathBuf> = Vec::new();
                 let mut core_data_models: Vec<PathBuf> = Vec::new();
                 let mut core_data_mapping_models: Vec<PathBuf> = Vec::new();
 
-                let mut has_declared_resources = false;
-                if let Some(res_arr) = tobj.get("resources").and_then(|v| v.as_array()) {
-                    has_declared_resources = !res_arr.is_empty();
-                    for r in res_arr {
-                        let Some(rel) = r.get("path").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let raw_rpath = target_dir.join(rel);
-                        ensure_path_confined_to_source_root(
-                            &raw_rpath,
-                            pdir,
-                            &format!("SwiftPM target '{tname}' resource"),
-                        )?;
-                        let rpath = super::sources::strip_curdir_components(&raw_rpath);
-                        explicit_resource_paths.push(rpath.clone());
-                        let is_copy = r.get("rule").and_then(|o| o.get("copy")).is_some();
-                        if is_copy {
-                            if rpath.exists() {
-                                copy_resources.push(rpath);
-                            }
-                        } else if rpath.exists() {
-                            super::sources::collect_processed_spm_resources(
-                                &rpath,
-                                pdir,
-                                &mut resources,
-                                &mut core_data_models,
-                                &mut core_data_mapping_models,
-                                None,
-                            )?;
+                let has_declared_resources =
+                    tobj["resources"].as_array().is_some_and(|a| !a.is_empty());
+                for (rel, is_copy) in paths.resources {
+                    let raw_rpath = target_dir.join(rel);
+                    ensure_bundle_resource_confined_to_source_root(
+                        &raw_rpath,
+                        pdir,
+                        &format!("SwiftPM target '{tname}' resource"),
+                    )?;
+                    let rpath = super::sources::strip_curdir_components(&raw_rpath);
+                    explicit_resource_paths.push(rpath.clone());
+                    if is_copy {
+                        if rpath.exists() {
+                            copy_resources.push(rpath);
                         }
+                    } else if rpath.exists() {
+                        super::sources::collect_processed_spm_resources(
+                            &rpath,
+                            pdir,
+                            &exclude_paths,
+                            &mut resources,
+                            &mut core_data_models,
+                            &mut core_data_mapping_models,
+                            None,
+                        )?;
                     }
                 }
-
-                let explicit_sources: Vec<String> = tobj
-                    .get("sources")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(ToString::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
                 let mut sources: Vec<PbxSourceFile> = Vec::new();
                 let mut header_dirs_set: BTreeSet<PathBuf> =
                     header_search_dirs.iter().cloned().collect();
@@ -1775,7 +1716,7 @@ fn load_full_spm_graph_inner(
                             target_dir: &target_dir,
                             target_name: tname,
                             exclude_paths: &exclude_paths,
-                            explicit_sources: &explicit_sources,
+                            explicit_sources: &paths.sources,
                             explicit_resources: &explicit_resource_paths,
                             collect_implicit_resources: super::sources::spm_dump_supports_resources(
                                 dump,
@@ -1811,9 +1752,9 @@ fn load_full_spm_graph_inner(
                     .get("packageAccess")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                out_targets.push((
-                    key.clone(),
-                    ResolvedSpmTarget {
+                out_targets.push(Pass2TargetOut {
+                    key: key.clone(),
+                    target: ResolvedSpmTarget {
                         key,
                         package_identity: identity.clone(),
                         package_name: pkg_name.clone(),
@@ -1845,20 +1786,31 @@ fn load_full_spm_graph_inner(
                         system_modulemap_path,
                         header_search_dirs: header_dirs_set.into_iter().collect(),
                     },
-                    dyn_prod_deps,
+                    dyn_deps: dyn_prod_deps,
+                    prod_deps: all_prod_deps,
                     has_declared_resources,
-                ));
+                });
             }
             Ok(out_targets)
         })
         .collect::<Result<Vec<_>>>()?;
 
     for pkg_targets in all_pkg_targets {
-        for (k, t, dyn_deps, has_decl_res) in pkg_targets {
+        for Pass2TargetOut {
+            key: k,
+            target: t,
+            dyn_deps,
+            prod_deps,
+            has_declared_resources: has_decl_res,
+        } in pkg_targets
+        {
             if !dyn_deps.is_empty() {
                 graph
                     .target_dynamic_product_deps
                     .insert(k.clone(), dyn_deps);
+            }
+            if !prod_deps.is_empty() {
+                graph.target_product_deps.insert(k.clone(), prod_deps);
             }
             if has_decl_res {
                 graph.targets_with_declared_resources.insert(k.clone());

@@ -10,7 +10,13 @@
 //! directory with `.ready` and a dangling `000`.
 
 use super::*;
+use crate::direct_macos::action_plan::lower_swiftc_args_to_frontend_args;
+use crate::direct_macos::keys::CasCounters;
+use crate::direct_macos::swift_compile::cache_state::compute_target_env_key;
 use crate::direct_macos::tests::synthetic_test_toolchain;
+use crate::direct_macos::toolchain::LlvmLtoMode;
+use crate::direct_macos::variant::{contains_vfsoverlay_arg, BuildVariant, DevLayout};
+use crate::pbxproj_build::PbxSourceFile;
 
 const MODULEMAP: &str =
     "module GRDBSQLite [system] {\n  header \"shim.h\"\n  link \"sqlite3\"\n  export *\n}\n";
@@ -157,12 +163,26 @@ fn incomplete_copies_are_rebuilt_whatever_ready_says() {
     fs::write(smod.join("Dep.swiftmodule"), b"module").unwrap();
     let stat = StatHashCache::load(&cache);
     let deps = [("Dep".to_string(), smod.clone(), None)];
-    let staged = stage_dep_swiftmodules(&deps, &cache, &stat).unwrap();
+    let staged = stage_dep_swiftmodules(&deps, &[], &cache, &stat).unwrap();
     let bundle = staged.staged_inc_deps_dir.unwrap();
     fs::remove_file(bundle.join("Dep.swiftmodule")).unwrap();
-    let again = stage_dep_swiftmodules(&deps, &cache, &stat).unwrap();
+    let again = stage_dep_swiftmodules(&deps, &[], &cache, &stat).unwrap();
     assert_eq!(again.staged_inc_deps_dir.as_deref(), Some(bundle.as_path()));
     assert_eq!(fs::read(bundle.join("Dep.swiftmodule")).unwrap(), b"module");
+
+    // When a promoted module framework exists in `dep_framework_dirs`, `stage_dep_swiftmodules`
+    // must keep hashing `<Mod>.swiftmodule` in `new_dep_hashes` while omitting it from `-I` so
+    // `swiftc` imports it as a framework module via `-F` and emits `LC_LINKER_OPTION`.
+    let fw_parent = td.path().join("PromotedModuleFrameworks/Dep");
+    fs::create_dir_all(fw_parent.join("Dep.framework/Modules/Dep.swiftmodule")).unwrap();
+    let fw_staged =
+        stage_dep_swiftmodules(&deps, std::slice::from_ref(&fw_parent), &cache, &stat).unwrap();
+    assert!(fw_staged.new_dep_hashes.contains_key("Dep.swiftmodule"));
+    assert!(
+        fw_staged.staged_inc_deps_dir.is_none() && fw_staged.dep_search_args.is_empty(),
+        "framework-provided swiftmodule must not be shadowed via -I: {:?}",
+        fw_staged.dep_search_args
+    );
 }
 
 /// A failed fill leaves the existing directory and no stage behind.
@@ -852,4 +872,135 @@ fn swift_cache_key_and_action_key_breakdown_track_every_shared_input_in_lockstep
     assert_eq!(bd_fw_dist.tool_ver, bd_fw_base.tool_ver);
     assert_eq!(bd_fw_dist.source_inputs, bd_fw_base.source_inputs);
     assert_eq!(bd_fw_dist.upstream_abi, bd_fw_base.upstream_abi);
+}
+
+/// Regression: when a build has both a local `direct-cas` and a shared `global-direct-cas`,
+/// overlapped PBX targets (`pbx_overlap.rs`, where `cache_dir = global_cas`) and the main app
+/// target (`app_build`, where `cache_dir = local_cas, global_cache_dir = Some(global_cas)`) MUST
+/// stage synthesized `static-mod` modulemaps under the exact same canonical `global_cas/inc-mm/`
+/// path so Clang never sees two distinct modulemap paths defining the same SwiftPM module.
+#[test]
+fn stage_dep_modulemaps_uses_canonical_global_cas_root_across_overlap_and_app_targets() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("src");
+    let work = td.path().join("work");
+    let target_work = work.join("targets/App");
+    let local_cas = td.path().join("direct-cas");
+    let global_cas = td.path().join("global-direct-cas");
+    let mc = td.path().join("mc");
+    let synth_dir = work.join("spm/Kingfisher/static-mod");
+    for d in [&src, &target_work, &local_cas, &global_cas, &mc, &synth_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let synth_mm = synth_dir.join("module.modulemap");
+    fs::write(
+        &synth_mm,
+        "module Kingfisher {\n  header \"Kingfisher-Swift.h\"\n  export *\n}\n",
+    )
+    .unwrap();
+    fs::write(synth_dir.join("Kingfisher-Swift.h"), "// generated\n").unwrap();
+
+    let tc = synthetic_test_toolchain(td.path(), None);
+    let tc_domain = [0x11u8; 32];
+    let stat_cache = StatHashCache::load(&local_cas);
+    let hdr_dir_cache = std::sync::Mutex::new(BTreeMap::new());
+    let counters = CasCounters::default();
+    let target = crate::direct_macos::eligibility::tests::target(&[]);
+    let dep_mms = vec![synth_mm];
+
+    let run_stage = |cache_dir: &Path, global_cache_dir: Option<&Path>| -> Vec<String> {
+        let ctx = DirectBuildCtx {
+            tc: &tc,
+            tc_domain: Some(&tc_domain),
+            cache_dir,
+            global_cache_dir,
+            shared_module_cache: &mc,
+            session_file: None,
+            sandbox: None,
+            flag_policy: None,
+            stat_cache: &stat_cache,
+            hdr_dir_cache: &hdr_dir_cache,
+            budget: None,
+            pcm_gate: None,
+            counters: &counters,
+            cocoapods_state_digest: None,
+            source_packages_dirs: &[],
+            index_store_path: None,
+            mat_dir: None,
+        };
+        let spec = SwiftTargetCompileSpec {
+            target: &target,
+            swift_files: &[],
+            extra_generated_swift: &[],
+            source_root: &src,
+            target_work_dir: &target_work,
+            triple: "arm64-apple-ios17.0-simulator",
+            is_debug: false,
+            is_appex: false,
+            emit_debug_info: false,
+            emit_module: false,
+            objc_header_name: None,
+            effective_header_dirs: &[],
+            dep_swiftmodules: &[],
+            dep_modulemaps: &dep_mms,
+            dep_framework_dirs: &[],
+            underlying_framework_dir: None,
+            resolved_xcframeworks: &[],
+            host_plugin_flags: &[],
+            target_macro_plugins: &[],
+            extra_c_defs: &[],
+            jobs_override: None,
+            budget_tier: 1,
+            has_recompiled_abi_pruned_dep: false,
+        };
+        let cctx = SwiftCompileContext {
+            spec: &spec,
+            ctx: &ctx,
+            is_unit_test: false,
+            is_debug_onone: false,
+            llvm_lto: LlvmLtoMode::Off,
+            enable_testing: false,
+            app_ext_api_only: false,
+            effective_bridging_header: None,
+        };
+        let norm = DepPathNormalizer::new(&src, Some(&src), Some(&work), cache_dir, &tc, &mc)
+            .with_global_cache_dir(global_cache_dir);
+        let mut hashes = BTreeMap::new();
+        let mut args = Vec::new();
+        stage_dep_modulemaps(
+            &cctx,
+            &SwiftIncState::default(),
+            &work,
+            &norm,
+            &mut hashes,
+            &mut args,
+        )
+        .unwrap();
+        args
+    };
+
+    // Overlapped dependency (`BookPlayerKit`) vs main app (`BookPlayer`) with global CAS active:
+    let overlap_args = run_stage(&global_cas, Some(&global_cas));
+    let app_args = run_stage(&local_cas, Some(&global_cas));
+    assert_eq!(
+        app_args, overlap_args,
+        "app and overlapped dependency must emit the exact same canonical global-direct-cas/inc-mm path"
+    );
+    assert!(
+        app_args.iter().any(|a| a.starts_with(&format!(
+            "-fmodule-map-file={}/inc-mm/static-",
+            global_cas.display()
+        ))),
+        "expected global_cas/inc-mm/static- path, got: {app_args:?}"
+    );
+
+    // Untrusted PR mode (`global_cache_dir = None`): stays strictly isolated in `local_cas`.
+    let untrusted_args = run_stage(&local_cas, None);
+    assert!(
+        untrusted_args.iter().any(|a| a.starts_with(&format!(
+            "-fmodule-map-file={}/inc-mm/static-",
+            local_cas.display()
+        ))),
+        "untrusted mode must keep inc-mm isolated inside local_cas: {untrusted_args:?}"
+    );
 }

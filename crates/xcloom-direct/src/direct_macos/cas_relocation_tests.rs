@@ -1,12 +1,37 @@
 //! Cross-machine relocation of whole-target Swift CAS entries: keys must not depend on the
 //! checkout or work-dir path, and entries pulled from `--remote-cas` must stay usable.
 
+use super::action_plan::{
+    build_clang_action_breakdown, build_clang_flags_pure, build_clang_single_file_argv_pure,
+    build_hot_frontend_common_args_pure, build_link_action_breakdown, build_link_clang_args_pure,
+    build_link_flags_and_key_flags_pure, build_spm_swift_common_args_pure,
+    build_swift_action_breakdown, build_swift_frontend_emit_module_args_pure,
+    build_xcode_swift_base_flags_pure, compute_clang_cache_key_pure,
+    compute_explicit_args_pcm_hash, compute_link_cache_key_pure, lower_swiftc_to_frontend_common,
+    normalize_breakdown_argv, plan_dynamic_swift_argv_for_prepared, ClangBreakdownSpec,
+    ClangCacheKeyInput, ClangFlagsSpec, HotFrontendCommonArgsSpec, LinkBreakdownSpec,
+    LinkCacheKeyPureInput, LinkClangArgsSpec, LinkFlagsSpec, NormalizationRootPaths,
+    NormalizationRoots, SpmSwiftCommonFlagsSpec, SwiftBreakdownSpec, SwiftEmitModuleArgSpec,
+    XcodeSwiftBaseFlagsSpec,
+};
+use super::keys::{
+    atomic_commit_dir_to_cas_excluding, compute_swift_target_cache_key_fast,
+    drop_stale_search_args, SwiftKeyInputs, SWIFT_2PASS_BUCKET, SWIFT_2PASS_COMMIT_EXCLUDES,
+};
+use super::pcm_seed::{golden_bake_app_imports, module_cache_bucket_names};
+use super::perfile_cas::{
+    load_swift_target_snapshot, remove_swift_target_snapshot, restore_swift_objc_header_cas,
+    save_swift_target_snapshot, SwiftTargetSnapshot,
+};
+use super::swift_compile::{outputs_from_swift_state, CompiledSwiftTargetOut, SwiftIncState};
+use super::toolchain::LlvmLtoMode;
 use super::*;
 use crate::spm_graph::StatHashCache;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use xcloom_core::cas_entry::PublishMeta;
 
 fn write(p: &Path, body: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();

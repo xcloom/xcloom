@@ -2,8 +2,6 @@
 
 use super::container::validate_simulator_data_container_path;
 use super::launch_env::validate_bundle_id;
-#[cfg(target_os = "macos")]
-use super::XCRUN_BIN;
 use crate::udid::validate_explicit_sim_udid as validate_udid;
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -12,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "macos")]
 use xcloom_core::config::home_dir;
+#[cfg(target_os = "macos")]
+use xcloom_core::simctl_runner::{SimctlCommand, DEFAULT_LAUNCH_TIMEOUT};
 
 pub use xcloom_core::plist_ext::{diff_plist_files, diff_plist_values};
 
@@ -100,16 +100,16 @@ impl SimDefaultsRunner for RealSimDefaultsRunner {
     }
 
     fn defaults_read(&self, udid: &str, domain_plist: &Path) -> Result<Option<String>> {
-        let out = Command::new(XCRUN_BIN)
-            .args(["simctl", "spawn", udid, "defaults", "read"])
+        let mut cmd = SimctlCommand::spawn(udid, "defaults");
+        cmd.arg("read")
             .arg(domain_plist)
-            .output()
-            .with_context(|| {
-                format!(
-                    "running xcrun simctl spawn {udid} defaults read {}",
-                    domain_plist.display()
-                )
-            })?;
+            .timeout(DEFAULT_LAUNCH_TIMEOUT);
+        let out = cmd.output().with_context(|| {
+            format!(
+                "running xcrun simctl spawn {udid} defaults read {}",
+                domain_plist.display()
+            )
+        })?;
         if out.status.success() {
             return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
         }
@@ -132,18 +132,18 @@ impl SimDefaultsRunner for RealSimDefaultsRunner {
         domain_plist: &Path,
         out_file: &Path,
     ) -> Result<()> {
-        let out = Command::new(XCRUN_BIN)
-            .args(["simctl", "spawn", udid, "defaults", "export"])
+        let mut cmd = SimctlCommand::spawn(udid, "defaults");
+        cmd.arg("export")
             .arg(domain_plist)
             .arg(out_file)
-            .output()
-            .with_context(|| {
-                format!(
-                    "running xcrun simctl spawn {udid} defaults export {} {}",
-                    domain_plist.display(),
-                    out_file.display()
-                )
-            })?;
+            .timeout(DEFAULT_LAUNCH_TIMEOUT);
+        let out = cmd.output().with_context(|| {
+            format!(
+                "running xcrun simctl spawn {udid} defaults export {} {}",
+                domain_plist.display(),
+                out_file.display()
+            )
+        })?;
         if !out.status.success() {
             bail!(
                 "xcrun simctl spawn {udid} defaults export {} failed ({}): {}",
@@ -161,18 +161,18 @@ impl SimDefaultsRunner for RealSimDefaultsRunner {
         domain_plist: &Path,
         in_file: &Path,
     ) -> Result<()> {
-        let out = Command::new(XCRUN_BIN)
-            .args(["simctl", "spawn", udid, "defaults", "import"])
+        let mut cmd = SimctlCommand::spawn(udid, "defaults");
+        cmd.arg("import")
             .arg(domain_plist)
             .arg(in_file)
-            .output()
-            .with_context(|| {
-                format!(
-                    "running xcrun simctl spawn {udid} defaults import {} {}",
-                    domain_plist.display(),
-                    in_file.display()
-                )
-            })?;
+            .timeout(DEFAULT_LAUNCH_TIMEOUT);
+        let out = cmd.output().with_context(|| {
+            format!(
+                "running xcrun simctl spawn {udid} defaults import {} {}",
+                domain_plist.display(),
+                in_file.display()
+            )
+        })?;
         if !out.status.success() {
             bail!(
                 "xcrun simctl spawn {udid} defaults import {} failed ({}): {}",
@@ -185,16 +185,16 @@ impl SimDefaultsRunner for RealSimDefaultsRunner {
     }
 
     fn defaults_delete(&self, udid: &str, domain_plist: &Path) -> Result<()> {
-        let out = Command::new(XCRUN_BIN)
-            .args(["simctl", "spawn", udid, "defaults", "delete"])
+        let mut cmd = SimctlCommand::spawn(udid, "defaults");
+        cmd.arg("delete")
             .arg(domain_plist)
-            .output()
-            .with_context(|| {
-                format!(
-                    "running xcrun simctl spawn {udid} defaults delete {}",
-                    domain_plist.display()
-                )
-            })?;
+            .timeout(DEFAULT_LAUNCH_TIMEOUT);
+        let out = cmd.output().with_context(|| {
+            format!(
+                "running xcrun simctl spawn {udid} defaults delete {}",
+                domain_plist.display()
+            )
+        })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let lower = stderr.to_ascii_lowercase();
@@ -380,30 +380,7 @@ pub fn read_sim_user_defaults_domain(
 ) -> Result<Option<String>> {
     let udid = validate_udid(udid)?;
     let domain_plist = sim_user_defaults_plist_path_for_domain(udid, domain_name, container_path)?;
-    let out = Command::new(XCRUN_BIN)
-        .args(["simctl", "spawn", udid, "defaults", "read"])
-        .arg(&domain_plist)
-        .output()
-        .with_context(|| {
-            format!(
-                "running xcrun simctl spawn {udid} defaults read {}",
-                domain_plist.display()
-            )
-        })?;
-    if out.status.success() {
-        return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("does not exist") || lower.contains("not found") {
-        return Ok(None);
-    }
-    bail!(
-        "xcrun simctl spawn {udid} defaults read {} failed ({}): {}",
-        domain_plist.display(),
-        out.status,
-        stderr.trim()
-    )
+    RealSimDefaultsRunner.defaults_read(udid, &domain_plist)
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -179,7 +179,16 @@ impl ZipArchiveReader {
         crc_check: CrcCheck,
         sink: &mut dyn Write,
     ) -> Result<u64> {
-        if meta.uncompressed_size > max_bytes || meta.compressed_size > max_bytes {
+        let max_compressed = if meta.method == METHOD_DEFLATE {
+            // RFC 1951 stored-block framing can expand incompressible data by 5 bytes per 65,535-byte
+            // block plus a small stream header, so allow a tight framing margin above `max_bytes`.
+            max_bytes
+                .saturating_add(64)
+                .saturating_add(max_bytes / 1000)
+        } else {
+            max_bytes
+        };
+        if meta.uncompressed_size > max_bytes || meta.compressed_size > max_compressed {
             bail!(
                 "ZIP entry '{}' exceeds maximum allowed size ({} > {} bytes)",
                 meta.name,

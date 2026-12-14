@@ -59,8 +59,15 @@ pub fn clean_line(line: &str) -> String {
 
 fn strip_escapes(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
+    out.extend(without_ansi(line).filter(|&c| !is_invisible(c)));
+    out
+}
+
+/// Decode one physical line. Compiler paths must retain invisible Unicode characters.
+pub(crate) fn without_ansi(line: &str) -> impl Iterator<Item = char> + '_ {
     let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
+    std::iter::from_fn(move || loop {
+        let c = chars.next()?;
         if c == '\u{1b}' {
             match chars.next() {
                 Some('[') => {
@@ -87,11 +94,8 @@ fn strip_escapes(line: &str) -> String {
             }
             continue;
         }
-        if !is_invisible(c) {
-            out.push(c);
-        }
-    }
-    out
+        return Some(c);
+    })
 }
 
 /// `2026-11-28 14:12:40.533263+0700 Scamp[70864:288315500] ...`: the start of an `os_log` or

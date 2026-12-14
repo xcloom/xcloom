@@ -32,7 +32,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::process_guard::output_within;
-use xcloom_direct::{run_direct_macos_xctest, LinuxProjectKind, MacosDirectTestBuildOptions};
+use xcloom_direct::{
+    run_direct_test_suite, DirectTestRunOptions, LinuxProjectKind, MacosDirectTestBuildOptions,
+};
+use xcloom_sim::storekit::stage_storekit_configuration_required;
 use xcloom_sim::SimLeaseGuard;
 
 const HOSTED_PARITY_BUNDLE_ID: &str = "dev.xcloom.fixture.HostedParityApp";
@@ -150,7 +153,10 @@ fn hosted_ios_test_direct_simctl_launch_vs_xcodebuild_parity_oracle() {
     opts.allow_run_scripts = true;
 
     let direct_cold_t0 = Instant::now();
-    let direct_run = run_direct_macos_xctest(&opts, None, Some(&udid))
+    let run_opts = DirectTestRunOptions::default()
+        .with_sim_udid(Some(&udid))
+        .with_storekit_stager(stage_storekit_configuration_required);
+    let direct_run = run_direct_test_suite(&opts, &run_opts)
         .expect("Direct Engine hosted iOS xctest run must execute");
     let direct_cold_ms = direct_cold_t0.elapsed().as_millis();
     assert_eq!(
@@ -168,7 +174,7 @@ fn hosted_ios_test_direct_simctl_launch_vs_xcodebuild_parity_oracle() {
 
     // 1b. Second (warm-build) Direct hosted run measures steady-state `simctl launch` execution.
     let direct_warm_t0 = Instant::now();
-    let direct_warm = run_direct_macos_xctest(&opts, None, Some(&udid))
+    let direct_warm = run_direct_test_suite(&opts, &run_opts)
         .expect("Direct Engine warm hosted iOS xctest run must execute");
     let direct_warm_ms = direct_warm_t0.elapsed().as_millis();
     assert_eq!(direct_warm.host_launch.as_deref(), Some("launch"));
@@ -334,10 +340,11 @@ fn hosted_ios_test_direct_simctl_launch_vs_xcodebuild_parity_oracle() {
 
     // 3. Structured outcome classification under `simctl launch --console` (which always exits 0):
     //    (a) zero-match filter must NOT pass;
-    let zero_run = run_direct_macos_xctest(
+    let zero_run = run_direct_test_suite(
         &opts,
-        Some("HostedParityTests/testDoesNotExistAtAll"),
-        Some(&udid),
+        &run_opts
+            .clone()
+            .with_filter_csv("HostedParityTests/testDoesNotExistAtAll"),
     )
     .expect("zero-match hosted test run must execute");
     assert_eq!(zero_run.host_launch.as_deref(), Some("launch"));
@@ -364,10 +371,11 @@ fn hosted_ios_test_direct_simctl_launch_vs_xcodebuild_parity_oracle() {
     );
     fs::write(&tests_swift, patched_swift).expect("write patched HostedParityTests.swift");
 
-    let fail_run = run_direct_macos_xctest(
+    let fail_run = run_direct_test_suite(
         &opts,
-        Some("HostedParityTests/testDeliberateHostedFailure"),
-        Some(&udid),
+        &run_opts
+            .clone()
+            .with_filter_csv("HostedParityTests/testDeliberateHostedFailure"),
     )
     .expect("failing hosted test run must execute");
     assert_eq!(fail_run.host_launch.as_deref(), Some("launch"));
@@ -377,10 +385,11 @@ fn hosted_ios_test_direct_simctl_launch_vs_xcodebuild_parity_oracle() {
         fail_run.output
     );
 
-    let early_exit_run = run_direct_macos_xctest(
+    let early_exit_run = run_direct_test_suite(
         &opts,
-        Some("HostedParityTests/testDeliberateHostedEarlyExit"),
-        Some(&udid),
+        &run_opts
+            .clone()
+            .with_filter_csv("HostedParityTests/testDeliberateHostedEarlyExit"),
     )
     .expect("early-exit hosted test run must execute");
     assert_eq!(early_exit_run.host_launch.as_deref(), Some("launch"));

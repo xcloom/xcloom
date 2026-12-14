@@ -3,7 +3,10 @@
 use super::platform_family::{
     declared_platform_families, infer_target_platform_family, PlatformFamily,
 };
-use super::*;
+use super::{
+    c99_ext_identifier, display_rel, is_embeddable_appex_product_type, AppexEmbedSubdir,
+    LinuxProjectKind, PbxProject, PbxRemoteSwiftPackageRef, PbxValueRef, ResolvedPbxTarget,
+};
 use crate::spm_macros::{dir_has_any_spm_manifest, is_spm_manifest_filename};
 use crate::unsupported::{is_supported_product_type, UnsupportedInput, PRODUCT_TYPE_AGGREGATE};
 use crate::xcscheme::{discover_shared_schemes_in_container, resolve_workspace_scheme};
@@ -425,38 +428,9 @@ fn extract_pbxproj_cross_project_refs(
             return Ok(PbxCrossProjectRefs::default());
         };
 
-        let mut file_paths = BTreeMap::new();
-        let mut variant_groups = BTreeMap::new();
-        let mut sync_dirs = BTreeMap::new();
-        if let Some(main_group_id) = project_obj.get_str("mainGroup") {
-            let mut visited = BTreeSet::new();
-            super::plan::walk_pbx_group(
-                objects,
-                main_group_id,
-                member_source_root,
-                member_source_root,
-                &mut visited,
-                &mut file_paths,
-                &mut variant_groups,
-                &mut sync_dirs,
-            );
-        }
-        for (id, obj) in objects {
-            if !file_paths.contains_key(id)
-                && obj.get_str("isa") == Some("PBXFileReference")
-                && let Some(p) = obj.get_str("path")
-            {
-                file_paths.insert(
-                    id.to_string(),
-                    super::plan::resolve_pbx_node_path(
-                        member_source_root,
-                        member_source_root,
-                        obj,
-                        p,
-                    ),
-                );
-            }
-        }
+        let file_paths =
+            super::plan::collect_pbx_file_tree(objects, project_obj, member_source_root, false)
+                .file_paths;
 
         let mut local_product_refs = BTreeSet::new();
         let mut product_ref_by_target: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -813,6 +787,86 @@ fn link_cross_project_edges(
     (unresolved, ambiguous)
 }
 
+struct NamespacedMemberProjects {
+    parsed_members: Vec<(PathBuf, PbxProject)>,
+    metas: Vec<MemberTargetMeta>,
+    raw_edges_by_ns_id: BTreeMap<String, Vec<RawCrossProjectEdge>>,
+}
+
+fn parse_and_namespace_member_projects<F>(
+    member_paths: &[PathBuf],
+    ns_root: &Path,
+    namespace_ids: bool,
+    mut parse_member: F,
+) -> Result<NamespacedMemberProjects>
+where
+    F: FnMut(&Path, &Path) -> Result<PbxProject>,
+{
+    let mut parsed_members: Vec<(PathBuf, PbxProject)> = Vec::with_capacity(member_paths.len());
+    let mut metas: Vec<MemberTargetMeta> = Vec::new();
+    let mut raw_edges_by_ns_id: BTreeMap<String, Vec<RawCrossProjectEdge>> = BTreeMap::new();
+    for (m_idx, xp_path) in member_paths.iter().enumerate() {
+        let mut mproj = parse_member(xp_path, ns_root)?;
+        let xp_norm = lexically_clean_path(xp_path);
+        let ns_prefix = display_rel(&xp_norm, ns_root);
+        let cross_refs =
+            extract_pbxproj_cross_project_refs(&mproj.pbxproj_path, &mproj.source_root)?;
+        let prod_refs = cross_refs.target_product_refs;
+        let raw_edges = cross_refs.edges_by_target;
+
+        let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+        for t in &mproj.targets {
+            let ns_id = if namespace_ids {
+                format!("{ns_prefix}::{}", t.id)
+            } else {
+                t.id.clone()
+            };
+            id_remap.insert(t.id.clone(), ns_id.clone());
+            metas.push(MemberTargetMeta::for_target(
+                m_idx,
+                &xp_norm,
+                t,
+                prod_refs.get(&t.id).cloned().flatten(),
+                ns_id.clone(),
+            ));
+            if let Some(edges) = raw_edges.get(&t.id) {
+                raw_edges_by_ns_id.insert(ns_id, edges.clone());
+            }
+        }
+        for t in &mut mproj.targets {
+            if let Some(new_id) = id_remap.get(&t.id) {
+                t.id = new_id.clone();
+            }
+            for dep in &mut t.dependency_target_ids {
+                if let Some(new_dep) = id_remap.get(dep) {
+                    *dep = new_dep.clone();
+                }
+            }
+            for dep in &mut t.dep_keep_headers {
+                if let Some(new_dep) = id_remap.get(dep) {
+                    *dep = new_dep.clone();
+                }
+            }
+            if !t.dep_embed_subdirs.is_empty() {
+                t.dep_embed_subdirs = std::mem::take(&mut t.dep_embed_subdirs)
+                    .into_iter()
+                    .map(|(dep, subdir)| {
+                        let new_dep = id_remap.get(&dep).cloned().unwrap_or(dep);
+                        (new_dep, subdir)
+                    })
+                    .collect();
+            }
+        }
+        remap_test_target_ids(&mut mproj.test_target_ids, &id_remap);
+        parsed_members.push((xp_norm, mproj));
+    }
+    Ok(NamespacedMemberProjects {
+        parsed_members,
+        metas,
+        raw_edges_by_ns_id,
+    })
+}
+
 /// Generic multi-`.xcodeproj` `.xcworkspace` graph loader allowing callers (`direct_macos` vs
 /// `pbxproj_build`) to supply their own per-member `.xcodeproj` loader (e.g. stat-hash cached).
 pub fn parse_xcworkspace_project_graph<F>(
@@ -854,7 +908,7 @@ where
     let mut pods_member_idx: Option<usize> = None;
     for p in &ws.projects {
         if super::cocoapods::is_pods_xcodeproj_path(p) {
-            if p.join("project.pbxproj").is_file() {
+            if p.join("project.pbxproj").is_file() || p.join("project.xcproj").is_file() {
                 pods_member_idx = Some(member_paths.len());
                 member_paths.push(p.clone());
             }
@@ -877,66 +931,16 @@ where
     expand_nested_subproject_members(&mut member_paths, &ws.workspace_root)?;
 
     let multi_member = member_paths.len() > 1;
-    let mut parsed_members: Vec<(PathBuf, PbxProject)> = Vec::with_capacity(member_paths.len());
-    let mut metas: Vec<MemberTargetMeta> = Vec::new();
-    let mut raw_edges_by_ns_id: BTreeMap<String, Vec<RawCrossProjectEdge>> = BTreeMap::new();
-
-    for (m_idx, xp_path) in member_paths.iter().enumerate() {
-        let mut mproj = parse_member(xp_path, &ws.workspace_root)?;
-        let xp_norm = lexically_clean_path(xp_path);
-        let ns_prefix = display_rel(&xp_norm, &ws.workspace_root);
-        let cross_refs =
-            extract_pbxproj_cross_project_refs(&mproj.pbxproj_path, &mproj.source_root)?;
-        let prod_refs = cross_refs.target_product_refs;
-        let raw_edges = cross_refs.edges_by_target;
-
-        let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
-        for t in &mproj.targets {
-            let ns_id = if multi_member {
-                format!("{ns_prefix}::{}", t.id)
-            } else {
-                t.id.clone()
-            };
-            id_remap.insert(t.id.clone(), ns_id.clone());
-            metas.push(MemberTargetMeta::for_target(
-                m_idx,
-                &xp_norm,
-                t,
-                prod_refs.get(&t.id).cloned().flatten(),
-                ns_id.clone(),
-            ));
-            if let Some(edges) = raw_edges.get(&t.id) {
-                raw_edges_by_ns_id.insert(ns_id, edges.clone());
-            }
-        }
-
-        for t in &mut mproj.targets {
-            if let Some(new_id) = id_remap.get(&t.id) {
-                t.id = new_id.clone();
-            }
-            for dep in &mut t.dependency_target_ids {
-                if let Some(new_dep) = id_remap.get(dep) {
-                    *dep = new_dep.clone();
-                }
-            }
-            for dep in &mut t.dep_keep_headers {
-                if let Some(new_dep) = id_remap.get(dep) {
-                    *dep = new_dep.clone();
-                }
-            }
-            if !t.dep_embed_subdirs.is_empty() {
-                t.dep_embed_subdirs = std::mem::take(&mut t.dep_embed_subdirs)
-                    .into_iter()
-                    .map(|(dep, subdir)| {
-                        let new_dep = id_remap.get(&dep).cloned().unwrap_or(dep);
-                        (new_dep, subdir)
-                    })
-                    .collect();
-            }
-        }
-        remap_test_target_ids(&mut mproj.test_target_ids, &id_remap);
-        parsed_members.push((xp_norm, mproj));
-    }
+    let NamespacedMemberProjects {
+        mut parsed_members,
+        metas,
+        raw_edges_by_ns_id,
+    } = parse_and_namespace_member_projects(
+        &member_paths,
+        &ws.workspace_root,
+        multi_member,
+        &mut parse_member,
+    )?;
 
     // Resolve cross-project dependencies across sibling `.xcodeproj` members.
     let (targets_with_unresolved_proxy, ambiguous_edges) = link_cross_project_edges(
@@ -1012,13 +1016,53 @@ where
         member_indices.insert(0, chosen);
     }
 
-    let primary_pbxproj_path = parsed_members[member_indices[0]].1.pbxproj_path.clone();
-    let mut local_spm_packages = ws.spm_packages.clone();
+    let merged_project = merge_namespaced_member_projects(MemberMergeSpec {
+        source_root: ws.workspace_root.clone(),
+        parsed_members: &parsed_members,
+        member_indices: &member_indices,
+        initial_local_spm: ws.spm_packages.clone(),
+        initial_unsupported: merged_unsupported,
+        targets_with_unresolved_proxy: &targets_with_unresolved_proxy,
+        ambiguous_edges,
+        cocoapods_pods_root: verified_pods_root,
+        dedup_root_cocoapods: true,
+    });
+
+    Ok(ResolvedWorkspaceGraph {
+        workspace: ws,
+        merged_project,
+        effective_target_hint,
+        testable_names,
+        scheme_file,
+    })
+}
+
+struct MemberMergeSpec<'a> {
+    source_root: PathBuf,
+    parsed_members: &'a [(PathBuf, PbxProject)],
+    member_indices: &'a [usize],
+    initial_local_spm: Vec<PathBuf>,
+    initial_unsupported: Vec<UnsupportedInput>,
+    targets_with_unresolved_proxy: &'a BTreeSet<(usize, String)>,
+    ambiguous_edges: Vec<UnsupportedInput>,
+    cocoapods_pods_root: Option<PathBuf>,
+    dedup_root_cocoapods: bool,
+}
+
+fn merge_namespaced_member_projects(spec: MemberMergeSpec<'_>) -> PbxProject {
+    let primary_pbxproj_path = spec.parsed_members[spec.member_indices[0]]
+        .1
+        .pbxproj_path
+        .clone();
+    let mut local_spm_packages = spec.initial_local_spm;
     let mut remote_spm_packages = Vec::new();
     let mut all_targets = Vec::new();
+    let mut merged_unsupported = spec.initial_unsupported;
+    let mut sync_group_roots = Vec::new();
+    let mut recursive_header_roots = Vec::new();
 
-    for idx in member_indices {
-        let (_, mproj) = &parsed_members[idx];
+    for &idx in spec.member_indices {
+        let (_, mproj) = &spec.parsed_members[idx];
         for lp in &mproj.local_spm_packages {
             if !local_spm_packages.contains(lp) {
                 local_spm_packages.push(lp.clone());
@@ -1033,7 +1077,7 @@ where
             }
         }
         for u in &mproj.unsupported_inputs {
-            if u.category == "cocoapods" {
+            if spec.dedup_root_cocoapods && u.category == "cocoapods" {
                 if u.target.is_none() {
                     if !merged_unsupported
                         .iter()
@@ -1046,29 +1090,15 @@ where
                 merged_unsupported.push(u.clone());
                 continue;
             }
-            if u.category == "cross-project-reference" {
-                let keep = u.target.as_ref().is_some_and(|tname| {
-                    targets_with_unresolved_proxy.contains(&(idx, tname.clone()))
-                });
-                if !keep {
-                    continue;
-                }
+            if u.category == "cross-project-reference"
+                && !u.target.as_ref().is_some_and(|tname| {
+                    spec.targets_with_unresolved_proxy
+                        .contains(&(idx, tname.clone()))
+                })
+            {
+                continue;
             }
             merged_unsupported.push(u.clone());
-        }
-        all_targets.extend(mproj.targets.iter().cloned());
-    }
-    merged_unsupported.extend(ambiguous_edges);
-
-    let mut sync_group_roots: Vec<PathBuf> = Vec::new();
-    let mut recursive_header_roots: Vec<PathBuf> = Vec::new();
-    let mut available_configurations: Vec<String> = Vec::new();
-    let mut test_target_ids: BTreeMap<String, String> = BTreeMap::new();
-    for (_, mproj) in &parsed_members {
-        for c in &mproj.available_configurations {
-            if !available_configurations.contains(c) {
-                available_configurations.push(c.clone());
-            }
         }
         for r in &mproj.sync_group_roots {
             if !sync_group_roots.contains(r) {
@@ -1080,6 +1110,18 @@ where
                 recursive_header_roots.push(r.clone());
             }
         }
+        all_targets.extend(mproj.targets.iter().cloned());
+    }
+    merged_unsupported.extend(spec.ambiguous_edges);
+
+    let mut available_configurations = Vec::new();
+    let mut test_target_ids = BTreeMap::new();
+    for (_, mproj) in spec.parsed_members {
+        for c in &mproj.available_configurations {
+            if !available_configurations.contains(c) {
+                available_configurations.push(c.clone());
+            }
+        }
         for (tid, hid) in &mproj.test_target_ids {
             test_target_ids.insert(tid.clone(), hid.clone());
         }
@@ -1087,8 +1129,8 @@ where
     sync_group_roots.sort();
     recursive_header_roots.sort();
 
-    let merged_project = PbxProject {
-        source_root: ws.workspace_root.clone(),
+    PbxProject {
+        source_root: spec.source_root,
         pbxproj_path: primary_pbxproj_path,
         local_spm_packages,
         remote_spm_packages,
@@ -1096,19 +1138,26 @@ where
         unsupported_inputs: merged_unsupported,
         sync_group_roots,
         recursive_header_roots,
-        cocoapods_pods_root: verified_pods_root,
+        cocoapods_pods_root: spec.cocoapods_pods_root,
         available_configurations,
         test_target_ids,
-    };
-
-    Ok(ResolvedWorkspaceGraph {
-        workspace: ws,
-        merged_project,
-        effective_target_hint,
-        testable_names,
-        scheme_file,
-    })
+    }
 }
+
+#[derive(Debug)]
+pub(crate) struct JsonProjectManifest(PathBuf);
+
+impl std::fmt::Display for JsonProjectManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Direct cannot read JSON project.xcproj in '{}'. Use xcodebuild for this project",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for JsonProjectManifest {}
 
 /// Recursively discover nested sub-`.xcodeproj` (`wrapper.pb-project`) paths referenced by any
 /// `.xcodeproj` in `member_paths` (BFS with canonical-path cycle protection, confined to
@@ -1125,6 +1174,11 @@ fn expand_nested_subproject_members(
     while idx < member_paths.len() {
         let xp = member_paths[idx].clone();
         idx += 1;
+        // A workspace may mix formats. Never build a partial graph or
+        // silently choose a stale legacy manifest alongside the JSON one.
+        if xp.join("project.xcproj").try_exists()? {
+            return Err(JsonProjectManifest(xp).into());
+        }
         let pbx_path = xp.join("project.pbxproj");
         if !pbx_path.is_file() {
             continue;
@@ -1154,166 +1208,46 @@ pub fn parse_xcodeproj_with_subprojects_graph<F>(
 where
     F: FnMut(&Path, &Path) -> Result<PbxProject>,
 {
-    let xp_dir =
-        if xcodeproj_or_pbxproj.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj") {
-            xcodeproj_or_pbxproj
-                .parent()
-                .unwrap_or(xcodeproj_or_pbxproj)
-                .to_path_buf()
-        } else {
-            xcodeproj_or_pbxproj.to_path_buf()
-        };
-    let root_source_dir = xp_dir
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let confine_root = confine_root_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root_source_dir.clone());
-
-    let mut member_paths = vec![xp_dir.clone()];
-    expand_nested_subproject_members(&mut member_paths, &confine_root)?;
+    let xp_dir = if xcodeproj_or_pbxproj.ends_with("project.pbxproj") {
+        xcodeproj_or_pbxproj
+            .parent()
+            .unwrap_or(xcodeproj_or_pbxproj)
+    } else {
+        xcodeproj_or_pbxproj
+    };
+    let root_source_dir = xp_dir.parent().unwrap_or(Path::new("."));
+    let confine_root = confine_root_override.unwrap_or(root_source_dir);
+    let mut member_paths = vec![xp_dir.to_owned()];
+    expand_nested_subproject_members(&mut member_paths, confine_root)?;
     if member_paths.len() <= 1 {
-        return parse_member(&xp_dir, &confine_root);
+        return parse_member(xp_dir, confine_root);
     }
 
-    let mut parsed_members: Vec<(PathBuf, PbxProject)> = Vec::with_capacity(member_paths.len());
-    let mut metas: Vec<MemberTargetMeta> = Vec::new();
-    let mut raw_edges_by_ns_id: BTreeMap<String, Vec<RawCrossProjectEdge>> = BTreeMap::new();
-
-    for (m_idx, xp_path) in member_paths.iter().enumerate() {
-        let mut mproj = parse_member(xp_path, &confine_root)?;
-        let xp_norm = lexically_clean_path(xp_path);
-        let ns_prefix = display_rel(&xp_norm, &confine_root);
-        let cross_refs =
-            extract_pbxproj_cross_project_refs(&mproj.pbxproj_path, &mproj.source_root)?;
-        let prod_refs = cross_refs.target_product_refs;
-        let raw_edges = cross_refs.edges_by_target;
-
-        let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
-        for t in &mproj.targets {
-            let ns_id = format!("{ns_prefix}::{}", t.id);
-            id_remap.insert(t.id.clone(), ns_id.clone());
-            metas.push(MemberTargetMeta::for_target(
-                m_idx,
-                &xp_norm,
-                t,
-                prod_refs.get(&t.id).cloned().flatten(),
-                ns_id.clone(),
-            ));
-            if let Some(edges) = raw_edges.get(&t.id) {
-                raw_edges_by_ns_id.insert(ns_id, edges.clone());
-            }
-        }
-        for t in &mut mproj.targets {
-            if let Some(new_id) = id_remap.get(&t.id) {
-                t.id = new_id.clone();
-            }
-            for dep in &mut t.dependency_target_ids {
-                if let Some(new_dep) = id_remap.get(dep) {
-                    *dep = new_dep.clone();
-                }
-            }
-            for dep in &mut t.dep_keep_headers {
-                if let Some(new_dep) = id_remap.get(dep) {
-                    *dep = new_dep.clone();
-                }
-            }
-            if !t.dep_embed_subdirs.is_empty() {
-                t.dep_embed_subdirs = std::mem::take(&mut t.dep_embed_subdirs)
-                    .into_iter()
-                    .map(|(dep, subdir)| {
-                        let new_dep = id_remap.get(&dep).cloned().unwrap_or(dep);
-                        (new_dep, subdir)
-                    })
-                    .collect();
-            }
-        }
-        remap_test_target_ids(&mut mproj.test_target_ids, &id_remap);
-        parsed_members.push((xp_norm, mproj));
-    }
+    let NamespacedMemberProjects {
+        mut parsed_members,
+        metas,
+        raw_edges_by_ns_id,
+    } = parse_and_namespace_member_projects(&member_paths, confine_root, true, &mut parse_member)?;
 
     let (targets_with_unresolved_proxy, ambiguous_edges) = link_cross_project_edges(
         &mut parsed_members,
         &metas,
         &raw_edges_by_ns_id,
-        &confine_root,
+        confine_root,
     );
 
-    let primary_pbxproj_path = parsed_members[0].1.pbxproj_path.clone();
-    let mut local_spm_packages = Vec::new();
-    let mut remote_spm_packages = Vec::new();
-    let mut all_targets = Vec::new();
-    let mut merged_unsupported = Vec::new();
-    let mut sync_group_roots = Vec::new();
-    let mut recursive_header_roots = Vec::new();
-
-    for (idx, (_, mproj)) in parsed_members.iter().enumerate() {
-        for lp in &mproj.local_spm_packages {
-            if !local_spm_packages.contains(lp) {
-                local_spm_packages.push(lp.clone());
-            }
-        }
-        for rp in &mproj.remote_spm_packages {
-            if !remote_spm_packages
-                .iter()
-                .any(|x: &PbxRemoteSwiftPackageRef| x.repository_url == rp.repository_url)
-            {
-                remote_spm_packages.push(rp.clone());
-            }
-        }
-        for u in &mproj.unsupported_inputs {
-            if u.category == "cross-project-reference" {
-                let keep = u.target.as_ref().is_some_and(|tname| {
-                    targets_with_unresolved_proxy.contains(&(idx, tname.clone()))
-                });
-                if !keep {
-                    continue;
-                }
-            }
-            merged_unsupported.push(u.clone());
-        }
-        for r in &mproj.sync_group_roots {
-            if !sync_group_roots.contains(r) {
-                sync_group_roots.push(r.clone());
-            }
-        }
-        for r in &mproj.recursive_header_roots {
-            if !recursive_header_roots.contains(r) {
-                recursive_header_roots.push(r.clone());
-            }
-        }
-        all_targets.extend(mproj.targets.iter().cloned());
-    }
-    merged_unsupported.extend(ambiguous_edges);
-    let mut available_configurations: Vec<String> = Vec::new();
-    let mut test_target_ids: BTreeMap<String, String> = BTreeMap::new();
-    for (_, mproj) in &parsed_members {
-        for c in &mproj.available_configurations {
-            if !available_configurations.contains(c) {
-                available_configurations.push(c.clone());
-            }
-        }
-        for (tid, hid) in &mproj.test_target_ids {
-            test_target_ids.insert(tid.clone(), hid.clone());
-        }
-    }
-    sync_group_roots.sort();
-    recursive_header_roots.sort();
-
-    Ok(PbxProject {
-        source_root: root_source_dir,
-        pbxproj_path: primary_pbxproj_path,
-        local_spm_packages,
-        remote_spm_packages,
-        targets: all_targets,
-        unsupported_inputs: merged_unsupported,
-        sync_group_roots,
-        recursive_header_roots,
+    let member_indices: Vec<usize> = (0..parsed_members.len()).collect();
+    Ok(merge_namespaced_member_projects(MemberMergeSpec {
+        source_root: root_source_dir.to_owned(),
+        parsed_members: &parsed_members,
+        member_indices: &member_indices,
+        initial_local_spm: Vec::new(),
+        initial_unsupported: Vec::new(),
+        targets_with_unresolved_proxy: &targets_with_unresolved_proxy,
+        ambiguous_edges,
         cocoapods_pods_root: None,
-        available_configurations,
-        test_target_ids,
-    })
+        dedup_root_cocoapods: false,
+    }))
 }
 
 fn remap_test_target_ids(

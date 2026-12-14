@@ -1,5 +1,12 @@
 use super::*;
+use crate::direct_macos::{build_macos_direct, MacosDirectBuildOptions};
+use crate::pbxproj_build::PbxProject;
+use crate::spm_graph::StatHashCache;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use xcloom_core::config::ApplePlatform;
 
 #[allow(clippy::too_many_arguments)]
 fn write_minimal_ios_app_xcodeproj(
@@ -2547,8 +2554,11 @@ fn preflight_evaluates_watchos_companion_and_transitive_watch_framework_targets(
         crate::pbxproj_build::PbxProject::parse_xcodeproj(&ok_repo.join("Demo.xcodeproj"), "Debug")
             .unwrap();
     let app_t = proj.targets.iter().find(|t| t.name == "DemoApp").unwrap();
-    let (companions, owned) =
-        super::watch::collect_watchos_companion_targets(&proj, app_t, ApplePlatform::IosSimulator);
+    let (companions, owned) = crate::direct_macos::watch::collect_watchos_companion_targets(
+        &proj,
+        app_t,
+        ApplePlatform::IosSimulator,
+    );
     assert_eq!(
         companions
             .iter()

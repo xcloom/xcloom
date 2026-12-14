@@ -27,10 +27,9 @@ use std::collections::{HashMap, HashSet};
 pub use xcloom_sym::DsymIndex;
 use xcloom_sym::LoadedDsymSlice;
 
-const LC_SYMTAB: u32 = 0x02;
-const LC_SEGMENT_64: u32 = 0x19;
-const LC_UUID: u32 = 0x1b;
-const LC_FUNCTION_STARTS: u32 = 0x26;
+use xcloom_core::macho::{
+    parse_macho_load_commands, LC_FUNCTION_STARTS, LC_SEGMENT_64, LC_SYMTAB, LC_UUID,
+};
 
 /// `source` of a summary built from `LC_FUNCTION_STARTS` and the binary's own symbol table.
 pub const SOURCE_FUNCTION_STARTS: &str = "function-starts";
@@ -110,21 +109,14 @@ fn is_assembler_label_symbol(name: &str) -> bool {
 /// slice (arm64 first in a fat binary). `None` when the bytes are not a parseable Mach-O.
 pub fn parse_binary_layout(raw: &[u8]) -> Option<BinaryLayout> {
     let slice = select_preferred_macho_slice_64(raw)?;
-    let ncmds = le_u32(slice, 16)? as usize;
+    let (_, cmds) = parse_macho_load_commands(slice).ok()?;
     let mut layout = BinaryLayout::default();
     let mut text_vmaddr = 0u64;
     let mut fn_starts_cmd = None;
     let mut symtab_cmd = None;
 
-    let mut off = 32usize;
-    for _ in 0..ncmds {
-        let (Some(cmd), Some(cmdsize)) = (le_u32(slice, off), le_u32(slice, off + 4)) else {
-            break;
-        };
-        let cmdsize = cmdsize as usize;
-        if cmdsize < 8 || off + cmdsize > slice.len() {
-            break;
-        }
+    for lc in cmds {
+        let (off, cmd, cmdsize) = (lc.offset, lc.cmd, lc.cmdsize);
         match cmd {
             LC_SEGMENT_64 if cmdsize >= 72 => {
                 let segname = &slice[off + 8..off + 24];
@@ -173,7 +165,6 @@ pub fn parse_binary_layout(raw: &[u8]) -> Option<BinaryLayout> {
             }
             _ => {}
         }
-        off += cmdsize;
     }
 
     if let Some((doff, dsz)) = fn_starts_cmd {

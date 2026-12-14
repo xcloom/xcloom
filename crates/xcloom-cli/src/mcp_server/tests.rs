@@ -1,4 +1,5 @@
 use super::*;
+use crate::BuildArgs;
 use std::fs;
 
 #[tokio::test]
@@ -1257,7 +1258,7 @@ async fn mcp_canvas_record_clip_cancel_emits_lock_warning_notification() {
         "MCP initialize must declare logging capability for notifications/message"
     );
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let inflight: InFlight = Arc::new(Mutex::new(HashMap::new()));
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let id = json!(4101);
@@ -1285,10 +1286,12 @@ async fn mcp_canvas_record_clip_cancel_emits_lock_warning_notification() {
     let (started_tx, started_rx) = oneshot::channel::<()>();
     let call_task = tokio::spawn(run_canvas_record_clip_tool_call_with_runner(
         ctx.clone(),
-        id.clone(),
-        "xcloom_canvas".to_string(),
-        args,
-        None,
+        ToolCallRequest {
+            id: id.clone(),
+            name: "xcloom_canvas".to_string(),
+            args,
+            progress_token: None,
+        },
         cancel_rx,
         Duration::from_secs(5),
         move |worker_args, cancel| {
@@ -1321,7 +1324,8 @@ async fn mcp_canvas_record_clip_cancel_emits_lock_warning_notification() {
         .unwrap();
 
     let mut msgs = Vec::new();
-    while let Ok(m) = rx.try_recv() {
+    while let Ok((m, runs)) = rx.try_recv() {
+        assert!(runs.is_empty());
         msgs.push(m);
     }
     assert!(
@@ -1346,7 +1350,7 @@ async fn mcp_canvas_record_clip_cancel_emits_lock_warning_notification() {
 
 #[tokio::test]
 async fn mcp_canvas_record_clip_timeout_includes_lock_warning_and_recovery_cmd() {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let inflight: InFlight = Arc::new(Mutex::new(HashMap::new()));
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let id = json!(4102);
@@ -1373,10 +1377,12 @@ async fn mcp_canvas_record_clip_timeout_includes_lock_warning_and_recovery_cmd()
 
     run_canvas_record_clip_tool_call_with_runner(
         ctx,
-        id.clone(),
-        "xcloom_canvas".to_string(),
-        args,
-        None,
+        ToolCallRequest {
+            id: id.clone(),
+            name: "xcloom_canvas".to_string(),
+            args,
+            progress_token: None,
+        },
         cancel_rx,
         Duration::from_secs(5),
         move |worker_args, cancel| {
@@ -1394,9 +1400,10 @@ async fn mcp_canvas_record_clip_timeout_includes_lock_warning_and_recovery_cmd()
     )
     .await;
 
-    let resp = rx
+    let (resp, runs) = rx
         .try_recv()
         .expect("timed-out MCP record_clip must return an isError JSON-RPC result");
+    assert!(runs.is_empty());
     assert_eq!(resp["id"], id);
     assert_eq!(resp["result"]["isError"], true);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
@@ -2184,4 +2191,144 @@ fn unread_device_feedback_is_attached_to_object_replies() {
         super::attach_device_feedback(r#"{"ok":true}"#.into(), &[]),
         r#"{"ok":true}"#
     );
+}
+
+#[test]
+fn mcp_registry_matches_schema_tools_exactly() {
+    use std::collections::BTreeSet;
+    let mut reg_all = BTreeSet::new();
+    let mut reg_primary = BTreeSet::new();
+    for spec in super::registry::TOOLS {
+        assert!(
+            reg_all.insert(spec.name),
+            "duplicate tool name in TOOLS registry: {}",
+            spec.name
+        );
+        if !spec.legacy_alias {
+            reg_primary.insert(spec.name);
+        }
+    }
+    #[cfg(not(feature = "linux-cross"))]
+    reg_primary.remove("xcloom_linux_build");
+
+    let schema_names: BTreeSet<String> = super::mcp_tool_names_list().into_iter().collect();
+    let reg_strings: BTreeSet<String> = reg_primary.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(
+        reg_strings, schema_names,
+        "TOOLS registry primary entries must match mcp_tools_schema() exactly"
+    );
+}
+
+#[tokio::test]
+async fn mcp_e2e_trims_and_rejects_whitespace_only_udid_and_maestro_path() {
+    use super::dispatch_sim::{e2e_import_maestro_paths_from_mcp, e2e_run_request_from_mcp};
+
+    // Whitespace-only `udid` becomes `None` so it never overrides a flow's `udid` into `"booted"`.
+    let (flow_path, opts) = e2e_run_request_from_mcp(&json!({
+        "flow": "  flows/smoke.yaml  ",
+        "udid": "   ",
+    }))
+    .expect("valid flow with whitespace udid");
+    assert_eq!(flow_path, PathBuf::from("flows/smoke.yaml"));
+    assert_eq!(opts.udid, None);
+
+    // Leading/trailing spaces on `udid` are trimmed.
+    let (_, trimmed_opts) = e2e_run_request_from_mcp(&json!({
+        "flow": "flows/smoke.yaml",
+        "udid": "  11111111-2222-3333-4444-555555555555  ",
+    }))
+    .expect("valid flow with padded udid");
+    assert_eq!(
+        trimmed_opts.udid.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+
+    // Whitespace-only `flow` fails closed.
+    let flow_err = e2e_run_request_from_mcp(&json!({ "flow": "   " }))
+        .expect_err("whitespace-only flow must fail");
+    assert!(flow_err.to_string().contains("requires `flow`"));
+
+    // Whitespace-only `maestro_path` and `out` fail closed.
+    let mp_err = e2e_import_maestro_paths_from_mcp(&json!({
+        "maestro_path": "   ",
+        "out": "/tmp/out",
+    }))
+    .expect_err("whitespace-only maestro_path must fail");
+    assert!(mp_err.to_string().contains("requires `maestro_path`"));
+
+    let out_err = e2e_import_maestro_paths_from_mcp(&json!({
+        "maestro_path": "flows/maestro.yaml",
+        "out": " \t ",
+    }))
+    .expect_err("whitespace-only out must fail");
+    assert!(out_err.to_string().contains("requires `out`"));
+
+    let (mp, out_dir) = e2e_import_maestro_paths_from_mcp(&json!({
+        "maestro_path": "  flows/maestro.yaml  ",
+        "out": "  out/e2e  ",
+    }))
+    .expect("valid trimmed import_maestro paths");
+    assert_eq!(mp, PathBuf::from("flows/maestro.yaml"));
+    assert_eq!(out_dir, PathBuf::from("out/e2e"));
+
+    // End-to-end MCP dispatch rejects whitespace-only `maestro_path`.
+    let tools = mcp_tools_schema();
+    let resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 499,
+            "method": "tools/call",
+            "params": {
+                "name": "xcloom_e2e",
+                "arguments": {
+                    "action": "import_maestro",
+                    "maestro_path": "   ",
+                    "out": "/tmp/out"
+                }
+            }
+        }),
+        &tools,
+    )
+    .await
+    .expect("mcp response");
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+}
+
+#[tokio::test]
+async fn mcp_keeps_artifacts_through_write_and_releases_on_disconnect() {
+    use tokio::io::{duplex, AsyncReadExt};
+    use xcloom_core::test_results::TestRunDir;
+    for disconnect in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, writer) = duplex(1);
+        let first = TestRunDir::create(tmp.path(), 2).unwrap();
+        let second = TestRunDir::create(tmp.path(), 2).unwrap();
+        let dirs = [first.path().to_owned(), second.path().to_owned()];
+        for run in [first, second] {
+            tx.send((json!({"ok":true}), vec![run])).unwrap();
+        }
+        drop(tx);
+        let task = tokio::spawn(stdio::write_responses(writer, rx));
+        // One byte read and one byte buffered. The first write and the queued second
+        // response still need their files even with a full retention window.
+        assert_eq!(reader.read_u8().await.unwrap(), b'{');
+        let rotate = || {
+            for _ in 0..4 {
+                TestRunDir::create(tmp.path(), 2).unwrap();
+            }
+        };
+        rotate();
+        assert!(dirs.iter().all(|d| d.is_dir()));
+        if disconnect {
+            drop(reader);
+        } else {
+            let mut data = String::from("{");
+            reader.read_to_string(&mut data).await.unwrap();
+            assert_eq!(data, "{\"ok\":true}\n{\"ok\":true}\n");
+        }
+        task.await.unwrap();
+        rotate();
+        assert!(dirs.iter().all(|d| !d.exists()));
+    }
 }

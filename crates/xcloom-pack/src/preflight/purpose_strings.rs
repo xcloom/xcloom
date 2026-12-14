@@ -451,5 +451,5 @@ pub(crate) fn check_purpose_strings(unit: &PurposeUnit<'_>, severity: &str) -> V
 }
 
 #[cfg(test)]
-#[path = "purpose_strings_test.rs"]
+#[path = "purpose_strings_tests.rs"]
 mod tests;

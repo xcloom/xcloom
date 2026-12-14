@@ -283,6 +283,116 @@ fn xcresult_decodes_every_outcome_of_a_real_run() {
 }
 
 #[test]
+fn xcresult_keeps_the_failing_plan_configuration_and_counts_one_method() {
+    // Xcode 27.2 (27B52), trimmed from a two-configuration macOS XCTest run.
+    let summary = r#"{"totalTestCount":1,"failedTests":1}"#;
+    let tree = r#"{"testNodes":[{"nodeType":"Unit test bundle","name":"CreditTests","children":[
+      {"nodeType":"Test Case","name":"testCost()","nodeIdentifier":"Invoice/testCost()","result":"Failed","children":[
+        {"nodeType":"Test Plan Configuration","name":"Blue","result":"Passed"},
+        {"nodeType":"Test Plan Configuration","name":"Gold","result":"Failed","children":[
+          {"nodeType":"Failure Message","name":"XCTAssertEqual failed - second_wrong","sourceLocation":{"filePath":"Credit.swift","lineNumber":3}}]}
+      ]}]}]}"#;
+    let results = xcresult::decode(summary, tree).unwrap();
+    assert!(results.inconsistencies.is_empty());
+    assert_eq!(results.counts().total, 1);
+    assert_eq!(results.counts().failed, 1);
+    let item = case(&results, "CreditTests/Invoice/testCost()");
+    assert_eq!(item.failures.len(), 1);
+    let issue = item.failure_summary().unwrap();
+    assert_eq!(issue.message, "[Gold] XCTAssertEqual failed - second_wrong");
+    assert_eq!(issue.file.as_deref(), Some("Credit.swift"));
+    assert_eq!(issue.line, Some(3));
+}
+
+#[test]
+fn xcresult_reconciles_configuration_results_by_method_and_name() {
+    // Xcode 27.2 (27B52), reduced to the test that skips only in Gold.
+    let summary = r#"{"totalTestCount":1,"passedTests":1}"#;
+    let tree = r#"{
+      "testPlanConfigurations":[{"configurationName":"Blue"},{"configurationName":"Gold"}],
+      "testNodes":[{"nodeType":"Unit test bundle","name":"CreditTests","children":[
+        {"nodeType":"Test Case","name":"testTax()","nodeIdentifier":"Invoice/testTax()","result":"Passed","children":[
+          {"nodeType":"Test Plan Configuration","name":"Blue","result":"Passed"},
+          {"nodeType":"Test Plan Configuration","name":"Gold","result":"Skipped"}
+        ]}
+      ]}]
+    }"#;
+    let results = xcresult::decode(summary, tree).unwrap();
+    let rec = reconcile(None, &results, Some(2));
+    assert_eq!(rec.reported, 1);
+    assert!(rec.is_complete());
+    assert_eq!(rec.console_mismatch, None);
+    assert!(reconcile(None, &results, Some(3))
+        .console_mismatch
+        .is_some());
+
+    let report = ReportCompleteness::from_reconciliation(&rec, &results);
+    assert_eq!(report.configuration_results["Gold"].skipped, 1);
+    assert_eq!(report.configuration_results["Gold"].passed, 0);
+    assert_eq!(report.configuration_results["Blue"].passed, 1);
+    let mut single = results.clone();
+    single.configuration_results.clear();
+    let plan = ["Blue".into(), "Gold".into()];
+    xcresult::check_configurations(&mut single, &plan);
+    let rec = reconcile(None, &single, None);
+    assert!(rec
+        .incomplete_reason()
+        .unwrap()
+        .contains("no per-configuration results"));
+    let mut complete = results.clone();
+    xcresult::check_configurations(&mut complete, &plan);
+    assert!(reconcile(None, &complete, Some(2)).is_complete());
+    let mut changed_plan = results.clone();
+    xcresult::check_configurations(&mut changed_plan, &["Blue".into(), "Green".into()]);
+    assert!(reconcile(None, &changed_plan, None)
+        .incomplete_reason()
+        .unwrap()
+        .contains("Green"));
+    let conflicting = tree.replace(r#""result":"Skipped""#, r#""result":"Failed""#);
+    let contradictory = xcresult::decode(summary, &conflicting).unwrap();
+    assert!(!reconcile(None, &contradictory, None).is_complete());
+
+    let missing = tree.replace(
+        r#",
+          {"nodeType":"Test Plan Configuration","name":"Gold","result":"Skipped"}"#,
+        "",
+    );
+    let duplicate = tree.replace(r#""name":"Gold""#, r#""name":"Blue""#);
+    for broken in [missing, duplicate] {
+        assert_ne!(broken, tree);
+        let partial = xcresult::decode(summary, &broken).unwrap();
+        let rec = reconcile(None, &partial, None);
+        assert!(!rec.is_complete());
+        assert!(rec.incomplete_reason().unwrap().contains("Gold"));
+    }
+}
+
+#[test]
+fn xcresult_argument_failures_keep_the_configuration_and_single_method_id() {
+    // Xcode 27.2, Swift Testing @Test(arguments: [1, 2, 3]). Only Gold's 2 fails.
+    let tree = r#"{"testNodes":[{"nodeType":"Unit test bundle","name":"CreditTests","children":[
+        {"nodeType":"Test Case","name":"rounds(_:)","nodeIdentifier":"Schedule/rounds(_:)","result":"Failed","children":[
+          {"nodeType":"Test Plan Configuration","name":"Blue","result":"Passed"},
+          {"nodeType":"Test Plan Configuration","name":"Gold","result":"Failed","children":[
+            {"nodeType":"Arguments","name":"1","result":"Passed"},
+            {"nodeType":"Arguments","name":"2","result":"Failed","children":[
+              {"nodeType":"Failure Message","name":"wrong_argument","sourceLocation":{"filePath":"Credit.swift","lineNumber":8}}]},
+            {"nodeType":"Arguments","name":"3","result":"Passed"}]}
+        ]}]}]}"#;
+    let results = xcresult::decode(r#"{"totalTestCount":1,"failedTests":1}"#, tree).unwrap();
+    let record = case(&results, "CreditTests/Schedule/rounds(_:)");
+    assert_eq!(record.failures.len(), 1);
+    assert_eq!(
+        record.failures[0].message,
+        "[Gold] [arguments: 2] wrong_argument"
+    );
+    assert_eq!(record.failures[0].line, Some(8));
+    assert_eq!(results.configuration_results["Gold"].total, 1);
+    assert_eq!(results.configuration_results["Blue"].passed, 1);
+    assert!(reconcile(None, &results, Some(2)).is_complete());
+}
+
+#[test]
 fn xcresult_summary_that_disagrees_with_its_tree_is_inconsistent() {
     let tampered = LIB_SUMMARY.replace("\"totalTestCount\" : 13", "\"totalTestCount\" : 14");
     assert_ne!(tampered, LIB_SUMMARY);
@@ -314,6 +424,38 @@ fn enumeration_lists_the_ids_xcresult_reports() {
     );
     assert_eq!(skipped.len(), 11);
     assert!(select(expected, &["LibTests/Math".into()], &[]).is_empty());
+}
+
+#[test]
+fn escaped_id_hint_requires_one_spelling_in_the_active_plan() {
+    let exact = TestId::new("LibTests/ArrayTests/`keeps first`()");
+    let plain = "LibTests/ArrayTests/keeps first()".to_owned();
+    let requested = std::slice::from_ref(&plain);
+    let eligible = [
+        exact.clone(),
+        TestId::new("Other/ArrayTests/`keeps first`()"),
+    ];
+    assert_eq!(
+        xcresult::suggested_escaped_id(&eligible, requested),
+        Some(exact.clone())
+    );
+    assert!(select(eligible.to_vec(), requested, &[]).is_empty());
+    assert!(xcresult::suggested_escaped_id(&eligible, &[]).is_none());
+    assert!(xcresult::suggested_escaped_id(&eligible, &[plain.clone(), "Other".into()]).is_none());
+    assert!(xcresult::suggested_escaped_id(&eligible, &[exact.to_string()]).is_none());
+    let ambiguous = [
+        exact.clone(),
+        TestId::new("LibTests/`ArrayTests`/`keeps first`()"),
+    ];
+    assert!(xcresult::suggested_escaped_id(&ambiguous, requested).is_none());
+    let config = xcresult::XctestrunTarget {
+        name: "LibTests".into(),
+        only: vec![],
+        skip: vec!["ArrayTests/`keeps first`()".into()],
+    };
+    let kept = xcresult::scheme_tests(eligible.to_vec(), &[vec![config]]).unwrap();
+    assert!(kept.is_empty());
+    assert!(xcresult::suggested_escaped_id(&kept, requested).is_none());
 }
 
 #[test]
@@ -610,5 +752,156 @@ proptest! {
         let lines = logical_lines(&raw);
         prop_assert!(lines.contains(&result), "{:?}", lines);
         prop_assert_eq!(scrape(&raw).swift_testing.passed, 1);
+    }
+}
+
+#[test]
+fn xcresult_single_plan_uses_the_observed_configuration_for_retries() {
+    // Xcode 27.2 (27B52) puts the only configuration on the document, not the case.
+    let summary = r#"{"totalTestCount":1,"failedTests":1}"#;
+    let tree = r#"{
+      "testPlanConfigurations":[{"configurationName":"Gold"}],
+      "testNodes":[{"nodeType":"Unit test bundle","name":"CreditTests","children":[
+        {"nodeType":"Test Case","name":"testCost()","nodeIdentifier":"Invoice/testCost()","result":"Failed"}
+      ]}]
+    }"#;
+    let mut results = xcresult::decode(summary, tree).unwrap();
+    xcresult::check_configurations(&mut results, &["Gold".into()]);
+    let rec = reconcile(None, &results, Some(1));
+    assert!(rec.is_complete());
+    let report = ReportCompleteness::from_reconciliation(&rec, &results);
+    assert_eq!(report.configuration_results["Gold"].failed, 1);
+    assert_eq!(
+        report.configuration_exceptions["CreditTests/Invoice/testCost"]["Gold"],
+        Outcome::Failed
+    );
+    assert!(serde_json::to_value(&report)
+        .unwrap()
+        .get("configuration_results")
+        .is_none());
+    let mut wrong = xcresult::decode(summary, tree).unwrap();
+    xcresult::check_configurations(&mut wrong, &["Blue".into()]);
+    assert!(!reconcile(None, &wrong, None).is_complete());
+    assert!(!wrong.configuration_results.contains_key("Blue"));
+    let mut implicit = xcresult::decode(summary, tree).unwrap();
+    xcresult::check_configurations(&mut implicit, &[]);
+    assert!(implicit.configuration_results.is_empty());
+}
+
+#[test]
+fn xcresult_bundle_load_error_is_not_a_retryable_method() {
+    // Reduced from an Xcode 27.2 (27B52) run with a missing test bundle executable.
+    let summary = r#"{"totalTestCount":1,"failedTests":1}"#;
+    let tree = r#"{"testNodes":[{"nodeType":"Unit test bundle","name":"InvoiceTests","children":[
+      {"nodeType":"Test Suite","name":"System Failures","children":[
+        {"nodeType":"Test Case","name":"xctest (15126) encountered an error","nodeIdentifier":"xctest (15126) encountered an error","result":"Failed","children":[
+          {"nodeType":"Test Plan Configuration","name":"Gold","result":"Failed","children":[
+            {"nodeType":"Failure Message","name":"Failed to load the test bundle."}
+          ]}
+        ]}
+      ]}
+    ]}]}"#;
+    let results = xcresult::decode(summary, tree).unwrap();
+    assert!(results.cases.is_empty());
+    assert_eq!(results.run_failures.len(), 1);
+    assert!(results.run_failures[0]
+        .message
+        .contains("Failed to load the test bundle"));
+    assert!(results.configuration_exceptions.is_empty());
+    assert!(!reconcile(None, &results, None).is_complete());
+    let real = tree.replace("xctest (15126) encountered an error", "Invoice/testCost()");
+    let method = xcresult::decode(summary, &real).unwrap();
+    assert_eq!(method.cases.len(), 1);
+    assert_eq!(method.counts().failed, 1);
+}
+
+#[test]
+fn active_run_survives_rotation_and_ages_from_completion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut run = TestRunDir::create(tmp.path(), 2).unwrap();
+    let stream = run.event_stream_path("RSCore");
+    std::fs::write(&stream, "began").unwrap();
+    let bundle = run.result_bundle_path().unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    let live = run.clone();
+    drop(run);
+
+    // Make the ordering deterministic even when multiple starts have the same timestamp.
+    let backdate = |path: &std::path::Path, n| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n))
+            .unwrap();
+    };
+    backdate(live.path(), 1);
+    for n in 2..6 {
+        let mut peer = TestRunDir::create(tmp.path(), 2).unwrap();
+        let log = peer.write_raw_log("peer").unwrap();
+        drop(peer);
+        backdate(log.parent().unwrap(), n);
+    }
+    assert!(bundle.is_dir());
+    assert_eq!(std::fs::read_to_string(&stream).unwrap(), "began");
+    drop(live);
+    let next = TestRunDir::create(tmp.path(), 2).unwrap();
+    assert!(
+        stream.is_file(),
+        "returning the recent report must leave time to read it"
+    );
+    let next_path = next.path().to_owned();
+    drop(next);
+    backdate(&next_path, 9);
+    backdate(stream.parent().unwrap(), 8);
+    let _last = TestRunDir::create(tmp.path(), 2).unwrap();
+    assert!(!stream.exists());
+    assert!(next_path.is_dir());
+}
+
+#[test]
+fn more_live_runs_than_the_limit_keep_every_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(5);
+    let mut runs = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..5)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    TestRunDir::create(tmp.path(), 2).unwrap()
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for run in &mut runs {
+        let path = run.write_raw_log("finished").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "finished");
+    }
+    drop(runs);
+    let _next = TestRunDir::create(tmp.path(), 2).unwrap();
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("test-runs"))
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn failed_test_action_does_not_imply_failed_build() {
+    // Xcode 27.2, xcresulttool get build-results, with unrelated fields omitted.
+    assert!(xcresult::build_failed(
+        r#"{"status":"failed","errorCount":2}"#
+    ));
+    for raw in [
+        r#"{"status":"succeeded","errorCount":0}"#,
+        r#"{"result":"Failed","totalTestCount":0}"#,
+        r#"{"errorCount":3}"#,
+        r#"{"status":"unknown"}"#,
+        "not JSON",
+    ] {
+        assert!(!xcresult::build_failed(raw), "{raw}");
     }
 }

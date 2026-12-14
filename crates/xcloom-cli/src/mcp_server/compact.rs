@@ -33,10 +33,6 @@ pub(super) fn mcp_max_output_bytes() -> usize {
         .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES)
 }
 
-fn wants_full_output(args: &Value) -> bool {
-    args["full_output"].as_bool() == Some(true)
-}
-
 fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -48,26 +44,21 @@ fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn compact_build_failure_payload(args: &Value, text: &str) -> Option<String> {
-    let body = text.trim();
-    let mut val: Value = serde_json::from_str(body).ok()?;
-    let obj = val.as_object_mut()?;
+fn compact_build_failure_payload(args: &Value, body: &str, doc: &mut Value) {
+    let Some(obj) = doc.as_object_mut() else {
+        return;
+    };
     let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
     if crate::build_flow::build_status_is_success(status) {
-        return None;
+        return;
     }
 
-    let repo_dir = args["repo_dir"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(Path::new);
-    let log_path = obj
-        .get("xcodebuild_log")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(Path::new);
+    fn path(value: &Value) -> Option<&Path> {
+        let value = value.as_str()?.trim();
+        (!value.is_empty()).then(|| Path::new(value))
+    }
+    let repo_dir = path(&args["repo_dir"]);
+    let log_path = obj.get("xcodebuild_log").and_then(path);
     let raw_log = log_path.and_then(|p| read_log_tail_bounded(p, MAX_LOG_TAIL_READ_BYTES));
 
     let mut diags: Vec<CompilerDiagnostic> = obj
@@ -108,37 +99,7 @@ fn compact_build_failure_payload(args: &Value, text: &str) -> Option<String> {
         })
         .collect();
 
-    let warnings: Vec<Value> = obj
-        .get("warnings")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().take(MAX_COMPACT_WARNINGS).cloned().collect())
-        .unwrap_or_default();
-
-    let has_verbose_fields = obj.keys().any(|k| {
-        !matches!(
-            k.as_str(),
-            "ok" | "build_id"
-                | "status"
-                | "mode"
-                | "scheme"
-                | "platform"
-                | "engine"
-                | "engine_requested"
-                | "engine_fallback_reason"
-                | "total_seconds"
-                | "xcodebuild_log"
-                | "phase_timings_ms"
-                | "error"
-                | "detail"
-                | "device_feedback"
-        )
-    });
-    if enriched.is_empty() && top_explain.is_empty() && !has_verbose_fields {
-        return None;
-    }
-
-    let mut compact_obj = serde_json::Map::new();
-    for key in [
+    const FIELDS: &[&str] = &[
         "ok",
         "build_id",
         "status",
@@ -151,36 +112,27 @@ fn compact_build_failure_payload(args: &Value, text: &str) -> Option<String> {
         "total_seconds",
         "xcodebuild_log",
         "phase_timings_ms",
-    ] {
-        if let Some(v) = obj.get(key)
-            && !v.is_null()
-        {
-            compact_obj.insert(key.to_string(), v.clone());
-        }
-    }
-    compact_obj.insert("compact".to_string(), json!(true));
-    if !enriched.is_empty() {
-        compact_obj.insert(
-            "diagnostics".to_string(),
-            serde_json::to_value(&enriched).ok()?,
-        );
-    }
-    if !top_explain.is_empty() {
-        compact_obj.insert("explain".to_string(), Value::Array(top_explain));
-    }
-    if !warnings.is_empty() {
-        compact_obj.insert("warnings".to_string(), Value::Array(warnings));
-    }
-    if let Some(err_str) = obj.get("error").or_else(|| obj.get("detail")) {
-        compact_obj.insert("error".to_string(), err_str.clone());
-    }
-    // Feedback from the user's iPhone is never compacted away: its cursor moves only when the
-    // agent gets it.
-    if let Some(fb) = obj.get("device_feedback") {
-        compact_obj.insert("device_feedback".to_string(), fb.clone());
+        "device_feedback",
+    ];
+    let has_verbose_fields = obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "error" | "detail") && !FIELDS.contains(&k.as_str()));
+    if enriched.is_empty() && top_explain.is_empty() && !has_verbose_fields {
+        return;
     }
 
-    serde_json::to_string(&Value::Object(compact_obj)).ok()
+    if let Some(detail) = obj.remove("detail") {
+        obj.entry("error").or_insert(detail);
+    }
+    obj.retain(|key, _| {
+        matches!(key.as_str(), "error" | "warnings") || FIELDS.contains(&key.as_str())
+    });
+    if let Some(warnings) = obj.get_mut("warnings").and_then(Value::as_array_mut) {
+        warnings.truncate(MAX_COMPACT_WARNINGS);
+    }
+    obj.insert("compact".into(), json!(true));
+    obj.insert("diagnostics".into(), json!(enriched));
+    obj.insert("explain".into(), Value::Array(top_explain));
 }
 
 /// Lists of side effects. Empty, they state that nothing outside the result changed (a dry-run
@@ -217,71 +169,153 @@ pub(super) fn prune_empty(v: &mut Value) {
     }
 }
 
-/// A JSON object or array result, pruned and written on one line; any other text unchanged.
-fn compact_json_text(text: String) -> String {
-    match serde_json::from_str::<Value>(text.trim()) {
-        Ok(mut doc @ (Value::Object(_) | Value::Array(_))) => {
-            prune_empty(&mut doc);
-            serde_json::to_string(&doc).unwrap_or(text)
-        }
-        _ => text,
+/// Errors before a report carry the same redacted diagnostic twice. Share the budget,
+/// reserving room for the machine-readable error even for a large compiler log.
+pub(super) fn error_items(doc: Value, args: &Value, budget: usize) -> (String, String) {
+    let error = &doc["error"];
+    let message = error["message"].as_str().unwrap_or_default();
+    if args["full_output"] == true {
+        return (message.to_owned(), doc.to_string());
     }
+    let text = if message.len() > budget / 2 {
+        let line = error["summary"].as_str().unwrap_or(message);
+        &line[..line.floor_char_boundary(budget / 4)]
+    } else {
+        message
+    };
+    let remaining = budget - text.len();
+    (text.to_owned(), fit_json(doc, remaining))
 }
 
-/// Fits a JSON document into `max_bytes` while keeping it valid JSON: long arrays keep their
-/// first items (50, then 20, 10, 5, 3, 1) and `mcp_truncated` says how many were left out.
-/// `None` when even one item per array does not fit.
-fn cap_json_arrays(doc: &Value, max_bytes: usize) -> Option<String> {
-    fn cap(v: &Value, keep: usize, omitted: &mut usize) -> Value {
+/// Work on one document. Shorten diagnostics only when the compact result exceeds the
+/// budget. Identifiers and feedback events must remain whole for retries and delivery.
+fn fit_json(mut doc: Value, budget: usize) -> String {
+    fn cap(v: &mut Value, keep: usize, limit: usize, omitted: &mut usize, clipped: &mut bool) {
         match v {
             Value::Array(items) => {
                 *omitted += items.len().saturating_sub(keep);
-                Value::Array(
-                    items
-                        .iter()
-                        .take(keep)
-                        .map(|i| cap(i, keep, omitted))
-                        .collect(),
-                )
+                items.truncate(keep);
+                for child in items {
+                    cap(child, keep, limit, omitted, clipped);
+                }
             }
-            Value::Object(m) => Value::Object(
-                m.iter()
-                    .map(|(k, v)| (k.clone(), cap(v, keep, omitted)))
-                    .collect(),
-            ),
-            other => other.clone(),
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "device_feedback" {
+                        crate::preview_live::feedback_inbox::cap_feedback(child, keep, omitted);
+                    } else if matches!(key.as_str(), "message" | "last_failure_message")
+                        && let Value::String(text) = child
+                        && text.len() > limit
+                    {
+                        text.truncate(text.floor_char_boundary(limit - 3));
+                        text.push_str("...");
+                        *clipped = true;
+                    } else {
+                        cap(child, keep, limit, omitted, clipped);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    for keep in [50usize, 20, 10, 5, 3, 1] {
-        let mut omitted = 0usize;
-        let mut capped = cap(doc, keep, &mut omitted);
-        if let Some(obj) = capped.as_object_mut() {
-            obj.insert(
-                "mcp_truncated".into(),
-                json!({
-                    "arrays_capped_at": keep,
-                    "items_omitted": omitted,
-                    "hint": "pass full_output: true for the whole result",
-                }),
-            );
-        }
-        let text = serde_json::to_string(&capped).ok()?;
-        if text.len() <= max_bytes {
-            return Some(text);
-        }
-    }
-    None
-}
 
-fn truncate_utf8_on_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
+    prune_empty(&mut doc);
+    let text = doc.to_string();
+    if text.len() <= budget {
+        return text;
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+    // An all-tests plan can repeat the same fallback once per target.
+    if let Some(plan) = doc.get_mut("affected_tests")
+        && plan["mode"] == "all_tests"
+        && let Some(reason) = plan["fallback_reason"].as_str()
+    {
+        let shared = json!([reason]);
+        if let Some(map) = plan.as_object_mut()
+            && let Some(reasons) = map.get_mut("reasons").and_then(Value::as_object_mut)
+        {
+            reasons.retain(|_, value| *value != shared);
+            if reasons.is_empty() {
+                map.remove("reasons");
+            }
+        }
     }
-    &s[..end]
+    let mut omitted = 0;
+    let mut clipped = false;
+    let hint = "Use full_output: true if safe to repeat";
+    let limit = (budget / 8).max(4);
+    for keep in [usize::MAX, 50, 20, 10, 5, 3, 1] {
+        // A bare array cannot carry a notice that some rows are missing.
+        if doc.is_array() {
+            break;
+        }
+        let before = omitted;
+        cap(&mut doc, keep, limit, &mut omitted, &mut clipped);
+        if keep != usize::MAX && omitted == before {
+            continue;
+        }
+        if (omitted > 0 || clipped)
+            && let Some(obj) = doc.as_object_mut()
+        {
+            let mut note = json!({"items_omitted": omitted, "hint": hint});
+            if omitted > 0 {
+                note["arrays_capped_at"] = json!(keep);
+            }
+            if clipped {
+                note["messages_clipped"] = json!(true);
+            }
+            obj.insert("mcp_truncated".into(), note);
+        }
+        let text = doc.to_string();
+        if text.len() <= budget {
+            return text;
+        }
+    }
+    // Keep the tool result if just one indivisible feedback event exceeds the budget.
+    if let Some(obj) = doc.as_object_mut()
+        && obj.remove("device_feedback").is_some()
+    {
+        let note = obj
+            .entry("mcp_truncated")
+            .or_insert_with(|| json!({"hint":hint}));
+        if let Some(note) = note.as_object_mut() {
+            note.insert("feedback_omitted".into(), json!(true));
+        }
+        let text = doc.to_string();
+        if text.len() <= budget {
+            return text;
+        }
+    }
+    // An identifier or unbounded map may still not fit. Never send a JSON fragment.
+    let mut summary = json!({"mcp_truncated":{"result_omitted":true,"hint":hint}});
+    if let Some(ok) = doc["ok"].as_bool() {
+        summary["ok"] = json!(ok);
+    }
+    if let Some(code) = doc["error"]["code"].as_str().filter(|s| s.len() <= 100) {
+        summary["error"] = json!({"code":code});
+        if code == "test_failed" && doc["error"]["stage"] == "build" {
+            summary["error"]["stage"] = json!("build");
+        }
+        if let Some(exit) = doc["error"]["exit_code"].as_i64() {
+            summary["error"]["exit_code"] = json!(exit);
+        }
+    }
+    for k in ["executed", "passed", "failed"] {
+        if let Some(count) = doc[k].as_u64() {
+            summary[k] = json!(count);
+        }
+    }
+    if let Some(id) = doc["failures"][0]["test_case"]
+        .as_str()
+        .filter(|s| s.len() < budget)
+    {
+        let mut with_id = summary.clone();
+        with_id["failures"] = json!([{"test_case":id}]);
+        let text = with_id.to_string();
+        if text.len() <= budget {
+            return text;
+        }
+    }
+    summary.to_string()
 }
 
 /// Apply compact error enrichment, empty-field pruning and context-budget capping to an MCP tool
@@ -289,29 +323,24 @@ fn truncate_utf8_on_char_boundary(s: &str, max_bytes: usize) -> &str {
 pub(super) fn apply_mcp_context_budget(
     name: &str,
     args: &Value,
-    text: String,
+    mut out: String,
     max_bytes: usize,
 ) -> String {
-    if wants_full_output(args) {
-        return text;
-    }
-    let out = if matches!(name, "xcloom_build" | "xcloom_testflight")
-        && args["action"].as_str() != Some("bisect")
-    {
-        compact_build_failure_payload(args, &text).unwrap_or(text)
-    } else {
-        text
-    };
-    let mut out = compact_json_text(out);
-
-    if out.len() <= max_bytes {
+    if args["full_output"].as_bool() == Some(true) {
         return out;
     }
-    if let Some(capped) = serde_json::from_str::<Value>(out.trim())
-        .ok()
-        .and_then(|doc| cap_json_arrays(&doc, max_bytes))
+    if let Ok(mut doc @ (Value::Object(_) | Value::Array(_))) =
+        serde_json::from_str::<Value>(out.trim())
     {
-        return capped;
+        if super::registry::compacts_build_failure(name)
+            && args["action"].as_str() != Some("bisect")
+        {
+            compact_build_failure_payload(args, out.trim(), &mut doc);
+        }
+        return fit_json(doc, max_bytes);
+    }
+    if out.len() <= max_bytes {
+        return out;
     }
     let total_bytes = out.len();
     let footer = format!(
@@ -320,7 +349,7 @@ pub(super) fn apply_mcp_context_budget(
         total_bytes
     );
     let keep = max_bytes.saturating_sub(footer.len()).max(256);
-    let prefix = truncate_utf8_on_char_boundary(&out, keep);
+    let prefix = &out[..out.floor_char_boundary(keep)];
     let cut_at_nl = prefix.rfind('\n').unwrap_or(prefix.len());
     out.truncate(cut_at_nl);
     out.push_str(&footer);
@@ -328,215 +357,5 @@ pub(super) fn apply_mcp_context_budget(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A failed build is compacted, but the iPhone feedback attached to it stays whole: a
-    /// minimal failure (only status fields) with feedback is compacted rather than passed
-    /// through, and the feedback survives either way.
-    #[test]
-    fn compaction_keeps_device_feedback() {
-        let fb = json!([{
-            "artifacts_dir": "/cache/preview-artifacts/repos/p-1a2b3c4d",
-            "seen_through": 7,
-            "events": [{"seq": 7, "kind": "pin", "summary": "pin at A.swift:3: bigger"}],
-            "not_shown": 1,
-        }]);
-        let payload = serde_json::to_string(&json!({
-            "build_id": "local-2",
-            "status": "failed",
-            "error": "Command failed",
-            "device_feedback": fb,
-        }))
-        .unwrap();
-        let out = apply_mcp_context_budget("xcloom_build", &json!({}), payload, 16_384);
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["device_feedback"], fb, "{out}");
-        assert_eq!(v["status"], "failed");
-    }
-
-    #[test]
-    fn compact_build_failure_attaches_source_context_fix_its_and_explain_within_budget() {
-        let td = tempfile::tempdir().unwrap();
-        let src_dir = td.path().join("Sources/App");
-        fs::create_dir_all(&src_dir).unwrap();
-        let swift_file = src_dir.join("Checkout.swift");
-        fs::write(
-            &swift_file,
-            "import Foundation\n\nstruct Checkout {\n    let totalCount = 5\n    func compute() -> Int {\n        return totalCont + 1\n    }\n    func helper() {}\n}\n",
-        )
-        .unwrap();
-
-        let log_path = td.path().join("build.log");
-        let mut raw_log = String::new();
-        for i in 0..400 {
-            raw_log.push_str(&format!(
-                "CompileSwift normal arm64 /tmp/Noise{i}.swift — verbose compiler trace line padding\n"
-            ));
-        }
-        raw_log.push_str(&format!(
-            "{}:6:16: error: cannot find 'totalCont' in scope\n\
-                     return totalCont + 1\n\
-                            ^~~~~~~~~\n\
-             {}:4:9: note: did you mean 'totalCount'?\n\
-                 let totalCount = 5\n\
-                     ^~~~~~~~~~\n\
-             ** BUILD FAILED **\n",
-            swift_file.display(),
-            swift_file.display()
-        ));
-        fs::write(&log_path, &raw_log).unwrap();
-
-        let payload = serde_json::to_string_pretty(&json!({
-            "build_id": "local-1",
-            "status": "failed",
-            "engine": "direct",
-            "scheme": "Demo",
-            "platform": "ios-simulator",
-            "xcodebuild_log": log_path.display().to_string(),
-            "warnings": (0..30).map(|i| format!("deprecated API warning #{i}")).collect::<Vec<_>>(),
-            "device_feedback": [{"artifacts_dir": "/p/a", "seen_through": 3, "not_shown": 1}],
-        }))
-        .unwrap();
-        let args = json!({ "repo_dir": td.path().display().to_string() });
-        let compacted = apply_mcp_context_budget("xcloom_build", &args, payload.clone(), 16_384);
-        assert!(
-            compacted.len() < 4096,
-            "expected compact payload, got {} bytes",
-            compacted.len()
-        );
-        let v: Value = serde_json::from_str(&compacted).unwrap();
-        assert_eq!(v["compact"], true);
-        assert_eq!(
-            v["device_feedback"][0]["seen_through"], 3,
-            "feedback survives compaction"
-        );
-        assert_eq!(
-            v["warnings"].as_array().unwrap().len(),
-            MAX_COMPACT_WARNINGS
-        );
-        let d0 = &v["diagnostics"][0];
-        assert_eq!(d0["file"], "Sources/App/Checkout.swift");
-        assert_eq!(d0["line"], 6);
-        let ctx = d0["source_context"]
-            .as_str()
-            .expect("source_context missing");
-        assert!(ctx.contains("3 | struct Checkout"), "got ctx:\n{ctx}");
-        assert!(
-            ctx.contains(">    6 |         return totalCont + 1"),
-            "got ctx:\n{ctx}"
-        );
-        assert!(ctx.contains("8 |     func helper()"), "got ctx:\n{ctx}");
-        let fix_its = d0["fix_its"].as_array().expect("fix_its missing");
-        assert!(
-            fix_its
-                .iter()
-                .any(|f| f.as_str().is_some_and(|s| s.contains("totalCount"))),
-            "expected Swift did-you-mean Fix-It, got: {fix_its:?}"
-        );
-
-        // Opting into full_output bypasses compaction.
-        let full = apply_mcp_context_budget(
-            "xcloom_build",
-            &json!({ "repo_dir": td.path().display().to_string(), "full_output": true }),
-            payload.clone(),
-            512,
-        );
-        assert_eq!(full, payload);
-    }
-
-    /// Before/after table for the empty-field pruning every MCP JSON result goes through.
-    #[test]
-    fn mcp_results_drop_null_and_empty_fields_but_keep_false_and_zero() {
-        let cases: &[(&str, &str)] = &[
-            (
-                r#"{"ok": true, "error": null, "warnings": [], "note": "", "meta": {}, "passed": false, "failed": 0}"#,
-                r#"{"failed":0,"ok":true,"passed":false}"#,
-            ),
-            // Objects and arrays emptied by pruning go too, at any depth.
-            (
-                r#"{"ok": true, "report": {"a": null, "b": [], "c": {"d": ""}}, "n": 0.0}"#,
-                r#"{"n":0.0,"ok":true}"#,
-            ),
-            // Array items keep their positions; objects inside them are pruned.
-            (
-                r#"{"items": [null, "", {}, 0, false, {"x": null, "y": 1}]}"#,
-                r#"{"items":[null,"",{},0,false,{"y":1}]}"#,
-            ),
-            // An empty side-effect list is an answer: nothing changed.
-            (
-                r#"{"status": "dry_run", "external_changes": [], "asc_write_calls": [], "deleted_paths": [], "skipped": []}"#,
-                r#"{"asc_write_calls":[],"deleted_paths":[],"external_changes":[],"status":"dry_run"}"#,
-            ),
-            // Whitespace is text, not an empty string.
-            (r#"{"sep": " ", "tab": "\t"}"#, r#"{"sep":" ","tab":"\t"}"#),
-            (r#"[{"a": null}, {"b": 2}]"#, r#"[{},{"b":2}]"#),
-            (r#"{}"#, r#"{}"#),
-            // Not a JSON object or array: left as it is.
-            ("plain text\n  indented\n", "plain text\n  indented\n"),
-            ("42", "42"),
-            ("null", "null"),
-        ];
-        for (before, after) in cases {
-            let got =
-                apply_mcp_context_budget("xcloom_xray", &json!({}), before.to_string(), 16_384);
-            match serde_json::from_str::<Value>(after) {
-                Ok(want @ (Value::Object(_) | Value::Array(_))) => {
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&got).unwrap(),
-                        want,
-                        "{before}"
-                    );
-                    assert_eq!(got.len(), after.len(), "not written compactly: {got}");
-                }
-                _ => assert_eq!(got, *after, "before: {before}"),
-            }
-        }
-        // Indented results come back on one line.
-        let pretty = serde_json::to_string_pretty(&json!({"ok": true, "a": [1, 2]})).unwrap();
-        let got = apply_mcp_context_budget("xcloom_xray", &json!({}), pretty, 16_384);
-        assert!(!got.contains('\n') && !got.contains(": "), "{got}");
-        // `full_output: true` returns the tool's text unchanged.
-        let raw = r#"{"ok": true, "error": null}"#.to_string();
-        assert_eq!(
-            apply_mcp_context_budget(
-                "xcloom_xray",
-                &json!({"full_output": true}),
-                raw.clone(),
-                16
-            ),
-            raw
-        );
-    }
-
-    #[test]
-    fn oversized_json_stays_valid_json_with_capped_arrays() {
-        let doc = json!({
-            "ok": true,
-            "report": {"top_files": (0..400).map(|i| format!("Payload/App.app/file-{i}.png")).collect::<Vec<_>>()},
-        });
-        let text = serde_json::to_string_pretty(&doc).unwrap();
-        let capped = apply_mcp_context_budget("xcloom_xray", &json!({}), text, 2048);
-        assert!(capped.len() <= 2048, "{} bytes", capped.len());
-        let v: Value = serde_json::from_str(&capped).expect("capped output is JSON");
-        assert_eq!(v["ok"], true);
-        let kept = v["report"]["top_files"].as_array().unwrap().len();
-        assert!((1..400).contains(&kept), "{kept}");
-        assert_eq!(v["mcp_truncated"]["items_omitted"], 400 - kept);
-    }
-
-    #[test]
-    fn generic_context_budget_caps_oversized_tool_text_cleanly() {
-        let huge = "log line\n".repeat(4000);
-        let capped = apply_mcp_context_budget("xcloom_logs", &json!({}), huge.clone(), 2048);
-        assert!(capped.len() <= 2048);
-        assert!(capped.contains("full_output: true"));
-        let bypassed = apply_mcp_context_budget(
-            "xcloom_logs",
-            &json!({"full_output": true}),
-            huge.clone(),
-            2048,
-        );
-        assert_eq!(bypassed.len(), huge.len());
-    }
-}
+#[path = "compact_tests.rs"]
+mod tests;

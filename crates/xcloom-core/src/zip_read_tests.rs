@@ -370,3 +370,29 @@ fn zip_reader_reads_zip64_archives_written_by_the_zip_crate() {
     r.copy_member_verified(&m, &mut out).unwrap();
     assert_eq!(out, body);
 }
+
+#[test]
+fn copy_member_verified_handles_incompressible_deflate_larger_than_uncompressed() {
+    // A tiny incompressible payload compressed with DEFLATE can have `compressed_size > uncompressed_size`
+    // by a few RFC 1951 framing bytes; `copy_member_verified` must decode and verify its CRC-32.
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let body = b"\xfe\xed\xfa\xcf\x13\x37\x99\x42";
+    w.start_file("Payload/Z.app/tiny.bin", opts).unwrap();
+    w.write_all(body).unwrap();
+    let bytes = w.finish().unwrap().into_inner();
+
+    let (_td, r) = open_bytes(&bytes);
+    let mut r = r.unwrap();
+    let m = r.entries()[0].clone();
+    assert!(
+        m.compressed_size > m.uncompressed_size,
+        "test fixture must exercise compressed_size ({}) > uncompressed_size ({})",
+        m.compressed_size,
+        m.uncompressed_size
+    );
+    let mut out = Vec::new();
+    r.copy_member_verified(&m, &mut out).unwrap();
+    assert_eq!(out, body);
+}

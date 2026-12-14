@@ -23,7 +23,7 @@ use xcloom_core::fs_clone::{
 use xcloom_core::fs_safe::{atomic_write_bytes, read_bounded_regular_bytes};
 use xcloom_core::macho::inject_lc_load_dylib_in_place;
 use xcloom_core::plist_ext::write_plist_with_format;
-use xcloom_sign::{sign_app_tree_pure, verify_signature_pure, SigningMaterial};
+use xcloom_sign::{resign_app_tree_pure, verify_signature_pure, SigningMaterial};
 
 const MAX_ICON_PNG_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -377,7 +377,7 @@ pub(crate) fn sign_and_verify_staged_app(
         }
     }
 
-    sign_app_tree_pure(staged_app, &signing_plan.effective_team, &ent_map, material)
+    resign_app_tree_pure(staged_app, &signing_plan.effective_team, &ent_map, material)
 }
 
 /// Clone `src_app` FIRST into an isolated RAII staging directory (`<stage_tmp>/staged/<app_name>`)

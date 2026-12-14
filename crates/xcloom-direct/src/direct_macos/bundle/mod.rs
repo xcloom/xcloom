@@ -1,7 +1,32 @@
 //! App bundle assembly for the direct engine: resource staging, trusted shell script phases
 //! (with stamp/memo reuse), dSYM generation, and `.ipa` packing.
 
-use super::*;
+use super::cocoapods::{execute_native_cocoapods_script_phase, is_standard_cocoapods_script_phase};
+use super::extra_compilers::{
+    compile_coreml_models_to_cas, compile_intentdefinitions_to_cas, compile_scnassets_to_cas,
+    copy_compiled_outputs_into_bundle,
+};
+use super::keys::{
+    atomic_commit_file_to_cas, collect_dir_files_sorted, collect_dir_files_sorted_excluding,
+    DirectAlwaysRunScriptPhase, MacosDirectBuildOptions,
+};
+use super::link::BuiltDirectTarget;
+use super::non_app::DirTreeStatSig;
+use super::resources::{
+    compile_ibtool_to_cas, compile_mapc_to_cas, compile_metal_to_cas, compile_momc_to_cas,
+    compile_target_xcassets_actool_cached, compile_xcstrings_to_cas_entry, generate_dsym_cached,
+    materialize_actool_outputs, materialize_ibtool_cas, materialize_mapc_cas,
+    materialize_metal_cas, materialize_momc_cas, materialize_xcstrings_cas_entry,
+    resolve_asset_catalog_optimization, resolve_target_app_icon_name,
+    target_generates_swift_asset_symbol_extensions, target_generates_swift_asset_symbols,
+    ActoolRequest, DsymJob,
+};
+use super::spm_build::BuiltDirectSpmTarget;
+use super::toolchain::{probe_macos_direct_toolchain_with_cache, MacosDirectToolchain};
+use super::watch::BuiltWatchCompanion;
+use super::DirectBuildCtx;
+use crate::spm_graph::StatHashCache;
+use xcloom_core::cas_entry::PublishMeta;
 
 mod artifacts;
 mod git_state;
@@ -14,7 +39,6 @@ mod staging;
 mod tests;
 mod xcrun_shim;
 
-pub(crate) use crate::pbxproj_build::resolve_appex_embed_subdir_for_platform;
 pub(super) use artifacts::{
     dsym_job_for_dynamic_spm_framework, generate_app_dsyms, pack_optional_app_ipa,
 };
@@ -34,8 +58,8 @@ pub(crate) use staging::{appex_embed_subdir, appex_embed_subdir_for_platform};
 pub(super) use staging::{
     bundle_resource_outputs_present, compute_bundle_resources_digest,
     compute_bundle_resources_digest_with_stat_cache, ensure_tree_owner_writable, load_bundle_state,
-    populate_direct_bundle_resources, save_bundle_state, target_asset_catalogs,
-    BundleIncrementalState, TwoLayerBuildState,
+    populate_direct_bundle_resources, save_bundle_state, stage_spm_resource_bundles_into_dir,
+    target_asset_catalogs, BundleIncrementalState, TwoLayerBuildState,
 };
 
 // Cross-submodule helpers shared with sibling modules via `use super::*;`.

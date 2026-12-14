@@ -2,10 +2,16 @@
 //! exception sets, folder walking, and per-target member collection.
 
 use super::build_phases::{
-    parse_pbx_asset_tags_value, record_pbx_resource_asset_tags, TargetPhaseInputs,
+    classify_copy_files_destination, parse_pbx_asset_tags_value, record_pbx_resource_asset_tags,
+    CopyFilesEmbedDestination, TargetPhaseInputs,
 };
 use super::target::{ProjectIndex, TargetRef};
-use super::*;
+use super::{
+    classify_build_file, display_rel, ensure_bundle_resource_confined_to_source_root,
+    ensure_path_confined_to_source_root, resolve_pbx_node_path, split_shell_words,
+    validate_compiler_flags, BuildFileKind, FileIssues, FilePhase, PbxCopyFile, PbxValueRef,
+    TargetFiles,
+};
 use crate::unsupported::UnsupportedInput;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,12 +142,11 @@ fn collect_non_empty_exception_dict_keys(
     };
     for (raw_rel, val) in dict {
         if pbx_exception_entry_is_non_empty(val) {
-            let label = raw_rel.trim().to_string();
-            let entry = if label.is_empty() {
-                "<empty>".to_string()
-            } else {
-                label
-            };
+            let entry = match raw_rel.trim() {
+                "" => "<empty>",
+                s => s,
+            }
+            .to_string();
             if !entries_out.contains(&entry) {
                 entries_out.push(entry);
             }
@@ -231,40 +236,26 @@ fn parse_sync_exception_set_metadata(
         &mut meta.attributes_entries,
         &mut meta.invalid_attributes_field,
     );
-    if let Some(pub_hdrs) = eobj.get_array("publicHeaders") {
-        for hv in pub_hdrs {
-            if let Some(raw_rel) = hv.as_str() {
-                let trimmed = raw_rel.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let hdr_p = sync_dir.join(trimmed);
-                ensure_path_confined_to_source_root(
-                    &hdr_p,
-                    confine_root,
-                    "PBXFileSystemSynchronizedBuildFileExceptionSet publicHeaders",
-                )?;
-                if !inputs.public_headers.contains(&hdr_p) {
-                    inputs.public_headers.push(hdr_p);
-                }
-            }
-        }
-    }
-    if let Some(priv_hdrs) = eobj.get_array("privateHeaders") {
-        for hv in priv_hdrs {
-            if let Some(raw_rel) = hv.as_str() {
-                let trimmed = raw_rel.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let hdr_p = sync_dir.join(trimmed);
-                ensure_path_confined_to_source_root(
-                    &hdr_p,
-                    confine_root,
-                    "PBXFileSystemSynchronizedBuildFileExceptionSet privateHeaders",
-                )?;
-                if !inputs.private_headers.contains(&hdr_p) {
-                    inputs.private_headers.push(hdr_p);
+    for (field, label, dst) in [
+        (
+            "publicHeaders",
+            "PBXFileSystemSynchronizedBuildFileExceptionSet publicHeaders",
+            &mut inputs.public_headers,
+        ),
+        (
+            "privateHeaders",
+            "PBXFileSystemSynchronizedBuildFileExceptionSet privateHeaders",
+            &mut inputs.private_headers,
+        ),
+    ] {
+        if let Some(hdrs) = eobj.get_array(field) {
+            for hv in hdrs {
+                if let Some(trimmed) = hv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let hdr_p = sync_dir.join(trimmed);
+                    ensure_path_confined_to_source_root(&hdr_p, confine_root, label)?;
+                    if !dst.contains(&hdr_p) {
+                        dst.push(hdr_p);
+                    }
                 }
             }
         }
@@ -337,52 +328,31 @@ fn emit_sync_exception_unsupported_inputs(
             .with_path(dir),
         );
     }
-    if meta.invalid_platform_filters_field {
-        unsupported_inputs.push(
-            UnsupportedInput::new(
-                "synchronized-group-exception",
-                Some(target_name),
-                format!(
-                    "synchronized folder '{rel_dir}' has non-dictionary platformFiltersByRelativePath (<invalid>)"
-                ),
+    for (field, invalid, entries) in [
+        (
+            "platformFiltersByRelativePath",
+            meta.invalid_platform_filters_field,
+            &meta.platform_filters_entries,
+        ),
+        (
+            "attributesByRelativePath",
+            meta.invalid_attributes_field,
+            &meta.attributes_entries,
+        ),
+    ] {
+        let msg = if invalid {
+            format!("synchronized folder '{rel_dir}' has non-dictionary {field} (<invalid>)")
+        } else if !entries.is_empty() {
+            format!(
+                "synchronized folder '{rel_dir}' sets {field} ({})",
+                entries.join(", ")
             )
-            .with_path(dir),
-        );
-    } else if !meta.platform_filters_entries.is_empty() {
+        } else {
+            continue;
+        };
         unsupported_inputs.push(
-            UnsupportedInput::new(
-                "synchronized-group-exception",
-                Some(target_name),
-                format!(
-                    "synchronized folder '{rel_dir}' sets platformFiltersByRelativePath ({})",
-                    meta.platform_filters_entries.join(", ")
-                ),
-            )
-            .with_path(dir),
-        );
-    }
-    if meta.invalid_attributes_field {
-        unsupported_inputs.push(
-            UnsupportedInput::new(
-                "synchronized-group-exception",
-                Some(target_name),
-                format!(
-                    "synchronized folder '{rel_dir}' has non-dictionary attributesByRelativePath (<invalid>)"
-                ),
-            )
-            .with_path(dir),
-        );
-    } else if !meta.attributes_entries.is_empty() {
-        unsupported_inputs.push(
-            UnsupportedInput::new(
-                "synchronized-group-exception",
-                Some(target_name),
-                format!(
-                    "synchronized folder '{rel_dir}' sets attributesByRelativePath ({})",
-                    meta.attributes_entries.join(", ")
-                ),
-            )
-            .with_path(dir),
+            UnsupportedInput::new("synchronized-group-exception", Some(target_name), msg)
+                .with_path(dir),
         );
     }
 }
@@ -582,21 +552,27 @@ fn collect_synchronized_entry(
         }
         if !fname.ends_with(".bundle") {
             // Xcode 16+ synchronized root groups do not descend into `.docc` documentation
-            // catalogs or nested local SwiftPM package directories containing `Package.swift`
-            // (resolved separately via `discover_local_spm_packages_in_sync_root`). Verified on
-            // Xcode 27.2: only `Package.swift` triggers package pruning (not
+            // catalogs (omitted completely) or nested local SwiftPM package directories containing
+            // `Package.swift` (resolved separately via `discover_local_spm_packages_in_sync_root`).
+            // Verified on Xcode 27.2: `.docc` catalogs are omitted from the target, whereas a
+            // nested directory containing `Package.swift` is NOT descended for `.swift` sources
+            // and is instead copied as an opaque folder resource (`CpResource` -> `BundleFile`),
+            // matching `.bundle` directories. Only `Package.swift` triggers this behavior (not
             // `Package@swift-*.swift` alone), while an explicit file-level inverse
             // `membershipExceptions` entry pointing inside a package directory still passes
             // through because `p.is_dir()` is false for files.
-            if fname.ends_with(".docc") || p.join("Package.swift").is_file() {
+            if fname.ends_with(".docc") {
                 return Ok(());
             }
-            let mut entries: Vec<PathBuf> = fs::read_dir(p)?.flatten().map(|e| e.path()).collect();
-            entries.sort();
-            for e in entries {
-                collect_synchronized_entry(&e, folder, files, issues, matched_asset_tag_keys)?;
+            if !p.join("Package.swift").is_file() {
+                let mut entries: Vec<PathBuf> =
+                    fs::read_dir(p)?.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for e in entries {
+                    collect_synchronized_entry(&e, folder, files, issues, matched_asset_tag_keys)?;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
     }
     let compiler_flags = rel_opt
@@ -714,6 +690,24 @@ pub fn collect_synchronized_folder(
 ) -> Result<()> {
     let mut matched = BTreeSet::new();
     collect_synchronized_folder_tracking(folder, files, issues, &mut matched)
+}
+
+/// Resolve and confine every existing `membershipExceptions` relative path under `dir`.
+fn resolve_confined_membership_entries(
+    dir: &Path,
+    confine_root: &Path,
+    membership_rels: &BTreeSet<String>,
+    label: &str,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::with_capacity(membership_rels.len());
+    for norm_rel in membership_rels {
+        let entry_path = dir.join(norm_rel);
+        ensure_path_confined_to_source_root(&entry_path, confine_root, label)?;
+        if entry_path.exists() {
+            out.push((norm_rel.clone(), entry_path));
+        }
+    }
+    Ok(out)
 }
 
 impl ProjectIndex<'_> {
@@ -856,16 +850,13 @@ impl ProjectIndex<'_> {
                     target_name: name,
                     source_root,
                 };
-                for norm_rel in &meta.membership_rels {
-                    let entry_path = dir.join(norm_rel);
-                    ensure_path_confined_to_source_root(
-                        &entry_path,
-                        confine_root,
-                        "PBXFileSystemSynchronizedBuildFileExceptionSet membershipExceptions",
-                    )?;
-                    if !entry_path.exists() {
-                        continue;
-                    }
+                let resolved_entries = resolve_confined_membership_entries(
+                    dir,
+                    confine_root,
+                    &meta.membership_rels,
+                    "PBXFileSystemSynchronizedBuildFileExceptionSet membershipExceptions",
+                )?;
+                for (_norm_rel, entry_path) in resolved_entries {
                     collect_synchronized_entry(
                         &entry_path,
                         &folder,
@@ -883,6 +874,278 @@ impl ProjectIndex<'_> {
                         &mut sync_issues,
                         &mut matched_asset_tag_keys,
                     )?;
+                }
+                emit_sync_exception_unsupported_inputs(
+                    &meta,
+                    &matched_asset_tag_keys,
+                    false,
+                    dir,
+                    name,
+                    source_root,
+                    unsupported_inputs,
+                );
+            }
+        }
+        self.collect_sync_build_phase_membership_exceptions(
+            target,
+            sync_skip_files,
+            inputs,
+            unsupported_inputs,
+        )?;
+        Ok(())
+    }
+
+    /// Resolve Xcode 16+ `PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet` entries:
+    /// references a target's specific `buildPhase` (`PBXResourcesBuildPhase`, `PBXSourcesBuildPhase`,
+    /// `PBXHeadersBuildPhase`, `PBXCopyFilesBuildPhase`, `PBXFrameworksBuildPhase`) and explicitly
+    /// includes its `membershipExceptions` into that phase.
+    fn collect_sync_build_phase_membership_exceptions(
+        &self,
+        target: &TargetRef<'_>,
+        sync_skip_files: SyncSkipFiles<'_>,
+        inputs: &mut TargetPhaseInputs,
+        unsupported_inputs: &mut Vec<UnsupportedInput>,
+    ) -> Result<()> {
+        let Self {
+            objects,
+            source_root,
+            confine_root,
+            platform,
+            sync_phase_exceptions_by_phase,
+            ..
+        } = *self;
+        let TargetRef {
+            obj: tobj, name, ..
+        } = *target;
+        let Some(phase_ids) = tobj.get_array("buildPhases") else {
+            return Ok(());
+        };
+        let empty_excluded: BTreeSet<String> = BTreeSet::new();
+        const EXC_LABEL: &str =
+            "PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet membershipExceptions";
+        for pv in phase_ids {
+            let Some(phase_id) = pv.as_str() else {
+                continue;
+            };
+            let Some(phase_excs) = sync_phase_exceptions_by_phase.get(phase_id) else {
+                continue;
+            };
+            let Some(pobj) = objects.get(phase_id) else {
+                continue;
+            };
+            let phase_isa = pobj.get_str("isa").unwrap_or("");
+            for (_sid, dir, eobj) in phase_excs {
+                ensure_path_confined_to_source_root(
+                    dir,
+                    confine_root,
+                    "fileSystemSynchronizedGroups directory",
+                )?;
+                let mut meta = SyncExceptionMeta::default();
+                parse_sync_exception_set_metadata(eobj, dir, confine_root, &mut meta, inputs)?;
+                let mut matched_asset_tag_keys = BTreeSet::new();
+                let folder = SyncFolder {
+                    root: dir,
+                    excluded_rels: &empty_excluded,
+                    excluded_localized: &empty_excluded,
+                    compiler_flags: &meta.extra_compiler_flags,
+                    asset_tags: &meta.asset_tags_by_rel,
+                    skip_files: sync_skip_files,
+                };
+                let mut sync_issues = FileIssues {
+                    unsupported: unsupported_inputs,
+                    target_name: name,
+                    source_root,
+                };
+                let resolve_entries = || {
+                    resolve_confined_membership_entries(
+                        dir,
+                        confine_root,
+                        &meta.membership_rels,
+                        EXC_LABEL,
+                    )
+                };
+                match phase_isa {
+                    "PBXResourcesBuildPhase" => {
+                        for (norm_rel, entry_path) in resolve_entries()? {
+                            inputs.files.add_path(
+                                &entry_path,
+                                None,
+                                FilePhase::Resources,
+                                Vec::new(),
+                                &mut sync_issues,
+                            );
+                            let tags = lookup_sync_asset_tags(
+                                &norm_rel,
+                                &meta.asset_tags_by_rel,
+                                &mut matched_asset_tag_keys,
+                            );
+                            record_pbx_resource_asset_tags(
+                                &tags,
+                                &entry_path,
+                                &inputs.files,
+                                name,
+                                source_root,
+                                sync_issues.unsupported,
+                            );
+                        }
+                        for loc_key in &meta.localized_membership_keys {
+                            collect_inverse_localized_sync_membership(
+                                loc_key,
+                                &folder,
+                                confine_root,
+                                &mut inputs.files,
+                                &mut sync_issues,
+                                &mut matched_asset_tag_keys,
+                            )?;
+                        }
+                    }
+                    "PBXSourcesBuildPhase" => {
+                        for (norm_rel, entry_path) in resolve_entries()? {
+                            let compiler_flags = meta
+                                .extra_compiler_flags
+                                .get(&norm_rel)
+                                .cloned()
+                                .unwrap_or_default();
+                            inputs.files.add_path(
+                                &entry_path,
+                                None,
+                                FilePhase::Sources,
+                                compiler_flags,
+                                &mut sync_issues,
+                            );
+                        }
+                    }
+                    "PBXHeadersBuildPhase" => {
+                        for (_norm_rel, entry_path) in resolve_entries()? {
+                            if !inputs.project_headers.contains(&entry_path) {
+                                inputs.project_headers.push(entry_path.clone());
+                            }
+                            if let Some(parent) = entry_path.parent() {
+                                inputs.files.header_dirs.insert(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    "PBXCopyFilesBuildPhase" => {
+                        let dst_spec_res =
+                            CopyFilesEmbedDestination::resolve_phase_dst_subfolder_spec(pobj);
+                        let dst_path = pobj.get_str("dstPath").unwrap_or("");
+                        let copy_dest = dst_spec_res
+                            .as_deref()
+                            .ok()
+                            .and_then(|s| classify_copy_files_destination(s, dst_path, platform));
+                        for (_norm_rel, entry_path) in resolve_entries()? {
+                            let is_xcframework = entry_path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("xcframework"));
+                            if is_xcframework {
+                                if dst_spec_res.is_ok()
+                                    && copy_dest == Some(CopyFilesEmbedDestination::Frameworks)
+                                {
+                                    if !inputs.xcframeworks.contains(&entry_path) {
+                                        inputs.xcframeworks.push(entry_path.clone());
+                                    }
+                                    if !inputs.embedded_xcframeworks.contains(&entry_path) {
+                                        inputs.embedded_xcframeworks.push(entry_path.clone());
+                                    }
+                                } else {
+                                    let spec_desc = match &dst_spec_res {
+                                        Ok(spec) => format!("dstSubfolderSpec={spec}"),
+                                        Err(detail) => detail.clone(),
+                                    };
+                                    sync_issues.unsupported.push(
+                                        UnsupportedInput::new(
+                                            "copy-files",
+                                            Some(name),
+                                            format!(
+                                                "synchronized .xcframework '{}' copied to unsupported destination ({spec_desc}, dstPath='{dst_path}')",
+                                                display_rel(&entry_path, source_root)
+                                            ),
+                                        )
+                                        .with_path(&entry_path),
+                                    );
+                                }
+                                continue;
+                            }
+                            let item = dst_spec_res.as_deref().ok().and_then(|dst_spec| {
+                                PbxCopyFile::new(
+                                    entry_path.clone(),
+                                    dst_spec,
+                                    dst_path,
+                                    platform,
+                                    &[],
+                                )
+                            });
+                            if let Some(item) = item {
+                                ensure_bundle_resource_confined_to_source_root(
+                                    &entry_path,
+                                    confine_root,
+                                    EXC_LABEL,
+                                )?;
+                                if !inputs.copy_files.contains(&item) {
+                                    inputs.copy_files.push(item);
+                                }
+                            } else {
+                                sync_issues.unsupported.push(
+                                    UnsupportedInput::new(
+                                        "copy-files",
+                                        Some(name),
+                                        format!(
+                                            "synchronized file '{}' copied to unsupported destination dstPath='{dst_path}'",
+                                            display_rel(&entry_path, source_root)
+                                        ),
+                                    )
+                                    .with_path(&entry_path),
+                                );
+                            }
+                        }
+                    }
+                    "PBXFrameworksBuildPhase" => {
+                        for (_norm_rel, entry_path) in resolve_entries()? {
+                            let ext = entry_path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            if ext.eq_ignore_ascii_case("xcframework") {
+                                if !inputs.xcframeworks.contains(&entry_path) {
+                                    inputs.xcframeworks.push(entry_path);
+                                }
+                            } else {
+                                // Every path in a synchronized root group is a local repository
+                                // artifact under `source_root`, never an SDK system library.
+                                // Never misclassify local `.framework`/`.a`/`.dylib`/`.tbd` files
+                                // into `system_frameworks`/`system_libraries` without `-F`/`-L`
+                                // search paths and embedding — fail closed to `xcodebuild`.
+                                sync_issues.unsupported.push(
+                                    UnsupportedInput::new(
+                                        "synchronized-group-exception",
+                                        Some(name),
+                                        format!(
+                                            "synchronized local binary '{}' in PBXFrameworksBuildPhase is not supported directly (only .xcframework is supported)",
+                                            display_rel(&entry_path, source_root)
+                                        ),
+                                    )
+                                    .with_path(&entry_path),
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        if !meta.membership_rels.is_empty()
+                            || !meta.localized_membership_keys.is_empty()
+                        {
+                            sync_issues.unsupported.push(
+                                UnsupportedInput::new(
+                                    "synchronized-group-exception",
+                                    Some(name),
+                                    format!(
+                                        "PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet targets unsupported buildPhase '{other}'"
+                                    ),
+                                )
+                                .with_path(dir),
+                            );
+                        }
+                    }
                 }
                 emit_sync_exception_unsupported_inputs(
                     &meta,

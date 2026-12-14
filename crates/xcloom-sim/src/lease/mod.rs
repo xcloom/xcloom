@@ -16,22 +16,42 @@ mod sys;
 #[path = "sys_stub.rs"]
 mod sys;
 
+mod admission;
+mod boot_gate;
+mod budget;
 mod guard;
 mod handover;
 mod helper_cli;
+mod host;
 mod pool;
 #[cfg(test)]
 mod pool_safety_tests;
+mod reaper;
+mod record;
+mod select;
 mod store;
 mod token;
 #[cfg(test)]
 mod unify_tests;
 
 pub use crate::udid::validate_lease_udid;
+pub use admission::*;
+pub use boot_gate::*;
+pub use budget::*;
 pub use guard::*;
 pub use handover::*;
 pub use helper_cli::*;
+pub use host::*;
 pub use pool::*;
+pub use reaper::*;
+#[cfg(test)]
+pub(crate) use reaper::{
+    boot_tokens_match, build_shell_watchdog_command, decide_boot_token_shutdown,
+    decide_unavailable_token_record_action, has_daemon_monitored_leases,
+    run_reap_daemon_in_dir_with, BootTokenShutdownDecision, UnavailableTokenRecordAction,
+};
+pub use record::*;
+pub use select::*;
 pub use store::{
     lease_dir, list_active_leases, list_lease_views, list_lease_views_in_dir, list_leases_in_dir,
     read_lease_for_udid, read_lease_for_udid_in_dir, write_lease_atomic, SimLeaseFileLock,
@@ -502,6 +522,33 @@ pub(crate) fn restore_device_state_bounded(udid: &str, timeout: Duration) {
     }
 }
 
+pub(crate) fn query_device_state_probe_with_override(
+    udid: &str,
+    state_probe_bin: Option<&Path>,
+) -> DeviceStateProbe {
+    if let Some(bin) = state_probe_bin {
+        let Ok(out) = Command::new(bin).arg(udid).output() else {
+            return DeviceStateProbe::Unknown;
+        };
+        if !out.status.success() {
+            return DeviceStateProbe::Unknown;
+        }
+        let Some(line) = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+        else {
+            return DeviceStateProbe::Unknown;
+        };
+        if line.eq_ignore_ascii_case("absent") || line.eq_ignore_ascii_case("not_found") {
+            return DeviceStateProbe::Absent;
+        }
+        return DeviceStateProbe::State(line);
+    }
+    reaper::query_sim_device_state_probe(udid)
+}
+
 pub(crate) fn query_device_state_with_override(
     udid: &str,
     state_probe_bin: Option<&Path>,
@@ -534,122 +581,5 @@ pub(crate) fn query_boot_instance_info_with_override(
 }
 
 #[cfg(test)]
-mod owner_walk_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    fn sv(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[test]
-    fn classifies_ephemeral_command_subshells_accurately() {
-        assert!(is_ephemeral_command_subshell_argv(&sv(&[
-            "/bin/sh",
-            "-c",
-            "xcloom sim lease"
-        ])));
-        assert!(is_ephemeral_command_subshell_argv(&sv(&[
-            "/bin/zsh",
-            "-lc",
-            "xcloom sim lease"
-        ])));
-        assert!(is_ephemeral_command_subshell_argv(&sv(&[
-            "bash",
-            "-euo",
-            "pipefail",
-            "-c",
-            "xcloom sim lease"
-        ])));
-        assert!(is_ephemeral_command_subshell_argv(&sv(&[
-            "fish",
-            "--command",
-            "xcloom sim lease"
-        ])));
-        assert!(is_ephemeral_command_subshell_argv(&sv(&[
-            "-zsh",
-            "-ic",
-            "xcloom sim lease"
-        ])));
-
-        // Interactive shells, scripts, and non-shell hosts must NOT be skipped.
-        assert!(!is_ephemeral_command_subshell_argv(&sv(&["-zsh"])));
-        assert!(!is_ephemeral_command_subshell_argv(&sv(&[
-            "/bin/bash",
-            "-l"
-        ])));
-        assert!(!is_ephemeral_command_subshell_argv(&sv(&[
-            "/bin/bash",
-            "deploy.sh",
-            "-c",
-            "Release"
-        ])));
-        assert!(!is_ephemeral_command_subshell_argv(&sv(&[
-            "/usr/local/bin/node",
-            "-c",
-            "index.js"
-        ])));
-        assert!(!is_ephemeral_command_subshell_argv(&sv(&[
-            "cargo", "test", "-c"
-        ])));
-    }
-
-    #[test]
-    fn walks_past_chained_ephemeral_subshells_to_agent_ancestor() {
-        let parents: BTreeMap<u32, u32> = BTreeMap::from([(300, 200), (200, 100), (100, 1)]);
-        let argvs: BTreeMap<u32, Vec<String>> = BTreeMap::from([
-            (300, sv(&["/bin/sh", "-c", "zsh -lc 'xcloom sim lease'"])),
-            (200, sv(&["/bin/zsh", "-lc", "xcloom sim lease"])),
-            (
-                100,
-                sv(&["/usr/local/bin/claude-agent", "--session", "abc"]),
-            ),
-        ]);
-        let resolved = resolve_default_lease_owner_with(
-            300,
-            |p| parents.get(&p).copied(),
-            |p| argvs.contains_key(&p),
-            |p| argvs.get(&p).cloned(),
-        );
-        assert_eq!(resolved.owner_pid, Some(100));
-        assert_eq!(resolved.skipped_ephemeral_shells, vec![300, 200]);
-        assert!(resolved.warning.is_none());
-    }
-
-    #[test]
-    fn falls_back_with_ttl_only_warning_when_no_long_lived_ancestor_exists() {
-        let parents: BTreeMap<u32, u32> = BTreeMap::from([(300, 200), (200, 1)]);
-        let argvs: BTreeMap<u32, Vec<String>> = BTreeMap::from([
-            (300, sv(&["/bin/sh", "-c", "xcloom sim lease"])),
-            (200, sv(&["/bin/zsh", "-c", "sh -c ..."])),
-        ]);
-        let resolved = resolve_default_lease_owner_with(
-            300,
-            |p| parents.get(&p).copied(),
-            |p| argvs.contains_key(&p),
-            |p| argvs.get(&p).cloned(),
-        );
-        assert_eq!(resolved.owner_pid, None);
-        assert_eq!(resolved.skipped_ephemeral_shells, vec![300, 200]);
-        let warn = resolved.warning.expect("should suggest --ttl-only");
-        assert!(warn.contains("--ttl-only"), "unexpected warning: {warn}");
-    }
-
-    #[test]
-    fn parses_macos_procargs2_buffer_layout() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&3i32.to_ne_bytes());
-        buf.extend_from_slice(b"/bin/zsh\0\0\0");
-        buf.extend_from_slice(b"zsh\0-lc\0xcloom sim lease\0PATH=/usr/bin\0");
-        let parsed = parse_macos_procargs2(&buf).unwrap();
-        assert_eq!(parsed, sv(&["zsh", "-lc", "xcloom sim lease"]));
-        assert!(is_ephemeral_command_subshell_argv(&parsed));
-    }
-
-    #[test]
-    fn probes_real_current_process_argv() {
-        let argv = process_argv_of(std::process::id()).expect("should read own argv");
-        assert!(!argv.is_empty());
-        assert!(!is_ephemeral_command_subshell_argv(&argv));
-    }
-}
+#[path = "tests.rs"]
+mod owner_walk_tests;

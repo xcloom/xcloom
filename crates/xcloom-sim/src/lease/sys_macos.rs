@@ -134,13 +134,10 @@ pub(crate) fn run_platform_simctl_shutdown(
     shutdown_override_bin: Option<&Path>,
     timeout: Duration,
 ) -> Result<()> {
-    let mut cmd = match shutdown_override_bin {
-        Some(bin) => Command::new(bin),
-        None => Command::new(crate::boot::XCRUN),
+    let Some(bin) = shutdown_override_bin else {
+        return crate::boot::shutdown_simulator_bounded(udid, timeout);
     };
-    if shutdown_override_bin.is_none() {
-        cmd.args(["simctl", "shutdown"]);
-    }
+    let mut cmd = Command::new(bin);
     cmd.arg(udid);
     let out = crate::boot::output_with_timeout(cmd, timeout)
         .with_context(|| format!("shutting down simulator {udid}"))?;

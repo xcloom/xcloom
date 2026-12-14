@@ -1705,6 +1705,13 @@ pub fn enforce_repo_policy_with_mode(
             let is_xcodegen_yml = name_low == "project.yml" || name_low == "project.yaml";
             if is_spm_manifest {
                 spm_manifests.push(path);
+            } else if name_low == "project.xcproj" {
+                // Both restricted policies require path confinement. The PBX
+                // inspector cannot check references in the JSON schema.
+                bail!(
+                    "cannot inspect project.xcproj in '{}' {policy_context}: JSON project path confinement is unsupported",
+                    path.display()
+                );
             } else if name_low.ends_with(".pbxproj") {
                 if let Some(proj_dir) = path.parent().and_then(|p| p.parent()) {
                     push_unique_dir(&mut candidate_dirs, proj_dir.to_path_buf());

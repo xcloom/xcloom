@@ -1,5 +1,12 @@
 use super::plan::extract_required_swift_imports_for_platform;
 use super::*;
+use crate::direct_macos::action_plan::{
+    build_link_flags_and_key_flags_pure, LinkFlagsSpec, ToolchainFacts,
+};
+use crate::direct_macos::keys::CasCounters;
+#[cfg(feature = "oracle-tests")]
+use crate::direct_macos::toolchain::probe_macos_direct_toolchain;
+use crate::direct_macos::toolchain::LlvmLtoMode;
 use crate::pbxproj_build::PbxSwiftPackageProductDep;
 
 fn bare_pbx_target(id: &str, product_type: &str) -> ResolvedPbxTarget {
@@ -841,6 +848,9 @@ fn implicit_sibling_edges_stay_compile_only_for_linking_force_load_and_artifact_
         dynamic_framework_bundle: None,
         dynamic_framework_product_name: None,
         dynamic_framework_digest: None,
+        dynamic_framework_transitive_only: false,
+        dynamic_framework_is_promoted: false,
+        compile_framework_dir: None,
     };
 
     let mut graph = FullSpmGraph::default();
@@ -995,6 +1005,7 @@ fn implicit_sibling_edges_stay_compile_only_for_linking_force_load_and_artifact_
                 linker_frameworks: b.linker_frameworks.clone(),
                 linker_libraries: b.linker_libraries.clone(),
                 has_cxx: b.has_cxx,
+                compile_framework_dir: None,
             },
         );
     }
@@ -1552,9 +1563,11 @@ fn resolve_direct_spm_artifacts_diamond_both_orders_consumer_twins_and_static_xc
 
     let mut dynamic_frameworks = BTreeMap::new();
     dynamic_frameworks.insert(
-        ("pkg".into(), "DynFw".into()),
+        crate::spm_graph::DynamicSpmUnitKey::Product("pkg".into(), "DynFw".into()),
         BuiltDynamicSpmFramework {
             product_name: "DynFw".into(),
+            framework_name: "DynFw".into(),
+            is_promoted: false,
             bundle_dir: PathBuf::from("/tmp/PackageFrameworks/DynFw.framework"),
             digest: [0x22; 32],
             member_keys: vec!["pkg::D".into()],
@@ -1563,18 +1576,20 @@ fn resolve_direct_spm_artifacts_diamond_both_orders_consumer_twins_and_static_xc
                 "pkg::C".into(),
                 "pkg::OnlyBehindDyn".into(),
             ],
-            dep_dynamic_prods: Vec::new(),
+            dep_dynamic_units: Vec::new(),
         },
     );
     dynamic_frameworks.insert(
-        ("pkg".into(), "TwinDynamic".into()),
+        crate::spm_graph::DynamicSpmUnitKey::Product("pkg".into(), "TwinDynamic".into()),
         BuiltDynamicSpmFramework {
             product_name: "TwinDynamic".into(),
+            framework_name: "TwinDynamic".into(),
+            is_promoted: false,
             bundle_dir: PathBuf::from("/tmp/PackageFrameworks/TwinDynamic.framework"),
             digest: [0x33; 32],
             member_keys: vec!["pkg::Twin".into()],
             included_static_keys: Vec::new(),
-            dep_dynamic_prods: Vec::new(),
+            dep_dynamic_units: Vec::new(),
         },
     );
 
@@ -1760,47 +1775,58 @@ fn resolve_direct_spm_artifacts_diamond_both_orders_consumer_twins_and_static_xc
     }
     let mut sp_dyn = BTreeMap::new();
     sp_dyn.insert(
-        ("same".into(), "Core".into()),
+        crate::spm_graph::DynamicSpmUnitKey::Product("same".into(), "Core".into()),
         BuiltDynamicSpmFramework {
             product_name: "Core".into(),
+            framework_name: "Core".into(),
+            is_promoted: false,
             bundle_dir: PathBuf::from("/tmp/PackageFrameworks/Core.framework"),
             digest: [0x44; 32],
             member_keys: vec!["same::Core".into()],
             included_static_keys: Vec::new(),
-            dep_dynamic_prods: Vec::new(),
+            dep_dynamic_units: Vec::new(),
         },
     );
     sp_dyn.insert(
-        ("same".into(), "Feature".into()),
+        crate::spm_graph::DynamicSpmUnitKey::Product("same".into(), "Feature".into()),
         BuiltDynamicSpmFramework {
             product_name: "Feature".into(),
+            framework_name: "Feature".into(),
+            is_promoted: false,
             bundle_dir: PathBuf::from("/tmp/PackageFrameworks/Feature.framework"),
             digest: [0x55; 32],
             member_keys: vec!["same::Feature".into()],
             included_static_keys: vec!["same::Core".into()],
-            dep_dynamic_prods: Vec::new(),
+            dep_dynamic_units: Vec::new(),
         },
     );
     sp_dyn.insert(
-        ("other".into(), "CrossCore".into()),
+        crate::spm_graph::DynamicSpmUnitKey::Product("other".into(), "CrossCore".into()),
         BuiltDynamicSpmFramework {
             product_name: "CrossCore".into(),
+            framework_name: "CrossCore".into(),
+            is_promoted: false,
             bundle_dir: PathBuf::from("/tmp/PackageFrameworks/CrossCore.framework"),
             digest: [0x66; 32],
             member_keys: vec!["other::CrossCore".into()],
             included_static_keys: Vec::new(),
-            dep_dynamic_prods: Vec::new(),
+            dep_dynamic_units: Vec::new(),
         },
     );
     sp_dyn.insert(
-        ("cross".into(), "CrossFeature".into()),
+        crate::spm_graph::DynamicSpmUnitKey::Product("cross".into(), "CrossFeature".into()),
         BuiltDynamicSpmFramework {
             product_name: "CrossFeature".into(),
+            framework_name: "CrossFeature".into(),
+            is_promoted: false,
             bundle_dir: PathBuf::from("/tmp/PackageFrameworks/CrossFeature.framework"),
             digest: [0x77; 32],
             member_keys: vec!["cross::CrossFeature".into()],
             included_static_keys: Vec::new(),
-            dep_dynamic_prods: vec![("other".into(), "CrossCore".into())],
+            dep_dynamic_units: vec![crate::spm_graph::DynamicSpmUnitKey::Product(
+                "other".into(),
+                "CrossCore".into(),
+            )],
         },
     );
     let sp_compiled = CompiledSpmGraphOut {
@@ -1887,23 +1913,24 @@ fn resolve_direct_spm_artifacts_diamond_both_orders_consumer_twins_and_static_xc
 fn dynamic_fw_topo_sort_cycle_path_traversal_hot_ready_and_macos_fail_closed() {
     use super::dynamic_fw::{
         dynamic_spm_link_target, link_active_dynamic_spm_products, topo_sort_closures,
-        DynamicProdId, DynamicProductClosure,
+        DynamicProductClosure, DynamicSpmLinkTargetSpec,
     };
-    use crate::spm_graph::{SpmProductKind, SpmScopedProduct};
+    use crate::spm_graph::{DynamicSpmUnitKey, SpmProductKind, SpmScopedProduct};
     use crate::unsupported::DirectUnsupportedError;
 
-    let empty_closure = |deps: Vec<DynamicProdId>| DynamicProductClosure {
+    let empty_closure = |deps: Vec<DynamicSpmUnitKey>| DynamicProductClosure {
         static_archives: Vec::new(),
         target_keys: Vec::new(),
-        dep_dynamic_prods: deps,
+        dep_dynamic_units: deps,
         xcframeworks: Vec::new(),
         linker_frameworks: BTreeSet::new(),
         linker_libraries: BTreeSet::new(),
+        resource_bundles: Vec::new(),
     };
 
     // 1. Topo-sort DAG: A depends on B -> B must precede A.
-    let pid_a: DynamicProdId = ("pkg".into(), "A".into());
-    let pid_b: DynamicProdId = ("pkg".into(), "B".into());
+    let pid_a = DynamicSpmUnitKey::Product("pkg".into(), "A".into());
+    let pid_b = DynamicSpmUnitKey::Product("pkg".into(), "B".into());
     let dag = BTreeMap::from([
         (pid_a.clone(), empty_closure(vec![pid_b.clone()])),
         (pid_b.clone(), empty_closure(vec![])),
@@ -1929,16 +1956,19 @@ fn dynamic_fw_topo_sort_cycle_path_traversal_hot_ready_and_macos_fail_closed() {
     let tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
     let facts = ToolchainFacts::from_toolchain(&tc, [0x42; 32], None);
     let mk_flags = |dead_strip: bool, hot_ready: bool| {
-        let dyn_id: DynamicProdId = ("pkg".into(), "MyDyn".into());
-        let t = dynamic_spm_link_target(
-            &dyn_id,
-            "pkg.MyDyn",
-            "16.0",
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            dead_strip,
+        let empty_set = BTreeSet::new();
+        let t = dynamic_spm_link_target(&DynamicSpmLinkTargetSpec {
+            package_identity: "pkg",
+            framework_name: "MyDyn",
+            bundle_id: "pkg.MyDyn",
+            min_os: "16.0",
+            linker_frameworks: &empty_set,
+            linker_libraries: &empty_set,
+            dead_code_stripping: dead_strip,
             hot_ready,
-        );
+            has_swift: true,
+            emit_loader_path_rpath: true,
+        });
         build_link_flags_and_key_flags_pure(
             &LinkFlagsSpec {
                 target: &t,
@@ -2076,7 +2106,14 @@ fn dynamic_fw_topo_sort_cycle_path_traversal_hot_ready_and_macos_fail_closed() {
             host_plugin_flags: &[],
             phase2_origin: Some(Instant::now()),
         };
-        link_active_dynamic_spm_products(&graph, &spec, &ctx, &BTreeMap::new(), &built_targets)
+        link_active_dynamic_spm_products(
+            &graph,
+            &spec,
+            &ctx,
+            &BTreeMap::new(),
+            &built_targets,
+            &BTreeMap::new(),
+        )
     };
 
     let trav_err = run_with("../evil", ApplePlatform::IosSimulator)
@@ -2156,7 +2193,14 @@ fn dynamic_fw_topo_sort_cycle_path_traversal_hot_ready_and_macos_fail_closed() {
             host_plugin_flags: &[],
             phase2_origin: Some(Instant::now()),
         };
-        link_active_dynamic_spm_products(&graph, &spec, &ctx, &BTreeMap::new(), &built_targets)
+        link_active_dynamic_spm_products(
+            &graph,
+            &spec,
+            &ctx,
+            &BTreeMap::new(),
+            &built_targets,
+            &BTreeMap::new(),
+        )
     };
 
     // 5a. Duplicate dynamic product name `DupKit` across `pkg_a` and `pkg_b`.
@@ -2868,8 +2912,8 @@ fn spm_target_cache_key_includes_package_identity_and_transitive_static_closure_
     use crate::direct_macos::spm_target::{compute_spm_target_cache_key, SpmTargetKeyInputs};
     use crate::pbxproj_build::{PbxSwiftPackageProductDep, ResolvedPbxTarget};
     use crate::spm_graph::{
-        detect_same_process_duplicate_static_spm_product, FullSpmGraph, ResolvedSpmTarget,
-        SpmProductKind, SpmScopedProduct, SpmTargetType, StatHashCache,
+        plan_spm_dynamic_promotions, DynamicSpmUnitKey, FullSpmGraph, ResolvedSpmTarget,
+        SpmProductKind, SpmPromotionPlan, SpmScopedProduct, SpmTargetType, StatHashCache,
     };
 
     // 1. `compute_spm_target_cache_key` must change when `package_identity` changes (even with
@@ -3008,34 +3052,52 @@ fn spm_target_cache_key_includes_package_identity_and_transitive_static_closure_
         }],
         ..Default::default()
     };
-    let dup = detect_same_process_duplicate_static_spm_product(&[&kit_pbx, &app_pbx], |req| {
-        super::collect_static_target_closure_from_graph(&g, req)
-    })
-    .expect("App->Extra->Core + Kit->Core must be caught in FullSpmGraph");
-    assert!(
-        dup.contains("sharedpkg::Core") && dup.contains("DemoApp") && dup.contains("Kit"),
-        "unexpected duplicate message: {dup}"
+    // 2a. Automatic diamond (`App -> Extra -> Core` + `Kit -> Core`) promotes internal module
+    //     `sharedpkg::Core` cleanly (`Core.framework`), matching Xcode 27.2 Probe 11.
+    let SpmPromotionPlan::Planned { promoted } =
+        plan_spm_dynamic_promotions(&g, &[&kit_pbx, &app_pbx], Some(ApplePlatform::IosSimulator))
+    else {
+        panic!("automatic App->Extra->Core + Kit->Core must promote sharedpkg::Core");
+    };
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(
+        promoted[&DynamicSpmUnitKey::Module("sharedpkg::Core".into())].framework_name,
+        "Core"
     );
 
-    // Turning `Extra` into `.dynamic` while `Core` stays static STILL duplicates `Core` between
-    // `Extra.framework` and `Kit` (and between `Extra.framework` and `DemoApp` if App links both).
+    // 2b. Turning `Extra` into explicit `.dynamic` while `Core` stays `.automatic` STILL promotes
+    //     `sharedpkg::Core` cleanly so `Extra.framework` and `Kit` share one `Core.framework`.
     g.scoped_products
         .get_mut(&("sharedpkg".into(), "Extra".into()))
         .unwrap()
         .kind = SpmProductKind::Dynamic;
-    let dyn_dup = detect_same_process_duplicate_static_spm_product(&[&kit_pbx, &app_pbx], |req| {
-        super::collect_static_target_closure_from_graph(&g, req)
-    })
-    .expect("dynamic Extra absorbing static Core + Kit->Core must be caught in FullSpmGraph");
-    assert!(
-        dyn_dup.contains("sharedpkg::Core")
-            && dyn_dup.contains("Extra.framework")
-            && dyn_dup.contains("Kit"),
-        "unexpected dynamic-product duplicate message: {dyn_dup}"
-    );
+    let SpmPromotionPlan::Planned { promoted: dyn_prom } =
+        plan_spm_dynamic_promotions(&g, &[&kit_pbx, &app_pbx], Some(ApplePlatform::IosSimulator))
+    else {
+        panic!("dynamic Extra + automatic Kit->Core must promote sharedpkg::Core");
+    };
+    assert!(dyn_prom.contains_key(&DynamicSpmUnitKey::Module("sharedpkg::Core".into())));
 
-    // Turning `Core` into an explicit dynamic product stops static propagation across that boundary
-    // so both `Extra.framework` and `Kit` share the single `Core.framework` image cleanly.
+    // 2c. Turning `Core` into explicit `type: .static` MUST fail closed (matching Xcode rc=65).
+    g.scoped_products
+        .get_mut(&("sharedpkg".into(), "Core".into()))
+        .unwrap()
+        .kind = SpmProductKind::Static;
+    match plan_spm_dynamic_promotions(&g, &[&kit_pbx, &app_pbx], Some(ApplePlatform::IosSimulator))
+    {
+        SpmPromotionPlan::Unsupported(msg) => {
+            assert!(
+                msg.contains("sharedpkg::Core")
+                    && msg.contains("Extra.framework")
+                    && msg.contains("Kit"),
+                "unexpected explicit static duplicate message: {msg}"
+            );
+        }
+        other => panic!("explicit .static Core diamond must fail closed, got {other:?}"),
+    }
+
+    // 2d. Turning `Core` into explicit `.dynamic` stops static propagation across that boundary
+    //     with zero extra promotions needed.
     g.scoped_products
         .get_mut(&("sharedpkg".into(), "Core".into()))
         .unwrap()
@@ -3045,10 +3107,872 @@ fn spm_target_cache_key_includes_package_identity_and_transitive_static_closure_
         vec![("sharedpkg".into(), "Core".into())],
     );
     assert_eq!(
-        detect_same_process_duplicate_static_spm_product(&[&kit_pbx, &app_pbx], |req| {
-            super::collect_static_target_closure_from_graph(&g, req)
-        }),
+        plan_spm_dynamic_promotions(&g, &[&kit_pbx, &app_pbx], Some(ApplePlatform::IosSimulator)),
+        SpmPromotionPlan::Planned {
+            promoted: BTreeMap::new(),
+        },
+        "explicit dynamic Core boundary must not trigger promotions or fallback"
+    );
+}
+
+#[test]
+fn resolve_direct_spm_artifacts_marks_transitive_only_dynamic_frameworks() {
+    use super::artifacts::BuiltDynamicSpmFramework;
+    use crate::spm_graph::{SpmProductKind, SpmScopedProduct};
+
+    let mut graph = FullSpmGraph::default();
+    let mk_target = |key: &str, name: &str, deps: &[&str]| ResolvedSpmTarget {
+        key: key.into(),
+        package_identity: "pkg".into(),
+        package_name: "pkg".into(),
+        package_root: PathBuf::from("/tmp/pkg"),
+        name: name.into(),
+        module_name: name.into(),
+        target_type: SpmTargetType::Regular,
+        target_dir: PathBuf::from("/tmp/pkg/Sources"),
+        public_headers_dir: None,
+        sources: Vec::new(),
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: deps.iter().map(|s| (*s).to_string()).collect(),
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "5".into(),
+        deployment_target: None,
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+
+    // Graph:
+    //   DynA (dynamic) -> DynB (dynamic)
+    //   StaticS (automatic/static) -> DynC (dynamic)
+    for (k, n, deps) in [
+        ("pkg::DynA", "DynA", &["pkg::DynB"][..]),
+        ("pkg::DynB", "DynB", &[][..]),
+        ("pkg::StaticS", "StaticS", &["pkg::DynC"][..]),
+        ("pkg::DynC", "DynC", &[][..]),
+    ] {
+        graph.targets.insert(k.into(), mk_target(k, n, deps));
+    }
+    for (pname, kind, tk) in [
+        ("DynA", SpmProductKind::Dynamic, "pkg::DynA"),
+        ("DynB", SpmProductKind::Dynamic, "pkg::DynB"),
+        ("StaticS", SpmProductKind::Automatic, "pkg::StaticS"),
+        ("DynC", SpmProductKind::Dynamic, "pkg::DynC"),
+    ] {
+        graph.products_by_name.insert(pname.into(), vec![tk.into()]);
+        graph.scoped_products.insert(
+            ("pkg".into(), pname.into()),
+            SpmScopedProduct {
+                package_identity: "pkg".into(),
+                name: pname.into(),
+                kind,
+                target_keys: vec![tk.into()],
+            },
+        );
+    }
+    graph
+        .target_dynamic_product_deps
+        .insert("pkg::DynA".into(), vec![("pkg".into(), "DynB".into())]);
+    graph
+        .target_dynamic_product_deps
+        .insert("pkg::StaticS".into(), vec![("pkg".into(), "DynC".into())]);
+
+    let mut compiled = CompiledSpmGraphOut {
+        graph,
+        ..Default::default()
+    };
+    for (k, m) in [
+        ("pkg::DynA", "DynA"),
+        ("pkg::DynB", "DynB"),
+        ("pkg::StaticS", "StaticS"),
+        ("pkg::DynC", "DynC"),
+    ] {
+        compiled.built_targets.insert(
+            k.into(),
+            BuiltDirectSpmTarget {
+                key: k.into(),
+                module_name: m.into(),
+                archive_path: Some(PathBuf::from(format!("/tmp/lib{m}.a"))),
+                ..Default::default()
+            },
+        );
+    }
+    for (pname, mk, dep_dyns) in [
+        (
+            "DynA",
+            "pkg::DynA",
+            vec![crate::spm_graph::DynamicSpmUnitKey::Product(
+                "pkg".into(),
+                "DynB".into(),
+            )],
+        ),
+        ("DynB", "pkg::DynB", vec![]),
+        ("DynC", "pkg::DynC", vec![]),
+    ] {
+        compiled.dynamic_frameworks.insert(
+            crate::spm_graph::DynamicSpmUnitKey::Product("pkg".into(), pname.into()),
+            BuiltDynamicSpmFramework {
+                product_name: pname.into(),
+                framework_name: pname.into(),
+                is_promoted: false,
+                bundle_dir: PathBuf::from(format!("/tmp/PackageFrameworks/{pname}.framework")),
+                digest: [0x22; 32],
+                member_keys: vec![mk.into()],
+                included_static_keys: Vec::new(),
+                dep_dynamic_units: dep_dyns,
+            },
+        );
+    }
+
+    let req = |name: &str| PbxSwiftPackageProductDep {
+        product_name: name.into(),
+        package_identity: Some("pkg".into()),
+        package_dir: None,
+        remote_url: None,
+    };
+
+    // Consumer declares only DynA and StaticS:
+    // - DynA is directly linked (`dynamic_framework_transitive_only == false`)
+    // - DynB is transitive-only behind DynA (`dynamic_framework_transitive_only == true`,
+    //   still has `dynamic_framework_bundle = Some(...)` so it embeds in `Frameworks/`)
+    // - DynC is directly depended on by static target StaticS reached outside any dynamic
+    //   framework, so DynC MUST stay directly linked (`dynamic_framework_transitive_only == false`).
+    let arts = resolve_direct_spm_artifacts(&[req("DynA"), req("StaticS")], &compiled).unwrap();
+    let by_key: BTreeMap<&str, &BuiltDirectSpmTarget> =
+        arts.iter().map(|a| (a.key.as_str(), a)).collect();
+    assert!(!by_key["pkg::DynA"].dynamic_framework_transitive_only);
+    assert!(by_key["pkg::DynB"].dynamic_framework_bundle.is_some());
+    assert!(
+        by_key["pkg::DynB"].dynamic_framework_transitive_only,
+        "DynB reached only behind DynA must be marked transitive-only (embedded, not passed as -framework)"
+    );
+    assert!(
+        !by_key["pkg::DynC"].dynamic_framework_transitive_only,
+        "DynC directly required by static target StaticS must stay directly linked"
+    );
+
+    // When the consumer explicitly adds DynB as a direct dependency, DynB flips back to direct.
+    let arts_direct = resolve_direct_spm_artifacts(&[req("DynA"), req("DynB")], &compiled).unwrap();
+    let dyn_b = arts_direct.iter().find(|a| a.key == "pkg::DynB").unwrap();
+    assert!(
+        !dyn_b.dynamic_framework_transitive_only,
+        "directly declared DynB must not be marked transitive-only"
+    );
+}
+
+#[test]
+fn parse_modulemap_link_directives_and_ambient_xcf_augmentation() {
+    use super::dynamic_fw::{
+        augment_closure_xcframeworks_for_auto_links, parse_modulemap_link_directives,
+        DynamicProductClosure,
+    };
+    use crate::xcframework::{ResolvedXcFrameworkSlice, XcFrameworkLinkage, XcFrameworkSliceInfo};
+
+    let mm = r#"
+        // link "ignored_line_comment"
+        /* link "ignored_block_comment"
+           link framework "IgnoredFw" */
+        module SignalFfi {
+            header "signal_ffi.h"
+            link "signal_ffi"
+            link framework "CryptoStatic"
+            explicit module Sub {
+                link "extra_c"
+            }
+            export *
+        }
+    "#;
+    let (libs, fws) = parse_modulemap_link_directives(mm);
+    assert_eq!(
+        libs,
+        BTreeSet::from(["signal_ffi".to_string(), "extra_c".to_string()])
+    );
+    assert_eq!(fws, BTreeSet::from(["CryptoStatic".to_string()]));
+
+    let td = tempfile::tempdir().unwrap();
+    let mm_path = td.path().join("module.modulemap");
+    fs::write(&mm_path, mm).unwrap();
+
+    let mk_slice = |dir_name: &str,
+                    bin_name: &str,
+                    fw_name: Option<&str>,
+                    linkage: XcFrameworkLinkage| ResolvedXcFrameworkSlice {
+        xcframework_dir: td.path().join(dir_name),
+        xcframework_name: dir_name.trim_end_matches(".xcframework").into(),
+        info: XcFrameworkSliceInfo {
+            library_identifier: "ios-arm64-simulator".into(),
+            library_path: bin_name.into(),
+            binary_path: None,
+            headers_path: None,
+            bitcode_symbol_maps_path: None,
+            debug_symbols_path: None,
+            supported_platform: "ios".into(),
+            supported_platform_variant: Some("simulator".into()),
+            supported_architectures: vec!["arm64".into()],
+        },
+        slice_dir: td.path().join(dir_name).join("ios-arm64-simulator"),
+        library_path: td
+            .path()
+            .join(dir_name)
+            .join("ios-arm64-simulator")
+            .join(bin_name),
+        binary_path: td
+            .path()
+            .join(dir_name)
+            .join("ios-arm64-simulator")
+            .join(bin_name),
+        binary_rel_in_framework: None,
+        framework_name: fw_name.map(str::to_string),
+        headers_dir: None,
+        modulemap_path: None,
+        swiftmodule_search_dir: None,
+        companion_bundles: Vec::new(),
+        linkage,
+    };
+
+    let matched_lib = mk_slice(
+        "LibSignalFfi.xcframework",
+        "libsignal_ffi.a",
         None,
-        "explicit dynamic Core boundary must not be flagged as duplicate static linking"
+        XcFrameworkLinkage::StaticLibrary,
+    );
+    let matched_fw = mk_slice(
+        "CryptoStatic.xcframework",
+        "CryptoStatic.framework/CryptoStatic",
+        Some("CryptoStatic"),
+        XcFrameworkLinkage::StaticFramework,
+    );
+    let unrelated = mk_slice(
+        "Unrelated.xcframework",
+        "libunrelated.a",
+        None,
+        XcFrameworkLinkage::StaticLibrary,
+    );
+
+    let mut graph = FullSpmGraph::default();
+    let mut built_targets = BTreeMap::new();
+    built_targets.insert(
+        "libsignal::SignalFfi".into(),
+        BuiltDirectSpmTarget {
+            key: "libsignal::SignalFfi".into(),
+            module_name: "SignalFfi".into(),
+            modulemap_path: Some(mm_path),
+            ..Default::default()
+        },
+    );
+    let mk_target = |pkg: &str, name: &str| ResolvedSpmTarget {
+        key: format!("{pkg}::{name}"),
+        package_identity: pkg.into(),
+        package_name: pkg.into(),
+        package_root: td.path().join(pkg),
+        name: name.into(),
+        module_name: name.into(),
+        target_type: SpmTargetType::System,
+        target_dir: td.path().join(pkg).join("Sources").join(name),
+        public_headers_dir: None,
+        sources: Vec::new(),
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "5".into(),
+        deployment_target: None,
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+    graph.targets.insert(
+        "libsignal::SignalFfi".into(),
+        mk_target("libsignal", "SignalFfi"),
+    );
+
+    let closure = DynamicProductClosure {
+        static_archives: Vec::new(),
+        target_keys: vec!["libsignal::SignalFfi".into()],
+        dep_dynamic_units: Vec::new(),
+        xcframeworks: Vec::new(),
+        linker_frameworks: BTreeSet::new(),
+        linker_libraries: BTreeSet::new(),
+        resource_bundles: Vec::new(),
+    };
+    let augmented = augment_closure_xcframeworks_for_auto_links(
+        &closure,
+        &graph,
+        &built_targets,
+        &[matched_lib.clone(), matched_fw.clone(), unrelated],
+    );
+    let names: Vec<&str> = augmented
+        .iter()
+        .map(|x| x.xcframework_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["CryptoStatic", "LibSignalFfi"]);
+}
+
+#[test]
+fn explicit_dynamic_framework_omits_resource_bundle_while_promoted_stages_it() {
+    use super::dynamic_fw::link_active_dynamic_spm_products;
+    use crate::spm_graph::{
+        DynamicSpmUnitKey, PromotedDynamicSpmUnit, SpmProductKind, SpmScopedProduct,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempfile::tempdir().unwrap();
+    let fake_clang = td.path().join("fake-clang.sh");
+    fs::write(
+        &fake_clang,
+        "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nmkdir -p \"$(dirname \"$out\")\"\nprintf 'FAKE_DYLIB' > \"$out\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_clang, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
+    tc.clang_bin = fake_clang;
+    tc.platform = ApplePlatform::IosSimulator;
+
+    let cache_dir = td.path().join("cache");
+    let work_dir = td.path().join("work");
+    let mod_cache = td.path().join("modcache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&mod_cache).unwrap();
+
+    let fake_ar_dyn = td.path().join("libActivityLog.a");
+    let fake_ar_auto = td.path().join("libCoreRes.a");
+    fs::write(&fake_ar_dyn, b"!<arch>\n").unwrap();
+    fs::write(&fake_ar_auto, b"!<arch>\n").unwrap();
+
+    let dyn_bundle = td.path().join("ActivityLog_ActivityLog.bundle");
+    let auto_bundle = td.path().join("CorePkg_CoreRes.bundle");
+    fs::create_dir_all(&dyn_bundle).unwrap();
+    fs::create_dir_all(&auto_bundle).unwrap();
+    fs::write(dyn_bundle.join("data.txt"), b"dyn\n").unwrap();
+    fs::write(auto_bundle.join("data.txt"), b"auto\n").unwrap();
+
+    let mut graph = FullSpmGraph::default();
+    graph.scoped_products.insert(
+        ("activitylog".into(), "ActivityLog".into()),
+        SpmScopedProduct {
+            package_identity: "activitylog".into(),
+            name: "ActivityLog".into(),
+            kind: SpmProductKind::Dynamic,
+            target_keys: vec!["activitylog::ActivityLog".into()],
+        },
+    );
+    graph.scoped_products.insert(
+        ("corepkg".into(), "CoreRes".into()),
+        SpmScopedProduct {
+            package_identity: "corepkg".into(),
+            name: "CoreRes".into(),
+            kind: SpmProductKind::Automatic,
+            target_keys: vec!["corepkg::CoreRes".into()],
+        },
+    );
+    graph.products_by_name.insert(
+        "ActivityLog".into(),
+        vec!["activitylog::ActivityLog".into()],
+    );
+    graph
+        .products_by_name
+        .insert("CoreRes".into(), vec!["corepkg::CoreRes".into()]);
+    let mk_target = |pkg: &str, name: &str| ResolvedSpmTarget {
+        key: format!("{pkg}::{name}"),
+        package_identity: pkg.into(),
+        package_name: pkg.into(),
+        package_root: td.path().join(pkg),
+        name: name.into(),
+        module_name: name.into(),
+        target_type: SpmTargetType::Regular,
+        target_dir: td.path().join(pkg).join("Sources").join(name),
+        public_headers_dir: None,
+        sources: Vec::new(),
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: Vec::new(),
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "5".into(),
+        deployment_target: None,
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+    graph.targets.insert(
+        "activitylog::ActivityLog".into(),
+        mk_target("activitylog", "ActivityLog"),
+    );
+    graph
+        .targets
+        .insert("corepkg::CoreRes".into(), mk_target("corepkg", "CoreRes"));
+
+    let mut built_targets = BTreeMap::new();
+    built_targets.insert(
+        "activitylog::ActivityLog".into(),
+        BuiltDirectSpmTarget {
+            key: "activitylog::ActivityLog".into(),
+            module_name: "ActivityLog".into(),
+            archive_path: Some(fake_ar_dyn),
+            resource_bundle: Some(dyn_bundle),
+            resource_bundle_digest: "dyn-dig".into(),
+            ..Default::default()
+        },
+    );
+    built_targets.insert(
+        "corepkg::CoreRes".into(),
+        BuiltDirectSpmTarget {
+            key: "corepkg::CoreRes".into(),
+            module_name: "CoreRes".into(),
+            archive_path: Some(fake_ar_auto),
+            resource_bundle: Some(auto_bundle),
+            resource_bundle_digest: "auto-dig".into(),
+            ..Default::default()
+        },
+    );
+
+    let mut app = bare_pbx_target("APP", "com.apple.product-type.application");
+    app.swift_package_products.push(PbxSwiftPackageProductDep {
+        product_name: "ActivityLog".into(),
+        package_identity: Some("activitylog".into()),
+        package_dir: None,
+        remote_url: None,
+    });
+    let pbx_targets = vec![&app];
+    let auto_key = DynamicSpmUnitKey::Product("corepkg".into(), "CoreRes".into());
+    let auto_fw_name = crate::spm_graph::compute_package_product_framework_name("CoreRes");
+    let mut promoted = BTreeMap::new();
+    promoted.insert(
+        auto_key.clone(),
+        PromotedDynamicSpmUnit {
+            key: auto_key.clone(),
+            package_identity: "corepkg".into(),
+            logical_name: "CoreRes".into(),
+            framework_name: auto_fw_name.clone(),
+            member_target_keys: vec!["corepkg::CoreRes".into()],
+        },
+    );
+
+    let stat_cache = StatHashCache::load(&cache_dir);
+    let hdr_cache = Mutex::new(BTreeMap::new());
+    let counters = CasCounters::default();
+    let tuning = SpmBuildTuning::from_build_settings(&BTreeMap::new(), true, "arm64");
+    let empty_script_env = BTreeMap::new();
+    let ctx = DirectBuildCtx {
+        tc: &tc,
+        tc_domain: None,
+        cache_dir: &cache_dir,
+        global_cache_dir: None,
+        shared_module_cache: &mod_cache,
+        session_file: None,
+        sandbox: None,
+        flag_policy: None,
+        stat_cache: &stat_cache,
+        hdr_dir_cache: &hdr_cache,
+        budget: None,
+        pcm_gate: None,
+        counters: &counters,
+        cocoapods_state_digest: None,
+        source_packages_dirs: &[],
+        index_store_path: None,
+        mat_dir: None,
+    };
+    let spec = SpmGraphCompileSpec {
+        pbx_targets: &pbx_targets,
+        delegated_target_ids: &BTreeSet::new(),
+        extra_spm_roots: &[],
+        app_target_id: "APP",
+        project_path: None,
+        source_root: td.path(),
+        work_root: &work_dir,
+        min_os: "16.0",
+        repo_min_dt: None,
+        is_debug: true,
+        tuning: &tuning,
+        allow_untrusted_plugins: false,
+        trusted_scripts: false,
+        configuration: "Debug",
+        generate_dsyms: false,
+        script_env: &empty_script_env,
+        host_plugin_flags: &[],
+        phase2_origin: Some(Instant::now()),
+    };
+
+    let fws = link_active_dynamic_spm_products(
+        &graph,
+        &spec,
+        &ctx,
+        &BTreeMap::new(),
+        &built_targets,
+        &promoted,
+    )
+    .unwrap();
+    let dyn_fw = &fws[&DynamicSpmUnitKey::Product("activitylog".into(), "ActivityLog".into())];
+    let auto_fw = &fws[&auto_key];
+    assert!(
+        !dyn_fw
+            .bundle_dir
+            .join("ActivityLog_ActivityLog.bundle")
+            .exists(),
+        "explicit type: .dynamic framework must NOT embed SPM resource .bundle inside .framework/"
+    );
+    assert!(
+        auto_fw.bundle_dir.join("CorePkg_CoreRes.bundle").is_dir(),
+        "promoted automatic product framework MUST embed SPM resource .bundle inside .framework/"
+    );
+
+    // Promoted internal module framework (`DynamicSpmUnitKey::Module`) must NOT embed its
+    // resource `.bundle` inside `<Module>.framework/` (matching Xcode 27.2 empirical probe)
+    // AND must invalidate both `fw_digest` and staged `Modules/<M>.swiftmodule/*` when ONLY
+    // `.swiftdoc`, `.abi.json`, or `.swiftsourceinfo` changes while binary + `.swiftmodule` stay
+    // byte-identical (S1).
+    let mod_ar = td.path().join("libSharedMod.a");
+    fs::write(&mod_ar, b"!<arch>\n").unwrap();
+    let mod_bundle = td.path().join("CorePkg_SharedMod.bundle");
+    fs::create_dir_all(&mod_bundle).unwrap();
+    fs::write(mod_bundle.join("sm.txt"), b"sm\n").unwrap();
+    let smd = td.path().join("SharedMod.smod");
+    fs::create_dir_all(&smd).unwrap();
+    fs::write(smd.join("SharedMod.swiftmodule"), b"SMOD_V1").unwrap();
+    fs::write(smd.join("SharedMod.swiftdoc"), b"DOC_V1").unwrap();
+    fs::write(smd.join("SharedMod.abi.json"), b"{\"v\":1}").unwrap();
+    fs::write(smd.join("SharedMod.swiftsourceinfo"), b"SRC_V1").unwrap();
+
+    graph.targets.insert(
+        "corepkg::SharedMod".into(),
+        mk_target("corepkg", "SharedMod"),
+    );
+    built_targets.insert(
+        "corepkg::SharedMod".into(),
+        BuiltDirectSpmTarget {
+            key: "corepkg::SharedMod".into(),
+            module_name: "SharedMod".into(),
+            archive_path: Some(mod_ar),
+            swiftmodule_dir: Some(smd.clone()),
+            resource_bundle: Some(mod_bundle),
+            resource_bundle_digest: "mod-res-dig".into(),
+            ..Default::default()
+        },
+    );
+    let mod_key = DynamicSpmUnitKey::Module("corepkg::SharedMod".into());
+    promoted.insert(
+        mod_key.clone(),
+        PromotedDynamicSpmUnit {
+            key: mod_key.clone(),
+            package_identity: "corepkg".into(),
+            logical_name: "SharedMod".into(),
+            framework_name: "SharedMod".into(),
+            member_target_keys: vec!["corepkg::SharedMod".into()],
+        },
+    );
+
+    let fws_v1 = link_active_dynamic_spm_products(
+        &graph,
+        &spec,
+        &ctx,
+        &BTreeMap::new(),
+        &built_targets,
+        &promoted,
+    )
+    .unwrap();
+    let mod_fw_v1 = &fws_v1[&mod_key];
+    assert!(
+        !mod_fw_v1
+            .bundle_dir
+            .join("CorePkg_SharedMod.bundle")
+            .exists(),
+        "promoted internal module framework must NOT embed SPM resource .bundle inside <Module>.framework/"
+    );
+    let staged_doc = mod_fw_v1
+        .bundle_dir
+        .join("Modules/SharedMod.swiftmodule/arm64-apple-ios-simulator.swiftdoc");
+    let staged_abi = mod_fw_v1
+        .bundle_dir
+        .join("Modules/SharedMod.swiftmodule/arm64-apple-ios-simulator.abi.json");
+    let staged_srcinfo = mod_fw_v1
+        .bundle_dir
+        .join("Modules/SharedMod.swiftmodule/Project/arm64-apple-ios-simulator.swiftsourceinfo");
+    assert_eq!(fs::read(&staged_doc).unwrap(), b"DOC_V1");
+    assert_eq!(fs::read(&staged_abi).unwrap(), b"{\"v\":1}");
+    assert_eq!(fs::read(&staged_srcinfo).unwrap(), b"SRC_V1");
+
+    // Doc-only edit: binary, Info.plist, and .swiftmodule are unchanged, ONLY .swiftdoc mutates!
+    fs::write(smd.join("SharedMod.swiftdoc"), b"DOC_V2_UPDATED").unwrap();
+    let fws_v2 = link_active_dynamic_spm_products(
+        &graph,
+        &spec,
+        &ctx,
+        &BTreeMap::new(),
+        &built_targets,
+        &promoted,
+    )
+    .unwrap();
+    let mod_fw_v2 = &fws_v2[&mod_key];
+    assert_ne!(
+        mod_fw_v2.digest, mod_fw_v1.digest,
+        "swiftdoc-only edit must invalidate promoted module fw_digest"
+    );
+    assert_eq!(
+        fs::read(&staged_doc).unwrap(),
+        b"DOC_V2_UPDATED",
+        "swiftdoc-only edit must refresh staged Modules/<M>.swiftmodule/*.swiftdoc instead of hitting stale already_current"
+    );
+
+    // ABI-only edit: ONLY .abi.json mutates!
+    fs::write(smd.join("SharedMod.abi.json"), b"{\"v\":2,\"alias\":true}").unwrap();
+    let fws_v3 = link_active_dynamic_spm_products(
+        &graph,
+        &spec,
+        &ctx,
+        &BTreeMap::new(),
+        &built_targets,
+        &promoted,
+    )
+    .unwrap();
+    assert_ne!(
+        fws_v3[&mod_key].digest, mod_fw_v2.digest,
+        "abi.json-only edit must invalidate promoted module fw_digest"
+    );
+    assert_eq!(
+        fs::read(&staged_abi).unwrap(),
+        b"{\"v\":2,\"alias\":true}",
+        "abi.json-only edit must refresh staged Modules/<M>.swiftmodule/*.abi.json"
+    );
+}
+
+#[test]
+fn dynamic_or_promoted_spm_framework_with_appintents_fails_closed() {
+    use super::dynamic_fw::link_active_dynamic_spm_products;
+    use crate::pbxproj_build::{PbxSourceFile, PbxSwiftPackageProductDep};
+    use crate::spm_graph::{
+        DynamicSpmUnitKey, FullSpmGraph, PromotedDynamicSpmUnit, ResolvedSpmTarget, SpmProductKind,
+        SpmScopedProduct, SpmTargetType, StatHashCache,
+    };
+    use crate::unsupported::DirectUnsupportedError;
+
+    let td = tempfile::tempdir().unwrap();
+    let tc = crate::direct_macos::tests::synthetic_test_toolchain(td.path(), None);
+    let cache_dir = td.path().join("cache");
+    let work_dir = td.path().join("work");
+    let mod_cache = td.path().join("modcache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&mod_cache).unwrap();
+
+    let intent_swift = td
+        .path()
+        .join("IntentPkg/Sources/IntentHelper/MyIntent.swift");
+    fs::create_dir_all(intent_swift.parent().unwrap()).unwrap();
+    fs::write(
+        &intent_swift,
+        "import AppIntents\npublic struct DemoIntent: AppIntent {\n    public static var title: LocalizedStringResource = \"Demo\"\n    public func perform() async throws -> some IntentResult { .result() }\n}\n",
+    )
+    .unwrap();
+    let ar_root = td.path().join("libIntentWrapper.a");
+    let ar_helper = td.path().join("libIntentHelper.a");
+    fs::write(&ar_root, b"!<arch>\n").unwrap();
+    fs::write(&ar_helper, b"!<arch>\n").unwrap();
+
+    let mut graph = FullSpmGraph::default();
+    let mk_target = |name: &str, deps: Vec<String>, srcs: Vec<PbxSourceFile>| ResolvedSpmTarget {
+        key: format!("intentpkg::{name}"),
+        package_identity: "intentpkg".into(),
+        package_name: "IntentPkg".into(),
+        package_root: td.path().join("IntentPkg"),
+        name: name.into(),
+        module_name: name.into(),
+        target_type: SpmTargetType::Regular,
+        target_dir: td.path().join("IntentPkg/Sources").join(name),
+        public_headers_dir: None,
+        sources: srcs,
+        resources: Vec::new(),
+        copy_resources: Vec::new(),
+        core_data_models: Vec::new(),
+        core_data_mapping_models: Vec::new(),
+        dependency_keys: deps,
+        has_unrepresented_host_deps: false,
+        plugin_usages: Vec::new(),
+        swift_language_mode: "5".into(),
+        deployment_target: None,
+        package_access: false,
+        swift_flags: Vec::new(),
+        c_flags: Vec::new(),
+        cxx_flags: Vec::new(),
+        c_language_standard: None,
+        cxx_language_standard: None,
+        linker_frameworks: Vec::new(),
+        linker_libraries: Vec::new(),
+        binary_xcframework_path: None,
+        system_modulemap_path: None,
+        header_search_dirs: Vec::new(),
+    };
+    // Wrapper target has NO AppIntents itself, but transitively folds `IntentHelper` which imports AppIntents.
+    graph.targets.insert(
+        "intentpkg::IntentWrapper".into(),
+        mk_target(
+            "IntentWrapper",
+            vec!["intentpkg::IntentHelper".into()],
+            Vec::new(),
+        ),
+    );
+    graph.targets.insert(
+        "intentpkg::IntentHelper".into(),
+        mk_target(
+            "IntentHelper",
+            Vec::new(),
+            vec![PbxSourceFile {
+                path: intent_swift,
+                language: SourceLanguage::Swift,
+                compiler_flags: Vec::new(),
+            }],
+        ),
+    );
+    graph.scoped_products.insert(
+        ("intentpkg".into(), "IntentWrapper".into()),
+        SpmScopedProduct {
+            package_identity: "intentpkg".into(),
+            name: "IntentWrapper".into(),
+            kind: SpmProductKind::Automatic,
+            target_keys: vec!["intentpkg::IntentWrapper".into()],
+        },
+    );
+
+    let mut built_targets = BTreeMap::new();
+    built_targets.insert(
+        "intentpkg::IntentWrapper".into(),
+        BuiltDirectSpmTarget {
+            key: "intentpkg::IntentWrapper".into(),
+            module_name: "IntentWrapper".into(),
+            archive_path: Some(ar_root),
+            ..Default::default()
+        },
+    );
+    built_targets.insert(
+        "intentpkg::IntentHelper".into(),
+        BuiltDirectSpmTarget {
+            key: "intentpkg::IntentHelper".into(),
+            module_name: "IntentHelper".into(),
+            archive_path: Some(ar_helper),
+            ..Default::default()
+        },
+    );
+
+    let mut app = bare_pbx_target("APP", "com.apple.product-type.application");
+    app.swift_package_products.push(PbxSwiftPackageProductDep {
+        product_name: "IntentWrapper".into(),
+        package_identity: Some("intentpkg".into()),
+        package_dir: None,
+        remote_url: None,
+    });
+    let pbx_targets = vec![&app];
+    let unit_key = DynamicSpmUnitKey::Product("intentpkg".into(), "IntentWrapper".into());
+    let mut promoted = BTreeMap::new();
+    promoted.insert(
+        unit_key.clone(),
+        PromotedDynamicSpmUnit {
+            key: unit_key,
+            package_identity: "intentpkg".into(),
+            logical_name: "IntentWrapper".into(),
+            framework_name: crate::spm_graph::compute_package_product_framework_name(
+                "IntentWrapper",
+            ),
+            member_target_keys: vec!["intentpkg::IntentWrapper".into()],
+        },
+    );
+
+    let stat_cache = StatHashCache::load(&cache_dir);
+    let hdr_cache = Mutex::new(BTreeMap::new());
+    let counters = CasCounters::default();
+    let tuning = SpmBuildTuning::from_build_settings(&BTreeMap::new(), true, "arm64");
+    let empty_script_env = BTreeMap::new();
+    let ctx = DirectBuildCtx {
+        tc: &tc,
+        tc_domain: None,
+        cache_dir: &cache_dir,
+        global_cache_dir: None,
+        shared_module_cache: &mod_cache,
+        session_file: None,
+        sandbox: None,
+        flag_policy: None,
+        stat_cache: &stat_cache,
+        hdr_dir_cache: &hdr_cache,
+        budget: None,
+        pcm_gate: None,
+        counters: &counters,
+        cocoapods_state_digest: None,
+        source_packages_dirs: &[],
+        index_store_path: None,
+        mat_dir: None,
+    };
+    let spec = SpmGraphCompileSpec {
+        pbx_targets: &pbx_targets,
+        delegated_target_ids: &BTreeSet::new(),
+        extra_spm_roots: &[],
+        app_target_id: "APP",
+        project_path: None,
+        source_root: td.path(),
+        work_root: &work_dir,
+        min_os: "16.0",
+        repo_min_dt: None,
+        is_debug: true,
+        tuning: &tuning,
+        allow_untrusted_plugins: false,
+        trusted_scripts: false,
+        configuration: "Debug",
+        generate_dsyms: false,
+        script_env: &empty_script_env,
+        host_plugin_flags: &[],
+        phase2_origin: Some(Instant::now()),
+    };
+
+    let err = link_active_dynamic_spm_products(
+        &graph,
+        &spec,
+        &ctx,
+        &BTreeMap::new(),
+        &built_targets,
+        &promoted,
+    )
+    .expect_err("promoted SwiftPM framework containing AppIntents must fail closed");
+    assert!(
+        err.downcast_ref::<DirectUnsupportedError>().is_some(),
+        "expected DirectUnsupportedError for AppIntents in dynamic/promoted SPM framework, got: {err:#}"
+    );
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("IntentWrapper")
+            && msg.contains("intentpkg::IntentHelper")
+            && msg.contains("AppIntents"),
+        "unexpected fail-closed message: {msg}"
     );
 }

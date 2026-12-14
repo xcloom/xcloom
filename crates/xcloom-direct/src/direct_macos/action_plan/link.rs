@@ -21,6 +21,55 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use xcloom_core::config::ApplePlatform;
 
+/// Linker-driver flavor for a target built through [`build_link_flags_and_key_flags_pure`].
+///
+/// Replaces raw target-ID string sniffing (`"SPM_DYN_SWIFT_"` / `"SPM_DYN_CLANG_"`) with an
+/// explicit enum:
+/// - `Swift` links via `swiftc -emit-library` semantics (`-Xlinker -syslibroot`, unconditional
+///   `-rpath /usr/lib/swift`, `-fobjc-link-runtime`),
+/// - `ClangOnly` links via `clang -dynamiclib -isysroot` without Swift runtime rpath or
+///   `-fobjc-link-runtime`,
+/// - `None` is any normal Xcode target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicSpmLinkKind {
+    None,
+    Swift,
+    ClangOnly,
+}
+
+impl DynamicSpmLinkKind {
+    pub const fn from_has_swift(has_swift: bool) -> Self {
+        if has_swift {
+            Self::Swift
+        } else {
+            Self::ClangOnly
+        }
+    }
+
+    pub fn format_target_id(self, package_identity: &str, framework_name: &str) -> String {
+        let prefix = match self {
+            Self::Swift => "SPM_DYN_SWIFT_",
+            Self::ClangOnly => "SPM_DYN_CLANG_",
+            Self::None => "",
+        };
+        format!("{prefix}{package_identity}_{framework_name}")
+    }
+
+    pub fn from_target_id(id: &str) -> Self {
+        if id.starts_with("SPM_DYN_CLANG_") {
+            Self::ClangOnly
+        } else if id.starts_with("SPM_DYN_") {
+            Self::Swift
+        } else {
+            Self::None
+        }
+    }
+
+    pub const fn is_dynamic_spm(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Pure dependency fact for a built direct target linked into a downstream binary.
 #[derive(Debug, Clone)]
 pub struct LinkDepFact {
@@ -32,6 +81,7 @@ pub struct LinkDepFact {
     pub is_mergeable: bool,
     pub has_cxx: bool,
     pub has_swift: bool,
+    pub has_spm_deps: bool,
     pub is_appex_or_app: bool,
     pub dynamic_export_digest: Option<[u8; 32]>,
 }
@@ -43,6 +93,12 @@ pub struct SpmLinkFact {
     pub archive_path: Option<FileExistenceFact>,
     pub archive_digest: Option<[u8; 32]>,
     pub dynamic_framework_bundle: Option<PathBuf>,
+    /// `true` when this dynamic SwiftPM framework must be passed with `-framework <Name>` to the
+    /// linker (direct dependency of this target or of a static SwiftPM target reached outside any
+    /// dynamic framework). Transitive dynamic frameworks reached only behind another dynamic
+    /// framework still contribute `-F <PackageFrameworks>` and are embedded, but are not passed
+    /// with `-framework`, matching Xcode 27.2's `Ld` invocation.
+    pub link_dynamic_framework: bool,
     pub force_load: bool,
     pub has_cxx: bool,
     pub linker_frameworks: Vec<String>,
@@ -96,12 +152,16 @@ pub fn build_link_flags_and_key_flags_pure(
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let target = inp.target;
     let plat_subdir = tc.sdk_target.sdk_platform_name();
-    let is_dynamic_spm_fw = target.id.starts_with("SPM_DYN_");
+    let dyn_spm_kind = DynamicSpmLinkKind::from_target_id(&target.id);
+    let is_dynamic_spm_fw = dyn_spm_kind.is_dynamic_spm();
+    let is_dynamic_spm_clang_only = dyn_spm_kind == DynamicSpmLinkKind::ClangOnly;
+    let is_dynamic_spm_swift = dyn_spm_kind == DynamicSpmLinkKind::Swift;
     let mut link_flags: Vec<String> = vec!["-target".into(), inp.triple.to_string()];
-    // Xcode links dynamic SwiftPM products via `swiftc -emit-library -sdk <sdk>`, which passes
-    // `-Xlinker -syslibroot -Xlinker <sdk>` to `clang` without `-isysroot` so `LC_BUILD_VERSION`
-    // records `sdk == minos` (matching Xcode 27.2's PackageFrameworks binaries).
-    if is_dynamic_spm_fw {
+    // Xcode links Swift dynamic SwiftPM products via `swiftc -emit-library -sdk <sdk>`, which
+    // passes `-Xlinker -syslibroot -Xlinker <sdk>` without `-isysroot` so `LC_BUILD_VERSION`
+    // records `sdk == minos`, whereas pure C/ObjC dynamic SwiftPM products link via
+    // `clang -dynamiclib -isysroot <sdk>` (recording `sdk == SDK version`).
+    if is_dynamic_spm_swift {
         link_flags.extend([
             "-Xlinker".into(),
             "-syslibroot".into(),
@@ -118,45 +178,65 @@ pub fn build_link_flags_and_key_flags_pure(
     let push_rpath = |flags: &mut Vec<String>, path: String| {
         flags.extend(["-Xlinker".into(), "-rpath".into(), "-Xlinker".into(), path]);
     };
-    let target_uses_swift = is_dynamic_spm_fw
-        || inp.is_unit_test
-        || !inp.spm_deps.is_empty()
-        || inp.linked_deps.iter().any(|d| d.has_swift)
-        || target
-            .sources
-            .iter()
-            .any(|s| s.language == SourceLanguage::Swift)
-        || target
-            .build_settings
-            .get("SWIFT_VERSION")
-            .is_some_and(|v| !v.trim().is_empty())
-        || target
-            .build_settings
-            .get("ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("YES"));
+    let has_linked_spm_deps = inp
+        .spm_deps
+        .iter()
+        .any(|s| s.archive_path.is_some() || s.link_dynamic_framework);
+    let target_uses_swift = if is_dynamic_spm_clang_only {
+        false
+    } else {
+        is_dynamic_spm_swift
+            || inp.is_unit_test
+            || has_linked_spm_deps
+            || inp.linked_deps.iter().any(|d| d.has_swift)
+            || target
+                .sources
+                .iter()
+                .any(|s| s.language == SourceLanguage::Swift)
+            || target
+                .build_settings
+                .get("SWIFT_VERSION")
+                .is_some_and(|v| !v.trim().is_empty())
+            || target
+                .build_settings
+                .get("ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("YES"))
+    };
+    // Xcode's `swiftc -emit-library` emits `-rpath /usr/lib/swift` unconditionally on Swift
+    // dynamic SwiftPM frameworks (including iOS 15+/16+ PackageFrameworks), while pure C/ObjC
+    // dynamic SwiftPM frameworks emit no `/usr/lib/swift` rpath.
     if target_uses_swift
-        && needs_swift_backdeploy_rpath(inp.triple, tc.swift_concurrency_min_target.as_deref())
+        && (is_dynamic_spm_swift
+            || needs_swift_backdeploy_rpath(inp.triple, tc.swift_concurrency_min_target.as_deref()))
     {
         push_rpath(&mut link_flags, "/usr/lib/swift".into());
     }
-    if !inp.spm_deps.is_empty() {
+    // Xcode 27.2 adds `-rpath @loader_path` in Debug builds whenever a non-SPM target links
+    // SwiftPM packages directly or transitively through a linked framework/library dependency
+    // (omitted in Release). Dynamic SwiftPM frameworks express their `@loader_path` rpath via
+    // `LD_RUNPATH_SEARCH_PATHS` on `dynamic_spm_link_target` (Debug product frameworks only;
+    // omitted for Release builds and leaf promoted internal modules).
+    if !is_dynamic_spm_fw
+        && inp.is_debug
+        && (has_linked_spm_deps
+            || inp
+                .linked_deps
+                .iter()
+                .any(|d| !d.is_appex_or_app && d.has_spm_deps))
+    {
         push_rpath(&mut link_flags, "@loader_path".into());
     }
+    // Match Xcode 27.2 `Ld.xcspec` (`LD_RUNPATH_SEARCH_PATHS` default is empty): do not synthesize
+    // `@executable_path/Frameworks` or `@executable_path/../../Frameworks` when the target leaves
+    // `LD_RUNPATH_SEARCH_PATHS` unset (e.g. app extensions without embedded frameworks). Only
+    // product types that declare a default in Apple's `.xcspec` receive one (`unit-test` below,
+    // and macOS `xcode-extension` from `macOSProductTypes.xcspec`).
     let explicit_rpaths = target_runpath_search_paths(target);
-    if explicit_rpaths.is_empty() {
-        if tc.platform == ApplePlatform::MacOs {
-            push_rpath(&mut link_flags, "@executable_path/../Frameworks".into());
-        }
-        push_rpath(&mut link_flags, "@executable_path/Frameworks".into());
-        if inp.is_appex {
-            if tc.platform == ApplePlatform::MacOs {
-                push_rpath(
-                    &mut link_flags,
-                    "@executable_path/../../../../Frameworks".into(),
-                );
-            }
-            push_rpath(&mut link_flags, "@executable_path/../../Frameworks".into());
-        }
+    if explicit_rpaths.is_empty()
+        && tc.platform == ApplePlatform::MacOs
+        && target.product_type == "com.apple.product-type.xcode-extension"
+    {
+        push_rpath(&mut link_flags, "@loader_path/../Frameworks".into());
     }
     let tc_swift_plat_lib = tc.toolchain_usr_dir.join("lib/swift").join(plat_subdir);
     if tc.has_tc_swift_plat_lib {
@@ -312,7 +392,14 @@ pub fn build_link_flags_and_key_flags_pure(
     for xcf in inp.all_linked_xcfs {
         push_xcf_flags_dedup(xcf, inp.is_appex, &mut dep_link_flags);
     }
-    drop_rpaths_already_in_base(&link_flags, &mut dep_link_flags);
+    if is_dynamic_spm_fw {
+        // Dynamic SwiftPM frameworks (`PackageFrameworks/*.framework`) sit alongside embedded
+        // dynamic `.xcframework`s in `Frameworks/` and control their exact rpaths via `link_flags`
+        // (`/usr/lib/swift`, `@loader_path`), omitting `@executable_path/Frameworks` (matching Xcode 27.2).
+        strip_rpath_flags(&mut dep_link_flags);
+    } else {
+        drop_rpaths_already_in_base(&link_flags, &mut dep_link_flags);
+    }
     let mut all_fws: BTreeSet<String> = target.system_frameworks.iter().cloned().collect();
     let mut all_libs: BTreeSet<String> = target.system_libraries.iter().cloned().collect();
     for spm in inp.spm_deps {
@@ -368,14 +455,16 @@ pub fn build_link_flags_and_key_flags_pure(
     if has_cxx && !all_libs.contains("c++") {
         dep_link_flags.push("-lc++".into());
     }
-    if !inp.spm_deps.is_empty()
-        || !inp.all_linked_xcfs.is_empty()
-        || target.sources.iter().any(|s| {
-            matches!(
-                s.language,
-                SourceLanguage::Swift | SourceLanguage::ObjC | SourceLanguage::ObjCpp
-            )
-        })
+    if !is_dynamic_spm_clang_only
+        && (is_dynamic_spm_swift
+            || has_linked_spm_deps
+            || !inp.all_linked_xcfs.is_empty()
+            || target.sources.iter().any(|s| {
+                matches!(
+                    s.language,
+                    SourceLanguage::Swift | SourceLanguage::ObjC | SourceLanguage::ObjCpp
+                )
+            }))
     {
         dep_link_flags.push("-fobjc-link-runtime".into());
     }
@@ -395,6 +484,7 @@ pub fn build_link_flags_and_key_flags_pure(
     let mut dyn_spm_names: Vec<&str> = inp
         .spm_deps
         .iter()
+        .filter(|s| s.link_dynamic_framework)
         .filter_map(|s| s.dynamic_framework_bundle.as_deref())
         .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
         .collect();
@@ -437,6 +527,28 @@ pub fn build_link_flags_and_key_flags_pure(
 }
 
 /// Pure zero-I/O `clang` linker argv assembly called directly by `link.rs`.
+fn strip_rpath_flags(flags: &mut Vec<String>) {
+    let mut cleaned = Vec::with_capacity(flags.len());
+    let mut i = 0usize;
+    while i < flags.len() {
+        if flags[i] == "-Xlinker"
+            && flags.get(i + 1).map(String::as_str) == Some("-rpath")
+            && flags.get(i + 2).map(String::as_str) == Some("-Xlinker")
+            && i + 3 < flags.len()
+        {
+            i += 4;
+            continue;
+        }
+        if flags[i] == "-rpath" && i + 1 < flags.len() {
+            i += 2;
+            continue;
+        }
+        cleaned.push(std::mem::take(&mut flags[i]));
+        i += 1;
+    }
+    *flags = cleaned;
+}
+
 pub fn build_link_clang_args_pure(inp: &LinkClangArgsSpec<'_>) -> Vec<String> {
     let target = inp.target;
     let mut clang_args = inp.link_flags.to_vec();
@@ -453,7 +565,8 @@ pub fn build_link_clang_args_pure(inp: &LinkClangArgsSpec<'_>) -> Vec<String> {
                 clang_args.push("-F".into());
                 clang_args.push(parent.display().to_string());
             }
-            if let Some(fw_name) = fw_dir.file_stem().and_then(|s| s.to_str())
+            if spm.link_dynamic_framework
+                && let Some(fw_name) = fw_dir.file_stem().and_then(|s| s.to_str())
                 && seen_dyn_spm_fws.insert(fw_name.to_string())
             {
                 clang_args.push("-framework".into());

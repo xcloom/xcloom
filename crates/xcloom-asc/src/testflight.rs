@@ -1,7 +1,11 @@
-use crate::{is_transient_asc_error, AscUploadClient};
+use crate::{
+    bump_patch_marketing_version, format_closed_train_hint, is_closed_train_error,
+    is_transient_asc_error, AscUploadClient, UploadReceipt,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -599,5 +603,180 @@ impl AscUploadClient {
             uses_non_exempt_encryption: release.uses_non_exempt_encryption,
             beta_review_submission_id,
         })
+    }
+}
+
+/// Inputs for a single TestFlight upload (including optional post-upload processing and
+/// closed-train auto-bump policy) executed by
+/// [`AscUploadClient::upload_testflight_with_closed_train_retry`].
+#[derive(Debug, Clone)]
+pub struct TestFlightUploadInput<'a> {
+    pub app_id_or_bundle_id: &'a str,
+    pub short_version: &'a str,
+    pub build_version: &'a str,
+    pub asc_platform: &'a str,
+    pub ipa_path: &'a Path,
+    pub ipa_filename: &'a str,
+    pub md5_hex: Option<String>,
+    pub sha256_hex: Option<String>,
+    pub wait_processing: bool,
+    pub whats_new: Option<&'a str>,
+    pub locale: &'a str,
+    pub beta_groups: &'a [String],
+    pub release: &'a TestFlightReleaseOptions,
+    pub auto_bump_closed_train: bool,
+}
+
+impl TestFlightUploadInput<'_> {
+    fn needs_post_upload(&self) -> bool {
+        self.wait_processing
+            || self.whats_new.is_some_and(|s| !s.trim().is_empty())
+            || !self.beta_groups.is_empty()
+            || self.release.needs_processed_build()
+    }
+}
+
+/// Output returned by a caller's closed-train repack callback after bumping
+/// `CFBundleShortVersionString`, re-signing, and re-running gates.
+#[derive(Debug, Clone)]
+pub struct RepackedTestFlightIpa<M = ()> {
+    pub ipa_path: PathBuf,
+    pub md5_hex: Option<String>,
+    pub sha256_hex: Option<String>,
+    pub metadata: M,
+}
+
+/// Result of [`AscUploadClient::upload_testflight_with_closed_train_retry`].
+#[derive(Debug, Clone)]
+pub struct TestFlightUploadOutcome<M = ()> {
+    pub receipt: UploadReceipt,
+    pub post_upload: Option<PostUploadSummary>,
+    pub final_short_version: String,
+    pub auto_bumped_short_version: Option<String>,
+    pub repacked_metadata: Option<M>,
+}
+
+impl AscUploadClient {
+    async fn upload_testflight_once<G>(
+        &self,
+        input: &TestFlightUploadInput<'_>,
+        short_version: &str,
+        ipa_path: &Path,
+        md5_hex: Option<String>,
+        _sha256_hex: Option<String>,
+        on_post_upload: &mut G,
+    ) -> Result<(UploadReceipt, Option<PostUploadSummary>)>
+    where
+        G: FnMut(),
+    {
+        let prep = self
+            .prepare_build_upload(
+                input.app_id_or_bundle_id,
+                short_version,
+                input.build_version,
+                input.asc_platform,
+            )
+            .await?;
+        let receipt = self
+            .upload_ipa_file_with_name(&prep, ipa_path, input.ipa_filename, md5_hex)
+            .await?;
+        let post_upload = if input.needs_post_upload() {
+            on_post_upload();
+            let summary = self
+                .complete_testflight_post_upload(
+                    &WaitForBuildOptions {
+                        build_upload_id: Some(receipt.build_upload_id.clone()),
+                        app_id_or_bundle_id: Some(input.app_id_or_bundle_id.to_string()),
+                        short_version: Some(short_version.to_string()),
+                        build_version: Some(input.build_version.to_string()),
+                        ..Default::default()
+                    },
+                    input.whats_new.map(str::trim).filter(|s| !s.is_empty()),
+                    input.locale,
+                    input.beta_groups,
+                    input.release,
+                )
+                .await?;
+            Some(summary)
+        } else {
+            None
+        };
+        Ok((receipt, post_upload))
+    }
+
+    /// Canonical TestFlight upload flow shared across local worker and remote cluster pipelines:
+    /// prepares a build upload, streams the IPA, runs requested post-upload automation, and when
+    /// App Store Connect rejects any stage with a closed marketing version train error, attaches
+    /// the actionable hint or (when `auto_bump_closed_train` is enabled and `repack` is provided)
+    /// bumps the patch version via `repack` and retries the upload once.
+    pub async fn upload_testflight_with_closed_train_retry<M, F, G>(
+        &self,
+        input: TestFlightUploadInput<'_>,
+        mut on_post_upload: G,
+        repack: Option<F>,
+    ) -> Result<TestFlightUploadOutcome<M>>
+    where
+        F: FnOnce(&str, &str) -> Result<RepackedTestFlightIpa<M>>,
+        G: FnMut(),
+    {
+        match self
+            .upload_testflight_once(
+                &input,
+                input.short_version,
+                input.ipa_path,
+                input.md5_hex.clone(),
+                input.sha256_hex.clone(),
+                &mut on_post_upload,
+            )
+            .await
+        {
+            Ok((receipt, post_upload)) => Ok(TestFlightUploadOutcome {
+                receipt,
+                post_upload,
+                final_short_version: input.short_version.to_string(),
+                auto_bumped_short_version: None,
+                repacked_metadata: None,
+            }),
+            Err(err) if is_closed_train_error(&err) => {
+                if !input.auto_bump_closed_train {
+                    return Err(err.context(format_closed_train_hint(input.short_version)));
+                }
+                let Some(repack_fn) = repack else {
+                    let hint = format!(
+                        "cannot auto-bump closed train '{}' for a prebuilt IPA without an .xcarchive; {}",
+                        input.short_version,
+                        format_closed_train_hint(input.short_version)
+                    );
+                    return Err(err.context(hint));
+                };
+                let next_short =
+                    bump_patch_marketing_version(input.short_version).ok_or_else(|| {
+                        err.context(format!(
+                            "closed App Store Connect train '{}' could not be auto-bumped; {}",
+                            input.short_version,
+                            format_closed_train_hint(input.short_version)
+                        ))
+                    })?;
+                let repacked = repack_fn(input.short_version, &next_short)?;
+                let (receipt, post_upload) = self
+                    .upload_testflight_once(
+                        &input,
+                        &next_short,
+                        &repacked.ipa_path,
+                        repacked.md5_hex,
+                        repacked.sha256_hex,
+                        &mut on_post_upload,
+                    )
+                    .await?;
+                Ok(TestFlightUploadOutcome {
+                    receipt,
+                    post_upload,
+                    final_short_version: next_short.clone(),
+                    auto_bumped_short_version: Some(next_short),
+                    repacked_metadata: Some(repacked.metadata),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 }

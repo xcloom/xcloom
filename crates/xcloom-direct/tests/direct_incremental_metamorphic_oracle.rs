@@ -852,6 +852,53 @@ struct MetaDemoMain {
         ],
         &["_meta_helper_sym"],
     );
+
+    // Prime an aged input. The prior edit changes length and truncates nanoseconds, so
+    // a cache comparing just size, inode and mtime would already reject that edit.
+    let file = fs::File::options().write(true).open(&marker_path).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    file.set_modified(old).unwrap();
+    run_direct_sim_build(&repo, &dirty_work, &dirty_cache);
+    let before = file.metadata().unwrap();
+    let marker_v8 = marker_v7.replace("SWIFT_MARKER_V7_", "SWIFT_MARKER_V8_");
+    fs::write(&marker_path, marker_v8).unwrap();
+    file.set_modified(old).unwrap();
+    let after = file.metadata().unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+
+    let edited = run_direct_sim_build(&repo, &dirty_work, &dirty_cache);
+    let clean = run_direct_sim_build(
+        &repo,
+        &td.path().join("cold_w8"),
+        &td.path().join("cold_c8"),
+    );
+    assert!(!edited.receipt_hit);
+    assert_eq!(edited.compiled_swift_targets, 1);
+    let executable = edited.app_path.join("MetaDemo");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+    let repaired = run_direct_sim_build(&repo, &dirty_work, &dirty_cache);
+    assert!(!repaired.receipt_hit);
+    assert_eq!(fs::metadata(&executable).unwrap().mode() & 0o111, 0o111);
+    assert_dirty_equals_cold(
+        "restored_mtime_and_repaired_executable",
+        &repaired.app_path,
+        &clean.app_path,
+        &[
+            "SWIFT_MARKER_V8_SAME_MTIME_EDIT",
+            "BRIDGE_CONST_V2",
+            "HELPER_RENAMED_V2",
+        ],
+        &["SWIFT_MARKER_V7_SAME_MTIME_EDIT", "HELPER_ORIG_V1"],
+        &[
+            "_meta_app_entry",
+            "_meta_helper_renamed_sym",
+            "_meta_extra_feature_sym",
+        ],
+        &["_meta_helper_sym"],
+    );
 }
 
 #[test]

@@ -2,6 +2,52 @@ use super::failed_direct_build_scheme;
 use anyhow::anyhow;
 use xcloom_direct::DirectBuildTarget;
 
+#[tokio::test]
+async fn output_reader_owns_the_build_lock_and_an_unusable_lock_prevents_cleanup() {
+    use crate::{worktree_cache::ActivityLock, LocalBuildOptions};
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    let lock_path = temp.path().join("work.lock");
+    let opts = LocalBuildOptions {
+        repo_dir: temp.path().into(),
+        work_dir_override: Some(work.clone()),
+        cache_dir_override: Some(temp.path().join("cache")),
+        derived_data_dir_override: Some(temp.path().join("dd")),
+        mode: "build".into(),
+        platform: "ios-simulator".into(),
+        quiet: true,
+        dry_run: true,
+        ..Default::default()
+    };
+
+    // Stop at work directory preparation, before any toolchain invocation.
+    fs::write(&work, b"occupied").unwrap();
+    let mut reader = None;
+    let err = super::run_local_pipeline_inner(opts.clone(), &mut reader)
+        .await
+        .unwrap_err();
+    assert!(err.is::<std::io::Error>(), "{err:#}");
+    assert!(reader.is_some());
+    assert!(ActivityLock::try_exclusive(&lock_path).is_none());
+    drop(reader);
+    assert!(ActivityLock::try_exclusive(&lock_path).is_some());
+
+    fs::remove_file(&work).unwrap();
+    fs::create_dir(&work).unwrap();
+    let previous = work.join("previous");
+    fs::write(&previous, b"retained").unwrap();
+    fs::remove_file(&lock_path).unwrap();
+    fs::create_dir(&lock_path).unwrap();
+    let err = super::run_local_pipeline(opts).await.unwrap_err();
+    assert!(
+        err.to_string().contains("cannot acquire build lock"),
+        "{err:#}"
+    );
+    assert_eq!(fs::read(previous).unwrap(), b"retained");
+}
+
 #[test]
 fn failed_spm_build_reports_the_target_it_was_building() {
     // The shape a standalone SwiftPM compile failure reaches the pipeline in: the compiler error,

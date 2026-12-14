@@ -42,7 +42,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 uuid = { workspace = true, features = ["v4"] }
-xcloom-asc.workspace = true
 xcloom-car.workspace = true
 xcloom-core.workspace = true
 xcloom-sign.workspace = true

@@ -288,5 +288,5 @@ pub fn parse_assets_car(data: &[u8], top_limit: usize) -> Result<CarSummary> {
 }
 
 #[cfg(test)]
-#[path = "car_test.rs"]
+#[path = "car_tests.rs"]
 mod tests;

@@ -1109,7 +1109,10 @@ proptest! {
             let inc_snap = snapshot_effective_workspace(&inc_dir);
             let expected_snap = expected_clean_checkout_in_memory(&tree);
             prop_assert_eq!(&inc_snap, &expected_snap);
-            prev_stamp = new_stamp;
+            // Refresh `prev_stamp` after generation, matching line 994: the generator stamp
+            // hashes generated `project.pbxproj` contents, so a `MustRun` step updates the
+            // on-disk stamp written by `run_or_skip_project_generator_with`.
+            prev_stamp = compute_project_generator_stamp(&inc_dir, "scripts/gen.sh").unwrap();
             last_inc_snap = inc_snap;
         }
         let final_clean = materialize_naive_clean_checkout(&clean_dir, &tree);

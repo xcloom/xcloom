@@ -1,11 +1,11 @@
-use super::parse::enumerate_macho_file_slices;
+use super::parse::{enumerate_macho_file_slices, parse_macho_load_commands, MachoLoadCommand};
 use super::{
     arch_name, cstr_nul_trimmed, is_thin_macho_magic, read_u32, read_u64, CSMAGIC_CODEDIRECTORY,
     CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE,
     CSSLOT_CODEDIRECTORY, CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, FAT_CIGAM, FAT_CIGAM_64,
     FAT_MAGIC, FAT_MAGIC_64, LC_CODE_SIGNATURE, LC_LAZY_LOAD_DYLIB, LC_LOAD_DYLIB,
     LC_LOAD_UPWARD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_SEGMENT, LC_SEGMENT_64,
-    LC_SYMTAB, MH_CIGAM, MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64,
+    LC_SYMTAB,
 };
 use anyhow::{bail, Context, Result};
 use der::asn1::AnyRef;
@@ -570,346 +570,359 @@ fn is_swift_dynamic_replacement_symbol(sym: &str) -> bool {
     has_swift_prefix && (sym.ends_with("TX") || sym.ends_with("Tx"))
 }
 
-fn scan_single_macho_252(slice: &[u8], out: &mut Vec<AppStore252Finding>) -> Result<()> {
-    if slice.len() < 28 {
-        bail!("file too small to be Mach-O ({} bytes)", slice.len());
-    }
-    let raw_be = u32::from_be_bytes(slice[0..4].try_into().unwrap());
-    let (is_64, be) = match raw_be {
-        MH_MAGIC_64 => (true, true),
-        MH_CIGAM_64 => (true, false),
-        MH_MAGIC => (false, true),
-        MH_CIGAM => (false, false),
-        _ => bail!("unrecognized Mach-O magic {raw_be:#x}"),
-    };
-    let hdr_size = if is_64 { 32usize } else { 28usize };
-    if slice.len() < hdr_size {
-        bail!("truncated Mach-O header");
-    }
+const HOT_SYM_NEEDLES: [&str; 19] = [
+    "xcloom_hot_rebind",
+    "xcloom_hot_agent",
+    "XCLoomHotPatch_",
+    "XCLoomDeviceAppHotAgent",
+    "XCLoomHotAgent",
+    "XCLoomEdgeTunnelClient",
+    "xcloom-e2ee-v1",
+    "_xcloom_last_rebound",
+    "xcloom_feel_",
+    "xcloom_vp_",
+    "xcloom_repro_",
+    "xcloom_branch_",
+    "xcloom_sqlite_trace_",
+    "xcloom_register_teardown_hook",
+    "XCLoomFeelProbe",
+    "XCLoomVirtualPeripherals",
+    "XCLoomReproShim",
+    "XCLoomBranchRuntime",
+    "XCLoomSqliteTrace",
+];
 
-    let cputype = read_u32(slice, 4, be)?;
-    let cpusubtype = read_u32(slice, 8, be)?;
-    let ncmds = read_u32(slice, 16, be)? as usize;
-    let sizeofcmds = read_u32(slice, 20, be)? as usize;
-    let cmds_end = hdr_size
-        .checked_add(sizeofcmds)
-        .ok_or_else(|| anyhow::anyhow!("Mach-O sizeofcmds overflow"))?;
-    if cmds_end > slice.len() {
-        bail!(
-            "Mach-O sizeofcmds ({sizeofcmds}) exceeds slice length ({})",
-            slice.len()
-        );
-    }
-    let arch = arch_name(cputype, cpusubtype);
+struct SymtabSpan {
+    symoff: usize,
+    nsyms: usize,
+    stroff: usize,
+    strsize: usize,
+}
 
-    let mut sections: Vec<(String, String)> = Vec::new();
-    let mut symtabs: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut section_hits: Vec<(&'static str, String)> = Vec::new();
-    let mut saw_agent_structure = false;
+struct Scan252Slice<'a> {
+    slice: &'a [u8],
+    arch: String,
+    is_64: bool,
+    be: bool,
+    cmds_end: usize,
+    sections: Vec<(String, String)>,
+    symtabs: Vec<SymtabSpan>,
+    section_hits: Vec<(&'static str, String)>,
+    saw_agent_structure: bool,
+}
 
-    let mut off = hdr_size;
-    for _ in 0..ncmds {
-        if off + 8 > cmds_end {
-            bail!("truncated Mach-O load command at {off}");
+impl<'a> Scan252Slice<'a> {
+    fn scan_dylib_command(
+        &mut self,
+        lc: &MachoLoadCommand<'_>,
+        out: &mut Vec<AppStore252Finding>,
+    ) -> Result<()> {
+        if lc.cmdsize < 12 {
+            bail!(
+                "truncated dylib load command ({} bytes) at {}",
+                lc.cmdsize,
+                lc.offset
+            );
         }
-        let cmd = read_u32(slice, off, be)?;
-        let cmdsize = read_u32(slice, off + 4, be)? as usize;
-        let cmd_end = off
-            .checked_add(cmdsize)
-            .ok_or_else(|| anyhow::anyhow!("Mach-O cmdsize overflow"))?;
-        if cmdsize < 8 || cmd_end > cmds_end {
-            bail!("invalid Mach-O cmdsize {cmdsize} at {off}");
+        let name_off = read_u32(self.slice, lc.offset + 8, self.be)? as usize;
+        if name_off < 12 || name_off >= lc.cmdsize {
+            bail!(
+                "invalid dylib name offset {name_off} in cmdsize {}",
+                lc.cmdsize
+            );
+        }
+        let dylib_path = cstr_nul_trimmed(&lc.data[name_off..]);
+        if is_forbidden_252_dylib_name(&dylib_path) {
+            self.saw_agent_structure = true;
+            push_unique_252_finding(
+                out,
+                AppStore252Finding {
+                    kind: "dylib_load".to_string(),
+                    detail: format!(
+                        "[{}] {} references XCLoom development-time runtime/probe library '{dylib_path}'",
+                        self.arch,
+                        dylib_cmd_label(lc.cmd)
+                    ),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn scan_segment_command(
+        &mut self,
+        lc: &MachoLoadCommand<'_>,
+        out: &mut Vec<AppStore252Finding>,
+    ) -> Result<()> {
+        let off = lc.offset;
+        let cmdsize = lc.cmdsize;
+        let is_seg64 = lc.cmd == LC_SEGMENT_64;
+        let seg_hdr = if is_seg64 { 72usize } else { 56usize };
+        let sect_sz = if is_seg64 { 80usize } else { 68usize };
+        if cmdsize < seg_hdr {
+            bail!("truncated segment command ({cmdsize} < {seg_hdr}) at {off}");
+        }
+        let segname = cstr_nul_trimmed(&self.slice[off + 8..off + 24]);
+        let (fileoff, filesize, nsects) = if is_seg64 {
+            (
+                read_u64(self.slice, off + 40, self.be)?,
+                read_u64(self.slice, off + 48, self.be)?,
+                read_u32(self.slice, off + 64, self.be)? as usize,
+            )
+        } else {
+            (
+                read_u32(self.slice, off + 32, self.be)? as u64,
+                read_u32(self.slice, off + 36, self.be)? as u64,
+                read_u32(self.slice, off + 48, self.be)? as usize,
+            )
+        };
+        let needed_cmd = nsects
+            .checked_mul(sect_sz)
+            .and_then(|v| v.checked_add(seg_hdr))
+            .ok_or_else(|| anyhow::anyhow!("Mach-O nsects overflow"))?;
+        if needed_cmd > cmdsize {
+            bail!("segment nsects ({nsects}) exceeds cmdsize ({cmdsize})");
         }
 
-        match cmd {
-            LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LAZY_LOAD_DYLIB
-            | LC_LOAD_UPWARD_DYLIB => {
-                if cmdsize < 12 {
-                    bail!("truncated dylib load command ({cmdsize} bytes) at {off}");
+        if nsects == 0 && filesize > 0 && (segname == "__TEXT" || segname.starts_with("__DATA")) {
+            let f_off = usize::try_from(fileoff)
+                .map_err(|_| anyhow::anyhow!("segment fileoff overflow"))?;
+            let f_sz = usize::try_from(filesize)
+                .map_err(|_| anyhow::anyhow!("segment filesize overflow"))?;
+            let seg_end = f_off
+                .checked_add(f_sz)
+                .ok_or_else(|| anyhow::anyhow!("segment range overflow"))?;
+            if seg_end > self.slice.len() {
+                bail!("segment '{segname}' range {f_off}..{seg_end} out of bounds");
+            }
+            let scan_start = if segname == "__TEXT" && f_off < self.cmds_end {
+                self.cmds_end.min(seg_end)
+            } else {
+                f_off
+            };
+            if scan_start < seg_end {
+                scan_section_bytes_for_252(
+                    &self.slice[scan_start..seg_end],
+                    &segname,
+                    &mut self.section_hits,
+                );
+            }
+        }
+
+        for i in 0..nsects {
+            let sp = off + seg_hdr + i * sect_sz;
+            let sectname = cstr_nul_trimmed(&self.slice[sp..sp + 16]);
+            let s_seg_raw = cstr_nul_trimmed(&self.slice[sp + 16..sp + 32]);
+            let effective_seg = if s_seg_raw.is_empty() {
+                segname.clone()
+            } else {
+                s_seg_raw
+            };
+            let (s_size, s_offset, s_flags) = if is_seg64 {
+                (
+                    read_u64(self.slice, sp + 40, self.be)?,
+                    read_u32(self.slice, sp + 48, self.be)? as u64,
+                    read_u32(self.slice, sp + 64, self.be)?,
+                )
+            } else {
+                (
+                    read_u32(self.slice, sp + 36, self.be)? as u64,
+                    read_u32(self.slice, sp + 40, self.be)? as u64,
+                    read_u32(self.slice, sp + 56, self.be)?,
+                )
+            };
+
+            self.sections
+                .push((effective_seg.clone(), sectname.clone()));
+
+            let sect_type = s_flags & 0xff;
+            let is_zerofill = matches!(sect_type, 0x01 | 0x0c | 0x12);
+            if !is_zerofill && s_size > 0 {
+                let so = usize::try_from(s_offset)
+                    .map_err(|_| anyhow::anyhow!("section offset overflow"))?;
+                let sz = usize::try_from(s_size)
+                    .map_err(|_| anyhow::anyhow!("section size overflow"))?;
+                let se = so
+                    .checked_add(sz)
+                    .ok_or_else(|| anyhow::anyhow!("section range overflow"))?;
+                if se > self.slice.len() {
+                    bail!(
+                        "section '{effective_seg},{sectname}' range {so}..{se} exceeds slice length {}",
+                        self.slice.len()
+                    );
                 }
-                let name_off = read_u32(slice, off + 8, be)? as usize;
-                if name_off < 12 || name_off >= cmdsize {
-                    bail!("invalid dylib name offset {name_off} in cmdsize {cmdsize}");
-                }
-                let dylib_path = cstr_nul_trimmed(&slice[off + name_off..cmd_end]);
-                if is_forbidden_252_dylib_name(&dylib_path) {
-                    saw_agent_structure = true;
+                if effective_seg == "__TEXT" && sectname.starts_with("__swift5_replac") {
                     push_unique_252_finding(
                         out,
                         AppStore252Finding {
-                            kind: "dylib_load".to_string(),
+                            kind: "swift_dynamic_replacement_section".to_string(),
                             detail: format!(
-                                "[{arch}] {} references XCLoom development-time runtime/probe library '{dylib_path}'",
-                                dylib_cmd_label(cmd)
+                                "[{}] non-empty {effective_seg},{sectname} ({sz} bytes) holds Swift @_dynamicReplacement records; XCLoom hot-reload patches produce this section, and so does any library that uses @_dynamicReplacement (the scanner cannot tell them apart)",
+                                self.arch
                             ),
                         },
                     );
                 }
-            }
-            LC_SEGMENT_64 | LC_SEGMENT => {
-                let seg_hdr = if cmd == LC_SEGMENT_64 {
-                    72usize
-                } else {
-                    56usize
-                };
-                let sect_sz = if cmd == LC_SEGMENT_64 {
-                    80usize
-                } else {
-                    68usize
-                };
-                if cmdsize < seg_hdr {
-                    bail!("truncated segment command ({cmdsize} < {seg_hdr}) at {off}");
+                let should_scan = (effective_seg == "__TEXT"
+                    && matches!(
+                        sectname.as_str(),
+                        "__cstring"
+                            | "__objc_classname"
+                            | "__const"
+                            | "__ustring"
+                            | "__swift5_reflstr"
+                    ))
+                    || effective_seg.starts_with("__DATA");
+                if should_scan {
+                    let loc = format!("{effective_seg},{sectname}");
+                    scan_section_bytes_for_252(&self.slice[so..se], &loc, &mut self.section_hits);
                 }
-                let segname = cstr_nul_trimmed(&slice[off + 8..off + 24]);
-                let (fileoff, filesize, nsects) = if cmd == LC_SEGMENT_64 {
-                    (
-                        read_u64(slice, off + 40, be)?,
-                        read_u64(slice, off + 48, be)?,
-                        read_u32(slice, off + 64, be)? as usize,
-                    )
-                } else {
-                    (
-                        read_u32(slice, off + 32, be)? as u64,
-                        read_u32(slice, off + 36, be)? as u64,
-                        read_u32(slice, off + 48, be)? as usize,
-                    )
-                };
-                let needed_cmd = nsects
-                    .checked_mul(sect_sz)
-                    .and_then(|v| v.checked_add(seg_hdr))
-                    .ok_or_else(|| anyhow::anyhow!("Mach-O nsects overflow"))?;
-                if needed_cmd > cmdsize {
-                    bail!("segment nsects ({nsects}) exceeds cmdsize ({cmdsize})");
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_symtabs(&mut self, out: &mut Vec<AppStore252Finding>) -> Result<()> {
+        let nlist_size = if self.is_64 { 16usize } else { 12usize };
+        for st in &self.symtabs {
+            if st.nsyms == 0 {
+                continue;
+            }
+            let sym_end = st
+                .nsyms
+                .checked_mul(nlist_size)
+                .and_then(|v| st.symoff.checked_add(v))
+                .ok_or_else(|| anyhow::anyhow!("LC_SYMTAB symtab range overflow"))?;
+            let str_end = st
+                .stroff
+                .checked_add(st.strsize)
+                .ok_or_else(|| anyhow::anyhow!("LC_SYMTAB strtab range overflow"))?;
+            if sym_end > self.slice.len() {
+                bail!(
+                    "LC_SYMTAB symbol table {}..{sym_end} exceeds slice length {}",
+                    st.symoff,
+                    self.slice.len()
+                );
+            }
+            if str_end > self.slice.len() {
+                bail!(
+                    "LC_SYMTAB string table {}..{str_end} exceeds slice length {}",
+                    st.stroff,
+                    self.slice.len()
+                );
+            }
+            let strtab = &self.slice[st.stroff..str_end];
+
+            for i in 0..st.nsyms {
+                let p = st.symoff + i * nlist_size;
+                let n_strx = read_u32(self.slice, p, self.be)? as usize;
+                let n_type = self.slice[p + 4];
+                let n_sect = self.slice[p + 5];
+                if (n_type & 0xe0) != 0 {
+                    continue;
+                }
+                if n_strx == 0 && strtab.is_empty() {
+                    continue;
+                }
+                if n_strx >= strtab.len() {
+                    bail!(
+                        "LC_SYMTAB n_strx {n_strx} out of bounds for strsize {}",
+                        strtab.len()
+                    );
+                }
+                let sym = cstr_nul_trimmed(&strtab[n_strx..]);
+                if sym.is_empty() {
+                    continue;
                 }
 
-                if nsects == 0
-                    && filesize > 0
-                    && (segname == "__TEXT" || segname.starts_with("__DATA"))
+                if HOT_SYM_NEEDLES.iter().any(|needle| sym.contains(needle)) {
+                    self.saw_agent_structure = true;
+                    push_unique_252_finding(
+                        out,
+                        AppStore252Finding {
+                            kind: "symtab_hot_symbol".to_string(),
+                            detail: format!(
+                                "[{}] LC_SYMTAB contains XCLoom development-time runtime/probe symbol '{sym}'",
+                                self.arch
+                            ),
+                        },
+                    );
+                }
+
+                if is_swift_dynamic_replacement_symbol(&sym)
+                    && (n_type & 0x0e) == 0x0e
+                    && n_sect >= 1
+                    && (n_sect as usize) <= self.sections.len()
                 {
-                    let f_off = usize::try_from(fileoff)
-                        .map_err(|_| anyhow::anyhow!("segment fileoff overflow"))?;
-                    let f_sz = usize::try_from(filesize)
-                        .map_err(|_| anyhow::anyhow!("segment filesize overflow"))?;
-                    let seg_end = f_off
-                        .checked_add(f_sz)
-                        .ok_or_else(|| anyhow::anyhow!("segment range overflow"))?;
-                    if seg_end > slice.len() {
-                        bail!("segment '{segname}' range {f_off}..{seg_end} out of bounds");
-                    }
-                    let scan_start = if segname == "__TEXT" && f_off < cmds_end {
-                        cmds_end.min(seg_end)
-                    } else {
-                        f_off
-                    };
-                    if scan_start < seg_end {
-                        scan_section_bytes_for_252(
-                            &slice[scan_start..seg_end],
-                            &segname,
-                            &mut section_hits,
+                    let (ref seg, ref sect) = self.sections[(n_sect as usize) - 1];
+                    if seg.starts_with("__DATA") {
+                        push_unique_252_finding(
+                            out,
+                            AppStore252Finding {
+                                kind: SWIFT_DYNAMIC_REPLACEMENT_KIND.to_string(),
+                                detail: format!(
+                                    "[{}] Swift dynamic-replacement chain entry '{sym}' in {seg},{sect}; emitted for every function under -enable-implicit-dynamic (XCLoom hot-reload builds) and also for explicitly `dynamic` Swift declarations (the scanner cannot tell them apart)",
+                                    self.arch
+                                ),
+                            },
                         );
                     }
                 }
-
-                for i in 0..nsects {
-                    let sp = off + seg_hdr + i * sect_sz;
-                    let sectname = cstr_nul_trimmed(&slice[sp..sp + 16]);
-                    let s_seg_raw = cstr_nul_trimmed(&slice[sp + 16..sp + 32]);
-                    let effective_seg = if s_seg_raw.is_empty() {
-                        segname.clone()
-                    } else {
-                        s_seg_raw
-                    };
-                    let (s_size, s_offset, s_flags) = if cmd == LC_SEGMENT_64 {
-                        (
-                            read_u64(slice, sp + 40, be)?,
-                            read_u32(slice, sp + 48, be)? as u64,
-                            read_u32(slice, sp + 64, be)?,
-                        )
-                    } else {
-                        (
-                            read_u32(slice, sp + 36, be)? as u64,
-                            read_u32(slice, sp + 40, be)? as u64,
-                            read_u32(slice, sp + 56, be)?,
-                        )
-                    };
-
-                    sections.push((effective_seg.clone(), sectname.clone()));
-
-                    let sect_type = s_flags & 0xff;
-                    let is_zerofill = matches!(sect_type, 0x01 | 0x0c | 0x12);
-                    if !is_zerofill && s_size > 0 {
-                        let so = usize::try_from(s_offset)
-                            .map_err(|_| anyhow::anyhow!("section offset overflow"))?;
-                        let sz = usize::try_from(s_size)
-                            .map_err(|_| anyhow::anyhow!("section size overflow"))?;
-                        let se = so
-                            .checked_add(sz)
-                            .ok_or_else(|| anyhow::anyhow!("section range overflow"))?;
-                        if se > slice.len() {
-                            bail!(
-                                "section '{effective_seg},{sectname}' range {so}..{se} exceeds slice length {}",
-                                slice.len()
-                            );
-                        }
-                        if effective_seg == "__TEXT" && sectname.starts_with("__swift5_replac") {
-                            push_unique_252_finding(
-                                out,
-                                AppStore252Finding {
-                                    kind: "swift_dynamic_replacement_section".to_string(),
-                                    detail: format!(
-                                        "[{arch}] non-empty {effective_seg},{sectname} ({sz} bytes) holds Swift @_dynamicReplacement records; XCLoom hot-reload patches produce this section, and so does any library that uses @_dynamicReplacement (the scanner cannot tell them apart)"
-                                    ),
-                                },
-                            );
-                        }
-                        let should_scan = (effective_seg == "__TEXT"
-                            && matches!(
-                                sectname.as_str(),
-                                "__cstring"
-                                    | "__objc_classname"
-                                    | "__const"
-                                    | "__ustring"
-                                    | "__swift5_reflstr"
-                            ))
-                            || effective_seg.starts_with("__DATA");
-                        if should_scan {
-                            let loc = format!("{effective_seg},{sectname}");
-                            scan_section_bytes_for_252(&slice[so..se], &loc, &mut section_hits);
-                        }
-                    }
-                }
             }
+        }
+        Ok(())
+    }
+}
+
+fn scan_single_macho_252(slice: &[u8], out: &mut Vec<AppStore252Finding>) -> Result<()> {
+    let (hdr, load_cmds) = parse_macho_load_commands(slice)?;
+    let mut ctx = Scan252Slice {
+        slice,
+        arch: arch_name(hdr.cputype, hdr.cpusubtype),
+        is_64: hdr.is_64,
+        be: hdr.big_endian,
+        cmds_end: hdr.header_size + hdr.sizeofcmds as usize,
+        sections: Vec::new(),
+        symtabs: Vec::new(),
+        section_hits: Vec::new(),
+        saw_agent_structure: false,
+    };
+
+    for lc in &load_cmds {
+        match lc.cmd {
+            LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LAZY_LOAD_DYLIB
+            | LC_LOAD_UPWARD_DYLIB => ctx.scan_dylib_command(lc, out)?,
+            LC_SEGMENT_64 | LC_SEGMENT => ctx.scan_segment_command(lc, out)?,
             LC_SYMTAB => {
-                if cmdsize < 24 {
-                    bail!("truncated LC_SYMTAB ({cmdsize} < 24) at {off}");
+                if lc.cmdsize < 24 {
+                    bail!("truncated LC_SYMTAB ({} < 24) at {}", lc.cmdsize, lc.offset);
                 }
-                let symoff = read_u32(slice, off + 8, be)? as usize;
-                let nsyms = read_u32(slice, off + 12, be)? as usize;
-                let stroff = read_u32(slice, off + 16, be)? as usize;
-                let strsize = read_u32(slice, off + 20, be)? as usize;
-                symtabs.push((symoff, nsyms, stroff, strsize));
+                ctx.symtabs.push(SymtabSpan {
+                    symoff: read_u32(slice, lc.offset + 8, hdr.big_endian)? as usize,
+                    nsyms: read_u32(slice, lc.offset + 12, hdr.big_endian)? as usize,
+                    stroff: read_u32(slice, lc.offset + 16, hdr.big_endian)? as usize,
+                    strsize: read_u32(slice, lc.offset + 20, hdr.big_endian)? as usize,
+                });
             }
             _ => {}
         }
-
-        off = cmd_end;
     }
 
-    let nlist_size = if is_64 { 16usize } else { 12usize };
-    const HOT_SYM_NEEDLES: [&str; 19] = [
-        "xcloom_hot_rebind",
-        "xcloom_hot_agent",
-        "XCLoomHotPatch_",
-        "XCLoomDeviceAppHotAgent",
-        "XCLoomHotAgent",
-        "XCLoomEdgeTunnelClient",
-        "xcloom-e2ee-v1",
-        "_xcloom_last_rebound",
-        "xcloom_feel_",
-        "xcloom_vp_",
-        "xcloom_repro_",
-        "xcloom_branch_",
-        "xcloom_sqlite_trace_",
-        "xcloom_register_teardown_hook",
-        "XCLoomFeelProbe",
-        "XCLoomVirtualPeripherals",
-        "XCLoomReproShim",
-        "XCLoomBranchRuntime",
-        "XCLoomSqliteTrace",
-    ];
+    ctx.scan_symtabs(out)?;
 
-    for (symoff, nsyms, stroff, strsize) in symtabs {
-        if nsyms == 0 {
-            continue;
-        }
-        let sym_end = nsyms
-            .checked_mul(nlist_size)
-            .and_then(|v| symoff.checked_add(v))
-            .ok_or_else(|| anyhow::anyhow!("LC_SYMTAB symtab range overflow"))?;
-        let str_end = stroff
-            .checked_add(strsize)
-            .ok_or_else(|| anyhow::anyhow!("LC_SYMTAB strtab range overflow"))?;
-        if sym_end > slice.len() {
-            bail!(
-                "LC_SYMTAB symbol table {symoff}..{sym_end} exceeds slice length {}",
-                slice.len()
-            );
-        }
-        if str_end > slice.len() {
-            bail!(
-                "LC_SYMTAB string table {stroff}..{str_end} exceeds slice length {}",
-                slice.len()
-            );
-        }
-        let strtab = &slice[stroff..str_end];
-
-        for i in 0..nsyms {
-            let p = symoff + i * nlist_size;
-            let n_strx = read_u32(slice, p, be)? as usize;
-            let n_type = slice[p + 4];
-            let n_sect = slice[p + 5];
-            if (n_type & 0xe0) != 0 {
-                continue;
-            }
-            if n_strx == 0 && strtab.is_empty() {
-                continue;
-            }
-            if n_strx >= strtab.len() {
-                bail!(
-                    "LC_SYMTAB n_strx {n_strx} out of bounds for strsize {}",
-                    strtab.len()
-                );
-            }
-            let sym = cstr_nul_trimmed(&strtab[n_strx..]);
-            if sym.is_empty() {
-                continue;
-            }
-
-            if HOT_SYM_NEEDLES.iter().any(|needle| sym.contains(needle)) {
-                saw_agent_structure = true;
-                push_unique_252_finding(
-                    out,
-                    AppStore252Finding {
-                        kind: "symtab_hot_symbol".to_string(),
-                        detail: format!(
-                            "[{arch}] LC_SYMTAB contains XCLoom development-time runtime/probe symbol '{sym}'"
-                        ),
-                    },
-                );
-            }
-
-            if is_swift_dynamic_replacement_symbol(&sym)
-                && (n_type & 0x0e) == 0x0e
-                && n_sect >= 1
-                && (n_sect as usize) <= sections.len()
-            {
-                let (ref seg, ref sect) = sections[(n_sect as usize) - 1];
-                if seg.starts_with("__DATA") {
-                    push_unique_252_finding(
-                        out,
-                        AppStore252Finding {
-                            kind: SWIFT_DYNAMIC_REPLACEMENT_KIND.to_string(),
-                            detail: format!(
-                                "[{arch}] Swift dynamic-replacement chain entry '{sym}' in {seg},{sect}; emitted for every function under -enable-implicit-dynamic (XCLoom hot-reload builds) and also for explicitly `dynamic` Swift declarations (the scanner cannot tell them apart)"
-                            ),
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    let has_proprietary_marker = section_hits
+    let has_proprietary_marker = ctx
+        .section_hits
         .iter()
         .any(|(m, _)| XCLOOM_AGENT_PROPRIETARY_MARKERS.contains(m));
-    if has_proprietary_marker || saw_agent_structure {
-        for (marker, location) in section_hits {
+    if has_proprietary_marker || ctx.saw_agent_structure {
+        for (marker, location) in ctx.section_hits {
             push_unique_252_finding(
                 out,
                 AppStore252Finding {
                     kind: "section_marker".to_string(),
                     detail: format!(
-                        "[{arch}] {location} contains dev-only XCLoom runtime marker '{marker}'"
+                        "[{}] {location} contains dev-only XCLoom runtime marker '{marker}'",
+                        ctx.arch
                     ),
                 },
             );

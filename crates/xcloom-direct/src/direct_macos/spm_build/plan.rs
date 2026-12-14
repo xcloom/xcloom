@@ -1,6 +1,13 @@
 //! SwiftPM graph loading, deployment-target clamping, target closure collection, and overlapped Xcode deferral rules.
 
-use super::*;
+use super::{
+    fs, load_full_spm_graph, normalize_spm_identity, parse_spm_package_manifest_confined,
+    ApplePlatform, BTreeMap, BTreeSet, FullSpmGraph, MacosDirectBuildOptions, MacosDirectToolchain,
+    Path, PathBuf, PbxSourceFile, ResolvedPbxTarget, ResolvedSpmTarget, SourceLanguage,
+    SpmTargetType,
+};
+use anyhow::Result;
+use rayon::prelude::*;
 
 fn spm_platform_min_floor(platform: ApplePlatform) -> &'static str {
     match platform {
@@ -449,10 +456,12 @@ impl<'a> SwiftCondParser<'a> {
                     .unwrap_or("")
                     .trim()
                     .trim_matches('`');
-                if self.forced_false_can_import == Some(first_arg) {
-                    Some(false)
-                } else {
-                    None
+                match self.forced_false_can_import {
+                    Some(name) if name == first_arg => Some(false),
+                    None if !inner.contains(',') && TEST_FRAMEWORKS.contains(&first_arg) => {
+                        Some(true)
+                    }
+                    _ => None,
                 }
             }
             _ => None,
@@ -462,9 +471,8 @@ impl<'a> SwiftCondParser<'a> {
 
 /// Evaluate a Swift `#if` / `#elseif` boolean expression under Kleene three-valued logic.
 ///
-/// When `forced_false_can_import` is `Some(mod_name)`, `canImport(mod_name, ...)` evaluates to
-/// `Some(false)`; every unknown atom (`arch(...)`, `swift(...)`, `DEBUG`, other `canImport(...)`,
-/// etc.) evaluates to `None`.
+/// Sibling discovery assumes the candidate module is absent. The simulator test scan
+/// assumes unversioned developer test modules are available. Other predicates can stay unknown.
 fn eval_swift_cond_expr(
     cond: &str,
     platform: ApplePlatform,
@@ -531,6 +539,28 @@ fn first_cst_simple_ident<'a>(
 /// Extract top-level Swift module names imported by `source` that are NOT guarded by a positive
 /// `#if canImport(<Module>)` or a provably inactive `#if` branch for `platform`.
 pub(super) fn extract_required_swift_imports_for_platform(
+    source: &str,
+    platform: ApplePlatform,
+) -> Vec<String> {
+    swift_imports_for_platform::<true>(source, platform)
+}
+
+const TEST_FRAMEWORKS: [&str; 2] = ["XCTest", "Testing"];
+
+// Direct exposes the developer test modules to Swift compilation. A guarded import
+// can therefore autolink one even though it's optional for sibling dependency discovery.
+pub(crate) fn simulator_test_framework(bytes: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !TEST_FRAMEWORKS.iter().any(|&name| text.contains(name)) {
+        return None;
+    }
+    let imports = swift_imports_for_platform::<false>(text, ApplePlatform::IosSimulator);
+    TEST_FRAMEWORKS
+        .into_iter()
+        .find(|&name| imports.iter().any(|i| i == name))
+}
+
+fn swift_imports_for_platform<const REQUIRED: bool>(
     source: &str,
     platform: ApplePlatform,
 ) -> Vec<String> {
@@ -604,7 +634,7 @@ pub(super) fn extract_required_swift_imports_for_platform(
         }
     }
 
-    fn walk(
+    fn walk<const REQUIRED: bool>(
         node: xcloom_core::swift_syntax::tree_sitter::Node<'_>,
         source: &str,
         platform: ApplePlatform,
@@ -653,9 +683,9 @@ pub(super) fn extract_required_swift_imports_for_platform(
                 for child in node.children(&mut cursor) {
                     if child.kind() == "identifier" {
                         if let Some(mod_name) = first_cst_simple_ident(child, source) {
-                            let skipped = cond_stack
-                                .iter()
-                                .any(|frame| frame.is_inactive(platform, Some(mod_name)));
+                            let skipped = cond_stack.iter().any(|frame| {
+                                frame.is_inactive(platform, REQUIRED.then_some(mod_name))
+                            });
                             if !skipped && seen.insert(mod_name.to_string()) {
                                 out.push(mod_name.to_string());
                             }
@@ -669,7 +699,7 @@ pub(super) fn extract_required_swift_imports_for_platform(
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            walk(
+            walk::<REQUIRED>(
                 child,
                 source,
                 platform,
@@ -682,7 +712,7 @@ pub(super) fn extract_required_swift_imports_for_platform(
     }
 
     let mut last_directive_line_end = 0usize;
-    walk(
+    walk::<REQUIRED>(
         tree.root_node(),
         source,
         platform,

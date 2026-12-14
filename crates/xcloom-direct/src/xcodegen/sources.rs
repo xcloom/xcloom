@@ -5,9 +5,9 @@
 
 use super::{resolve_rel_path, yaml_value_is_non_empty, YamlMap, YamlValue};
 use crate::pbxproj_build::{
-    classify_build_file, display_rel, ensure_path_confined_to_source_root,
-    ensure_safe_bundle_leaf_name, split_shell_words, validate_compiler_flags, BuildFileKind,
-    FileIssues, FilePhase, SourceLanguage, TargetFiles,
+    classify_build_file, display_rel, ensure_bundle_resource_confined_to_source_root,
+    ensure_path_confined_to_source_root, ensure_safe_bundle_leaf_name, split_shell_words,
+    validate_compiler_flags, BuildFileKind, FileIssues, FilePhase, SourceLanguage, TargetFiles,
 };
 use crate::unsupported::UnsupportedInput;
 use crate::xcconfig::wildcard_match;
@@ -257,7 +257,7 @@ fn walk_path(
             let mut subs: Vec<PathBuf> = fs::read_dir(cur)?.flatten().map(|e| e.path()).collect();
             subs.sort();
             for sp in subs {
-                ensure_path_confined_to_source_root(
+                ensure_bundle_resource_confined_to_source_root(
                     &sp,
                     ctx.source_root,
                     "project.yml .lproj file",
@@ -291,6 +291,13 @@ fn walk_path(
     if walk.phase != FilePhase::Resources && fname == "Info.plist" {
         return Ok(());
     }
+    if cur.is_dir() && kind == BuildFileKind::Other {
+        ensure_bundle_resource_confined_to_source_root(
+            cur,
+            ctx.source_root,
+            "project.yml bundle resource",
+        )?;
+    }
     record_xcodegen_resource_tags(walk.resource_tags, cur, files, ctx, issues);
     files.add(cur, kind, walk.phase, walk.compiler_flags.to_vec(), issues);
     Ok(())
@@ -323,7 +330,11 @@ pub(super) fn collect_xcodegen_copy_files(
             bail!("project.yml source '{raw_path}': unknown buildPhase {phase:?}");
         };
         let src = resolve_rel_path(source_root, raw_path);
-        ensure_path_confined_to_source_root(&src, source_root, "project.yml copyFiles path")?;
+        ensure_bundle_resource_confined_to_source_root(
+            &src,
+            source_root,
+            "project.yml copyFiles path",
+        )?;
         if !src.exists() {
             if m.get("optional").and_then(|v| v.as_bool()) == Some(true) {
                 continue;

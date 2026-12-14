@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use xcloom_core::simctl_runner::SimctlCommand;
 
 /// SE-class device types with a 375x667pt screen, in order of preference.
 pub const COMPACT_DEVICE_TYPES: &[&str] = &[
@@ -321,16 +321,13 @@ pub struct CompactSimulator {
     deleted: bool,
 }
 
-fn simctl(args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("/usr/bin/xcrun")
-        .arg("simctl")
-        .args(args)
+fn run_simctl_stdout(cmd: SimctlCommand, label: &str) -> Result<Vec<u8>> {
+    let out = cmd
         .output()
-        .with_context(|| format!("running xcrun simctl {}", args.join(" ")))?;
+        .with_context(|| format!("running xcrun simctl {label}"))?;
     if !out.status.success() {
         bail!(
-            "xcrun simctl {} failed: {}",
-            args.join(" "),
+            "xcrun simctl {label} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -339,7 +336,7 @@ fn simctl(args: &[&str]) -> Result<Vec<u8>> {
 
 /// Full runtime identifier of simulator `udid` (`com.apple.CoreSimulator.SimRuntime.iOS-27-0`).
 fn runtime_of(udid: &str) -> Option<String> {
-    let raw = simctl(&["list", "devices", "-j"]).ok()?;
+    let raw = run_simctl_stdout(SimctlCommand::list_devices(), "list devices -j").ok()?;
     let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     doc["devices"].as_object()?.iter().find_map(|(rt, devs)| {
         devs.as_array()?
@@ -353,7 +350,7 @@ impl CompactSimulator {
     /// The simulator `udid` the caller chose; it is used as is and never deleted.
     pub fn existing(udid: &str) -> Self {
         // One device listing gives both the device type and the runtime.
-        let listing = simctl(&["list", "devices", "-j"])
+        let listing = run_simctl_stdout(SimctlCommand::list_devices(), "list devices -j")
             .ok()
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
             .unwrap_or_default();
@@ -378,7 +375,10 @@ impl CompactSimulator {
         min_os: Option<&str>,
         preferred_runtime_udid: Option<&str>,
     ) -> Result<Self> {
-        let runtimes = parse_ios_runtimes_json(&simctl(&["list", "runtimes", "-j"])?)?;
+        let runtimes = parse_ios_runtimes_json(&run_simctl_stdout(
+            SimctlCommand::list_runtimes(),
+            "list runtimes -j",
+        )?)?;
         let main_runtime = preferred_runtime_udid.and_then(runtime_of);
         let Some((runtime, device_type)) = choose_runtime_for_device_query(
             &runtimes,
@@ -403,11 +403,7 @@ impl CompactSimulator {
         } else {
             format!("XCLoom {label} (temporary)")
         };
-        let out = simctl(&["create", &temp_name, &device_type, &runtime])?;
-        let udid = String::from_utf8_lossy(&out).trim().to_string();
-        if udid.is_empty() {
-            bail!("xcrun simctl create printed no UDID");
-        }
+        let udid = crate::boot::create_simulator(&temp_name, &device_type, &runtime)?;
         Ok(Self {
             info: CompactSimulatorInfo {
                 udid,
@@ -439,8 +435,11 @@ impl CompactSimulator {
         self.deleted = true;
         // A failed sweep can leave it booted; shutting down a device that is not booted fails
         // harmlessly.
-        let _ = simctl(&["shutdown", &self.info.udid]);
-        simctl(&["delete", &self.info.udid]).map(|_| ())
+        let _ = crate::boot::shutdown_simulator_bounded(
+            &self.info.udid,
+            crate::lease::LEASE_SHUTDOWN_TIMEOUT,
+        );
+        crate::boot::delete_simulator(&self.info.udid)
     }
 }
 
@@ -483,7 +482,7 @@ pub fn compact_info_from_listing(doc: &serde_json::Value, udid: &str) -> Compact
 
 /// Device type identifier of simulator `udid`, read from `simctl list devices -j`.
 pub fn runtime_device_type(udid: &str) -> Option<String> {
-    let raw = simctl(&["list", "devices", "-j"]).ok()?;
+    let raw = run_simctl_stdout(SimctlCommand::list_devices(), "list devices -j").ok()?;
     let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     doc["devices"].as_object()?.values().find_map(|devs| {
         devs.as_array()?
@@ -497,7 +496,7 @@ pub fn runtime_device_type(udid: &str) -> Option<String> {
 
 /// Human display name of simulator `udid`, read from `simctl list devices -j`.
 pub fn simulator_display_name(udid: &str) -> Option<String> {
-    let raw = simctl(&["list", "devices", "-j"]).ok()?;
+    let raw = run_simctl_stdout(SimctlCommand::list_devices(), "list devices -j").ok()?;
     let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     doc["devices"].as_object()?.values().find_map(|devs| {
         devs.as_array()?
@@ -565,8 +564,11 @@ pub fn check_device_queries(queries: &[String]) -> Result<Option<String>> {
     if queries.is_empty() {
         return Ok(None);
     }
-    let runtimes = parse_ios_runtimes_json(&simctl(&["list", "runtimes", "-j"])?)?;
-    let raw = simctl(&["list", "devices", "-j"])?;
+    let runtimes = parse_ios_runtimes_json(&run_simctl_stdout(
+        SimctlCommand::list_runtimes(),
+        "list runtimes -j",
+    )?)?;
+    let raw = run_simctl_stdout(SimctlCommand::list_devices(), "list devices -j")?;
     let doc: serde_json::Value =
         serde_json::from_slice(&raw).context("parsing simctl list devices -j")?;
     let names: Vec<String> = doc["devices"]
@@ -588,167 +590,5 @@ pub fn is_compact_device_type(device_type: &str) -> bool {
 }
 
 #[cfg(test)]
-mod query_tests {
-    use super::*;
-
-    fn sample_runtimes() -> Vec<SimRuntimeInfo> {
-        vec![
-            SimRuntimeInfo {
-                identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-1".into(),
-                version: "26.1".into(),
-                supported_device_types: vec![
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro".into(),
-                ],
-            },
-            SimRuntimeInfo {
-                identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-3".into(),
-                version: "27.3".into(),
-                supported_device_types: vec![
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-Air".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-16GB".into(),
-                    "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro".into(),
-                ],
-            },
-        ]
-    }
-
-    #[test]
-    fn choose_runtime_for_device_query_resolves_families_and_filters() {
-        let rts = sample_runtimes();
-        let (rt, dt) =
-            choose_runtime_for_device_query(&rts, "iphone-se", None, None, None).unwrap();
-        assert_eq!(rt, "com.apple.CoreSimulator.SimRuntime.iOS-27-3");
-        assert!(dt.ends_with("iPhone-SE-3rd-generation"));
-
-        let (_, dt_pro) =
-            choose_runtime_for_device_query(&rts, "iphone-pro", None, None, None).unwrap();
-        assert!(dt_pro.ends_with("iPhone-18-Pro"));
-
-        let (_, dt_max) =
-            choose_runtime_for_device_query(&rts, "iphone-pro-max", None, None, None).unwrap();
-        assert!(dt_max.ends_with("iPhone-18-Pro-Max"));
-
-        let (_, dt_duo) =
-            choose_runtime_for_device_query(&rts, "iphone-duo", None, None, None).unwrap();
-        assert!(dt_duo.ends_with("iPhone-Duo"));
-
-        let (_, dt_ipad) = choose_runtime_for_device_query(&rts, "ipad", None, None, None).unwrap();
-        assert!(dt_ipad.contains("iPad-Pro"));
-
-        let (_, dt_mini) =
-            choose_runtime_for_device_query(&rts, "ipad-mini", None, None, None).unwrap();
-        assert!(dt_mini.contains("iPad-mini"));
-
-        let (rt_26, dt_17) =
-            choose_runtime_for_device_query(&rts, "iphone-pro", Some("26.1"), None, None).unwrap();
-        assert_eq!(rt_26, "com.apple.CoreSimulator.SimRuntime.iOS-26-1");
-        assert!(dt_17.ends_with("iPhone-17-Pro"));
-
-        assert!(
-            choose_runtime_for_device_query(&rts, "iphone-duo", None, Some("28.0"), None).is_none()
-        );
-    }
-
-    #[test]
-    fn unknown_device_query_accepts_families_models_names_and_udids_and_suggests_the_rest() {
-        let rts = sample_runtimes();
-        let names = vec!["Team Phone".to_string()];
-        for ok in [
-            "iphone-se",
-            "IPHONE-PRO",
-            "ipad",
-            "ipad-mini",
-            "iPhone 18 Pro",
-            "iPhone-Air",
-            "team phone",
-            "8A3C1F2E-1B2C-4D5E-8F90-0A1B2C3D4E5F",
-        ] {
-            assert_eq!(unknown_device_query(&rts, &names, ok), None, "{ok}");
-        }
-        let err = unknown_device_query(&rts, &names, "iphon-se").unwrap();
-        assert!(err.contains("unknown device 'iphon-se'"), "{err}");
-        assert!(err.contains("did you mean 'iphone-se'"), "{err}");
-        let err = unknown_device_query(&rts, &names, "ipda").unwrap();
-        assert!(err.contains("did you mean 'ipad'"), "{err}");
-        assert!(unknown_device_query(&rts, &names, "galaxy-s24").is_some());
-        // With no runtime installed nothing can be created, so every model is unknown.
-        assert!(unknown_device_query(&[], &[], "iphone-se").is_some());
-    }
-
-    #[test]
-    fn format_device_type_short_name_strips_reverse_dns_prefix() {
-        assert_eq!(
-            format_device_type_short_name(
-                "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation"
-            ),
-            "iPhone SE 3rd generation"
-        );
-    }
-
-    #[test]
-    fn generic_family_query_skips_custom_project_and_temporary_simulators() {
-        let custom_se = crate::SimulatorDevice {
-            udid: "11111111-2222-3333-4444-555555555551".into(),
-            name: "Custom Project SE".into(),
-            state: "Shutdown".into(),
-            runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-3".into(),
-            device_type_id: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation".into(),
-            platform_family: crate::SimPlatformFamily::Ios,
-            is_available: true,
-        };
-        let temp_se = crate::SimulatorDevice {
-            udid: "11111111-2222-3333-4444-555555555552".into(),
-            name: "XCLoom Compact SE (temporary)".into(),
-            state: "Shutdown".into(),
-            runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-3".into(),
-            device_type_id: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation".into(),
-            platform_family: crate::SimPlatformFamily::Ios,
-            is_available: true,
-        };
-        let stock_se = crate::SimulatorDevice {
-            udid: "11111111-2222-3333-4444-555555555553".into(),
-            name: "iPhone SE (3rd generation)".into(),
-            state: "Shutdown".into(),
-            runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-3".into(),
-            device_type_id: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation".into(),
-            platform_family: crate::SimPlatformFamily::Ios,
-            is_available: true,
-        };
-
-        // Without any stock-named SE, generic `iphone-se` returns empty so callers create a clean
-        // temporary simulator instead of borrowing another project's custom simulator.
-        let only_custom = vec![custom_se.clone(), temp_se.clone()];
-        let generic_none =
-            crate::select_shutdown_candidates_for_query(&only_custom, "iphone-se", None, None)
-                .unwrap();
-        assert!(
-            generic_none.is_empty(),
-            "generic family query must skip custom/temporary sims, got: {generic_none:?}"
-        );
-
-        // Explicit custom simulator name still matches directly.
-        let explicit = crate::select_shutdown_candidates_for_query(
-            &only_custom,
-            "Custom Project SE",
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(explicit.len(), 1);
-        assert_eq!(explicit[0].udid, custom_se.udid);
-
-        // When a stock Apple-named SE exists, generic `iphone-se` selects only the stock SE.
-        let with_stock = vec![custom_se, temp_se, stock_se.clone()];
-        let generic_stock =
-            crate::select_shutdown_candidates_for_query(&with_stock, "iphone-se", None, None)
-                .unwrap();
-        assert_eq!(generic_stock.len(), 1);
-        assert_eq!(generic_stock[0].udid, stock_se.udid);
-    }
-}
+#[path = "compact_device_tests.rs"]
+mod query_tests;

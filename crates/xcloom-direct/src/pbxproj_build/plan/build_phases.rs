@@ -3,7 +3,15 @@
 
 use super::paths::normalize_lexical_preserving_symlinks;
 use super::target::{ProjectIndex, TargetRef};
-use super::*;
+use super::{
+    classify_build_file, display_rel, ensure_bundle_resource_confined_to_source_root,
+    ensure_path_confined_to_source_root, ensure_safe_bundle_leaf_name,
+    is_embeddable_appex_product_type, pbx_build_rule_matches_path, record_appex_embed_subdir,
+    resolve_relative_to_root, split_shell_words, substitute_build_variables,
+    validate_compiler_flags, AppexEmbedSubdir, BuildFileKind, FileIssues, FilePhase, PbxBuildRule,
+    PbxCopyFile, PbxScriptStage, PbxShellScriptPhase, PbxSwiftPackageProductDep, PbxValueRef,
+    SourceFileFilter, TargetFiles,
+};
 use crate::unsupported::UnsupportedInput;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +28,7 @@ pub(super) struct TargetPhaseInputs {
     /// Files of the Sources and Resources phases (and, after `collect_sync_group_members`,
     /// of synchronized folders), classified by `target_files`.
     pub(super) files: TargetFiles,
+    pub(super) intent_codegen: Vec<(PathBuf, String)>,
     pub(super) extra_build_rule_inputs: Vec<PathBuf>,
     pub(super) copy_files: Vec<PbxCopyFile>,
     pub(super) shell_script_phases: Vec<PbxShellScriptPhase>,
@@ -110,6 +119,22 @@ fn build_output_source_tree_virtual_root(source_tree: &str) -> Option<&'static s
         }
         _ => None,
     }
+}
+
+fn is_build_output_source_tree(source_tree: &str) -> bool {
+    build_output_source_tree_virtual_root(source_tree).is_some()
+        || matches!(
+            source_tree,
+            "OBJECT_FILE_DIR"
+                | "TARGET_TEMP_DIR"
+                | "CONFIGURATION_TEMP_DIR"
+                | "PROJECT_TEMP_DIR"
+                | "TEMP_DIR"
+                | "SYMROOT"
+                | "OBJROOT"
+                | "DSTROOT"
+                | "SHARED_DERIVED_FILE_DIR"
+        )
 }
 
 fn build_output_swift_ref_declared_by_precompile_script(
@@ -210,6 +235,94 @@ fn build_output_swift_ref_declared_by_precompile_script(
     false
 }
 
+/// Whether a script phase placed after `PBXResourcesBuildPhase` and BEFORE `PBXFrameworksBuildPhase`
+/// targets only bundle/resource paths and cannot produce link inputs, making it safe to schedule
+/// at `PbxScriptStage::PostLink` (after `populate_direct_bundle_resources`).
+fn post_resources_pre_frameworks_script_targets_bundle_only(
+    output_paths: &[String],
+    output_file_list_paths: &[String],
+    shell_script: &str,
+) -> bool {
+    const BUNDLE_VARS: &[&str] = &[
+        "UNLOCALIZED_RESOURCES_FOLDER_PATH",
+        "CONTENTS_FOLDER_PATH",
+        "WRAPPER_NAME",
+        "FULL_PRODUCT_NAME",
+        "CODESIGNING_FOLDER_PATH",
+        "EXECUTABLE_FOLDER_PATH",
+        "INFOPLIST_PATH",
+    ];
+    const LINK_INPUT_EXTS: &[&str] = &[
+        ".a",
+        ".o",
+        ".dylib",
+        ".tbd",
+        ".framework",
+        ".xcframework",
+        ".filelist",
+        ".exp",
+        ".order",
+    ];
+    let is_id_byte = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let has_product_bundle_path = |s: &str| {
+        const EXTS: &[&str] = &[
+            "app",
+            "appex",
+            "appclip",
+            "framework",
+            "bundle",
+            "xctest",
+            "xpc",
+            "kext",
+            "systemextension",
+        ];
+        ["$(PRODUCT_NAME).", "${PRODUCT_NAME}.", "$PRODUCT_NAME."]
+            .iter()
+            .any(|prefix| {
+                s.match_indices(prefix).any(|(idx, _)| {
+                    let tail = &s[idx + prefix.len()..];
+                    let end = tail
+                        .bytes()
+                        .position(|b| !is_id_byte(&b))
+                        .unwrap_or(tail.len());
+                    EXTS.contains(&&tail[..end])
+                        || tail.starts_with("$(WRAPPER_EXTENSION)")
+                        || tail.starts_with("${WRAPPER_EXTENSION}")
+                        || tail
+                            .strip_prefix("$WRAPPER_EXTENSION")
+                            .is_some_and(|r| !r.as_bytes().first().is_some_and(is_id_byte))
+                })
+            })
+    };
+    let has_bundle_var = |s: &str| {
+        BUNDLE_VARS.iter().any(|v| {
+            s.contains(&format!("$({v})"))
+                || s.contains(&format!("${{{v}}}"))
+                || s.contains(&format!("${v}"))
+        }) || has_product_bundle_path(s)
+    };
+    let looks_like_link_input = |s: &str| {
+        let low = s
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_ascii_lowercase();
+        LINK_INPUT_EXTS.iter().any(|ext| low.ends_with(ext))
+    };
+    if !output_file_list_paths.is_empty() {
+        return false;
+    }
+    if !output_paths.is_empty() {
+        return output_paths
+            .iter()
+            .all(|p| has_bundle_var(p) && !looks_like_link_input(p));
+    }
+    has_bundle_var(shell_script)
+        && !shell_script.contains("OBJECT_FILE_DIR")
+        && !shell_script.contains("OBJECTS_FILE_LIST")
+        && !shell_script.contains("LINK_FILE_LIST")
+}
+
 impl ProjectIndex<'_> {
     /// Walk the target's `buildPhases` (headers, sources, resources, frameworks, copy-files,
     /// shell scripts) and `packageProductDependencies`. Returns the collected inputs plus the
@@ -275,6 +388,7 @@ impl ProjectIndex<'_> {
         let mut project_headers = Vec::new();
         let mut phase_header_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         let mut files = TargetFiles::new(file_filter);
+        let mut intent_codegen = Vec::new();
         let mut extra_build_rule_inputs = Vec::new();
         let mut copy_files: Vec<PbxCopyFile> = Vec::new();
         let mut shell_script_phases = Vec::new();
@@ -330,43 +444,39 @@ impl ProjectIndex<'_> {
                 if phase_isa == "PBXShellScriptBuildPhase" {
                     let phase_name = pobj.get_str("name").unwrap_or("Run Script");
                     let shell_path = pobj.get_str("shellPath").unwrap_or("/bin/sh").to_string();
-                    let shell_script = pobj.get_str("shellScript").unwrap_or("").to_string();
-                    let input_paths: Vec<String> = pobj
-                        .get_array("inputPaths")
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let output_paths: Vec<String> = pobj
-                        .get_array("outputPaths")
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let input_file_list_paths: Vec<String> = pobj
-                        .get_array("inputFileListPaths")
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let output_file_list_paths: Vec<String> = pobj
-                        .get_array("outputFileListPaths")
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let shell_script = parse_pbx_shell_script(pobj);
+                    let read_str_array = |key: &str| -> Vec<String> {
+                        pobj.get_array(key)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let input_paths = read_str_array("inputPaths");
+                    let output_paths = read_str_array("outputPaths");
+                    let input_file_list_paths = read_str_array("inputFileListPaths");
+                    let output_file_list_paths = read_str_array("outputFileListPaths");
                     let stage = if is_aggregate || (has_sources_phase && !seen_sources_phase) {
                         PbxScriptStage::PreCompile
                     } else if has_frameworks_phase && !seen_frameworks_phase {
-                        PbxScriptStage::PostCompile
+                        // A script placed after `PBXResourcesBuildPhase` but before
+                        // `PBXFrameworksBuildPhase` only moves to `PostLink` when it targets
+                        // bundle/resource paths and cannot produce link inputs. Any script that
+                        // may produce link inputs stays at `PostCompile` (before linking).
+                        if has_resources_phase
+                            && seen_resources_phase
+                            && post_resources_pre_frameworks_script_targets_bundle_only(
+                                &output_paths,
+                                &output_file_list_paths,
+                                &shell_script,
+                            )
+                        {
+                            PbxScriptStage::PostLink
+                        } else {
+                            PbxScriptStage::PostCompile
+                        }
                     } else if has_resources_phase && !seen_resources_phase {
                         PbxScriptStage::PreResources
                     } else {
@@ -404,21 +514,30 @@ impl ProjectIndex<'_> {
                     continue;
                 };
 
+                let phase_build_files = || {
+                    phase_files
+                        .iter()
+                        .filter_map(|fv| objects.get(fv.as_str()?))
+                };
+                let phase_filtered_file_refs = || {
+                    phase_build_files()
+                        .filter(|bf| self.matches_platform_filter(bf))
+                        .filter_map(|bf| Some((bf, bf.get_str("fileRef")?)))
+                };
+                let mut record_product_ref = |prod_ref_id: &str, plat_ok: bool| -> bool {
+                    let entry = product_ref_bf_status
+                        .entry(prod_ref_id.to_string())
+                        .or_insert((false, false));
+                    entry.0 = true;
+                    if plat_ok {
+                        entry.1 = true;
+                    }
+                    plat_ok
+                };
+
                 match phase_isa {
                     "PBXHeadersBuildPhase" => {
-                        for fv in phase_files {
-                            let Some(bf_id) = fv.as_str() else {
-                                continue;
-                            };
-                            let Some(bf_obj) = objects.get(bf_id) else {
-                                continue;
-                            };
-                            if !self.matches_platform_filter(bf_obj) {
-                                continue;
-                            }
-                            let Some(fref_id) = bf_obj.get_str("fileRef") else {
-                                continue;
-                            };
+                        for (bf_obj, fref_id) in phase_filtered_file_refs() {
                             let Some(hdr_path) = file_paths.get(fref_id) else {
                                 continue;
                             };
@@ -430,58 +549,60 @@ impl ProjectIndex<'_> {
                             if let Some(parent) = hdr_path.parent() {
                                 phase_header_dirs.insert(parent.to_path_buf());
                             }
-                            let (is_public, is_private) = bf_obj
-                                .as_dict()
-                                .and_then(|d| d.get("settings"))
-                                .and_then(|s| s.get_array("ATTRIBUTES"))
-                                .map(|attrs| {
-                                    let is_pub = attrs
-                                        .iter()
-                                        .filter_map(|v| v.as_str())
-                                        .any(|a| a.eq_ignore_ascii_case("Public"));
-                                    let is_priv = attrs
-                                        .iter()
-                                        .filter_map(|v| v.as_str())
-                                        .any(|a| a.eq_ignore_ascii_case("Private"));
-                                    (is_pub, is_priv)
-                                })
-                                .unwrap_or((false, false));
-                            if is_public {
-                                if !public_headers.contains(hdr_path) {
-                                    public_headers.push(hdr_path.clone());
-                                }
-                            } else if is_private {
-                                if !private_headers.contains(hdr_path) {
-                                    private_headers.push(hdr_path.clone());
-                                }
-                            } else if !project_headers.contains(hdr_path) {
-                                project_headers.push(hdr_path.clone());
+                            let headers = if bf_attributes(bf_obj)
+                                .any(|v| v.eq_ignore_ascii_case("Public"))
+                            {
+                                &mut public_headers
+                            } else if bf_attributes(bf_obj)
+                                .any(|v| v.eq_ignore_ascii_case("Private"))
+                            {
+                                &mut private_headers
+                            } else {
+                                &mut project_headers
+                            };
+                            if !headers.contains(hdr_path) {
+                                headers.push(hdr_path.clone());
                             }
                         }
                     }
                     "PBXSourcesBuildPhase" => {
-                        for fv in phase_files {
-                            let Some(bf_id) = fv.as_str() else {
-                                continue;
-                            };
-                            let Some(bf_obj) = objects.get(bf_id) else {
-                                continue;
-                            };
-                            if !self.matches_platform_filter(bf_obj) {
-                                continue;
-                            }
-                            let Some(fref_id) = bf_obj.get_str("fileRef") else {
-                                continue;
-                            };
-                            if let Some(variants) = variant_groups.get(fref_id) {
-                                let asset_tags = extract_pbx_build_file_asset_tags(bf_obj);
-                                let compiler_flags = bf_obj
+                        let mut issues = FileIssues {
+                            unsupported: unsupported_inputs,
+                            target_name: name,
+                            source_root,
+                        };
+                        for (bf_obj, fref_id) in phase_filtered_file_refs() {
+                            let source_flags = || -> Result<Vec<String>> {
+                                let flags = bf_obj
                                     .as_dict()
                                     .and_then(|d| d.get("settings"))
                                     .and_then(|s| s.get_str("COMPILER_FLAGS"))
                                     .map(split_shell_words)
                                     .unwrap_or_default();
-                                validate_compiler_flags(&compiler_flags)?;
+                                validate_compiler_flags(&flags)?;
+                                Ok(flags)
+                            };
+                            let mut record_input = |path: &PathBuf, kind: &BuildFileKind| {
+                                if matches!(kind, BuildFileKind::IntentDefinition) {
+                                    for attr in bf_attributes(bf_obj) {
+                                        if let Some(mode) = attr.strip_suffix("_codegen") {
+                                            intent_codegen.push((path.clone(), mode.to_owned()));
+                                        }
+                                    }
+                                }
+                                if !matches!(kind, BuildFileKind::Source(_))
+                                    && files.keeps(path)
+                                    && build_rules
+                                        .iter()
+                                        .any(|r| pbx_build_rule_matches_path(r, path))
+                                    && !extra_build_rule_inputs.contains(path)
+                                {
+                                    extra_build_rule_inputs.push(path.clone());
+                                }
+                            };
+                            let asset_tags = extract_pbx_build_file_asset_tags(bf_obj);
+                            if let Some(variants) = variant_groups.get(fref_id) {
+                                let compiler_flags = source_flags()?;
                                 let mut compilable: Vec<(&str, &PathBuf, BuildFileKind)> =
                                     Vec::new();
                                 let mut localized_siblings: Vec<(&str, &PathBuf)> = Vec::new();
@@ -498,7 +619,7 @@ impl ProjectIndex<'_> {
                                         &files,
                                         name,
                                         source_root,
-                                        unsupported_inputs,
+                                        issues.unsupported,
                                     );
                                     let kind = classify_build_file(vp, None);
                                     if matches!(
@@ -527,36 +648,16 @@ impl ProjectIndex<'_> {
                                         .unwrap_or(0);
                                     let (_, chosen_path, chosen_kind) = &compilable[chosen_idx];
                                     let chosen_path: &PathBuf = chosen_path;
-                                    if !matches!(chosen_kind, BuildFileKind::Source(_))
-                                        && files.keeps(chosen_path)
-                                        && build_rules
-                                            .iter()
-                                            .any(|r| pbx_build_rule_matches_path(r, chosen_path))
-                                        && !extra_build_rule_inputs.contains(chosen_path)
-                                    {
-                                        extra_build_rule_inputs.push(chosen_path.clone());
-                                    }
+                                    record_input(chosen_path, chosen_kind);
                                     files.add(
                                         chosen_path,
                                         chosen_kind.clone(),
                                         FilePhase::Sources,
                                         compiler_flags,
-                                        &mut FileIssues {
-                                            unsupported: unsupported_inputs,
-                                            target_name: name,
-                                            source_root,
-                                        },
+                                        &mut issues,
                                     );
                                     for (lang, vp) in localized_siblings {
-                                        files.add_localized(
-                                            lang,
-                                            vp,
-                                            &mut FileIssues {
-                                                unsupported: unsupported_inputs,
-                                                target_name: name,
-                                                source_root,
-                                            },
-                                        );
+                                        files.add_localized(lang, vp, &mut issues);
                                     }
                                 } else {
                                     for (_, vp) in localized_siblings {
@@ -566,11 +667,7 @@ impl ProjectIndex<'_> {
                                             kind,
                                             FilePhase::Sources,
                                             compiler_flags.clone(),
-                                            &mut FileIssues {
-                                                unsupported: unsupported_inputs,
-                                                target_name: name,
-                                                source_root,
-                                            },
+                                            &mut issues,
                                         );
                                     }
                                 }
@@ -606,63 +703,44 @@ impl ProjectIndex<'_> {
                                 .get(fref_id)
                                 .and_then(|o| o.get_str("explicitFileType"));
                             let kind = classify_build_file(src_path, explicit_type);
-                            if !matches!(kind, BuildFileKind::Source(_))
-                                && files.keeps(src_path)
-                                && build_rules
-                                    .iter()
-                                    .any(|r| pbx_build_rule_matches_path(r, src_path))
-                                && !extra_build_rule_inputs.contains(src_path)
-                            {
-                                extra_build_rule_inputs.push(src_path.clone());
-                            }
-                            let asset_tags = extract_pbx_build_file_asset_tags(bf_obj);
+                            record_input(src_path, &kind);
                             record_pbx_resource_asset_tags(
                                 &asset_tags,
                                 src_path,
                                 &files,
                                 name,
                                 source_root,
-                                unsupported_inputs,
+                                issues.unsupported,
                             );
-                            let compiler_flags = bf_obj
-                                .as_dict()
-                                .and_then(|d| d.get("settings"))
-                                .and_then(|s| s.get_str("COMPILER_FLAGS"))
-                                .map(split_shell_words)
-                                .unwrap_or_default();
-                            validate_compiler_flags(&compiler_flags)?;
+                            let compiler_flags = source_flags()?;
                             files.add(
                                 src_path,
                                 kind,
                                 FilePhase::Sources,
                                 compiler_flags,
-                                &mut FileIssues {
-                                    unsupported: unsupported_inputs,
-                                    target_name: name,
-                                    source_root,
-                                },
+                                &mut issues,
                             );
                         }
                     }
                     "PBXResourcesBuildPhase" => {
-                        for fv in phase_files {
-                            let Some(bf_id) = fv.as_str() else {
-                                continue;
-                            };
-                            let Some(bf_obj) = objects.get(bf_id) else {
-                                continue;
-                            };
-                            if !self.matches_platform_filter(bf_obj) {
-                                continue;
-                            }
-                            let Some(fref_id) = bf_obj.get_str("fileRef") else {
-                                continue;
-                            };
+                        use crate::pbxproj_build::platform_family::{
+                            infer_target_platform_family, PlatformFamily,
+                        };
+                        let embeds_dep_resource_bundle = target.product_type
+                            == "com.apple.product-type.application"
+                            && infer_target_platform_family(target.settings, name)
+                                != Some(PlatformFamily::WatchOs);
+                        let mut issues = FileIssues {
+                            unsupported: unsupported_inputs,
+                            target_name: name,
+                            source_root,
+                        };
+                        for (bf_obj, fref_id) in phase_filtered_file_refs() {
                             let asset_tags = extract_pbx_build_file_asset_tags(bf_obj);
                             if let Some(variants) = variant_groups.get(fref_id) {
                                 for (lang, vp) in variants {
                                     ensure_safe_bundle_leaf_name(lang, "PBXVariantGroup language")?;
-                                    ensure_path_confined_to_source_root(
+                                    ensure_bundle_resource_confined_to_source_root(
                                         vp,
                                         confine_root,
                                         "PBXVariantGroup resource",
@@ -673,22 +751,68 @@ impl ProjectIndex<'_> {
                                         &files,
                                         name,
                                         source_root,
-                                        unsupported_inputs,
+                                        issues.unsupported,
                                     );
-                                    files.add_localized(
-                                        lang,
-                                        vp,
-                                        &mut FileIssues {
-                                            unsupported: unsupported_inputs,
-                                            target_name: name,
-                                            source_root,
-                                        },
-                                    );
+                                    files.add_localized(lang, vp, &mut issues);
                                 }
                                 continue;
                             }
+                            if let Some(dep_tid) = product_ref_to_target.get(fref_id) {
+                                if !dep_ids.contains(dep_tid) {
+                                    dep_ids.push(dep_tid.clone());
+                                }
+                                let dep_obj = objects.get(dep_tid);
+                                let dep_product_type =
+                                    dep_obj.and_then(|o| o.get_str("productType")).unwrap_or("");
+                                let dep_label = dep_obj
+                                    .and_then(|o| o.get_str("name"))
+                                    .unwrap_or(dep_tid.as_str());
+                                if !asset_tags.is_empty() {
+                                    issues.unsupported.push(UnsupportedInput::new(
+                                        "on-demand-resources",
+                                        Some(name),
+                                        format!(
+                                            "resource product '{dep_label}' has On-Demand Resources ASSET_TAGS ({})",
+                                            asset_tags.join(", ")
+                                        ),
+                                    ));
+                                }
+                                // Direct only embeds `dep_art.resource_bundle` into non-watchOS
+                                // main applications (`app_bundle/nested_embed.rs`). Other targets
+                                // and non-bundle products fall back cleanly to `xcodebuild`.
+                                if dep_product_type != "com.apple.product-type.bundle"
+                                    || !embeds_dep_resource_bundle
+                                {
+                                    issues.unsupported.push(UnsupportedInput::new(
+                                        "copy-files",
+                                        Some(name),
+                                        format!(
+                                            "PBXResourcesBuildPhase dependency product '{dep_label}' ({dep_product_type}) is not embedded by Direct for target product type '{}'",
+                                            target.product_type
+                                        ),
+                                    ));
+                                }
+                                continue;
+                            }
+                            if let Some(fref_obj) = objects.get(fref_id)
+                                && let Some(st) = fref_obj.get_str("sourceTree")
+                                && is_build_output_source_tree(st)
+                            {
+                                let raw_p = fref_obj
+                                    .get_str("path")
+                                    .or_else(|| fref_obj.get_str("name"))
+                                    .unwrap_or(fref_id);
+                                issues.unsupported.push(UnsupportedInput::new(
+                                    "copy-files",
+                                    Some(name),
+                                    format!(
+                                        "PBXResourcesBuildPhase build-output reference '{raw_p}' (sourceTree={st})"
+                                    ),
+                                ));
+                                continue;
+                            }
                             if let Some(rpath) = file_paths.get(fref_id) {
-                                ensure_path_confined_to_source_root(
+                                ensure_bundle_resource_confined_to_source_root(
                                     rpath,
                                     confine_root,
                                     "PBXResourcesBuildPhase resource",
@@ -702,7 +826,7 @@ impl ProjectIndex<'_> {
                                     &files,
                                     name,
                                     source_root,
-                                    unsupported_inputs,
+                                    issues.unsupported,
                                 );
                                 let explicit_type = objects
                                     .get(fref_id)
@@ -712,33 +836,18 @@ impl ProjectIndex<'_> {
                                     explicit_type,
                                     FilePhase::Resources,
                                     Vec::new(),
-                                    &mut FileIssues {
-                                        unsupported: unsupported_inputs,
-                                        target_name: name,
-                                        source_root,
-                                    },
+                                    &mut issues,
                                 );
                             }
                         }
                     }
                     "PBXFrameworksBuildPhase" => {
-                        for fv in phase_files {
-                            let Some(bf_id) = fv.as_str() else {
-                                continue;
-                            };
-                            let Some(bf_obj) = objects.get(bf_id) else {
-                                continue;
-                            };
+                        for bf_obj in phase_build_files() {
                             let plat_ok = self.matches_platform_filter(bf_obj);
-                            if let Some(prod_ref_id) = bf_obj.get_str("productRef") {
-                                let entry = product_ref_bf_status
-                                    .entry(prod_ref_id.to_string())
-                                    .or_insert((false, false));
-                                entry.0 = true;
-                                if plat_ok {
-                                    entry.1 = true;
-                                    push_spm_dep(prod_ref_id);
-                                }
+                            if let Some(prod_ref_id) = bf_obj.get_str("productRef")
+                                && record_product_ref(prod_ref_id, plat_ok)
+                            {
+                                push_spm_dep(prod_ref_id);
                             }
                             if !plat_ok {
                                 continue;
@@ -781,7 +890,7 @@ impl ProjectIndex<'_> {
                                         xcframeworks.push(fpath.clone());
                                     }
                                 } else if ext == "framework" && !stem.is_empty() {
-                                    let is_weak = bf_has_attribute(bf_obj, "Weak");
+                                    let is_weak = bf_attributes(bf_obj).any(|a| a == "Weak");
                                     let dest = if is_weak {
                                         &mut weak_system_frameworks
                                     } else {
@@ -816,31 +925,17 @@ impl ProjectIndex<'_> {
                             Ok(spec) => format!("dstSubfolderSpec={spec}"),
                             Err(detail) => detail.clone(),
                         };
-                        for fv in phase_files {
-                            let Some(bf_id) = fv.as_str() else {
-                                continue;
-                            };
-                            let Some(bf_obj) = objects.get(bf_id) else {
-                                continue;
-                            };
+                        for bf_obj in phase_build_files() {
                             let plat_ok = self.matches_platform_filter(bf_obj);
-                            if let Some(prod_ref_id) = bf_obj.get_str("productRef") {
-                                let entry = product_ref_bf_status
-                                    .entry(prod_ref_id.to_string())
-                                    .or_insert((false, false));
-                                entry.0 = true;
-                                if plat_ok {
-                                    entry.1 = true;
-                                    if copy_dest == Some(CopyFilesEmbedDestination::Frameworks)
-                                        && let Some(pobj) = objects.get(prod_ref_id)
-                                        && pobj.get_str("isa")
-                                            == Some("XCSwiftPackageProductDependency")
-                                        && let Some(pname) = pobj.get_str("productName")
-                                        && !embedded_spm_products.iter().any(|p| p == pname)
-                                    {
-                                        embedded_spm_products.push(pname.to_string());
-                                    }
-                                }
+                            if let Some(prod_ref_id) = bf_obj.get_str("productRef")
+                                && record_product_ref(prod_ref_id, plat_ok)
+                                && copy_dest == Some(CopyFilesEmbedDestination::Frameworks)
+                                && let Some(pobj) = objects.get(prod_ref_id)
+                                && pobj.get_str("isa") == Some("XCSwiftPackageProductDependency")
+                                && let Some(pname) = pobj.get_str("productName")
+                                && !embedded_spm_products.iter().any(|p| p == pname)
+                            {
+                                embedded_spm_products.push(pname.to_string());
                             }
                             if !plat_ok {
                                 continue;
@@ -876,7 +971,8 @@ impl ProjectIndex<'_> {
                                     } else if copy_dest
                                         == Some(CopyFilesEmbedDestination::Frameworks)
                                     {
-                                        if !bf_has_attribute(bf_obj, "RemoveHeadersOnCopy")
+                                        if !bf_attributes(bf_obj)
+                                            .any(|a| a == "RemoveHeadersOnCopy")
                                             && !dep_keep_headers.contains(dep_tid)
                                         {
                                             dep_keep_headers.push(dep_tid.clone());
@@ -910,12 +1006,7 @@ impl ProjectIndex<'_> {
                                         .and_then(|s| s.to_str())
                                         .map(|e| e.eq_ignore_ascii_case("xcframework"))
                                         .unwrap_or(false);
-                                    let attrs: Vec<&str> = bf_obj
-                                        .as_dict()
-                                        .and_then(|d| d.get("settings"))
-                                        .and_then(|s| s.get_array("ATTRIBUTES"))
-                                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                                        .unwrap_or_default();
+                                    let attrs: Vec<_> = bf_attributes(bf_obj).collect();
                                     let item = (!is_xcframework)
                                         .then(|| {
                                             let dst_spec = dst_spec_res.as_deref().ok()?;
@@ -929,7 +1020,7 @@ impl ProjectIndex<'_> {
                                         })
                                         .flatten();
                                     if let Some(item) = item {
-                                        ensure_path_confined_to_source_root(
+                                        ensure_bundle_resource_confined_to_source_root(
                                             fpath,
                                             confine_root,
                                             "PBXCopyFilesBuildPhase file",
@@ -949,7 +1040,10 @@ impl ProjectIndex<'_> {
                                         ));
                                     }
                                     if is_xcframework {
-                                        if dst_spec_res.is_err() {
+                                        if dst_spec_res.is_err()
+                                            || copy_dest
+                                                != Some(CopyFilesEmbedDestination::Frameworks)
+                                        {
                                             unsupported_inputs.push(UnsupportedInput::new(
                                                 "copy-files",
                                                 Some(name),
@@ -959,6 +1053,7 @@ impl ProjectIndex<'_> {
                                                     dst_spec_label()
                                                 ),
                                             ));
+                                            continue;
                                         }
                                         ensure_path_confined_to_source_root(
                                             fpath,
@@ -968,9 +1063,7 @@ impl ProjectIndex<'_> {
                                         if !xcframeworks.contains(fpath) {
                                             xcframeworks.push(fpath.clone());
                                         }
-                                        if copy_dest == Some(CopyFilesEmbedDestination::Frameworks)
-                                            && !embedded_xcframeworks.contains(fpath)
-                                        {
+                                        if !embedded_xcframeworks.contains(fpath) {
                                             embedded_xcframeworks.push(fpath.clone());
                                         }
                                     }
@@ -1018,6 +1111,7 @@ impl ProjectIndex<'_> {
 
         Ok((
             TargetPhaseInputs {
+                intent_codegen,
                 swift_package_products,
                 public_headers,
                 private_headers,
@@ -1040,12 +1134,13 @@ impl ProjectIndex<'_> {
     }
 }
 
-fn bf_has_attribute(bf_obj: &PbxValueRef<'_>, attr: &str) -> bool {
-    bf_obj
-        .as_dict()
+fn bf_attributes<'a>(obj: &'a PbxValueRef<'_>) -> impl Iterator<Item = &'a str> {
+    obj.as_dict()
         .and_then(|d| d.get("settings"))
         .and_then(|s| s.get_array("ATTRIBUTES"))
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(attr)))
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
 }
 
 /// Standard bundle embed destination recognized from a `PBXCopyFilesBuildPhase`.
@@ -1189,358 +1284,20 @@ pub(crate) fn copy_files_destination_is_standard(
     classify_copy_files_destination(spec, path, platform).is_some()
 }
 
-#[cfg(test)]
-mod copy_files_destination_tests {
-    use super::{
-        classify_copy_files_destination, copy_files_destination_is_standard as std_dst,
-        CopyFilesEmbedDestination,
-    };
-    use xcloom_core::config::ApplePlatform;
-
-    #[test]
-    fn embed_destinations_xcode_uses_are_standard_and_others_are_not() {
-        let ios = ApplePlatform::IosSimulator;
-        let mac = ApplePlatform::MacOs;
-        assert!(std_dst("13", "", ios));
-        assert!(std_dst("10", "", ios));
-        assert!(std_dst("6", "", ios));
-        assert!(std_dst("1", "Extensions", ios));
-        assert!(std_dst("1", "Extensions/", ios));
-        assert!(std_dst("1", " Extensions/ ", ios));
-        assert_eq!(
-            classify_copy_files_destination("1", "Extensions", ios),
-            Some(CopyFilesEmbedDestination::Extensions)
-        );
-        assert_eq!(
-            classify_copy_files_destination("1", "Extensions/", ios),
-            Some(CopyFilesEmbedDestination::Extensions)
-        );
-        assert!(std_dst("1", "Extensions", ApplePlatform::Ios));
-        assert!(std_dst("1", "Extensions", ApplePlatform::WatchOs));
-        assert!(std_dst("1", "Extensions", ApplePlatform::TvOs));
-        assert!(std_dst("1", "Extensions", ApplePlatform::VisionOs));
-        // On macOS, Wrapper (spec=1) writes to <App>.app/Extensions (bundle root, not Contents/),
-        // so spec=1 Extensions MUST be rejected while spec=16 $(EXTENSIONS_FOLDER_PATH) is allowed.
-        assert!(!std_dst("1", "Extensions", mac));
-        assert!(!std_dst("1", "Extensions/", mac));
-        assert_eq!(
-            classify_copy_files_destination("16", "$(EXTENSIONS_FOLDER_PATH)", mac),
-            Some(CopyFilesEmbedDestination::Extensions)
-        );
-        assert_eq!(
-            classify_copy_files_destination("16", "$(CONTENTS_FOLDER_PATH)/Extensions", mac),
-            Some(CopyFilesEmbedDestination::Extensions)
-        );
-
-        assert!(std_dst("16", "$(CONTENTS_FOLDER_PATH)/AppClips", ios));
-        assert!(std_dst("16", "$(CONTENTS_FOLDER_PATH)/Watch/", ios));
-        assert!(std_dst("16", "$(EXTENSIONS_FOLDER_PATH)", ios));
-        assert!(std_dst("16", "$(CONTENTS_FOLDER_PATH)/Extensions", ios));
-
-        assert!(!std_dst("1", "../Extensions", ios));
-        assert!(!std_dst("1", "/Extensions", ios));
-        assert!(!std_dst("1", "/Extensions/", ios));
-        assert!(!std_dst("1", "./Extensions", ios));
-        assert!(!std_dst("1", "Extensions/..", ios));
-        assert!(!std_dst("1", "Extensions/../Extensions", ios));
-        assert!(!std_dst("1", "Extensions//", ios));
-        assert!(!std_dst("1", "Extensions/Sub", ios));
-        assert!(!std_dst("1", "ArbitraryDir", ios));
-        assert!(!std_dst("1", "", ios));
-        assert!(!std_dst("1", "Contents/Library/LoginItems", ios));
-        assert!(!std_dst("1", "Contents/Extensions", ios));
-        assert!(!std_dst("1", "PlugIns", ios));
-        assert!(!std_dst("1", "Extensions\\Sub", ios));
-        assert!(!std_dst("1", "Extensions\0", ios));
-        assert!(!std_dst("13", "/", ios));
-        assert!(!std_dst("13", "Helpers", ios));
-        assert!(!std_dst("7", "Fonts", ios));
-        assert!(!std_dst("16", "Contents/Helpers", ios));
-        assert!(!std_dst("", "", ios));
+/// Parse a `PBXShellScriptBuildPhase`'s `shellScript` attribute, accepting both the classic
+/// single-string form (`shellScript = "...";`) and Xcode's array-of-lines form
+/// (`shellScript = ( "line1", "line2", "" );`, joined with `\n`).
+pub(super) fn parse_pbx_shell_script(pobj: &PbxValueRef<'_>) -> String {
+    if let Some(s) = pobj.get_str("shellScript") {
+        return s.to_string();
     }
-
-    #[test]
-    fn object_version_77_dst_subfolder_names_map_canonically_and_fail_closed_on_unknown_or_conflict(
-    ) {
-        use crate::pbxproj_build::parse_openstep_pbxproj_ref;
-
-        let expected = [
-            ("None", "0"),
-            ("Wrapper", "1"),
-            ("InfoPlist", "2"),
-            ("PkgInfo", "3"),
-            ("MainExecutable", "4"),
-            ("Contents", "5"),
-            ("Executables", "6"),
-            ("Resources", "7"),
-            ("Headers", "8"),
-            ("PrivateHeaders", "9"),
-            ("Frameworks", "10"),
-            ("SharedFrameworks", "11"),
-            ("SharedSupport", "12"),
-            ("PlugIns", "13"),
-            ("AppleScripts", "14"),
-            ("Java", "15"),
-            ("Product", "16"),
-            ("MainExecutable_Shallow", "17"),
-        ];
-        for (name, spec) in expected {
-            assert_eq!(
-                CopyFilesEmbedDestination::dst_subfolder_name_to_spec(name),
-                Some(spec),
-                "{name} must map to {spec}"
-            );
-        }
-        for unknown in [
-            "",
-            "Absolute",
-            "ProductsDirectory",
-            "JavaResources",
-            "XPCServices",
-            "Bogus",
-        ] {
-            assert_eq!(
-                CopyFilesEmbedDestination::dst_subfolder_name_to_spec(unknown),
-                None,
-                "unknown wrapper part {unknown:?} must fail closed"
-            );
-        }
-
-        let resolve = |body: &str| {
-            let raw = format!("{{ {body} }}");
-            let val = parse_openstep_pbxproj_ref(&raw).unwrap();
-            CopyFilesEmbedDestination::resolve_phase_dst_subfolder_spec(&val).map(str::to_string)
-        };
-
-        assert_eq!(resolve("dstSubfolder = PlugIns;"), Ok("13".into()));
-        assert_eq!(resolve("dstSubfolder = Product;"), Ok("16".into()));
-        assert_eq!(resolve("dstSubfolder = Frameworks;"), Ok("10".into()));
-        assert_eq!(resolve("dstSubfolderSpec = 13;"), Ok("13".into()));
-        assert_eq!(
-            resolve("dstSubfolder = PlugIns; dstSubfolderSpec = 13;"),
-            Ok("13".into())
-        );
-
-        let conflict = resolve("dstSubfolder = Frameworks; dstSubfolderSpec = 13;").unwrap_err();
-        assert!(conflict.contains("conflicting"), "{conflict}");
-
-        let unknown = resolve("dstSubfolder = Bogus;").unwrap_err();
-        assert!(
-            unknown.contains("unknown dstSubfolder='Bogus'"),
-            "{unknown}"
-        );
-
-        let empty_sub = resolve("dstSubfolder = \"\";").unwrap_err();
-        assert!(empty_sub.contains("unknown dstSubfolder=''"), "{empty_sub}");
-
-        let missing = resolve("dstPath = \"\";").unwrap_err();
-        assert_eq!(missing, "dstSubfolderSpec=");
+    if let Some(items) = pobj.get_array("shellScript") {
+        let lines: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+        return lines.join("\n");
     }
-
-    #[test]
-    fn xcframework_only_copy_files_phase_fails_closed_on_unknown_or_conflicting_dst_subfolder() {
-        let parse_with_phase_attrs = |phase_attrs: &str| {
-            let td = tempfile::tempdir().unwrap();
-            let root = td.path();
-            let xp = root.join("Demo.xcodeproj");
-            std::fs::create_dir_all(&xp).unwrap();
-            std::fs::create_dir_all(root.join("Vendor.xcframework")).unwrap();
-            std::fs::write(root.join("App.swift"), "struct App {}\n").unwrap();
-            let pbx = format!(
-                r#"// !$*UTF8*$!
-{{
-	archiveVersion = 1;
-	objectVersion = 77;
-	objects = {{
-		ROOT = {{ isa = PBXProject; buildConfigurationList = P_CL; mainGroup = GRP; targets = ( T_APP ); }};
-		GRP = {{ isa = PBXGroup; children = ( F_APP, F_XCF ); sourceTree = "<group>"; }};
-		F_APP = {{ isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; }};
-		F_XCF = {{ isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Vendor.xcframework; sourceTree = "<group>"; }};
-		BF_APP = {{ isa = PBXBuildFile; fileRef = F_APP; }};
-		BF_XCF = {{ isa = PBXBuildFile; fileRef = F_XCF; }};
-		PH_SRC = {{ isa = PBXSourcesBuildPhase; files = ( BF_APP ); }};
-		PH_COPY = {{ isa = PBXCopyFilesBuildPhase; dstPath = ""; {phase_attrs} files = ( BF_XCF ); }};
-		T_APP = {{
-			isa = PBXNativeTarget;
-			buildConfigurationList = CL_APP;
-			buildPhases = ( PH_SRC, PH_COPY );
-			dependencies = ();
-			name = Demo;
-			productName = Demo;
-			productType = "com.apple.product-type.application";
-		}};
-		P_CFG = {{ isa = XCBuildConfiguration; buildSettings = {{ SDKROOT = iphoneos; PRODUCT_BUNDLE_IDENTIFIER = "com.example.demo"; }}; name = Debug; }};
-		P_CL = {{ isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; }};
-		CFG_APP = {{ isa = XCBuildConfiguration; buildSettings = {{ PRODUCT_NAME = Demo; }}; name = Debug; }};
-		CL_APP = {{ isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; }};
-	}};
-	rootObject = ROOT;
-}}
-"#
-            );
-            std::fs::write(xp.join("project.pbxproj"), pbx).unwrap();
-            crate::pbxproj_build::PbxProject::parse_xcodeproj_for_platform(
-                &xp,
-                "Debug",
-                xcloom_core::config::ApplePlatform::IosSimulator,
-                Some("27.0"),
-            )
-            .unwrap()
-        };
-
-        let ok_proj = parse_with_phase_attrs("dstSubfolder = Frameworks;");
-        assert!(
-            !ok_proj
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "copy-files"),
-            "valid dstSubfolder=Frameworks on xcframework phase must pass: {:?}",
-            ok_proj.unsupported_inputs
-        );
-
-        let unknown_proj = parse_with_phase_attrs("dstSubfolder = MadeUp;");
-        assert!(
-            unknown_proj
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "copy-files"
-                    && u.item.contains("unknown dstSubfolder='MadeUp'")),
-            "unknown dstSubfolder on xcframework-only phase must fail closed: {:?}",
-            unknown_proj.unsupported_inputs
-        );
-
-        let conflict_proj =
-            parse_with_phase_attrs("dstSubfolder = PlugIns; dstSubfolderSpec = 10;");
-        assert!(
-            conflict_proj
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "copy-files" && u.item.contains("conflicting")),
-            "conflicting dstSubfolder + dstSubfolderSpec on xcframework-only phase must fail closed: {:?}",
-            conflict_proj.unsupported_inputs
-        );
-    }
-
-    #[test]
-    fn sources_phase_handles_declared_swift_and_fails_closed_on_undeclared_or_objc_built_products_refs(
-    ) {
-        let parse_case = |fref_line: &str,
-                          script_phase: &str,
-                          phase_list: &str,
-                          xcf_body: Option<&str>| {
-            let td = tempfile::tempdir().unwrap();
-            let repo = td.path().join("repo");
-            let xp = repo.join("Demo.xcodeproj");
-            std::fs::create_dir_all(&xp).unwrap();
-            std::fs::write(repo.join("App.swift"), "import Foundation\n").unwrap();
-            if let Some(body) = xcf_body {
-                std::fs::write(repo.join("Out.xcfilelist"), body).unwrap();
-            }
-            let pbx = format!(
-                r#"// !$*UTF8*$!
-{{
-	archiveVersion = 1;
-	objectVersion = 56;
-	objects = {{
-		ROOT = {{ isa = PBXProject; buildConfigurationList = P_CL; mainGroup = GRP; targets = ( T_APP ); }};
-		GRP = {{ isa = PBXGroup; children = ( F_APP, F_GEN ); sourceTree = "<group>"; }};
-		F_APP = {{ isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; }};
-		{fref_line}
-		BF_APP = {{ isa = PBXBuildFile; fileRef = F_APP; }};
-		BF_GEN = {{ isa = PBXBuildFile; fileRef = F_GEN; }};
-		{script_phase}
-		PH_SRC = {{ isa = PBXSourcesBuildPhase; files = ( BF_APP, BF_GEN ); }};
-		T_APP = {{
-			isa = PBXNativeTarget;
-			buildConfigurationList = CL_APP;
-			buildPhases = ( {phase_list} );
-			dependencies = ();
-			name = Demo;
-			productName = Demo;
-			productType = "com.apple.product-type.application";
-		}};
-		P_CFG = {{ isa = XCBuildConfiguration; buildSettings = {{ SDKROOT = iphoneos; PRODUCT_BUNDLE_IDENTIFIER = "com.example.demo"; }}; name = Debug; }};
-		P_CL = {{ isa = XCConfigurationList; buildConfigurations = ( P_CFG ); defaultConfigurationName = Debug; }};
-		CFG_APP = {{ isa = XCBuildConfiguration; buildSettings = {{ PRODUCT_NAME = Demo; }}; name = Debug; }};
-		CL_APP = {{ isa = XCConfigurationList; buildConfigurations = ( CFG_APP ); defaultConfigurationName = Debug; }};
-	}};
-	rootObject = ROOT;
-}}
-"#
-            );
-            std::fs::write(xp.join("project.pbxproj"), pbx).unwrap();
-            crate::pbxproj_build::PbxProject::parse_xcodeproj_for_platform(
-                &xp,
-                "Debug",
-                xcloom_core::config::ApplePlatform::IosSimulator,
-                Some("27.0"),
-            )
-            .unwrap()
-        };
-
-        // 1. Script-declared generated Swift file via outputPaths -> allowed cleanly.
-        let declared_swift = parse_case(
-            r#"F_GEN = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Secrets.swift; path = "../Secrets/Secrets.swift"; sourceTree = BUILT_PRODUCTS_DIR; };"#,
-            r#"PH_GEN = { isa = PBXShellScriptBuildPhase; name = "Gen"; shellPath = /bin/sh; shellScript = "echo ok"; outputPaths = ( "$(BUILD_DIR)/Secrets/Secrets.swift" ); };"#,
-            "PH_GEN, PH_SRC",
-            None,
-        );
-        assert_eq!(declared_swift.targets[0].sources.len(), 1);
-        assert!(
-            !declared_swift
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "unsupported-source"),
-            "declared PreCompile Swift output must not trigger generated-source fallback: {:?}",
-            declared_swift.unsupported_inputs
-        );
-
-        // 2. Script-declared generated Swift file via outputFileListPaths (.xcfilelist) -> allowed.
-        let declared_xcfilelist = parse_case(
-            r#"F_GEN = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Gen.swift; path = "Gen.swift"; sourceTree = DERIVED_FILE_DIR; };"#,
-            r#"PH_GEN = { isa = PBXShellScriptBuildPhase; name = "Gen"; shellPath = /bin/sh; shellScript = "echo ok"; outputFileListPaths = ( "$(SRCROOT)/Out.xcfilelist" ); };"#,
-            "PH_GEN, PH_SRC",
-            Some("# outputs\n$(DERIVED_FILE_DIR)/Gen.swift\n"),
-        );
-        assert!(
-            !declared_xcfilelist
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "unsupported-source"),
-            "xcfilelist-declared PreCompile Swift output must pass: {:?}",
-            declared_xcfilelist.unsupported_inputs
-        );
-
-        // 3. Undeclared BUILT_PRODUCTS_DIR .swift ref -> fails closed with generated-source!
-        let undeclared_swift = parse_case(
-            r#"F_GEN = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Missing.swift; path = "../Secrets/Missing.swift"; sourceTree = BUILT_PRODUCTS_DIR; };"#,
-            "",
-            "PH_SRC",
-            None,
-        );
-        assert!(
-            undeclared_swift
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "unsupported-source" && u.item.contains("Missing.swift")),
-            "undeclared BUILT_PRODUCTS_DIR .swift ref must fail closed: {:?}",
-            undeclared_swift.unsupported_inputs
-        );
-
-        // 4. Generated BUILT_PRODUCTS_DIR .m ref (even if declared in script) -> fails closed!
-        let generated_objc = parse_case(
-            r#"F_GEN = { isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = Gen.m; path = "Gen.m"; sourceTree = BUILT_PRODUCTS_DIR; };"#,
-            r#"PH_GEN = { isa = PBXShellScriptBuildPhase; name = "Gen"; shellPath = /bin/sh; shellScript = "echo ok"; outputPaths = ( "$(BUILT_PRODUCTS_DIR)/Gen.m" ); };"#,
-            "PH_GEN, PH_SRC",
-            None,
-        );
-        assert!(
-            generated_objc
-                .unsupported_inputs
-                .iter()
-                .any(|u| u.category == "unsupported-source" && u.item.contains("Gen.m")),
-            "generated BUILT_PRODUCTS_DIR .m ref must fail closed: {:?}",
-            generated_objc.unsupported_inputs
-        );
-    }
+    String::new()
 }
+
+#[cfg(test)]
+#[path = "build_phases_tests.rs"]
+mod copy_files_destination_tests;

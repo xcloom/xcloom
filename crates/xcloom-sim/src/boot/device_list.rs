@@ -372,11 +372,12 @@ pub fn select_shutdown_native_iphone_candidates(
 /// Parsed `launchd_sim` boot-instance metadata for one simulator UDID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimBootInstanceInfo {
-    /// Canonical `<pid>:<lstart>` boot-instance token.
+    /// Canonical timezone-independent `<pid>:<start_unix_sec>` boot-instance token (falling back
+    /// to `<pid>:<lstart>` only when a legacy/synthetic line carries an unparseable timestamp).
     pub token: String,
     /// Live `launchd_sim` process ID.
     pub pid: u32,
-    /// Boot start timestamp in Unix epoch seconds (`pbi_start_tvsec` on macOS or parsed `lstart`).
+    /// Boot start timestamp in Unix epoch seconds (`pbi_start_tvsec` on macOS or parsed UTC `lstart`).
     pub start_unix_sec: Option<u64>,
 }
 
@@ -410,58 +411,87 @@ pub fn process_start_unix_sec(_pid: u32) -> Option<u64> {
     None
 }
 
-/// Parse a POSIX `ps lstart` timestamp (`"Fri Nov 20 04:21:30 2026"`) into Unix epoch seconds
-/// in the local timezone (matching how `/bin/ps -axo lstart=` formats process start times).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parse a POSIX `ps lstart` timestamp (`"Fri Nov 20 04:21:30 2026"`) in UTC into Unix epoch
+/// seconds (matching `/bin/ps` invoked with `LC_ALL=C TZ=UTC`). Pure arithmetic: immune to the
+/// caller's `TZ` environment variable.
 pub fn parse_lstart_to_unix_sec(lstart: &str) -> Option<u64> {
     let parts: Vec<&str> = lstart.split_whitespace().collect();
     if parts.len() != 5 {
         return None;
     }
-    let mon: libc::c_int = match parts[1] {
-        "Jan" => 0,
-        "Feb" => 1,
-        "Mar" => 2,
-        "Apr" => 3,
-        "May" => 4,
-        "Jun" => 5,
-        "Jul" => 6,
-        "Aug" => 7,
-        "Sep" => 8,
-        "Oct" => 9,
-        "Nov" => 10,
-        "Dec" => 11,
+    let month: i64 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
         _ => return None,
     };
-    let mday: libc::c_int = parts[2].parse().ok()?;
+    let day: i64 = parts[2].parse().ok()?;
     let mut hms = parts[3].split(':');
-    let hour: libc::c_int = hms.next()?.parse().ok()?;
-    let min: libc::c_int = hms.next()?.parse().ok()?;
-    let sec: libc::c_int = hms.next()?.parse().ok()?;
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
     if hms.next().is_some() {
         return None;
     }
-    let year: libc::c_int = parts[4].parse().ok()?;
-    if year < 1970 {
+    let year: i64 = parts[4].parse().ok()?;
+    if year < 1970
+        || day < 1
+        || day > days_in_month(year, month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
         return None;
     }
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = mon;
-    tm.tm_mday = mday;
-    tm.tm_hour = hour;
-    tm.tm_min = min;
-    tm.tm_sec = sec;
-    tm.tm_isdst = -1;
-    let epoch = unsafe { libc::mktime(&mut tm) };
-    if epoch < 0 {
-        None
-    } else {
-        Some(epoch as u64)
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
     }
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    u64::try_from(secs).ok()
 }
 
-/// Parse a boot-instance token line (`"<pid>:<lstart>"` or `"<pid>:<lstart>|<unix_sec>"`) into
-/// [`SimBootInstanceInfo`].
+/// Parse a boot-instance token line (`"<pid>:<unix_sec>"`, `"<pid>:<lstart>"`, or
+/// `"<pid>:<lstart>|<unix_sec>"`) into [`SimBootInstanceInfo`].
 pub fn parse_sim_boot_instance_token_line(raw: &str) -> Option<SimBootInstanceInfo> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -474,14 +504,16 @@ pub fn parse_sim_boot_instance_token_line(raw: &str) -> Option<SimBootInstanceIn
         },
         None => (trimmed, None),
     };
-    let (pid_str, lstart_str) = token_part.split_once(':')?;
+    let (pid_str, rest_str) = token_part.split_once(':')?;
     let pid = pid_str.trim().parse::<u32>().ok()?;
-    let lstart_norm = lstart_str.split_whitespace().collect::<Vec<_>>().join(" ");
-    if lstart_norm.is_empty() {
+    let rest_norm = rest_str.split_whitespace().collect::<Vec<_>>().join(" ");
+    if rest_norm.is_empty() {
         return None;
     }
-    let token = format!("{pid}:{lstart_norm}");
-    let start_unix_sec = explicit_epoch.or_else(|| parse_lstart_to_unix_sec(&lstart_norm));
+    let token = format!("{pid}:{rest_norm}");
+    let start_unix_sec = explicit_epoch
+        .or_else(|| rest_norm.parse::<u64>().ok())
+        .or_else(|| parse_lstart_to_unix_sec(&rest_norm));
     Some(SimBootInstanceInfo {
         token,
         pid,
@@ -489,7 +521,8 @@ pub fn parse_sim_boot_instance_token_line(raw: &str) -> Option<SimBootInstanceIn
     })
 }
 
-/// Parse [`SimBootInstanceInfo`] for simulator `udid` from `/bin/ps -axo pid=,lstart=,args=` output.
+/// Parse [`SimBootInstanceInfo`] for simulator `udid` from `LC_ALL=C TZ=UTC /bin/ps -axo pid=,lstart=,args=`
+/// output, emitting a timezone-independent canonical `<pid>:<start_unix_sec>` boot token.
 pub fn parse_sim_boot_instance_info_from_ps(
     ps_stdout: &str,
     udid: &str,
@@ -508,8 +541,11 @@ pub fn parse_sim_boot_instance_info_from_ps(
             && let Ok(pid) = cols[0].parse::<u32>()
         {
             let lstart = cols[1..6].join(" ");
-            let token = format!("{pid}:{lstart}");
             let start_unix_sec = parse_lstart_to_unix_sec(&lstart);
+            let token = match start_unix_sec {
+                Some(epoch) => format!("{pid}:{epoch}"),
+                None => format!("{pid}:{lstart}"),
+            };
             return Some(SimBootInstanceInfo {
                 token,
                 pid,
@@ -520,22 +556,29 @@ pub fn parse_sim_boot_instance_info_from_ps(
     None
 }
 
-/// Parse the unique `launchd_sim` boot-instance token (`<pid>:<lstart>`) for simulator `udid` from
-/// `/bin/ps -axo pid=,lstart=,args=` output.
+/// Parse the canonical timezone-independent `launchd_sim` boot-instance token
+/// (`<pid>:<start_unix_sec>`) for simulator `udid` from `LC_ALL=C TZ=UTC /bin/ps -axo pid=,lstart=,args=`
+/// output.
 pub fn parse_sim_boot_instance_token_from_ps(ps_stdout: &str, udid: &str) -> Option<String> {
     parse_sim_boot_instance_info_from_ps(ps_stdout, udid).map(|info| info.token)
 }
 
-/// Query live [`SimBootInstanceInfo`] (`<pid>:<lstart>` + kernel `pbi_start_tvsec`) for `udid`.
+/// Build the timezone-independent `/bin/ps` command used to inspect `launchd_sim` processes.
+pub(crate) fn ps_boot_instance_command() -> Command {
+    let mut cmd = Command::new("/bin/ps");
+    cmd.env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args(["-axo", "pid=,lstart=,args="]);
+    cmd
+}
+
+/// Query live [`SimBootInstanceInfo`] (`<pid>:<start_unix_sec>` + kernel `pbi_start_tvsec`) for
+/// `udid`. Immune to the caller's `TZ` environment variable.
 pub fn query_sim_boot_instance_info(udid: &str) -> Option<SimBootInstanceInfo> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let out = Command::new("/bin/ps")
-        .env("LC_ALL", "C")
-        .args(["-axo", "pid=,lstart=,args="])
-        .output()
-        .ok()?;
+    let out = ps_boot_instance_command().output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -543,11 +586,12 @@ pub fn query_sim_boot_instance_info(udid: &str) -> Option<SimBootInstanceInfo> {
         parse_sim_boot_instance_info_from_ps(&String::from_utf8_lossy(&out.stdout), udid)?;
     if let Some(kernel_start) = process_start_unix_sec(info.pid) {
         info.start_unix_sec = Some(kernel_start);
+        info.token = format!("{}:{kernel_start}", info.pid);
     }
     Some(info)
 }
 
-/// Query the live `launchd_sim` boot-instance token (`<pid>:<lstart>`) for `udid` on macOS.
+/// Query the live `launchd_sim` boot-instance token (`<pid>:<start_unix_sec>`) for `udid` on macOS.
 pub fn query_sim_boot_instance_token(udid: &str) -> Option<String> {
     query_sim_boot_instance_info(udid).map(|info| info.token)
 }

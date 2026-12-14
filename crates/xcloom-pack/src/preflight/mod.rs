@@ -16,17 +16,13 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod third_party_sdks_tests;
 
-use crate::diff_oracle::{
-    ensure_no_symlink_ancestors, validate_confined_zip_rel_path, APPLE_DOUBLE_MAGIC,
-};
+use crate::unzip::{unpack_zip_confined_impl, ZipUnpackMode};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use xcloom_core::config::ExportMethod;
-use xcloom_core::zip_read::ZipArchiveReader;
 
 use guideline_252::collect_archive_dsyms_252_issues_with_limits;
 pub use guideline_252::{
@@ -67,7 +63,7 @@ pub(crate) use third_party_sdks::{
 pub const MAX_PREFLIGHT_IPA_ENTRIES: usize = 1_000_000;
 pub const MAX_PREFLIGHT_TOTAL_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_PREFLIGHT_SINGLE_ENTRY_BYTES: u64 = MAX_PREFLIGHT_TOTAL_EXTRACTED_BYTES;
-pub const MAX_DEFLATE_EXPANSION_RATIO: u64 = 1032;
+pub use crate::unzip::MAX_DEFLATE_EXPANSION_RATIO;
 
 /// What the `XCLOOM-252-*` scan covers, quoted in gate errors so nobody reads it as a general
 /// Guideline 2.5.2 (downloaded / interpreted code) detector.
@@ -477,7 +473,8 @@ fn collect_sorted_app_bundles_in_dir(
 /// Extract an `.ipa` / `.zip` for preflight with bounded memory: every member is streamed to disk
 /// (never buffered whole), its inflated length must equal the central-directory size and its CRC-32
 /// must match, members may not overlap, and the declared expansion ratio may not exceed DEFLATE's
-/// physical maximum. See the limit constants at the top of this module for the rationale.
+/// physical maximum. Delegates to the canonical [`unpack_zip_confined_impl`] engine in
+/// [`ZipUnpackMode::Preflight`] so `.DS_Store` members stay on disk for auditing.
 pub fn unpack_ipa_streaming_for_preflight(
     ipa_path: &Path,
     stage_dir: &Path,
@@ -485,146 +482,15 @@ pub fn unpack_ipa_streaming_for_preflight(
     max_single_entry_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<()> {
-    use std::io::Write;
-
-    let mut zr = ZipArchiveReader::open(ipa_path)?;
-    let entries = zr.entries().to_vec();
-    if entries.len() > max_entries {
-        bail!(
-            "IPA archive '{}' has {} entries (exceeds safety limit {max_entries})",
-            ipa_path.display(),
-            entries.len()
-        );
-    }
-    if let Ok(rm) = fs::symlink_metadata(stage_dir)
-        && rm.file_type().is_symlink()
-    {
-        bail!(
-            "refusing symlinked IPA staging directory '{}'",
-            stage_dir.display()
-        );
-    }
-    fs::create_dir_all(stage_dir)?;
-
-    // Members may not share bytes (overlapped-file zip bomb) or run into the central directory.
-    if zr.has_overlapping_entries()? {
-        bail!(
-            "IPA archive '{}' has overlapping members (overlapped-file zip bomb)",
-            ipa_path.display()
-        );
-    }
-
-    let mut total_unpacked = 0u64;
-    for meta in &entries {
-        let rel = validate_confined_zip_rel_path(&meta.name)?;
-        if meta.is_symlink() {
-            bail!(
-                "unsafe symlink entry '{}' rejected in IPA archive '{}'",
-                meta.name,
-                ipa_path.display()
-            );
-        }
-        // Nothing is skipped by name: this gate must scan every member, including a Mach-O that is
-        // merely named like Finder metadata. Real AppleDouble sidecars are dropped after extraction,
-        // once their content proves what they are.
-        let base_name = rel
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let dst = stage_dir.join(&rel);
-        if meta.is_dir() {
-            ensure_no_symlink_ancestors(stage_dir, &dst)?;
-            match fs::symlink_metadata(&dst) {
-                Ok(existing) if existing.file_type().is_symlink() || !existing.is_dir() => bail!(
-                    "IPA directory entry '{}' collides with non-directory at '{}'",
-                    meta.name,
-                    dst.display()
-                ),
-                Ok(_) => {}
-                Err(_) => fs::create_dir_all(&dst)?,
-            }
-            continue;
-        }
-
-        let remaining_total = max_total_bytes.saturating_sub(total_unpacked);
-        let entry_cap = remaining_total.min(max_single_entry_bytes);
-        if meta.uncompressed_size > entry_cap {
-            bail!(
-                "IPA archive '{}' entry '{}' exceeds extraction budget ({} > {entry_cap} bytes; Apple's maximum uncompressed build size is 4 GB)",
-                ipa_path.display(),
-                meta.name,
-                meta.uncompressed_size
-            );
-        }
-        match meta.method {
-            0 if meta.compressed_size != meta.uncompressed_size => bail!(
-                "stored ZIP member '{}' declares compressed size {} != uncompressed size {}",
-                meta.name,
-                meta.compressed_size,
-                meta.uncompressed_size
-            ),
-            8 if meta.uncompressed_size
-                > meta
-                    .compressed_size
-                    .saturating_mul(MAX_DEFLATE_EXPANSION_RATIO)
-                    .saturating_add(1024) =>
-            {
-                bail!(
-                    "ZIP member '{}' declares an expansion ratio above DEFLATE's {MAX_DEFLATE_EXPANSION_RATIO}:1 maximum ({} -> {} bytes)",
-                    meta.name,
-                    meta.compressed_size,
-                    meta.uncompressed_size
-                )
-            }
-            0 | 8 => {}
-            other => bail!(
-                "unsupported ZIP compression method {other} on '{}'",
-                meta.name
-            ),
-        }
-
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        ensure_no_symlink_ancestors(stage_dir, &dst)?;
-        if let Ok(existing) = fs::symlink_metadata(&dst)
-            && (existing.file_type().is_symlink() || existing.is_dir())
-        {
-            bail!(
-                "IPA file entry '{}' collides with symlink or directory at '{}'",
-                meta.name,
-                dst.display()
-            );
-        }
-
-        let mut out = std::io::BufWriter::with_capacity(256 * 1024, fs::File::create(&dst)?);
-        // Fails when the member inflates past or short of its declared size or its CRC-32 differs.
-        let written = zr.copy_member_verified(meta, &mut out)?;
-        out.flush()?;
-        drop(out);
-        total_unpacked += written;
-        if base_name.starts_with("._") {
-            let mut magic = [0u8; 4];
-            let is_apple_double = fs::File::open(&dst)
-                .and_then(|mut f| f.read_exact(&mut magic))
-                .map(|_| magic == APPLE_DOUBLE_MAGIC)
-                .unwrap_or(false);
-            if is_apple_double {
-                fs::remove_file(&dst)?;
-                continue;
-            }
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let unix_mode = (meta.external_attr >> 16) & 0o777;
-            let mode = if unix_mode & 0o111 != 0 { 0o755 } else { 0o644 };
-            fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
-        }
-    }
-    Ok(())
+    unpack_zip_confined_impl(
+        ipa_path,
+        stage_dir,
+        max_entries,
+        max_single_entry_bytes,
+        max_total_bytes,
+        ZipUnpackMode::Preflight,
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn resolve_app_bundles_for_preflight(

@@ -98,7 +98,7 @@ use anyhow::{bail, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
-use std::process::Command;
+use xcloom_core::simctl_runner::SimctlCommand;
 
 #[cfg(target_os = "macos")]
 pub(super) const XCRUN_BIN: &str = "/usr/bin/xcrun";
@@ -146,8 +146,7 @@ pub fn cleanup_stale_probe_temp_files(log_path: &Path) {
 pub fn verify_sim_app_installed(udid: &str, bundle_id: &str) -> Result<PathBuf> {
     let udid = validate_udid(udid)?;
     let bundle_id = validate_bundle_id(bundle_id)?;
-    let out = Command::new(XCRUN_BIN)
-        .args(["simctl", "get_app_container", udid, bundle_id, "app"])
+    let out = SimctlCommand::get_app_container(udid, bundle_id, "app")
         .output()
         .context("running xcrun simctl get_app_container")?;
     if !out.status.success() {

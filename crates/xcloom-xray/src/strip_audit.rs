@@ -95,5 +95,5 @@ pub(crate) fn symtab_insight(binaries: &[MachoBinaryAudit]) -> Option<XrayInsigh
 }
 
 #[cfg(test)]
-#[path = "strip_audit_test.rs"]
+#[path = "strip_audit_tests.rs"]
 mod tests;

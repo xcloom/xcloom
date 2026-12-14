@@ -14,15 +14,14 @@ use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use xcloom_core::macho::{
-    extract_macho_superblob_metadata, is_macho_or_fat_file, parse_macho_dylib_loads,
+    extract_macho_entitlements_section, extract_macho_superblob_metadata, is_macho_or_fat_file,
+    parse_macho_dylib_loads,
 };
-use xcloom_core::plist_ext::{
-    extract_cms_plist, parse_plist_dict_bytes, read_plist_preserving_format,
-};
+use xcloom_core::plist_ext::{extract_cms_plist, read_plist_preserving_format};
 use xcloom_core::swift_syntax::{extract_swift_imports, swift_source_contains_identifier};
 
 const MAX_PROJECT_WALK_DEPTH: usize = 5;
@@ -31,7 +30,6 @@ pub(crate) const MAX_PROJECT_SOURCE_IMPORTS_FILES: usize = 512;
 const MAX_SOURCE_IMPORT_PREFIX_BYTES: usize = 4096;
 pub(crate) const MAX_BUNDLE_FRAMEWORKS_SCAN: usize = 64;
 const MAX_TEXT_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ENTITLEMENTS_SECTION_BYTES: u64 = 1024 * 1024;
 const MAX_MACHO_SYMBOL_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 const SKIP_PROJECT_DIRS: &[&str] = &[
@@ -484,188 +482,6 @@ fn binary_contains_ascii_needle(path: &Path, needle: &[u8]) -> bool {
     false
 }
 
-fn read_u32_endian(buf: &[u8], off: usize, big_endian: bool) -> Option<u32> {
-    let slice = buf.get(off..off + 4)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(if big_endian {
-        u32::from_be_bytes(arr)
-    } else {
-        u32::from_le_bytes(arr)
-    })
-}
-
-fn read_u64_endian(buf: &[u8], off: usize, big_endian: bool) -> Option<u64> {
-    let slice = buf.get(off..off + 8)?;
-    let arr: [u8; 8] = slice.try_into().ok()?;
-    Some(if big_endian {
-        u64::from_be_bytes(arr)
-    } else {
-        u64::from_le_bytes(arr)
-    })
-}
-
-fn fixed_cstr(bytes: &[u8]) -> &str {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end]).unwrap_or("")
-}
-
-/// Extract embedded `__TEXT,__entitlements` plist section from a Thin or FAT Mach-O binary via
-/// bounded `File` + `Seek` (used by iOS Simulator builds linked with `-sectcreate __TEXT
-/// __entitlements`).
-fn extract_macho_text_entitlements_section(path: &Path) -> Option<Dictionary> {
-    const MH_MAGIC: u32 = 0xfeedface;
-    const MH_CIGAM: u32 = 0xcefaedfe;
-    const MH_MAGIC_64: u32 = 0xfeedfacf;
-    const MH_CIGAM_64: u32 = 0xcffaedfe;
-    const FAT_MAGIC: u32 = 0xcafebabe;
-    const FAT_CIGAM: u32 = 0xbebafeca;
-    const FAT_MAGIC_64: u32 = 0xcafebabf;
-    const FAT_CIGAM_64: u32 = 0xbfbafeca;
-    const LC_SEGMENT: u32 = 0x01;
-    const LC_SEGMENT_64: u32 = 0x19;
-
-    let mut f = File::open(path).ok()?;
-    let file_len = f.seek(SeekFrom::End(0)).ok()?;
-    if file_len < 28 {
-        return None;
-    }
-    f.seek(SeekFrom::Start(0)).ok()?;
-    let mut magic_hdr = [0u8; 8];
-    f.read_exact(&mut magic_hdr).ok()?;
-    let raw_be = u32::from_be_bytes(magic_hdr[0..4].try_into().ok()?);
-
-    let slice_offsets: Vec<u64> = match raw_be {
-        FAT_MAGIC | FAT_CIGAM => {
-            let be = raw_be == FAT_MAGIC;
-            let nfat = read_u32_endian(&magic_hdr, 4, be)? as usize;
-            if nfat == 0 || nfat > 64 {
-                return None;
-            }
-            let mut table = vec![0u8; nfat * 20];
-            f.read_exact(&mut table).ok()?;
-            (0..nfat)
-                .filter_map(|i| read_u32_endian(&table, i * 20 + 8, be).map(u64::from))
-                .collect()
-        }
-        FAT_MAGIC_64 | FAT_CIGAM_64 => {
-            let be = raw_be == FAT_MAGIC_64;
-            let nfat = read_u32_endian(&magic_hdr, 4, be)? as usize;
-            if nfat == 0 || nfat > 64 {
-                return None;
-            }
-            let mut table = vec![0u8; nfat * 32];
-            f.read_exact(&mut table).ok()?;
-            (0..nfat)
-                .filter_map(|i| read_u64_endian(&table, i * 32 + 8, be))
-                .collect()
-        }
-        MH_MAGIC | MH_CIGAM | MH_MAGIC_64 | MH_CIGAM_64 => vec![0],
-        _ => return None,
-    };
-
-    for slice_off in slice_offsets {
-        f.seek(SeekFrom::Start(slice_off)).ok()?;
-        let mut hdr = [0u8; 32];
-        f.read_exact(&mut hdr[..28]).ok()?;
-        let smagic = u32::from_be_bytes(hdr[0..4].try_into().ok()?);
-        let (is_64, be) = match smagic {
-            MH_MAGIC_64 => (true, true),
-            MH_CIGAM_64 => (true, false),
-            MH_MAGIC => (false, true),
-            MH_CIGAM => (false, false),
-            _ => continue,
-        };
-        if is_64 {
-            f.read_exact(&mut hdr[28..32]).ok()?;
-        }
-        let ncmds = read_u32_endian(&hdr, 16, be)? as usize;
-        let sizeofcmds = read_u32_endian(&hdr, 20, be)? as usize;
-        if sizeofcmds > 16 * 1024 * 1024 {
-            continue;
-        }
-        let mut cmds = vec![0u8; sizeofcmds];
-        f.read_exact(&mut cmds).ok()?;
-
-        let mut off = 0usize;
-        for _ in 0..ncmds {
-            if off + 8 > cmds.len() {
-                break;
-            }
-            let cmd = read_u32_endian(&cmds, off, be)?;
-            let cmdsize = read_u32_endian(&cmds, off + 4, be)? as usize;
-            if cmdsize < 8 || off + cmdsize > cmds.len() {
-                break;
-            }
-            if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
-                let segname = fixed_cstr(&cmds[off + 8..off + 24]);
-                let nsects = read_u32_endian(&cmds, off + 64, be)? as usize;
-                let max_sects = (cmdsize - 72) / 80;
-                if segname == "__TEXT" && nsects <= max_sects {
-                    for s in 0..nsects {
-                        let so = off + 72 + s * 80;
-                        let sectname = fixed_cstr(&cmds[so..so + 16]);
-                        if sectname == "__entitlements" {
-                            let size = read_u64_endian(&cmds, so + 40, be)?;
-                            let file_off = read_u32_endian(&cmds, so + 48, be)? as u64;
-                            let abs_off = slice_off.checked_add(file_off)?;
-                            if size > 0
-                                && size <= MAX_ENTITLEMENTS_SECTION_BYTES
-                                && abs_off.checked_add(size)? <= file_len
-                            {
-                                f.seek(SeekFrom::Start(abs_off)).ok()?;
-                                let mut raw = vec![0u8; size as usize];
-                                f.read_exact(&mut raw).ok()?;
-                                let trimmed = if raw.starts_with(b"bplist") {
-                                    raw.as_slice()
-                                } else {
-                                    let end =
-                                        raw.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
-                                    &raw[..end]
-                                };
-                                if let Ok(dict) = parse_plist_dict_bytes(trimmed)
-                                    && !dict.is_empty()
-                                {
-                                    return Some(dict);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if cmd == LC_SEGMENT && cmdsize >= 56 {
-                let segname = fixed_cstr(&cmds[off + 8..off + 24]);
-                let nsects = read_u32_endian(&cmds, off + 48, be)? as usize;
-                let max_sects = (cmdsize - 56) / 68;
-                if segname == "__TEXT" && nsects <= max_sects {
-                    for s in 0..nsects {
-                        let so = off + 56 + s * 68;
-                        let sectname = fixed_cstr(&cmds[so..so + 16]);
-                        if sectname == "__entitlements" {
-                            let size = read_u32_endian(&cmds, so + 36, be)? as u64;
-                            let file_off = read_u32_endian(&cmds, so + 40, be)? as u64;
-                            let abs_off = slice_off.checked_add(file_off)?;
-                            if size > 0
-                                && size <= MAX_ENTITLEMENTS_SECTION_BYTES
-                                && abs_off.checked_add(size)? <= file_len
-                            {
-                                f.seek(SeekFrom::Start(abs_off)).ok()?;
-                                let mut raw = vec![0u8; size as usize];
-                                f.read_exact(&mut raw).ok()?;
-                                if let Ok(dict) = parse_plist_dict_bytes(&raw)
-                                    && !dict.is_empty()
-                                {
-                                    return Some(dict);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            off += cmdsize;
-        }
-    }
-    None
-}
-
 fn inspect_macho_binary(path: &Path, label_prefix: Option<&str>, state: &mut ScanState) {
     if !path.is_file() {
         return;
@@ -735,7 +551,9 @@ fn inspect_macho_binary(path: &Path, label_prefix: Option<&str>, state: &mut Sca
         }
     }
 
-    if let Some(sec_ent) = extract_macho_text_entitlements_section(path) {
+    if let Ok(Some(sec_ent)) = extract_macho_entitlements_section(path)
+        && !sec_ent.is_empty()
+    {
         inspect_entitlements_dict(&sec_ent, &ent_source, state);
     }
 }

@@ -20,9 +20,27 @@ mod clang;
 mod link;
 mod swift;
 
-pub use clang::*;
-pub use link::*;
-pub use swift::*;
+pub use clang::{
+    build_clang_action_breakdown, build_clang_flags_pure, build_clang_single_file_argv_pure,
+    compute_clang_cache_key_pure, ClangBreakdownSpec, ClangCacheKeyInput, ClangFlagsSpec,
+};
+pub use link::{
+    build_link_action_breakdown, build_link_clang_args_pure, build_link_flags_and_key_flags_pure,
+    compute_link_cache_key_pure, DynamicSpmLinkKind, LinkBreakdownSpec, LinkCacheKeyPureInput,
+    LinkClangArgsSpec, LinkDepFact, LinkFlagsSpec, SpmLinkFact,
+};
+#[cfg(test)]
+pub(in crate::direct_macos) use swift::lower_swiftc_args_to_frontend_args;
+pub use swift::{
+    build_hot_frontend_common_args_pure, build_spm_swift_common_args_pure,
+    build_swift_action_breakdown, build_swift_driver_invocation_pure,
+    build_swift_frontend_emit_module_args_pure, build_xcode_swift_base_flags_pure,
+    HotFrontendCommonArgsSpec, SpmDepSearchInput, SpmSwiftCommonFlagsSpec, SwiftBreakdownSpec,
+    SwiftDriverInvocationSpec, SwiftDriverMode, SwiftEmitModuleArgSpec, XcodeSwiftBaseFlagsSpec,
+};
+pub(in crate::direct_macos) use swift::{
+    compute_explicit_args_pcm_hash, lower_swiftc_to_frontend_common,
+};
 
 use super::explicit_modules::{
     apply_explicit_modules_to_driver_args, apply_explicit_modules_to_frontend_args,
@@ -319,7 +337,7 @@ impl SwiftSourceReader {
 
     /// Streaming bounded SHA-256 hex digest of a Swift source file without buffering the entire
     /// file into memory.
-    pub fn sha256_hex(path: &Path) -> Result<String> {
+    pub fn sha256_file_hex(path: &Path) -> Result<String> {
         use std::io::Read;
         use xcloom_core::fs_safe::{open_bounded_regular_file, BoundedReadError};
         let (mut file, _) =

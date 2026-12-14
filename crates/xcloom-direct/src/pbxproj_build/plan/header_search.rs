@@ -1,7 +1,10 @@
 //! `HEADER_SEARCH_PATHS` token handling, recursive header roots, and local SwiftPM
 //! discovery inside synchronized folders.
 
-use super::*;
+use super::{
+    ensure_path_confined_to_source_root, ensure_single_path_confined_to_source_root,
+    resolve_relative_to_root, split_shell_words, substitute_build_variables, ResolvedPbxTarget,
+};
 use crate::spm_macros::dir_has_any_spm_manifest;
 use anyhow::Result;
 use std::fs;

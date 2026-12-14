@@ -1,8 +1,15 @@
 //! `xcloom hot` / MCP `xcloom_hot` for physical iOS devices: delivery through a tunnel room,
 //! honest results without a device receipt, and typed MCP arguments.
 
+use super::direct_index::unconfirmed_reload_outcome;
+use super::fallback::{deliver_ios_device_patch_at, fallback_rebuild_outcome};
+use super::hot_session::{build_fallback_hot_session_state, FallbackHotSessionMeta};
 use super::*;
 use crate::tunnel_cli::{NewTunnelRoom, TunnelStatePaths};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
 use xcloom_core::edge_tunnel::{
     compute_pair_hmac_hex, compute_relay_pair_gate_hex, tunnel_key_fingerprint, EdgePollResponse,
     PairEdgeRoomRequest, TunnelEnvelope, TunnelKeyPair, TunnelRole, ROOM_TOKEN_HEADER,

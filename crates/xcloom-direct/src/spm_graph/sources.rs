@@ -156,17 +156,25 @@ fn check_symlink_confined_if_symlink(
     Ok(())
 }
 
+struct SpmProcessedResourceCtx<'a> {
+    canon_confine_root: &'a Path,
+    exclude_paths: &'a [PathBuf],
+}
+
 /// Collect resources declared under a `.process(...)` SwiftPM resource rule, enforcing package
-/// confinement, cycle-safe directory traversal, and Linux `unsupported_inputs` reporting.
+/// confinement, `exclude:` path filtering, cycle-safe directory traversal, and Linux
+/// `unsupported_inputs` reporting.
 pub(crate) fn collect_processed_spm_resources(
     path: &Path,
     confine_root: &Path,
+    exclude_paths: &[PathBuf],
     out: &mut Vec<PbxResourceItem>,
     core_data_models: &mut Vec<PathBuf>,
     core_data_mapping_models: &mut Vec<PathBuf>,
     linux_issues: Option<&mut FileIssues<'_>>,
 ) -> Result<()> {
-    if !path.exists() {
+    let norm_path = strip_curdir_components(path);
+    if !norm_path.exists() || is_excluded(&norm_path, exclude_paths) {
         return Ok(());
     }
     let canon_confine_root = fs::canonicalize(confine_root).with_context(|| {
@@ -175,10 +183,14 @@ pub(crate) fn collect_processed_spm_resources(
             confine_root.display()
         )
     })?;
+    let ctx = SpmProcessedResourceCtx {
+        canon_confine_root: &canon_confine_root,
+        exclude_paths,
+    };
     let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     collect_processed_spm_resources_inner(
-        path,
-        &canon_confine_root,
+        &norm_path,
+        &ctx,
         &mut visited_dirs,
         out,
         core_data_models,
@@ -189,17 +201,17 @@ pub(crate) fn collect_processed_spm_resources(
 
 fn collect_processed_spm_resources_inner(
     path: &Path,
-    canon_confine_root: &Path,
+    ctx: &SpmProcessedResourceCtx<'_>,
     visited_dirs: &mut BTreeSet<PathBuf>,
     out: &mut Vec<PbxResourceItem>,
     core_data_models: &mut Vec<PathBuf>,
     core_data_mapping_models: &mut Vec<PathBuf>,
     mut linux_issues: Option<&mut FileIssues<'_>>,
 ) -> Result<()> {
-    if !path.exists() {
+    if !path.exists() || is_excluded(path, ctx.exclude_paths) {
         return Ok(());
     }
-    check_symlink_confined_if_symlink(path, canon_confine_root, "SwiftPM processed resource")?;
+    check_symlink_confined_if_symlink(path, ctx.canon_confine_root, "SwiftPM processed resource")?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -230,8 +242,11 @@ fn collect_processed_spm_resources_inner(
         return Ok(());
     }
     if path.is_dir() {
-        let canon_dir =
-            ensure_confined_canonical(path, canon_confine_root, "SwiftPM processed resource dir")?;
+        let canon_dir = ensure_confined_canonical(
+            path,
+            ctx.canon_confine_root,
+            "SwiftPM processed resource dir",
+        )?;
         if !visited_dirs.insert(canon_dir) {
             return Ok(());
         }
@@ -255,13 +270,18 @@ fn collect_processed_spm_resources_inner(
         if let Some(fname) = path.file_name().and_then(|s| s.to_str())
             && let Some(lang) = fname.strip_suffix(".lproj")
         {
-            let mut children: Vec<PathBuf> =
-                fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
+            let mut children: Vec<PathBuf> = fs::read_dir(path)?
+                .flatten()
+                .map(|e| strip_curdir_components(&e.path()))
+                .collect();
             children.sort();
             for child in children {
+                if is_excluded(&child, ctx.exclude_paths) {
+                    continue;
+                }
                 check_symlink_confined_if_symlink(
                     &child,
-                    canon_confine_root,
+                    ctx.canon_confine_root,
                     "SwiftPM localized resource",
                 )?;
                 if child.is_file() {
@@ -281,18 +301,22 @@ fn collect_processed_spm_resources_inner(
             }
             return Ok(());
         }
-        let mut children: Vec<PathBuf> = fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
+        let mut children: Vec<PathBuf> = fs::read_dir(path)?
+            .flatten()
+            .map(|e| strip_curdir_components(&e.path()))
+            .collect();
         children.sort();
         for child in children {
             let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if name.starts_with('.')
                 || crate::pbxproj_build::support::is_skipped_scratch_or_vcs_dir_name(name)
+                || is_excluded(&child, ctx.exclude_paths)
             {
                 continue;
             }
             collect_processed_spm_resources_inner(
                 &child,
-                canon_confine_root,
+                ctx,
                 visited_dirs,
                 out,
                 core_data_models,

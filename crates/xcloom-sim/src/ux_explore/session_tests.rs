@@ -3,16 +3,24 @@
 use super::*;
 use crate::boot::{SimPlatformFamily, SimulatorDevice};
 use crate::display::SimDisplayTarget;
-use crate::lease::{LeaseToken, SimHost, SimLease};
+use crate::lease::{now_epoch_secs, LeaseToken, SimHost, SimLease};
+use crate::runtime_launch::AppGroupsInspection;
+use crate::snapshot::{cow_namespace_leaf, default_ux_cow_snapshots_root};
+use crate::telemetry::SymbolicatedCrashSummary;
 use crate::tree::{UiElementNode, UiTreeSnapshot};
+use crate::ux_explore::audit::{UxBackendTapReceipt, UxForegroundStatus};
+use crate::ux_explore::report::reject_symlink_components;
 use crate::ux_explore::{
-    generate_ux_report, verify_ux_repro_pack_result, UxReportOptions, UxSnapshotSaveReceipt,
-    UxVariantKind,
+    generate_ux_report, verify_ux_repro_pack_result, UxExploreBackend, UxReportOptions,
+    UxSnapshotSaveReceipt, UxVariantKind,
 };
+use anyhow::{bail, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// Build a tiny valid 2x2 RGBA PNG with solid color `(r, g, b, 255)` so `compare_png_bytes`,
@@ -498,6 +506,8 @@ impl MockLeaseSimHost {
     }
 }
 
+const MOCK_BOOT_TOKEN: &str = "51001:1800000000";
+
 impl SimHost for MockLeaseSimHost {
     fn list_devices(&mut self) -> Result<Vec<SimulatorDevice>> {
         Ok(Vec::new())
@@ -520,6 +530,13 @@ impl SimHost for MockLeaseSimHost {
     }
     fn reset_to_clean_baseline(&mut self, _udid: &str) -> crate::device_state::ResetReport {
         crate::device_state::ResetReport::default()
+    }
+    fn sim_boot_instance_info(&mut self, _udid: &str) -> Option<crate::boot::SimBootInstanceInfo> {
+        Some(crate::boot::SimBootInstanceInfo {
+            token: MOCK_BOOT_TOKEN.to_string(),
+            pid: 51_001,
+            start_unix_sec: Some(1_800_000_000),
+        })
     }
 }
 
@@ -547,6 +564,7 @@ fn write_mock_pool_lease(
         adopted: false,
         slim: true,
         slim_plan: None,
+        boot_token: Some(MOCK_BOOT_TOKEN.to_string()),
         token: token.clone(),
         ..SimLease::default()
     };
@@ -603,7 +621,7 @@ fn full_session_lifecycle_checkpoints_backtrack_stop_and_feeds_pass3_report_and_
     assert_eq!(s1.to_node_id, "n1");
     assert!(!s1.dead_tap);
     assert!(!s1.crashed);
-    assert!(s1.visual_mismatch_pct > 0.0);
+    assert!(s1.visual_mismatch_pct.is_some_and(|p| p > 0.0));
     assert!(
         s1.new_findings
             .iter()
@@ -1515,4 +1533,173 @@ fn explore_and_session_leases_keep_what_the_app_uses() {
         assert_eq!(r.source, crate::boot::SlimPlanSource::Default, "{none:?}");
         assert!(r.plan.is_none());
     }
+}
+
+#[test]
+fn session_step_png_diff_error_records_none_and_subthreshold_emits_dead_tap() {
+    use crate::png_diff::{encode_png_rgba, RgbaImage};
+    use std::collections::VecDeque;
+
+    fn make_png(width: u32, height: u32, base: [u8; 4], changed_pixels: usize) -> Vec<u8> {
+        let total = (width as usize) * (height as usize);
+        let mut pixels = Vec::with_capacity(total * 4);
+        for idx in 0..total {
+            if idx < changed_pixels {
+                pixels.extend_from_slice(&[
+                    base[0].wrapping_add(120),
+                    base[1].wrapping_add(120),
+                    base[2].wrapping_add(120),
+                    255,
+                ]);
+            } else {
+                pixels.extend_from_slice(&base);
+            }
+        }
+        encode_png_rgba(&RgbaImage {
+            width,
+            height,
+            pixels,
+        })
+        .unwrap()
+    }
+
+    struct ScriptedShotSessionBackend {
+        inner: MockSessionBackend,
+        shots: VecDeque<Vec<u8>>,
+    }
+
+    impl UxExploreBackend for ScriptedShotSessionBackend {
+        fn udid(&self) -> &str {
+            self.inner.udid()
+        }
+        fn device_name(&self) -> &str {
+            self.inner.device_name()
+        }
+        fn is_iphone_duo(&self) -> bool {
+            self.inner.is_iphone_duo()
+        }
+        fn read_app_groups(&self, b: &str) -> AppGroupsInspection {
+            self.inner.read_app_groups(b)
+        }
+        fn launch_app(&mut self, b: &str, a: &[String]) -> Result<()> {
+            self.inner.launch_app(b, a)
+        }
+        fn capture_tree(&mut self, d: Option<SimDisplayTarget>) -> Result<UiTreeSnapshot> {
+            self.inner.capture_tree(d)
+        }
+        fn capture_screenshot(&mut self, _d: Option<SimDisplayTarget>) -> Result<Vec<u8>> {
+            Ok(self
+                .shots
+                .pop_front()
+                .unwrap_or_else(|| make_png(100, 100, [240, 244, 250, 255], 0)))
+        }
+        fn tap_element(
+            &mut self,
+            s: &str,
+            p: (f64, f64),
+            d: Option<SimDisplayTarget>,
+            ms: u64,
+        ) -> Result<UxBackendTapReceipt> {
+            self.inner.tap_element(s, p, d, ms)
+        }
+        fn save_cow_snapshot(&mut self, n: &str, b: &str) -> Result<bool> {
+            self.inner.save_cow_snapshot(n, b)
+        }
+        fn restore_cow_snapshot(&mut self, n: &str, b: &str) -> Result<Vec<String>> {
+            self.inner.restore_cow_snapshot(n, b)
+        }
+        fn foreground_app_status(&mut self, b: &str) -> UxForegroundStatus {
+            self.inner.foreground_app_status(b)
+        }
+        fn recent_crashes(
+            &mut self,
+            b: &str,
+            d: Option<&Path>,
+        ) -> Result<Vec<SymbolicatedCrashSummary>> {
+            self.inner.recent_crashes(b, d)
+        }
+        fn recent_error_logs(&mut self, b: &str, w: u64) -> Result<Vec<String>> {
+            self.inner.recent_error_logs(b, w)
+        }
+        fn apply_variant(&mut self, v: UxVariantKind) -> Result<Option<SimDisplayTarget>> {
+            self.inner.apply_variant(v)
+        }
+        fn restore_baseline_ui(&mut self) -> Result<()> {
+            self.inner.restore_baseline_ui()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("sess");
+    let shot_100x100_base = make_png(100, 100, [240, 244, 250, 255], 0);
+    let shot_200x100_fold = make_png(200, 100, [240, 244, 250, 255], 0);
+    let shot_200x100_tiny_delta = make_png(200, 100, [240, 244, 250, 255], 10); // 10 / 20000 = 0.05%
+
+    let mut backend = ScriptedShotSessionBackend {
+        inner: MockSessionBackend::new(),
+        shots: VecDeque::from([
+            shot_100x100_base,
+            shot_200x100_fold,
+            shot_200x100_tiny_delta,
+        ]),
+    };
+
+    let start_opts = UxSessionStartOptions {
+        session_dir: session_dir.clone(),
+        udid: Some(backend.udid().to_string()),
+        bundle_id: Some("com.example.demo".to_string()),
+        ..Default::default()
+    };
+    ux_session_start(&start_opts, "com.example.demo", &mut backend, false).unwrap();
+
+    // 1. Dimension mismatch on fold/rotation (100x100 -> 200x100) with unchanged tree:
+    // visual_mismatch_pct must be None and NO DEAD_TAP finding may be emitted.
+    let s1 = ux_session_step(
+        &session_dir,
+        &UxSessionStepAction::Tap {
+            target: "id:dead_btn".to_string(),
+        },
+        &mut backend,
+    )
+    .unwrap();
+    assert_eq!(s1.visual_mismatch_pct, None);
+    assert!(!s1.dead_tap);
+    assert!(
+        !s1.new_findings.iter().any(|f| f.code == "DEAD_TAP"),
+        "PNG diff error in session step must never emit DEAD_TAP: {:?}",
+        s1.new_findings
+    );
+
+    // 2. Sub-threshold diff (10 / 20000 = 0.05% < 0.08%) with unchanged tree:
+    // visual_mismatch_pct == Some(0.05) and DEAD_TAP IS emitted.
+    let s2 = ux_session_step(
+        &session_dir,
+        &UxSessionStepAction::Tap {
+            target: "id:dead_btn".to_string(),
+        },
+        &mut backend,
+    )
+    .unwrap();
+    assert_eq!(s2.visual_mismatch_pct, Some(0.05));
+    assert!(s2.dead_tap);
+    let dead_finding = s2
+        .new_findings
+        .iter()
+        .find(|f| f.code == "DEAD_TAP")
+        .expect("sub-threshold visual diff in session step must emit DEAD_TAP");
+    assert!(
+        dead_finding.message.contains("0.050%"),
+        "expected formatted percentage in DEAD_TAP message: {}",
+        dead_finding.message
+    );
+
+    // 3. Backwards-compatible UxSessionStepResult JSON deserialization.
+    let mut val = serde_json::to_value(&s2).unwrap();
+    val["visual_mismatch_pct"] = serde_json::json!(7.25);
+    let from_num: UxSessionStepResult = serde_json::from_value(val.clone()).unwrap();
+    assert_eq!(from_num.visual_mismatch_pct, Some(7.25));
+
+    val.as_object_mut().unwrap().remove("visual_mismatch_pct");
+    let from_omitted: UxSessionStepResult = serde_json::from_value(val).unwrap();
+    assert_eq!(from_omitted.visual_mismatch_pct, None);
 }

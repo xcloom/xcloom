@@ -2,12 +2,19 @@
 //! state-digest cache invalidation, transitive link/embed graph helpers, redundant linker/modulemap
 //! flag filtering, and native execution of standard `[CP]` boilerplate script phases.
 
-use super::*;
+use super::link::BuiltDirectTarget;
+use super::resources::{
+    compile_ibtool_to_cas, compile_mapc_cached, compile_momc_cached,
+    compile_xcassets_actool_cached, materialize_ibtool_cas, resolve_asset_catalog_optimization,
+    ActoolRequest,
+};
+use super::toolchain::{developer_dir_has_mapc, resolve_target_min_os};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     collect_cocoapods_cache_input_files, detect_project_kind, display_rel,
-    ensure_path_confined_to_source_root, substitute_build_variables, verified_generated_pods_root,
-    LinuxProjectKind, PbxProject, PbxShellScriptPhase, ResolvedPbxTarget,
-    PRODUCT_TYPE_RESOURCE_BUNDLE,
+    ensure_bundle_resource_confined_to_source_root, ensure_path_confined_to_source_root,
+    substitute_build_variables, verified_generated_pods_root, LinuxProjectKind, PbxProject,
+    PbxShellScriptPhase, ResolvedPbxTarget, PRODUCT_TYPE_RESOURCE_BUNDLE,
 };
 use crate::spm_graph::StatHashCache;
 use crate::xcframework::ResolvedXcFrameworkSlice;
@@ -189,52 +196,63 @@ pub(super) fn collect_transitive_built_dep_ids_for_link(
         return ordered;
     };
 
+    walk_transitive_built_dep_ids(
+        target,
+        proj,
+        built_deps,
+        |dep_art| {
+            dep_art.appex_bundle.is_none()
+                && dep_art.product_type != "com.apple.product-type.application"
+                && dep_art.product_type != PRODUCT_TYPE_RESOURCE_BUNDLE
+        },
+        |dep_id, dep_art, targets_by_id| {
+            let is_pods_umbrella = targets_by_id
+                .get(dep_id)
+                .is_some_and(|t| t.name.starts_with("Pods-") || t.name.starts_with("Pods_"));
+            dep_art.product_type == "com.apple.product-type.library.static"
+                || (dep_art.product_type == "com.apple.product-type.framework"
+                    && dep_art.framework_bundle.is_none())
+                || dep_art.link_path.is_none()
+                || is_pods_umbrella
+        },
+    )
+}
+
+fn walk_transitive_built_dep_ids(
+    target: &ResolvedPbxTarget,
+    proj: &PbxProject,
+    built_deps: &BTreeMap<String, BuiltDirectTarget>,
+    should_include: impl Fn(&BuiltDirectTarget) -> bool,
+    should_recurse: impl Fn(&str, &BuiltDirectTarget, &BTreeMap<&str, &ResolvedPbxTarget>) -> bool,
+) -> Vec<String> {
     let targets_by_id: BTreeMap<&str, &ResolvedPbxTarget> =
         proj.targets.iter().map(|t| (t.id.as_str(), t)).collect();
-
-    fn visit(
-        dep_id: &str,
-        targets_by_id: &BTreeMap<&str, &ResolvedPbxTarget>,
-        built_deps: &BTreeMap<String, BuiltDirectTarget>,
-        visited: &mut BTreeSet<String>,
-        ordered: &mut Vec<String>,
-    ) {
+    let mut ordered = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<&str> = target
+        .dependency_target_ids
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .collect();
+    while let Some(dep_id) = stack.pop() {
         if !visited.insert(dep_id.to_string()) {
-            return;
+            continue;
         }
         let Some(dep_art) = built_deps.get(dep_id) else {
-            return;
+            continue;
         };
-        if dep_art.appex_bundle.is_some()
-            || dep_art.product_type == "com.apple.product-type.application"
-            || dep_art.product_type == PRODUCT_TYPE_RESOURCE_BUNDLE
-        {
-            return;
+        if !should_include(dep_art) {
+            continue;
         }
         ordered.push(dep_id.to_string());
-        let is_pods_umbrella = targets_by_id
-            .get(dep_id)
-            .is_some_and(|t| t.name.starts_with("Pods-") || t.name.starts_with("Pods_"));
-        let should_recurse = dep_art.product_type == "com.apple.product-type.library.static"
-            || (dep_art.product_type == "com.apple.product-type.framework"
-                && dep_art.framework_bundle.is_none())
-            || dep_art.link_path.is_none()
-            || is_pods_umbrella;
-        if should_recurse && let Some(dep_t) = targets_by_id.get(dep_id) {
-            for next_id in &dep_t.dependency_target_ids {
-                visit(next_id, targets_by_id, built_deps, visited, ordered);
+        if should_recurse(dep_id, dep_art, &targets_by_id)
+            && let Some(dep_t) = targets_by_id.get(dep_id)
+        {
+            for next_id in dep_t.dependency_target_ids.iter().rev() {
+                stack.push(next_id.as_str());
             }
         }
-    }
-
-    for dep_id in &target.dependency_target_ids {
-        visit(
-            dep_id,
-            &targets_by_id,
-            built_deps,
-            &mut visited,
-            &mut ordered,
-        );
     }
     ordered
 }
@@ -247,48 +265,13 @@ pub(super) fn collect_transitive_built_dep_ids_for_embed(
     proj: &PbxProject,
     built_deps: &BTreeMap<String, BuiltDirectTarget>,
 ) -> Vec<String> {
-    let targets_by_id: BTreeMap<&str, &ResolvedPbxTarget> =
-        proj.targets.iter().map(|t| (t.id.as_str(), t)).collect();
-    let mut ordered = Vec::new();
-    let mut visited = BTreeSet::new();
-
-    fn visit(
-        dep_id: &str,
-        targets_by_id: &BTreeMap<&str, &ResolvedPbxTarget>,
-        built_deps: &BTreeMap<String, BuiltDirectTarget>,
-        visited: &mut BTreeSet<String>,
-        ordered: &mut Vec<String>,
-    ) {
-        if !visited.insert(dep_id.to_string()) {
-            return;
-        }
-        let Some(dep_art) = built_deps.get(dep_id) else {
-            return;
-        };
-        if dep_art.product_type == "com.apple.product-type.application" {
-            return;
-        }
-        ordered.push(dep_id.to_string());
-        if dep_art.appex_bundle.is_some() {
-            return;
-        }
-        if let Some(dep_t) = targets_by_id.get(dep_id) {
-            for next_id in &dep_t.dependency_target_ids {
-                visit(next_id, targets_by_id, built_deps, visited, ordered);
-            }
-        }
-    }
-
-    for dep_id in &target.dependency_target_ids {
-        visit(
-            dep_id,
-            &targets_by_id,
-            built_deps,
-            &mut visited,
-            &mut ordered,
-        );
-    }
-    ordered
+    walk_transitive_built_dep_ids(
+        target,
+        proj,
+        built_deps,
+        |dep_art| dep_art.product_type != "com.apple.product-type.application",
+        |_, dep_art, _| dep_art.appex_bundle.is_none(),
+    )
 }
 
 /// Canonical case-sensitive linker name match shared by CocoaPods linker-flag filtering and
@@ -1203,7 +1186,6 @@ fn dirs_have_identical_contents(src_dir: &Path, dst_dir: &Path) -> Result<bool> 
     Ok(src_snap == dst_snap)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_loose_cocoapods_resources_from_script(
     phase: &PbxShellScriptPhase,
     target: &ResolvedPbxTarget,
@@ -1247,8 +1229,12 @@ fn copy_loose_cocoapods_resources_from_script(
             continue;
         }
         if !src_path.exists()
-            || ensure_path_confined_to_source_root(&src_path, source_root, "CocoaPods resource")
-                .is_err()
+            || ensure_bundle_resource_confined_to_source_root(
+                &src_path,
+                source_root,
+                "CocoaPods resource",
+            )
+            .is_err()
         {
             continue;
         }
@@ -1299,18 +1285,8 @@ fn copy_loose_cocoapods_resources_from_script(
     {
         let tc = ctx.tc;
         let min_os = resolve_target_min_os(target, tc, None)?;
-        let dev_lang = target
-            .build_settings
-            .get("DEVELOPMENT_LANGUAGE")
-            .cloned()
-            .unwrap_or_else(|| "en".to_string());
-        let device_families = resolve_target_devices(
-            tc.platform,
-            target
-                .build_settings
-                .get("TARGETED_DEVICE_FAMILY")
-                .map(String::as_str),
-        );
+        let (dev_lang, device_families) =
+            super::toolchain::resolve_target_lang_and_devices(target, tc.platform);
         if !uncompiled_ib.is_empty() {
             let compiled = compile_ibtool_to_cas(
                 &uncompiled_ib,

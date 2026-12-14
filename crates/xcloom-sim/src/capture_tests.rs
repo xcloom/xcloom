@@ -1,5 +1,12 @@
 use super::*;
-use crate::png_diff::{encode_png_rgba, RgbaImage};
+use crate::display::SimDisplayTarget;
+use crate::png_diff::{decode_png_rgba, encode_png_rgba, RgbaImage};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use xcloom_test_support::PlistWriteNoSyncExt;
 
 const W: u32 = 60;

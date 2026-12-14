@@ -1,6 +1,6 @@
 //! SwiftPM build trace span generation and profiling summaries.
 
-use super::*;
+use super::{direct_profile_enabled, Instant, SpmTargetProfile};
 
 pub(super) fn build_spm_trace_spans(
     recs: &[SpmTargetProfile],

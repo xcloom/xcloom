@@ -9,6 +9,7 @@ mod engine;
 pub mod engine_select;
 mod framework_env;
 mod ios_signing;
+pub mod ipa_export;
 mod options;
 #[cfg(test)]
 mod override_dir_tests;
@@ -51,7 +52,11 @@ pub use framework_env::{
 };
 pub(crate) use framework_env::{
     apply_framework_env_for_container, check_local_framework_prerequisites_with_env_and_container,
-    collect_user_explicit_env_keys, FRAMEWORK_LOCALE_KEYS, FRAMEWORK_TOOL_OVERRIDE_KEYS,
+    collect_user_explicit_env_keys,
+};
+pub use ipa_export::{
+    absorb_pack_ipa_result, effective_internal_only, pack_ipa_and_record_asc_writes,
+    pack_ipa_with_asc_provisioning, AscPackOptions, AscPackedIpaResult,
 };
 pub use options::validate_untrusted_pr_inputs;
 pub use options::{
@@ -67,10 +72,9 @@ pub use options::{
 };
 pub use pipeline::{probe_local_direct_device_signing, run_local_pipeline};
 pub use remote_cas_fallback::RemoteCacheUnreachable;
-pub use remote_policy::resolve_local_allow_asc_auto_provision;
-pub(crate) use remote_policy::resolve_local_asc_auth_flags;
 pub use remote_policy::{
-    absorb_pack_ipa_result, build_remote_inc_archive_extra_settings, parse_remote_allow_asc_writes,
+    build_remote_inc_archive_extra_settings, parse_remote_allow_asc_writes,
+    resolve_local_allow_asc_auto_provision, resolve_local_asc_auth_flags,
     resolve_remote_asc_policy,
 };
 pub use report::{
@@ -112,7 +116,8 @@ use spm_resolve::infer_shared_scheme_for_spm_resolve;
 use crate::toolchain_select::*;
 use crate::*;
 use anyhow::Result;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use xcloom_core::config::XCLoomRepoConfig;
 
 /// Result of preparing/running `.xcloom.json`'s `project_generator` for a local build or test.
@@ -166,6 +171,152 @@ pub fn prepare_local_project_generator(
             ),
         });
     }
+    let (mut build_env, policy) = generator_env(repo_real, cfg, mode, developer_dir_override);
+    let keys = collect_user_explicit_env_keys(&policy, Some(cfg));
+    let _ = apply_framework_env(repo_real, &mut build_env, &keys);
+    let ran = run_or_skip_project_generator(
+        repo_real,
+        &cfg.project_generator,
+        &cfg.workspace,
+        &cfg.project,
+        &build_env,
+    )?;
+    if !ran && !quiet {
+        eprint!("{GEN_SKIPPED_LOG_LINE}");
+    }
+    Ok(LocalProjectGenOutcome {
+        ran,
+        skipped_fresh: !ran,
+        warning: None,
+    })
+}
+
+fn local_project_generator_env(
+    repo_real: &Path,
+    cfg: &XCLoomRepoConfig,
+) -> HashMap<String, String> {
+    let (mut build_env, policy) = generator_env(repo_real, cfg, "build", None);
+    let keys = collect_user_explicit_env_keys(&policy, Some(cfg));
+    let _ = apply_framework_env(repo_real, &mut build_env, &keys);
+    build_env
+}
+
+/// Whether `.xcloom-gen-stamp` currently proves the generated container is up to date under the
+/// same local generator environment as [`prepare_local_project_generator`].
+pub fn local_project_generator_stamp_is_current(
+    repo_real: &Path,
+    cfg: &XCLoomRepoConfig,
+) -> Result<bool> {
+    if cfg.project_generator.trim().is_empty() || !repo_real.join(GEN_STAMP_FILENAME).is_file() {
+        return Ok(false);
+    }
+    let build_env = local_project_generator_env(repo_real, cfg);
+    crate::gen_cache::generated_project_is_current(
+        repo_real,
+        &cfg.project_generator,
+        &cfg.workspace,
+        &cfg.project,
+        &build_env,
+    )
+}
+
+/// Recompute `.xcloom-gen-stamp` using the same local generator environment as
+/// [`prepare_local_project_generator`] when a stamp already exists (e.g. after `pod install`).
+pub fn refresh_local_project_generator_stamp_if_present(
+    repo_real: &Path,
+    cfg: &XCLoomRepoConfig,
+) -> Result<bool> {
+    if cfg.project_generator.trim().is_empty() || !repo_real.join(GEN_STAMP_FILENAME).is_file() {
+        return Ok(false);
+    }
+    let build_env = local_project_generator_env(repo_real, cfg);
+    refresh_project_generator_stamp_if_present(repo_real, &cfg.project_generator, &build_env)
+}
+
+/// Snapshot directories whose `.xcloom-gen-stamp` is already current before an external prepare
+/// step (such as `pod install`) mutates the generated project container.
+pub fn snapshot_fresh_local_generator_dirs(
+    repo_real: &Path,
+    candidate_dirs: impl IntoIterator<Item = PathBuf>,
+) -> Vec<(PathBuf, XCLoomRepoConfig)> {
+    let dirs: std::collections::BTreeSet<PathBuf> = candidate_dirs.into_iter().collect();
+    let load = |p: &Path| {
+        XCLoomRepoConfig::load_optional_with_policy(p, false)
+            .ok()
+            .flatten()
+    };
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let cfg =
+                load(&dir).or_else(|| (dir != repo_real).then(|| load(repo_real)).flatten())?;
+            local_project_generator_stamp_is_current(&dir, &cfg)
+                .unwrap_or(false)
+                .then_some((dir, cfg))
+        })
+        .collect()
+}
+
+/// Whether a trusted test invocation would replace the project before executing.
+/// Read the same inputs without acquiring a write lock, running a script or writing a stamp.
+pub fn test_project_generation_pending(
+    repo: &Path,
+    cfg: Option<&XCLoomRepoConfig>,
+    developer_dir: Option<&Path>,
+) -> Result<bool> {
+    let Some(cfg) = cfg.filter(|c| !c.project_generator.trim().is_empty()) else {
+        return Ok(false);
+    };
+    // Framework environment resolution may invoke a tool selected by the checkout.
+    // A preview cannot do that, so only certify native inputs here.
+    use xcloom_frameworks::FrameworkKind::{NativeSwiftPm, NativeXcode};
+    match xcloom_frameworks::detect_project_for_container(repo, None) {
+        Ok(d) if matches!(d.framework, NativeXcode | NativeSwiftPm) => {}
+        // An explicitly configured nested project can be outside automatic discovery.
+        // Execution also skips framework resolution in this case.
+        Err(xcloom_frameworks::DetectError::UnrecognizedProject { .. }) => {}
+        _ => return Ok(true),
+    }
+    // Never fall back to spawning xcode-select during a preview.
+    let install;
+    let dev = if let Some(dev) = developer_dir.filter(|p| !p.as_os_str().is_empty()) {
+        dev
+    } else {
+        let Ok(found) = resolve_job_xcode_install_with_overrides(
+            Path::new("/Applications"),
+            xcloom_core::toolchain::developer_dir_from_env().as_deref(),
+            None,
+            Some(repo),
+            None,
+            Some(cfg),
+            "test",
+        ) else {
+            return Ok(true);
+        };
+        if !is_trusted_system_developer_dir(&found.developer_dir) {
+            return Ok(true);
+        }
+        install = found;
+        &install.developer_dir
+    };
+    let (env, _) = generator_env(repo, cfg, "test", Some(dev));
+    Ok(!crate::gen_cache::generated_project_is_current(
+        repo,
+        &cfg.project_generator,
+        &cfg.workspace,
+        &cfg.project,
+        &env,
+    )?)
+}
+
+fn generator_env(
+    repo_real: &Path,
+    cfg: &XCLoomRepoConfig,
+    mode: &str,
+    developer_dir_override: Option<&Path>,
+) -> (
+    std::collections::HashMap<String, String>,
+    worktree_cache::CachePolicy,
+) {
     let policy = worktree_cache::CachePolicy::from_process_env();
     let (mut build_env, _) = worktree_cache::stable_build_env(std::env::vars(), &policy);
     build_env.insert(
@@ -183,24 +334,8 @@ pub fn prepare_local_project_generator(
     if !dev_dir.is_empty() {
         build_env.insert("DEVELOPER_DIR".into(), dev_dir);
     }
-    let user_explicit_keys = collect_user_explicit_env_keys(&policy, Some(cfg));
     for (k, v) in &cfg.build_env {
         build_env.insert(k.clone(), v.clone());
     }
-    let _ = apply_framework_env(repo_real, &mut build_env, &user_explicit_keys);
-    let ran = run_or_skip_project_generator(
-        repo_real,
-        &cfg.project_generator,
-        &cfg.workspace,
-        &cfg.project,
-        &build_env,
-    )?;
-    if !ran && !quiet {
-        eprint!("{GEN_SKIPPED_LOG_LINE}");
-    }
-    Ok(LocalProjectGenOutcome {
-        ran,
-        skipped_fresh: !ran,
-        warning: None,
-    })
+    (build_env, policy)
 }

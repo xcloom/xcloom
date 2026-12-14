@@ -5,7 +5,7 @@
 //! build-setting macro expansion).
 //!
 //! Compares Direct Engine (`preflight_direct_macos_test_eligibility_with_filters` +
-//! `run_direct_macos_xctest`) directly against real `xcodebuild test` across four schemes:
+//! `run_direct_test_suite`) directly against real `xcodebuild test` across four schemes:
 //! 1. `PlanScheme`: `.xctestplan` with TWO test targets (`PlanDemoTests` XCTest using array
 //!    `skippedTests` and `PlanSwiftDemoTests` Swift Testing using Xcode's `{"suites": [...]}`
 //!    `skippedTests` form with prefix-sharing `login()`/`loginWithSSO()` and
@@ -30,8 +30,8 @@ use std::time::Duration;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::process_guard::output_within;
 use xcloom_direct::{
-    preflight_direct_macos_test_eligibility_with_filters, run_direct_macos_xctest,
-    DirectAutoPreflight, LinuxProjectKind, MacosDirectTestBuildOptions,
+    preflight_direct_macos_test_eligibility_with_filters, run_direct_test_suite,
+    DirectAutoPreflight, DirectTestRunOptions, LinuxProjectKind, MacosDirectTestBuildOptions,
 };
 
 const XCODEBUILD_TIMEOUT: Duration = Duration::from_secs(240);
@@ -667,8 +667,8 @@ fn direct_xctestplan_skipped_selected_and_test_action_env_args_match_xcodebuild_
     plan_opts.scheme_or_target = Some("PlanScheme".to_string());
     plan_opts.allow_run_scripts = true;
 
-    let direct_plan =
-        run_direct_macos_xctest(&plan_opts, None, None).expect("Direct PlanScheme must execute");
+    let direct_plan = run_direct_test_suite(&plan_opts, &DirectTestRunOptions::default())
+        .expect("Direct PlanScheme must execute");
     assert!(
         direct_plan.ok && direct_plan.failed == 0 && direct_plan.passed == 5,
         "Direct PlanScheme failed (passed={}, failed={}):\n{}",
@@ -756,7 +756,7 @@ fn direct_xctestplan_skipped_selected_and_test_action_env_args_match_xcodebuild_
     cfg_opts.scheme_or_target = Some("ConfigOverrideScheme".to_string());
     cfg_opts.allow_run_scripts = true;
 
-    let direct_cfg = run_direct_macos_xctest(&cfg_opts, None, None)
+    let direct_cfg = run_direct_test_suite(&cfg_opts, &DirectTestRunOptions::default())
         .expect("Direct ConfigOverrideScheme must execute");
     assert!(
         direct_cfg.ok && direct_cfg.failed == 0 && direct_cfg.passed == 2,
@@ -828,7 +828,7 @@ fn direct_xctestplan_skipped_selected_and_test_action_env_args_match_xcodebuild_
     sel_opts.scheme_or_target = Some("InlineSelectScheme".to_string());
     sel_opts.allow_run_scripts = true;
 
-    let direct_sel = run_direct_macos_xctest(&sel_opts, None, None)
+    let direct_sel = run_direct_test_suite(&sel_opts, &DirectTestRunOptions::default())
         .expect("Direct InlineSelectScheme must execute");
     assert!(
         direct_sel.ok && direct_sel.failed == 0 && direct_sel.passed == 2,
@@ -920,7 +920,7 @@ fn direct_xctestplan_skipped_selected_and_test_action_env_args_match_xcodebuild_
     inh_opts.scheme_or_target = Some("InheritedEnvScheme".to_string());
     inh_opts.allow_run_scripts = true;
 
-    let direct_inh = run_direct_macos_xctest(&inh_opts, None, None)
+    let direct_inh = run_direct_test_suite(&inh_opts, &DirectTestRunOptions::default())
         .expect("Direct InheritedEnvScheme must execute");
     assert!(
         direct_inh.ok && direct_inh.failed == 0 && direct_inh.passed == 2,
@@ -992,10 +992,10 @@ fn direct_xctestplan_skipped_selected_and_test_action_env_args_match_xcodebuild_
 
     // 5. Filtering to a skipped test (`--filter` / `-only-testing`) must execute 0 tests,
     //    matching real Xcode 27.2 (`<SkippedTests>` is NOT subtracted by CLI filters).
-    let direct_skip_filter = run_direct_macos_xctest(
+    let direct_skip_filter = run_direct_test_suite(
         &inh_opts,
-        Some("PlanDemoTests/AlphaTests/testSkippedMethod"),
-        None,
+        &DirectTestRunOptions::default()
+            .with_filter_csv("PlanDemoTests/AlphaTests/testSkippedMethod"),
     )
     .expect("Direct skipped-test filter run must execute");
     assert!(
@@ -1021,10 +1021,10 @@ fn direct_xctestplan_skipped_selected_and_test_action_env_args_match_xcodebuild_
 
     // 6. Filtering to a skipped Swift Testing case (`--filter` / `-only-testing`) in `.xctestplan`
     //    must likewise execute 0 tests, matching real Xcode 27.2.
-    let direct_st_skip_filter = run_direct_macos_xctest(
+    let direct_st_skip_filter = run_direct_test_suite(
         &plan_opts,
-        Some("PlanSwiftDemoTests/PlanSwiftTests/skippedSwift"),
-        None,
+        &DirectTestRunOptions::default()
+            .with_filter_csv("PlanSwiftDemoTests/PlanSwiftTests/skippedSwift"),
     )
     .expect("Direct skipped Swift Testing filter run must execute");
     assert!(

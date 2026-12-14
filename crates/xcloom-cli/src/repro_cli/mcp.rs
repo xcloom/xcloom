@@ -1,11 +1,12 @@
 //! MCP `xcloom_repro` tool entry points and argument parsing.
 
 use super::*;
+use crate::mcp_server::{opt_path_arg, req_path_arg};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use xcloom_core::process_guard::CancelOnDrop;
 
 fn parse_replay_sim_mcp_options(args: &Value) -> Result<ReplaySimOptions> {
     if args
@@ -76,14 +77,6 @@ fn parse_replay_sim_mcp_options(args: &Value) -> Result<ReplaySimOptions> {
         evidence_log,
         restore,
     })
-}
-
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
 }
 
 pub(super) fn format_replay_sim_mcp_result(report: &Value) -> Result<String> {
@@ -205,19 +198,4 @@ pub fn run_mcp_repro(args: &Value) -> Result<String> {
             "xcloom_repro unknown action '{other}'; expected one of: keygen | slice_sqlite | pack | unpack | build_shims | build_shim | replay_sim"
         ),
     }
-}
-
-fn req_path_arg(args: &Value, key: &str, ctx: &str) -> Result<PathBuf> {
-    let s = args[key]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("{ctx} requires `{key}`"))?;
-    Ok(PathBuf::from(s))
-}
-
-fn opt_path_arg(args: &Value, key: &str) -> Option<PathBuf> {
-    args[key]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
 }

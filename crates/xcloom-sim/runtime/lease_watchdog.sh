@@ -11,7 +11,7 @@ if [ -z "$EXPECTED_OWNER" ] && [ -f "$LEASE_FILE" ]; then
 fi
 EXPECTED_LSTART=""
 if [ -n "$EXPECTED_OWNER" ] && [ "$EXPECTED_OWNER" != "0" ]; then
-    EXPECTED_LSTART=$(/bin/ps -o lstart= -p "$EXPECTED_OWNER" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    EXPECTED_LSTART=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p "$EXPECTED_OWNER" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 fi
 owner_dead() {
     OWNER_PID="$1"
@@ -24,7 +24,7 @@ owner_dead() {
         ""|Z*) return 0 ;;
     esac
     if [ -n "$EXPECTED_LSTART" ]; then
-        CUR_LSTART=$(/bin/ps -o lstart= -p "$OWNER_PID" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        CUR_LSTART=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p "$OWNER_PID" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         if [ -z "$CUR_LSTART" ] || [ "$CUR_LSTART" != "$EXPECTED_LSTART" ]; then
             return 0
         fi
@@ -52,7 +52,7 @@ if [ -n "$OWNER_PID" ] && [ "$OWNER_PID" != "0" ]; then
         ST=$(/bin/ps -o stat= -p "$OWNER_PID" 2>/dev/null | tr -d "[:space:]")
         case "$ST" in ""|Z*) DEAD=1 ;; esac
         if [ "$DEAD" = "0" ] && [ -n "$EXP_LS" ]; then
-            CLS=$(/bin/ps -o lstart= -p "$OWNER_PID" 2>/dev/null | sed "s/^[[:space:]]*//;s/[[:space:]]*$//")
+            CLS=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p "$OWNER_PID" 2>/dev/null | sed "s/^[[:space:]]*//;s/[[:space:]]*$//")
             if [ -z "$CLS" ] || [ "$CLS" != "$EXP_LS" ]; then
                 DEAD=1
             fi
@@ -69,18 +69,9 @@ if [ "$DEAD" = "0" ] && [ "$EXPIRED" = "0" ]; then
     exit 10
 fi
 if [ "$(field booted_by_xcloom)" = "true" ]; then
-    if [ -n "${XCLOOM_WATCHDOG_SHUTDOWN_BIN:-}" ]; then
-        "$XCLOOM_WATCHDOG_SHUTDOWN_BIN" "$UDID" >/dev/null 2>&1 || true
-    else
-        /usr/bin/xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
-        PLIST_DIR="/private/var/tmp/com.apple.CoreSimulator.SimDevice.${UDID}"
-        if [ -f "$PLIST_DIR/disabled.plist.xcloom-orig" ]; then
-            mv -f "$PLIST_DIR/disabled.plist.xcloom-orig" "$PLIST_DIR/disabled.plist" 2>/dev/null || true
-            rm -f "$PLIST_DIR/.xcloom-no-orig" 2>/dev/null || true
-        elif [ -e "$PLIST_DIR/.xcloom-no-orig" ]; then
-            rm -f "$PLIST_DIR/disabled.plist" "$PLIST_DIR/.xcloom-no-orig" 2>/dev/null || true
-        fi
-    fi
+    # Never run unverified simctl shutdown or drop the lease record while holding .boot-gate.lock:
+    # release the lock (exit 20) and delegate to the boot_token-verifying Rust reaper outside the lock.
+    exit 20
 fi
 rm -f "$LEASE_FILE"
 exit 0
@@ -105,6 +96,12 @@ reap_locked() {
     fi
     if [ "$RC" = "10" ]; then
         return 1
+    fi
+    if [ "$RC" = "20" ]; then
+        if [ -n "${XCLOOM_BIN:-}" ] && [ -x "$XCLOOM_BIN" ]; then
+            XCLOOM_SIM_LEASE_DIR="$(dirname "$LEASE_FILE")" "$XCLOOM_BIN" sim lease --reap-once >/dev/null 2>&1 || true
+        fi
+        exit 0
     fi
     exit 0
 }

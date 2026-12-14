@@ -1,6 +1,19 @@
 //! SwiftPM target content-addressed cache key, Clang-importer `-Xcc` flags, and testing-framework detection.
 
-use super::*;
+use super::super::appintents::swift_source_uses_appintents;
+use super::{
+    build_hot_target_entry, collect_dir_files_sorted, display_rel,
+    fingerprint_header_dirs_memoized_with_repo_root, fingerprint_xcframework_slice,
+    hash_modulemap_normalized, hash_swiftmodule_dir, normalize_cache_key_arg_with_roots,
+    normalize_xcloom_vfsoverlay_argv, swiftc_load_plugin_executable_args, testing_swift_flags,
+    BTreeMap, BTreeSet, CompiledHostMacroPlugin, DirectBuildCtx, DirectHotTargetBuildSpec,
+    DirectHotTargetEntry, FullSpmGraph, HotTargetKind, Mutex, Path, PathBuf, PbxResourceItem,
+    PbxSourceFile, ResolvedSpmTarget, ResolvedXcFrameworkSlice, Sha256, SourceLanguage,
+    SpmBuildTuning, SpmInterfaceInfo, SpmSingleTargetSpec, SpmTargetType, StatHashCache,
+};
+use anyhow::Result;
+use rayon::prelude::*;
+use sha2::Digest;
 
 pub(in crate::direct_macos) struct SpmTargetKeyInputs<'a> {
     pub(in crate::direct_macos) tc_domain: &'a [u8; 32],
@@ -22,6 +35,40 @@ pub(in crate::direct_macos) struct SpmTargetKeyInputs<'a> {
     pub(in crate::direct_macos) sorted_sources: &'a [(String, &'a PbxSourceFile)],
     pub(in crate::direct_macos) plugin_generated_swift: &'a [PathBuf],
     pub(in crate::direct_macos) has_declared_resources: bool,
+}
+
+/// Return `true` when a buildable SwiftPM target contains Swift sources referencing `AppIntents`
+/// (and is not a test/plugin/macro target), so we emit `.swiftconstvalues` and static
+/// `Metadata.appintents/extract.actionsdata` alongside `lib<Module>.a`.
+pub(in crate::direct_macos) fn spm_target_uses_appintents(
+    spec: &ResolvedSpmTarget,
+    sorted_sources: &[(String, &PbxSourceFile)],
+    plugin_generated_swift: &[PathBuf],
+    swift_shadow_map: Option<&BTreeMap<PathBuf, PathBuf>>,
+    stat_cache: &StatHashCache,
+) -> bool {
+    if matches!(
+        spec.target_type,
+        SpmTargetType::Test | SpmTargetType::Plugin | SpmTargetType::Macro
+    ) {
+        return false;
+    }
+    let src_hit = sorted_sources
+        .par_iter()
+        .filter(|(_, sf)| sf.language == SourceLanguage::Swift)
+        .any(|(_, sf)| {
+            let effective = swift_shadow_map
+                .and_then(|m| m.get(&sf.path))
+                .map(PathBuf::as_path)
+                .unwrap_or(sf.path.as_path());
+            stat_cache.file_uses_appintents(effective, swift_source_uses_appintents)
+        });
+    if src_hit {
+        return true;
+    }
+    plugin_generated_swift
+        .par_iter()
+        .any(|p| stat_cache.file_uses_appintents(p, swift_source_uses_appintents))
 }
 
 pub(in crate::direct_macos) fn compute_spm_target_cache_key(
@@ -96,6 +143,15 @@ pub(in crate::direct_macos) fn compute_spm_target_cache_key(
     if inputs.uses_testing_frameworks {
         hasher.update(b"USES_TESTING_FW\0");
     }
+    if spm_target_uses_appintents(
+        spec,
+        inputs.sorted_sources,
+        inputs.plugin_generated_swift,
+        swift_shadow_map,
+        stat_cache,
+    ) {
+        hasher.update(b"APPINTENTS_STATIC_META_V1\0");
+    }
     if spec.target_type == SpmTargetType::Executable
         && inputs.sorted_sources.iter().any(|(_, s)| {
             s.language == SourceLanguage::Swift
@@ -113,17 +169,18 @@ pub(in crate::direct_macos) fn compute_spm_target_cache_key(
         );
         hasher.update(b"\0");
     }
-    for f in &spec.c_flags {
-        hasher.update(
-            normalize_cache_key_arg_with_roots(f, &spec.package_root, inputs.repo_root).as_bytes(),
-        );
-        hasher.update(b"\0");
-    }
-    for f in &spec.cxx_flags {
-        hasher.update(
-            normalize_cache_key_arg_with_roots(f, &spec.package_root, inputs.repo_root).as_bytes(),
-        );
-        hasher.update(b"\0");
+    // A shared option and a C++-only option produce different C commands.
+    for flags in [&spec.c_flags, &spec.cxx_flags] {
+        if !spec.c_flags.is_empty() || !spec.cxx_flags.is_empty() {
+            hasher.update(flags.len().to_le_bytes());
+        }
+        for f in flags {
+            hasher.update(
+                normalize_cache_key_arg_with_roots(f, &spec.package_root, inputs.repo_root)
+                    .as_bytes(),
+            );
+            hasher.update(b"\0");
+        }
     }
     hasher.update(b"SWIFT_XCC\0");
     for f in normalize_xcloom_vfsoverlay_argv(inputs.swift_xcc_flags) {
@@ -439,26 +496,25 @@ fn source_file_imports_testing_cached(
     lang: &SourceLanguage,
     stat_cache: &StatHashCache,
 ) -> bool {
-    if matches!(lang, SourceLanguage::Assembly) {
-        return false;
-    }
-    stat_cache.file_imports_testing(path, |bytes| {
-        let text = String::from_utf8_lossy(bytes);
-        match lang {
-            SourceLanguage::Swift => {
+    match lang {
+        SourceLanguage::Swift => stat_cache.swift_imports_testing(
+            path,
+            |bytes| {
+                let text = String::from_utf8_lossy(bytes);
                 text.contains("import Testing")
                     || text.contains("import XCTest")
                     || text.contains("XCTestCase")
-            }
-            SourceLanguage::ObjC
-            | SourceLanguage::ObjCpp
-            | SourceLanguage::C
-            | SourceLanguage::Cpp => {
+            },
+            swift_source_uses_appintents,
+        ),
+        SourceLanguage::ObjC | SourceLanguage::ObjCpp | SourceLanguage::C | SourceLanguage::Cpp => {
+            stat_cache.file_imports_testing(path, |bytes| {
+                let text = String::from_utf8_lossy(bytes);
                 text.contains("XCTest/XCTest.h") || text.contains("@import XCTest")
-            }
-            SourceLanguage::Assembly => false,
+            })
         }
-    })
+        SourceLanguage::Assembly => false,
+    }
 }
 
 /// Returns `true` when `spec` or any transitive SwiftPM dependency in `graph` imports `Testing`

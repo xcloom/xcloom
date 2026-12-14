@@ -27,9 +27,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+use xcloom_core::simctl_runner::{SimctlCommand, DEFAULT_CONTROL_TIMEOUT};
 
 /// Maximum APNs payload file size allowed by `xcrun simctl push` (4 KiB).
 pub const MAX_APNS_PAYLOAD_BYTES: usize = 4096;
@@ -567,10 +567,9 @@ pub fn sim_set_locale(
     let udid = dev.udid;
 
     let run_defaults = |args: &[&str]| -> Result<String> {
-        let mut full = vec!["simctl", "spawn", &udid, "defaults"];
-        full.extend_from_slice(args);
-        let out = Command::new("/usr/bin/xcrun")
-            .args(&full)
+        let mut cmd = SimctlCommand::spawn(&udid, "defaults");
+        cmd.args(args).timeout(DEFAULT_CONTROL_TIMEOUT);
+        let out = cmd
             .output()
             .context("running xcrun simctl spawn defaults")?;
         if !out.status.success() {

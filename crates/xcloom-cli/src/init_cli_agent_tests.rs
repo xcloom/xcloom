@@ -34,11 +34,7 @@ fn app_repo(root: &Path, name: &str) -> PathBuf {
     )
     .unwrap();
     fs::write(repo.join(".gitignore"), "DerivedData/\n").unwrap();
-    git(&repo, &["init", "-q"]);
-    // `git commit` and `git status` may start a detached `git maintenance run --auto`, whose
-    // `.git/objects/maintenance.lock` would show up in a dry run's before/after snapshots.
-    git(&repo, &["config", "maintenance.auto", "false"]);
-    git(&repo, &["config", "gc.auto", "0"]);
+    crate::scanner::tests::init_git_repo(&repo);
     git(&repo, &["add", "-A"]);
     git(
         &repo,

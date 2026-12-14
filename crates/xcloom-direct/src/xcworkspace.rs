@@ -28,6 +28,17 @@ pub struct ParsedXcWorkspace {
     pub all_file_refs: Vec<PathBuf>,
 }
 
+impl ParsedXcWorkspace {
+    pub(crate) fn package_scheme_files<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        self.spm_packages.iter().filter_map(move |pkg| {
+            crate::xcscheme::xcodeproj_scheme_file(&pkg.join(".swiftpm/xcode"), name)
+        })
+    }
+}
+
 fn resolve_workspace_dir_and_default_root(workspace_or_data: &Path) -> Result<(PathBuf, PathBuf)> {
     let ws_dir = if is_xcworkspacedata_filename(workspace_or_data) {
         workspace_or_data

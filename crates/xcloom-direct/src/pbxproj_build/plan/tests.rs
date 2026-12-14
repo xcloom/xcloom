@@ -739,6 +739,39 @@ fn pbx_sources_build_phase_resolves_localized_intentdefinition_variant_group_and
         "en.lproj/Intents.strings sibling must be preserved: {:?}",
         app.resources
     );
+    let with_attr = |attrs: &str| {
+        let edited = pbx.replace(
+            "fileRef = V_INTENTS;",
+            &format!("fileRef = V_INTENTS; settings = {{ ATTRIBUTES = ({attrs},); }};"),
+        );
+        fs::write(xp_dir.join("project.pbxproj"), edited).unwrap();
+        PbxProject::parse_xcodeproj_for_platform(
+            &xp_dir,
+            "Debug",
+            ApplePlatform::IosSimulator,
+            Some("27.2"),
+        )
+        .unwrap()
+    };
+    let project = with_attr("project_codegen");
+    assert_eq!(
+        project.targets[0].build_settings["INTENTS_CODEGEN_VISIBILITY"],
+        "project"
+    );
+    let disabled = with_attr("no_codegen");
+    assert_eq!(
+        disabled.targets[0].build_settings["INTENTS_CODEGEN_LANGUAGE"],
+        "None"
+    );
+    assert_eq!(
+        disabled.targets[0].intent_definitions,
+        app.intent_definitions
+    );
+    let conflicting = with_attr("no_codegen, project_codegen");
+    assert!(conflicting
+        .unsupported_inputs
+        .iter()
+        .any(|i| i.category == "intents"));
 }
 
 #[test]
@@ -824,6 +857,15 @@ fn synchronized_root_group_prunes_nested_local_swiftpm_package_dirs() {
                 .contains(&root.join("App/Packages/ComponentViews")),
         "nested local SwiftPM packages must still be discovered in local_spm_packages: {:?}",
         proj.local_spm_packages
+    );
+    assert!(
+        app.resources
+            .contains(&PbxResourceItem::BundleFile(root.join("App/Packages/Actions")))
+            && app.resources.contains(&PbxResourceItem::BundleFile(
+                root.join("App/Packages/ComponentViews")
+            )),
+        "Xcode 27.2 copies nested Package.swift dirs inside a synchronized root group as opaque folder resources (CpResource): {:?}",
+        app.resources
     );
 }
 
@@ -1347,4 +1389,439 @@ let package = Package(
         crate::unsupported::DirectUnsupportedError::find(&err).is_some(),
         "expected typed DirectUnsupportedError, got: {err:#}"
     );
+}
+
+#[test]
+fn sync_group_build_phase_membership_exception_set_includes_explicit_resources_and_sources() {
+    let td = tempfile::tempdir().unwrap();
+    let src_dir = td.path().join("App/Resources");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(td.path().join("App/Main.swift"), "struct Main {}\n").unwrap();
+    fs::write(src_dir.join("payload.deb"), b"deb").unwrap();
+    fs::write(src_dir.join("excluded_only.txt"), b"skip").unwrap();
+    fs::write(src_dir.join("normal.txt"), b"keep").unwrap();
+    let other_dir = td.path().join("Shared");
+    fs::create_dir_all(&other_dir).unwrap();
+    fs::write(other_dir.join("foreign.txt"), b"foreign").unwrap();
+    fs::write(other_dir.join("Extra.swift"), "struct Extra {}\n").unwrap();
+
+    let proj_dir = td.path().join("SyncPhase.xcodeproj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let pbx_path = proj_dir.join("project.pbxproj");
+    fs::write(
+        &pbx_path,
+        r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+		PROJ = { isa = PBXProject; buildConfigurationList = CL_P; mainGroup = MG; targets = (TGT); };
+		CL_P = { isa = XCConfigurationList; buildConfigurations = (BC_P); defaultConfigurationName = Debug; };
+		BC_P = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };
+		MG = { isa = PBXGroup; children = (SG_APP, SG_OTHER, PROD); sourceTree = "<group>"; };
+		PROD = { isa = PBXFileReference; explicitFileType = wrapper.application; path = SyncPhase.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		SG_APP = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = App;
+			sourceTree = "<group>";
+			exceptions = (EX_BF, EX_BP_RES);
+		};
+		EX_BF = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			target = TGT;
+			membershipExceptions = (
+				Resources/payload.deb,
+				Resources/excluded_only.txt,
+			);
+		};
+		EX_BP_RES = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_RES;
+			membershipExceptions = (
+				Resources/payload.deb,
+			);
+		};
+		SG_OTHER = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+			exceptions = (EX_BP_FOREIGN_RES, EX_BP_FOREIGN_SRC);
+		};
+		EX_BP_FOREIGN_RES = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_RES;
+			membershipExceptions = (
+				foreign.txt,
+			);
+		};
+		EX_BP_FOREIGN_SRC = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_SRC;
+			membershipExceptions = (
+				Extra.swift,
+			);
+			additionalCompilerFlagsByRelativePath = {
+				Extra.swift = "-DEXTRA_FLAG";
+			};
+		};
+		TGT = {
+			isa = PBXNativeTarget;
+			name = SyncPhase;
+			productName = SyncPhase;
+			productType = "com.apple.product-type.application";
+			productReference = PROD;
+			buildConfigurationList = CL_T;
+			buildPhases = (PH_SRC, PH_RES);
+			fileSystemSynchronizedGroups = (SG_APP);
+		};
+		CL_T = { isa = XCConfigurationList; buildConfigurations = (BC_T); defaultConfigurationName = Debug; };
+		BC_T = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = SyncPhase; PRODUCT_BUNDLE_IDENTIFIER = com.example.syncphase; }; };
+		PH_SRC = { isa = PBXSourcesBuildPhase; files = (); };
+		PH_RES = { isa = PBXResourcesBuildPhase; files = (); };
+	};
+	rootObject = PROJ;
+}
+"#,
+    )
+    .unwrap();
+
+    let proj = PbxProject::parse_xcodeproj(&proj_dir, "Debug").unwrap();
+    let t = proj.targets.iter().find(|t| t.name == "SyncPhase").unwrap();
+    let res_names: Vec<String> = t
+        .resources
+        .iter()
+        .filter_map(|r| match r {
+            PbxResourceItem::BundleFile(p) => {
+                p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        res_names.iter().any(|n| n == "payload.deb"),
+        "buildPhase exception must override BuildFileExceptionSet exclusion: {res_names:?}"
+    );
+    assert!(
+        res_names.iter().any(|n| n == "normal.txt"),
+        "normal owned resource stays included: {res_names:?}"
+    );
+    assert!(
+        res_names.iter().any(|n| n == "foreign.txt"),
+        "buildPhase exception from non-owned sync group must be included: {res_names:?}"
+    );
+    assert!(
+        !res_names.iter().any(|n| n == "excluded_only.txt"),
+        "file excluded only via BuildFileExceptionSet must stay excluded: {res_names:?}"
+    );
+    let extra_src = t
+        .sources
+        .iter()
+        .find(|s| s.path.file_name().and_then(|n| n.to_str()) == Some("Extra.swift"))
+        .expect("PBXSourcesBuildPhase membership exception must include Extra.swift");
+    assert_eq!(extra_src.compiler_flags, vec!["-DEXTRA_FLAG"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_group_nested_swiftpm_package_rejects_escaping_symlink() {
+    let td = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("host_secret.txt");
+    fs::write(&secret, b"top-secret").unwrap();
+
+    let repo = td.path().join("repo");
+    let pkg = repo.join("App/Packages/MiniKit");
+    fs::create_dir_all(pkg.join("Sources/MiniKit")).unwrap();
+    fs::write(repo.join("App/Main.swift"), "struct Main {}\n").unwrap();
+    fs::write(pkg.join("Package.swift"), "// swift-tools-version: 5.9\n").unwrap();
+    fs::write(pkg.join("Sources/MiniKit/Lib.swift"), "public let a = 1\n").unwrap();
+    std::os::unix::fs::symlink(&secret, pkg.join("Sources/MiniKit/escape.txt")).unwrap();
+
+    let proj_dir = repo.join("EscapeApp.xcodeproj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::write(
+        proj_dir.join("project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+		PROJ = { isa = PBXProject; buildConfigurationList = CL_P; mainGroup = MG; targets = (TGT); };
+		CL_P = { isa = XCConfigurationList; buildConfigurations = (BC_P); defaultConfigurationName = Debug; };
+		BC_P = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };
+		MG = { isa = PBXGroup; children = (SG_APP, PROD); sourceTree = "<group>"; };
+		PROD = { isa = PBXFileReference; explicitFileType = wrapper.application; path = EscapeApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		SG_APP = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		TGT = {
+			isa = PBXNativeTarget;
+			name = EscapeApp;
+			productName = EscapeApp;
+			productType = "com.apple.product-type.application";
+			productReference = PROD;
+			buildConfigurationList = CL_T;
+			buildPhases = (PH_SRC, PH_RES);
+			fileSystemSynchronizedGroups = (SG_APP);
+		};
+		CL_T = { isa = XCConfigurationList; buildConfigurations = (BC_T); defaultConfigurationName = Debug; };
+		BC_T = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = EscapeApp; PRODUCT_BUNDLE_IDENTIFIER = com.example.escape; }; };
+		PH_SRC = { isa = PBXSourcesBuildPhase; files = (); };
+		PH_RES = { isa = PBXResourcesBuildPhase; files = (); };
+	};
+	rootObject = PROJ;
+}
+"#,
+    )
+    .unwrap();
+
+    let err = PbxProject::parse_xcodeproj(&proj_dir, "Debug")
+        .expect_err("host-escaping symlink inside nested SwiftPM package folder must be rejected");
+    assert!(
+        err.to_string().contains("resolves outside source_root"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn sync_build_phase_frameworks_rejects_local_non_xcf_and_copy_files_checks_xcf_dst_spec() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    let vendor = repo.join("Vendor");
+    fs::create_dir_all(vendor.join("Good.xcframework")).unwrap();
+    fs::create_dir_all(vendor.join("BadDest.xcframework")).unwrap();
+    fs::create_dir_all(vendor.join("Security.framework")).unwrap();
+    fs::write(vendor.join("libcustom.a"), b"!<arch>\n").unwrap();
+    fs::write(vendor.join("libhelper.dylib"), b"dylib").unwrap();
+    fs::create_dir_all(repo.join("App")).unwrap();
+    fs::write(repo.join("App/Main.swift"), "struct Main {}\n").unwrap();
+
+    let proj_dir = repo.join("SyncFw.xcodeproj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::write(
+        proj_dir.join("project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+		PROJ = { isa = PBXProject; buildConfigurationList = CL_P; mainGroup = MG; targets = (TGT); };
+		CL_P = { isa = XCConfigurationList; buildConfigurations = (BC_P); defaultConfigurationName = Debug; };
+		BC_P = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };
+		MG = { isa = PBXGroup; children = (SG_APP, SG_VENDOR, PROD); sourceTree = "<group>"; };
+		PROD = { isa = PBXFileReference; explicitFileType = wrapper.application; path = SyncFw.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		SG_APP = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		SG_VENDOR = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Vendor;
+			sourceTree = "<group>";
+			exceptions = (EX_FW, EX_COPY_OK, EX_COPY_BAD_SPEC, EX_COPY_BAD_PATH);
+		};
+		EX_FW = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_FW;
+			membershipExceptions = (
+				Good.xcframework,
+				Security.framework,
+				libcustom.a,
+				libhelper.dylib,
+			);
+		};
+		EX_COPY_OK = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_EMB_OK;
+			membershipExceptions = ( Good.xcframework );
+		};
+		EX_COPY_BAD_SPEC = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_EMB_RES;
+			membershipExceptions = ( BadDest.xcframework );
+		};
+		EX_COPY_BAD_PATH = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_EMB_SUB;
+			membershipExceptions = ( BadDest.xcframework );
+		};
+		TGT = {
+			isa = PBXNativeTarget;
+			name = SyncFw;
+			productName = SyncFw;
+			productType = "com.apple.product-type.application";
+			productReference = PROD;
+			buildConfigurationList = CL_T;
+			buildPhases = (PH_SRC, PH_FW, PH_EMB_OK, PH_EMB_RES, PH_EMB_SUB);
+			fileSystemSynchronizedGroups = (SG_APP);
+		};
+		CL_T = { isa = XCConfigurationList; buildConfigurations = (BC_T); defaultConfigurationName = Debug; };
+		BC_T = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = SyncFw; PRODUCT_BUNDLE_IDENTIFIER = com.example.syncfw; }; };
+		PH_SRC = { isa = PBXSourcesBuildPhase; files = (); };
+		PH_FW = { isa = PBXFrameworksBuildPhase; files = (); };
+		PH_EMB_OK = { isa = PBXCopyFilesBuildPhase; dstPath = ""; dstSubfolderSpec = 10; files = (); };
+		PH_EMB_RES = { isa = PBXCopyFilesBuildPhase; dstPath = ""; dstSubfolderSpec = 7; files = (); };
+		PH_EMB_SUB = { isa = PBXCopyFilesBuildPhase; dstPath = "Sub"; dstSubfolderSpec = 10; files = (); };
+	};
+	rootObject = PROJ;
+}
+"#,
+    )
+    .unwrap();
+
+    let proj = PbxProject::parse_xcodeproj(&proj_dir, "Debug").unwrap();
+    let t = proj.targets.iter().find(|t| t.name == "SyncFw").unwrap();
+
+    // Local `.xcframework` in `PBXFrameworksBuildPhase` and `dstSubfolderSpec = 10, dstPath = ""`
+    // is linked and embedded.
+    assert!(t
+        .xcframeworks
+        .iter()
+        .any(|p| p.ends_with("Good.xcframework")));
+    assert!(t
+        .embedded_xcframeworks
+        .iter()
+        .any(|p| p.ends_with("Good.xcframework")));
+
+    // `.xcframework` copied to Resources (`dstSubfolderSpec = 7`) or non-empty `dstPath` MUST NOT
+    // be embedded into `Frameworks/`, and MUST record `copy-files` unsupported inputs.
+    assert!(
+        !t.embedded_xcframeworks
+            .iter()
+            .any(|p| p.ends_with("BadDest.xcframework")),
+        "BadDest.xcframework with non-Frameworks destination must not be embedded: {:?}",
+        t.embedded_xcframeworks
+    );
+    let bad_copy_count = proj
+        .unsupported_inputs
+        .iter()
+        .filter(|u| u.category == "copy-files" && u.item.contains("BadDest.xcframework"))
+        .count();
+    assert_eq!(
+        bad_copy_count, 2,
+        "expected 2 copy-files unsupported inputs for BadDest.xcframework, got: {:?}",
+        proj.unsupported_inputs
+    );
+
+    // Local `.framework`, `.a`, `.dylib` from synchronized folder MUST NEVER be misclassified as
+    // SDK `system_frameworks` / `system_libraries` — they must fail closed.
+    assert!(
+        t.system_frameworks.is_empty(),
+        "local synchronized .framework must not be misclassified as SDK system_frameworks: {:?}",
+        t.system_frameworks
+    );
+    assert!(
+        t.system_libraries.is_empty(),
+        "local synchronized .a/.dylib must not be misclassified as SDK system_libraries: {:?}",
+        t.system_libraries
+    );
+    for local_bin in ["Security.framework", "libcustom.a", "libhelper.dylib"] {
+        assert!(
+            proj.unsupported_inputs.iter().any(|u| {
+                u.category == "synchronized-group-exception" && u.item.contains(local_bin)
+            }),
+            "expected fail-closed synchronized-group-exception for {local_bin}, got: {:?}",
+            proj.unsupported_inputs
+        );
+    }
+}
+
+#[test]
+fn synchronized_copy_files_phase_confines_bundle_resources_including_node_modules_and_build() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("Repo");
+    let outside = td.path().join("Outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+    let payload = repo.join("SyncDir/Payload");
+    fs::create_dir_all(payload.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(payload.join(".build")).unwrap();
+    fs::write(repo.join("SyncDir/App.swift"), "struct App {}\n").unwrap();
+    fs::write(payload.join("node_modules/pkg/index.js"), "ok").unwrap();
+    fs::write(payload.join(".build/stamp.txt"), "ok").unwrap();
+
+    let proj_dir = repo.join("SyncCopy.xcodeproj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::write(
+        proj_dir.join("project.pbxproj"),
+        r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		PROJ = {
+			isa = PBXProject;
+			buildConfigurationList = CL_P;
+			mainGroup = MG;
+			targets = (TGT);
+		};
+		CL_P = { isa = XCConfigurationList; buildConfigurations = (BC_P); defaultConfigurationName = Debug; };
+		BC_P = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };
+		MG = { isa = PBXGroup; children = (SG_APP, PROD); sourceTree = "<group>"; };
+		PROD = { isa = PBXFileReference; explicitFileType = wrapper.application; path = SyncCopy.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		SG_APP = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (EX_COPY);
+			path = SyncDir;
+			sourceTree = "<group>";
+		};
+		EX_COPY = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			buildPhase = PH_COPY;
+			membershipExceptions = ( Payload );
+		};
+		TGT = {
+			isa = PBXNativeTarget;
+			name = SyncCopy;
+			productName = SyncCopy;
+			productType = "com.apple.product-type.application";
+			productReference = PROD;
+			buildConfigurationList = CL_T;
+			buildPhases = (PH_SRC, PH_COPY);
+			fileSystemSynchronizedGroups = (SG_APP);
+		};
+		CL_T = { isa = XCConfigurationList; buildConfigurations = (BC_T); defaultConfigurationName = Debug; };
+		BC_T = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = SyncCopy; PRODUCT_BUNDLE_IDENTIFIER = com.example.synccopy; }; };
+		PH_SRC = { isa = PBXSourcesBuildPhase; files = (); };
+		PH_COPY = { isa = PBXCopyFilesBuildPhase; dstPath = ""; dstSubfolderSpec = 7; files = (); };
+	};
+	rootObject = PROJ;
+}
+"#,
+    )
+    .unwrap();
+
+    // Positive control: in-repo `node_modules` and `.build` inside synchronized copy-files folder
+    // pass confinement and populate `copy_files`.
+    let proj_ok = PbxProject::parse_xcodeproj(&proj_dir, "Debug").unwrap();
+    let t = proj_ok
+        .targets
+        .iter()
+        .find(|t| t.name == "SyncCopy")
+        .unwrap();
+    assert!(
+        t.copy_files.iter().any(|c| c.src.ends_with("Payload")),
+        "expected Payload in copy_files: {:?}",
+        t.copy_files
+    );
+
+    #[cfg(unix)]
+    {
+        let nm_escape = payload.join("node_modules/pkg/escape.txt");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &nm_escape).unwrap();
+        let err_nm = PbxProject::parse_xcodeproj(&proj_dir, "Debug").expect_err(
+            "escaping symlink inside synchronized copy-files node_modules must fail closed",
+        );
+        assert!(
+            format!("{err_nm:#}").contains("resolves outside source_root"),
+            "expected confinement error for node_modules symlink, got: {err_nm:#}"
+        );
+        fs::remove_file(&nm_escape).unwrap();
+
+        let build_escape = payload.join(".build/escape.txt");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &build_escape).unwrap();
+        let err_build = PbxProject::parse_xcodeproj(&proj_dir, "Debug")
+            .expect_err("escaping symlink inside synchronized copy-files .build must fail closed");
+        assert!(
+            format!("{err_build:#}").contains("resolves outside source_root"),
+            "expected confinement error for .build symlink, got: {err_build:#}"
+        );
+    }
 }

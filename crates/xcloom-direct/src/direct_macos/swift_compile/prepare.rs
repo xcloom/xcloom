@@ -6,8 +6,30 @@
 //! syncs shadow sources via APFS `clonefile(2)`, assembles the incremental OFM, and optionally
 //! runs explicit-module dependency scanning.
 
-use super::*;
+use super::{
+    atomic_commit_dir_to_cas, build_swift_action_breakdown, build_xcode_swift_base_flags_pure,
+    clone_or_copy_entry, collect_dir_files_sorted, collect_provided_dep_module_names,
+    compute_swift_target_cache_key_fast, display_rel, effective_jobs, env,
+    explicit_modules_enabled, filter_duplicate_pod_modulemap_flags, fingerprint_framework_dirs,
+    fingerprint_header_dirs_memoized, fingerprint_xcframework_slice, format_tool_ver_from_tc, fs,
+    hash_modulemap_normalized, hash_swiftmodule_dir_stat_cached, lower_swiftc_to_frontend_common,
+    mark_swift_state_in_flight, normalize_breakdown_arg, prepare_explicit_modules,
+    record_explicit_module_fallback, resolve_swift_lto_mode, resolve_swift_opt_flag,
+    run_direct_tool_ctx, set_path_mtime, split_shell_words, swiftc_load_plugin_executable_args,
+    target_application_extension_api_only, target_effective_paths_use_appintents_cached,
+    testing_swift_flags, unit_test_key_tag, validate_compiler_flags,
+    validate_direct_flags_with_policy, wait_pcm_ready, whole_target_cas_entry, ActionCacheOutcome,
+    ActionKeyBreakdown, ActionKind, BTreeMap, BTreeSet, DepPathNormalizer, DirectBuildCtx,
+    Duration, ExplicitModulesRequest, NormalizationRootPaths, NormalizationRoots, Ordering, Path,
+    PathBuf, PreparedExplicitModules, PublishMeta, ResolvedTargetSwiftSources, Sha256,
+    StatHashCache, SwiftBreakdownSpec, SwiftCompileContext, SwiftIncState, SwiftKeyInputs,
+    SwiftTargetCompileSpec, SystemTime, XcodeSwiftBaseFlagsSpec, NEXT_STAGE_SEQ,
+    SWIFT_2PASS_BUCKET, UNIX_EPOCH,
+};
 use crate::direct_macos::swift_settings::{swift_enable_testability, swift_wholemodule_setting};
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use sha2::Digest;
 
 pub(super) fn bridging_pch_enabled() -> bool {
     match env::var("XCLOOM_DIRECT_BRIDGING_PCH") {
@@ -594,6 +616,32 @@ fn assemble_base_flags(
     ))
 }
 
+fn resolve_work_root_parent<'a>(
+    ctx: &'a DirectBuildCtx<'_>,
+    target_work_dir: &'a Path,
+) -> &'a Path {
+    ctx.work_root_from_mat_dir()
+        .or_else(|| {
+            target_work_dir.ancestors().find_map(|p| {
+                let name = p.file_name().and_then(|s| s.to_str())?;
+                (name == "targets" || name == "products")
+                    .then(|| p.parent())
+                    .flatten()
+            })
+        })
+        .or_else(|| {
+            target_work_dir
+                .ancestors()
+                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
+        })
+        .unwrap_or_else(|| {
+            target_work_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .unwrap_or(target_work_dir)
+        })
+}
+
 pub(super) fn build_swift_target_action_breakdown(
     cctx: &SwiftCompileContext<'_>,
     inputs: &PreparedSwiftInputs,
@@ -604,27 +652,7 @@ pub(super) fn build_swift_target_action_breakdown(
     let spec = cctx.spec;
     let ctx = cctx.ctx;
     let tc_domain = ctx.tc_domain().copied().unwrap_or([0u8; 32]);
-    let work_root_parent = ctx
-        .work_root_from_mat_dir()
-        .or_else(|| {
-            spec.target_work_dir.ancestors().find_map(|p| {
-                let name = p.file_name().and_then(|s| s.to_str())?;
-                (name == "targets" || name == "products")
-                    .then(|| p.parent())
-                    .flatten()
-            })
-        })
-        .or_else(|| {
-            spec.target_work_dir
-                .ancestors()
-                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
-        })
-        .unwrap_or_else(|| {
-            spec.target_work_dir
-                .parent()
-                .and_then(|p| p.parent())
-                .unwrap_or(spec.target_work_dir)
-        });
+    let work_root_parent = resolve_work_root_parent(ctx, spec.target_work_dir);
     let roots = NormalizationRoots::from_roots(NormalizationRootPaths {
         source_root: Some(spec.source_root),
         work_root: Some(work_root_parent),
@@ -775,29 +803,14 @@ pub(super) fn prepare_swift_workdir(
         mut new_dep_hashes,
         mut dep_search_args,
         staged_inc_deps_dir,
-    } = stage_dep_swiftmodules(spec.dep_swiftmodules, ctx.cache_dir, ctx.stat_cache)?;
+    } = stage_dep_swiftmodules(
+        spec.dep_swiftmodules,
+        spec.dep_framework_dirs,
+        ctx.global_cache_dir.unwrap_or(ctx.cache_dir),
+        ctx.stat_cache,
+    )?;
 
-    let work_root_parent = ctx
-        .work_root_from_mat_dir()
-        .or_else(|| {
-            spec.target_work_dir.ancestors().find_map(|p| {
-                let name = p.file_name().and_then(|s| s.to_str())?;
-                (name == "targets" || name == "products")
-                    .then(|| p.parent())
-                    .flatten()
-            })
-        })
-        .or_else(|| {
-            spec.target_work_dir
-                .ancestors()
-                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("direct-build"))
-        })
-        .unwrap_or_else(|| {
-            spec.target_work_dir
-                .parent()
-                .and_then(|p| p.parent())
-                .unwrap_or(spec.target_work_dir)
-        });
+    let work_root_parent = resolve_work_root_parent(ctx, spec.target_work_dir);
     let normalizer = DepPathNormalizer::new(
         spec.source_root,
         Some(spec.source_root),
@@ -996,14 +1009,25 @@ struct StagedDepSwiftmodules {
 
 /// Materialize imported `.swiftmodule` dependencies into a worktree-independent, content-addressed
 /// directory `<cache_dir>/inc-deps/<deps_bundle_key>/` and pass `-I <shared_inc_deps_dir>`.
+///
+/// Modules already provided as framework bundles inside `dep_framework_dirs`
+/// (`<fw_dir>/<Mod>.framework/Modules/<Mod>.swiftmodule/`) are still hashed into `new_dep_hashes`
+/// for incremental invalidation, but are NOT staged into `-I` so `swiftc` imports them via `-F`
+/// as framework modules and emits `LC_LINKER_OPTION: -framework <Mod>` (matching Xcode 27.2).
 fn stage_dep_swiftmodules(
     dep_swiftmodules: &[(String, PathBuf, Option<[u8; 32]>)],
+    dep_framework_dirs: &[PathBuf],
     cache_dir: &Path,
     stat_cache: &StatHashCache,
 ) -> Result<StagedDepSwiftmodules> {
     let mut new_dep_hashes = BTreeMap::new();
     let mut dep_files_to_stage: Vec<(String, PathBuf, String)> = Vec::new();
     for (mname, smod_dir, _) in dep_swiftmodules {
+        let provided_as_framework = dep_framework_dirs.iter().any(|fw_dir| {
+            fw_dir
+                .join(format!("{mname}.framework/Modules/{mname}.swiftmodule"))
+                .is_dir()
+        });
         for ext in ["swiftmodule", "swiftdoc", "swiftsourceinfo"] {
             let fname = format!("{mname}.{ext}");
             let src = smod_dir.join(&fname);
@@ -1011,7 +1035,9 @@ fn stage_dep_swiftmodules(
                 let (_, d) = stat_cache.hash_file(&src)?;
                 let h = hex::encode(d);
                 new_dep_hashes.insert(fname.clone(), h.clone());
-                dep_files_to_stage.push((fname, src, h));
+                if !provided_as_framework {
+                    dep_files_to_stage.push((fname, src, h));
+                }
             }
         }
     }
@@ -1068,8 +1094,7 @@ fn stage_dep_modulemaps(
 ) -> Result<bool> {
     let spec = cctx.spec;
     let ctx = cctx.ctx;
-    let cache_dir = ctx.cache_dir;
-
+    let cache_dir = ctx.global_cache_dir.unwrap_or(ctx.cache_dir);
     let mut sorted_mms: Vec<(String, String, &PathBuf)> = spec
         .dep_modulemaps
         .iter()
@@ -1104,12 +1129,13 @@ fn stage_dep_modulemaps(
     let mut mh = Sha256::new();
     mh.update(b"xcloom-inc-mm-v3\0");
     let spm_mm_root = cache_dir.join("spm-mm");
+    let local_spm_mm_root = ctx.cache_dir.join("spm-mm");
     let mut direct_mm_paths: Vec<&PathBuf> = Vec::new();
     let mut static_mm_entries: Vec<(String, String, &PathBuf)> = Vec::new();
     let mut mm_stage_specs: Vec<MmSlotSpec<'_>> = Vec::new();
     for (idx, (_tag_name, leaf, mm)) in sorted_mms.iter().enumerate() {
         let (_, d) = ctx.stat_cache.hash_file(mm)?;
-        let is_shared_spm_mm = mm.starts_with(&spm_mm_root);
+        let is_shared_spm_mm = mm.starts_with(&spm_mm_root) || mm.starts_with(&local_spm_mm_root);
         let is_ephemeral_synth = !is_shared_spm_mm && mm.starts_with(work_root_parent);
         let is_static_mod_dir = is_ephemeral_synth
             && matches!(

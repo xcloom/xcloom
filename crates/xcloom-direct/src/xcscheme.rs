@@ -7,6 +7,7 @@
 //! `<BuildableProductRunnable>` and `.app` `BuildableName` entries first, and
 //! resolves multi-`.xcodeproj` schemes across `.xcworkspace` containers.
 
+use crate::xctestplan::{resolve_config, PlanUse};
 use crate::xcworkspace::{parse_xcworkspace, parse_xcworkspace_confined, ParsedXcWorkspace};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -899,19 +900,6 @@ pub fn resolve_scheme_blueprint_name(
     select_primary_buildable(&parsed).map(|b| b.blueprint_name.clone())
 }
 
-fn collect_non_skipped_testables(parsed: &ParsedXcscheme) -> Vec<String> {
-    let mut out = Vec::new();
-    for t in &parsed.testables {
-        if !t.skipped
-            && !t.buildable.blueprint_name.is_empty()
-            && !out.iter().any(|x| x == &t.buildable.blueprint_name)
-        {
-            out.push(t.buildable.blueprint_name.clone());
-        }
-    }
-    out
-}
-
 /// Resolve all non-skipped testable `BlueprintName`s for `scheme` inside `xcodeproj`
 /// (including enabled targets declared by the scheme's default `.xctestplan` when `<TestPlans>` is
 /// present).
@@ -930,14 +918,24 @@ pub fn resolve_scheme_testable_names(
     let Some(parsed) = read_parsed_scheme(&file, confine_root.or(Some(xcodeproj))) else {
         return Vec::new();
     };
-    if parsed.has_test_plans_element || !parsed.test_plan_refs.is_empty() {
-        let plan_root = confine_root.or_else(|| xcodeproj.parent());
-        return crate::xctestplan::resolve_scheme_test_config_for_file(
-            &file, &parsed, plan_root, None,
-        )
-        .testable_names;
-    }
-    collect_non_skipped_testables(&parsed)
+    testables_for_file(&file, &parsed, confine_root.or_else(|| xcodeproj.parent()))
+}
+
+fn testables_for_file(file: &Path, parsed: &ParsedXcscheme, root: Option<&Path>) -> Vec<String> {
+    crate::resolve_scheme_test_config_for_file(file, parsed, root, None).testable_names
+}
+
+/// Only narrow affected tests for a unique member scheme. Project and
+/// workspace schemes have already been resolved by the graph loader.
+pub(crate) fn package_testables(ws: &ParsedXcWorkspace, scheme: &str) -> Vec<String> {
+    let mut files = ws.package_scheme_files(scheme);
+    let (Some(file), None) = (files.next(), files.next()) else {
+        return Vec::new();
+    };
+    let root = Some(ws.workspace_root.as_path());
+    read_parsed_scheme(&file, root)
+        .map(|p| testables_for_file(&file, &p, root))
+        .unwrap_or_default()
 }
 
 fn validate_confined_storekit_file(cand: &Path, confine_root: Option<&Path>) -> Option<PathBuf> {
@@ -1022,6 +1020,11 @@ fn resolve_storekit_ref_for_scheme_file(
     None
 }
 
+fn is_workspace_container(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xcworkspace"))
+}
+
 fn resolve_workspace_scheme_storekit_configuration(
     ws: &ParsedXcWorkspace,
     container_path: &Path,
@@ -1058,11 +1061,7 @@ pub fn resolve_scheme_storekit_configuration(
     if trimmed.is_empty() {
         return None;
     }
-    let ext = container_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    if ext.as_deref() == Some("xcworkspace") {
+    if is_workspace_container(container_path) {
         let ws = match confine_root {
             Some(root) => parse_xcworkspace_confined(container_path, root).ok()?,
             None => parse_xcworkspace(container_path).ok()?,
@@ -1253,8 +1252,8 @@ fn resolve_workspace_scheme_build_configurations(
     ws: &ParsedXcWorkspace,
     scheme: &str,
 ) -> SchemeBuildConfigurations {
-    resolve_workspace_scheme_with_parsed(ws, scheme)
-        .and_then(|(_, parsed)| parsed)
+    workspace_scheme_entry(ws, scheme)
+        .and_then(|(_, file)| read_parsed_scheme(&file, Some(&ws.workspace_root)))
         .map(|parsed| parsed.build_configurations())
         .unwrap_or_default()
 }
@@ -1270,11 +1269,7 @@ pub fn resolve_scheme_build_configurations(
     if trimmed.is_empty() || is_pods_xcodeproj(container_path) {
         return SchemeBuildConfigurations::default();
     }
-    let ext = container_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    if ext.as_deref() == Some("xcworkspace") {
+    if is_workspace_container(container_path) {
         let ws = match confine_root {
             Some(root) => parse_xcworkspace_confined(container_path, root).ok(),
             None => parse_xcworkspace(container_path).ok(),
@@ -1334,11 +1329,7 @@ pub fn resolve_scheme_default_configuration(
         }
     }
 
-    let ext = container_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    if ext.as_deref() == Some("xcworkspace") {
+    if is_workspace_container(container_path) {
         let ws = match confine_root {
             Some(root) => parse_xcworkspace_confined(container_path, root).ok(),
             None => parse_xcworkspace(container_path).ok(),
@@ -1447,14 +1438,37 @@ pub fn workspace_scheme_candidates(
         .collect()
 }
 
+fn workspace_scheme_entry(ws: &ParsedXcWorkspace, scheme: &str) -> Option<(PathBuf, PathBuf)> {
+    workspace_scheme_candidates(ws, scheme.trim())
+        .into_iter()
+        .find(|(_, file)| fs::symlink_metadata(file).is_ok())
+}
+
+/// Read Xcode's test selection. Direct execution requires the stricter scheme resolver.
+pub fn container_test_config(
+    container: &Path,
+    scheme: &str,
+    root: &Path,
+) -> Option<crate::ResolvedSchemeTestConfig> {
+    let file = if is_workspace_container(container) {
+        let ws = parse_xcworkspace_confined(container, root).ok()?;
+        workspace_scheme_entry(&ws, scheme)?.1
+    } else {
+        xcodeproj_scheme_file(container, scheme)?
+    };
+    let parsed = read_parsed_scheme(&file, Some(root))?;
+    parsed
+        .parse_error
+        .is_none()
+        .then(|| resolve_config(&file, &parsed, Some(root), None, PlanUse::XcodeSelection))
+}
+
 fn resolve_workspace_scheme_with_parsed(
     ws: &ParsedXcWorkspace,
     scheme: &str,
 ) -> Option<(ResolvedWorkspaceScheme, Option<ParsedXcscheme>)> {
     let trimmed = scheme.trim();
-    let (owner_container, scheme_file) = workspace_scheme_candidates(ws, trimmed)
-        .into_iter()
-        .find(|(_, file)| fs::symlink_metadata(file).is_ok())?;
+    let (owner_container, scheme_file) = workspace_scheme_entry(ws, trimmed)?;
     let Some(parsed) = read_parsed_scheme(&scheme_file, Some(&ws.workspace_root)) else {
         return Some((
             ResolvedWorkspaceScheme {
@@ -1479,17 +1493,7 @@ fn resolve_workspace_scheme_with_parsed(
             (owner_container.extension().and_then(|s| s.to_str()) == Some("xcodeproj"))
                 .then_some(owner_container)
         });
-    let testable_names = if parsed.has_test_plans_element || !parsed.test_plan_refs.is_empty() {
-        crate::xctestplan::resolve_scheme_test_config_for_file(
-            &scheme_file,
-            &parsed,
-            Some(&ws.workspace_root),
-            None,
-        )
-        .testable_names
-    } else {
-        collect_non_skipped_testables(&parsed)
-    };
+    let testable_names = testables_for_file(&scheme_file, &parsed, Some(&ws.workspace_root));
     let resolved = ResolvedWorkspaceScheme {
         scheme_name: trimmed.to_string(),
         scheme_file,

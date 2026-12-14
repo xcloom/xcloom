@@ -1,13 +1,16 @@
 mod clean_store;
+mod runtime_build;
+mod sim_launch;
+mod sim_store;
 mod switch_device;
 mod switch_sim;
 
 pub use clean_store::{execute_clean_store, CleanStoreRequest};
+pub use runtime_build::execute_build_runtime;
 pub use switch_device::{execute_switch_device, GearChoice, SwitchDeviceRequest};
-pub use switch_sim::{
-    execute_build_runtime, execute_switch_sim, execute_switch_sim_cancellable, SwitchSimRequest,
-};
+pub use switch_sim::{execute_switch_sim, execute_switch_sim_cancellable, SwitchSimRequest};
 
+use crate::mcp_server::{opt_path_arg, req_path_arg};
 use crate::repro_cli::{resolve_key_32, write_key_file_0600, BRANCH_KEY_ENV};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
@@ -16,9 +19,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use xcloom_branches::{
     ensure_disjoint_directories, evaluate_branch_switch_safety, open_branch_bundle,
@@ -27,6 +30,7 @@ use xcloom_branches::{
     BeforeAfterPreviewHashes, BranchFileDiff, BranchManifest, BranchSandboxManager, SwitchGear,
     VoicePinAnnotation, XcbrChunkStore, XcbrExpectation, XcbrKey,
 };
+use xcloom_core::process_guard::CancelOnDrop;
 #[cfg(test)]
 use xcloom_sim::runtime_launch::{list_preferences_dir_domains, AppGroupsInspection};
 
@@ -1148,14 +1152,6 @@ fn execute_sandbox(root: &Path, action: BranchSandboxSub) -> Result<Value> {
     }
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 /// Deserialize MCP arguments (which also carry `action`) into a typed request.
 fn mcp_request<T: serde::de::DeserializeOwned>(args: &Value, action: &str) -> Result<T> {
     serde_json::from_value(args.clone())
@@ -1340,23 +1336,14 @@ fn run_mcp_branch_inner(args: &Value, cancel: Option<&Arc<AtomicBool>>) -> Resul
     }
 }
 
-fn req_path_arg(args: &Value, key: &str, ctx: &str) -> Result<PathBuf> {
-    let s = args[key]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("{ctx} requires `{key}`"))?;
-    Ok(PathBuf::from(s))
-}
-
-fn opt_path_arg(args: &Value, key: &str) -> Option<PathBuf> {
-    args[key]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-}
-
 #[cfg(test)]
 use clean_store::*;
+#[cfg(test)]
+use runtime_build::*;
+#[cfg(test)]
+use sim_launch::*;
+#[cfg(test)]
+use sim_store::*;
 #[cfg(test)]
 use switch_sim::*;
 #[cfg(test)]

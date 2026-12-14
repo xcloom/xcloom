@@ -1,16 +1,31 @@
 //! Per-target Swift cache state, whole-target CAS probe/restore, diagnostics merging,
 //! `LocalObjStamp` table, atomic `state.json`, `deferred_bg_cas` commit, and `.wt` symlink hygiene.
 
-use super::*;
+use super::{
+    abi_pruning_enabled, atomic_commit_dir_to_cas_excluding, clone_or_copy_entry,
+    dedup_compiler_diagnostics, diagnostic_matches_source_rel, drop_stale_search_args,
+    ensure_symlink, extract_swift_file_cst_summary, fingerprint_header_dirs_memoized, fs,
+    hash_modulemap_normalized, hash_swiftmodule_dir, mark_perfile_swift_env_seen,
+    raw_swiftmodule_digest, read_cached_sidecar_diagnostics, record_swift_perfile_cas_with_meta,
+    save_swift_target_snapshot, short_rel_path_hash8, store_swift_objc_header_cas, BTreeMap,
+    BTreeSet, CasCounters, CompiledSwiftTargetOut, DepPathNormalizer, Instant, Ordering,
+    ParsedSwiftAbiDescriptor, Path, PathBuf, PreparedSwiftInputs, PreparedSwiftWorkdir,
+    PublishMeta, Sha256, Stage1Signal, StatHashCache, SwiftCompileContext, SwiftCompileExecution,
+    SwiftFileCstSummary, SwiftPerFileEnv, SwiftPerFileMemo, SwiftRecordedFileMeta,
+    SwiftSourceReader, SwiftStage1Interface, SwiftTargetSnapshot, SwiftTargetSnapshotFile,
+    NEXT_STAGE_SEQ, SWIFT_2PASS_BUCKET, SWIFT_2PASS_COMMIT_EXCLUDES,
+};
+use crate::local_stamp::LocalStamp;
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::direct_macos) struct LocalObjStamp {
     pub(in crate::direct_macos) file_hash: String,
     pub(in crate::direct_macos) obj_key: String,
-    pub(in crate::direct_macos) len: u64,
-    pub(in crate::direct_macos) mtime_sec: i64,
-    pub(in crate::direct_macos) mtime_nsec: u32,
-    pub(in crate::direct_macos) ino: u64,
+    pub(in crate::direct_macos) stamp: LocalStamp,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -113,33 +128,6 @@ fn strip_framework_args(args: &[String], strip_underlying: bool) -> Vec<String> 
     out
 }
 
-pub(in crate::direct_macos) fn stat_obj_file_stamp(p: &Path) -> Option<(u64, i64, u32, u64)> {
-    let meta = fs::metadata(p).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec() as u32,
-            meta.ino(),
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        Some((meta.len(), sec, nsec, 0))
-    }
-}
-
 pub(in crate::direct_macos) fn finalize_2pass_local_env_hex(
     base_hex: &str,
     intra_iface_hex: &str,
@@ -171,8 +159,8 @@ pub(in crate::direct_macos) fn local_obj_stamp_matches(
     };
     stored.file_hash == expected_file_hash
         && stored.obj_key == expected_obj_key
-        && stat_obj_file_stamp(obj_abs)
-            == Some((stored.len, stored.mtime_sec, stored.mtime_nsec, stored.ino))
+        && stored.stamp.reusable()
+        && LocalStamp::file(obj_abs) == Some(stored.stamp)
 }
 
 pub(super) fn write_state_json_atomic(path: &Path, json: &str) -> Result<()> {
@@ -251,7 +239,7 @@ pub(super) fn update_bg_state_obj_stamps(
         let Some(ref m) = metas[i] else {
             return;
         };
-        let Some((len, mtime_sec, mtime_nsec, ino)) = stat_obj_file_stamp(&obj_abs[i]) else {
+        let Some(stamp) = LocalStamp::file(&obj_abs[i]) else {
             return;
         };
         stamps.insert(
@@ -259,10 +247,7 @@ pub(super) fn update_bg_state_obj_stamps(
             LocalObjStamp {
                 file_hash: hashes[i].clone(),
                 obj_key: m.t1_full_key.clone(),
-                len,
-                mtime_sec,
-                mtime_nsec,
-                ino,
+                stamp,
             },
         );
     }
@@ -851,18 +836,14 @@ fn build_local_obj_stamps(
         if let (Some(obj_rel), Some((src_rel, _, _))) =
             (object_rel_paths.get(idx), rel_swift_inputs.get(idx))
             && let Some(fhash) = new_file_hashes.get(src_rel)
-            && let Some((len, mtime_sec, mtime_nsec, ino)) =
-                stat_obj_file_stamp(&inc_dir.join(obj_rel))
+            && let Some(stamp) = LocalStamp::file(&inc_dir.join(obj_rel))
         {
             obj_stamps.insert(
                 obj_rel.clone(),
                 LocalObjStamp {
                     file_hash: fhash.clone(),
                     obj_key,
-                    len,
-                    mtime_sec,
-                    mtime_nsec,
-                    ino,
+                    stamp,
                 },
             );
         }

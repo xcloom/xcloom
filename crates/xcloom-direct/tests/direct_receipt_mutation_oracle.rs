@@ -344,6 +344,9 @@ fi
     // Build #3: unchanged inputs after build #2 saved the receipt must hit the fast receipt path.
     let res3 = run_macos_direct_build(&repo, &work, &cache);
     assert_eq!(run_built_macos_app(&res3.app_path), "v2");
+    assert!(!res1.receipt_hit && !res2.receipt_hit);
+    assert!(res3.receipt_hit);
+    assert_eq!((res3.cas_hits, res3.cas_misses), (0, 0));
     assert_eq!(res3.receipt_skip_reason, None);
     assert_eq!(res3.compiled_swift_targets, 0);
     assert_eq!(res3.linked_targets, 0);

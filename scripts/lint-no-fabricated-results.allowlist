@@ -6,9 +6,9 @@
 
 # --- FAB001: domain terms that only look like "fake data" ---
 FAB001|crates/*|version_placeholders # reason: user-configured `.xcloom.json` version substitution map (real config feature), not substituted output
-FAB001|crates/xcloom-sign/src/lib.rs|dummy_ # reason: first sizing pass of the CodeDirectory/CMS blob; the real signature replaces it before anything is written
-FAB001|crates/xcloom-sym/src/lib.rs|is_synthetic_local_symbol # reason: filters compiler-generated local symbols (ltmp/l_ labels) out of symbolication; no data is invented
-FAB001|crates/xcloom-canvas/src/dag.rs|is_synthetic_sample_tree # reason: detector for the legacy generated tree.json; the layout audit refuses such a file with a "no evidence" error, so the match rejects made-up data instead of producing it
+FAB001|crates/xcloom-sign/src/macho_sign.rs|dummy_ # reason: first sizing pass of the CodeDirectory/CMS blob; the real signature replaces it before anything is written
+FAB001|crates/xcloom-sym/src/dwarf.rs|is_synthetic_local_symbol # reason: filters compiler-generated local symbols (ltmp/l_ labels) out of symbolication; no data is invented
+FAB001|crates/xcloom-canvas/src/dag/review.rs|is_synthetic_sample_tree # reason: detector for the legacy generated tree.json; the layout audit refuses such a file with a "no evidence" error, so the match rejects made-up data instead of producing it
 FAB001|crates/xcloom-cli/src/mcp_server/schema.rs|serve_http_mocks # reason: real local loopback ReplayServer option serving recorded capsule HTTP exchanges during simulator replay
 FAB001|crates/xcloom-cli/src/repro_cli/*|serve_http_mocks # reason: real local loopback ReplayServer option serving recorded capsule HTTP exchanges during simulator replay
 FAB001|crates/xcloom-cli/src/repro_cli/*|serve-http-mocks # reason: CLI flag enabling the real local loopback ReplayServer for recorded capsule HTTP exchanges

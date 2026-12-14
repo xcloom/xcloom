@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use xcloom_asc::{AscCredentials, AscUploadClient, WaitForBuildOptions};
+use xcloom_asc::{AscCredentials, AscUploadClient, RepackedTestFlightIpa, TestFlightUploadInput};
 use xcloom_core::config::XCLoomRepoConfig;
 use xcloom_core::plist_ext::read_plist_preserving_format;
 #[cfg(feature = "linux-cross")]
@@ -203,7 +203,7 @@ where
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("missing CFBundleIdentifier in Info.plist"))?
             .to_string();
-        let mut short_version = pl
+        let short_version = pl
             .get("CFBundleShortVersionString")
             .and_then(|v| v.as_string())
             .unwrap_or("1.0")
@@ -230,70 +230,53 @@ where
             .unwrap_or(&bundle_id)
             .to_string();
         let asc_platform = platform.asc_platform();
-        let prep = match client
-            .prepare_build_upload(&asc_app_target, &short_version, &build_number, asc_platform)
-            .await
-        {
-            Ok(p) => p,
-            Err(err) if xcloom_asc::is_closed_train_error(&err) => {
-                if !args.auto_bump_closed_train {
-                    return Err(err.context(xcloom_asc::format_closed_train_hint(&short_version)));
-                }
-                let next_short =
-                    xcloom_asc::bump_patch_marketing_version(&short_version).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "closed App Store Connect train '{short_version}' could not be auto-bumped; {}",
-                            xcloom_asc::format_closed_train_hint(&short_version)
-                        )
-                    })?;
-                let (rebuilt_path, rebuilt_bytes) = rebuild_for_bumped_short(&next_short)?;
-                xcloom_pack::preflight::enforce_appstore_upload_gates(
-                    &rebuilt_path,
-                    args.skip_preflight,
-                )?;
-                final_ipa_path = rebuilt_path;
-                final_ipa_bytes = rebuilt_bytes;
-                short_version = next_short.clone();
-                auto_bumped_short_version = Some(next_short);
-                client
-                    .prepare_build_upload(
-                        &asc_app_target,
-                        &short_version,
-                        &build_number,
-                        asc_platform,
-                    )
-                    .await?
-            }
-            Err(err) => return Err(err),
-        };
-        let receipt = client.upload_ipa_file(&prep, &final_ipa_path, None).await?;
+        let ipa_filename = final_ipa_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App.ipa")
+            .to_string();
         let release =
             testflight_release_options(args.uses_non_exempt_encryption, args.submit_beta_review);
-        if args.wait
-            || !args.changelog.trim().is_empty()
-            || !args.groups.is_empty()
-            || release.needs_processed_build()
-        {
-            let _post_upload = client
-                .complete_testflight_post_upload(
-                    &WaitForBuildOptions {
-                        build_upload_id: Some(receipt.build_upload_id.clone()),
-                        app_id_or_bundle_id: Some(asc_app_target),
-                        short_version: Some(short_version),
-                        build_version: Some(build_number),
-                        ..Default::default()
-                    },
-                    if args.changelog.trim().is_empty() {
-                        None
-                    } else {
-                        Some(args.changelog.trim())
-                    },
-                    "en-US",
-                    &args.groups,
-                    &release,
-                )
-                .await?;
+        let outcome = client
+            .upload_testflight_with_closed_train_retry(
+                TestFlightUploadInput {
+                    app_id_or_bundle_id: &asc_app_target,
+                    short_version: &short_version,
+                    build_version: &build_number,
+                    asc_platform,
+                    ipa_path: &final_ipa_path,
+                    ipa_filename: &ipa_filename,
+                    md5_hex: None,
+                    sha256_hex: None,
+                    wait_processing: args.wait,
+                    whats_new: Some(args.changelog.as_str()),
+                    locale: "en-US",
+                    beta_groups: &args.groups,
+                    release: &release,
+                    auto_bump_closed_train: args.auto_bump_closed_train,
+                },
+                || {},
+                Some(|_prev_short: &str, next_short: &str| {
+                    let (rebuilt_path, rebuilt_bytes) = rebuild_for_bumped_short(next_short)?;
+                    xcloom_pack::preflight::enforce_appstore_upload_gates(
+                        &rebuilt_path,
+                        args.skip_preflight,
+                    )?;
+                    Ok(RepackedTestFlightIpa {
+                        ipa_path: rebuilt_path.clone(),
+                        md5_hex: None,
+                        sha256_hex: None,
+                        metadata: (rebuilt_path, rebuilt_bytes),
+                    })
+                }),
+            )
+            .await?;
+        if let Some((rebuilt_path, rebuilt_bytes)) = outcome.repacked_metadata {
+            final_ipa_path = rebuilt_path;
+            final_ipa_bytes = rebuilt_bytes;
         }
+        auto_bumped_short_version = outcome.auto_bumped_short_version;
+        let receipt = outcome.receipt;
         upload_json = json!({
             "build_upload_id": receipt.build_upload_id,
             "build_upload_file_id": receipt.build_upload_file_id,

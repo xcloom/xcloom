@@ -40,6 +40,12 @@ fn produce(owner: Owner, t: &ResolvedPbxTarget) -> String {
                 actool_settings::standalone_icon_behavior(t, ApplePlatform::MacOs),
                 actool_settings::extra_actool_flags(t),
                 actool_settings::extra_actool_flags_for_platform(t, ApplePlatform::WatchOs),
+                actool_settings::compress_pngs_for_developer_dir(
+                    t,
+                    ApplePlatform::IosSimulator,
+                    None
+                ),
+                actool_settings::compress_pngs_for_developer_dir(t, ApplePlatform::MacOs, None),
             )
         ),
         Swift => format!(
@@ -135,17 +141,30 @@ const VECTORS: &[(&str, &str, Pairs<'static>)] = &[
     ),
     ("ENABLE_CPLUSPLUS_BOUNDS_SAFE_BUFFERS", "YES", &[]),
     ("ENABLE_POINTER_AUTHENTICATION", "YES", &[]),
+    ("ASSETCATALOG_COMPILER_COMPRESS_PNGS", "NO", &[]),
+    ("COMPRESS_PNG_FILES", "NO", &[]),
     (
         "ASSETCATALOG_COMPILER_INCLUDE_INFOPLIST_LOCALIZATIONS",
         "NO",
         &[],
     ),
+    ("ASSETCATALOG_COMPILER_INCLUDE_STICKER_CONTENT", "YES", &[]),
     (
         "ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT",
         "YES",
         &[],
     ),
     ("ASSETCATALOG_COMPILER_STANDALONE_ICON_BEHAVIOR", "all", &[]),
+    (
+        "ASSETCATALOG_COMPILER_STICKER_PACK_IDENTIFIER_PREFIX",
+        "com.example.sticker-pack.",
+        &[],
+    ),
+    (
+        "ASSETCATALOG_COMPILER_TARGET_STICKERS_ICON_ROLE",
+        "extension",
+        &[],
+    ),
     (
         "ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE",
         "enabled",

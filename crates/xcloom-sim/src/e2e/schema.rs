@@ -557,7 +557,7 @@ fn parse_step_value(val: &YamlValue, idx: usize) -> Result<E2eStep> {
 
 /// Parse an XCLoom declarative E2E YAML document into [`E2eFlowSpec`].
 pub fn parse_e2e_flow_yaml(yaml: &str, source_path: Option<&Path>) -> Result<E2eFlowSpec> {
-    let raw: YamlValue = crate::yaml::from_yaml_str(yaml).with_context(|| {
+    let raw: YamlValue = xcloom_core::yaml::from_yaml_str(yaml).with_context(|| {
         format!(
             "parsing E2E YAML{}",
             source_path

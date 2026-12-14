@@ -494,6 +494,7 @@ fn mcp_arguments_reach_the_same_options_structs_as_the_cli() {
         "min_os": "27.0",
         "stock": true,
         "no_cache": true,
+        "allow_empty": true,
         "developer_dir": "/Applications/Xcode.app/Contents/Developer",
         "untrusted_pr": true,
     }))
@@ -502,9 +503,10 @@ fn mcp_arguments_reach_the_same_options_structs_as_the_cli() {
     assert_eq!(t.device_type.as_deref(), Some("iphone-se"));
     assert_eq!(t.runtime.as_deref(), Some("27.3"));
     assert_eq!(t.min_os.as_deref(), Some("27.0"));
-    assert!(t.stock && t.no_cache && t.untrusted_pr);
+    assert!(t.stock && t.no_cache && t.allow_empty && t.untrusted_pr);
     assert!(t.developer_dir.is_some());
     assert!(crate::test_extras_cli::test_args_from_mcp(&json!({"stock": "yes"})).is_err());
+    assert!(crate::test_extras_cli::test_args_from_mcp(&json!({"allow_empty": "yes"})).is_err());
     assert!(crate::test_extras_cli::test_args_from_mcp(&json!({"device_type": 42})).is_err());
 
     // Options main's `build_args_from_mcp` tests do not cover yet.
@@ -1011,7 +1013,7 @@ fn every_newly_wired_mcp_action_and_param_passes_normalization_and_deserializes(
     // 03-P1-5: xcloom_test array filter & bool affected
     let test_v = norm(
         "xcloom_test",
-        json!({"filter": ["SuiteA", "SuiteB"], "affected": true}),
+        json!({"filter": ["SuiteA", "SuiteB"], "affected": true, "affected_worktree": true}),
     )
     .expect("test array filter + bool affected");
     let parsed_test = crate::test_extras_cli::test_args_from_mcp(&test_v).unwrap();
@@ -1019,6 +1021,7 @@ fn every_newly_wired_mcp_action_and_param_passes_normalization_and_deserializes(
         parsed_test.filter,
         vec!["SuiteA".to_string(), "SuiteB".to_string()]
     );
+    assert!(parsed_test.affected_worktree);
     assert_eq!(parsed_test.affected.as_deref(), Some("HEAD~1..HEAD"));
 
     // 03-P1-6: xcloom_ux integer display ID on explore and session_start
@@ -1416,8 +1419,8 @@ fn every_mcp_handler_arg_read_is_declared_in_schema() {
         &mut problems,
     );
 
-    // 4. matrix_cli.rs (`parse_mcp_matrix_options`)
-    let mx_src = include_str!("matrix_cli.rs");
+    // 4. matrix_cli/mcp.rs (`parse_mcp_matrix_options`)
+    let mx_src = include_str!("matrix_cli/mcp.rs");
     let mx_fn = mx_src
         .split("pub(crate) fn parse_mcp_matrix_options")
         .nth(1)
@@ -1430,12 +1433,11 @@ fn every_mcp_handler_arg_read_is_declared_in_schema() {
         &mut problems,
     );
 
-    // 5. test_extras_cli.rs (`test_args_from_mcp`)
-    let te_src = include_str!("test_extras_cli.rs");
+    // 5. test_extras_cli/mcp_args.rs (`test_args_from_mcp`)
+    let te_src = include_str!("test_extras_cli/mcp_args.rs");
     let te_fn = te_src
         .split("pub(crate) fn test_args_from_mcp")
         .nth(1)
-        .and_then(|s| s.split("#[cfg(test)]").next())
         .expect("test_args_from_mcp");
     check(
         "xcloom_test",
@@ -1444,54 +1446,119 @@ fn every_mcp_handler_arg_read_is_declared_in_schema() {
         &mut problems,
     );
 
-    // 6. mcp_server.rs inline tool dispatch arms
-    let mcp_src = include_str!("mcp_server.rs");
-    let dispatch_body = mcp_src
-        .split("async fn dispatch_mcp_tool_call_with_cancel")
-        .nth(1)
-        .and_then(|s| s.split("fn parse_error").next())
-        .expect("dispatch_mcp_tool_call_with_cancel");
+    // 6. mcp_server/dispatch_*.rs tool handler functions
+    let build_src = include_str!("mcp_server/dispatch_build.rs");
+    let analysis_src = include_str!("mcp_server/dispatch_analysis.rs");
+    let sim_src = include_str!("mcp_server/dispatch_sim.rs");
+
+    fn fn_section<'a>(src: &'a str, start: &str, end: Option<&str>) -> &'a str {
+        let after = src
+            .split(start)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing handler section `{start}`"));
+        match end {
+            Some(marker) => after
+                .split(marker)
+                .next()
+                .unwrap_or_else(|| panic!("missing end marker `{marker}` after `{start}`")),
+            None => after,
+        }
+    }
 
     let inline_tools: &[(&str, &str)] = &[
-        ("xcloom_status", "} else if name == \"xcloom_provision\""),
+        (
+            "xcloom_status",
+            fn_section(
+                build_src,
+                "pub(super) fn handle_status",
+                Some("pub(super) fn handle_provision"),
+            ),
+        ),
         (
             "xcloom_provision",
-            "} else if name == \"xcloom_linux_build\"",
+            fn_section(
+                build_src,
+                "pub(super) fn handle_provision",
+                Some("pub(super) fn handle_linux_build"),
+            ),
         ),
-        ("xcloom_car", "} else if name == \"xcloom_order_profile\""),
+        (
+            "xcloom_car",
+            fn_section(
+                analysis_src,
+                "pub(super) fn handle_car",
+                Some("pub(super) fn handle_order_profile"),
+            ),
+        ),
         (
             "xcloom_order_profile",
-            "} else if name == \"xcloom_symbolicate\"",
+            fn_section(
+                analysis_src,
+                "pub(super) fn handle_order_profile",
+                Some("pub(super) fn handle_symbolicate"),
+            ),
         ),
-        ("xcloom_symbolicate", "} else if name == \"xcloom_sign\""),
-        ("xcloom_sign", "} else if name == \"xcloom_sim_screenshot\""),
-        ("xcloom_sim", "} else if name == \"xcloom_device\""),
-        ("xcloom_preflight", "} else if name == \"xcloom_toolchain\""),
-        ("xcloom_cas_gc", "} else if name == \"xcloom_ota\""),
-        ("xcloom_e2e", "} else if name == \"xcloom_ux\""),
+        (
+            "xcloom_symbolicate",
+            fn_section(analysis_src, "pub(super) fn handle_symbolicate", None),
+        ),
+        (
+            "xcloom_sign",
+            fn_section(
+                build_src,
+                "pub(super) fn handle_sign",
+                Some("pub(super) fn handle_preflight"),
+            ),
+        ),
+        (
+            "xcloom_sim",
+            fn_section(
+                sim_src,
+                "pub(crate) fn sim_flow_options_from_mcp",
+                Some("pub(super) fn handle_e2e"),
+            ),
+        ),
+        (
+            "xcloom_preflight",
+            fn_section(
+                build_src,
+                "pub(super) fn handle_preflight",
+                Some("pub(super) fn handle_cas_gc"),
+            ),
+        ),
+        (
+            "xcloom_cas_gc",
+            fn_section(
+                build_src,
+                "pub(super) fn handle_cas_gc",
+                Some("pub(super) fn handle_skill"),
+            ),
+        ),
+        (
+            "xcloom_e2e",
+            fn_section(
+                sim_src,
+                "pub(super) fn handle_e2e",
+                Some("pub(super) fn handle_matrix"),
+            ),
+        ),
     ];
-    for (tool, end_marker) in inline_tools {
-        let start_marker = format!("name == \"{tool}\"");
-        let section = dispatch_body
-            .split(&start_marker)
-            .nth(1)
-            .and_then(|s| s.split(end_marker).next())
-            .unwrap_or_else(|| panic!("missing dispatch section for {tool}"));
-        check(
-            tool,
-            extract_json_keys(section, "args_obj"),
-            &[],
-            &mut problems,
+    for (tool, section) in inline_tools {
+        let keys = extract_json_keys(section, "args_obj");
+        assert!(
+            !keys.is_empty(),
+            "expected non-empty args_obj keys extracted for {tool}"
         );
+        check(tool, keys, &[], &mut problems);
     }
 
     #[cfg(feature = "linux-cross")]
     {
-        let lb_fn = mcp_src
-            .split("pub(crate) fn linux_build_options_from_mcp")
-            .nth(1)
-            .and_then(|s| s.split("pub(crate) fn sim_flow_options_from_mcp").next())
-            .expect("linux_build_options_from_mcp");
+        let lb_fn = fn_section(
+            build_src,
+            "pub(crate) fn linux_build_options_from_mcp",
+            Some("async fn run_build_or_testflight"),
+        );
         let mut lb_keys = extract_json_keys(lb_fn, "args_obj");
         for helper in ["opt_str(\"", "opt_path(\""] {
             let mut rest = lb_fn;

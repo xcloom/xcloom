@@ -1,4 +1,7 @@
+use super::types::MatrixSimulatorInfo;
 use super::*;
+use std::path::PathBuf;
+use xcloom_canvas::matrix_act::MatrixCellReport;
 use xcloom_sim::{MatrixLayoutFinding, MatrixRect};
 
 fn finding(code: &str, severity: &str) -> MatrixLayoutFinding {

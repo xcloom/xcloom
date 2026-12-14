@@ -1,31 +1,38 @@
 //! Standalone SwiftPM `Package.swift` unit-test bundle compilation (`build_standalone_spm_direct_tests`).
 
-use super::preflight::{
-    resolve_standalone_spm_confine_root, standalone_spm_effective_source_packages_dirs,
+use super::bundle::{
+    load_bundle_state, save_bundle_state, stage_spm_resource_bundles_into_dir,
+    BundleIncrementalState,
 };
+use super::clang_compile::{
+    build_shared_c_dep_normalizer, compile_c_file_cached_direct_for_target, CCompileSpec,
+};
+use super::keys::{collect_dir_files_sorted, hash_bytes_hex};
+use super::link::{link_target_cached_direct, BuiltDirectTarget, LinkTargetSpec};
+use super::resources::{generate_momc_sources_cached, sync_bundle_info_plist_if_changed};
+use super::spm_build::{
+    compile_full_spm_graph_direct, fingerprint_header_dirs_memoized_with_repo_root,
+    resolve_spm_target_min_os, BuiltDirectSpmTarget, CompiledSpmGraphOut, SpmGraphCompileSpec,
+};
+use super::spm_target::build_spm_c_source_compile_args;
+use super::swift_compile::{compile_swift_target_direct, SwiftTargetCompileSpec};
 use super::tests_build::{
     detect_test_frameworks, BuiltDirectTestBundle, MacosDirectTestBuildOptions,
     MacosDirectTestBuildResult,
 };
-use super::*;
+use super::toolchain::{resolve_target_devices, test_framework_search_dirs, SpmBuildTuning};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
-    build_resolved_xctest_info_plist_with_manifest, c99_ext_identifier,
-    compute_object_cache_toolchain_digest, LinuxProjectKind, PbxSourceFile, ResolvedPbxTarget,
-    SourceLanguage,
+    build_resolved_xctest_info_plist_with_manifest, c99_ext_identifier, LinuxProjectKind,
+    PbxSourceFile, ResolvedPbxTarget, SourceLanguage,
 };
-use crate::spm_graph::{
-    load_full_spm_graph_with_root_tests, FullSpmGraph, ResolvedSpmTarget, SpmTargetType,
-};
-use crate::spm_macros::{
-    discover_host_swift_plugin_dirs, render_swift6_sendable_bundle_module_accessor,
-    swiftc_host_plugin_args, CompiledHostMacroPlugin,
-};
+use crate::spm_graph::{FullSpmGraph, ResolvedSpmTarget, SpmTargetType};
+use crate::spm_macros::render_swift6_sendable_bundle_module_accessor;
 use crate::xcframework::{
     stage_dynamic_xcframework_into_app, stage_xcframework_companion_bundles,
     ResolvedXcFrameworkSlice, XcFrameworkLinkage,
 };
 use anyhow::{bail, Result};
-use plist::Value as PlistValue;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +42,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use xcloom_core::config::ApplePlatform;
 use xcloom_core::fs_clone::clone_or_copy_entry;
-use xcloom_sign::{sign_app_tree_pure, write_entitlements_plist_file, SigningMaterial};
+use xcloom_sign::{sign_app_tree_pure, SigningMaterial};
 
 fn select_standalone_spm_test_targets(
     spm_graph: &FullSpmGraph,
@@ -103,7 +110,33 @@ fn collect_spm_test_dep_order(spec: &ResolvedSpmTarget, graph: &FullSpmGraph) ->
     dep_order
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Default)]
+struct StagedSpmTestResources {
+    own_bundle: Option<(String, PathBuf, String)>,
+    extra_generated_swift: Vec<PathBuf>,
+    extra_generated_objc: Vec<PbxSourceFile>,
+    extra_generated_hdr_dirs: Vec<PathBuf>,
+}
+
+struct StandaloneSpmTestEnv<'a> {
+    opts: &'a MacosDirectTestBuildOptions,
+    pkg_root: &'a Path,
+    confine_root: &'a Path,
+    spm_compiled: &'a CompiledSpmGraphOut,
+    min_os: &'a str,
+    triple: &'a str,
+    is_debug: bool,
+    is_macos: bool,
+    device_families: &'a [String],
+    host_plugin_flags: &'a [String],
+    spm_tuning: &'a SpmBuildTuning,
+    products_dir: &'a Path,
+    state_root: &'a Path,
+    effective_cache_dir: &'a Path,
+    empty_built_deps: &'a BTreeMap<String, BuiltDirectTarget>,
+    spm_test_ctx: &'a DirectBuildCtx<'a>,
+}
+
 fn stage_spm_test_resource_bundle(
     spec: &ResolvedSpmTarget,
     pkg_root: &Path,
@@ -112,16 +145,14 @@ fn stage_spm_test_resource_bundle(
     device_families: &[String],
     effective_cache_dir: &Path,
     spm_test_ctx: &DirectBuildCtx<'_>,
-    extra_generated_swift: &mut Vec<PathBuf>,
-    extra_generated_objc: &mut Vec<PbxSourceFile>,
-    extra_generated_hdr_dirs: &mut Vec<PathBuf>,
-) -> Result<Option<(String, PathBuf, String)>> {
+) -> Result<StagedSpmTestResources> {
+    let mut out = StagedSpmTestResources::default();
     if spec.resources.is_empty()
         && spec.copy_resources.is_empty()
         && spec.core_data_models.is_empty()
         && spec.core_data_mapping_models.is_empty()
     {
-        return Ok(None);
+        return Ok(out);
     }
     let bname = super::spm_target::spm_resource_bundle_name(spec);
     let bdir = target_work_dir.join(&bname);
@@ -143,7 +174,7 @@ fn stage_spm_test_resource_bundle(
         &eff_ctx,
     )?;
     if let Some(sym) = gen_sym {
-        extra_generated_swift.push(sym);
+        out.extra_generated_swift.push(sym);
     }
     if !spec.core_data_models.is_empty() {
         let cd_gen = generate_momc_sources_cached(
@@ -156,16 +187,16 @@ fn stage_spm_test_resource_bundle(
         )?;
         let objc_srcs = cd_gen.objc_pbx_sources();
         for sf in cd_gen.swift_files {
-            if !extra_generated_swift.contains(&sf) {
-                extra_generated_swift.push(sf);
+            if !out.extra_generated_swift.contains(&sf) {
+                out.extra_generated_swift.push(sf);
             }
         }
         for hd in cd_gen.objc_header_dirs {
-            if !extra_generated_hdr_dirs.contains(&hd) {
-                extra_generated_hdr_dirs.push(hd);
+            if !out.extra_generated_hdr_dirs.contains(&hd) {
+                out.extra_generated_hdr_dirs.push(hd);
             }
         }
-        extra_generated_objc.extend(objc_srcs);
+        out.extra_generated_objc.extend(objc_srcs);
     }
 
     let mut bh = Sha256::new();
@@ -185,8 +216,35 @@ fn stage_spm_test_resource_bundle(
             &super::spm_target::spm_resource_bundle_stem(spec),
         ),
     )?;
-    extra_generated_swift.push(accessor);
-    Ok(Some((bname, bdir, bdig)))
+    out.extra_generated_swift.push(accessor);
+    out.own_bundle = Some((bname, bdir, bdig));
+    Ok(out)
+}
+
+fn join_shell_words<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (idx, word) in words.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let needs_quote = word.is_empty()
+            || word
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+        if !needs_quote {
+            out.push_str(word);
+        } else {
+            out.push('"');
+            for c in word.chars() {
+                if matches!(c, '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        }
+    }
+    out
 }
 
 fn build_spm_test_pbx_target(
@@ -214,13 +272,30 @@ fn build_spm_test_pbx_target(
 
     let mut build_settings = opts.extra_build_settings.clone();
     build_settings.insert("SWIFT_VERSION".into(), spec.swift_language_mode.clone());
-    build_settings.insert("OTHER_SWIFT_FLAGS".into(), other_swift_flags.join(" "));
+    build_settings.insert(
+        "OTHER_SWIFT_FLAGS".into(),
+        join_shell_words(other_swift_flags.iter().map(String::as_str)),
+    );
     build_settings.insert("ENABLE_TESTABILITY".into(), "YES".into());
     if !spec.c_flags.is_empty() {
-        build_settings.insert("OTHER_CFLAGS".into(), spec.c_flags.join(" "));
+        build_settings.insert(
+            "OTHER_CFLAGS".into(),
+            join_shell_words(spec.c_flags.iter().map(String::as_str)),
+        );
     }
     if !spec.cxx_flags.is_empty() {
-        build_settings.insert("OTHER_CPLUSPLUSFLAGS".into(), spec.cxx_flags.join(" "));
+        // `build_clang_flags_pure` uses Xcode replacement semantics for `OTHER_CPLUSPLUSFLAGS`,
+        // so combine `c_flags` followed by `cxx_flags` (matching `spm_target::clang`) to keep
+        // SwiftPM C defines/flags when compiling C++ / ObjC++ sources.
+        build_settings.insert(
+            "OTHER_CPLUSPLUSFLAGS".into(),
+            join_shell_words(
+                spec.c_flags
+                    .iter()
+                    .chain(spec.cxx_flags.iter())
+                    .map(String::as_str),
+            ),
+        );
     }
 
     ResolvedPbxTarget {
@@ -244,26 +319,21 @@ fn build_spm_test_pbx_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_and_sign_standalone_spm_test_target(
     spec: &ResolvedSpmTarget,
-    opts: &MacosDirectTestBuildOptions,
-    pkg_root: &Path,
-    confine_root: &Path,
-    spm_compiled: &CompiledSpmGraphOut,
-    min_os: &str,
-    triple: &str,
-    is_debug: bool,
-    is_macos: bool,
-    device_families: &[String],
-    host_plugin_flags: &[String],
-    spm_tuning: &SpmBuildTuning,
-    products_dir: &Path,
-    state_root: &Path,
-    effective_cache_dir: &Path,
-    empty_built_deps: &BTreeMap<String, BuiltDirectTarget>,
-    spm_test_ctx: &DirectBuildCtx<'_>,
+    env: &StandaloneSpmTestEnv<'_>,
 ) -> Result<BuiltDirectTestBundle> {
+    let opts = env.opts;
+    let pkg_root = env.pkg_root;
+    let confine_root = env.confine_root;
+    let spm_compiled = env.spm_compiled;
+    let min_os = env.min_os;
+    let triple = env.triple;
+    let is_debug = env.is_debug;
+    let host_plugin_flags = env.host_plugin_flags;
+    let spm_tuning = env.spm_tuning;
+    let effective_cache_dir = env.effective_cache_dir;
+    let spm_test_ctx = env.spm_test_ctx;
     let tc = spm_test_ctx.tc;
     let dep_order = collect_spm_test_dep_order(spec, &spm_compiled.graph);
     let target_spm_deps: Vec<BuiltDirectSpmTarget> = dep_order
@@ -278,20 +348,19 @@ fn compile_and_sign_standalone_spm_test_target(
         .join(&spec.module_name);
     fs::create_dir_all(&target_work_dir)?;
 
-    let mut extra_generated_swift: Vec<PathBuf> = Vec::new();
-    let mut extra_generated_objc: Vec<PbxSourceFile> = Vec::new();
-    let mut extra_generated_hdr_dirs: Vec<PathBuf> = Vec::new();
-    let test_own_res_bundle = stage_spm_test_resource_bundle(
+    let StagedSpmTestResources {
+        own_bundle: test_own_res_bundle,
+        extra_generated_swift,
+        extra_generated_objc,
+        extra_generated_hdr_dirs,
+    } = stage_spm_test_resource_bundle(
         spec,
         confine_root,
         &target_work_dir,
         min_os,
-        device_families,
+        env.device_families,
         effective_cache_dir,
         spm_test_ctx,
-        &mut extra_generated_swift,
-        &mut extra_generated_objc,
-        &mut extra_generated_hdr_dirs,
     )?;
 
     let spm_test_target =
@@ -299,40 +368,25 @@ fn compile_and_sign_standalone_spm_test_target(
 
     let mut dep_swiftmodules: Vec<(String, PathBuf, Option<[u8; 32]>)> = Vec::new();
     let mut dep_modulemaps: Vec<PathBuf> = Vec::new();
+    let mut dep_framework_dirs: Vec<PathBuf> = Vec::new();
     let mut effective_header_dirs = spec.header_search_dirs.clone();
     for hd in &extra_generated_hdr_dirs {
         if !effective_header_dirs.contains(hd) {
             effective_header_dirs.push(hd.clone());
         }
     }
-    let mut target_macro_plugins: Vec<CompiledHostMacroPlugin> = Vec::new();
+    let _ = super::pbx_compile::merge_spm_compile_search_inputs(
+        &target_spm_deps,
+        &[],
+        &mut dep_swiftmodules,
+        &mut dep_modulemaps,
+        &mut dep_framework_dirs,
+        &mut effective_header_dirs,
+    );
+    let target_macro_plugins =
+        super::pbx_compile::collect_spm_macro_plugins(&target_spm_deps, true);
     let mut resolved_xcframeworks: Vec<ResolvedXcFrameworkSlice> = Vec::new();
     for spm_art in &target_spm_deps {
-        if let Some(ref hd) = spm_art.public_headers_dir
-            && !effective_header_dirs.contains(hd)
-        {
-            effective_header_dirs.push(hd.clone());
-        }
-        if let Some(ref sm) = spm_art.swiftmodule_dir {
-            dep_swiftmodules.push((
-                spm_art.module_name.clone(),
-                sm.clone(),
-                spm_art.swiftmodule_digest,
-            ));
-        }
-        if let Some(ref mm) = spm_art.modulemap_path
-            && !dep_modulemaps.contains(mm)
-        {
-            dep_modulemaps.push(mm.clone());
-        }
-        for mp in &spm_art.macro_plugins {
-            if !target_macro_plugins
-                .iter()
-                .any(|x| x.sha256_hex == mp.sha256_hex)
-            {
-                target_macro_plugins.push(mp.clone());
-            }
-        }
         for xcf in &spm_art.xcframeworks {
             if !resolved_xcframeworks
                 .iter()
@@ -455,6 +509,54 @@ fn compile_and_sign_standalone_spm_test_target(
         );
     }
 
+    link_and_sign_standalone_spm_test_bundle(
+        spec,
+        env,
+        &CompiledSpmTestTarget {
+            pbx_target: &spm_test_target,
+            object_files: &object_files,
+            target_spm_deps: &target_spm_deps,
+            resolved_xcframeworks: &resolved_xcframeworks,
+            own_res_bundle: test_own_res_bundle.as_ref(),
+            uses_xctest,
+            uses_swift_testing,
+        },
+    )
+}
+
+struct CompiledSpmTestTarget<'a> {
+    pbx_target: &'a ResolvedPbxTarget,
+    object_files: &'a [PathBuf],
+    target_spm_deps: &'a [BuiltDirectSpmTarget],
+    resolved_xcframeworks: &'a [ResolvedXcFrameworkSlice],
+    own_res_bundle: Option<&'a (String, PathBuf, String)>,
+    uses_xctest: bool,
+    uses_swift_testing: bool,
+}
+
+fn link_and_sign_standalone_spm_test_bundle(
+    spec: &ResolvedSpmTarget,
+    env: &StandaloneSpmTestEnv<'_>,
+    compiled: &CompiledSpmTestTarget<'_>,
+) -> Result<BuiltDirectTestBundle> {
+    let eff_ctx = env.spm_test_ctx.with_cache_dir(env.effective_cache_dir);
+    let tc = env.spm_test_ctx.tc;
+    let is_macos = env.is_macos;
+    let is_debug = env.is_debug;
+    let min_os = env.min_os;
+    let triple = env.triple;
+    let confine_root = env.confine_root;
+    let spm_tuning = env.spm_tuning;
+    let products_dir = env.products_dir;
+    let state_root = env.state_root;
+    let empty_built_deps = env.empty_built_deps;
+    let spm_test_target = compiled.pbx_target;
+    let object_files = compiled.object_files;
+    let target_spm_deps = compiled.target_spm_deps;
+    let resolved_xcframeworks = compiled.resolved_xcframeworks;
+    let test_own_res_bundle = compiled.own_res_bundle;
+    let uses_xctest = compiled.uses_xctest;
+    let uses_swift_testing = compiled.uses_swift_testing;
     let bundle_state_path = state_root.join(format!("spm-{}.xctest.json", spec.module_name));
     let prev_bstate = load_bundle_state(&bundle_state_path);
 
@@ -478,7 +580,7 @@ fn compile_and_sign_standalone_spm_test_target(
 
     let (link_key, _, _) = link_target_cached_direct(
         &LinkTargetSpec {
-            target: &spm_test_target,
+            target: spm_test_target,
             is_dylib: false,
             is_appex: false,
             is_unit_test: true,
@@ -488,12 +590,12 @@ fn compile_and_sign_standalone_spm_test_target(
             install_name: None,
             triple,
             source_root: confine_root,
-            object_files: &object_files,
+            object_files,
             built_deps: empty_built_deps,
             dep_graph: None,
-            spm_deps: &target_spm_deps,
+            spm_deps: target_spm_deps,
             force_load_spm_keys: None,
-            xcframeworks: &resolved_xcframeworks,
+            xcframeworks: resolved_xcframeworks,
             out_path: &xctest_exec_path,
             prev_link_key: Some(&prev_bstate.link_key),
             simulator_entitlements: None,
@@ -502,7 +604,7 @@ fn compile_and_sign_standalone_spm_test_target(
     )?;
 
     let mut embedded_digests = BTreeMap::new();
-    if let Some((ref bname, ref bpath, ref bdig)) = test_own_res_bundle {
+    if let Some((bname, bpath, bdig)) = test_own_res_bundle {
         let dst = xctest_res_dir.join(bname);
         if prev_bstate.embedded_digests.get(bname).map(String::as_str) != Some(bdig.as_str())
             || !dst.is_dir()
@@ -511,26 +613,21 @@ fn compile_and_sign_standalone_spm_test_target(
         }
         embedded_digests.insert(bname.clone(), bdig.clone());
     }
-    for spm_art in &target_spm_deps {
-        if let Some(ref bpath) = spm_art.resource_bundle
-            && let Some(fname) = bpath.file_name().and_then(|s| s.to_str())
-        {
-            let d = spm_art.resource_bundle_digest.clone();
-            let dst = xctest_res_dir.join(fname);
-            if prev_bstate.embedded_digests.get(fname).map(String::as_str) != Some(d.as_str())
-                || !dst.is_dir()
-            {
-                clone_or_copy_entry(bpath, &dst)?;
-            }
-            embedded_digests.insert(fname.to_string(), d);
-        }
-    }
+    stage_spm_resource_bundles_into_dir(
+        target_spm_deps,
+        None,
+        &xctest_res_dir,
+        &prev_bstate.embedded_digests,
+        &mut embedded_digests,
+        false,
+        false,
+    )?;
     let xctest_fw_parent = if is_macos {
         xctest_dir.join("Contents")
     } else {
         xctest_dir.clone()
     };
-    for xcf in &resolved_xcframeworks {
+    for xcf in resolved_xcframeworks {
         if xcf.linkage == XcFrameworkLinkage::DynamicFramework {
             stage_dynamic_xcframework_into_app(xcf, &xctest_fw_parent, &spm_tuning.arch)?;
         }
@@ -538,7 +635,7 @@ fn compile_and_sign_standalone_spm_test_target(
     }
 
     let xctest_info = build_resolved_xctest_info_plist_with_manifest(
-        &spm_test_target,
+        spm_test_target,
         &spm_test_target.bundle_id,
         &spm_test_target.marketing_version,
         &spm_test_target.current_project_version,
@@ -546,17 +643,18 @@ fn compile_and_sign_standalone_spm_test_target(
         &tc.sdk_version,
         Some(&tc.sdk_manifest),
     )?;
-    let mut plist_buf = Vec::new();
-    plist::to_writer_xml(&mut plist_buf, &PlistValue::Dictionary(xctest_info.clone()))?;
-    let info_hash = hash_bytes_hex(&plist_buf);
     let info_plist_path = if is_macos {
         xctest_dir.join("Contents/Info.plist")
     } else {
         xctest_dir.join("Info.plist")
     };
-    if prev_bstate.info_plist_hash != info_hash || !info_plist_path.is_file() {
-        write_entitlements_plist_file(&info_plist_path, &xctest_info)?;
-    }
+    let (info_hash, _) = sync_bundle_info_plist_if_changed(
+        &info_plist_path,
+        &xctest_info,
+        tc.platform,
+        &spm_test_target.build_settings,
+        &prev_bstate.info_plist_hash,
+    )?;
 
     let bundle_digest =
         hash_bytes_hex(format!("{link_key}:{info_hash}:{embedded_digests:?}").as_bytes());
@@ -774,73 +872,26 @@ pub(super) fn build_standalone_spm_direct_tests(
     let stat_cache = ctx.stat_cache;
     let hdr_dir_cache = ctx.hdr_dir_cache;
     let counters = ctx.counters;
-    let pkg_root_raw = if resolved_project_path.is_file() {
-        resolved_project_path
-            .parent()
-            .unwrap_or(resolved_project_path)
-            .to_path_buf()
-    } else {
-        resolved_project_path.to_path_buf()
-    };
-    let pkg_root = fs::canonicalize(&pkg_root_raw).unwrap_or(pkg_root_raw);
-    let confine_root = resolve_standalone_spm_confine_root(
-        &pkg_root,
-        opts.workspace_confine_root.as_deref(),
-        opts.allow_untrusted_plugins,
-    )?;
-    let effective_source_packages_dirs =
-        standalone_spm_effective_source_packages_dirs(&pkg_root, &opts.cloned_source_packages_dirs);
-    let is_debug = opts.configuration.eq_ignore_ascii_case("debug");
-
-    let shared_module_cache = resolve_build_module_cache_dir(
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        opts.allow_untrusted_plugins,
-        "module-cache",
-    );
-    fs::create_dir_all(&shared_module_cache)?;
-    let session_file = opts.work_dir.join("Session.modulevalidation");
-    let _ = fs::write(&session_file, b"");
-
-    if !opts.allow_untrusted_plugins {
-        crate::spm_macros::enforce_zero_trust_spm_tree(
-            &pkg_root,
-            &confine_root,
-            Some(&opts.work_dir),
-            true,
-        )?;
-    }
-    let (sandbox, flag_policy) = resolve_direct_macos_sandbox_and_policy(
-        crate::sandbox::SandboxMode::Auto,
-        opts.allow_untrusted_plugins,
-        &confine_root,
-        &opts.work_dir,
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        &shared_module_cache,
-        &effective_source_packages_dirs,
+    let ws = super::spm_pkg_build::prepare_standalone_spm_workspace(
+        &super::spm_pkg_build::StandaloneSpmWorkspaceReq {
+            resolved_project_path,
+            workspace_confine_root: opts.workspace_confine_root.as_deref(),
+            cloned_source_packages_dirs: &opts.cloned_source_packages_dirs,
+            configuration: &opts.configuration,
+            work_dir: &opts.work_dir,
+            cache_dir: &opts.cache_dir,
+            global_cache_dir: opts.global_cache_dir.as_deref(),
+            platform: opts.platform,
+            allow_untrusted_plugins: opts.allow_untrusted_plugins,
+            sandbox_mode: crate::sandbox::SandboxMode::Auto,
+            include_root_tests: true,
+        },
         tc,
     )?;
 
-    let spm_graph = load_full_spm_graph_with_root_tests(
-        &tc.swift_bin,
-        &tc.developer_dir,
-        &tc.swift_version,
-        &opts.cache_dir,
-        opts.global_cache_dir.as_deref(),
-        &confine_root,
-        std::slice::from_ref(&pkg_root),
-        &[],
-        &[],
-        &effective_source_packages_dirs,
-        opts.platform,
-        is_debug,
-        opts.allow_untrusted_plugins,
-    )?;
-
     let selected_tests = select_standalone_spm_test_targets(
-        &spm_graph,
-        &pkg_root,
+        &ws.spm_graph,
+        &ws.pkg_root,
         opts.scheme_or_target.as_deref(),
     )?;
     let avail_spm_targets: Vec<(&str, &str, &str)> = selected_tests
@@ -865,7 +916,7 @@ pub(super) fn build_standalone_spm_direct_tests(
 
     let min_os = resolve_standalone_spm_test_min_os(
         &selected_tests,
-        &spm_graph,
+        &ws.spm_graph,
         tc.platform,
         &opts.extra_build_settings,
     );
@@ -879,58 +930,46 @@ pub(super) fn build_standalone_spm_direct_tests(
         host_macos_ver.as_deref(),
         &opts.extra_build_settings,
     );
-    let target_arch = macos_direct_target_arch(tc.platform, &opts.extra_build_settings);
-    let primary_test_swift_ver = selected_tests
-        .first()
-        .map(|t| normalize_xcode_swift_language_mode(&t.swift_language_mode))
-        .unwrap_or_else(|| "6".to_string());
-    let _ = try_seed_prebaked_sdk_pcm_cache(
-        &shared_module_cache,
-        &PrebakedPcmSpec::from_toolchain(
-            tc,
-            &target_arch,
-            &test_min_os,
-            &primary_test_swift_ver,
-            is_debug,
-            is_debug,
-            &[],
-            &shared_module_cache,
-        ),
+    let tc_prep = super::spm_pkg_build::prepare_standalone_spm_target_toolchain(
+        tc,
+        &opts.extra_build_settings,
+        &selected_tests,
+        &test_min_os,
+        ws.is_debug,
+        &ws.shared_module_cache,
     );
-    let triple = macos_direct_target_triple_for_arch(tc.platform, &target_arch, &test_min_os);
-    let tc_domain = compute_object_cache_toolchain_digest(
-        &tc.swift_version,
-        &tc.clang_version,
-        &tc.sdk_version,
-        &tc.sdk_build_version,
-        &triple,
-    );
-    let host_plugin_dirs =
-        discover_host_swift_plugin_dirs(Some(tc.swiftc_bin.as_path()), Some(&tc.sdk_path));
-    let host_plugin_flags = swiftc_host_plugin_args(&host_plugin_dirs);
-    let spm_tuning =
-        SpmBuildTuning::from_build_settings(&opts.extra_build_settings, is_debug, &target_arch);
+    let spm_tuning = SpmBuildTuning::from_build_settings(
+        &opts.extra_build_settings,
+        ws.is_debug,
+        &tc_prep.target_arch,
+    )
+    .for_test_dependencies();
 
-    let mat_dir = opts.work_dir.join("cas-mat");
     let spm_test_ctx = DirectBuildCtx {
         tc,
-        tc_domain: Some(&tc_domain),
+        tc_domain: Some(&tc_prep.tc_domain),
         cache_dir: &opts.cache_dir,
         global_cache_dir: opts.global_cache_dir.as_deref(),
-        shared_module_cache: &shared_module_cache,
-        session_file: Some(&session_file),
-        sandbox: Some(&sandbox),
-        flag_policy: Some(&flag_policy),
+        shared_module_cache: &ws.shared_module_cache,
+        session_file: Some(&ws.session_file),
+        sandbox: Some(&ws.sandbox),
+        flag_policy: Some(&ws.flag_policy),
         stat_cache,
         hdr_dir_cache,
         budget: None,
         pcm_gate: None,
         counters,
         cocoapods_state_digest: None,
-        source_packages_dirs: &effective_source_packages_dirs,
+        source_packages_dirs: &ws.effective_source_packages_dirs,
         index_store_path: None,
-        mat_dir: Some(&mat_dir),
+        mat_dir: Some(&ws.mat_dir),
     };
+    let pkg_root = ws.pkg_root;
+    let confine_root = ws.confine_root;
+    let is_debug = ws.is_debug;
+    let triple = tc_prep.triple;
+    let host_plugin_flags = tc_prep.host_plugin_flags;
+    let spm_graph = ws.spm_graph;
     let empty_delegated = BTreeSet::new();
     let spm_compiled = if !dep_roots.is_empty() {
         compile_full_spm_graph_direct(
@@ -980,26 +1019,26 @@ pub(super) fn build_standalone_spm_direct_tests(
     let is_macos = tc.platform == ApplePlatform::MacOs;
     let device_families = resolve_target_devices(tc.platform, None);
 
+    let test_env = StandaloneSpmTestEnv {
+        opts,
+        pkg_root: &pkg_root,
+        confine_root: &confine_root,
+        spm_compiled: &spm_compiled,
+        min_os: &test_min_os,
+        triple: &triple,
+        is_debug,
+        is_macos,
+        device_families: &device_families,
+        host_plugin_flags: &host_plugin_flags,
+        spm_tuning: &spm_tuning,
+        products_dir: &products_dir,
+        state_root: &state_root,
+        effective_cache_dir,
+        empty_built_deps: &empty_built_deps,
+        spm_test_ctx: &spm_test_ctx,
+    };
     for spec in &selected_tests {
-        let bundle = compile_and_sign_standalone_spm_test_target(
-            spec,
-            opts,
-            &pkg_root,
-            &confine_root,
-            &spm_compiled,
-            &test_min_os,
-            &triple,
-            is_debug,
-            is_macos,
-            &device_families,
-            &host_plugin_flags,
-            &spm_tuning,
-            &products_dir,
-            &state_root,
-            effective_cache_dir,
-            &empty_built_deps,
-            &spm_test_ctx,
-        )?;
+        let bundle = compile_and_sign_standalone_spm_test_target(spec, &test_env)?;
         built_bundles.push(bundle);
     }
 
@@ -1041,323 +1080,5 @@ pub(super) fn build_standalone_spm_direct_tests(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pbxproj_build::PbxResourceItem;
-
-    fn fake_spm_target(key: &str, dt: Option<&str>, deps: &[&str]) -> ResolvedSpmTarget {
-        ResolvedSpmTarget {
-            key: key.into(),
-            package_identity: "pkg".into(),
-            package_name: "Pkg".into(),
-            package_root: PathBuf::from("/tmp/pkg"),
-            name: key.into(),
-            module_name: key.into(),
-            target_type: SpmTargetType::Test,
-            target_dir: PathBuf::from("/tmp/pkg/Tests"),
-            public_headers_dir: None,
-            sources: Vec::new(),
-            header_search_dirs: Vec::new(),
-            resources: Vec::new(),
-            copy_resources: Vec::new(),
-            core_data_models: Vec::new(),
-            core_data_mapping_models: Vec::new(),
-            dependency_keys: deps.iter().map(|s| (*s).to_string()).collect(),
-            has_unrepresented_host_deps: false,
-            plugin_usages: Vec::new(),
-            swift_language_mode: "5".into(),
-            deployment_target: dt.map(str::to_string),
-            package_access: false,
-            swift_flags: Vec::new(),
-            c_flags: Vec::new(),
-            cxx_flags: Vec::new(),
-            c_language_standard: None,
-            cxx_language_standard: None,
-            linker_frameworks: Vec::new(),
-            linker_libraries: Vec::new(),
-            binary_xcframework_path: None,
-            system_modulemap_path: None,
-        }
-    }
-
-    #[test]
-    fn standalone_spm_test_min_os_honors_platforms_transitive_max_and_overrides() {
-        let mut graph = FullSpmGraph::default();
-        let dep = fake_spm_target("pkg::Lib", Some("13.0"), &[]);
-        let tt = fake_spm_target("pkg::LibTests", Some("11.0"), &["pkg::Lib"]);
-        graph.targets.insert(dep.key.clone(), dep);
-        graph.targets.insert(tt.key.clone(), tt.clone());
-
-        assert_eq!(
-            resolve_standalone_spm_test_min_os(
-                std::slice::from_ref(&tt),
-                &graph,
-                ApplePlatform::MacOs,
-                &BTreeMap::new(),
-            ),
-            "13.0"
-        );
-
-        // Package declaring `.macOS(.v11)` (like AudioKit) stays at 11.0, never jumping to SDK 27.2.
-        let ak = fake_spm_target("ak::AudioKitTests", Some("11.0"), &[]);
-        let mut ak_graph = FullSpmGraph::default();
-        ak_graph.targets.insert(ak.key.clone(), ak.clone());
-        assert_eq!(
-            resolve_standalone_spm_test_min_os(
-                &[ak],
-                &ak_graph,
-                ApplePlatform::MacOs,
-                &BTreeMap::new(),
-            ),
-            "11.0"
-        );
-
-        // Package omitting `platforms:` gets a host-safe default floor (`14.0` macOS / `17.0` iOS).
-        let bare = fake_spm_target("bare::Tests", None, &[]);
-        let bare_graph = FullSpmGraph::default();
-        assert_eq!(
-            resolve_standalone_spm_test_min_os(
-                std::slice::from_ref(&bare),
-                &bare_graph,
-                ApplePlatform::MacOs,
-                &BTreeMap::new(),
-            ),
-            "14.0"
-        );
-        assert_eq!(
-            resolve_standalone_spm_test_min_os(
-                &[bare],
-                &bare_graph,
-                ApplePlatform::IosSimulator,
-                &BTreeMap::new(),
-            ),
-            "17.0"
-        );
-
-        // Explicit MACOSX_DEPLOYMENT_TARGET override wins.
-        let mut overrides = BTreeMap::new();
-        overrides.insert("MACOSX_DEPLOYMENT_TARGET".into(), "15.2".into());
-        assert_eq!(
-            resolve_standalone_spm_test_min_os(&[tt], &graph, ApplePlatform::MacOs, &overrides),
-            "15.2"
-        );
-
-        // macOS test targets clamp to min(host_macos, sdk_version) so Xcode 27.2 SDK on macOS 26.6
-        // compiles tests for 26.6 (supporting host APIs like Task.sleep without dyld 27.2 crashes).
-        assert_eq!(
-            resolve_standalone_spm_test_target_min_os(
-                "11.0",
-                ApplePlatform::MacOs,
-                "27.2",
-                Some("26.6.2"),
-                &BTreeMap::new(),
-            ),
-            "26.6"
-        );
-        assert_eq!(
-            resolve_standalone_spm_test_target_min_os(
-                "11.0",
-                ApplePlatform::MacOs,
-                "15.4",
-                Some("26.6.2"),
-                &BTreeMap::new(),
-            ),
-            "15.4"
-        );
-        assert_eq!(
-            resolve_standalone_spm_test_target_min_os(
-                "15.2",
-                ApplePlatform::MacOs,
-                "27.2",
-                Some("26.6.2"),
-                &overrides,
-            ),
-            "15.2"
-        );
-    }
-
-    #[test]
-    fn stage_spm_test_resource_bundle_compiles_ib_keeps_copy_verbatim_and_fails_without_ibtool() {
-        let td = tempfile::tempdir().unwrap();
-        let pkg_root = td.path().join("SoloTestPkg");
-        let test_dir = pkg_root.join("Tests/SoloLibTests");
-        fs::create_dir_all(test_dir.join("en.lproj")).unwrap();
-        let xib = test_dir.join("Fixture.xib");
-        let sb = test_dir.join("en.lproj/Flow.storyboard");
-        let copied = test_dir.join("Raw.xib");
-        fs::write(&xib, "<document type='xib'/>").unwrap();
-        fs::write(&sb, "<document type='storyboard'/>").unwrap();
-        fs::write(&copied, "<document raw='1'/>").unwrap();
-
-        let cache_dir = td.path().join("cache");
-        let work_dir = td.path().join("work");
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::create_dir_all(&work_dir).unwrap();
-        let stat_cache = StatHashCache::load(&cache_dir);
-        let hdr_cache = Mutex::new(BTreeMap::new());
-        let counters = CasCounters::default();
-        let families = vec!["iphone".to_string(), "ipad".to_string()];
-
-        let mut spec = fake_spm_target("solo-test-pkg::Solo-LibTests", Some("17.0"), &[]);
-        spec.package_name = "solo-test-pkg".into();
-        spec.name = "Solo-LibTests".into();
-        spec.module_name = "Solo_LibTests".into();
-        spec.package_root = pkg_root.clone();
-        spec.target_dir = test_dir.clone();
-        spec.target_type = SpmTargetType::Test;
-        spec.resources = vec![
-            PbxResourceItem::BundleFile(xib.clone()),
-            PbxResourceItem::LocalizedFile {
-                lang: "en".into(),
-                path: sb.clone(),
-            },
-        ];
-        spec.copy_resources = vec![copied.clone()];
-
-        // 1. Missing `ibtool_bin` fails closed with `DirectUnsupportedError`.
-        let tc_no_ib = super::super::tests::synthetic_test_toolchain(td.path(), None);
-        let ctx_no_ib = DirectBuildCtx {
-            tc: &tc_no_ib,
-            tc_domain: None,
-            cache_dir: &cache_dir,
-            global_cache_dir: None,
-            shared_module_cache: td.path(),
-            session_file: None,
-            sandbox: None,
-            flag_policy: None,
-            stat_cache: &stat_cache,
-            hdr_dir_cache: &hdr_cache,
-            budget: None,
-            pcm_gate: None,
-            counters: &counters,
-            cocoapods_state_digest: None,
-            source_packages_dirs: &[],
-            index_store_path: None,
-            mat_dir: None,
-        };
-        let mut gen_swift = Vec::new();
-        let mut gen_objc = Vec::new();
-        let mut gen_hdrs = Vec::new();
-        let err = stage_spm_test_resource_bundle(
-            &spec,
-            &pkg_root,
-            &work_dir,
-            "17.0",
-            &families,
-            &cache_dir,
-            &ctx_no_ib,
-            &mut gen_swift,
-            &mut gen_objc,
-            &mut gen_hdrs,
-        )
-        .unwrap_err();
-        assert!(
-            crate::unsupported::DirectUnsupportedError::find(&err).is_some()
-                && format!("{err:#}").contains("[interface-builder]"),
-            "missing ibtool in standalone test resource staging must fail closed, got: {err:#}"
-        );
-
-        // 2. Stub `ibtool` compiles `.xib` -> `.nib`, localized `.storyboard` ->
-        //    `en.lproj/*.storyboardc`, and keeps `.copy(...)` verbatim.
-        let fake_ibtool = td.path().join("fake-test-ibtool.sh");
-        xcloom_test_support::write_cached_stub_script(
-            &fake_ibtool,
-            r#"#!/bin/sh
-set -eu
-mode=""
-out_dir=""
-module=""
-inp=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --compilation-directory) mode="compile"; out_dir="$2"; shift 2 ;;
-    --link) mode="link"; out_dir="$2"; shift 2 ;;
-    --module) module="$2"; shift 2 ;;
-    --minimum-deployment-target|--target-device) shift 2 ;;
-    --errors|--warnings|--notices|--auto-activate-custom-fonts) shift ;;
-    *) inp="$1"; shift ;;
-  esac
-done
-if [ "$mode" = "compile" ]; then
-  case "$inp" in
-    *.xib)
-      base=$(basename "$inp" .xib)
-      printf 'test-nib:%s' "$module" > "$out_dir/$base.nib"
-      ;;
-    *.storyboard)
-      base=$(basename "$inp" .storyboard)
-      mkdir -p "$out_dir/$base.storyboardc"
-      printf 'test-sbc:%s' "$module" > "$out_dir/$base.storyboardc/Info.plist"
-      ;;
-  esac
-elif [ "$mode" = "link" ]; then
-  base=$(basename "$inp")
-  cp -R "$inp" "$out_dir/$base"
-fi
-"#,
-        );
-        let mut tc = super::super::tests::synthetic_test_toolchain(td.path(), None);
-        tc.ibtool_bin = Some(fake_ibtool);
-        let ctx = DirectBuildCtx {
-            tc: &tc,
-            ..ctx_no_ib
-        };
-        let staged = stage_spm_test_resource_bundle(
-            &spec,
-            &pkg_root,
-            &work_dir,
-            "17.0",
-            &families,
-            &cache_dir,
-            &ctx,
-            &mut gen_swift,
-            &mut gen_objc,
-            &mut gen_hdrs,
-        )
-        .expect("standalone test resource bundle staging with ibtool must succeed")
-        .expect("expected bundle output");
-        let bdir = staged.1;
-        assert_eq!(
-            fs::read_to_string(bdir.join("Fixture.nib")).unwrap(),
-            "test-nib:solo-test-pkg_Solo-LibTests"
-        );
-        assert!(!bdir.join("Fixture.xib").exists());
-        assert_eq!(
-            fs::read_to_string(bdir.join("en.lproj/Flow.storyboardc/Info.plist")).unwrap(),
-            "test-sbc:solo-test-pkg_Solo-LibTests"
-        );
-        assert!(!bdir.join("en.lproj/Flow.storyboard").exists());
-        assert_eq!(
-            fs::read_to_string(bdir.join("Raw.xib")).unwrap(),
-            "<document raw='1'/>"
-        );
-        assert!(!bdir.join("Raw.nib").exists());
-
-        // 3. Duplicate flattened `.xib` in standalone testTarget fails closed.
-        fs::create_dir_all(test_dir.join("Sub")).unwrap();
-        let dup_xib = test_dir.join("Sub/Fixture.xib");
-        fs::write(&dup_xib, "<document dup='1'/>").unwrap();
-        let mut dup_spec = spec.clone();
-        dup_spec
-            .resources
-            .push(PbxResourceItem::BundleFile(dup_xib));
-        let err_dup = stage_spm_test_resource_bundle(
-            &dup_spec,
-            &pkg_root,
-            &work_dir,
-            "17.0",
-            &families,
-            &cache_dir,
-            &ctx,
-            &mut gen_swift,
-            &mut gen_objc,
-            &mut gen_hdrs,
-        )
-        .unwrap_err();
-        let msg_dup = format!("{err_dup:#}");
-        assert!(
-            msg_dup.contains("multiple resources named 'Fixture.xib' in target 'Solo-LibTests'"),
-            "duplicate .xib in standalone test target must fail closed, got: {msg_dup}"
-        );
-    }
-}
+#[path = "spm_tests_build_tests.rs"]
+mod tests;

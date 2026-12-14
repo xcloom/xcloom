@@ -4030,7 +4030,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-asc"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4062,7 +4062,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-branches"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4081,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-canvas"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4119,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-car"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -4129,6 +4129,7 @@ dependencies = [
  "plist",
  "png",
  "proptest",
+ "quick-xml",
  "rayon",
  "serde",
  "serde_json",
@@ -4139,7 +4140,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-cas"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "aws-credential-types",
@@ -4174,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-cli"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4227,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-core"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4274,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-direct"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "globset",
@@ -4304,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-edge-relay"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4327,7 +4328,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-feel"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -4343,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-frameworks"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -4359,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-merge"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -4373,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-pack"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4402,7 +4403,6 @@ dependencies = [
  "tokio-util",
  "tower",
  "uuid",
- "xcloom-asc",
  "xcloom-car",
  "xcloom-core",
  "xcloom-sign",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-repro"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4438,7 +4438,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-sandbox"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-sign"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4486,14 +4486,13 @@ dependencies = [
  "tempfile",
  "x509-cert",
  "x509-parser",
- "xcloom-car",
  "xcloom-core",
  "xcloom-test-support",
 ]
 
 [[package]]
 name = "xcloom-sim"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4529,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-sym"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4546,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-test-support"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "libc",
  "plist",
@@ -4555,9 +4554,11 @@ dependencies = [
 
 [[package]]
 name = "xcloom-worker"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
  "bytes",
  "cap-fs-ext",
  "cap-std",
@@ -4565,6 +4566,7 @@ dependencies = [
  "flate2",
  "hex",
  "libc",
+ "p256",
  "plist",
  "proptest",
  "reqwest",
@@ -4587,7 +4589,7 @@ dependencies = [
 
 [[package]]
 name = "xcloom-xray"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",

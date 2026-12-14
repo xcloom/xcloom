@@ -322,9 +322,155 @@ struct SelectedCertMaterial {
     existing_paths: Option<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
+struct ResolvedAscCert {
+    mat: SelectedCertMaterial,
+    certificate_label: String,
+    reused_existing_cert: bool,
+    revoked_certificate_ids: Vec<String>,
+}
+
+struct CertResolveParams<'a> {
+    opts: &'a ProvisionOptions,
+    cache_dir: &'a Path,
+    requested_team: Option<&'a str>,
+    cert_type: AscCertificateType,
+    mint_key_override: Option<&'a CodeSignPrivateKey>,
+    dry_run: bool,
+}
+
+struct ProfileSyncParams<'a> {
+    opts: &'a ProvisionOptions,
+    requested_team: Option<&'a str>,
+    cert_mat: &'a SelectedCertMaterial,
+    device_ids: &'a [String],
+    dry_run: bool,
+}
+
+struct SyncedProfiles {
+    collected_profiles: Vec<(String, String, String, Vec<u8>)>,
+    synced_capabilities_by_bundle_id: BTreeMap<String, Vec<String>>,
+}
+
+struct PersistProvisionedInput<'a> {
+    req: &'a ProvisionRequest,
+    cert_type: AscCertificateType,
+    cache_dir: &'a Path,
+    effective_team: String,
+    resolved_cert: ResolvedAscCert,
+    synced: SyncedProfiles,
+    warnings: Vec<String>,
+}
+
 enum ProvisionOutcome {
     Assets(Box<ProvisionedAssets>),
     Plan(Box<ProvisionPlan>),
+}
+
+fn find_reusable_local_cert(
+    params: &CertResolveParams<'_>,
+    remote_certs: &[AscCertificate],
+    detected_team: &mut String,
+) -> Result<Option<SelectedCertMaterial>> {
+    let req = &params.opts.request;
+    let compat_types = params.cert_type.compatible_type_strings();
+
+    // 1a. Check existing cached cert in the requested team's manifest (or single cached team).
+    if !req.force_refresh {
+        let candidate_teams: Vec<String> = if let Some(tid) = params.requested_team {
+            vec![tid.to_string()]
+        } else {
+            let teams = super::store::list_cached_team_ids(params.cache_dir).unwrap_or_default();
+            if teams.len() == 1 {
+                teams
+            } else {
+                Vec::new()
+            }
+        };
+        for tid in candidate_teams {
+            let Some(manifest) = load_team_manifest(params.cache_dir, &tid)? else {
+                continue;
+            };
+            let tdir = team_dir_path(params.cache_dir, &tid)?;
+            for entry in manifest
+                .certs
+                .iter()
+                .filter(|c| compat_types.contains(&c.cert_type.as_str()))
+            {
+                let cp = tdir.join(&entry.cert_file);
+                let kp = if entry.key_file.trim().is_empty() {
+                    PathBuf::new()
+                } else {
+                    tdir.join(&entry.key_file)
+                };
+                let pp = tdir.join(&entry.p12_file);
+                let Some((c_der, pk, k_pem)) =
+                    super::store::load_cached_cert_key_and_der(&tdir, entry)
+                else {
+                    continue;
+                };
+                if remote_certs.iter().any(|rc| {
+                    rc.id == entry.id && is_asc_cert_reusable(rc.expiration_date.as_deref())
+                }) {
+                    let pw_path = entry.p12_password_file.as_ref().map(|f| tdir.join(f));
+                    if detected_team.is_empty() {
+                        *detected_team = tid;
+                    }
+                    return Ok(Some(SelectedCertMaterial {
+                        cert_id: entry.id.clone(),
+                        cert_der: c_der,
+                        key: Some(pk),
+                        key_pem: k_pem,
+                        existing_paths: Some((cp, kp, pp, pw_path)),
+                    }));
+                }
+            }
+        }
+    }
+
+    // 1b. Cross-machine SPKI SHA-256 public-key reuse scoped to target team.
+    let local_keys =
+        collect_candidate_local_keys(params.opts, params.cache_dir, params.requested_team);
+    for rc in remote_certs {
+        if rc.cert_der.is_empty() || !is_asc_cert_reusable(rc.expiration_date.as_deref()) {
+            continue;
+        }
+        if !rc.certificate_type.is_empty() && !compat_types.contains(&rc.certificate_type.as_str())
+        {
+            continue;
+        }
+        // If explicit team requested and remote cert carries an OU, verify it matches!
+        if let Some(req_t) = params.requested_team
+            && let Ok(d) = extract_x509_cert_details(&rc.cert_der)
+            && let Some(ref cert_t) = d.team_id
+            && cert_t != req_t
+        {
+            continue;
+        }
+        let Ok(rc_spki_fp) = spki_sha256_of_cert_der(&rc.cert_der) else {
+            continue;
+        };
+        for (local_pk, local_fp) in &local_keys {
+            if &rc_spki_fp != local_fp {
+                continue;
+            }
+            let key_pem = local_pk.to_pkcs8_pem()?;
+            if detected_team.is_empty()
+                && let Ok(d) = extract_x509_cert_details(&rc.cert_der)
+                && let Some(t) = d.team_id
+            {
+                *detected_team = t;
+            }
+            return Ok(Some(SelectedCertMaterial {
+                cert_id: rc.id.clone(),
+                cert_der: rc.cert_der.clone(),
+                key: Some(local_pk.clone()),
+                key_pem,
+                existing_paths: None,
+            }));
+        }
+    }
+
+    Ok(None)
 }
 
 fn planned(action: &str, target: impl Into<String>, detail: impl Into<String>) -> PlannedChange {
@@ -866,305 +1012,146 @@ impl AscUploadClient {
         }
     }
 
-    async fn provision_inner(
+    async fn resolve_or_mint_certificate(
         &self,
-        opts: &ProvisionOptions,
-        explicit_team_id: Option<&str>,
-        mint_key_override: Option<&CodeSignPrivateKey>,
-        dry_run: bool,
-    ) -> Result<ProvisionOutcome> {
-        let req = &opts.request;
-        if req.bundle_ids.is_empty() {
-            bail!("ProvisionRequest.bundle_ids must contain at least one bundle identifier");
-        }
-        let requested_team = explicit_team_id
-            .or(req.team_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(sanitize_team_dir_name)
-            .transpose()?;
-
-        // 0. Check fresh partitioned cache (>= 24h remaining on both cert and profiles).
-        if let Some((hit, _warnings)) =
-            try_load_cached_signing_assets_inner(opts, requested_team.as_deref(), true)?
-        {
-            if dry_run {
-                return Ok(ProvisionOutcome::Plan(Box::new(ProvisionPlan {
-                    cache_hit: true,
-                    certificate: format!("cached:{}", hit.certificate_id),
-                    changes: Vec::new(),
-                    warnings: Vec::new(),
-                    manual_checklist: Vec::new(),
-                    dev_discovery: None,
-                })));
-            }
-            return Ok(ProvisionOutcome::Assets(Box::new(hit)));
+        params: &CertResolveParams<'_>,
+        remote_certs: &[AscCertificate],
+        detected_team: &mut String,
+        changes: &mut Vec<PlannedChange>,
+    ) -> Result<ResolvedAscCert> {
+        if let Some(found) = find_reusable_local_cert(params, remote_certs, detected_team)? {
+            let certificate_label = format!("reuse:{}", found.cert_id);
+            return Ok(ResolvedAscCert {
+                mat: found,
+                certificate_label,
+                reused_existing_cert: true,
+                revoked_certificate_ids: Vec::new(),
+            });
         }
 
-        let cache_dir = req
-            .cache_dir
-            .clone()
-            .unwrap_or_else(default_provisioning_cache_dir);
-        if !dry_run && cache_dir.is_dir() {
-            let _ = migrate_legacy_flat_store(&cache_dir)?;
-        }
-        if !dry_run {
-            fs::create_dir_all(&cache_dir)
-                .with_context(|| format!("creating {}", cache_dir.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
-            }
-            let _ = set_macos_backup_exclude_xattr(&cache_dir);
-        }
-
-        let cert_type = req
-            .certificate_type
-            .unwrap_or_else(|| req.profile_type.default_certificate_type());
+        let cert_type = params.cert_type;
         let compat_types = cert_type.compatible_type_strings();
 
-        // Fetch remote certificates from ASC; if offline/unreachable AND we have an unexpired (<24h)
-        // local cached bundle, fall back to it with a structured warning instead of hard-failing!
-        let remote_certs = match self.list_certificates(None).await {
-            Ok(certs) => certs,
-            Err(api_err) => {
-                if !dry_run
-                    && !req.force_refresh
-                    && let Ok(Some((fallback_hit, warnings))) =
-                        try_load_cached_signing_assets_inner(opts, requested_team.as_deref(), false)
-                {
-                    for w in warnings {
-                        eprintln!("warning: {w} (ASC refresh failed: {api_err:#})");
-                    }
-                    return Ok(ProvisionOutcome::Assets(Box::new(fallback_hit)));
-                }
-                return Err(api_err);
+        if params.dry_run {
+            changes.push(planned(
+                "create_certificate",
+                cert_type.as_str(),
+                "POST /v1/certificates with a new RSA-2048 CSR (no local key matches an active certificate)",
+            ));
+            for c in Self::certificates_to_revoke(params.opts, cert_type, remote_certs)? {
+                changes.push(PlannedChange {
+                    only_if_quota_full: true,
+                    ..planned(
+                        "revoke_certificate",
+                        c.id.clone(),
+                        format!(
+                            "{} {} expires {}",
+                            c.certificate_type,
+                            c.display_name,
+                            c.expiration_date.as_deref().unwrap_or("unknown")
+                        ),
+                    )
+                });
             }
-        };
-
-        let mut reused_existing_cert = false;
-        let mut revoked_certificate_ids = Vec::new();
-        let mut changes: Vec<PlannedChange> = Vec::new();
-        let certificate_label;
-
-        // 1a. Check existing cached cert in the requested team's manifest (or single cached team).
-        let mut selected_cert: Option<SelectedCertMaterial> = None;
-        let mut detected_team = requested_team.clone().unwrap_or_default();
-
-        if !req.force_refresh {
-            let candidate_teams: Vec<String> = if let Some(ref tid) = requested_team {
-                vec![tid.clone()]
-            } else {
-                let teams = super::store::list_cached_team_ids(&cache_dir).unwrap_or_default();
-                if teams.len() == 1 {
-                    teams
-                } else {
-                    Vec::new()
-                }
-            };
-            'manifest_scan: for tid in candidate_teams {
-                let Some(manifest) = load_team_manifest(&cache_dir, &tid)? else {
-                    continue;
-                };
-                let tdir = team_dir_path(&cache_dir, &tid)?;
-                for entry in manifest
-                    .certs
-                    .iter()
-                    .filter(|c| compat_types.contains(&c.cert_type.as_str()))
-                {
-                    let cp = tdir.join(&entry.cert_file);
-                    let kp = if entry.key_file.trim().is_empty() {
-                        PathBuf::new()
-                    } else {
-                        tdir.join(&entry.key_file)
-                    };
-                    let pp = tdir.join(&entry.p12_file);
-                    let Some((c_der, pk, k_pem)) =
-                        super::store::load_cached_cert_key_and_der(&tdir, entry)
-                    else {
-                        continue;
-                    };
-                    if remote_certs.iter().any(|rc| {
-                        rc.id == entry.id && is_asc_cert_reusable(rc.expiration_date.as_deref())
-                    }) {
-                        reused_existing_cert = true;
-                        let pw_path = entry.p12_password_file.as_ref().map(|f| tdir.join(f));
-                        if detected_team.is_empty() {
-                            detected_team = tid.clone();
-                        }
-                        selected_cert = Some(SelectedCertMaterial {
-                            cert_id: entry.id.clone(),
-                            cert_der: c_der,
-                            key: Some(pk),
-                            key_pem: k_pem,
-                            existing_paths: Some((cp, kp, pp, pw_path)),
-                        });
-                        break 'manifest_scan;
-                    }
-                }
-            }
-        }
-
-        // 1b. Cross-machine SPKI SHA-256 public-key reuse scoped to target team.
-        if selected_cert.is_none() {
-            let local_keys =
-                collect_candidate_local_keys(opts, &cache_dir, requested_team.as_deref());
-            'spki_search: for rc in &remote_certs {
-                if rc.cert_der.is_empty() || !is_asc_cert_reusable(rc.expiration_date.as_deref()) {
-                    continue;
-                }
-                if !rc.certificate_type.is_empty()
-                    && !compat_types.contains(&rc.certificate_type.as_str())
-                {
-                    continue;
-                }
-                // If explicit team requested and remote cert carries an OU, verify it matches!
-                if let Some(ref req_t) = requested_team
-                    && let Ok(d) = extract_x509_cert_details(&rc.cert_der)
-                    && let Some(ref cert_t) = d.team_id
-                    && cert_t != req_t
-                {
-                    continue;
-                }
-                let Ok(rc_spki_fp) = spki_sha256_of_cert_der(&rc.cert_der) else {
-                    continue;
-                };
-                for (local_pk, local_fp) in &local_keys {
-                    if &rc_spki_fp != local_fp {
-                        continue;
-                    }
-                    reused_existing_cert = true;
-                    let key_pem = local_pk.to_pkcs8_pem()?;
-                    if detected_team.is_empty()
-                        && let Ok(d) = extract_x509_cert_details(&rc.cert_der)
-                        && let Some(t) = d.team_id
-                    {
-                        detected_team = t;
-                    }
-                    selected_cert = Some(SelectedCertMaterial {
-                        cert_id: rc.id.clone(),
-                        cert_der: rc.cert_der.clone(),
-                        key: Some(local_pk.clone()),
-                        key_pem,
-                        existing_paths: None,
-                    });
-                    break 'spki_search;
-                }
-            }
-        }
-
-        // 1c. Mint a fresh certificate if no local key matched.
-        let cert_mat = match selected_cert {
-            Some(found) => {
-                certificate_label = format!("reuse:{}", found.cert_id);
-                found
-            }
-            None if dry_run => {
-                certificate_label = format!("new:{}", cert_type.as_str());
-                changes.push(planned(
-                    "create_certificate",
-                    cert_type.as_str(),
-                    "POST /v1/certificates with a new RSA-2048 CSR (no local key matches an active certificate)",
-                ));
-                for c in Self::certificates_to_revoke(opts, cert_type, &remote_certs)? {
-                    changes.push(PlannedChange {
-                        only_if_quota_full: true,
-                        ..planned(
-                            "revoke_certificate",
-                            c.id.clone(),
-                            format!(
-                                "{} {} expires {}",
-                                c.certificate_type,
-                                c.display_name,
-                                c.expiration_date.as_deref().unwrap_or("unknown")
-                            ),
-                        )
-                    });
-                }
-                SelectedCertMaterial {
+            return Ok(ResolvedAscCert {
+                mat: SelectedCertMaterial {
                     cert_id: "<new certificate>".to_string(),
                     cert_der: Vec::new(),
                     key: None,
                     key_pem: Zeroizing::default(),
                     existing_paths: None,
-                }
-            }
-            None => {
-                let (priv_key, csr_der) = if let Some(k) = mint_key_override {
-                    let der = build_pkcs10_csr_der(k, "XCLoom Code Signing", "US")?;
-                    (k.clone(), der)
-                } else {
-                    let (k, der, _) = generate_rsa2048_csr("XCLoom Code Signing")?;
-                    (k, der)
-                };
-                let minted = match self
-                    .try_create_cert_with_universal_fallback(&csr_der, cert_type)
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) if is_cert_quota_conflict(&e) => {
-                        let current = self
-                            .list_certificates(None)
-                            .await
-                            .context("listing certificates after a certificate quota conflict")?;
-                        let to_revoke = Self::certificates_to_revoke(opts, cert_type, &current)?;
-                        if to_revoke.is_empty() {
-                            let compatible: Vec<AscCertificate> = current
-                                .iter()
-                                .filter(|c| compat_types.contains(&c.certificate_type.as_str()))
-                                .cloned()
-                                .collect();
-                            return Err(certificate_quota_full_error(
-                                cert_type,
-                                &e,
-                                &compatible,
-                                opts.revoke_expired,
-                            ));
-                        }
-                        for c in to_revoke {
-                            self.revoke_certificate(&c.id)
-                                .await
-                                .with_context(|| format!("revoking certificate {}", c.id))?;
-                            revoked_certificate_ids.push(c.id);
-                        }
-                        self.try_create_cert_with_universal_fallback(&csr_der, cert_type)
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "retrying POST /v1/certificates after revoking {}",
-                                    revoked_certificate_ids.join(", ")
-                                )
-                            })?
-                    }
-                    Err(e) => return Err(e),
-                };
+                },
+                certificate_label: format!("new:{}", cert_type.as_str()),
+                reused_existing_cert: false,
+                revoked_certificate_ids: Vec::new(),
+            });
+        }
 
-                if minted.cert_der.is_empty() {
-                    bail!(
-                        "ASC POST /v1/certificates returned empty certificateContent for {}",
-                        minted.id
-                    );
+        let (priv_key, csr_der) = if let Some(k) = params.mint_key_override {
+            let der = build_pkcs10_csr_der(k, "XCLoom Code Signing", "US")?;
+            (k.clone(), der)
+        } else {
+            let (k, der, _) = generate_rsa2048_csr("XCLoom Code Signing")?;
+            (k, der)
+        };
+        let mut revoked_certificate_ids = Vec::new();
+        let minted = match self
+            .try_create_cert_with_universal_fallback(&csr_der, cert_type)
+            .await
+        {
+            Ok(c) => c,
+            Err(e) if is_cert_quota_conflict(&e) => {
+                let current = self
+                    .list_certificates(None)
+                    .await
+                    .context("listing certificates after a certificate quota conflict")?;
+                let to_revoke = Self::certificates_to_revoke(params.opts, cert_type, &current)?;
+                if to_revoke.is_empty() {
+                    let compatible: Vec<AscCertificate> = current
+                        .iter()
+                        .filter(|c| compat_types.contains(&c.certificate_type.as_str()))
+                        .cloned()
+                        .collect();
+                    return Err(certificate_quota_full_error(
+                        cert_type,
+                        &e,
+                        &compatible,
+                        params.opts.revoke_expired,
+                    ));
                 }
-                certificate_label = format!("new:{}", minted.id);
-                let key_pem = priv_key.to_pkcs8_pem()?;
-                if detected_team.is_empty()
-                    && let Ok(d) = extract_x509_cert_details(&minted.cert_der)
-                    && let Some(t) = d.team_id
-                {
-                    detected_team = t;
+                for c in to_revoke {
+                    self.revoke_certificate(&c.id)
+                        .await
+                        .with_context(|| format!("revoking certificate {}", c.id))?;
+                    revoked_certificate_ids.push(c.id);
                 }
-                SelectedCertMaterial {
-                    cert_id: minted.id,
-                    cert_der: minted.cert_der,
-                    key: Some(priv_key),
-                    key_pem,
-                    existing_paths: None,
-                }
+                self.try_create_cert_with_universal_fallback(&csr_der, cert_type)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "retrying POST /v1/certificates after revoking {}",
+                            revoked_certificate_ids.join(", ")
+                        )
+                    })?
             }
+            Err(e) => return Err(e),
         };
 
-        // 2. Register requested device UDIDs and collect device IDs for AdHoc / Development profiles.
+        if minted.cert_der.is_empty() {
+            bail!(
+                "ASC POST /v1/certificates returned empty certificateContent for {}",
+                minted.id
+            );
+        }
+        let certificate_label = format!("new:{}", minted.id);
+        let key_pem = priv_key.to_pkcs8_pem()?;
+        if detected_team.is_empty()
+            && let Ok(d) = extract_x509_cert_details(&minted.cert_der)
+            && let Some(t) = d.team_id
+        {
+            *detected_team = t;
+        }
+        Ok(ResolvedAscCert {
+            mat: SelectedCertMaterial {
+                cert_id: minted.id,
+                cert_der: minted.cert_der,
+                key: Some(priv_key),
+                key_pem,
+                existing_paths: None,
+            },
+            certificate_label,
+            reused_existing_cert: false,
+            revoked_certificate_ids,
+        })
+    }
+
+    async fn sync_devices_for_profile(
+        &self,
+        req: &ProvisionRequest,
+        dry_run: bool,
+        changes: &mut Vec<PlannedChange>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<String>> {
         let bundle_plat = req.profile_type.bundle_platform();
         let mut planned_device_ids = Vec::new();
         let mut newly_registered_udids = Vec::new();
@@ -1190,14 +1177,13 @@ impl AscUploadClient {
                 }
             }
         }
-        let mut warnings = Vec::new();
         if !newly_registered_udids.is_empty() {
             warnings.push(super::format_device_quota_warning(
                 &newly_registered_udids,
                 dry_run,
             ));
         }
-        let device_ids: Vec<String> = if req.profile_type.requires_devices() {
+        if req.profile_type.requires_devices() {
             let mut ids: Vec<String> = self
                 .list_devices(Some(bundle_plat))
                 .await?
@@ -1205,17 +1191,26 @@ impl AscUploadClient {
                 .map(|d| d.id)
                 .collect();
             ids.extend(planned_device_ids);
-            ids
+            Ok(ids)
         } else {
-            Vec::new()
-        };
+            Ok(Vec::new())
+        }
+    }
+
+    async fn sync_bundle_ids_and_profiles(
+        &self,
+        params: &ProfileSyncParams<'_>,
+        detected_team: &mut String,
+        changes: &mut Vec<PlannedChange>,
+    ) -> Result<SyncedProfiles> {
+        let req = &params.opts.request;
+        let bundle_plat = req.profile_type.bundle_platform();
         let req_udids: Vec<&str> = req
             .register_devices
             .iter()
             .map(|(u, _)| u.as_str())
             .collect();
 
-        // 3. Ensure Bundle IDs, sync capabilities, and ensure Provisioning Profiles.
         let remote_profiles = self
             .list_profiles(Some(req.profile_type), None)
             .await
@@ -1225,7 +1220,7 @@ impl AscUploadClient {
         let ext = req.profile_type.file_extension();
 
         for bid in &req.bundle_ids {
-            let bid_rec: Option<AscBundleId> = if dry_run {
+            let bid_rec: Option<AscBundleId> = if params.dry_run {
                 let found = self.find_bundle_id(bid).await?;
                 if found.is_none() {
                     changes.push(planned(
@@ -1245,13 +1240,13 @@ impl AscUploadClient {
                 && detected_team.is_empty()
                 && !rec.seed_id.is_empty()
             {
-                detected_team = rec.seed_id.clone();
+                *detected_team = rec.seed_id.clone();
             }
 
-            let bundle_ent_opt = resolve_bundle_entitlements(opts, bid)?;
+            let bundle_ent_opt = resolve_bundle_entitlements(params.opts, bid)?;
             let mut caps_changed = false;
             if let Some(ref ent_dict) = bundle_ent_opt {
-                let newly_enabled = if dry_run {
+                let newly_enabled = if params.dry_run {
                     let missing = self
                         .missing_bundle_id_capabilities(
                             bid_rec.as_ref().map(|r| r.id.as_str()),
@@ -1277,7 +1272,7 @@ impl AscUploadClient {
             }
 
             let mut chosen_profile: Option<(String, String, Vec<u8>)> = None;
-            if !req.force_refresh && !caps_changed && !cert_mat.cert_der.is_empty() {
+            if !req.force_refresh && !caps_changed && !params.cert_mat.cert_der.is_empty() {
                 for rp in &remote_profiles {
                     if rp.profile_state == "ACTIVE" && !rp.raw_bytes.is_empty() {
                         if let Some(ref ent_dict) = bundle_ent_opt
@@ -1287,18 +1282,18 @@ impl AscUploadClient {
                         }
                         if let Some(team) = profile_matches_cert_and_bundle(
                             &rp.raw_bytes,
-                            &cert_mat.cert_der,
+                            &params.cert_mat.cert_der,
                             bid,
                             &req_udids,
                         ) {
-                            if let Some(ref req_t) = requested_team
+                            if let Some(req_t) = params.requested_team
                                 && !team.is_empty()
-                                && &team != req_t
+                                && team != req_t
                             {
                                 continue;
                             }
                             if detected_team.is_empty() && !team.is_empty() {
-                                detected_team = team;
+                                *detected_team = team;
                             }
                             let fname = if rp.uuid.is_empty() {
                                 format!("{}.{ext}", rp.id)
@@ -1313,7 +1308,7 @@ impl AscUploadClient {
             }
 
             let managed_name = format!("XCLoom {} {}", req.profile_type.as_str(), bid);
-            if dry_run {
+            if params.dry_run {
                 if chosen_profile.is_none() {
                     for rp in remote_profiles.iter().filter(|rp| rp.name == managed_name) {
                         changes.push(planned(
@@ -1328,7 +1323,7 @@ impl AscUploadClient {
                         format!(
                             "{} \"{managed_name}\" with certificate {}",
                             req.profile_type.as_str(),
-                            cert_mat.cert_id
+                            params.cert_mat.cert_id
                         ),
                     ));
                 }
@@ -1349,8 +1344,8 @@ impl AscUploadClient {
                             &managed_name,
                             req.profile_type,
                             &rec.id,
-                            std::slice::from_ref(&cert_mat.cert_id),
-                            &device_ids,
+                            std::slice::from_ref(&params.cert_mat.cert_id),
+                            params.device_ids,
                         )
                         .await?;
                     if created.raw_bytes.is_empty() {
@@ -1363,7 +1358,7 @@ impl AscUploadClient {
                         && detected_team.is_empty()
                         && !pm.team_id.is_empty()
                     {
-                        detected_team = pm.team_id;
+                        *detected_team = pm.team_id;
                     }
                     let fname = if created.uuid.is_empty() {
                         format!("{}.{ext}", created.id)
@@ -1376,44 +1371,31 @@ impl AscUploadClient {
             collected_profiles.push((bid.clone(), prof_id, prof_filename, prof_bytes));
         }
 
-        if dry_run {
-            return Ok(ProvisionOutcome::Plan(Box::new(ProvisionPlan {
-                cache_hit: false,
-                certificate: certificate_label,
-                changes,
-                warnings,
-                manual_checklist: Vec::new(),
-                dev_discovery: None,
-            })));
-        }
+        Ok(SyncedProfiles {
+            collected_profiles,
+            synced_capabilities_by_bundle_id,
+        })
+    }
 
-        // Strict team check before persisting into `<cache_root>/<team_id>/`.
-        let effective_team = if !detected_team.is_empty() {
-            sanitize_team_dir_name(&detected_team)?
-        } else {
-            "DEFAULT_TEAM".to_string()
-        };
-        if let Some(ref req_t) = requested_team
-            && req_t != &effective_team
-        {
-            bail!(
-                "requested team_id '{req_t}' does not match resolved ASC team '{effective_team}'"
-            );
-        }
-        if let Ok(details) = extract_x509_cert_details(&cert_mat.cert_der)
-            && let Some(ref cert_t) = details.team_id
-            && cert_t != &effective_team
-        {
-            bail!(
-                        "signing certificate OU team '{cert_t}' does not match target team '{effective_team}'"
-                    );
-        }
-
+    fn persist_provisioned_assets(
+        &self,
+        input: PersistProvisionedInput<'_>,
+    ) -> Result<ProvisionedAssets> {
+        let PersistProvisionedInput {
+            req,
+            cert_type,
+            cache_dir,
+            effective_team,
+            resolved_cert,
+            synced,
+            warnings,
+        } = input;
+        let cert_mat = resolved_cert.mat;
         let issuer_fp = hex::encode(Sha256::digest(self.creds.issuer_id.as_bytes()));
 
-        // 4. Persist certificate, profiles, and manifest atomically under advisory `flock`.
-        let _lock = ProvisionLock::acquire(&cache_dir)?;
-        let tdir = team_dir_path(&cache_dir, &effective_team)?;
+        // Persist certificate, profiles, and manifest atomically under advisory `flock`.
+        let _lock = ProvisionLock::acquire(cache_dir)?;
+        let tdir = team_dir_path(cache_dir, &effective_team)?;
         fs::create_dir_all(&tdir)
             .with_context(|| format!("creating team provisioning dir {}", tdir.display()))?;
         #[cfg(unix)]
@@ -1423,7 +1405,7 @@ impl AscUploadClient {
         }
         let _ = set_macos_backup_exclude_xattr(&tdir);
 
-        let mut manifest = load_team_manifest(&cache_dir, &effective_team)?.unwrap_or_else(|| {
+        let mut manifest = load_team_manifest(cache_dir, &effective_team)?.unwrap_or_else(|| {
             TeamProvisionManifest::new(&effective_team, Some(issuer_fp.clone()))
         });
         manifest.schema_version = super::store::PROVISION_MANIFEST_SCHEMA_VERSION;
@@ -1480,7 +1462,7 @@ impl AscUploadClient {
             };
 
         let mut profiles_by_bundle_id = BTreeMap::new();
-        for (bid, prof_id, prof_filename, prof_bytes) in collected_profiles {
+        for (bid, prof_id, prof_filename, prof_bytes) in synced.collected_profiles {
             let prof_path = tdir.join(&prof_filename);
             write_secret_file_0600(&prof_path, &prof_bytes)?;
             let _ = set_macos_backup_exclude_xattr(&prof_path);
@@ -1492,10 +1474,10 @@ impl AscUploadClient {
             profiles_by_bundle_id.insert(bid, prof_path);
         }
 
-        save_team_manifest_locked(&cache_dir, &manifest)?;
+        save_team_manifest_locked(cache_dir, &manifest)?;
         let primary_profile_path = profiles_by_bundle_id[&req.bundle_ids[0]].clone();
 
-        Ok(ProvisionOutcome::Assets(Box::new(ProvisionedAssets {
+        Ok(ProvisionedAssets {
             certificate_id: cert_mat.cert_id,
             team_id: effective_team,
             cert_der: cert_mat.cert_der,
@@ -1507,13 +1489,176 @@ impl AscUploadClient {
             profiles_by_bundle_id,
             primary_profile_path,
             cache_hit: false,
-            reused_existing_cert,
-            revoked_certificate_ids,
-            synced_capabilities_by_bundle_id,
+            reused_existing_cert: resolved_cert.reused_existing_cert,
+            revoked_certificate_ids: resolved_cert.revoked_certificate_ids,
+            synced_capabilities_by_bundle_id: synced.synced_capabilities_by_bundle_id,
             warnings,
             manual_checklist: Vec::new(),
             dev_discovery: None,
-        })))
+        })
+    }
+
+    async fn provision_inner(
+        &self,
+        opts: &ProvisionOptions,
+        explicit_team_id: Option<&str>,
+        mint_key_override: Option<&CodeSignPrivateKey>,
+        dry_run: bool,
+    ) -> Result<ProvisionOutcome> {
+        let req = &opts.request;
+        if req.bundle_ids.is_empty() {
+            bail!("ProvisionRequest.bundle_ids must contain at least one bundle identifier");
+        }
+        let requested_team = explicit_team_id
+            .or(req.team_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_team_dir_name)
+            .transpose()?;
+
+        // 0. Check fresh partitioned cache (>= 24h remaining on both cert and profiles).
+        if let Some((hit, _warnings)) =
+            try_load_cached_signing_assets_inner(opts, requested_team.as_deref(), true)?
+        {
+            if dry_run {
+                return Ok(ProvisionOutcome::Plan(Box::new(ProvisionPlan {
+                    cache_hit: true,
+                    certificate: format!("cached:{}", hit.certificate_id),
+                    changes: Vec::new(),
+                    warnings: Vec::new(),
+                    manual_checklist: Vec::new(),
+                    dev_discovery: None,
+                })));
+            }
+            return Ok(ProvisionOutcome::Assets(Box::new(hit)));
+        }
+
+        let cache_dir = req
+            .cache_dir
+            .clone()
+            .unwrap_or_else(default_provisioning_cache_dir);
+        if !dry_run && cache_dir.is_dir() {
+            let _ = migrate_legacy_flat_store(&cache_dir)?;
+        }
+        if !dry_run {
+            fs::create_dir_all(&cache_dir)
+                .with_context(|| format!("creating {}", cache_dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
+            }
+            let _ = set_macos_backup_exclude_xattr(&cache_dir);
+        }
+
+        let cert_type = req
+            .certificate_type
+            .unwrap_or_else(|| req.profile_type.default_certificate_type());
+
+        // Fetch remote certificates from ASC; if offline/unreachable AND we have an unexpired (<24h)
+        // local cached bundle, fall back to it with a structured warning instead of hard-failing!
+        let remote_certs = match self.list_certificates(None).await {
+            Ok(certs) => certs,
+            Err(api_err) => {
+                if !dry_run
+                    && !req.force_refresh
+                    && let Ok(Some((fallback_hit, warnings))) =
+                        try_load_cached_signing_assets_inner(opts, requested_team.as_deref(), false)
+                {
+                    for w in warnings {
+                        eprintln!("warning: {w} (ASC refresh failed: {api_err:#})");
+                    }
+                    return Ok(ProvisionOutcome::Assets(Box::new(fallback_hit)));
+                }
+                return Err(api_err);
+            }
+        };
+
+        let mut changes: Vec<PlannedChange> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut detected_team = requested_team.clone().unwrap_or_default();
+
+        // 1. Reuse a cached/SPKI-matched local certificate or mint a fresh one.
+        let resolved_cert = self
+            .resolve_or_mint_certificate(
+                &CertResolveParams {
+                    opts,
+                    cache_dir: &cache_dir,
+                    requested_team: requested_team.as_deref(),
+                    cert_type,
+                    mint_key_override,
+                    dry_run,
+                },
+                &remote_certs,
+                &mut detected_team,
+                &mut changes,
+            )
+            .await?;
+
+        // 2. Register requested device UDIDs and collect device IDs for AdHoc / Development profiles.
+        let device_ids = self
+            .sync_devices_for_profile(req, dry_run, &mut changes, &mut warnings)
+            .await?;
+
+        // 3. Ensure Bundle IDs, sync capabilities, and ensure Provisioning Profiles.
+        let synced = self
+            .sync_bundle_ids_and_profiles(
+                &ProfileSyncParams {
+                    opts,
+                    requested_team: requested_team.as_deref(),
+                    cert_mat: &resolved_cert.mat,
+                    device_ids: &device_ids,
+                    dry_run,
+                },
+                &mut detected_team,
+                &mut changes,
+            )
+            .await?;
+
+        if dry_run {
+            return Ok(ProvisionOutcome::Plan(Box::new(ProvisionPlan {
+                cache_hit: false,
+                certificate: resolved_cert.certificate_label,
+                changes,
+                warnings,
+                manual_checklist: Vec::new(),
+                dev_discovery: None,
+            })));
+        }
+
+        // Strict team check before persisting into `<cache_root>/<team_id>/`.
+        let effective_team = if !detected_team.is_empty() {
+            sanitize_team_dir_name(&detected_team)?
+        } else {
+            "DEFAULT_TEAM".to_string()
+        };
+        if let Some(ref req_t) = requested_team
+            && req_t != &effective_team
+        {
+            bail!(
+                "requested team_id '{req_t}' does not match resolved ASC team '{effective_team}'"
+            );
+        }
+        if let Ok(details) = extract_x509_cert_details(&resolved_cert.mat.cert_der)
+            && let Some(ref cert_t) = details.team_id
+            && cert_t != &effective_team
+        {
+            bail!(
+                "signing certificate OU team '{cert_t}' does not match target team '{effective_team}'"
+            );
+        }
+
+        // 4. Persist certificate, profiles, and manifest atomically under advisory `flock`.
+        let assets = self.persist_provisioned_assets(PersistProvisionedInput {
+            req,
+            cert_type,
+            cache_dir: &cache_dir,
+            effective_team,
+            resolved_cert,
+            synced,
+            warnings,
+        })?;
+        Ok(ProvisionOutcome::Assets(Box::new(assets)))
     }
 }
 

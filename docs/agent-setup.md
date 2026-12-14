@@ -271,9 +271,9 @@ xcloom bench --repo . --json
 
 ## 5. Run Tests, Simulator Verification, and TestFlight
 
-- **Affected unit tests with automatic flake retries** (XCTest + Swift Testing):
+- **Test local edits** with XCTest or Swift Testing. Add `--affected main...HEAD` for committed PR changes. Run `--only-failed` separately. Check actual results before reporting success. Empty selections fail execution with `no_affected_tests` (exit 1). An empty plan exits 0.
   ```sh
-  xcloom test --affected --retry-flakes 2 --json
+  xcloom test --affected-worktree --json
   ```
 - **Boot a slim simulator, install and launch the built `.app`, and assert UI health** through CoreSimulator's native input and accessibility APIs (read `<UDID>` from `sim boot --json`, and `<APP_PATH>` and `<BUNDLE_ID>` from the `app_path` and `bundle_id` fields of `build --json`; `<BUNDLE_ID>` is also `CFBundleIdentifier` in the app's `Info.plist`):
   ```sh

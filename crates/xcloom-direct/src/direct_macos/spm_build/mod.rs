@@ -8,10 +8,17 @@ mod plan;
 mod tests;
 mod trace;
 
-pub(super) use artifacts::*;
+pub(super) use artifacts::{
+    collect_transitive_spm_interfaces, fingerprint_header_dirs_memoized,
+    fingerprint_header_dirs_memoized_with_repo_root, resolve_direct_spm_artifacts,
+    resolve_direct_spm_compile_only_artifacts, spm_artifact_from_dir, verify_spm_out_dir,
+    BuiltDirectSpmTarget, CachedSpmTargetMeta, CompiledSpmGraphOut, PrecompiledPbxTarget,
+    SpmArtifactExtras, SpmInterfaceInfo, SpmTargetProfile,
+};
 use pbx_overlap::{compile_overlapped_pbx_target, OverlappedPbxShared, PbxCompileInterface};
 #[cfg(test)]
 pub(super) use plan::resolve_spm_target_min_os_with_sdk_floor;
+pub(crate) use plan::simulator_test_framework;
 use plan::{
     augment_implicit_sibling_spm_import_deps, collect_needed_spm_targets,
     compute_effective_spm_min_os_map,
@@ -22,7 +29,37 @@ pub(super) use plan::{
 };
 use trace::{build_spm_trace_spans, log_spm_profile_summary};
 
-use super::*;
+use super::bundle::{run_trusted_shell_script_phases, target_asset_catalogs, ScriptPhaseEnv};
+use super::core_budget::CoreBudget;
+use super::host_macros::{build_host_macros_unified, HostMacroBatchRequest};
+use super::hot::DirectHotTargetEntry;
+use super::keys::MacosDirectBuildOptions;
+use super::objc_fw::{
+    resolve_swift_objc_header_name, stage_framework_export, stage_framework_underlying,
+    stage_own_project_headers, stage_static_library_module, target_needs_framework_module_staging,
+    target_needs_static_module_staging, StagedFrameworkStage,
+};
+use super::pcm_seed::module_cache_bucket_names;
+use super::resource_hot::{
+    apply_pbx_resource_hot_routing, is_pbx_test_product_type,
+    resource_hot_disabled_from_process_env, swift_version_at_least, ResourceHotGateInputs,
+};
+use super::resources::{
+    compile_ibtool_to_cas, compile_momc_to_cas, compile_xcassets_actool_cached,
+    compile_xcstrings_to_cas_entry, target_generates_string_catalog_symbols,
+    write_bundle_info_plist_file, ActoolRequest,
+};
+use super::spm_target::{
+    collect_spm_xcassets, compile_single_spm_target_pipelined, SpmSingleTargetSpec,
+};
+use super::swift_compile::{
+    compile_swift_target_direct_with_callback, SwiftStage1Interface, SwiftTargetCompileSpec,
+};
+use super::toolchain::{
+    effective_jobs, perf_core_jobs, resolve_target_devices, resolve_target_min_os,
+    MacosDirectToolchain, SpmBuildTuning,
+};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{
     compute_object_cache_toolchain_digest, parse_spm_package_manifest_confined, PbxResourceItem,
     PbxSourceFile, PbxSwiftPackageProductDep, ResolvedPbxTarget, SourceLanguage,
@@ -35,9 +72,7 @@ use crate::spm_macros::{check_custom_macros_allowed, CompiledHostMacroPlugin, Sp
 use crate::unsupported::is_supported_product_type;
 use crate::xcframework::{resolve_xcframework_slice_for_target, ResolvedXcFrameworkSlice};
 use anyhow::{bail, Result};
-use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,15 +138,16 @@ pub(super) fn compile_full_spm_graph_direct(
     let tc = ctx.tc;
     let counters = ctx.counters;
     let mut roots: Vec<String> = extra_spm_roots.to_vec();
-    if let Some(reason) =
-        crate::spm_graph::detect_same_process_duplicate_static_spm_product(pbx_targets, |req| {
-            collect_static_target_closure_from_graph(&graph, req)
-        })
-    {
-        return Err(anyhow::Error::new(
-            crate::unsupported::DirectUnsupportedError::prefixed(reason),
-        ));
-    }
+    let promoted_units =
+        match crate::spm_graph::plan_spm_dynamic_promotions(&graph, pbx_targets, Some(tc.platform))
+        {
+            crate::spm_graph::SpmPromotionPlan::Planned { promoted } => promoted,
+            crate::spm_graph::SpmPromotionPlan::Unsupported(reason) => {
+                return Err(anyhow::Error::new(
+                    crate::unsupported::DirectUnsupportedError::prefixed(reason),
+                ));
+            }
+        };
     for pt in pbx_targets {
         for req in &pt.swift_package_products {
             let pkg_hint = crate::spm_graph::pbx_spm_dep_pkg_hint(req);
@@ -264,17 +300,7 @@ pub(super) fn compile_full_spm_graph_direct(
                 continue;
             }
             for req in &pt.swift_package_products {
-                let pkg_hint = req
-                    .package_identity
-                    .as_deref()
-                    .or_else(|| {
-                        req.package_dir
-                            .as_ref()
-                            .and_then(|d| d.file_name())
-                            .and_then(|s| s.to_str())
-                    })
-                    .or(req.remote_url.as_deref())
-                    .map(normalize_spm_identity);
+                let pkg_hint = crate::spm_graph::pbx_spm_dep_pkg_hint(req);
                 if let Some(tkeys) =
                     graph.resolve_product_targets(&req.product_name, pkg_hint.as_deref())
                 {
@@ -345,11 +371,14 @@ pub(super) fn compile_full_spm_graph_direct(
         iface_cv.notify_all();
     };
     let record_err = |e: anyhow::Error| {
-        failed.store(true, Ordering::Release);
-        let mut eg = first_err.lock().unwrap();
-        if eg.is_none() {
-            *eg = Some(e);
+        {
+            let mut eg = first_err.lock().unwrap();
+            if eg.is_none() {
+                *eg = Some(e);
+            }
         }
+        let _guard = interfaces.lock().unwrap();
+        failed.store(true, Ordering::Release);
         iface_cv.notify_all();
     };
 
@@ -606,6 +635,8 @@ pub(super) fn compile_full_spm_graph_direct(
                         .checkouts_by_identity
                         .keys()
                         .any(|k| k.eq_ignore_ascii_case(&spec.package_identity)));
+            let is_promoted_module = promoted_units
+                .contains_key(&crate::spm_graph::DynamicSpmUnitKey::Module(tk.clone()));
             let graph_ref = &graph;
             let needed_ref = &needed;
             let interfaces_ref = &interfaces;
@@ -733,22 +764,12 @@ pub(super) fn compile_full_spm_graph_direct(
                     name: spec.module_name.clone(),
                     start_ms,
                     wait_iface_ms,
-                    plugin_ms: 0,
-                    res_ms: 0,
-                    c_ms: 0,
-                    emit_wait_ms: 0,
-                    emit_ms: 0,
-                    codegen_wait_ms: 0,
-                    codegen_ms: 0,
-                    ar_ms: 0,
-                    cas_ms: 0,
-                    end_ms: 0,
-                    swift_files: 0,
-                    c_files: 0,
                     is_leaf: is_spm_leaf,
                     mode: "hit",
-                    slots: 0,
+                    ..Default::default()
                 };
+                let mut promoted_compile_fw_dir: Option<PathBuf> = None;
+                let mut promoted_stage_err: Option<anyhow::Error> = None;
                 match compile_single_spm_target_pipelined(
                     &SpmSingleTargetSpec {
                         spec,
@@ -766,12 +787,60 @@ pub(super) fn compile_full_spm_graph_direct(
                         allow_untrusted_plugins,
                         host_plugin_flags,
                         priority_boost: is_pbx_lib_dep,
+                        emit_module_doc_and_source_info: is_promoted_module,
                     },
                     &spm_ctx,
                     &mut prof,
-                    |info| publish_ref(&tk, info),
+                    |mut info| {
+                        if is_promoted_module && let Some(ref smd) = info.swiftmodule_dir {
+                            match dynamic_fw::stage_promoted_module_compile_framework(
+                                work_root,
+                                smd,
+                                &info.module_name,
+                                &target_triple,
+                                info.swiftmodule_digest,
+                                stat_cache,
+                            ) {
+                                Ok(fw_parent) => {
+                                    promoted_compile_fw_dir = Some(fw_parent.clone());
+                                    info.compile_framework_dir = Some(fw_parent);
+                                }
+                                Err(e) => {
+                                    promoted_stage_err = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                        publish_ref(&tk, info);
+                    },
                 ) {
-                    Ok(art) => {
+                    Ok(mut art) => {
+                        if let Some(e) = promoted_stage_err {
+                            err_ref(e);
+                            return;
+                        }
+                        if is_promoted_module {
+                            if let Some(fw_parent) = promoted_compile_fw_dir {
+                                art.compile_framework_dir = Some(fw_parent);
+                            } else if let Some(ref smd) = art.swiftmodule_dir {
+                                match dynamic_fw::stage_promoted_module_compile_framework(
+                                    work_root,
+                                    smd,
+                                    &art.module_name,
+                                    &target_triple,
+                                    art.swiftmodule_digest,
+                                    stat_cache,
+                                ) {
+                                    Ok(fw_parent) => {
+                                        art.compile_framework_dir = Some(fw_parent);
+                                    }
+                                    Err(e) => {
+                                        err_ref(e);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                         let active_end_us = phase2_origin.elapsed().as_micros() as u64;
                         if active_end_us > active_start_us {
                             intervals_ref
@@ -845,6 +914,7 @@ pub(super) fn compile_full_spm_graph_direct(
         ctx,
         &effective_min_os_by_target,
         &built_targets,
+        &promoted_units,
     )?;
 
     let mut recs = prof_records.into_inner().unwrap();
@@ -861,86 +931,4 @@ pub(super) fn compile_full_spm_graph_direct(
         trace_spans,
         phase2_intervals: phase2_intervals.into_inner().unwrap(),
     })
-}
-
-fn walk_graph_static_targets<'a>(
-    graph: &'a FullSpmGraph,
-    seeds: Vec<&'a str>,
-    dyn_queue: &mut Vec<(String, String)>,
-) -> BTreeSet<String> {
-    let mut stack = seeds;
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    while let Some(tk) = stack.pop() {
-        if !seen.insert(tk) {
-            continue;
-        }
-        let Some(t) = graph
-            .targets
-            .get(tk)
-            .filter(|t| t.target_type == SpmTargetType::Regular)
-        else {
-            continue;
-        };
-        out.insert(tk.to_string());
-        let mut dyn_members: BTreeSet<&str> = BTreeSet::new();
-        if let Some(dp_list) = graph.target_dynamic_product_deps.get(tk) {
-            for dp_id in dp_list {
-                dyn_queue.push(dp_id.clone());
-                if let Some(dp) = graph.scoped_products.get(dp_id) {
-                    dyn_members.extend(dp.target_keys.iter().map(String::as_str));
-                }
-            }
-        }
-        for dk in &t.dependency_keys {
-            if !dyn_members.contains(dk.as_str()) {
-                stack.push(dk.as_str());
-            }
-        }
-    }
-    out
-}
-
-pub(super) fn collect_static_target_closure_from_graph(
-    graph: &FullSpmGraph,
-    req: &crate::pbxproj_build::PbxSwiftPackageProductDep,
-) -> crate::spm_graph::SpmProductStaticImageMap {
-    let hint = crate::spm_graph::pbx_spm_dep_pkg_hint(req);
-    let mut map = crate::spm_graph::SpmProductStaticImageMap::default();
-    let mut dyn_queue: Vec<(String, String)> = Vec::new();
-    match graph.resolve_product(&req.product_name, hint.as_deref()) {
-        Some(p) if p.kind == crate::spm_graph::SpmProductKind::Dynamic => {
-            dyn_queue.push((p.package_identity.to_ascii_lowercase(), p.name.clone()));
-        }
-        Some(p) => {
-            let seeds: Vec<&str> = p.target_keys.iter().map(String::as_str).collect();
-            map.direct_static_targets = walk_graph_static_targets(graph, seeds, &mut dyn_queue);
-        }
-        None => match graph.resolve_product_targets(&req.product_name, hint.as_deref()) {
-            Some(tkeys) => {
-                let seeds: Vec<&str> = tkeys.iter().map(String::as_str).collect();
-                map.direct_static_targets = walk_graph_static_targets(graph, seeds, &mut dyn_queue);
-            }
-            None => {
-                map.direct_static_targets.insert(req.product_name.clone());
-                return map;
-            }
-        },
-    }
-    let mut seen_dyn: BTreeSet<(String, String)> = BTreeSet::new();
-    while let Some(dp_id) = dyn_queue.pop() {
-        if !seen_dyn.insert(dp_id.clone()) {
-            continue;
-        }
-        let Some(dp) = graph.scoped_products.get(&dp_id) else {
-            continue;
-        };
-        let seeds: Vec<&str> = dp.target_keys.iter().map(String::as_str).collect();
-        let targets = walk_graph_static_targets(graph, seeds, &mut dyn_queue);
-        if !targets.is_empty() {
-            map.dynamic_product_images
-                .insert(format!("{}.framework", dp.name), targets);
-        }
-    }
-    map
 }

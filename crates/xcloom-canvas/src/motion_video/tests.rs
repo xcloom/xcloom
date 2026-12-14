@@ -1,6 +1,20 @@
+#[cfg(unix)]
+use super::capture::{build_motion_recording_watchdog_spec, MotionWatchdogConfig};
+use super::capture::{
+    format_prior_lock_warning_notice, record_sim_motion_clip_orchestrated,
+    run_pgid_recording_command, PgidRecordingConfig, RecordClipRuntime,
+};
+use super::store::TempFileGuard;
 use super::test_helpers::*;
 use super::*;
+use anyhow::{bail, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+#[cfg(unix)]
+use xcloom_core::process_guard::ParentDeathWatchdog;
 
 #[test]
 fn validate_mp4_parses_mdhd_mvhd_frame_count_and_static_1_frame_honestly() {
@@ -276,16 +290,16 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
     xcloom_core::process_guard::register_test_watchdog_entrypoint(
         "motion_video::tests::xcloom_canvas_watchdog_test_entrypoint",
     );
-    let bad_spec = build_motion_recording_watchdog_spec(
-        12345,
-        Duration::from_secs(1),
-        Duration::from_secs(1),
-        Duration::from_millis(60),
-        None,
-        None,
-        None,
-        None,
-    );
+    let bad_spec = build_motion_recording_watchdog_spec(&MotionWatchdogConfig {
+        target_pgid: 12345,
+        start_wait: Duration::from_secs(1),
+        sigint_grace: Duration::from_secs(1),
+        term_grace: Duration::from_millis(60),
+        started_marker_path: None,
+        cleanup_target: None,
+        warning_state_path: None,
+        sim_udid_for_hint: None,
+    });
     assert!(
         ParentDeathWatchdog::spawn_with_program("/nonexistent/xcloom-missing-sh", &bad_spec)
             .is_err(),
@@ -320,13 +334,15 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
                 ]);
                 run_pgid_recording_command(
                     cmd,
-                    Duration::from_secs(10),
-                    Duration::from_secs(2),
-                    Duration::from_secs(2),
-                    Duration::from_secs(2),
-                    Duration::from_millis(200),
-                    Some(&rec_clone),
-                    Some("550E8400-E29B-41D4-A716-446655440000"),
+                    &PgidRecordingConfig {
+                        duration: Duration::from_secs(10),
+                        start_timeout: Duration::from_secs(2),
+                        sigint_grace: Duration::from_secs(2),
+                        cancel_sigint_grace: Duration::from_secs(2),
+                        term_grace: Duration::from_millis(200),
+                        cleanup_target: Some(&rec_clone),
+                        sim_udid_for_hint: Some("550E8400-E29B-41D4-A716-446655440000"),
+                    },
                     &cancel_worker,
                 )
             });
@@ -384,13 +400,15 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
                 ]);
                 run_pgid_recording_command(
                     cmd,
-                    Duration::from_secs(10),
-                    Duration::from_secs(3),
-                    Duration::from_secs(2),
-                    Duration::from_secs(2),
-                    Duration::from_millis(60),
-                    None,
-                    Some("550E8400-E29B-41D4-A716-446655440000"),
+                    &PgidRecordingConfig {
+                        duration: Duration::from_secs(10),
+                        start_timeout: Duration::from_secs(3),
+                        sigint_grace: Duration::from_secs(2),
+                        cancel_sigint_grace: Duration::from_secs(2),
+                        term_grace: Duration::from_millis(60),
+                        cleanup_target: None,
+                        sim_udid_for_hint: Some("550E8400-E29B-41D4-A716-446655440000"),
+                    },
                     &early_cancel_worker,
                 )
             });
@@ -433,13 +451,15 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
                 ]);
                 run_pgid_recording_command(
                     cmd,
-                    Duration::from_secs(10),
-                    Duration::from_millis(40),
-                    Duration::from_millis(40),
-                    Duration::from_millis(40),
-                    Duration::from_millis(40),
-                    None,
-                    Some("550E8400-E29B-41D4-A716-446655440000"),
+                    &PgidRecordingConfig {
+                        duration: Duration::from_secs(10),
+                        start_timeout: Duration::from_millis(40),
+                        sigint_grace: Duration::from_millis(40),
+                        cancel_sigint_grace: Duration::from_millis(40),
+                        term_grace: Duration::from_millis(40),
+                        cleanup_target: None,
+                        sim_udid_for_hint: Some("550E8400-E29B-41D4-A716-446655440000"),
+                    },
                     &never_start_worker_cancel,
                 )
             });
@@ -473,13 +493,15 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
             ]);
             let esc = run_pgid_recording_command(
                 stubborn,
-                Duration::from_millis(15),
-                Duration::from_secs(2),
-                Duration::from_millis(40),
-                Duration::from_millis(40),
-                Duration::from_millis(40),
-                None,
-                None,
+                &PgidRecordingConfig {
+                    duration: Duration::from_millis(15),
+                    start_timeout: Duration::from_secs(2),
+                    sigint_grace: Duration::from_millis(40),
+                    cancel_sigint_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(40),
+                    cleanup_target: None,
+                    sim_udid_for_hint: None,
+                },
                 &cancel_none,
             )
             .expect("escalation reaps stubborn child");
@@ -528,16 +550,16 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
             let mut target_child = target_cmd.spawn().expect("spawn watchdog target");
             let target_pid = target_child.id();
             let wd_warn_path = root.join("wd-should-not-exist-warn.json");
-            let wd_spec = build_motion_recording_watchdog_spec(
-                target_pid,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-                Duration::from_millis(60),
-                Some(wd_marker.clone()),
-                Some(&wd_rec),
-                Some(wd_warn_path.clone()),
-                Some(udid_str),
-            );
+            let wd_spec = build_motion_recording_watchdog_spec(&MotionWatchdogConfig {
+                target_pgid: target_pid,
+                start_wait: Duration::from_secs(2),
+                sigint_grace: Duration::from_secs(2),
+                term_grace: Duration::from_millis(60),
+                started_marker_path: Some(wd_marker.clone()),
+                cleanup_target: Some(&wd_rec),
+                warning_state_path: Some(wd_warn_path.clone()),
+                sim_udid_for_hint: Some(udid_str),
+            });
             let mut wd = ParentDeathWatchdog::spawn(&wd_spec).expect("spawn watchdog");
             wd.close_keepalive();
             let target_status = target_child.wait().expect("reap target_child");
@@ -590,16 +612,16 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
                 .spawn()
                 .expect("spawn never-started watchdog target");
             let target2_pid = target2_child.id();
-            let wd2_spec = build_motion_recording_watchdog_spec(
-                target2_pid,
-                Duration::from_millis(40),
-                Duration::from_millis(60),
-                Duration::from_millis(40),
-                Some(wd2_marker.clone()),
-                Some(&wd2_rec),
-                Some(wd2_warn_path.clone()),
-                Some(udid_str),
-            );
+            let wd2_spec = build_motion_recording_watchdog_spec(&MotionWatchdogConfig {
+                target_pgid: target2_pid,
+                start_wait: Duration::from_millis(40),
+                sigint_grace: Duration::from_millis(60),
+                term_grace: Duration::from_millis(40),
+                started_marker_path: Some(wd2_marker.clone()),
+                cleanup_target: Some(&wd2_rec),
+                warning_state_path: Some(wd2_warn_path.clone()),
+                sim_udid_for_hint: Some(udid_str),
+            });
             let mut wd2 = ParentDeathWatchdog::spawn(&wd2_spec).expect("spawn wd2");
             wd2.close_keepalive();
             let _ = target2_child.wait();
@@ -651,16 +673,16 @@ fn pgid_recorder_cancel_sends_sigint_first_cleans_sidecars_and_watchdog_reaps_on
                 .spawn()
                 .expect("spawn clean-exit pre-marker target");
             let target3_pid = target3_child.id();
-            let wd3_spec = build_motion_recording_watchdog_spec(
-                target3_pid,
-                Duration::from_secs(2),
-                Duration::from_millis(60),
-                Duration::from_millis(40),
-                Some(wd3_marker.clone()),
-                Some(&wd3_rec),
-                Some(wd3_warn_path.clone()),
-                Some(udid_str),
-            );
+            let wd3_spec = build_motion_recording_watchdog_spec(&MotionWatchdogConfig {
+                target_pgid: target3_pid,
+                start_wait: Duration::from_secs(2),
+                sigint_grace: Duration::from_millis(60),
+                term_grace: Duration::from_millis(40),
+                started_marker_path: Some(wd3_marker.clone()),
+                cleanup_target: Some(&wd3_rec),
+                warning_state_path: Some(wd3_warn_path.clone()),
+                sim_udid_for_hint: Some(udid_str),
+            });
             let mut wd3 = ParentDeathWatchdog::spawn(&wd3_spec).expect("spawn wd3");
             wd3.close_keepalive();
             let st3 = target3_child.wait().expect("reap clean-exit target");
@@ -702,13 +724,15 @@ fn mid_grace_retry_sends_second_sigint_never_sigterm_in_rust_and_watchdog() {
             let cancel = MotionRecordCancel::new();
             let outcome = run_pgid_recording_command(
                 cmd,
-                Duration::from_millis(10),
-                Duration::from_secs(5),
-                Duration::from_millis(140),
-                Duration::from_millis(50),
-                Duration::from_millis(60),
-                None,
-                None,
+                &PgidRecordingConfig {
+                    duration: Duration::from_millis(10),
+                    start_timeout: Duration::from_secs(5),
+                    sigint_grace: Duration::from_millis(140),
+                    cancel_sigint_grace: Duration::from_millis(50),
+                    term_grace: Duration::from_millis(60),
+                    cleanup_target: None,
+                    sim_udid_for_hint: None,
+                },
                 &cancel,
             )
             .expect("2nd SIGINT retry must cleanly stop child");
@@ -768,16 +792,16 @@ fn mid_grace_retry_sends_second_sigint_never_sigterm_in_rust_and_watchdog() {
                 "wd mid-grace stub must install handlers before EOF"
             );
             let target_pid = target_child.id();
-            let wd_spec = build_motion_recording_watchdog_spec(
-                target_pid,
-                Duration::from_secs(2),
-                Duration::from_millis(140),
-                Duration::from_millis(50),
-                Some(wd_marker),
-                None,
-                None,
-                None,
-            );
+            let wd_spec = build_motion_recording_watchdog_spec(&MotionWatchdogConfig {
+                target_pgid: target_pid,
+                start_wait: Duration::from_secs(2),
+                sigint_grace: Duration::from_millis(140),
+                term_grace: Duration::from_millis(50),
+                started_marker_path: Some(wd_marker),
+                cleanup_target: None,
+                warning_state_path: None,
+                sim_udid_for_hint: None,
+            });
             let mut wd =
                 ParentDeathWatchdog::spawn(&wd_spec).expect("spawn wd for mid-grace test");
             wd.close_keepalive();

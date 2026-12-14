@@ -1722,24 +1722,35 @@ async fn sm4_p0_1_failed_chunk_put_is_not_recorded_in_uploaded_chunks() {
     use axum::http::{Request, StatusCode};
     use axum::middleware::{self, Next};
     use axum::response::IntoResponse;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
 
-    let fail_second_put = Arc::new(AtomicBool::new(true));
+    let failed_id = Arc::new(OnceLock::new());
     let put_count = Arc::new(AtomicUsize::new(0));
-    let fail_flag = Arc::clone(&fail_second_put);
+    let failed = Arc::clone(&failed_id);
     let count_flag = Arc::clone(&put_count);
 
     let (inner_router, create_tok) = xcloom_edge_relay::build_local_edge_relay_router();
     let app = inner_router.layer(middleware::from_fn(
         move |req: Request<Body>, next: Next| {
-            let fail = Arc::clone(&fail_flag);
+            let failed = Arc::clone(&failed);
             let cnt = Arc::clone(&count_flag);
             async move {
                 if req.method() == axum::http::Method::PUT && req.uri().path().contains("/chunks/")
                 {
                     let n = cnt.fetch_add(1, Ordering::SeqCst);
-                    if fail.load(Ordering::SeqCst) && n == 1 {
+                    if n == 1 {
+                        let id = req.uri().path().rsplit('/').next().unwrap().to_owned();
+                        // Exercise an HTTP 502 after a complete PUT. Dropping an unread
+                        // body can also reset the pooled connection used by the retry.
+                        let body = axum::body::to_bytes(
+                            req.into_body(),
+                            xcloom_edge_relay::MAX_CHUNK_CIPHERTEXT_BYTES,
+                        )
+                        .await
+                        .expect("receive the complete second chunk");
+                        assert!(!body.is_empty());
+                        failed.set(id).unwrap();
                         return (StatusCode::BAD_GATEWAY, "injected chunk 2 502").into_response();
                     }
                 }
@@ -1778,21 +1789,26 @@ async fn sm4_p0_1_failed_chunk_put_is_not_recorded_in_uploaded_chunks() {
     assert!(format!("{err:#}").contains("502"), "{err:#}");
 
     let exported = host.export_state();
+    let rejected = failed_id.get().expect("second PUT reached the relay");
+    assert_eq!(put_count.load(Ordering::SeqCst), 2);
+    assert_eq!(exported.uploaded_chunks.len(), 1);
     assert!(
-        exported.uploaded_chunks.len() < 2,
-        "failed chunk must NOT be recorded in uploaded_chunks; got {} bindings",
-        exported.uploaded_chunks.len()
+        !exported.uploaded_chunks.contains_key(rejected),
+        "failed chunk must not be recorded in uploaded_chunks"
     );
 
     // Retry with relay healthy: missing chunk is uploaded and succeeds cleanly.
-    fail_second_put.store(false, Ordering::SeqCst);
     let metrics = host
         .push_payload_bytes(TunnelPayloadKind::ControlJson, &big_payload)
         .await
         .expect("retry push succeeds");
     assert_eq!(metrics.total_chunks, 2);
-    assert!(metrics.chunks_uploaded >= 1);
-    assert_eq!(host.export_state().uploaded_chunks.len(), 2);
+    assert_eq!(metrics.chunks_uploaded, 1);
+    assert_eq!(metrics.chunks_skipped, 1);
+    assert_eq!(put_count.load(Ordering::SeqCst), 3);
+    let recovered = host.export_state();
+    assert_eq!(recovered.uploaded_chunks.len(), 2);
+    assert!(recovered.uploaded_chunks.contains_key(rejected));
 
     relay_task.abort();
 }

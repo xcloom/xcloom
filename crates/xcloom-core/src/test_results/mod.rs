@@ -120,6 +120,23 @@ pub struct CaseResult {
     pub failures: Vec<CaseFailure>,
 }
 
+impl CaseResult {
+    /// A retry has a single key per method. Keep the first location in the
+    /// usual fields and include the other assertions with their own locations.
+    pub fn failure_summary(&self) -> Option<CaseFailure> {
+        let (first, rest) = self.failures.split_first()?;
+        let mut summary = first.clone();
+        for issue in rest {
+            summary.message.push('\n');
+            if let (Some(path), Some(line)) = (&issue.file, issue.line) {
+                summary.message.push_str(&format!("{path}:{line}: "));
+            }
+            summary.message.push_str(&issue.message);
+        }
+        Some(summary)
+    }
+}
+
 /// Per-outcome counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SummaryCounts {
@@ -174,6 +191,15 @@ impl ResultSource {
 pub struct RunResults {
     pub sources: Vec<ResultSource>,
     pub cases: Vec<CaseResult>,
+    /// Xcode omits configuration children when a single configuration runs.
+    #[serde(skip)]
+    pub single_configuration: Option<String>,
+    /// Per-configuration observations below Xcode's method-level results.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub configuration_results: BTreeMap<String, SummaryCounts>,
+    /// Sparse exceptions to a configuration pass, keyed by method and configuration.
+    #[serde(skip)]
+    pub configuration_exceptions: BTreeMap<String, BTreeMap<String, Outcome>>,
     /// `Executed N tests` totals the console printed for the XCTest cases in `cases`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stated_xctest: Option<usize>,
@@ -196,6 +222,9 @@ impl RunResults {
         Self {
             sources: vec![source],
             cases: Vec::new(),
+            single_configuration: None,
+            configuration_results: BTreeMap::new(),
+            configuration_exceptions: BTreeMap::new(),
             stated_xctest: None,
             stated_swift_testing: None,
             run_failures: Vec::new(),
@@ -220,6 +249,7 @@ impl RunResults {
     /// Fold another source's results into this one (one Swift Testing event stream per test
     /// bundle, XCTest cases from the console).
     pub fn extend(&mut self, other: RunResults) {
+        self.single_configuration = None;
         for s in other.sources {
             if !self.sources.contains(&s) {
                 self.sources.push(s);
@@ -231,6 +261,18 @@ impl RunResults {
         };
         self.stated_xctest = sum(self.stated_xctest, other.stated_xctest);
         self.stated_swift_testing = sum(self.stated_swift_testing, other.stated_swift_testing);
+        for (name, counts) in other.configuration_results {
+            self.configuration_results
+                .entry(name)
+                .or_default()
+                .merge(&counts);
+        }
+        for (id, outcomes) in other.configuration_exceptions {
+            self.configuration_exceptions
+                .entry(id)
+                .or_default()
+                .extend(outcomes);
+        }
         self.run_failures.extend(other.run_failures);
         self.inconsistencies.extend(other.inconsistencies);
         for c in other.cases {

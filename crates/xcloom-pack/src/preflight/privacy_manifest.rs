@@ -23,25 +23,15 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use xcloom_core::config::ExportMethod;
-use xcloom_core::macho::is_macho_or_fat_file;
+use xcloom_core::macho::{
+    is_macho_or_fat_file, parse_macho_load_commands, FAT_CIGAM, FAT_CIGAM_64, FAT_MAGIC,
+    FAT_MAGIC_64, LC_DYLD_CHAINED_FIXUPS, LC_SEGMENT, LC_SEGMENT_64, LC_SYMTAB, MH_CIGAM,
+    MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64,
+};
 use xcloom_sign::is_static_ar_archive_file;
-
-const MH_MAGIC: u32 = 0xfeed_face;
-const MH_CIGAM: u32 = 0xcefa_edfe;
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const MH_CIGAM_64: u32 = 0xcffa_edfe;
-const FAT_MAGIC: u32 = 0xcafe_babe;
-const FAT_CIGAM: u32 = 0xbeba_feca;
-const FAT_MAGIC_64: u32 = 0xcafe_babf;
-const FAT_CIGAM_64: u32 = 0xbfba_feca;
 
 const MH_CORE: u32 = 0x04;
 const MH_DSYM: u32 = 0x0a;
-
-const LC_SEGMENT: u32 = 0x01;
-const LC_SYMTAB: u32 = 0x02;
-const LC_SEGMENT_64: u32 = 0x19;
-const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 
 const N_STAB: u8 = 0xe0;
 const N_TYPE: u8 = 0x0e;
@@ -402,7 +392,6 @@ fn scan_single_macho_slice<R: Read + Seek, C: Ord>(
     if filetype == MH_DSYM || filetype == MH_CORE {
         return Ok(());
     }
-    let ncmds = read_u32_endian(&hdr, 16, be)? as usize;
     let sizeofcmds = read_u32_endian(&hdr, 20, be)? as usize;
     if sizeofcmds > MAX_LOAD_COMMANDS_BYTES {
         bail!("unreasonable Mach-O sizeofcmds {sizeofcmds}");
@@ -414,45 +403,40 @@ fn scan_single_macho_slice<R: Read + Seek, C: Ord>(
         bail!("Mach-O sizeofcmds ({sizeofcmds}) exceeds slice size ({slice_sz})");
     }
 
-    let mut cmds = vec![0u8; sizeofcmds];
-    r.read_exact(&mut cmds)?;
+    let mut hdr_and_cmds = vec![0u8; hdr_size + sizeofcmds];
+    hdr_and_cmds[..hdr_size].copy_from_slice(&hdr[..hdr_size]);
+    r.read_exact(&mut hdr_and_cmds[hdr_size..])?;
+
+    let (parsed_hdr, parsed_cmds) = parse_macho_load_commands(&hdr_and_cmds)?;
+    let be = parsed_hdr.big_endian;
 
     let mut symtabs: Vec<(u64, usize, u64, usize)> = Vec::new();
     let mut chained_fixups: Vec<(u64, usize)> = Vec::new();
     let mut objc_methname_ranges: Vec<(u64, usize)> = Vec::new();
     let mut cstring_ranges: Vec<(u64, usize)> = Vec::new();
 
-    let mut off = 0usize;
-    for _ in 0..ncmds {
-        if off.checked_add(8).is_none_or(|e| e > cmds.len()) {
-            bail!("truncated Mach-O load command at {off}");
-        }
-        let cmd = read_u32_endian(&cmds, off, be)?;
-        let cmdsize = read_u32_endian(&cmds, off + 4, be)? as usize;
-        let cmd_end = off
-            .checked_add(cmdsize)
-            .ok_or_else(|| anyhow::anyhow!("Mach-O cmdsize overflow"))?;
-        if cmdsize < 8 || cmd_end > cmds.len() {
-            bail!("invalid Mach-O cmdsize {cmdsize} at {off}");
-        }
+    for lc in parsed_cmds {
+        let cmd = lc.cmd;
+        let cmdsize = lc.cmdsize;
+        let data = lc.data;
 
         match cmd {
             LC_SYMTAB => {
                 if cmdsize < 24 {
                     bail!("truncated LC_SYMTAB ({cmdsize} < 24)");
                 }
-                let symoff = read_u32_endian(&cmds, off + 8, be)? as u64;
-                let nsyms = read_u32_endian(&cmds, off + 12, be)? as usize;
-                let stroff = read_u32_endian(&cmds, off + 16, be)? as u64;
-                let strsize = read_u32_endian(&cmds, off + 20, be)? as usize;
+                let symoff = read_u32_endian(data, 8, be)? as u64;
+                let nsyms = read_u32_endian(data, 12, be)? as usize;
+                let stroff = read_u32_endian(data, 16, be)? as u64;
+                let strsize = read_u32_endian(data, 20, be)? as usize;
                 symtabs.push((symoff, nsyms, stroff, strsize));
             }
             LC_DYLD_CHAINED_FIXUPS => {
                 if cmdsize < 16 {
                     bail!("truncated LC_DYLD_CHAINED_FIXUPS ({cmdsize} < 16)");
                 }
-                let dataoff = read_u32_endian(&cmds, off + 8, be)? as u64;
-                let datasize = read_u32_endian(&cmds, off + 12, be)? as usize;
+                let dataoff = read_u32_endian(data, 8, be)? as u64;
+                let datasize = read_u32_endian(data, 12, be)? as usize;
                 if datasize > 0 {
                     chained_fixups.push((dataoff, datasize));
                 }
@@ -471,11 +455,11 @@ fn scan_single_macho_slice<R: Read + Seek, C: Ord>(
                 if cmdsize < seg_hdr {
                     bail!("truncated segment command ({cmdsize} < {seg_hdr})");
                 }
-                let segname = cstr_nul_trimmed(&cmds[off + 8..off + 24]);
+                let segname = cstr_nul_trimmed(&data[8..24]);
                 let nsects = if cmd == LC_SEGMENT_64 {
-                    read_u32_endian(&cmds, off + 64, be)? as usize
+                    read_u32_endian(data, 64, be)? as usize
                 } else {
-                    read_u32_endian(&cmds, off + 48, be)? as usize
+                    read_u32_endian(data, 48, be)? as usize
                 };
                 let needed_cmd = nsects
                     .checked_mul(sect_sz)
@@ -485,9 +469,9 @@ fn scan_single_macho_slice<R: Read + Seek, C: Ord>(
                     bail!("Mach-O segment nsects ({nsects}) exceeds cmdsize ({cmdsize})");
                 }
                 for i in 0..nsects {
-                    let sp = off + seg_hdr + i * sect_sz;
-                    let sectname = cstr_nul_trimmed(&cmds[sp..sp + 16]);
-                    let s_seg_raw = cstr_nul_trimmed(&cmds[sp + 16..sp + 32]);
+                    let sp = seg_hdr + i * sect_sz;
+                    let sectname = cstr_nul_trimmed(&data[sp..sp + 16]);
+                    let s_seg_raw = cstr_nul_trimmed(&data[sp + 16..sp + 32]);
                     let effective_seg = if s_seg_raw.is_empty() {
                         segname
                     } else {
@@ -503,15 +487,15 @@ fn scan_single_macho_slice<R: Read + Seek, C: Ord>(
                     }
                     let (s_size, s_offset, s_flags) = if cmd == LC_SEGMENT_64 {
                         (
-                            read_u64_endian(&cmds, sp + 40, be)?,
-                            read_u32_endian(&cmds, sp + 48, be)? as u64,
-                            read_u32_endian(&cmds, sp + 64, be)?,
+                            read_u64_endian(data, sp + 40, be)?,
+                            read_u32_endian(data, sp + 48, be)? as u64,
+                            read_u32_endian(data, sp + 64, be)?,
                         )
                     } else {
                         (
-                            read_u32_endian(&cmds, sp + 36, be)? as u64,
-                            read_u32_endian(&cmds, sp + 40, be)? as u64,
-                            read_u32_endian(&cmds, sp + 56, be)?,
+                            read_u32_endian(data, sp + 36, be)? as u64,
+                            read_u32_endian(data, sp + 40, be)? as u64,
+                            read_u32_endian(data, sp + 56, be)?,
                         )
                     };
                     let sect_type = s_flags & 0xff;
@@ -538,7 +522,6 @@ fn scan_single_macho_slice<R: Read + Seek, C: Ord>(
             }
             _ => {}
         }
-        off = cmd_end;
     }
 
     // 1. LC_SYMTAB undefined external symbols (`N_UNDF | N_EXT`)

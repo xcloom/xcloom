@@ -1,4 +1,20 @@
-use super::*;
+use super::action_plan::{
+    build_clang_action_breakdown, build_clang_single_file_argv_pure, compute_clang_cache_key_pure,
+    format_tool_ver_from_tc, ActionCacheOutcome, ClangBreakdownSpec, ClangCacheKeyInput,
+    NormalizationRootPaths, NormalizationRoots,
+};
+use super::core_budget::CoreBudget;
+use super::keys::{atomic_commit_file_to_cas, cas_hit_file, replicate_file_to_cas};
+use super::perfile_cas::{
+    compute_c_perfile_base_key, lookup_c_perfile_cas, perfile_cas_enabled, record_c_perfile_cas,
+    DepPathNormalizer,
+};
+use super::toolchain::{
+    cached_diag_sidecar_path, dedup_compiler_diagnostics, diagnostic_matches_source_rel,
+    effective_jobs, parse_direct_compiler_warnings, read_cached_sidecar_diagnostics,
+    run_direct_tool_ctx_capture, write_cached_sidecar_diagnostics, NEXT_STAGE_SEQ,
+};
+use super::DirectBuildCtx;
 use crate::pbxproj_build::{display_rel, unique_cache_tmp_path};
 use crate::spm_graph::StatHashCache;
 use anyhow::{Context, Result};
@@ -10,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use xcloom_core::cas_entry::PublishMeta;
 
 #[cfg(test)]
 pub(super) fn compute_c_file_cache_key(
@@ -271,6 +288,238 @@ fn is_c_depfile_eligible_source(src: &Path) -> bool {
     matches!(ext.as_str(), "c" | "m" | "cc" | "cpp" | "cxx" | "mm")
 }
 
+fn commit_clang_obj_and_diag_to_cas(
+    src_obj: &Path,
+    key: &str,
+    cache_dir: &Path,
+    global_cache_dir: Option<&Path>,
+    produced: PublishMeta,
+) -> Result<PathBuf> {
+    let cas_obj = cache_dir.join("clang").join(format!("{key}.o"));
+    let src_diag = cached_diag_sidecar_path(src_obj);
+    if src_diag.is_file() {
+        let _ = atomic_commit_file_to_cas(
+            &src_diag,
+            &cached_diag_sidecar_path(&cas_obj),
+            PublishMeta::default(),
+        );
+    }
+    atomic_commit_file_to_cas(src_obj, &cas_obj, produced)?;
+    if let Some(gdir) = global_cache_dir {
+        let g_obj = gdir.join("clang").join(format!("{key}.o"));
+        if src_diag.is_file() {
+            let _ = atomic_commit_file_to_cas(
+                &src_diag,
+                &cached_diag_sidecar_path(&g_obj),
+                PublishMeta::default(),
+            );
+        }
+        let _ = atomic_commit_file_to_cas(src_obj, &g_obj, produced);
+    }
+    Ok(cas_obj)
+}
+
+struct SingleClangMissSpec<'a> {
+    src: &'a Path,
+    key: &'a str,
+    source_root: &'a Path,
+    diag_root: &'a Path,
+    flags: &'a [String],
+    unhashed_flags: &'a [String],
+    perfile_base_key: Option<&'a str>,
+    normalizer: Option<&'a DepPathNormalizer>,
+}
+
+fn compile_single_clang_miss_to_cas(
+    spec: &SingleClangMissSpec<'_>,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<PathBuf> {
+    let use_perfile = spec.perfile_base_key.is_some() && spec.normalizer.is_some();
+    let clang_dir = ctx.cache_dir.join("clang");
+    let tmp = unique_cache_tmp_path(&clang_dir, spec.key, "o");
+    let tmp_dep = unique_cache_tmp_path(&clang_dir, spec.key, "d");
+    if let Some(parent) = tmp.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let args = build_clang_single_file_argv_pure(
+        spec.src,
+        &tmp,
+        use_perfile.then_some(tmp_dep.as_path()),
+        spec.flags,
+        spec.unhashed_flags,
+        ctx.index_store_path,
+        is_c_depfile_eligible_source(spec.src),
+    );
+    let t_compile = Instant::now();
+    let tool_out = match run_direct_tool_ctx_capture(
+        &ctx.tc.clang_bin,
+        &args,
+        Some(spec.source_root),
+        ctx,
+        "clang -c",
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&tmp_dep);
+            return Err(err);
+        }
+    };
+    let produced = PublishMeta::measured(t_compile.elapsed().as_millis() as u64, 1);
+    let diags = parse_direct_compiler_warnings(&tool_out, spec.diag_root, Some(spec.source_root));
+    if !diags.is_empty() {
+        ctx.counters.record_diagnostics(&diags);
+        write_cached_sidecar_diagnostics(&tmp, &diags);
+    }
+    if let (Some(base_k), Some(norm)) = (spec.perfile_base_key, spec.normalizer) {
+        let _ = record_c_perfile_cas(
+            base_k,
+            &tmp_dep,
+            &tmp,
+            Some(spec.source_root),
+            norm,
+            ctx.cache_dir,
+            ctx.global_cache_dir,
+            ctx.stat_cache,
+            produced,
+        );
+    }
+    let _ = fs::remove_file(&tmp_dep);
+    let cas_obj = commit_clang_obj_and_diag_to_cas(
+        &tmp,
+        spec.key,
+        ctx.cache_dir,
+        ctx.global_cache_dir,
+        produced,
+    )?;
+    let _ = fs::remove_file(cached_diag_sidecar_path(&tmp));
+    let _ = fs::remove_file(&tmp);
+    Ok(cas_obj)
+}
+
+fn compile_clang_multi_file_batch(
+    spec: &BatchedClangSpec<'_>,
+    flags: &[String],
+    files: &[(PathBuf, String, String, Option<String>)],
+    normalizer: &DepPathNormalizer,
+    ctx: &DirectBuildCtx<'_>,
+) -> Result<Vec<PathBuf>> {
+    let clang_dir = ctx.cache_dir.join("clang");
+    let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let batch_dir = clang_dir.join(format!(".batch-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&batch_dir)?;
+    let emit_md = files.iter().all(|(_, _, _, pb)| pb.is_some());
+    let mut args = vec!["-c".to_string()];
+    if emit_md {
+        args.push("-MD".into());
+    }
+    args.extend(flags.iter().cloned());
+    args.extend(spec.unhashed_flags.iter().cloned());
+    if files
+        .iter()
+        .all(|(src, _, _, _)| is_c_depfile_eligible_source(src))
+        && let Some(isp) = ctx.index_store_path
+        && !args.iter().any(|a| a == "-index-store-path")
+    {
+        args.push("-index-store-path".into());
+        args.push(isp.display().to_string());
+    }
+    for (src, _, _, _) in files {
+        args.push(src.display().to_string());
+    }
+    for (src, _, _, pb) in files {
+        let unit_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("unit");
+        ctx.counters.miss_clang(format!("Clang/ObjC '{unit_name}'"));
+        if pb.is_some() {
+            ctx.counters
+                .perfile_o_misses
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let t_compile = Instant::now();
+    let batch_out = match run_direct_tool_ctx_capture(
+        &ctx.tc.clang_bin,
+        &args,
+        Some(&batch_dir),
+        ctx,
+        "clang -c (batch)",
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&batch_dir);
+            return Err(err);
+        }
+    };
+    let produced = PublishMeta::measured(t_compile.elapsed().as_millis() as u64, files.len());
+    let diag_root = spec.repo_root.unwrap_or(spec.source_root);
+    let batch_diags = parse_direct_compiler_warnings(&batch_out, diag_root, Some(&batch_dir));
+    if !batch_diags.is_empty() {
+        ctx.counters.record_diagnostics(&batch_diags);
+    }
+    let mut matched_any = vec![false; batch_diags.len()];
+    let per_file_diags: Vec<Vec<xcloom_core::diagnostics::CompilerDiagnostic>> = files
+        .iter()
+        .map(|(src, _, _, _)| {
+            if batch_diags.is_empty() {
+                return Vec::new();
+            }
+            let rel_root = display_rel(src, diag_root);
+            let rel_pkg = display_rel(src, spec.source_root);
+            let mut out = Vec::new();
+            for (di, d) in batch_diags.iter().enumerate() {
+                if diagnostic_matches_source_rel(d, &rel_root)
+                    || diagnostic_matches_source_rel(d, &rel_pkg)
+                {
+                    matched_any[di] = true;
+                    out.push(d.clone());
+                }
+            }
+            out
+        })
+        .collect();
+    let unmatched_diags: Vec<xcloom_core::diagnostics::CompilerDiagnostic> = batch_diags
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| (!matched_any[i]).then_some(d.clone()))
+        .collect();
+    let mut out_objs = Vec::with_capacity(files.len());
+    for (file_idx, (_, key, stem, pf_base)) in files.iter().enumerate() {
+        let emitted = batch_dir.join(format!("{stem}.o"));
+        let emitted_d = batch_dir.join(format!("{stem}.d"));
+        let mut file_diags = per_file_diags[file_idx].clone();
+        if file_idx == 0 && !unmatched_diags.is_empty() {
+            file_diags.extend(unmatched_diags.iter().cloned());
+            dedup_compiler_diagnostics(&mut file_diags);
+        }
+        if !file_diags.is_empty() {
+            write_cached_sidecar_diagnostics(&emitted, &file_diags);
+        }
+        if emit_md && let Some(bk) = pf_base {
+            let _ = record_c_perfile_cas(
+                bk,
+                &emitted_d,
+                &emitted,
+                Some(&batch_dir),
+                normalizer,
+                ctx.cache_dir,
+                ctx.global_cache_dir,
+                ctx.stat_cache,
+                produced,
+            );
+        }
+        let cas_obj = commit_clang_obj_and_diag_to_cas(
+            &emitted,
+            key,
+            ctx.cache_dir,
+            ctx.global_cache_dir,
+            produced,
+        )?;
+        out_objs.push(cas_obj);
+    }
+    let _ = fs::remove_dir_all(&batch_dir);
+    Ok(out_objs)
+}
+
 pub(super) fn compile_c_file_cached_direct_for_target(
     target_name: &str,
     spec: &CCompileSpec<'_>,
@@ -375,10 +624,7 @@ pub(super) fn compile_c_file_cached_direct_for_target(
         stat_cache,
         ctx.cocoapods_state_digest,
     )?;
-    let cas_obj = cache_dir.join("clang").join(format!("{key}.o"));
-    if cas_hit_file(&cas_obj) {
-        counters.hit();
-        counters.record_diagnostics(&read_cached_sidecar_diagnostics(&cas_obj));
+    let record_bd = |outcome: ActionCacheOutcome| {
         record_clang_action_breakdown(
             ClangBreakdownRecordContext {
                 target_name,
@@ -389,142 +635,37 @@ pub(super) fn compile_c_file_cached_direct_for_target(
                 flags,
                 hdr_fingerprint,
                 key: Some(&key),
-                outcome: ActionCacheOutcome::Hit,
+                outcome,
                 precomputed_roots: None,
             },
             ctx,
             tc_domain,
         );
-        return Ok(cas_obj);
-    }
-    if let Some(gdir) = global_cache_dir {
-        let g_obj = gdir.join("clang").join(format!("{key}.o"));
-        if g_obj.is_file() {
-            counters.hit();
-            counters.record_global_use("clang", &format!("{key}.o"));
-            let g_diag = cached_diag_sidecar_path(&g_obj);
-            if g_diag.is_file() {
-                let _ = atomic_commit_file_to_cas(
-                    &g_diag,
-                    &cached_diag_sidecar_path(&cas_obj),
-                    PublishMeta::default(),
-                );
-            }
-            let _ = replicate_file_to_cas(&g_obj, &cas_obj);
-            let resolved = if cas_hit_file(&cas_obj) {
-                cas_obj
-            } else {
-                g_obj
-            };
-            counters.record_diagnostics(&read_cached_sidecar_diagnostics(&resolved));
-            record_clang_action_breakdown(
-                ClangBreakdownRecordContext {
-                    target_name,
-                    src,
-                    source_root,
-                    repo_root: None,
-                    work_root,
-                    flags,
-                    hdr_fingerprint,
-                    key: Some(&key),
-                    outcome: ActionCacheOutcome::Hit,
-                    precomputed_roots: None,
-                },
-                ctx,
-                tc_domain,
-            );
-            return Ok(resolved);
-        }
+    };
+    if let Some(hit) = lookup_clang_cas_hit(cache_dir, global_cache_dir, &key, counters) {
+        counters.hit();
+        record_bd(ActionCacheOutcome::Hit);
+        return Ok(hit);
     }
     let unit_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("unit");
     counters.miss_clang(format!("Clang/ObjC '{unit_name}'"));
-    record_clang_action_breakdown(
-        ClangBreakdownRecordContext {
-            target_name,
-            src,
-            source_root,
-            repo_root: None,
-            work_root,
-            flags,
-            hdr_fingerprint,
-            key: Some(&key),
-            outcome: ActionCacheOutcome::Miss,
-            precomputed_roots: None,
-        },
-        ctx,
-        tc_domain,
-    );
+    record_bd(ActionCacheOutcome::Miss);
     if use_perfile_dep {
         counters.perfile_o_misses.fetch_add(1, Ordering::Relaxed);
     }
-    let tmp = unique_cache_tmp_path(&cache_dir.join("clang"), &key, "o");
-    let tmp_dep = unique_cache_tmp_path(&cache_dir.join("clang"), &key, "d");
-    if let Some(parent) = tmp.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let args = build_clang_single_file_argv_pure(
-        src,
-        &tmp,
-        use_perfile_dep.then_some(tmp_dep.as_path()),
-        flags,
-        unhashed_flags,
-        ctx.index_store_path,
-        is_c_depfile_eligible_source(src),
-    );
-    let t_compile = Instant::now();
-    let tool_out =
-        match run_direct_tool_ctx_capture(&tc.clang_bin, &args, Some(source_root), ctx, "clang -c")
-        {
-            Ok(out) => out,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                let _ = fs::remove_file(&tmp_dep);
-                return Err(err);
-            }
-        };
-    let produced = PublishMeta::measured(t_compile.elapsed().as_millis() as u64, 1);
-    let diags = parse_direct_compiler_warnings(&tool_out, source_root, Some(source_root));
-    if !diags.is_empty() {
-        counters.record_diagnostics(&diags);
-        write_cached_sidecar_diagnostics(&tmp, &diags);
-    }
-    if let (Some(base_k), Some(norm)) = (&perfile_base_key, &normalizer) {
-        let _ = record_c_perfile_cas(
-            base_k,
-            &tmp_dep,
-            &tmp,
-            Some(source_root),
-            norm.as_ref(),
-            cache_dir,
-            global_cache_dir,
-            ctx.stat_cache,
-            produced,
-        );
-    }
-    let _ = fs::remove_file(&tmp_dep);
-    let tmp_diag = cached_diag_sidecar_path(&tmp);
-    if tmp_diag.is_file() {
-        let _ = atomic_commit_file_to_cas(
-            &tmp_diag,
-            &cached_diag_sidecar_path(&cas_obj),
-            PublishMeta::default(),
-        );
-    }
-    atomic_commit_file_to_cas(&tmp, &cas_obj, produced)?;
-    if let Some(gdir) = global_cache_dir {
-        let g_obj = gdir.join("clang").join(format!("{key}.o"));
-        if tmp_diag.is_file() {
-            let _ = atomic_commit_file_to_cas(
-                &tmp_diag,
-                &cached_diag_sidecar_path(&g_obj),
-                PublishMeta::default(),
-            );
-        }
-        let _ = atomic_commit_file_to_cas(&tmp, &g_obj, produced);
-    }
-    let _ = fs::remove_file(&tmp_diag);
-    let _ = fs::remove_file(&tmp);
-    Ok(cas_obj)
+    compile_single_clang_miss_to_cas(
+        &SingleClangMissSpec {
+            src,
+            key: &key,
+            source_root,
+            diag_root: source_root,
+            flags,
+            unhashed_flags,
+            perfile_base_key: perfile_base_key.as_deref(),
+            normalizer: normalizer.as_deref(),
+        },
+        ctx,
+    )
 }
 
 pub(super) fn clang_flags_all_include_dirs_absolute(flags: &[String]) -> bool {
@@ -549,6 +690,40 @@ pub(super) fn clang_flags_all_include_dirs_absolute(flags: &[String]) -> bool {
         i += 1;
     }
     true
+}
+
+fn lookup_clang_cas_hit(
+    cache_dir: &Path,
+    global_cache_dir: Option<&Path>,
+    key: &str,
+    counters: &super::CasCounters,
+) -> Option<PathBuf> {
+    let cas_obj = cache_dir.join("clang").join(format!("{key}.o"));
+    if cas_hit_file(&cas_obj) {
+        counters.record_diagnostics(&read_cached_sidecar_diagnostics(&cas_obj));
+        return Some(cas_obj);
+    }
+    let g_obj = global_cache_dir?.join("clang").join(format!("{key}.o"));
+    if !g_obj.is_file() {
+        return None;
+    }
+    counters.record_global_use("clang", &format!("{key}.o"));
+    let g_diag = cached_diag_sidecar_path(&g_obj);
+    if g_diag.is_file() {
+        let _ = atomic_commit_file_to_cas(
+            &g_diag,
+            &cached_diag_sidecar_path(&cas_obj),
+            PublishMeta::default(),
+        );
+    }
+    let _ = replicate_file_to_cas(&g_obj, &cas_obj);
+    let resolved = if cas_hit_file(&cas_obj) {
+        cas_obj
+    } else {
+        g_obj
+    };
+    counters.record_diagnostics(&read_cached_sidecar_diagnostics(&resolved));
+    Some(resolved)
 }
 
 pub(super) struct BatchedClangSpec<'a> {
@@ -664,34 +839,8 @@ pub(super) fn compile_c_files_batched_direct(
                 Some(stat_cache),
                 ctx.cocoapods_state_digest,
             )?;
-            let cas_obj = cache_dir.join("clang").join(format!("{key}.o"));
-            if cas_hit_file(&cas_obj) {
-                counters.record_diagnostics(&read_cached_sidecar_diagnostics(&cas_obj));
-                return Ok((src.clone(), flags.clone(), key, pf_base, Some(cas_obj)));
-            }
-            if let Some(gdir) = global_cache_dir {
-                let g_obj = gdir.join("clang").join(format!("{key}.o"));
-                if g_obj.is_file() {
-                    counters.record_global_use("clang", &format!("{key}.o"));
-                    let g_diag = cached_diag_sidecar_path(&g_obj);
-                    if g_diag.is_file() {
-                        let _ = atomic_commit_file_to_cas(
-                            &g_diag,
-                            &cached_diag_sidecar_path(&cas_obj),
-                            PublishMeta::default(),
-                        );
-                    }
-                    let _ = replicate_file_to_cas(&g_obj, &cas_obj);
-                    let resolved = if cas_hit_file(&cas_obj) {
-                        cas_obj
-                    } else {
-                        g_obj
-                    };
-                    counters.record_diagnostics(&read_cached_sidecar_diagnostics(&resolved));
-                    return Ok((src.clone(), flags.clone(), key, pf_base, Some(resolved)));
-                }
-            }
-            Ok((src.clone(), flags.clone(), key, pf_base, None))
+            let hit = lookup_clang_cas_hit(cache_dir, global_cache_dir, &key, counters);
+            Ok((src.clone(), flags.clone(), key, pf_base, hit))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -805,7 +954,6 @@ pub(super) fn compile_c_files_batched_direct(
             let res_ref = &results;
             let fail_ref = &c_failed;
             let batches_ref = &batches;
-            let clang_dir_ref = &clang_cas_dir;
             let norm_ref = &normalizer;
             s.spawn(move || loop {
                 if fail_ref.load(Ordering::Acquire) {
@@ -817,223 +965,30 @@ pub(super) fn compile_c_files_batched_direct(
                 }
                 let (flags, files) = &batches_ref[idx];
                 let _permit = budget.acquire_c_slot();
-                let batch_res = (|| -> Result<Vec<PathBuf>> {
-                    if files.len() == 1 {
-                        let (src, key, _, pf_base) = &files[0];
-                        let unit_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("unit");
-                        counters.miss_clang(format!("Clang/ObjC '{unit_name}'"));
-                        if pf_base.is_some() {
-                            counters.perfile_o_misses.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let cas_obj = clang_dir_ref.join(format!("{key}.o"));
-                        let tmp = unique_cache_tmp_path(clang_dir_ref, key, "o");
-                        let tmp_dep = unique_cache_tmp_path(clang_dir_ref, key, "d");
-                        let args = build_clang_single_file_argv_pure(
+                let batch_res = if files.len() == 1 {
+                    let (src, key, _, pf_base) = &files[0];
+                    let unit_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("unit");
+                    counters.miss_clang(format!("Clang/ObjC '{unit_name}'"));
+                    if pf_base.is_some() {
+                        counters.perfile_o_misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    compile_single_clang_miss_to_cas(
+                        &SingleClangMissSpec {
                             src,
-                            &tmp,
-                            pf_base.is_some().then_some(tmp_dep.as_path()),
+                            key,
+                            source_root,
+                            diag_root: repo_root.unwrap_or(source_root),
                             flags,
                             unhashed_flags,
-                            ctx.index_store_path,
-                            is_c_depfile_eligible_source(src),
-                        );
-                        let t_compile = Instant::now();
-                        let tool_out = match run_direct_tool_ctx_capture(
-                            &tc.clang_bin,
-                            &args,
-                            Some(source_root),
-                            ctx,
-                            "clang -c",
-                        ) {
-                            Ok(out) => out,
-                            Err(err) => {
-                                let _ = fs::remove_file(&tmp);
-                                let _ = fs::remove_file(&tmp_dep);
-                                return Err(err);
-                            }
-                        };
-                        let produced =
-                            PublishMeta::measured(t_compile.elapsed().as_millis() as u64, 1);
-                        let diags = parse_direct_compiler_warnings(
-                            &tool_out,
-                            repo_root.unwrap_or(source_root),
-                            Some(source_root),
-                        );
-                        if !diags.is_empty() {
-                            counters.record_diagnostics(&diags);
-                            write_cached_sidecar_diagnostics(&tmp, &diags);
-                        }
-                        if let Some(bk) = pf_base {
-                            let _ = record_c_perfile_cas(
-                                bk,
-                                &tmp_dep,
-                                &tmp,
-                                Some(source_root),
-                                norm_ref,
-                                cache_dir,
-                                global_cache_dir,
-                                stat_cache,
-                                produced,
-                            );
-                        }
-                        let _ = fs::remove_file(&tmp_dep);
-                        let tmp_diag = cached_diag_sidecar_path(&tmp);
-                        if tmp_diag.is_file() {
-                            let _ = atomic_commit_file_to_cas(
-                                &tmp_diag,
-                                &cached_diag_sidecar_path(&cas_obj),
-                                PublishMeta::default(),
-                            );
-                        }
-                        atomic_commit_file_to_cas(&tmp, &cas_obj, produced)?;
-                        if let Some(gdir) = global_cache_dir {
-                            let g_obj = gdir.join("clang").join(format!("{key}.o"));
-                            if tmp_diag.is_file() {
-                                let _ = atomic_commit_file_to_cas(
-                                    &tmp_diag,
-                                    &cached_diag_sidecar_path(&g_obj),
-                                    PublishMeta::default(),
-                                );
-                            }
-                            let _ = atomic_commit_file_to_cas(&tmp, &g_obj, produced);
-                        }
-                        let _ = fs::remove_file(&tmp_diag);
-                        let _ = fs::remove_file(&tmp);
-                        return Ok(vec![cas_obj]);
-                    }
-                    let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let batch_dir =
-                        clang_dir_ref.join(format!(".batch-{}-{seq}", std::process::id()));
-                    fs::create_dir_all(&batch_dir)?;
-                    let emit_md = files.iter().all(|(_, _, _, pb)| pb.is_some());
-                    let mut args = vec!["-c".to_string()];
-                    if emit_md {
-                        args.push("-MD".into());
-                    }
-                    args.extend(flags.iter().cloned());
-                    args.extend(unhashed_flags.iter().cloned());
-                    if files
-                        .iter()
-                        .all(|(src, _, _, _)| is_c_depfile_eligible_source(src))
-                        && let Some(isp) = ctx.index_store_path
-                        && !args.iter().any(|a| a == "-index-store-path")
-                    {
-                        args.push("-index-store-path".into());
-                        args.push(isp.display().to_string());
-                    }
-                    for (src, _, _, _) in files {
-                        args.push(src.display().to_string());
-                    }
-                    for (src, _, _, pb) in files {
-                        let unit_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("unit");
-                        counters.miss_clang(format!("Clang/ObjC '{unit_name}'"));
-                        if pb.is_some() {
-                            counters.perfile_o_misses.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    let t_compile = Instant::now();
-                    let batch_out = match run_direct_tool_ctx_capture(
-                        &tc.clang_bin,
-                        &args,
-                        Some(&batch_dir),
+                            perfile_base_key: pf_base.as_deref(),
+                            normalizer: Some(norm_ref),
+                        },
                         ctx,
-                        "clang -c (batch)",
-                    ) {
-                        Ok(out) => out,
-                        Err(err) => {
-                            let _ = fs::remove_dir_all(&batch_dir);
-                            return Err(err);
-                        }
-                    };
-                    // One clang process compiled the whole batch: its wall time is shared by the
-                    // files it produced, and the reader divides it.
-                    let produced =
-                        PublishMeta::measured(t_compile.elapsed().as_millis() as u64, files.len());
-                    let diag_root = repo_root.unwrap_or(source_root);
-                    let batch_diags =
-                        parse_direct_compiler_warnings(&batch_out, diag_root, Some(&batch_dir));
-                    if !batch_diags.is_empty() {
-                        counters.record_diagnostics(&batch_diags);
-                    }
-                    let mut matched_any = vec![false; batch_diags.len()];
-                    let per_file_diags: Vec<Vec<xcloom_core::diagnostics::CompilerDiagnostic>> =
-                        files
-                            .iter()
-                            .map(|(src, _, _, _)| {
-                                if batch_diags.is_empty() {
-                                    return Vec::new();
-                                }
-                                let rel_root = display_rel(src, diag_root);
-                                let rel_pkg = display_rel(src, source_root);
-                                let mut out = Vec::new();
-                                for (di, d) in batch_diags.iter().enumerate() {
-                                    if diagnostic_matches_source_rel(d, &rel_root)
-                                        || diagnostic_matches_source_rel(d, &rel_pkg)
-                                    {
-                                        matched_any[di] = true;
-                                        out.push(d.clone());
-                                    }
-                                }
-                                out
-                            })
-                            .collect();
-                    let unmatched_diags: Vec<xcloom_core::diagnostics::CompilerDiagnostic> =
-                        batch_diags
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, d)| (!matched_any[i]).then_some(d.clone()))
-                            .collect();
-                    let mut out_objs = Vec::with_capacity(files.len());
-                    for (file_idx, (_, key, stem, pf_base)) in files.iter().enumerate() {
-                        let emitted = batch_dir.join(format!("{stem}.o"));
-                        let emitted_d = batch_dir.join(format!("{stem}.d"));
-                        let mut file_diags = per_file_diags[file_idx].clone();
-                        if file_idx == 0 && !unmatched_diags.is_empty() {
-                            file_diags.extend(unmatched_diags.iter().cloned());
-                            dedup_compiler_diagnostics(&mut file_diags);
-                        }
-                        if !file_diags.is_empty() {
-                            write_cached_sidecar_diagnostics(&emitted, &file_diags);
-                        }
-                        if emit_md && let Some(bk) = pf_base {
-                            let _ = record_c_perfile_cas(
-                                bk,
-                                &emitted_d,
-                                &emitted,
-                                Some(&batch_dir),
-                                norm_ref,
-                                cache_dir,
-                                global_cache_dir,
-                                stat_cache,
-                                produced,
-                            );
-                        }
-                        let cas_obj = clang_dir_ref.join(format!("{key}.o"));
-                        let emitted_diag = cached_diag_sidecar_path(&emitted);
-                        if emitted_diag.is_file() {
-                            let _ = atomic_commit_file_to_cas(
-                                &emitted_diag,
-                                &cached_diag_sidecar_path(&cas_obj),
-                                PublishMeta::default(),
-                            );
-                        }
-                        atomic_commit_file_to_cas(&emitted, &cas_obj, produced)?;
-                        if let Some(gdir) = global_cache_dir {
-                            let g_obj = gdir.join("clang").join(format!("{key}.o"));
-                            if emitted_diag.is_file() {
-                                let _ = atomic_commit_file_to_cas(
-                                    &emitted_diag,
-                                    &cached_diag_sidecar_path(&g_obj),
-                                    PublishMeta::default(),
-                                );
-                            }
-                            let _ = atomic_commit_file_to_cas(&emitted, &g_obj, produced);
-                        }
-                        out_objs.push(cas_obj);
-                    }
-                    let _ = fs::remove_dir_all(&batch_dir);
-                    Ok(out_objs)
-                })();
+                    )
+                    .map(|p| vec![p])
+                } else {
+                    compile_clang_multi_file_batch(spec, flags, files, norm_ref, ctx)
+                };
                 drop(_permit);
                 if batch_res.is_err() {
                     fail_ref.store(true, Ordering::Release);

@@ -2,10 +2,8 @@
 //! semantics, and incremental `XCLRP1` patch bundle construction for Direct Engine projects.
 
 use super::super::action_plan::SwiftSourceReader;
-use super::super::{
-    resolve_target_devices, DirectHotIndex, DirectHotTargetEntry, HotTargetKind,
-    MacosDirectToolchain,
-};
+use super::super::hot::{DirectHotIndex, DirectHotTargetEntry, HotTargetKind};
+use super::super::toolchain::{resolve_target_devices, MacosDirectToolchain};
 use super::{
     build_incremental_resource_patch_for_direct_target, DirectIncrementalResourcePatchOptions,
 };

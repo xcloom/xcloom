@@ -1,3 +1,10 @@
+//! Content-addressed storage for build outputs, action cache entries, and CAS bundles.
+//!
+//! Owns local disk CAS layout, digest-addressed blobs, action metadata, and optional
+//! remote CAS transport helpers.
+//! Does not own compiler scheduling or Xcode project parsing.
+//! Depends on `xcloom-core`.
+
 pub mod app_tree;
 pub mod codec;
 pub mod direct_batch;

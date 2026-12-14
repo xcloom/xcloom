@@ -12,7 +12,7 @@ mod actool_resources_tests;
 mod actool_settings;
 mod app_build;
 mod app_bundle;
-mod appintents;
+pub(crate) mod appintents;
 mod bundle;
 #[cfg(test)]
 mod cas_relocation_tests;
@@ -45,6 +45,7 @@ mod non_app;
 mod objc_fw;
 pub mod parity_inspect;
 mod pbx_cache;
+mod pbx_compile;
 mod pcm_seed;
 mod perfile_cas;
 mod phase_timing;
@@ -58,6 +59,7 @@ mod setting_registry;
 mod signing;
 pub mod source_transform;
 mod spm_build;
+pub(crate) use spm_build::simulator_test_framework;
 mod spm_pkg_build;
 mod spm_target;
 mod spm_tests_build;
@@ -82,7 +84,6 @@ pub(crate) mod two_layer;
 mod two_layer_tests;
 pub mod variant;
 mod watch;
-mod xctest_run;
 
 pub use action_plan::{
     ActionCacheOutcome, ActionKeyBreakdown, ActionKind, FileExistenceFact, SwiftSourceInput,
@@ -109,7 +110,6 @@ pub use parity_inspect::{
     DirectParityInspectReport, DirectParityInspectRequest, SettingOwnershipBucket,
     SettingOwnershipCounts, SettingOwnershipEntry, XcspecOptionTypeInfo,
 };
-pub(crate) use pcm_seed::resolve_build_module_cache_dir;
 pub use pcm_seed::{
     bake_prebaked_sdk_pcm_cache, canonicalize_module_cache_path, resolve_prebaked_pcm_root,
     resolve_shared_module_cache_dir, resolve_shared_module_cache_dir_with_override,
@@ -129,10 +129,6 @@ pub use preflight::{
     DirectInvalidInputKind, DirectTestFilterSpec,
 };
 pub use receipt::ReceiptSkipReason;
-use resource_hot::{
-    apply_pbx_resource_hot_routing, is_pbx_test_product_type,
-    resource_hot_disabled_from_process_env,
-};
 pub use resource_hot::{
     apply_target_resource_hot_routing, build_incremental_resource_patch_for_direct_target,
     materialize_routed_generated_asset_symbols, module_resource_shim_supported_for_target,
@@ -163,6 +159,7 @@ pub use tests_build::{
     build_macos_direct_tests, direct_no_cache_env_enabled, BuiltDirectTestBundle,
     MacosDirectTestBuildOptions, MacosDirectTestBuildResult, XCLOOM_DIRECT_NO_CACHE_ENV,
 };
+#[cfg(test)]
 pub(crate) use toolchain::apply_extra_build_settings_to_targets;
 pub use toolchain::SDK_DEFAULT_DEPLOYMENT_TARGET_WARNING;
 pub use toolchain::{
@@ -178,13 +175,10 @@ pub use variant::{
     BuildVariant, BuildVariantId, DevLayout, SourceTransformKind, CANONICAL_DISCOVERY_VARIANTS,
     TRANSFORM_PIPELINE_VERSION, VFSOVERLAY_CACHE_KEY_SENTINEL, XCLOOM_VFS_OVERLAYS_DIR_NAME,
 };
-pub use xctest_run::{run_direct_macos_xctest, DirectXctestRunResult};
 
-use toolchain::probe_macos_direct_toolchain_for_target;
 pub(crate) use toolchain::{
     append_xcode_swift_concurrency_flags, default_arch_for_platform,
-    normalize_xcode_swift_language_mode, resolve_clang_opt_flag, resolve_swift_opt_flag,
-    target_uses_cxx_interop,
+    normalize_xcode_swift_language_mode, target_uses_cxx_interop,
 };
 
 /// Strictly parse an OS version string (`"17"`, `"17.6"`, `"10.14.4"`) into `(major, minor, patch)`.
@@ -208,80 +202,15 @@ pub(super) fn parse_os_version_strict(raw: &str) -> Option<(u32, u32, u32)> {
     Some((nums[0], nums[1], nums[2]))
 }
 
-// Internal cross-submodule re-exports so sibling modules share cohesive helpers via `use super::*;`
-use action_plan::*;
-use appintents::*;
-use bundle::*;
-use clang_compile::*;
-use cocoapods::*;
-use core_budget::*;
-use explicit_modules::*;
-use extra_compilers::*;
-use host_macros::*;
-use hot::{
-    build_hot_target_entry, persist_app_hot_index, DirectHotTargetBuildSpec, PersistAppHotIndexSpec,
-};
 #[cfg(feature = "oracle-tests")]
 pub use hybrid_delegate::oracle_build_xcodebuild_delegate_args;
-use hybrid_delegate::*;
-use keys::{
-    atomic_commit_dir_to_cas, atomic_commit_dir_to_cas_excluding, atomic_commit_file_to_cas,
-    cas_hit_dir, cas_hit_file, cas_valid_dir, cas_valid_file, collect_dir_files_sorted,
-    compute_actool_cache_key_for_inputs, compute_link_cache_key_with_stat_cache,
-    compute_swift_target_cache_key_fast, drop_stale_search_args, fingerprint_xcframework_slice,
-    hash_bytes_hex, hash_file_len_prefixed, hash_modulemap_normalized,
-    hash_swiftmodule_dir_stat_cached, materialize_cas_output, replicate_file_to_cas,
-    ActoolKeyInputs, CasCounters, LinkKeyInput, LinkKeyInputs, SwiftKeyInputs, SWIFT_2PASS_BUCKET,
-    SWIFT_2PASS_COMMIT_EXCLUDES,
-};
-#[cfg(test)]
-use keys::{
-    compute_actool_cache_key_with_backend_and_stat_cache, compute_actool_cache_key_with_symbols,
-    compute_link_cache_key_with_precomputed,
-};
-use link::*;
-use non_app::*;
 #[cfg(feature = "oracle-tests")]
 pub use objc_fw::oracle_build_c_source_compile_args;
-use objc_fw::*;
-use pbx_cache::*;
-use pcm_seed::*;
-use perfile_cas::*;
-use preflight::filter_direct_plan_unsupported_inputs;
-#[cfg(test)]
-use preflight::{load_or_parse_xcodeproj_cached, load_or_parse_xcworkspace_cached};
-use receipt::*;
 #[cfg(feature = "oracle-tests")]
 pub use resources::oracle_build_actool_compile_args;
-use resources::*;
-use signing::*;
-use source_transform::*;
-use spm_build::*;
-use spm_target::*;
-use swift_abi::*;
-use swift_batch::*;
-use swift_compile::*;
-#[cfg(all(test, feature = "oracle-tests"))]
-use toolchain::frontend_sdk_canon_args;
-#[cfg(test)]
-use toolchain::{append_dedup_plugin_args, resolve_linker_opt_flag, resolve_llvm_lto_mode};
-use toolchain::{
-    cached_diag_sidecar_path, clang_unhashed_debug_prefix_flags, dedup_compiler_diagnostics,
-    diagnostic_matches_source_rel, discover_macos_direct_frontend_plugin_args, effective_jobs,
-    macos_direct_target_arch, parse_direct_compiler_warnings, perf_core_jobs,
-    read_cached_sidecar_diagnostics, resolve_direct_macos_sandbox_and_policy,
-    resolve_effective_developer_dir, resolve_effective_link_lto_mode,
-    resolve_local_index_store_path, resolve_swift_lto_mode, resolve_target_devices,
-    resolve_target_min_os, run_direct_tool_ctx, run_direct_tool_ctx_capture,
-    run_direct_tool_with_sandbox, run_direct_tool_with_sandbox_capture,
-    sdk_default_deployment_target_note, set_path_mtime, spawn_cold_sdk_pcm_prewarm,
-    target_application_extension_api_only, target_supports_platform, test_framework_search_dirs,
-    testing_swift_flags, validate_direct_flags_with_policy, wait_pcm_ready,
-    write_cached_sidecar_diagnostics, LlvmLtoMode, SpmBuildTuning, NEXT_STAGE_SEQ,
-};
-use variant::*;
-use watch::*;
-use xcloom_core::cas_entry::PublishMeta;
+
+use core_budget::CoreBudget;
+use keys::CasCounters;
 
 use crate::flag_policy::FlagPathPolicy;
 use crate::sandbox::CommandSandbox;

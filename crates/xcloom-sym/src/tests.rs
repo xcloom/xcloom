@@ -1,8 +1,13 @@
 use super::*;
+use crate::dwarf::{clean_dwarf_name, join_dwarf_dir, macho_dwarf_section_name};
+use gimli::SectionId;
 use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
 
 /// `fuzz/regressions/dsym/timeout-dwarf-segment-nsects-u32max`: a `__DWARF` segment claiming
-/// 2^32 - 1 sections must be rejected before any per-section loop (and allocation) runs.
+/// 2^32 - 1 sections (or an inconsistent `sizeofcmds` table) must be rejected before any
+/// per-section loop (and allocation) runs.
 #[test]
 fn fuzz_regression_dsym_nsects_u32max_fails_cleanly() {
     let data = include_bytes!("../../../fuzz/regressions/dsym/timeout-dwarf-segment-nsects-u32max");
@@ -13,8 +18,29 @@ fn fuzz_regression_dsym_nsects_u32max_fails_cleanly() {
         panic!("a __DWARF segment with an impossible nsects must not load");
     };
     let err = format!("{err:#}");
-    assert!(err.contains("nsects"), "{err}");
+    assert!(
+        err.contains("nsects") || err.contains("load command"),
+        "{err}"
+    );
     assert!(DsymIndex::load(&p).is_err());
+
+    // Also verify the `checked_segment_nsects` guard directly on a well-formed `sizeofcmds` header.
+    let mut valid_hdr = vec![0u8; 32 + 72];
+    valid_hdr[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+    valid_hdr[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    valid_hdr[16..20].copy_from_slice(&1u32.to_le_bytes());
+    valid_hdr[20..24].copy_from_slice(&72u32.to_le_bytes());
+    valid_hdr[32..36].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    valid_hdr[36..40].copy_from_slice(&72u32.to_le_bytes());
+    valid_hdr[40..47].copy_from_slice(b"__DWARF");
+    valid_hdr[96..100].copy_from_slice(&u32::MAX.to_le_bytes());
+    let p2 = td.path().join("dsym_valid_hdr.dwarf");
+    std::fs::write(&p2, &valid_hdr).unwrap();
+    let Err(err2) = LoadedDsymSlice::load_from_macho_file(&p2) else {
+        panic!("valid_hdr with impossible nsects must fail");
+    };
+    let err2 = format!("{err2:#}");
+    assert!(err2.contains("nsects"), "{err2}");
 }
 
 fn pad16(s: &str) -> [u8; 16] {
@@ -1982,6 +2008,8 @@ fn symtab_lookup_past_section_end_reports_unknown_instead_of_previous_symbol() {
 #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
 mod apple_atos_differential {
     use super::super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::OnceLock;
 

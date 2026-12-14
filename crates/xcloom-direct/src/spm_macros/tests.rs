@@ -1,5 +1,7 @@
 use super::*;
 use proptest::prelude::*;
+use std::fs;
+use std::path::Path;
 
 fn fast_proptest_config() -> ProptestConfig {
     ProptestConfig {

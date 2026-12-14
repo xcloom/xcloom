@@ -320,6 +320,12 @@ fn structural_issues(
     let Some(kind) = ProductKind::from_identifier(&target.product_type) else {
         return Vec::new();
     };
+    if super::signing::target_embeds_simulator_entitlements(target, platform)
+        && (target.code_sign_entitlements.is_some() || target.inline_entitlements.is_some())
+        && let Err(issue) = super::signing::simulator_explicit_entitlements(target)
+    {
+        return vec![("simulator-signature-entitlement", issue.to_owned())];
+    }
     let eff_plat = effective_target_platform(target, platform);
     if kind == WatchKit2Extension || (kind == Bundle && eff_plat == WatchOs) {
         return vec![(

@@ -8,20 +8,17 @@
 use super::eligibility::{
     effective_target_platform, own_value, unmodeled_settings_for_platform, EligibilityContext,
 };
+use super::hybrid_delegate::plan_hybrid_delegation;
+use super::pbx_compile::{
+    load_direct_pbx_project, resolve_trusted_container_confine_root, DirectProjectLoadSpec,
+};
 use super::preflight::{
-    filter_direct_plan_unsupported_inputs, load_or_parse_xcodeproj_cached_confined,
-    load_or_parse_xcworkspace_cached_confined, preflight_direct_macos_eligibility_with_cache,
-    resolve_preflight_project_candidate, resolve_trusted_project_confine_root, DirectAutoPreflight,
-    DirectInvalidInputKind,
+    filter_direct_plan_unsupported_inputs, preflight_direct_macos_eligibility_with_cache,
+    resolve_preflight_project_candidate, DirectAutoPreflight, DirectInvalidInputKind,
 };
 use super::setting_registry::{self, Handling, Owner};
-use super::{
-    plan_hybrid_delegation, probe_macos_direct_toolchain_with_cache, target_supports_platform,
-};
-use crate::pbxproj_build::{
-    detect_project_kind, parse_xcodeproj_with_subprojects_graph,
-    parse_xcworkspace_project_for_platform, LinuxProjectKind, PbxProject, ResolvedPbxTarget,
-};
+use super::toolchain::{probe_macos_direct_toolchain_with_cache, target_supports_platform};
+use crate::pbxproj_build::{detect_project_kind, LinuxProjectKind, ResolvedPbxTarget};
 use crate::product_spec::live::{active_certified_rules, check_active_xcode, ActiveXcodeSpecs};
 use crate::product_spec::tool_options::TOOL_OPTIONS;
 use crate::product_spec::xcspec::SpecValue;
@@ -30,16 +27,11 @@ use crate::unsupported::{
     structured_fallback_from_direct, structured_fallback_from_unsupported,
     structured_fallbacks_from_reason, StructuredFallback,
 };
-use crate::xcodegen::{
-    parse_xcodegen_file, xcodegen_resolve_scheme_target_hint, xcodegen_scheme_unsupported_inputs,
-};
-use crate::xcscheme::{
-    resolve_scheme_blueprint_name, scheme_file_unsupported_inputs, xcodeproj_scheme_file, SchemeUse,
-};
+use crate::xcodegen::xcodegen_scheme_unsupported_inputs;
+use crate::xcscheme::{scheme_file_unsupported_inputs, SchemeUse};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use xcloom_core::config::{ApplePlatform, XCLoomRepoConfig};
 
@@ -361,140 +353,66 @@ pub fn inspect_direct_parity_preflight(
         return Ok(report);
     }
 
-    let parsed_container = match resolved_kind {
-        LinuxProjectKind::XcWorkspace => {
-            let scheme_opt = (!req.scheme.trim().is_empty()).then(|| req.scheme.trim());
-            let ws_real =
-                fs::canonicalize(&resolved_path).unwrap_or_else(|_| resolved_path.clone());
-            let confine_canon = resolve_trusted_project_confine_root(
-                req.repo_real,
-                &ws_real,
-                req.vcfg,
-                req.untrusted_pr,
-            );
-            let parsed = if let (Some((ref sdk_ver, ref eff, cdir)), Some(stat_cache)) =
-                (cached_parse_params.take(), loaded_stat_cache.as_ref())
-            {
-                load_or_parse_xcworkspace_cached_confined(
-                    &ws_real,
-                    Some(&confine_canon),
-                    scheme_opt,
-                    req.configuration,
-                    req.platform,
-                    sdk_ver,
-                    eff,
-                    cdir,
-                    stat_cache,
-                )
+    let parsed_container = if matches!(
+        resolved_kind,
+        LinuxProjectKind::XcWorkspace | LinuxProjectKind::XcodeProj | LinuxProjectKind::XcodeGen
+    ) {
+        let confine_canon = resolve_trusted_container_confine_root(
+            resolved_kind,
+            &resolved_path,
+            req.repo_real,
+            req.vcfg,
+            req.untrusted_pr,
+        );
+        let empty_settings = BTreeMap::new();
+        let cached = cached_parse_params.take();
+        let (sdk_version, extra_build_settings, cache) =
+            if let (Some((sdk_ver, eff, cdir)), Some(sc)) = (&cached, loaded_stat_cache.as_ref()) {
+                (sdk_ver.as_str(), eff, Some((*cdir, sc)))
             } else {
-                parse_xcworkspace_project_for_platform(
-                    &ws_real,
-                    Some(&confine_canon),
-                    scheme_opt,
-                    req.configuration,
-                    req.platform,
-                    Some("26.0"),
-                )
-            };
-            parsed.ok().map(|ws| {
                 (
-                    ws.merged_project,
-                    ws.effective_target_hint,
-                    ws.scheme_file,
-                    Some(confine_canon),
-                )
-            })
-        }
-        LinuxProjectKind::XcodeProj => {
-            let xcodeproj_dir =
-                if resolved_path.file_name().and_then(|s| s.to_str()) == Some("project.pbxproj") {
-                    resolved_path
-                        .parent()
-                        .unwrap_or(&resolved_path)
-                        .to_path_buf()
-                } else {
-                    resolved_path.clone()
-                };
-            let confine_canon = resolve_trusted_project_confine_root(
-                req.repo_real,
-                &xcodeproj_dir,
-                req.vcfg,
-                req.untrusted_pr,
-            );
-            let parsed = if let (Some((ref sdk_ver, ref eff, cdir)), Some(stat_cache)) =
-                (cached_parse_params.take(), loaded_stat_cache.as_ref())
-            {
-                parse_xcodeproj_with_subprojects_graph(
-                    &resolved_path,
-                    Some(&confine_canon),
-                    |xp_dir, confine| {
-                        load_or_parse_xcodeproj_cached_confined(
-                            xp_dir,
-                            req.configuration,
-                            req.platform,
-                            sdk_ver,
-                            eff,
-                            cdir,
-                            stat_cache,
-                            Some(confine),
-                        )
-                    },
-                )
-            } else {
-                parse_xcodeproj_with_subprojects_graph(
-                    &resolved_path,
-                    Some(&confine_canon),
-                    |xp_dir, confine| {
-                        PbxProject::parse_xcodeproj_for_platform_confined(
-                            xp_dir,
-                            req.configuration,
-                            req.platform,
-                            Some("26.0"),
-                            req.extra_build_settings,
-                            confine,
-                        )
-                    },
-                )
-            };
-            parsed.ok().map(|proj| {
-                let hint = (!req.scheme.trim().is_empty()).then(|| {
-                    let s = req.scheme.trim();
-                    if proj
-                        .targets
-                        .iter()
-                        .any(|t| !t.is_aggregate() && (t.name == s || t.product_name == s))
-                    {
-                        s.to_string()
+                    "26.0",
+                    if resolved_kind == LinuxProjectKind::XcodeProj {
+                        req.extra_build_settings
                     } else {
-                        resolve_scheme_blueprint_name(&xcodeproj_dir, s, Some(&confine_canon))
-                            .unwrap_or_else(|| s.to_string())
-                    }
-                });
-                (
-                    proj,
-                    hint,
-                    xcodeproj_scheme_file(&xcodeproj_dir, req.scheme),
-                    Some(confine_canon),
+                        &empty_settings
+                    },
+                    None,
                 )
-            })
-        }
-        LinuxProjectKind::XcodeGen => {
-            parse_xcodegen_file(&resolved_path, req.configuration, Some("26.0"))
-                .ok()
-                .map(|proj| {
-                    let hint = xcodegen_resolve_scheme_target_hint(
-                        &resolved_path,
-                        &proj.source_root,
-                        req.scheme,
-                        &proj,
-                    )
-                    .or_else(|| {
-                        (!req.scheme.trim().is_empty()).then(|| req.scheme.trim().to_string())
-                    });
-                    (proj, hint, None, None)
-                })
-        }
-        LinuxProjectKind::SwiftPackage | LinuxProjectKind::Auto => None,
+            };
+        load_direct_pbx_project(&DirectProjectLoadSpec {
+            resolved_kind,
+            resolved_project_path: &resolved_path,
+            raw_project_path: &resolved_path,
+            workspace_confine_root: confine_canon.as_deref(),
+            scheme_or_target: Some(req.scheme),
+            configuration: req.configuration,
+            platform: req.platform,
+            sdk_version,
+            extra_build_settings: if resolved_kind == LinuxProjectKind::XcodeGen {
+                &empty_settings
+            } else {
+                extra_build_settings
+            },
+            cache,
+            allow_untrusted_plugins: !req.untrusted_pr,
+            allow_run_scripts: !req.untrusted_pr,
+            bypass_pbx_cache: false,
+            for_tests: false,
+            explain_confine_errors: false,
+            use_trusted_workspace_confine_fallback: false,
+        })
+        .ok()
+        .map(|l| {
+            (
+                l.proj,
+                l.effective_target_hint,
+                l.scheme_file,
+                confine_canon,
+            )
+        })
+    } else {
+        None
     };
 
     let Some((proj, target_hint, scheme_file, scheme_root)) = parsed_container else {
@@ -673,247 +591,5 @@ pub fn inspect_direct_parity_preflight(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::unsupported::FallbackAttribution;
-
-    #[test]
-    fn classify_setting_ownership_covers_all_five_buckets() {
-        assert_eq!(
-            classify_setting_ownership("SWIFT_OPTIMIZATION_LEVEL"),
-            (SettingOwnershipBucket::Modeled, Some("Engine"))
-        );
-        assert_eq!(
-            classify_setting_ownership("OTHER_LDFLAGS"),
-            (SettingOwnershipBucket::Indirect, Some("Engine"))
-        );
-        assert_eq!(
-            classify_setting_ownership("GCC_TREAT_WARNINGS_AS_ERRORS"),
-            (SettingOwnershipBucket::NoProductEffect, None)
-        );
-        assert_eq!(
-            classify_setting_ownership("ENABLE_ON_DEMAND_RESOURCES"),
-            (SettingOwnershipBucket::Guarded, Some("AssetCatalog"))
-        );
-        assert_eq!(
-            classify_setting_ownership("SWIFT_ENABLE_EXPLICIT_MODULES_UNKNOWN_X"),
-            (SettingOwnershipBucket::Unmodeled, None)
-        );
-    }
-
-    #[test]
-    fn inspect_direct_parity_preflight_classifies_settings_and_emits_structured_fallbacks() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("App")).unwrap();
-        fs::write(root.join("App/main.swift"), "print(\"ok\")\n").unwrap();
-        let xp = root.join("Demo.xcodeproj");
-        fs::create_dir_all(&xp).unwrap();
-        let pbx = r#"// !$*UTF8*$!
-{
-  archiveVersion = 1;
-  objectVersion = 56;
-  objects = {
-    1000 = { isa = PBXProject; buildConfigurationList = 2000; mainGroup = 3000; targets = (4000); };
-    2000 = { isa = XCConfigurationList; buildConfigurations = (2001); defaultConfigurationName = Debug; };
-    2001 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
-      SDKROOT = iphoneos;
-      IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-      SWIFT_VERSION = 5.0;
-      SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-      GCC_TREAT_WARNINGS_AS_ERRORS = YES;
-      ENABLE_ADDRESS_SANITIZER = YES;
-    }; };
-    3000 = { isa = PBXGroup; children = (5000); sourceTree = "<group>"; };
-    4000 = { isa = PBXNativeTarget; name = Demo; productName = Demo; productType = "com.apple.product-type.application"; buildConfigurationList = 4100; buildPhases = (4200); dependencies = (); };
-    4100 = { isa = XCConfigurationList; buildConfigurations = (4101); defaultConfigurationName = Debug; };
-    4101 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
-      PRODUCT_BUNDLE_IDENTIFIER = com.example.demo;
-      GENERATE_INFOPLIST_FILE = YES;
-    }; };
-    4200 = { isa = PBXSourcesBuildPhase; files = (4201); };
-    4201 = { isa = PBXBuildFile; fileRef = 5000; };
-    5000 = { isa = PBXFileReference; path = "App/main.swift"; sourceTree = SOURCE_ROOT; };
-  };
-  rootObject = 1000;
-}
-"#;
-        fs::write(xp.join("project.pbxproj"), pbx).unwrap();
-
-        let report = inspect_direct_parity_preflight(&DirectParityInspectRequest {
-            repo_real: root,
-            vcfg: None,
-            scheme: "Demo",
-            platform: ApplePlatform::IosSimulator,
-            configuration: "Debug",
-            mode: "build",
-            untrusted_pr: false,
-            has_direct_device_signing: false,
-            cloned_source_packages_dirs: &[],
-            developer_dir: None,
-            project_path: None,
-            cache_dir: None,
-            extra_build_settings: &BTreeMap::new(),
-        })
-        .unwrap();
-
-        assert_eq!(report.project_kind, "xcodeproj");
-        assert_eq!(report.app_target.as_deref(), Some("Demo"));
-        assert!(!report.direct_eligible);
-        assert!(report.ownership_counts.modeled >= 1);
-        assert!(report.ownership_counts.no_product_effect >= 1);
-        assert!(report.ownership_counts.unmodeled >= 1);
-        assert!(report.setting_ownership.iter().any(|e| {
-            e.setting == "ENABLE_ADDRESS_SANITIZER"
-                && e.ownership == SettingOwnershipBucket::Unmodeled
-                && e.triggers_fallback
-        }));
-        assert!(report.fallbacks.iter().any(|f| {
-            f.code == "unmodeled-setting"
-                && f.attribution == FallbackAttribution::XcloomPr
-                && f.reason.contains("ENABLE_ADDRESS_SANITIZER")
-        }));
-    }
-
-    #[test]
-    fn unavailable_xcspec_rules_emit_single_project_spec_drift_without_poisoning_setting_ownership()
-    {
-        use crate::product_spec::live::test_specs;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("App")).unwrap();
-        fs::create_dir_all(root.join("Kit")).unwrap();
-        fs::write(root.join("App/main.swift"), "import Kit\nprint(k)\n").unwrap();
-        fs::write(root.join("Kit/Kit.swift"), "public let k = 1\n").unwrap();
-        let xp = root.join("Demo.xcodeproj");
-        fs::create_dir_all(&xp).unwrap();
-        let pbx = r#"// !$*UTF8*$!
-{
-  archiveVersion = 1;
-  objectVersion = 56;
-  objects = {
-    1000 = { isa = PBXProject; buildConfigurationList = 2000; mainGroup = 3000; targets = (4000, 6000); };
-    2000 = { isa = XCConfigurationList; buildConfigurations = (2001); defaultConfigurationName = Debug; };
-    2001 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
-      SDKROOT = iphoneos;
-      IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-      SWIFT_VERSION = 5.0;
-      CLANG_MODULES_AUTOLINK = YES;
-      ASSETCATALOG_LIGHTWEIGHT_ASSET_RUNTIME_MODE = enabled;
-      SWIFT_CLANG_CXX_STANDARD_LIBRARY_HARDENING = fast;
-    }; };
-    3000 = { isa = PBXGroup; children = (5000, 7000); sourceTree = "<group>"; };
-    4000 = { isa = PBXNativeTarget; name = Demo; productName = Demo; productType = "com.apple.product-type.application"; buildConfigurationList = 4100; buildPhases = (4200); dependencies = (4300); };
-    4100 = { isa = XCConfigurationList; buildConfigurations = (4101); defaultConfigurationName = Debug; };
-    4101 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
-      PRODUCT_BUNDLE_IDENTIFIER = com.example.demo;
-      GENERATE_INFOPLIST_FILE = YES;
-    }; };
-    4200 = { isa = PBXSourcesBuildPhase; files = (4201); };
-    4201 = { isa = PBXBuildFile; fileRef = 5000; };
-    4300 = { isa = PBXTargetDependency; target = 6000; targetProxy = 4301; };
-    4301 = { isa = PBXContainerItemProxy; containerPortal = 1000; proxyType = 1; remoteGlobalIDString = 6000; remoteInfo = Kit; };
-    5000 = { isa = PBXFileReference; path = "App/main.swift"; sourceTree = SOURCE_ROOT; };
-    6000 = { isa = PBXNativeTarget; name = Kit; productName = Kit; productType = "com.apple.product-type.framework"; buildConfigurationList = 6100; buildPhases = (6200); dependencies = (); };
-    6100 = { isa = XCConfigurationList; buildConfigurations = (6101); defaultConfigurationName = Debug; };
-    6101 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
-      PRODUCT_BUNDLE_IDENTIFIER = com.example.kit;
-      GENERATE_INFOPLIST_FILE = YES;
-    }; };
-    6200 = { isa = PBXSourcesBuildPhase; files = (6201); };
-    6201 = { isa = PBXBuildFile; fileRef = 7000; };
-    7000 = { isa = PBXFileReference; path = "Kit/Kit.swift"; sourceTree = SOURCE_ROOT; };
-  };
-  rootObject = 1000;
-}
-"#;
-        fs::write(xp.join("project.pbxproj"), pbx).unwrap();
-
-        let cases = [
-            (ActiveXcodeSpecs::NoXcode, "no_xcode", "no active Xcode"),
-            (
-                ActiveXcodeSpecs::Unreadable {
-                    xcode_build: "99A1".into(),
-                    reason: "corrupt spec".into(),
-                },
-                "unreadable",
-                "Xcode 99A1: corrupt spec",
-            ),
-        ];
-
-        for (spec_state, expected_status, expected_reason_needle) in cases {
-            let _guard = test_specs::install(spec_state);
-            let report = inspect_direct_parity_preflight(&DirectParityInspectRequest {
-                repo_real: root,
-                vcfg: None,
-                scheme: "Demo",
-                platform: ApplePlatform::IosSimulator,
-                configuration: "Debug",
-                mode: "build",
-                untrusted_pr: false,
-                has_direct_device_signing: false,
-                cloned_source_packages_dirs: &[],
-                developer_dir: None,
-                project_path: None,
-                cache_dir: None,
-                extra_build_settings: &BTreeMap::new(),
-            })
-            .unwrap();
-
-            assert!(!report.direct_eligible, "status={expected_status}");
-            assert_eq!(report.xcode_spec_status, expected_status);
-            assert_eq!(
-                report.build_order_targets.len(),
-                2,
-                "fixture must exercise multi-target build_order: {:?}",
-                report.build_order_targets
-            );
-            assert_eq!(
-                report.fallbacks.len(),
-                1,
-                "status={expected_status}: expected exactly one project-level xcode-spec-drift, got {:?}",
-                report.fallbacks
-            );
-            assert_eq!(report.fallbacks[0].code, "xcode-spec-drift");
-            assert_eq!(report.fallbacks[0].target, None);
-            assert!(
-                report.fallbacks[0].reason.contains(expected_reason_needle),
-                "unexpected fallback reason: {:?}",
-                report.fallbacks[0].reason
-            );
-            assert!(
-                !report.setting_ownership.iter().any(|e| e.triggers_fallback),
-                "unavailable rules must not poison setting_ownership[].triggers_fallback: {:?}",
-                report
-                    .setting_ownership
-                    .iter()
-                    .filter(|e| e.triggers_fallback)
-                    .collect::<Vec<_>>()
-            );
-        }
-
-        // Also verify `TestAssumeMatched` with missing certified rules fails closed once at
-        // project scope (`xcode-spec-drift`, `target: None`) without blaming individual settings.
-        let _rules_guard = test_specs::install_rules(None);
-        let proj = PbxProject::parse_xcodeproj(&xp, "Debug").unwrap();
-        let app = proj.select_application_target(Some("Demo")).unwrap();
-        let order = proj.topological_build_order(&app.id).unwrap();
-        let issues = filter_direct_plan_unsupported_inputs(
-            &proj,
-            app,
-            &order,
-            true,
-            ApplePlatform::IosSimulator,
-            &ActiveXcodeSpecs::TestAssumeMatched,
-            EligibilityContext::default(),
-        );
-        assert_eq!(
-            issues.len(),
-            1,
-            "missing certified rules must emit one project-level xcode-spec-drift: {issues:?}"
-        );
-        assert_eq!(issues[0].category, "xcode-spec-drift");
-        assert_eq!(issues[0].target, None);
-    }
-}
+#[path = "parity_inspect_tests.rs"]
+mod tests;

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 use xcloom_core::fs_clone::clone_or_copy_entry;
+use xcloom_core::sha256_hex;
 
 pub fn validate_node_id(node_id: &str) -> Result<()> {
     if node_id.is_empty() || node_id.len() > 64 {

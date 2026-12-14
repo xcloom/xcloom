@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    c99_ext_identifier, ensure_bundle_resource_confined_to_source_root,
+    ensure_path_confined_to_source_root, ensure_safe_bundle_leaf_name, FileIssues, PbxResourceItem,
+    PbxSourceFile,
+};
 use crate::spm_macros::{
     detect_spm_macro_targets_from_dump_json, detect_spm_macro_targets_from_manifest_str,
     dir_has_any_spm_manifest, extract_balanced_calls, list_confined_spm_manifests_in_dir,
@@ -93,41 +97,47 @@ pub(super) fn collect_spm_xcassets_recursive(
     Ok(())
 }
 
+fn try_dump_spm_package_json(
+    pkg_dir: &Path,
+    swift_bin: Option<&Path>,
+) -> Option<serde_json::Value> {
+    let mut dump_cmd = Command::new(swift_bin?);
+    dump_cmd.args([
+        "package",
+        "--package-path",
+        &pkg_dir.display().to_string(),
+        "dump-package",
+    ]);
+    strip_darwin_cross_env(&mut dump_cmd);
+    let out = dump_cmd.output().ok()?;
+    out.status
+        .success()
+        .then(|| serde_json::from_slice(&out.stdout).ok())
+        .flatten()
+}
+
 /// Discover executable product name from `Package.swift` (`swift package dump-package` JSON when
 /// available, with pure-Rust `Package.swift` manifest parser fallback).
 pub fn discover_spm_executable_product(pkg_dir: &Path, swift_bin: Option<&Path>) -> Result<String> {
-    if let Some(sb) = swift_bin {
-        let mut dump_cmd = Command::new(sb);
-        dump_cmd.args([
-            "package",
-            "--package-path",
-            &pkg_dir.display().to_string(),
-            "dump-package",
-        ]);
-        strip_darwin_cross_env(&mut dump_cmd);
-        if let Ok(out) = dump_cmd.output()
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        {
-            if let Some(prods) = val.get("products").and_then(|p| p.as_array()) {
-                for prod in prods {
-                    let is_exec = prod
-                        .get("type")
-                        .and_then(|t| t.as_object())
-                        .map(|o| o.contains_key("executable"))
-                        .unwrap_or(false);
-                    if is_exec && let Some(n) = prod.get("name").and_then(|n| n.as_str()) {
-                        return Ok(n.to_string());
-                    }
+    if let Some(val) = try_dump_spm_package_json(pkg_dir, swift_bin) {
+        if let Some(prods) = val.get("products").and_then(|p| p.as_array()) {
+            for prod in prods {
+                let is_exec = prod
+                    .get("type")
+                    .and_then(|t| t.as_object())
+                    .map(|o| o.contains_key("executable"))
+                    .unwrap_or(false);
+                if is_exec && let Some(n) = prod.get("name").and_then(|n| n.as_str()) {
+                    return Ok(n.to_string());
                 }
             }
-            if let Some(targets) = val.get("targets").and_then(|t| t.as_array()) {
-                for tgt in targets {
-                    if tgt.get("type").and_then(|t| t.as_str()) == Some("executable")
-                        && let Some(n) = tgt.get("name").and_then(|n| n.as_str())
-                    {
-                        return Ok(n.to_string());
-                    }
+        }
+        if let Some(targets) = val.get("targets").and_then(|t| t.as_array()) {
+            for tgt in targets {
+                if tgt.get("type").and_then(|t| t.as_str()) == Some("executable")
+                    && let Some(n) = tgt.get("name").and_then(|n| n.as_str())
+                {
+                    return Ok(n.to_string());
                 }
             }
         }
@@ -320,21 +330,8 @@ pub fn parse_spm_package_manifest_confined(
         bail!("SwiftPM Package.swift not found in {}", pkg_dir.display());
     }
 
-    if let Some(sb) = swift_bin {
-        let mut dump_cmd = Command::new(sb);
-        dump_cmd.args([
-            "package",
-            "--package-path",
-            &pkg_dir.display().to_string(),
-            "dump-package",
-        ]);
-        strip_darwin_cross_env(&mut dump_cmd);
-        if let Ok(out) = dump_cmd.output()
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        {
-            return build_local_spm_from_dump_json(&val, pkg_dir, confine_root);
-        }
+    if let Some(val) = try_dump_spm_package_json(pkg_dir, swift_bin) {
+        return build_local_spm_from_dump_json(&val, pkg_dir, confine_root);
     }
 
     let raw = read_confined_package_swift(pkg_dir, confine_root, swift_version)?;
@@ -490,37 +487,6 @@ pub(super) fn build_local_spm_from_dump_json(
             }
             let custom_path = t.get("path").and_then(|v| v.as_str());
             let pub_hdr = t.get("publicHeadersPath").and_then(|v| v.as_str());
-            let exclude_rels: Vec<String> = t
-                .get("exclude")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let explicit_sources: Vec<String> = t
-                .get("sources")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let explicit_resource_rels: Vec<(String, bool)> = t
-                .get("resources")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|r| {
-                            let rel = r.get("path").and_then(|v| v.as_str())?;
-                            let is_copy = r.get("rule").and_then(|o| o.get("copy")).is_some();
-                            Some((rel.to_string(), is_copy))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             let mut deps = Vec::new();
             if let Some(darr) = t.get("dependencies").and_then(|v| v.as_array()) {
                 for d in darr {
@@ -556,9 +522,7 @@ pub(super) fn build_local_spm_from_dump_json(
                     source_root,
                     custom_path,
                     public_headers_rel: pub_hdr,
-                    exclude_rels: &exclude_rels,
-                    explicit_sources: &explicit_sources,
-                    explicit_resource_rels: &explicit_resource_rels,
+                    paths: SpmTargetPaths::from_dump(t),
                     dependencies: deps,
                     single_target: non_test_count == 1,
                     collect_implicit_resources:
@@ -651,11 +615,6 @@ pub(super) fn parse_local_spm_manifest_str(
         };
         let custom_path = extract_named_swift_string_arg(call_body, "path");
         let pub_hdr = extract_named_swift_string_arg(call_body, "publicHeadersPath");
-        let exclude_rels =
-            extract_named_swift_array_strings(call_body, "exclude").unwrap_or_default();
-        let explicit_sources =
-            extract_named_swift_array_strings(call_body, "sources").unwrap_or_default();
-        let explicit_resource_rels = extract_spm_target_resource_rels(call_body);
         let deps = extract_spm_target_dependency_names(call_body);
         targets.push(populate_local_spm_target_files(
             &LocalSpmTargetPopulateInput {
@@ -665,9 +624,7 @@ pub(super) fn parse_local_spm_manifest_str(
                 source_root,
                 custom_path: custom_path.as_deref(),
                 public_headers_rel: pub_hdr.as_deref(),
-                exclude_rels: &exclude_rels,
-                explicit_sources: &explicit_sources,
-                explicit_resource_rels: &explicit_resource_rels,
+                paths: SpmTargetPaths::from_call(call_body),
                 dependencies: deps,
                 single_target,
                 collect_implicit_resources:
@@ -677,18 +634,15 @@ pub(super) fn parse_local_spm_manifest_str(
     }
 
     if products.is_empty() {
-        for t in &targets {
+        for name in targets
+            .iter()
+            .map(|t| &t.name)
+            .chain(binary_xcframeworks.keys())
+        {
             products.push(LocalSpmProductSpec {
-                name: t.name.clone(),
+                name: name.clone(),
                 kind: crate::spm_graph::SpmProductKind::Automatic,
-                targets: vec![t.name.clone()],
-            });
-        }
-        for bname in binary_xcframeworks.keys() {
-            products.push(LocalSpmProductSpec {
-                name: bname.clone(),
-                kind: crate::spm_graph::SpmProductKind::Automatic,
-                targets: vec![bname.clone()],
+                targets: vec![name.clone()],
             });
         }
     }
@@ -705,6 +659,56 @@ pub(super) fn parse_local_spm_manifest_str(
     })
 }
 
+/// File declarations shared by package preflight and compilation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpmTargetPaths {
+    exclude: Vec<String>,
+    pub(crate) sources: Vec<String>,
+    pub(crate) resources: Vec<(String, bool)>,
+}
+
+impl SpmTargetPaths {
+    pub(crate) fn from_dump(t: &serde_json::Value) -> Self {
+        let paths = |key: &str| {
+            t[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        };
+        let resources = t["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let path = r.get("path")?.as_str()?;
+                Some((path.to_owned(), r["rule"].get("copy").is_some()))
+            })
+            .collect();
+        Self {
+            exclude: paths("exclude"),
+            sources: paths("sources"),
+            resources,
+        }
+    }
+
+    pub(crate) fn from_call(body: &str) -> Self {
+        Self {
+            exclude: extract_named_swift_array_strings(body, "exclude").unwrap_or_default(),
+            sources: extract_named_swift_array_strings(body, "sources").unwrap_or_default(),
+            resources: extract_spm_target_resource_rels(body),
+        }
+    }
+
+    pub(crate) fn excludes(&self, dir: &Path) -> Vec<PathBuf> {
+        self.exclude
+            .iter()
+            .map(|rel| crate::spm_graph::sources::join_spm_rel(dir, rel))
+            .collect()
+    }
+}
+
 struct LocalSpmTargetPopulateInput<'a> {
     package_name: &'a str,
     name: &'a str,
@@ -712,9 +716,7 @@ struct LocalSpmTargetPopulateInput<'a> {
     source_root: &'a Path,
     custom_path: Option<&'a str>,
     public_headers_rel: Option<&'a str>,
-    exclude_rels: &'a [String],
-    explicit_sources: &'a [String],
-    explicit_resource_rels: &'a [(String, bool)],
+    paths: SpmTargetPaths,
     dependencies: Vec<String>,
     single_target: bool,
     collect_implicit_resources: bool,
@@ -745,9 +747,7 @@ fn populate_local_spm_target_files(
         source_root,
         custom_path,
         public_headers_rel,
-        exclude_rels,
-        explicit_sources,
-        explicit_resource_rels,
+        ref paths,
         single_target,
         collect_implicit_resources,
         ..
@@ -767,11 +767,7 @@ fn populate_local_spm_target_files(
     ensure_path_confined_to_source_root(&raw_target_dir, pkg_dir, "SwiftPM target path")?;
     let target_dir = crate::spm_graph::sources::strip_curdir_components(&raw_target_dir);
 
-    let exclude_paths: Vec<PathBuf> = exclude_rels
-        .iter()
-        .map(|rel| crate::spm_graph::sources::join_spm_rel(&target_dir, rel))
-        .collect();
-
+    let exclude_paths = paths.excludes(&target_dir);
     let mut explicit_resource_paths: Vec<PathBuf> = Vec::new();
     let mut sources: Vec<PbxSourceFile> = Vec::new();
     let mut resources: Vec<PbxResourceItem> = Vec::new();
@@ -787,9 +783,13 @@ fn populate_local_spm_target_files(
         source_root,
     };
 
-    for (rel, is_copy) in explicit_resource_rels {
+    for (rel, is_copy) in &paths.resources {
         let raw_rp = target_dir.join(rel);
-        ensure_path_confined_to_source_root(&raw_rp, pkg_dir, "SwiftPM target resource")?;
+        ensure_bundle_resource_confined_to_source_root(
+            &raw_rp,
+            pkg_dir,
+            "SwiftPM target resource",
+        )?;
         let rpath = crate::spm_graph::sources::strip_curdir_components(&raw_rp);
         explicit_resource_paths.push(rpath.clone());
         if *is_copy {
@@ -803,6 +803,7 @@ fn populate_local_spm_target_files(
             crate::spm_graph::sources::collect_processed_spm_resources(
                 &rpath,
                 pkg_dir,
+                &exclude_paths,
                 &mut resources,
                 &mut core_data_models,
                 &mut core_data_mapping_models,
@@ -819,7 +820,7 @@ fn populate_local_spm_target_files(
                 target_dir: &target_dir,
                 target_name: name,
                 exclude_paths: &exclude_paths,
-                explicit_sources,
+                explicit_sources: &paths.sources,
                 explicit_resources: &explicit_resource_paths,
                 collect_implicit_resources,
             },
@@ -1108,86 +1109,5 @@ pub(crate) fn fetch_pinned_remote_spm_package(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::extract_spm_target_resource_rels;
-
-    #[test]
-    fn extract_spm_target_resource_rels_parses_process_and_copy_entries() {
-        let body = r#"
-            name: "ResPkg",
-            resources: [
-                .process("Resources"),
-                .process("Localized/Extra", localization: .default),
-                .copy("Fixtures/raw.json"),
-            ]
-        "#;
-        assert_eq!(
-            extract_spm_target_resource_rels(body),
-            vec![
-                ("Resources".to_string(), false),
-                ("Localized/Extra".to_string(), false),
-                ("Fixtures/raw.json".to_string(), true),
-            ]
-        );
-        assert!(extract_spm_target_resource_rels(r#"name: "NoRes""#).is_empty());
-    }
-
-    #[test]
-    fn empty_public_headers_path_resolves_to_target_dir() {
-        let td = tempfile::tempdir().unwrap();
-        let pkg = td.path().join("EmptyPubHdrPkg");
-        let src_dir = pkg.join("Sources").join("CLib");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::write(src_dir.join("clib.h"), "int clib_answer(void);\n").unwrap();
-        std::fs::write(
-            src_dir.join("clib.c"),
-            "#include \"clib.h\"\nint clib_answer(void) { return 42; }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            pkg.join("Package.swift"),
-            r#"// swift-tools-version: 5.9
-import PackageDescription
-let package = Package(
-    name: "EmptyPubHdrPkg",
-    products: [.library(name: "CLib", targets: ["CLib"])],
-    targets: [
-        .target(name: "CLib", path: "Sources/CLib", publicHeadersPath: "")
-    ]
-)
-"#,
-        )
-        .unwrap();
-        let manifest =
-            super::parse_spm_package_manifest_confined(&pkg, td.path(), None, None).unwrap();
-        assert_eq!(manifest.targets.len(), 1);
-        assert_eq!(
-            manifest.targets[0].public_headers_dir.as_deref(),
-            Some(src_dir.as_path())
-        );
-        assert!(manifest.targets[0].header_search_dirs.contains(&src_dir));
-
-        // Out-of-package publicHeadersPath must fail closed even when the resolved header path does
-        // not exist on disk.
-        std::fs::write(
-            pkg.join("Package.swift"),
-            r#"// swift-tools-version: 5.9
-import PackageDescription
-let package = Package(
-    name: "EmptyPubHdrPkg",
-    products: [.library(name: "CLib", targets: ["CLib"])],
-    targets: [
-        .target(name: "CLib", path: "Sources/CLib", publicHeadersPath: "../../../../nonexistent-hdr")
-    ]
-)
-"#,
-        )
-        .unwrap();
-        let err = super::parse_spm_package_manifest_confined(&pkg, td.path(), None, None)
-            .expect_err("escaping publicHeadersPath must fail closed");
-        assert!(
-            err.to_string().contains("publicHeadersPath"),
-            "expected SwiftPM publicHeadersPath confinement error, got: {err}"
-        );
-    }
-}
+#[path = "spm_manifest_tests.rs"]
+mod tests;

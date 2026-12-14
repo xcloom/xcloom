@@ -1,12 +1,22 @@
 //! `PbxProject` parse entry points (file, string, platform, confined) and target selection.
 
-use super::*;
+use super::{
+    ensure_path_confined_to_source_root, parse_pbxproj_root_ref_with_plutil_fallback,
+    substitute_build_variables, with_parsed_pbxproj_file_ref, PbxProject, ResolvedPbxTarget,
+};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use xcloom_core::config::ApplePlatform;
 
 impl PbxProject {
+    // A product alias alone cannot distinguish a valid target from a deleted one.
+    pub(crate) fn has_test_target(&self, name: &str) -> bool {
+        self.targets
+            .iter()
+            .any(|t| (t.is_unit_test() || t.is_ui_test()) && t.name == name)
+    }
+
     pub fn parse_xcodeproj(xcodeproj_or_pbxproj: &Path, configuration: &str) -> Result<Self> {
         Self::parse_xcodeproj_with_sdk(xcodeproj_or_pbxproj, configuration, None)
     }
@@ -46,25 +56,13 @@ impl PbxProject {
         sdk_version: Option<&str>,
         extra_build_settings: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        let pbxproj_path = if xcodeproj_or_pbxproj.file_name().and_then(|s| s.to_str())
-            == Some("project.pbxproj")
-        {
-            xcodeproj_or_pbxproj.to_path_buf()
-        } else {
-            xcodeproj_or_pbxproj.join("project.pbxproj")
-        };
-        let source_root = pbxproj_path
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
         Self::parse_xcodeproj_for_platform_inner(
             xcodeproj_or_pbxproj,
             configuration,
             platform,
             sdk_version,
             extra_build_settings,
-            &source_root,
+            None,
             true,
         )
     }
@@ -83,7 +81,7 @@ impl PbxProject {
             platform,
             sdk_version,
             extra_build_settings,
-            confine_root,
+            Some(confine_root),
             false,
         )
     }
@@ -94,7 +92,7 @@ impl PbxProject {
         platform: ApplePlatform,
         sdk_version: Option<&str>,
         extra_build_settings: &BTreeMap<String, String>,
-        confine_root: &Path,
+        confine_root: Option<&Path>,
         allow_git_root_widen: bool,
     ) -> Result<Self> {
         let pbxproj_path = if xcodeproj_or_pbxproj.file_name().and_then(|s| s.to_str())
@@ -109,6 +107,7 @@ impl PbxProject {
             .and_then(|p| p.parent())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        let confine_root = confine_root.unwrap_or(&source_root);
         ensure_path_confined_to_source_root(&pbxproj_path, confine_root, "project.pbxproj")?;
         with_parsed_pbxproj_file_ref(&pbxproj_path, None, |root| {
             Self::parse_root_for_platform_inner(
@@ -292,122 +291,70 @@ impl PbxProject {
             })
     }
 
-    /// Select one or more `com.apple.product-type.bundle.unit-test` targets for `scheme_or_target`.
-    /// When `testable_names` (from `.xcscheme` `<TestableReference>`) is non-empty, those targets
-    /// are selected first; otherwise matches by explicit test target name, targets depending on or
-    /// hosted by the named app target, or all unit-test targets in the project.
+    /// Explicit scheme testables bound both unit and UI selection. Only infer
+    /// targets from a target name or host when no testables were supplied.
     pub fn select_unit_test_targets(
         &self,
         name_hint: Option<&str>,
         testable_names: &[String],
     ) -> Vec<&ResolvedPbxTarget> {
-        let unit_tests: Vec<&ResolvedPbxTarget> =
-            self.targets.iter().filter(|t| t.is_unit_test()).collect();
-        if unit_tests.is_empty() {
-            return Vec::new();
-        }
-        if !testable_names.is_empty() {
-            let matched: Vec<&ResolvedPbxTarget> = unit_tests
-                .iter()
-                .copied()
-                .filter(|t| {
-                    testable_names
-                        .iter()
-                        .any(|n| t.name == *n || t.product_name == *n)
-                })
-                .collect();
-            if !matched.is_empty() {
-                return matched;
-            }
-        }
-        if let Some(hint) = name_hint.map(str::trim).filter(|s| !s.is_empty()) {
-            let exact: Vec<&ResolvedPbxTarget> = unit_tests
-                .iter()
-                .copied()
-                .filter(|t| t.name == hint || t.product_name == hint)
-                .collect();
-            if !exact.is_empty() {
-                return exact;
-            }
-            // Scheme often names the host application target (e.g. "MyApp") while the unit tests
-            // live in a target depending on it or setting TEST_HOST for it (e.g. "MyAppTests").
-            if let Some(app_t) = self
-                .targets
-                .iter()
-                .find(|t| t.name == hint || t.product_name == hint)
-            {
-                let linked: Vec<&ResolvedPbxTarget> = unit_tests
-                    .iter()
-                    .copied()
-                    .filter(|t| {
-                        t.dependency_target_ids.contains(&app_t.id)
-                            || self
-                                .resolve_host_app_target_for_test(t)
-                                .is_some_and(|h| h.id == app_t.id)
-                            || t.name.starts_with(&app_t.name)
-                    })
-                    .collect();
-                if !linked.is_empty() {
-                    return linked;
-                }
-            }
-        }
-        unit_tests
+        self.select_test_targets(name_hint, testable_names, false)
     }
 
-    /// Select `com.apple.product-type.bundle.ui-testing` targets scoped to `scheme_or_target`.
-    /// When `testable_names` (from `.xcscheme` `<TestableReference>`) is non-empty, only UI-test
-    /// targets listed in `testable_names` are returned.
     pub fn select_ui_test_targets(
         &self,
         name_hint: Option<&str>,
         testable_names: &[String],
     ) -> Vec<&ResolvedPbxTarget> {
-        let ui_tests: Vec<&ResolvedPbxTarget> =
-            self.targets.iter().filter(|t| t.is_ui_test()).collect();
-        if ui_tests.is_empty() {
-            return Vec::new();
-        }
+        self.select_test_targets(name_hint, testable_names, true)
+    }
+
+    fn select_test_targets(
+        &self,
+        name_hint: Option<&str>,
+        testable_names: &[String],
+        ui: bool,
+    ) -> Vec<&ResolvedPbxTarget> {
+        let candidates =
+            self.targets
+                .iter()
+                .filter(|t| if ui { t.is_ui_test() } else { t.is_unit_test() });
         if !testable_names.is_empty() {
-            return ui_tests
-                .into_iter()
-                .filter(|t| {
-                    testable_names
-                        .iter()
-                        .any(|n| t.name == *n || t.product_name == *n)
-                })
+            return candidates
+                .filter(|t| testable_names.contains(&t.name))
                 .collect();
         }
-        if let Some(hint) = name_hint.map(str::trim).filter(|s| !s.is_empty()) {
-            let exact: Vec<&ResolvedPbxTarget> = ui_tests
-                .iter()
-                .copied()
-                .filter(|t| t.name == hint || t.product_name == hint)
-                .collect();
-            if !exact.is_empty() {
-                return exact;
-            }
-            if let Some(named_t) = self
-                .targets
-                .iter()
-                .find(|t| t.name == hint || t.product_name == hint)
-            {
-                return ui_tests
-                    .into_iter()
-                    .filter(|t| {
-                        t.dependency_target_ids.contains(&named_t.id)
-                            || t.build_settings
-                                .get("TEST_TARGET_NAME")
-                                .is_some_and(|n| n == &named_t.name || n == &named_t.product_name)
-                            || self
-                                .resolve_host_app_target_for_test(t)
-                                .is_some_and(|h| h.id == named_t.id)
-                            || t.name.starts_with(&named_t.name)
-                    })
-                    .collect();
-            }
+        let Some(hint) = name_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+            return candidates.collect();
+        };
+        let named = |t: &&ResolvedPbxTarget| t.name == hint || t.product_name == hint;
+        let exact: Vec<_> = candidates.clone().filter(named).collect();
+        if !exact.is_empty() {
+            return exact;
         }
-        ui_tests
+        let Some(host) = self.targets.iter().find(named) else {
+            return candidates.collect();
+        };
+        let linked: Vec<_> = candidates
+            .clone()
+            .filter(|t| {
+                t.dependency_target_ids.contains(&host.id)
+                    || (ui
+                        && t.build_settings
+                            .get("TEST_TARGET_NAME")
+                            .is_some_and(|n| n == &host.name || n == &host.product_name))
+                    || self
+                        .resolve_host_app_target_for_test(t)
+                        .is_some_and(|h| h.id == host.id)
+                    || t.name.starts_with(&host.name)
+            })
+            .collect();
+        // Unhosted unit tests can run independently. UI tests require the selected host.
+        if !ui && linked.is_empty() {
+            candidates.collect()
+        } else {
+            linked
+        }
     }
 
     /// Resolve the host application target referenced by `TEST_HOST` / `BUNDLE_LOADER` on a unit

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Cursor;
 
-const LC_SYMTAB: u32 = 0x02;
-const LC_SEGMENT_64: u32 = 0x19;
+use xcloom_core::macho::{parse_macho_load_commands, LC_SEGMENT_64, LC_SYMTAB};
+
 const SMALL_METHOD_LIST_FLAG: u32 = 0x8000_0000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1010,32 +1010,28 @@ fn collect_property_accessors(
     }
 }
 
-/// Extract streaming dead-strip & resource-reference facts from a single Mach-O binary in O(1) retained RAM.
-pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStripFacts> {
-    let slice = select_preferred_macho_slice_64(raw)?;
-    let cpusubtype = u32::from_le_bytes(slice[8..12].try_into().ok()?) & 0x00ff_ffff;
-    let cputype = u32::from_le_bytes(slice[4..8].try_into().ok()?);
+struct DeadStripMachoLayout {
+    cputype: u32,
+    is_arm64e: bool,
+    text_vmaddr: u64,
+    segs: Vec<SegMap>,
+    sects: Vec<SectInfo>,
+    symtab: Option<(usize, usize, usize, usize)>,
+}
+
+fn parse_dead_strip_macho_layout(slice: &[u8]) -> Option<DeadStripMachoLayout> {
+    let (hdr, cmds) = parse_macho_load_commands(slice).ok()?;
+    let cputype = hdr.cputype;
+    let cpusubtype = hdr.cpusubtype & 0x00ff_ffff;
     let is_arm64e = cputype == 0x0100_000c && cpusubtype == 2;
-    let ncmds = u32::from_le_bytes(slice[16..20].try_into().ok()?) as usize;
 
     let mut segs = Vec::new();
     let mut sects = Vec::new();
     let mut text_vmaddr = 0x1_0000_0000u64;
-    let mut symoff = 0usize;
-    let mut nsyms = 0usize;
-    let mut stroff = 0usize;
-    let mut strsize = 0usize;
+    let mut symtab = None;
 
-    let mut off = 32usize;
-    for _ in 0..ncmds {
-        if off + 8 > slice.len() {
-            break;
-        }
-        let cmd = u32::from_le_bytes(slice[off..off + 4].try_into().ok()?);
-        let cmdsize = u32::from_le_bytes(slice[off + 4..off + 8].try_into().ok()?) as usize;
-        if cmdsize < 8 || off + cmdsize > slice.len() {
-            break;
-        }
+    for lc in cmds {
+        let (off, cmd, cmdsize) = (lc.offset, lc.cmd, lc.cmdsize);
         if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
             let segname = cstr_fixed(&slice[off + 8..off + 24]);
             let vmaddr = u64::from_le_bytes(slice[off + 24..off + 32].try_into().ok()?);
@@ -1080,67 +1076,96 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                 }
             }
         } else if cmd == LC_SYMTAB && cmdsize >= 24 {
-            symoff = u32::from_le_bytes(slice[off + 8..off + 12].try_into().ok()?) as usize;
-            nsyms = u32::from_le_bytes(slice[off + 12..off + 16].try_into().ok()?) as usize;
-            stroff = u32::from_le_bytes(slice[off + 16..off + 20].try_into().ok()?) as usize;
-            strsize = u32::from_le_bytes(slice[off + 20..off + 24].try_into().ok()?) as usize;
+            let symoff = u32::from_le_bytes(slice[off + 8..off + 12].try_into().ok()?) as usize;
+            let nsyms = u32::from_le_bytes(slice[off + 12..off + 16].try_into().ok()?) as usize;
+            let stroff = u32::from_le_bytes(slice[off + 16..off + 20].try_into().ok()?) as usize;
+            let strsize = u32::from_le_bytes(slice[off + 20..off + 24].try_into().ok()?) as usize;
+            symtab = Some((symoff, nsyms, stroff, strsize));
         }
-        off += cmdsize;
     }
 
-    let mut facts = MachoDeadStripFacts::default();
-    let mut sorted_text_addrs: Vec<u64> = Vec::new();
+    Some(DeadStripMachoLayout {
+        cputype,
+        is_arm64e,
+        text_vmaddr,
+        segs,
+        sects,
+        symtab,
+    })
+}
 
-    // 1. Scan LC_SYMTAB for `_objc_msgSend$<sel>` stubs, Swift `ImageResource`/`ColorResource` descriptors, and defined text addresses
-    if symoff > 0
-        && symoff.saturating_add(nsyms.saturating_mul(16)) <= slice.len()
-        && stroff.saturating_add(strsize) <= slice.len()
+fn scan_symtab_dead_strip_facts(
+    slice: &[u8],
+    symtab: Option<(usize, usize, usize, usize)>,
+    facts: &mut MachoDeadStripFacts,
+) -> Vec<u64> {
+    let mut sorted_text_addrs: Vec<u64> = Vec::new();
+    let Some((symoff, nsyms, stroff, strsize)) = symtab else {
+        return sorted_text_addrs;
+    };
+    if symoff == 0
+        || symoff.saturating_add(nsyms.saturating_mul(16)) > slice.len()
+        || stroff.saturating_add(strsize) > slice.len()
     {
-        let strtab = &slice[stroff..stroff + strsize];
-        for i in 0..nsyms {
-            let p = symoff + i * 16;
-            let strx = u32::from_le_bytes(slice[p..p + 4].try_into().unwrap()) as usize;
-            let n_type = slice[p + 4];
-            let n_sect = slice[p + 5];
-            let n_val = u64::from_le_bytes(slice[p + 8..p + 16].try_into().unwrap());
-            if strx < strtab.len() {
-                let end = strtab[strx..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(strtab.len() - strx);
-                if let Ok(sname) = std::str::from_utf8(&strtab[strx..strx + end]) {
-                    if let Some(sel) = sname
-                        .strip_prefix("_objc_msgSend$")
-                        .or_else(|| sname.strip_prefix("objc_msgSend$"))
-                        && !sel.is_empty()
-                    {
-                        facts.referenced_selectors.insert(sel.to_string());
-                    }
-                    if let Some(pair) = extract_swift_asset_resource_ident(sname) {
-                        facts.swift_asset_symbol_tokens.push(pair);
-                    }
-                    if (n_type & 0xe0) == 0 && (n_type & 0x0e) == 0x0e && n_sect != 0 && n_val > 0 {
-                        sorted_text_addrs.push(n_val);
-                    }
+        return sorted_text_addrs;
+    }
+
+    let strtab = &slice[stroff..stroff + strsize];
+    for i in 0..nsyms {
+        let p = symoff + i * 16;
+        let strx = u32::from_le_bytes(slice[p..p + 4].try_into().unwrap()) as usize;
+        let n_type = slice[p + 4];
+        let n_sect = slice[p + 5];
+        let n_val = u64::from_le_bytes(slice[p + 8..p + 16].try_into().unwrap());
+        if strx < strtab.len() {
+            let end = strtab[strx..]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(strtab.len() - strx);
+            if let Ok(sname) = std::str::from_utf8(&strtab[strx..strx + end]) {
+                if let Some(sel) = sname
+                    .strip_prefix("_objc_msgSend$")
+                    .or_else(|| sname.strip_prefix("objc_msgSend$"))
+                    && !sel.is_empty()
+                {
+                    facts.referenced_selectors.insert(sel.to_string());
+                }
+                if let Some(pair) = extract_swift_asset_resource_ident(sname) {
+                    facts.swift_asset_symbol_tokens.push(pair);
+                }
+                if (n_type & 0xe0) == 0 && (n_type & 0x0e) == 0x0e && n_sect != 0 && n_val > 0 {
+                    sorted_text_addrs.push(n_val);
                 }
             }
         }
-        sorted_text_addrs.sort_unstable();
-        sorted_text_addrs.dedup();
     }
+    sorted_text_addrs.sort_unstable();
+    sorted_text_addrs.dedup();
+    sorted_text_addrs
+}
 
-    // 2. Scan `__objc_selrefs` across `__DATA`, `__DATA_CONST`, `__AUTH`
+fn scan_objc_selrefs_and_methods(
+    objc: &ObjcSlice<'_>,
+    sects: &[SectInfo],
+    sorted_text_addrs: &[u64],
+    facts: &mut MachoDeadStripFacts,
+) {
+    let slice = objc.slice;
     let mut selrefs_ranges = Vec::new();
-    for s in &sects {
+    for s in sects {
         if s.sect == "__objc_selrefs" {
             selrefs_ranges.push((s.fileoff, s.fileoff + s.size));
             let count = (s.size / 8).min(262_144);
             for i in 0..count {
                 let p = s.fileoff + i * 8;
                 let raw_ptr = u64::from_le_bytes(slice[p..p + 8].try_into().unwrap());
-                if let Some((_, str_foff)) =
-                    resolve_macho_ptr(raw_ptr, text_vmaddr, is_arm64e, &segs, slice.len())
-                    && let Some(sel) = read_cstr_at(slice, str_foff)
+                if let Some((_, str_foff)) = resolve_macho_ptr(
+                    raw_ptr,
+                    objc.text_vmaddr,
+                    objc.is_arm64e,
+                    objc.segs,
+                    slice.len(),
+                ) && let Some(sel) = read_cstr_at(slice, str_foff)
                 {
                     facts.referenced_selectors.insert(sel.to_string());
                 }
@@ -1148,25 +1173,22 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
         }
     }
 
-    // 3. Parse `__objc_classlist` & `__objc_catlist` -> `class_ro_t` -> `method_list_t`
     let mut seen_methods: HashSet<String> = HashSet::new();
     let mut property_accessors: HashSet<String> = HashSet::new();
-    let objc = ObjcSlice {
-        slice,
-        text_vmaddr,
-        is_arm64e,
-        segs: &segs,
-    };
 
-    for s in &sects {
+    for s in sects {
         if s.sect == "__objc_classlist" && s.size >= 8 {
             let count = (s.size / 8).min(262_144);
             for i in 0..count {
                 let p = s.fileoff + i * 8;
                 let cls_raw = u64::from_le_bytes(slice[p..p + 8].try_into().unwrap());
-                let Some((_, cls_foff)) =
-                    resolve_macho_ptr(cls_raw, text_vmaddr, is_arm64e, &segs, slice.len())
-                else {
+                let Some((_, cls_foff)) = resolve_macho_ptr(
+                    cls_raw,
+                    objc.text_vmaddr,
+                    objc.is_arm64e,
+                    objc.segs,
+                    slice.len(),
+                ) else {
                     continue;
                 };
                 if cls_foff + 40 > slice.len() {
@@ -1177,21 +1199,29 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                     u64::from_le_bytes(slice[cls_foff + 32..cls_foff + 40].try_into().unwrap())
                         & !0x7;
                 let mut cls_name = String::from("ObjCClass");
-                if let Some((_, ro_foff)) =
-                    resolve_macho_ptr(raw_bits, text_vmaddr, is_arm64e, &segs, slice.len())
-                    && ro_foff + 40 <= slice.len()
+                if let Some((_, ro_foff)) = resolve_macho_ptr(
+                    raw_bits,
+                    objc.text_vmaddr,
+                    objc.is_arm64e,
+                    objc.segs,
+                    slice.len(),
+                ) && ro_foff + 40 <= slice.len()
                 {
                     let name_ptr =
                         u64::from_le_bytes(slice[ro_foff + 24..ro_foff + 32].try_into().unwrap());
-                    if let Some((_, n_foff)) =
-                        resolve_macho_ptr(name_ptr, text_vmaddr, is_arm64e, &segs, slice.len())
-                        && let Some(cn) = read_cstr_at(slice, n_foff)
+                    if let Some((_, n_foff)) = resolve_macho_ptr(
+                        name_ptr,
+                        objc.text_vmaddr,
+                        objc.is_arm64e,
+                        objc.segs,
+                        slice.len(),
+                    ) && let Some(cn) = read_cstr_at(slice, n_foff)
                     {
                         cls_name = cn.to_string();
                     }
                     if let Some(props) = objc.ptr_at(ro_foff + 64) {
                         collect_property_accessors(
-                            &objc,
+                            objc,
                             props,
                             &cls_name,
                             false,
@@ -1200,20 +1230,24 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                     }
                     let mlist_ptr =
                         u64::from_le_bytes(slice[ro_foff + 32..ro_foff + 40].try_into().unwrap());
-                    if let Some((ml_vm, ml_foff)) =
-                        resolve_macho_ptr(mlist_ptr, text_vmaddr, is_arm64e, &segs, slice.len())
-                    {
+                    if let Some((ml_vm, ml_foff)) = resolve_macho_ptr(
+                        mlist_ptr,
+                        objc.text_vmaddr,
+                        objc.is_arm64e,
+                        objc.segs,
+                        slice.len(),
+                    ) {
                         parse_method_list_at(
                             slice,
                             ml_foff,
                             ml_vm,
                             &cls_name,
                             false,
-                            text_vmaddr,
-                            is_arm64e,
-                            &segs,
+                            objc.text_vmaddr,
+                            objc.is_arm64e,
+                            objc.segs,
                             &selrefs_ranges,
-                            &sorted_text_addrs,
+                            sorted_text_addrs,
                             &mut seen_methods,
                             &mut facts.defined_methods,
                         );
@@ -1221,20 +1255,28 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                 }
 
                 let isa_raw = u64::from_le_bytes(slice[cls_foff..cls_foff + 8].try_into().unwrap());
-                if let Some((_, meta_foff)) =
-                    resolve_macho_ptr(isa_raw, text_vmaddr, is_arm64e, &segs, slice.len())
-                    && meta_foff + 40 <= slice.len()
+                if let Some((_, meta_foff)) = resolve_macho_ptr(
+                    isa_raw,
+                    objc.text_vmaddr,
+                    objc.is_arm64e,
+                    objc.segs,
+                    slice.len(),
+                ) && meta_foff + 40 <= slice.len()
                 {
                     let meta_bits = u64::from_le_bytes(
                         slice[meta_foff + 32..meta_foff + 40].try_into().unwrap(),
                     ) & !0x7;
-                    if let Some((_, mro_foff)) =
-                        resolve_macho_ptr(meta_bits, text_vmaddr, is_arm64e, &segs, slice.len())
-                        && mro_foff + 40 <= slice.len()
+                    if let Some((_, mro_foff)) = resolve_macho_ptr(
+                        meta_bits,
+                        objc.text_vmaddr,
+                        objc.is_arm64e,
+                        objc.segs,
+                        slice.len(),
+                    ) && mro_foff + 40 <= slice.len()
                     {
                         if let Some(props) = objc.ptr_at(mro_foff + 64) {
                             collect_property_accessors(
-                                &objc,
+                                objc,
                                 props,
                                 &cls_name,
                                 true,
@@ -1244,20 +1286,24 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                         let mlist_ptr = u64::from_le_bytes(
                             slice[mro_foff + 32..mro_foff + 40].try_into().unwrap(),
                         );
-                        if let Some((ml_vm, ml_foff)) =
-                            resolve_macho_ptr(mlist_ptr, text_vmaddr, is_arm64e, &segs, slice.len())
-                        {
+                        if let Some((ml_vm, ml_foff)) = resolve_macho_ptr(
+                            mlist_ptr,
+                            objc.text_vmaddr,
+                            objc.is_arm64e,
+                            objc.segs,
+                            slice.len(),
+                        ) {
                             parse_method_list_at(
                                 slice,
                                 ml_foff,
                                 ml_vm,
                                 &cls_name,
                                 true,
-                                text_vmaddr,
-                                is_arm64e,
-                                &segs,
+                                objc.text_vmaddr,
+                                objc.is_arm64e,
+                                objc.segs,
                                 &selrefs_ranges,
-                                &sorted_text_addrs,
+                                sorted_text_addrs,
                                 &mut seen_methods,
                                 &mut facts.defined_methods,
                             );
@@ -1270,9 +1316,13 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
             for i in 0..count {
                 let p = s.fileoff + i * 8;
                 let cat_raw = u64::from_le_bytes(slice[p..p + 8].try_into().unwrap());
-                let Some((_, cat_foff)) =
-                    resolve_macho_ptr(cat_raw, text_vmaddr, is_arm64e, &segs, slice.len())
-                else {
+                let Some((_, cat_foff)) = resolve_macho_ptr(
+                    cat_raw,
+                    objc.text_vmaddr,
+                    objc.is_arm64e,
+                    objc.segs,
+                    slice.len(),
+                ) else {
                     continue;
                 };
                 if cat_foff + 32 > slice.len() {
@@ -1280,59 +1330,53 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                 }
                 let cat_name_ptr =
                     u64::from_le_bytes(slice[cat_foff..cat_foff + 8].try_into().unwrap());
-                let cat_name =
-                    resolve_macho_ptr(cat_name_ptr, text_vmaddr, is_arm64e, &segs, slice.len())
-                        .and_then(|(_, nf)| read_cstr_at(slice, nf))
-                        .unwrap_or("Category")
-                        .to_string();
+                let cat_name = resolve_macho_ptr(
+                    cat_name_ptr,
+                    objc.text_vmaddr,
+                    objc.is_arm64e,
+                    objc.segs,
+                    slice.len(),
+                )
+                .and_then(|(_, nf)| read_cstr_at(slice, nf))
+                .unwrap_or("Category")
+                .to_string();
                 if let Some(props) = objc.ptr_at(cat_foff + 40) {
                     collect_property_accessors(
-                        &objc,
+                        objc,
                         props,
                         &cat_name,
                         false,
                         &mut property_accessors,
                     );
                 }
-                let inst_ml =
-                    u64::from_le_bytes(slice[cat_foff + 16..cat_foff + 24].try_into().unwrap());
-                if let Some((ml_vm, ml_foff)) =
-                    resolve_macho_ptr(inst_ml, text_vmaddr, is_arm64e, &segs, slice.len())
-                {
-                    parse_method_list_at(
-                        slice,
-                        ml_foff,
-                        ml_vm,
-                        &cat_name,
-                        false,
-                        text_vmaddr,
-                        is_arm64e,
-                        &segs,
-                        &selrefs_ranges,
-                        &sorted_text_addrs,
-                        &mut seen_methods,
-                        &mut facts.defined_methods,
+                for (field_off, is_meta) in [(16usize, false), (24usize, true)] {
+                    let ml_ptr = u64::from_le_bytes(
+                        slice[cat_foff + field_off..cat_foff + field_off + 8]
+                            .try_into()
+                            .unwrap(),
                     );
-                }
-                let cls_ml =
-                    u64::from_le_bytes(slice[cat_foff + 24..cat_foff + 32].try_into().unwrap());
-                if let Some((ml_vm, ml_foff)) =
-                    resolve_macho_ptr(cls_ml, text_vmaddr, is_arm64e, &segs, slice.len())
-                {
-                    parse_method_list_at(
-                        slice,
-                        ml_foff,
-                        ml_vm,
-                        &cat_name,
-                        true,
-                        text_vmaddr,
-                        is_arm64e,
-                        &segs,
-                        &selrefs_ranges,
-                        &sorted_text_addrs,
-                        &mut seen_methods,
-                        &mut facts.defined_methods,
-                    );
+                    if let Some((ml_vm, ml_foff)) = resolve_macho_ptr(
+                        ml_ptr,
+                        objc.text_vmaddr,
+                        objc.is_arm64e,
+                        objc.segs,
+                        slice.len(),
+                    ) {
+                        parse_method_list_at(
+                            slice,
+                            ml_foff,
+                            ml_vm,
+                            &cat_name,
+                            is_meta,
+                            objc.text_vmaddr,
+                            objc.is_arm64e,
+                            objc.segs,
+                            &selrefs_ranges,
+                            sorted_text_addrs,
+                            &mut seen_methods,
+                            &mut facts.defined_methods,
+                        );
+                    }
                 }
             }
         }
@@ -1344,9 +1388,16 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
     for dm in &mut facts.defined_methods {
         dm.is_property_accessor = property_accessors.contains(&dm.display_name);
     }
+}
 
-    // 5. Extract resource reference literals from `__cstring`, `__ustring`, AND `__swift5_fieldmd` -> `__swift5_reflstr`!
-    for s in &sects {
+fn scan_resource_literals_and_small_strings(
+    slice: &[u8],
+    cputype: u32,
+    segs: &[SegMap],
+    sects: &[SectInfo],
+    facts: &mut MachoDeadStripFacts,
+) {
+    for s in sects {
         if s.sect == "__cstring" && s.size > 0 {
             let sub = &slice[s.fileoff..s.fileoff + s.size];
             for raw_s in sub.split(|&b| b == 0) {
@@ -1383,7 +1434,6 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                 insert_resource_literal_tokens(&txt, &mut facts.resource_tokens);
             }
         } else if s.sect == "__swift5_fieldmd" && s.size >= 16 {
-            // Walk Swift `FieldDescriptor` headers (16B) + `FieldRecord`s (12B each: Flags u32, MangledTypeName rel i32, FieldName rel i32)
             let mut cursor = 0usize;
             while cursor + 16 <= s.size {
                 let rec_size = u16::from_le_bytes(
@@ -1405,12 +1455,11 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
                 for fi in 0..num_fields {
                     let rec_off = s.fileoff + cursor + 16 + fi * rec_size;
                     let rec_vm = s.vmaddr + (cursor + 16 + fi * rec_size) as u64;
-                    // FieldName relative i32 at +8
                     let fn_rel =
                         i32::from_le_bytes(slice[rec_off + 8..rec_off + 12].try_into().unwrap());
                     if fn_rel != 0 {
                         let fn_vm = (rec_vm as i64 + 8).wrapping_add(fn_rel as i64) as u64;
-                        if let Some((_, fn_foff)) = map_vmaddr(fn_vm, &segs, slice.len())
+                        if let Some((_, fn_foff)) = map_vmaddr(fn_vm, segs, slice.len())
                             && let Some(field_name) = read_cstr_at(slice, fn_foff)
                         {
                             let norm = normalize_asset_identifier_key(field_name);
@@ -1425,11 +1474,9 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
         }
     }
 
-    // 6. Swift small-string literals (<= 15 UTF-8 bytes) never reach `__cstring`: decode them
-    //    from AArch64 immediate materialization in code and from 16-byte data constants.
     facts.has_swift_code = sects.iter().any(|s| s.sect.starts_with("__swift5_"));
     let mut small_strings: HashSet<String> = HashSet::new();
-    for s in &sects {
+    for s in sects {
         if s.size == 0 || is_zerofill_section(s.flags) {
             continue;
         }
@@ -1445,7 +1492,28 @@ pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStri
     for lit in &small_strings {
         insert_resource_literal_tokens(lit, &mut facts.resource_tokens);
     }
+}
 
+/// Extract streaming dead-strip & resource-reference facts from a single Mach-O binary in O(1) retained RAM.
+pub(crate) fn extract_macho_dead_strip_facts(raw: &[u8]) -> Option<MachoDeadStripFacts> {
+    let slice = select_preferred_macho_slice_64(raw)?;
+    let layout = parse_dead_strip_macho_layout(slice)?;
+    let mut facts = MachoDeadStripFacts::default();
+    let sorted_text_addrs = scan_symtab_dead_strip_facts(slice, layout.symtab, &mut facts);
+    let objc = ObjcSlice {
+        slice,
+        text_vmaddr: layout.text_vmaddr,
+        is_arm64e: layout.is_arm64e,
+        segs: &layout.segs,
+    };
+    scan_objc_selrefs_and_methods(&objc, &layout.sects, &sorted_text_addrs, &mut facts);
+    scan_resource_literals_and_small_strings(
+        slice,
+        layout.cputype,
+        &layout.segs,
+        &layout.sects,
+        &mut facts,
+    );
     Some(facts)
 }
 
@@ -1773,437 +1841,5 @@ fn is_short_facet_name(facet_name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn property_accessor_selectors_follow_default_custom_and_readonly_attributes() {
-        assert_eq!(
-            property_accessor_selectors("title", "T@\"NSString\",C,N,V_title"),
-            vec!["title", "setTitle:"]
-        );
-        assert_eq!(
-            property_accessor_selectors("enabled", "Tc,N,GisEnabled,SsetOn:"),
-            vec!["isEnabled", "setOn:"]
-        );
-        assert_eq!(
-            property_accessor_selectors("count", "Tq,R,N"),
-            vec!["count"]
-        );
-    }
-
-    #[test]
-    fn resolves_chained_fixups_and_blocks_external_bind_ordinals() {
-        let segs = [
-            SegMap {
-                vmaddr: 0x1_0000_0000,
-                vmsize: 0x10_0000,
-                fileoff: 0,
-                filesize: 0x10_0000,
-            },
-            SegMap {
-                vmaddr: 0x1_0010_0000,
-                vmsize: 0x4_0000,
-                fileoff: 0x10_0000,
-                filesize: 0x4_0000,
-            },
-        ];
-
-        let chained_offset_ptr = (4u64 << 51) | 0x0010_0200;
-        let hit = resolve_macho_ptr(chained_offset_ptr, 0x1_0000_0000, false, &segs, 0x14_0000);
-        assert_eq!(hit, Some((0x1_0010_0200, 0x10_0200)));
-
-        let bind_ptr = (1u64 << 63) | 0x0000_0080;
-        assert_eq!(
-            resolve_macho_ptr(bind_ptr, 0x1_0000_0000, false, &segs, 0x14_0000),
-            None
-        );
-
-        let arm64e_auth = (1u64 << 63) | (0x1234u64 << 32) | 0x4200;
-        let hit_e = resolve_macho_ptr(arm64e_auth, 0x1_0000_0000, true, &segs, 0x14_0000);
-        assert_eq!(hit_e, Some((0x1_0000_4200, 0x4200)));
-    }
-
-    #[test]
-    fn swift_asset_symbol_camel_case_matches_snake_and_kebab_facets() {
-        let mut tokens = HashSet::new();
-        let sym = "_$s21DeveloperToolsSupport13ImageResourceV4DemoE20onboardingHeroBannerACvgZ";
-        let (_, key) = extract_swift_asset_resource_ident(sym).expect("ImageResource prop");
-        tokens.insert(key);
-        assert!(is_car_facet_referenced("onboarding-hero_banner", &tokens));
-        assert!(is_car_facet_referenced(
-            "Brand/onboarding_hero_banner",
-            &tokens
-        ));
-        assert!(!is_car_facet_referenced("unused-holiday-promo", &tokens));
-    }
-
-    #[test]
-    fn symbolset_vector_glyph_cstring_dot_names_do_not_mask_sibling_symbols() {
-        let mut tokens = HashSet::new();
-        insert_resource_literal_tokens("brand.sparkle.fill", &mut tokens);
-        insert_resource_literal_tokens("vip", &mut tokens);
-        insert_resource_literal_tokens("Assets/hero_card@3x~iphone.png", &mut tokens);
-
-        // `brand.sparkle.fill` is referenced, so it MUST match `brand.sparkle.fill`:
-        assert!(is_car_facet_referenced("brand.sparkle.fill", &tokens));
-        // CRITICAL: referencing `brand.sparkle.fill` must NOT falsely mark sibling `brand.sparkle` as referenced!
-        assert!(!is_car_facet_referenced("brand.sparkle", &tokens));
-        // 3-char symbol/asset `vip` matches:
-        assert!(is_car_facet_referenced("vip", &tokens));
-        // Known file extension `.png` + `@3x~iphone` scale/idiom stripped cleanly:
-        assert!(is_car_facet_referenced("hero_card", &tokens));
-    }
-
-    #[test]
-    fn swift_image_resource_flat_and_namespaced_symbol_extraction() {
-        // Flat custom SF Symbol `brand.sparkle.fill.symbolset` -> `ImageResource.brandSparkleFill`
-        let flat_sym = "_$s21DeveloperToolsSupport13ImageResourceV4DemoE16brandSparkleFillACvgZ";
-        let (_, flat_key) =
-            extract_swift_asset_resource_ident(flat_sym).expect("flat ImageResource");
-        assert_eq!(flat_key, "brandsparklefill");
-
-        let mut tokens = HashSet::new();
-        tokens.insert(flat_key);
-        assert!(is_car_facet_referenced("brand.sparkle.fill", &tokens));
-        assert!(!is_car_facet_referenced("brand.sparkle", &tokens));
-
-        // Namespaced `provides-namespace` folder `Brand/Icons/sparkle.fill.symbolset` -> `ImageResource.Brand.Icons.sparkleFill`
-        let ns_sym =
-            "_$s21DeveloperToolsSupport13ImageResourceV4DemoE5BrandO5IconsO11sparkleFillACvgZ";
-        let (_, ns_key) =
-            extract_swift_asset_resource_ident(ns_sym).expect("namespaced ImageResource");
-        assert_eq!(ns_key, "brandiconssparklefill");
-        let mut ns_tokens = HashSet::new();
-        ns_tokens.insert(ns_key);
-        assert!(is_car_facet_referenced(
-            "Brand/Icons/sparkle.fill",
-            &ns_tokens
-        ));
-        assert!(!is_car_facet_referenced(
-            "Other/Icons/sparkle.fill",
-            &ns_tokens
-        ));
-
-        // ColorResource getter
-        let color_sym = "_$s21DeveloperToolsSupport13ColorResourceV4DemoE14surfacePrimaryACvgZ";
-        let (_, color_key) = extract_swift_asset_resource_ident(color_sym).expect("ColorResource");
-        assert_eq!(color_key, "surfaceprimary");
-
-        // Constructor `ImageResource.init(name:bundle:)` must NOT emit a fake `"init"` token!
-        let init_sym =
-            "_$s21DeveloperToolsSupport13ImageResourceV4name6bundleACSS_So8NSBundleCtcfC";
-        assert!(extract_swift_asset_resource_ident(init_sym).is_none());
-    }
-
-    #[test]
-    fn finalize_dead_strip_audit_separates_vector_glyphs_from_other_car_facets() {
-        let mut mf = MachoDeadStripFacts::default();
-        insert_resource_literal_tokens("wallet.pass.fill", &mut mf.resource_tokens);
-
-        let facets = vec![
-            (
-                "Assets.car::wallet.pass.fill".to_string(),
-                crate::car::AssetKind::VectorGlyph,
-                2048,
-            ),
-            (
-                "Assets.car::wallet.pass".to_string(),
-                crate::car::AssetKind::VectorGlyph,
-                3072,
-            ),
-            (
-                "Assets.car::UnusedBanner".to_string(),
-                crate::car::AssetKind::Image,
-                8192,
-            ),
-        ];
-
-        let audit = finalize_dead_strip_audit(vec![mf], vec![], &[], &[], &facets);
-        assert_eq!(audit.audited_vector_glyph_count, 2);
-        assert_eq!(audit.unused_vector_glyph_count, 1);
-        assert_eq!(audit.unused_vector_glyph_bytes, 3072);
-        assert_eq!(
-            audit.unused_vector_glyphs[0].path,
-            "Assets.car::wallet.pass"
-        );
-        assert_eq!(audit.unused_car_facet_count, 2);
-        assert_eq!(audit.unused_car_facet_bytes, 3072 + 8192);
-    }
-
-    #[test]
-    fn decode_swift_small_string_accepts_only_self_consistent_words() {
-        // "BrandColor": 8 bytes in w0, "or" + discriminator 0xEA in w1.
-        assert_eq!(
-            decode_swift_small_string(0x6c6f_4364_6e61_7242, 0xea00_0000_0000_726f).as_deref(),
-            Some("BrandColor")
-        );
-        assert_eq!(
-            decode_swift_small_string(0x6e6f_736a, 0xe400_0000_0000_0000).as_deref(),
-            Some("json")
-        );
-        // Non-ASCII "café" uses discriminator 0xA5.
-        let w0 = u64::from_le_bytes(*b"caf\xc3\xa9\0\0\0");
-        assert_eq!(
-            decode_swift_small_string(w0, 0xa500_0000_0000_0000).as_deref(),
-            Some("café")
-        );
-        // Length / padding / flag mismatches are rejected.
-        assert_eq!(
-            decode_swift_small_string(0x6e6f_736a, 0xe500_0000_0000_0000),
-            None
-        );
-        assert_eq!(
-            decode_swift_small_string(0x6e6f_736a, 0xe300_0000_0000_0000),
-            None
-        );
-        assert_eq!(
-            decode_swift_small_string(0x6e6f_736a, 0xa400_0000_0000_0000),
-            None
-        );
-        assert_eq!(decode_swift_small_string(w0, 0xe500_0000_0000_0000), None);
-        assert_eq!(
-            decode_swift_small_string(0x6e6f_736a, 0xc400_0000_0000_0000),
-            None
-        );
-        assert_eq!(decode_swift_small_string(0, 0xe000_0000_0000_0000), None);
-        assert_eq!(
-            decode_swift_small_string(0x0a0d_0a0d, 0xe400_0000_0000_0000),
-            None
-        );
-    }
-
-    #[test]
-    fn arm64_bitmask_immediates_decode_like_the_architecture_reference() {
-        use yaxpeax_arm::armv8::a64::{Opcode, Operand};
-
-        let decode_orr_imm = |n: u32, imms: u32, immr: u32, is_64: bool| -> Option<u64> {
-            if !is_64 && n != 0 {
-                return None;
-            }
-            let sf = u32::from(is_64) << 31;
-            let word = sf | 0x3200_0000 | (n << 22) | (immr << 16) | (imms << 10) | (31 << 5);
-            let inst = crate::arm64::decode_arm64_word(word.to_le_bytes())?;
-            if inst.opcode != Opcode::ORR {
-                return None;
-            }
-            match inst.operands[2] {
-                Operand::Immediate(v) if !is_64 && v != 0 && v != u32::MAX => Some(u64::from(v)),
-                Operand::Imm64(v) if is_64 && v != 0 && v != u64::MAX => Some(v),
-                _ => None,
-            }
-        };
-
-        // (N, imms, immr) -> value, per the Arm ARM `DecodeBitMasks` pseudocode.
-        assert_eq!(decode_orr_imm(1, 0b000000, 0, true), Some(1));
-        assert_eq!(
-            decode_orr_imm(0, 0b111100, 0, true),
-            Some(0x5555_5555_5555_5555)
-        );
-        assert_eq!(decode_orr_imm(0, 0b000111, 0, false), Some(0xff));
-        assert_eq!(decode_orr_imm(1, 0b111111, 0, true), None);
-        assert_eq!(decode_orr_imm(1, 0b000000, 0, false), None);
-    }
-
-    #[test]
-    fn arm64_movz_movk_pairs_decode_and_calls_clobber_argument_registers() {
-        fn movz(rd: u32, imm: u32, hw: u32) -> u32 {
-            0xd280_0000 | (hw << 21) | (imm << 5) | rd
-        }
-        fn movk(rd: u32, imm: u32, hw: u32) -> u32 {
-            0xf280_0000 | (hw << 21) | (imm << 5) | rd
-        }
-        let mut code: Vec<u32> = vec![
-            // "BrandColor" in x0/x1, interleaved with an unrelated `mov x8, x19`.
-            movz(0, 0x7242, 0),
-            movk(0, 0x6e61, 1),
-            movk(0, 0x4364, 2),
-            0xaa13_03e8,
-            movk(0, 0x6c6f, 3),
-            movz(1, 0x726f, 0),
-            movk(1, 0xea00, 3),
-            0x9400_0000, // bl
-            // After the call x0 holds a return value: a new discriminator word must not pair
-            // with the stale "BrandCol" first word.
-            movz(1, 0x6f6c, 0),
-            movk(1, 0xea00, 3),
-        ];
-        code.push(0xd65f_03c0); // ret
-        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mut out = HashSet::new();
-        collect_arm64_small_string_literals(&bytes, &mut out);
-        assert_eq!(
-            out.into_iter().collect::<Vec<_>>(),
-            vec!["BrandColor".to_string()]
-        );
-    }
-
-    #[test]
-    fn finalize_marks_short_names_low_confidence_only_in_swift_binaries() {
-        let facets = vec![
-            (
-                "Assets.car::UnusedTint".to_string(),
-                crate::car::AssetKind::Image,
-                512,
-            ),
-            (
-                "Assets.car::unused_winter_2022_promo".to_string(),
-                crate::car::AssetKind::Image,
-                4096,
-            ),
-        ];
-        let files = vec![
-            ("stale-kit.json".to_string(), 100u64),
-            ("Config/stale_experiments_2022.json".to_string(), 200u64),
-        ];
-        let swift_facts = || {
-            let mut mf = MachoDeadStripFacts {
-                has_swift_code: true,
-                ..Default::default()
-            };
-            insert_resource_literal_tokens("referenced-only", &mut mf.resource_tokens);
-            mf
-        };
-
-        let audit = finalize_dead_strip_audit(vec![swift_facts()], vec![], &[], &files, &facets);
-        assert_eq!(audit.unused_car_facet_count, 1);
-        assert_eq!(
-            audit.unused_car_facets[0].path,
-            "Assets.car::unused_winter_2022_promo"
-        );
-        assert_eq!(audit.unused_car_facets[0].confidence, "medium");
-        assert_eq!(audit.low_confidence_unused_car_facet_count, 1);
-        assert_eq!(audit.low_confidence_unused_car_facet_bytes, 512);
-        assert_eq!(
-            audit.low_confidence_unused_car_facets[0].path,
-            "Assets.car::UnusedTint"
-        );
-        assert_eq!(audit.low_confidence_unused_car_facets[0].confidence, "low");
-        assert!(!audit.low_confidence_unused_car_facets[0].reason.is_empty());
-        assert_eq!(audit.unused_resource_count, 1);
-        assert_eq!(
-            audit.unused_resources[0].path,
-            "Config/stale_experiments_2022.json"
-        );
-        assert_eq!(audit.low_confidence_unused_resource_count, 1);
-        assert_eq!(
-            audit.low_confidence_unused_resources[0].path,
-            "stale-kit.json"
-        );
-
-        // Without Swift code nothing hides in small-string immediates: everything is `medium`.
-        let mut objc_only = swift_facts();
-        objc_only.has_swift_code = false;
-        let audit = finalize_dead_strip_audit(vec![objc_only], vec![], &[], &files, &facets);
-        assert_eq!(audit.unused_car_facet_count, 2);
-        assert_eq!(audit.unused_resource_count, 2);
-        assert_eq!(audit.low_confidence_unused_car_facet_count, 0);
-        assert_eq!(audit.low_confidence_unused_resource_count, 0);
-        assert!(audit
-            .unused_car_facets
-            .iter()
-            .all(|e| e.confidence == "medium"));
-    }
-
-    /// Real `swiftc -O` fixtures: Swift keeps string literals of up to 15 UTF-8 bytes out of
-    /// `__cstring` (immediates in code, 16-byte constants in data), so the resource-token scan
-    /// must decode them. Compiled once per test binary.
-    #[cfg(all(target_os = "macos", feature = "oracle-tests"))]
-    mod swift_small_string_literals {
-        use super::*;
-        use std::process::Command;
-        use std::sync::OnceLock;
-
-        const FIXTURE: &str = r#"
-import SwiftUI
-import Foundation
-
-@inline(never) func loadJSON(_ name: String) -> URL? {
-    Bundle.main.url(forResource: name, withExtension: "json")
-}
-
-struct Names { static let hero = "onboarding_hero" }
-let catalog = ["promo-v2", "BannerImageWideLarge"]
-
-struct Swatch: View {
-    var body: some View {
-        VStack {
-            Color("BrandColor")
-            Image("icon")
-            Image("onboarding_banner_v2")
-            Image("café")
-            Text(Names.hero)
-        }
-    }
-}
-
-print(loadJSON("kit-message") as Any, catalog)
-print(Swatch().body)
-"#;
-
-        struct Fixture {
-            _dir: tempfile::TempDir,
-            tokens: HashSet<String>,
-        }
-
-        fn fixture() -> &'static Fixture {
-            static F: OnceLock<Fixture> = OnceLock::new();
-            F.get_or_init(|| {
-                let dir = tempfile::tempdir().unwrap();
-                let src = dir.path().join("main.swift");
-                let bin = dir.path().join("SmallStrings");
-                std::fs::write(&src, FIXTURE).unwrap();
-                let st = Command::new("/usr/bin/xcrun")
-                    .args(["swiftc", "-O", "-target", "arm64-apple-macos14.0"])
-                    .arg(&src)
-                    .arg("-o")
-                    .arg(&bin)
-                    .status()
-                    .expect("invoking swiftc");
-                assert!(st.success(), "swiftc failed");
-                let raw = std::fs::read(&bin).unwrap();
-                let facts = extract_macho_dead_strip_facts(&raw).expect("Mach-O facts");
-                Fixture {
-                    _dir: dir,
-                    tokens: facts.resource_tokens,
-                }
-            })
-        }
-
-        #[test]
-        fn swift_small_string_resource_names_count_as_referenced() {
-            let tokens = &fixture().tokens;
-            // <= 8 bytes, 9..=15 bytes (immediates and 16-byte data constants), >= 16 bytes, non-ASCII.
-            for facet in [
-                "icon",
-                "BrandColor",
-                "onboarding_hero",
-                "promo-v2",
-                "café",
-                "onboarding_banner_v2",
-                "BannerImageWideLarge",
-            ] {
-                assert!(
-                    is_car_facet_referenced(facet, tokens),
-                    "{facet} should be referenced by the swiftc -O fixture"
-                );
-            }
-            assert!(is_resource_referenced(
-                "FixtureKit_FixtureKit.bundle/kit-message.json",
-                tokens
-            ));
-        }
-
-        #[test]
-        fn swift_small_string_decoding_does_not_mark_absent_short_names() {
-            let tokens = &fixture().tokens;
-            for facet in ["UnusedTint", "zzq", "onboarding_her"] {
-                assert!(
-                    !is_car_facet_referenced(facet, tokens),
-                    "{facet} is not in the fixture and must stay unreferenced"
-                );
-            }
-            assert!(!is_resource_referenced("stale-kit.json", tokens));
-        }
-    }
-}
+#[path = "dead_strip_tests.rs"]
+mod tests;

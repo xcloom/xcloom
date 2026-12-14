@@ -8,6 +8,10 @@ import XCTest
 final class HostedParityTests: XCTestCase {
     @MainActor
     func testHostedEnvironmentParityProbe() throws {
+        let callback = XCTestExpectation(description: "main queue callback")
+        DispatchQueue.main.async { callback.fulfill() }
+        XCTAssertEqual(XCTWaiter.wait(for: [callback], timeout: 5), .completed)
+
         // 1. Data container & home directory check
         let homeDir = NSHomeDirectory()
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first

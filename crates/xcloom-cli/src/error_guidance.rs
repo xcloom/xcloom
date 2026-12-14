@@ -76,10 +76,26 @@ pub(crate) fn guidance(
     facts: &ErrorFacts,
     command: Option<&str>,
 ) -> ErrorGuidance {
-    let report = xcloom_core::explain::explain_error_text(
-        &format!("xcloom: error [{code}]: {message}"),
-        None,
-    );
+    if code == "no_affected_tests" {
+        return ErrorGuidance {
+            summary: "No tests ran.".to_string(),
+            likely_cause: first_sentence(message),
+            next_command: "Check which tests the scheme or package enables, check the changed files and filters, or pass --allow-empty when an empty affected selection is expected.".to_string(),
+            available_schemes: Vec::new(),
+        };
+    }
+    if matches!(code, "build_failed" | "runtime_error")
+        && message.contains("reading bundle resource '")
+        && message.contains("' for target '")
+        && facts.next_command.is_none()
+    {
+        return ErrorGuidance {
+            summary: summary_line(code, message),
+            likely_cause: "The target could not read a file or folder listed in Copy Bundle Resources.".into(),
+            next_command: "Restore the input or follow the project's setup instructions, then repeat the same command.".into(),
+            available_schemes: facts.available_schemes.clone(),
+        };
+    }
     if let Some(missing) = MissingArgument::parse(message) {
         return ErrorGuidance {
             summary: summary_line(code, message),
@@ -88,6 +104,10 @@ pub(crate) fn guidance(
             available_schemes: facts.available_schemes.clone(),
         };
     }
+    let report = xcloom_core::explain::explain_error_text(
+        &format!("xcloom: error [{code}]: {message}"),
+        None,
+    );
     let diagnosis = report.diagnoses.first();
     let likely_cause = facts
         .likely_cause
@@ -285,14 +305,10 @@ const REDACTED_ERROR_FIELDS: [&str; 4] = ["message", "detail", "next_command", "
 /// Add the guidance fields an error object lacks. Fields already set (by the site, or by an
 /// earlier pass) are kept. Returns whether anything was added or redacted.
 pub(crate) fn complete_error_object(error: &mut Map<String, Value>, command: Option<&str>) -> bool {
-    let present = |error: &Map<String, Value>, k: &str| {
-        error
-            .get(k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-    };
-    let is_error_object = present(error, "code") || present(error, "message");
-    if !is_error_object {
+    fn field<'a>(error: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        error.get(key)?.as_str().filter(|s| !s.trim().is_empty())
+    }
+    if field(error, "code").is_none() && field(error, "message").is_none() {
         return false;
     }
     // Fields built outside `render_error_message` (build reports, MCP results, a site's own
@@ -309,49 +325,32 @@ pub(crate) fn complete_error_object(error: &mut Map<String, Value>, command: Opt
     }
     if ["summary", "likely_cause", "next_command"]
         .iter()
-        .all(|k| present(error, k))
+        .all(|k| field(error, k).is_some())
     {
         return redacted;
     }
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|c| !c.is_empty())
-        .unwrap_or("runtime_error")
-        .to_string();
-    let message = ["message", "detail"]
-        .iter()
-        .find_map(|k| error.get(*k).and_then(Value::as_str))
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or(&code)
-        .to_string();
+    let text = |key: &str| field(error, key);
+    let code = text("code").unwrap_or("runtime_error");
+    let message = text("message").or_else(|| text("detail")).unwrap_or(code);
     let facts = ErrorFacts {
-        next_command: error
-            .get("next_command")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        likely_cause: error
-            .get("likely_cause")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        next_command: text("next_command").map(str::to_owned),
+        likely_cause: text("likely_cause").map(str::to_owned),
         available_schemes: error
             .get("available_schemes")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
     };
-    let g = guidance(&code, &message, &facts, command);
+    let g = guidance(code, message, &facts, command);
     for (key, value) in [
         ("summary", g.summary),
         ("likely_cause", g.likely_cause),
         ("next_command", g.next_command),
     ] {
-        if !present(error, key) {
+        if field(error, key).is_none() {
             error.insert(key.into(), Value::from(value));
         }
     }
@@ -362,18 +361,17 @@ pub(crate) fn complete_error_object(error: &mut Map<String, Value>, command: Opt
 }
 
 /// Complete the `error` object of a failed document (`ok: false`). Returns whether it changed.
-/// A `build_failed` report with compiler errors in `diagnostics[]` points at the first of them
-/// and at rerunning the build after the fix ([`compile_error_guidance`]).
+/// Use the report's results before falling back to generic advice for an error code.
 pub(crate) fn complete_document_error(doc: &mut Value, command: Option<&str>) -> bool {
     if doc.get("ok") != Some(&Value::Bool(false)) {
         return false;
     }
-    let compile = compile_error_guidance(doc, command);
+    let report = report_error_guidance(doc, command);
     doc.get_mut("error")
         .and_then(Value::as_object_mut)
         .is_some_and(|e| {
             let mut changed = false;
-            if let Some((cause, next)) = compile {
+            if let Some((cause, next)) = report {
                 for (key, value) in [("likely_cause", cause), ("next_command", next)] {
                     if e.get(key).and_then(Value::as_str).is_none_or(str::is_empty) {
                         e.insert(key.into(), Value::from(value));
@@ -389,38 +387,61 @@ pub(crate) fn complete_document_error(doc: &mut Value, command: Option<&str>) ->
 /// build`.
 const REBUILD_COMMANDS: &[&str] = &["build", "run", "test", "archive"];
 
-/// `(likely_cause, next_command)` for a `build_failed` document whose `diagnostics[]` holds
-/// compiler errors: `2 compile errors; first at App/View.swift:87:18` and `xcloom build`. The
-/// fix is in the code, so `xcloom doctor` would send an agent the wrong way. Only errors with a
-/// file count: build drivers add lines without one (`SwiftCompile normal arm64 failed`,
-/// `Build failed`) around the compiler's own.
-fn compile_error_guidance(doc: &Value, command: Option<&str>) -> Option<(String, String)> {
-    if doc["error"]["code"].as_str() != Some("build_failed") {
-        return None;
+fn report_error_guidance(doc: &Value, command: Option<&str>) -> Option<(String, String)> {
+    match doc["error"]["code"].as_str()? {
+        "test_failed" | "test_report_incomplete"
+            if doc["flake_report"]["history_warning"].is_string() =>
+        {
+            return Some((
+                "The shared retry history does not represent this test run.".into(),
+                "Fix the reported problem, then use --only-testing with the exact test IDs from this report.".into(),
+            ));
+        }
+        "test_report_incomplete" if doc["flake_report"]["failed_configurations"].is_object() => {
+            return Some((
+                "The run did not confirm every previously failing test configuration.".into(),
+                "Restore the original test plan settings and repeat the failed selection. For intentional changes, run the full selection without --only-failed.".into(),
+            ));
+        }
+        "test_failed" if doc["executed"] == 0 && doc["suggested_test_id"].is_string() => {
+            return Some((
+                "Xcode lists a different spelling of the requested test.".into(),
+                "Copy suggested_test_id, including its backticks, into --only-testing or the MCP only_testing array.".into(),
+            ));
+        }
+        // A build or launch failure leaves the last recorded test outcomes intact.
+        "test_failed" if doc["failed"] == 0 || doc["executed"] == 0 => {
+            let cause = if doc["error"]["stage"] == "build" {
+                "The test build failed before any test ran. Failure history may refer to an earlier run."
+            } else if doc["executed"] == 0 {
+                "No test results were reported. Failure history may refer to an earlier run."
+            } else {
+                "The test command failed without reporting a failed test."
+            };
+            return Some((cause.into(), "Fix the reported error, then repeat the original test request with the same options.".into()));
+        }
+        "build_failed" => {}
+        _ => return None,
     }
-    let errors: Vec<&Value> = doc["diagnostics"]
+    // Ignore driver summaries without a file so each compiler error counts once.
+    let mut errors = doc["diagnostics"]
         .as_array()?
         .iter()
-        .filter(|d| d["severity"].as_str() == Some("error") && d["file"].is_string())
-        .collect();
-    let first = errors.first()?;
+        .filter(|d| d["severity"].as_str() == Some("error") && d["file"].is_string());
+    let first = errors.next()?;
     let file = first["file"].as_str()?;
     let at = match (first["line"].as_u64(), first["column"].as_u64()) {
         (Some(line), Some(col)) => format!("{file}:{line}:{col}"),
         (Some(line), None) => format!("{file}:{line}"),
         _ => file.to_string(),
     };
-    let n = errors.len();
-    let noun = if n == 1 {
-        "compile error"
-    } else {
-        "compile errors"
-    };
+    let n = 1 + errors.count();
+    let plural = if n == 1 { "" } else { "s" };
     let cmd = command
         .filter(|c| REBUILD_COMMANDS.contains(c))
         .unwrap_or("build");
     Some((
-        format!("{n} {noun}; first at {at}"),
+        format!("{n} compile error{plural}; first at {at}"),
         format!("xcloom {cmd}"),
     ))
 }

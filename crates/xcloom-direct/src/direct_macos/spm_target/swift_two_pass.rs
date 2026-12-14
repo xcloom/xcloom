@@ -1,6 +1,23 @@
 //! Two-pass incremental `swift-frontend` compilation and per-file `.o` CAS for SwiftPM targets.
 
-use super::*;
+use super::{
+    append_vfsoverlay_args, build_swift_frontend_emit_module_args_pure, collect_own_swift_path_set,
+    collect_tracked_swiftmodule_dirs, compute_swift_module_abi_digest, display_rel, effective_jobs,
+    fingerprint_xcframework_slice, fs, hash_modulemap_normalized, hash_swiftmodule_dir,
+    lookup_swift_perfile_cas, mark_perfile_swift_env_seen, parse_direct_compiler_warnings,
+    perf_core_jobs, perfile_cas_enabled, perfile_swift_env_seen,
+    plan_dynamic_swift_argv_for_prepared, raw_swiftmodule_digest, read_cached_sidecar_diagnostics,
+    record_swift_perfile_cas, run_direct_tool_ctx_capture, run_swift_frontend_lpt_batches,
+    wait_pcm_ready, write_swift_spm_objc_modulemap, CompiledHostMacroPlugin, Condvar,
+    DepPathNormalizer, Instant, Mutex, Ordering, ParsedSwiftAbiDescriptor, PathBuf, PublishMeta,
+    ResolvedSpmTarget, ResolvedXcFrameworkSlice, Sha256, SpmBuildTuning, SpmInterfaceInfo,
+    SpmSingleTargetSpec, SpmSwiftCompileResult, SpmSwiftStageCtx, SpmTargetProfile, StatHashCache,
+    SwiftAbiDigestResult, SwiftEmitModuleArgSpec, SwiftFrontendBatchSpec, SwiftPerFileEnv,
+    SwiftPerFileMemo, ToolKind,
+};
+use anyhow::Result;
+use rayon::prelude::*;
+use sha2::Digest;
 
 pub(in crate::direct_macos) struct SpmPerFileEnvKeyInputs<'a> {
     pub(in crate::direct_macos) tc_domain: &'a [u8; 32],
@@ -138,6 +155,7 @@ where
         common_args,
         base_fe_common_args,
         prepared_explicit,
+        appintents_protocols_path: _,
     } = stage;
     let SpmSingleTargetSpec {
         spec,
@@ -265,7 +283,7 @@ where
                 .iter()
                 .map(|sp| sp.display().to_string())
                 .collect();
-            let fe_args = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
+            let mut fe_args = build_swift_frontend_emit_module_args_pure(&SwiftEmitModuleArgSpec {
                 mod_dst,
                 abi_dst: Some(abi_dst),
                 objc_header_arg: Some(&objc_hdr_str),
@@ -274,6 +292,21 @@ where
                 fe_common: &fe_common_args,
                 input_args: &input_args,
             });
+            if req.emit_module_doc_and_source_info {
+                let m = &spec.module_name;
+                fe_args.extend([
+                    "-emit-module-doc-path".to_string(),
+                    mod_stage
+                        .join(format!("{m}.swiftdoc"))
+                        .display()
+                        .to_string(),
+                    "-emit-module-source-info-path".to_string(),
+                    mod_stage
+                        .join(format!("{m}.swiftsourceinfo"))
+                        .display()
+                        .to_string(),
+                ]);
+            }
             run_direct_tool_ctx_capture(
                 sf_bin,
                 &fe_args,
@@ -302,6 +335,29 @@ where
                     "-Xfrontend".to_string(),
                     "-experimental-skip-non-inlinable-function-bodies-without-types".to_string(),
                 ];
+                if req.emit_module_doc_and_source_info {
+                    let m = &spec.module_name;
+                    emit_args.extend([
+                        "-Xfrontend".to_string(),
+                        "-emit-module-doc-path".to_string(),
+                        "-Xfrontend".to_string(),
+                        mod_stage
+                            .join(format!("{m}.swiftdoc"))
+                            .display()
+                            .to_string(),
+                        "-Xfrontend".to_string(),
+                        "-emit-module-source-info-path".to_string(),
+                        "-Xfrontend".to_string(),
+                        mod_stage
+                            .join(format!("{m}.swiftsourceinfo"))
+                            .display()
+                            .to_string(),
+                        "-Xfrontend".to_string(),
+                        "-emit-abi-descriptor-path".to_string(),
+                        "-Xfrontend".to_string(),
+                        abi_dst.display().to_string(),
+                    ]);
+                }
                 if is_debug {
                     emit_args.push("-Xfrontend".into());
                     emit_args.push("-dwarf-version=5".into());
@@ -604,6 +660,46 @@ where
         dep_arts.iter().filter_map(|da| da.swiftmodule_dir.clone()),
     );
 
+    let make_iface_info =
+        |abi_digest: [u8; 32], abi_pruned: bool, swift_objc_mm: Option<PathBuf>| SpmInterfaceInfo {
+            module_name: spec.module_name.clone(),
+            swiftmodule_dir: Some(mod_stage.clone()),
+            swiftmodule_digest: Some(abi_digest),
+            abi_pruned,
+            recompiled_this_build: true,
+            public_headers_dir: spec.public_headers_dir.clone(),
+            modulemap_path: swift_objc_mm,
+            macro_plugins: published_macros.to_vec(),
+            xcframeworks: published_xcframeworks.to_vec(),
+            linker_frameworks: linker_frameworks.to_vec(),
+            linker_libraries: linker_libraries.to_vec(),
+            has_cxx,
+            compile_framework_dir: None,
+        };
+    let make_pf_env =
+        |abi_digest: [u8; 32], abi_pruned: bool, parsed_abi, supp: Option<[u8; 32]>| {
+            let intra_iface = if abi_pruned && enable_spm_testing {
+                abi_digest
+            } else {
+                raw_swiftmodule_digest(&spec.module_name, &mod_stage)
+            };
+            SwiftPerFileEnv {
+                target_env_key,
+                intra_module_iface_digest: intra_iface,
+                parsed_abi,
+                supplement_digest: supp,
+                enable_testing: enable_spm_testing,
+                uses_appintents: false,
+                normalizer: &normalizer,
+                own_swift_files: own_swift_set.clone(),
+                tracked_swiftmodule_dirs: tracked_smod_dirs.clone(),
+                cache_dir,
+                global_cache_dir: pf_global_dir,
+                stat_cache,
+                memo: SwiftPerFileMemo::default(),
+            }
+        };
+
     // Cold local SwiftPM targets (`>= 24` files): overlap Tier-0 `-emit-module` with
     // LPT Stage-2 `-c` so `.swiftmodule` publishes immediately to unlock downstream
     // targets while Stage-2 makes concurrent progress (throttled on large non-leaf
@@ -628,20 +724,11 @@ where
                 if let Ok((_, _, _, abi_res, _, _, swift_objc_mm, _)) = &r
                     && let Some(f) = pub_slot.lock().unwrap().take()
                 {
-                    f(SpmInterfaceInfo {
-                        module_name: spec.module_name.clone(),
-                        swiftmodule_dir: Some(mod_stage.clone()),
-                        swiftmodule_digest: Some(abi_res.digest),
-                        abi_pruned: abi_res.is_abi_pruned,
-                        recompiled_this_build: true,
-                        public_headers_dir: spec.public_headers_dir.clone(),
-                        modulemap_path: swift_objc_mm.clone(),
-                        macro_plugins: published_macros.to_vec(),
-                        xcframeworks: published_xcframeworks.to_vec(),
-                        linker_frameworks: linker_frameworks.to_vec(),
-                        linker_libraries: linker_libraries.to_vec(),
-                        has_cxx,
-                    });
+                    f(make_iface_info(
+                        abi_res.digest,
+                        abi_res.is_abi_pruned,
+                        swift_objc_mm.clone(),
+                    ));
                 }
                 {
                     let mut done = s1_done_gate.0.lock().unwrap();
@@ -669,30 +756,12 @@ where
             target_diagnostics.extend(read_cached_sidecar_diagnostics(obj));
         }
         if perfile_cas_enabled() {
-            let intra_iface = if abi_res.is_abi_pruned && enable_spm_testing {
-                abi_res.digest
-            } else {
-                raw_swiftmodule_digest(&spec.module_name, &mod_stage)
-            };
-            let pf_env = SwiftPerFileEnv {
-                target_env_key,
-                intra_module_iface_digest: intra_iface,
-                parsed_abi: parsed_abi.as_ref(),
-                supplement_digest: supp,
-                enable_testing: enable_spm_testing,
-                uses_appintents: false,
-                normalizer: &normalizer,
-                own_swift_files: own_swift_set,
-                tracked_swiftmodule_dirs: tracked_smod_dirs,
-                cache_dir,
-                global_cache_dir: if is_external_pkg {
-                    global_cache_dir
-                } else {
-                    None
-                },
-                stat_cache,
-                memo: SwiftPerFileMemo::default(),
-            };
+            let pf_env = make_pf_env(
+                abi_res.digest,
+                abi_res.is_abi_pruned,
+                parsed_abi.as_ref(),
+                supp,
+            );
             pf_env.ensure_storage_dirs();
             let record_one = |i: usize| {
                 if let Ok((_, d)) = stat_cache.hash_file(&effective_swift_paths[i]) {
@@ -744,44 +813,19 @@ where
         swiftmodule_digest = Some(abi_res.digest);
         swiftmodule_abi_pruned = abi_res.is_abi_pruned;
         if let Some(f) = publish_opt.take() {
-            f(SpmInterfaceInfo {
-                module_name: spec.module_name.clone(),
-                swiftmodule_dir: Some(mod_stage.clone()),
-                swiftmodule_digest: Some(abi_res.digest),
-                abi_pruned: abi_res.is_abi_pruned,
-                recompiled_this_build: true,
-                public_headers_dir: spec.public_headers_dir.clone(),
-                modulemap_path: swift_objc_mm,
-                macro_plugins: published_macros.to_vec(),
-                xcframeworks: published_xcframeworks.to_vec(),
-                linker_frameworks: linker_frameworks.to_vec(),
-                linker_libraries: linker_libraries.to_vec(),
-                has_cxx,
-            });
+            f(make_iface_info(
+                abi_res.digest,
+                abi_res.is_abi_pruned,
+                swift_objc_mm,
+            ));
         }
-        let intra_iface = if abi_res.is_abi_pruned && enable_spm_testing {
-            abi_res.digest
-        } else {
-            raw_swiftmodule_digest(&spec.module_name, &mod_stage)
-        };
-        let pf_env = perfile_cas_enabled().then_some(SwiftPerFileEnv {
-            target_env_key,
-            intra_module_iface_digest: intra_iface,
-            parsed_abi: parsed_abi.as_ref(),
-            supplement_digest: supp,
-            enable_testing: enable_spm_testing,
-            uses_appintents: false,
-            normalizer: &normalizer,
-            own_swift_files: own_swift_set,
-            tracked_swiftmodule_dirs: tracked_smod_dirs,
-            cache_dir,
-            global_cache_dir: if is_external_pkg {
-                global_cache_dir
-            } else {
-                None
-            },
-            stat_cache,
-            memo: SwiftPerFileMemo::default(),
+        let pf_env = perfile_cas_enabled().then(|| {
+            make_pf_env(
+                abi_res.digest,
+                abi_res.is_abi_pruned,
+                parsed_abi.as_ref(),
+                supp,
+            )
         });
         if let Some(ref env) = pf_env {
             env.ensure_storage_dirs();
@@ -809,6 +853,8 @@ where
 
     Ok(SpmSwiftCompileResult {
         obj_files,
+        const_values_files: Vec::new(),
+        compiled_swift_sources: Vec::new(),
         has_swiftmodule,
         swiftmodule_digest,
         swiftmodule_abi_pruned,

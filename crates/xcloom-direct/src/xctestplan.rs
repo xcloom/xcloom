@@ -13,10 +13,25 @@ use xcloom_core::fs_safe::read_bounded_regular_bytes;
 
 #[path = "xctestplan_exec.rs"]
 mod exec;
-pub use exec::*;
+pub(crate) use exec::escape_swift_testing_regex_segment;
+pub use exec::{
+    classify_hosted_launch_outcome, console_indicates_crash_or_launch_failure,
+    expand_safe_build_macros, expand_scheme_test_args_env,
+    format_swift_testing_exact_selection_regex, looks_like_xctest_relative_id,
+    normalize_target_relative_test_id, partition_selection_ids_for_bundle, read_hosted_test_status,
+    resolve_scheme_test_execution_for_project, validate_testplan_targets_against_project,
+    write_xctest_configuration_file, HostedLaunchOutcome, HostedTestStatus,
+    ResolvedProjectTestExecution,
+};
 #[path = "xctestplan_runner.rs"]
 mod runner;
-pub use runner::*;
+#[cfg(test)]
+pub(crate) use runner::stage_bundle_storekit_if_needed;
+pub(crate) use runner::validate_storekit_stager_available;
+pub use runner::{
+    DirectExecutedPass, DirectSwiftTestingPassRequest, DirectTestPassContext,
+    DirectXctestPassRequest, StoreKitStageFn,
+};
 
 /// Maximum `.xctestplan` file size accepted by the confined reader (2 MiB, matching `.xcscheme`).
 pub const MAX_XCTESTPLAN_BYTES: u64 = 2 * 1024 * 1024;
@@ -62,6 +77,8 @@ pub struct XctestplanTargetRef {
 /// completely even when empty or all entries have `enabled: false`, matching real Xcode 27.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct XctestplanOptions {
+    pub language: Option<String>,
+    pub region: Option<String>,
     pub environment_variables: Option<Vec<XctestplanEnvEntry>>,
     pub command_line_arguments: Option<Vec<XctestplanArgEntry>>,
     pub target_for_variable_expansion: Option<XctestplanTargetRef>,
@@ -114,12 +131,53 @@ pub struct TargetTestSelection {
 pub struct ResolvedSchemeTestConfig {
     pub uses_test_plan: bool,
     pub test_plan_path: Option<PathBuf>,
+    pub active_configurations: Vec<String>,
+    pub plan_options: Option<(XctestplanOptions, Vec<XctestplanConfiguration>)>,
     pub testable_names: Vec<String>,
     pub per_target_selection: BTreeMap<String, TargetTestSelection>,
     pub raw_environment: Vec<(String, String)>,
     pub raw_arguments: Vec<String>,
     pub variable_expansion_target: Option<String>,
     pub unsupported_issues: Vec<UnsupportedInput>,
+}
+
+impl ResolvedSchemeTestConfig {
+    fn merge_selection(&mut self, name: &str, skip: &[String], only: &[String], allowlist: bool) {
+        let entry = self
+            .per_target_selection
+            .entry(name.to_owned())
+            .or_default();
+        entry.selection_is_allowlist |= allowlist;
+        let only = if allowlist { only } else { &[] };
+        for (target, source) in [
+            (&mut entry.skipped_tests, skip),
+            (&mut entry.selected_tests, only),
+        ] {
+            for id in source {
+                if !target.contains(id) {
+                    target.push(id.clone());
+                }
+            }
+        }
+    }
+
+    /// Compare a retry with its failing run without persisting plan arguments or environment.
+    pub fn retry_inputs(&self) -> BTreeMap<String, String> {
+        let mut inputs = BTreeMap::new();
+        if let Some((defaults, plans)) = &self.plan_options {
+            for plan in plans.iter().filter(|c| c.enabled) {
+                let opts = &plan.options;
+                let (mut env, args, target) = merge_xctestplan_options(defaults, Some(opts));
+                env.sort_unstable();
+                let language = opts.language.as_ref().or(defaults.language.as_ref());
+                let region = opts.region.as_ref().or(defaults.region.as_ref());
+                let bytes = serde_json::to_vec(&(env, args, target, language, region))
+                    .expect("test plan strings serialize to JSON");
+                inputs.insert(plan.name.clone(), xcloom_core::sha256_hex(&bytes));
+            }
+        }
+        inputs
+    }
 }
 
 /// Canonical bounded, symlink-refusing `.xctestplan` reader.
@@ -149,35 +207,25 @@ fn parse_target_ref(
     };
     let mut out = XctestplanTargetRef::default();
     for (k, v) in obj {
-        match k.as_str() {
-            "containerPath" => match v.as_str() {
-                Some(s) => out.container_path = s.trim().to_string(),
-                None => push_plan_issue(
+        let field = match k.as_str() {
+            "containerPath" => &mut out.container_path,
+            "identifier" => &mut out.identifier,
+            "name" => &mut out.name,
+            other => {
+                push_plan_issue(
                     issues,
                     None,
-                    format!("test plan '{label}' has non-string '{field_name}.containerPath'"),
-                ),
-            },
-            "identifier" => match v.as_str() {
-                Some(s) => out.identifier = s.trim().to_string(),
-                None => push_plan_issue(
-                    issues,
-                    None,
-                    format!("test plan '{label}' has non-string '{field_name}.identifier'"),
-                ),
-            },
-            "name" => match v.as_str() {
-                Some(s) => out.name = s.trim().to_string(),
-                None => push_plan_issue(
-                    issues,
-                    None,
-                    format!("test plan '{label}' has non-string '{field_name}.name'"),
-                ),
-            },
-            other => push_plan_issue(
+                    format!("test plan '{label}' uses unsupported '{field_name}.{other}' field"),
+                );
+                continue;
+            }
+        };
+        match v.as_str() {
+            Some(value) => *field = value.trim().to_owned(),
+            None => push_plan_issue(
                 issues,
                 None,
-                format!("test plan '{label}' uses unsupported '{field_name}.{other}' field"),
+                format!("test plan '{label}' has non-string '{field_name}.{k}'"),
             ),
         }
     }
@@ -198,7 +246,15 @@ fn is_disabled_toggle_value(val: &Value) -> bool {
     }
 }
 
+/// Xcode executes the configurations itself. Direct must reproduce all their options.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanUse {
+    Direct,
+    XcodeSelection,
+}
+
 fn parse_options_object(
+    purpose: PlanUse,
     val: &Value,
     label: &str,
     scope: &str,
@@ -350,7 +406,9 @@ fn parse_options_object(
                     parse_target_ref(v, label, &format!("{scope}.targetForVariableExpansion"), issues);
             }
             "codeCoverage" => {
-                if v.as_bool() != Some(false) {
+                if v.as_bool() != Some(false)
+                    && (purpose == PlanUse::Direct || !v.is_boolean())
+                {
                     push_plan_issue(
                         issues,
                         None,
@@ -381,6 +439,9 @@ fn parse_options_object(
                 }
             }
             "language" | "region" => match v.as_str() {
+                Some(s) if purpose == PlanUse::XcodeSelection => {
+                    if k == "language" { opts.language = Some(s.into()); } else { opts.region = Some(s.into()); }
+                }
                 Some(s) if s.trim().is_empty() => {}
                 Some(s) => push_plan_issue(
                     issues,
@@ -395,36 +456,15 @@ fn parse_options_object(
                     format!("test plan '{label}' sets non-string {k} in '{scope}'"),
                 ),
             },
-            "testExecutionOrdering" => match v.as_str() {
-                Some(s) if s.eq_ignore_ascii_case("alphabetical") => {}
-                Some(s) => push_plan_issue(
-                    issues,
-                    None,
-                    format!(
-                        "test plan '{label}' sets unsupported testExecutionOrdering=\"{s}\" in '{scope}'"
-                    ),
-                ),
-                None => push_plan_issue(
-                    issues,
-                    None,
-                    format!("test plan '{label}' sets non-string testExecutionOrdering in '{scope}'"),
-                ),
-            },
-            "testRepetitionMode" => match v.as_str() {
-                Some(s) if s.eq_ignore_ascii_case("none") => {}
-                Some(s) => push_plan_issue(
-                    issues,
-                    None,
-                    format!(
-                        "test plan '{label}' sets unsupported testRepetitionMode=\"{s}\" in '{scope}'"
-                    ),
-                ),
-                None => push_plan_issue(
-                    issues,
-                    None,
-                    format!("test plan '{label}' sets non-string testRepetitionMode in '{scope}'"),
-                ),
-            },
+            "testExecutionOrdering" | "testRepetitionMode" => {
+                let supported = if k == "testExecutionOrdering" { "alphabetical" } else { "none" };
+                let message = match v.as_str() {
+                    Some(s) if s.eq_ignore_ascii_case(supported) => continue,
+                    Some(s) => format!("sets unsupported {k}={s:?}"),
+                    None => format!("sets non-string {k}"),
+                };
+                push_plan_issue(issues, None, format!("test plan '{label}' {message} in '{scope}'"));
+            }
             "maximumTestRepetitions" => {
                 if v.as_u64() != Some(1) {
                     push_plan_issue(
@@ -599,6 +639,10 @@ fn parse_test_id_list_or_suites(
 /// Strictly parse an Apple `.xctestplan` JSON string, failing closed on malformed JSON, unknown
 /// keys, or unsupported options.
 pub fn parse_xctestplan_json(raw: &str, label: &str) -> Result<ParsedXctestplan, String> {
+    parse_plan(raw, label, PlanUse::Direct)
+}
+
+fn parse_plan(raw: &str, label: &str, purpose: PlanUse) -> Result<ParsedXctestplan, String> {
     let val: Value = serde_json::from_str(raw).map_err(|err| format!("malformed JSON: {err}"))?;
     let Some(root) = val.as_object() else {
         return Err("root JSON value is not an object".to_string());
@@ -622,6 +666,7 @@ pub fn parse_xctestplan_json(raw: &str, label: &str) -> Result<ParsedXctestplan,
             },
             "defaultOptions" => {
                 parsed.default_options = parse_options_object(
+                    purpose,
                     v,
                     label,
                     "defaultOptions",
@@ -685,6 +730,7 @@ pub fn parse_xctestplan_json(raw: &str, label: &str) -> Result<ParsedXctestplan,
                             },
                             "options" => {
                                 cfg.options = parse_options_object(
+                                    purpose,
                                     cv,
                                     label,
                                     &format!("{cfg_scope}.options"),
@@ -877,22 +923,18 @@ fn validate_env_and_selection(
         }
     }
     for (target, sel) in per_target {
-        for id in &sel.skipped_tests {
-            if !validate_test_identifier_syntax(id) {
-                issues.push(UnsupportedInput::new(
-                    "test-selection",
-                    Some(target),
-                    format!("scheme '{scheme}' has malformed skipped test identifier '{id}'"),
-                ));
-            }
-        }
-        for id in &sel.selected_tests {
-            if !validate_test_identifier_syntax(id) {
-                issues.push(UnsupportedInput::new(
-                    "test-selection",
-                    Some(target),
-                    format!("scheme '{scheme}' has malformed selected test identifier '{id}'"),
-                ));
+        for (kind, ids) in [
+            ("skipped", &sel.skipped_tests),
+            ("selected", &sel.selected_tests),
+        ] {
+            for id in ids {
+                if !validate_test_identifier_syntax(id) {
+                    issues.push(UnsupportedInput::new(
+                        "test-selection",
+                        Some(target),
+                        format!("scheme '{scheme}' has malformed {kind} test identifier '{id}'"),
+                    ));
+                }
             }
         }
         if sel.selection_is_allowlist && sel.selected_tests.is_empty() {
@@ -983,7 +1025,13 @@ fn resolve_test_plan_reference_path(
         .and_then(Path::parent)
         .and_then(Path::parent)
         .unwrap_or(scheme_file);
-    let container_parent = owner_container.parent().unwrap_or(owner_container);
+    // A package stores schemes under .swiftpm/xcode, but its container is the package root.
+    let parent = owner_container.parent().unwrap_or(owner_container);
+    let container_parent = if owner_container.ends_with(".swiftpm/xcode") {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
     let candidate = container_parent.join(rel);
     if let Some(root) = confine_root {
         let effective_root = if root.as_os_str().is_empty() {
@@ -1031,6 +1079,22 @@ pub fn resolve_scheme_test_config_for_file(
     parsed: &ParsedXcscheme,
     confine_root: Option<&Path>,
     selected_plan: Option<&str>,
+) -> ResolvedSchemeTestConfig {
+    resolve_config(
+        scheme_file,
+        parsed,
+        confine_root,
+        selected_plan,
+        PlanUse::Direct,
+    )
+}
+
+pub(crate) fn resolve_config(
+    scheme_file: &Path,
+    parsed: &ParsedXcscheme,
+    confine_root: Option<&Path>,
+    selected_plan: Option<&str>,
+    purpose: PlanUse,
 ) -> ResolvedSchemeTestConfig {
     let scheme = scheme_file
         .file_stem()
@@ -1105,41 +1169,20 @@ pub fn resolve_scheme_test_config_for_file(
             .reference
             .strip_prefix("container:")
             .unwrap_or(&chosen.reference);
-        let plan_path =
-            match resolve_test_plan_reference_path(scheme_file, &chosen.reference, confine_root) {
-                Ok(p) => p,
-                Err(why) => {
-                    push_plan_issue(
-                        &mut resolved.unsupported_issues,
-                        None,
-                        format!("scheme '{scheme}' test plan '{display_ref}': {why}"),
-                    );
-                    return resolved;
-                }
-            };
-        resolved.test_plan_path = Some(plan_path.clone());
-
-        let raw = match read_xctestplan_file(&plan_path, confine_root) {
-            Ok(r) => r,
+        let context = format!("scheme '{scheme}' test plan '{display_ref}'");
+        let plan = resolve_test_plan_reference_path(scheme_file, &chosen.reference, confine_root)
+            .map_err(|why| format!("{context}: {why}"))
+            .and_then(|path| {
+                resolved.test_plan_path = Some(path.clone());
+                let raw = read_xctestplan_file(&path, confine_root)
+                    .map_err(|why| format!("{context} {why}"))?;
+                parse_plan(&raw, display_ref, purpose)
+                    .map_err(|why| format!("{context} could not be parsed: {why}"))
+            });
+        let plan = match plan {
+            Ok(plan) => plan,
             Err(why) => {
-                push_plan_issue(
-                    &mut resolved.unsupported_issues,
-                    None,
-                    format!("scheme '{scheme}' test plan '{display_ref}' {why}"),
-                );
-                return resolved;
-            }
-        };
-        let plan = match parse_xctestplan_json(&raw, display_ref) {
-            Ok(p) => p,
-            Err(why) => {
-                push_plan_issue(
-                    &mut resolved.unsupported_issues,
-                    None,
-                    format!(
-                        "scheme '{scheme}' test plan '{display_ref}' could not be parsed: {why}"
-                    ),
-                );
+                push_plan_issue(&mut resolved.unsupported_issues, None, why);
                 return resolved;
             }
         };
@@ -1147,6 +1190,9 @@ pub fn resolve_scheme_test_config_for_file(
 
         let active_cfgs: Vec<&XctestplanConfiguration> =
             plan.configurations.iter().filter(|c| c.enabled).collect();
+        if purpose == PlanUse::XcodeSelection {
+            resolved.active_configurations = active_cfgs.iter().map(|c| c.name.clone()).collect();
+        }
         let active_cfg = match active_cfgs.len() {
             0 => {
                 push_plan_issue(
@@ -1159,6 +1205,7 @@ pub fn resolve_scheme_test_config_for_file(
                 None
             }
             1 => Some(active_cfgs[0]),
+            _ if purpose == PlanUse::XcodeSelection => None,
             n => {
                 push_plan_issue(
                     &mut resolved.unsupported_issues,
@@ -1176,13 +1223,11 @@ pub fn resolve_scheme_test_config_for_file(
         resolved.raw_environment = env;
         resolved.raw_arguments = args;
         resolved.variable_expansion_target = var_target;
+        if purpose == PlanUse::XcodeSelection {
+            resolved.plan_options = Some((plan.default_options, plan.configurations));
+        }
 
-        let mut enabled_count = 0usize;
-        for t in &plan.test_targets {
-            if !t.enabled {
-                continue;
-            }
-            enabled_count += 1;
+        for t in plan.test_targets.iter().filter(|t| t.enabled) {
             let tname = t.target.name.trim();
             if tname.is_empty() {
                 continue;
@@ -1207,25 +1252,14 @@ pub fn resolve_scheme_test_config_for_file(
             if !resolved.testable_names.iter().any(|x| x == tname) {
                 resolved.testable_names.push(tname.to_string());
             }
-            let entry = resolved
-                .per_target_selection
-                .entry(tname.to_string())
-                .or_default();
-            for s in &t.skipped_tests {
-                if !entry.skipped_tests.contains(s) {
-                    entry.skipped_tests.push(s.clone());
-                }
-            }
-            if t.selection_is_allowlist {
-                entry.selection_is_allowlist = true;
-                for s in &t.selected_tests {
-                    if !entry.selected_tests.contains(s) {
-                        entry.selected_tests.push(s.clone());
-                    }
-                }
-            }
+            resolved.merge_selection(
+                tname,
+                &t.skipped_tests,
+                &t.selected_tests,
+                t.selection_is_allowlist,
+            );
         }
-        if enabled_count == 0 {
+        if resolved.testable_names.is_empty() {
             push_plan_issue(
                 &mut resolved.unsupported_issues,
                 None,
@@ -1253,23 +1287,12 @@ pub fn resolve_scheme_test_config_for_file(
             resolved.testable_names.push(name.to_string());
         }
         if !t.skipped_tests.is_empty() || t.selection_is_allowlist {
-            let entry = resolved
-                .per_target_selection
-                .entry(name.to_string())
-                .or_default();
-            for s in &t.skipped_tests {
-                if !entry.skipped_tests.contains(s) {
-                    entry.skipped_tests.push(s.clone());
-                }
-            }
-            if t.selection_is_allowlist {
-                entry.selection_is_allowlist = true;
-                for s in &t.selected_tests {
-                    if !entry.selected_tests.contains(s) {
-                        entry.selected_tests.push(s.clone());
-                    }
-                }
-            }
+            resolved.merge_selection(
+                name,
+                &t.skipped_tests,
+                &t.selected_tests,
+                t.selection_is_allowlist,
+            );
         }
     }
 

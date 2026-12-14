@@ -21,13 +21,13 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use memmap2::{Mmap, MmapMut, MmapOptions};
-use sha2::{Digest, Sha256};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 #[cfg(target_vendor = "apple")]
 use xcloom_core::fs_safe::apfs_clone_or_copy;
 use xcloom_core::fs_safe::{
     open_bounded_regular_file, reject_symlink_components, sync_to_disk, BoundedReadError,
 };
+pub(crate) use xcloom_core::sha256_hex;
 use zstd::zstd_safe::{
     compress_bound, find_frame_compressed_size, get_error_name, get_frame_content_size, zstd_sys,
     CCtx, CParameter, DCtx,
@@ -177,11 +177,6 @@ pub struct DeltaApplyReport {
     pub target_size_bytes: u64,
     pub target_sha256: String,
     pub window_log: u32,
-}
-
-/// Compute a lowercase 64-hex SHA-256 digest over `bytes`.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 /// Policy-gated entrypoint for host `zstd --patch-from` delta encoding.

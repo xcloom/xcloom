@@ -575,7 +575,7 @@ fn portable_three_tier_boot_resolver_and_devicetype_exact_matcher() {
     assert_eq!(
         parse_sim_boot_instance_token_from_ps(ps_out, "dead0000-0000-4000-8000-000000000001")
             .as_deref(),
-        Some("91208:Fri Nov 20 00:59:12 2026")
+        Some("91208:1795136352")
     );
     assert_eq!(
         parse_sim_boot_instance_token_from_ps(ps_out, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"),
@@ -3499,5 +3499,117 @@ fn no_slim_env_override_records_stock_lease_even_for_slim_request() {
     assert!(
         !lease_slim && lease_plan.is_none(),
         "stock boot via XCLOOM_SIM_NO_SLIM=1 must commit lease.slim=false and slim_plan=None"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn boot_token_is_timezone_independent_across_utc_and_new_york() {
+    use std::process::Command;
+
+    // 1. Pure UTC lstart parser & canonical token line parsing.
+    assert_eq!(
+        parse_lstart_to_unix_sec("Thu Jan  1 00:00:00 1970"),
+        Some(0)
+    );
+    assert_eq!(
+        parse_lstart_to_unix_sec("Fri Nov 20 00:59:12 2026"),
+        Some(1_795_136_352)
+    );
+    assert_eq!(
+        parse_lstart_to_unix_sec("Sat Feb 29 12:00:00 2024"),
+        Some(1_709_208_000)
+    );
+    assert_eq!(parse_lstart_to_unix_sec("Sun Feb 29 12:00:00 2026"), None);
+    let parsed_canonical = parse_sim_boot_instance_token_line("91208:1795136352").unwrap();
+    assert_eq!(parsed_canonical.pid, 91_208);
+    assert_eq!(parsed_canonical.token, "91208:1795136352");
+    assert_eq!(parsed_canonical.start_unix_sec, Some(1_795_136_352));
+
+    // 2. Real `/bin/ps`: verify unpinned `lstart` differs between TZ=UTC and TZ=America/New_York
+    //    (non-vacuous proof that `ps` is TZ-sensitive), while our TZ=UTC probe + canonical
+    //    `<pid>:<start_unix_sec>` parser yields byte-identical boot tokens under both TZs.
+    let pid = std::process::id();
+    let pid_str = pid.to_string();
+    let raw_lstart = |tz: &str| {
+        let out = Command::new("/bin/ps")
+            .env("LC_ALL", "C")
+            .env("TZ", tz)
+            .args(["-p", &pid_str, "-o", "lstart="])
+            .output()
+            .expect("ps -o lstart=");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let raw_utc = raw_lstart("UTC");
+    let raw_ny = raw_lstart("America/New_York");
+    assert_ne!(
+        raw_utc, raw_ny,
+        "non-vacuity check: /bin/ps lstart without TZ=UTC must differ between UTC and America/New_York"
+    );
+
+    // Run `ps_boot_instance_command()`'s exact env (`LC_ALL=C TZ=UTC`) from parent shells with
+    // conflicting `TZ=UTC` vs `TZ=America/New_York`, then feed the line through the real parser.
+    let udid = "DEAD0000-0000-4000-8000-000000000099";
+    let synth_ps_line = |parent_tz: &str| {
+        let out = Command::new("/bin/sh")
+            .env("TZ", parent_tz)
+            .args([
+                "-c",
+                "LC_ALL=C TZ=UTC /bin/ps -p \"$1\" -o pid=,lstart=",
+                "probe",
+                &pid_str,
+            ])
+            .output()
+            .expect("sh ps probe");
+        assert!(out.status.success());
+        let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        format!(
+            "{prefix} launchd_sim /Users/test/Library/Developer/CoreSimulator/Devices/{udid}/data/var/run/launchd_bootstrap.plist\n"
+        )
+    };
+    let info_utc = parse_sim_boot_instance_info_from_ps(&synth_ps_line("UTC"), udid)
+        .expect("parse UTC ps line");
+    let info_ny = parse_sim_boot_instance_info_from_ps(&synth_ps_line("America/New_York"), udid)
+        .expect("parse NY ps line");
+    assert_eq!(
+        info_utc, info_ny,
+        "boot_token must be identical under TZ=UTC and TZ=America/New_York"
+    );
+    assert!(
+        info_utc.token.starts_with(&format!("{pid}:"))
+            && info_utc
+                .token
+                .split_once(':')
+                .is_some_and(|(_, ep)| ep.parse::<u64>().is_ok()),
+        "canonical boot_token must be <pid>:<unix_sec>, got {}",
+        info_utc.token
+    );
+    if let Some(kernel_start) = process_start_unix_sec(pid) {
+        let parsed_start = info_utc.start_unix_sec.expect("parsed UTC epoch");
+        assert!(
+            parsed_start.abs_diff(kernel_start) <= 1,
+            "parsed UTC lstart ({parsed_start}) should agree with kernel pbi_start_tvsec ({kernel_start})"
+        );
+    }
+
+    // Verify `ps_boot_instance_command()` itself explicitly sets `TZ=UTC` and `LC_ALL=C`.
+    let ps_cmd = device_list::ps_boot_instance_command();
+    let envs: Vec<(String, Option<String>)> = ps_cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|vv| vv.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert!(
+        envs.contains(&("TZ".to_string(), Some("UTC".to_string()))),
+        "ps_boot_instance_command must pin TZ=UTC: {envs:?}"
+    );
+    assert!(
+        envs.contains(&("LC_ALL".to_string(), Some("C".to_string()))),
+        "ps_boot_instance_command must pin LC_ALL=C: {envs:?}"
     );
 }

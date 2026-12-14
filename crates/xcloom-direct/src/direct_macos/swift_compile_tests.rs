@@ -8,6 +8,14 @@
 //! - Unit-test `unit_test_key_tag` checkout scoping and strict absence of `-file-prefix-map` /
 //!   `-debug-prefix-map`.
 
+use super::keys::SWIFT_2PASS_BUCKET;
+use super::spm_build::{SpmInterfaceInfo, SpmTargetProfile};
+use super::spm_target::{compile_single_spm_target_pipelined, SpmSingleTargetSpec};
+use super::swift_compile::{
+    compile_swift_target_direct, compile_swift_target_direct_with_callback, CompiledSwiftTargetOut,
+    SwiftIncState, SwiftStage1Interface, SwiftTargetCompileSpec,
+};
+use super::toolchain::SpmBuildTuning;
 use super::*;
 use crate::pbxproj_build::{PbxSourceFile, ResolvedPbxTarget, SourceLanguage};
 use plist::Dictionary;
@@ -1465,6 +1473,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
             allow_untrusted_plugins: true,
             host_plugin_flags: &[],
             priority_boost: false,
+            emit_module_doc_and_source_info: false,
         },
         &ctx,
         &mut prof_res,
@@ -1527,6 +1536,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
             allow_untrusted_plugins: true,
             host_plugin_flags: &[],
             priority_boost: false,
+            emit_module_doc_and_source_info: false,
         },
         &ctx,
         &mut prof_solo,
@@ -1578,6 +1588,7 @@ fn release_wmo_spm_target_with_resources_uses_ofm_and_num_threads_with_index_sto
             allow_untrusted_plugins: true,
             host_plugin_flags: &[],
             priority_boost: false,
+            emit_module_doc_and_source_info: false,
         },
         &ctx,
         &mut prof_exec,
@@ -2134,6 +2145,7 @@ fn cold_spm_swift_and_pure_c_targets_do_not_publish_implicit_macros_or_xcframewo
         linker_frameworks: vec!["ImplicitSystemKit".into()],
         linker_libraries: vec!["z".into()],
         has_cxx: true,
+        compile_framework_dir: None,
     };
 
     let empty_graph = FullSpmGraph::default();
@@ -2213,6 +2225,7 @@ fn cold_spm_swift_and_pure_c_targets_do_not_publish_implicit_macros_or_xcframewo
             allow_untrusted_plugins: true,
             host_plugin_flags: &[],
             priority_boost: false,
+            emit_module_doc_and_source_info: false,
         },
         &ctx,
         &mut prof_swift,
@@ -2279,6 +2292,7 @@ fn cold_spm_swift_and_pure_c_targets_do_not_publish_implicit_macros_or_xcframewo
             allow_untrusted_plugins: true,
             host_plugin_flags: &[],
             priority_boost: false,
+            emit_module_doc_and_source_info: false,
         },
         &ctx,
         &mut prof_c,
